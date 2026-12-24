@@ -88,22 +88,103 @@ fn whole_profile_indices(ss: &SolvedSketch, profiles: &[WholeProfileBoundary]) -
     whole_profile_indices_in(&ss.profiles, &ss.name, profiles)
 }
 
+// A crossing near a shared end can fall inside the first sampled
+// chord. The original graph proves the saved identity, not the shape
+// to extrude. Rebuild it at most once per selection, including mixed picks.
+type SourceProfiles = OnceCell<Option<Vec<solidcraft_sketch::Profile>>>;
+
+fn rebuilt_whole_profiles(
+    ss: &SolvedSketch,
+    profiles: &[WholeProfileBoundary],
+    source: &SourceProfiles,
+    notes: &mut Vec<String>,
+) -> Option<Vec<usize>> {
+    if !ss.profiles.iter().any(|p| p.spline_boundary_holes().is_some()) {
+        return None;
+    }
+    let source = source.get_or_init(|| solidcraft_sketch::source_profiles(&ss.sketch)).as_ref()?;
+    let saved = whole_profile_indices_in(source, &ss.name, profiles).ok()?;
+    let current = ss.profiles.iter().map(whole_boundary).collect::<Vec<_>>();
+    saved
+        .into_iter()
+        .zip(profiles)
+        .map(|(old, identity)| {
+            match whole_index(&current, &ss.name, identity) {
+                Ok(index) => return Some(index),
+                Err(DocError::Unknown(_)) => {}
+                Err(_) => return None,
+            }
+            let original = source.get(old)?;
+            // Require one oriented cycle. Two curves can bound lenses on
+            // either side of a crossing, in indistinguishable orders.
+            let index = unique_curve_cycle(ss, &curve_runs(&original.outer_curves))?;
+            let region = ss.profiles.get(index)?;
+            if region.spline_boundary_holes()? != identity.holes
+                || !region.contains(original.interior_probe()?)
+                || !original.contains(region.interior_probe()?)
+            {
+                return None;
+            }
+            notes.push(cut_note(ss, &identity.outer, 1));
+            Some(index)
+        })
+        .collect()
+}
+
+// Before whole-source picks, each repeated id named one graph span.
+// Require the full multiset on the unmodified sketch, including all
+// dividers. A resize that lost those spans cannot pass this test.
+fn rebuilt_spans(ss: &SolvedSketch, curves: &[String], source: &SourceProfiles) -> Option<(Vec<usize>, String)> {
+    if ss.profiles.len() > 10_000
+        || !ss.profiles.iter().any(|p| p.spline_boundary_holes().is_some())
+        || curves.iter().any(|id| is_offset_output(&ss.sketch, id))
+    {
+        return None;
+    }
+    let source = source.get_or_init(|| solidcraft_sketch::source_profiles(&ss.sketch)).as_ref()?;
+    let mut matches = source.iter().filter(|p| same_ids(curves, &p.outer_curves));
+    let original = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    // A real divider may have reached both splines between samples.
+    // Keep all the pieces inside the saved loop, as in fallback_loop.
+    let saved = curves.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let pieces = joined_pieces(ss, |piece| Some(original.contains(piece.interior_probe()?)), |id| saved.contains(id))?;
+    let mut holes: Vec<&Vec<String>> = Vec::new();
+    let mut shared_spline = false;
+    for &index in &pieces {
+        let piece = ss.profiles.get(index)?;
+        holes.extend(piece.spline_boundary_holes()?);
+        shared_spline |= piece.outer_curves.iter().any(|id| saved.contains(id.as_str()) && !is_analytic(&ss.sketch, id));
+    }
+    holes.sort_unstable();
+    if !shared_spline || !holes.into_iter().eq(original.source_holes()?) {
+        return None;
+    }
+    let note = cut_note(ss, &solidcraft_sketch::distinct_curves(curves), pieces.len());
+    Some((pieces, note))
+}
+
+fn cut_note(ss: &SolvedSketch, curves: &[String], count: usize) -> String {
+    format!("the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it ({ISLANDS})", ss.name, quoted(curves), count)
+}
+
 /// Exact complete-boundary matching shared by model profiles and sheet fills.
 /// The caller must refuse an incomplete profile search before asking for picks.
 pub(crate) fn whole_profile_indices_in(solved: &[solidcraft_sketch::Profile], name: &str, profiles: &[WholeProfileBoundary]) -> Result<Vec<usize>> {
     validate_whole(profiles)?;
     let current = solved.iter().map(whole_boundary).collect::<Vec<_>>();
-    profiles
-        .iter()
-        .map(|identity| {
-            let mut matches = current.iter().enumerate().filter(|(_, candidate)| candidate.as_ref() == Some(identity));
-            let (index, _) = matches.next().ok_or_else(|| DocError::Unknown(format!("complete source profile in {name}")))?;
-            if matches.next().is_some() {
-                return Err(DocError::Invalid(format!("ambiguous complete source profile in {name}")));
-            }
-            Ok(index)
-        })
-        .collect()
+    profiles.iter().map(|identity| whole_index(&current, name, identity)).collect()
+}
+
+fn whole_index(current: &[Option<WholeProfileBoundary>], name: &str, identity: &WholeProfileBoundary) -> Result<usize> {
+    let mut matches = current.iter().enumerate().filter(|(_, candidate)| candidate.as_ref() == Some(identity));
+    let (index, _) = matches.next().ok_or_else(|| DocError::Unknown(format!("complete source profile in {name}")))?;
+    if matches.next().is_some() {
+        return Err(DocError::Invalid(format!("ambiguous complete source profile in {name}")));
+    }
+    Ok(index)
 }
 
 fn same_ids(a: &[String], b: &[String]) -> bool {
@@ -189,11 +270,29 @@ pub fn profile_selection_indices_lenient(ss: &SolvedSketch, selection: &ProfileS
     Ok((indices, notes))
 }
 
+/// The regions to show in the editor and whether a spline cut required
+/// recovery of a complete boundary. A note about another pick in a mixed
+/// list does not mean that its complete boundaries needed recovery.
+pub fn profile_selection_for_edit(ss: &SolvedSketch, selection: &ProfileSel) -> Result<(Vec<usize>, bool)> {
+    let (indices, notes) = profile_selection_indices_lenient(ss, selection)?;
+    let recovered = !notes.is_empty()
+        && match selection {
+            ProfileSel::WholeBoundaries { .. } => true,
+            ProfileSel::Mixed { picks } => {
+                picks.iter().any(|pick| matches!(pick, ProfileSel::WholeBoundaries { .. }) && profile_selection_indices(ss, pick).is_err())
+            }
+            _ => false,
+        };
+    Ok((indices, recovered))
+}
+
 /// What a feature's profile selection falls back to when evaluated: one note per curve loop that
 /// no longer bounds a profile exactly; empty when everything matched exactly (or nothing did).
 pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<String> {
-    if !matches!(selection, ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. })
-        || profile_selection_indices(ss, selection).is_ok()
+    if !matches!(
+        selection,
+        ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } | ProfileSel::WholeBoundaries { .. }
+    ) || profile_selection_indices(ss, selection).is_ok()
     {
         return Vec::new();
     }
@@ -255,6 +354,11 @@ fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_
 /// looked for among the drawn loops alone, and a projected edge meeting a drawn corner never
 /// hides one), or the solved profiles, references and all, where nothing drawn makes one.
 fn drawn_geometry(ss: &SolvedSketch) -> Result<(Vec<solidcraft_sketch::Profile>, Option<solidcraft_sketch::Sketch>)> {
+    let (profiles, sketch) = checked_drawn_geometry(ss)?;
+    if profiles.is_empty() { Ok((ss.profiles.clone(), None)) } else { Ok((profiles, sketch)) }
+}
+
+fn checked_drawn_geometry(ss: &SolvedSketch) -> Result<(Vec<solidcraft_sketch::Profile>, Option<solidcraft_sketch::Sketch>)> {
     let drawn_only = solidcraft_sketch::drawn_sketch(&ss.sketch);
     let search = solidcraft_sketch::find_profiles_checked(drawn_only.as_ref().unwrap_or(&ss.sketch));
     // A whole island can disappear. Checking the surviving profiles alone
@@ -269,10 +373,14 @@ fn drawn_geometry(ss: &SolvedSketch) -> Result<(Vec<solidcraft_sketch::Profile>,
         for profile in &ss.profiles {
             check_profile_boundary(ss, profile)?;
         }
-        Ok((ss.profiles.clone(), None))
-    } else {
-        Ok((search.profiles, drawn_only))
     }
+    Ok((search.profiles, drawn_only))
+}
+
+/// The profiles closed by drawn curves alone. If there are none, the caller
+/// can use the solved profiles directly. Both paths reject missing spline islands.
+pub fn checked_drawn_profiles(ss: &SolvedSketch) -> Result<Vec<solidcraft_sketch::Profile>> {
+    checked_drawn_geometry(ss).map(|(profiles, _)| profiles)
 }
 
 /// The material of `ps` (the drawn profiles, `gaps` theirs): `None` where that is every profile
@@ -318,8 +426,15 @@ fn profiles_inside(ss: &SolvedSketch, regions: &[solidcraft_sketch::Profile]) ->
     for (i, p) in ss.profiles.iter().enumerate() {
         // A projection excluded by the drawn pick can make the solved
         // piece unresolved. Only the drawn regions decide membership.
-        let probe = if p.unresolved_boundary { p.region.interior_point() } else { interior_probe(p)? };
-        if regions.iter().any(|d| d.contains(probe)) {
+        let inside = if let Some(belongs) = p.drawn_region_test() {
+            regions.iter().any(belongs)
+        } else if p.unresolved_boundary {
+            let probe = p.region.interior_point();
+            regions.iter().any(|d| d.contains(probe))
+        } else {
+            return Err(DocError::Invalid("cannot locate a point inside the spline profile".into()));
+        };
+        if inside {
             indices.push(i);
         }
     }
@@ -487,14 +602,9 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], unresolved: &OnceCell<Has
             && let Some(region) = loops.get(index)
         {
             // Both the original curve and a thin piece can lie beyond their chords.
-            let pieces = joined_pieces(ss, |piece| Some(region.contains(piece.interior_probe()?)), |id| stored.contains(id))?;
+            let pieces = joined_pieces(ss, |piece| Some(piece.drawn_region_test()?(region)), |id| stored.contains(id))?;
             if !pieces.is_empty() {
-                let note = format!(
-                    "the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it ({ISLANDS})",
-                    ss.name,
-                    quoted(curves),
-                    pieces.len()
-                );
+                let note = cut_note(ss, curves, pieces.len());
                 return Some((pieces, note));
             }
         }
@@ -574,8 +684,16 @@ fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
         return None;
     }
     let saved = curve_runs(curves);
-    let distinct = curves.iter().collect::<BTreeSet<_>>().len();
-    if saved.len() < 3 || saved.len() != distinct || saved.len() == curves.len() {
+    if saved.len() == curves.len() {
+        return None;
+    }
+    unique_curve_cycle(ss, &saved)
+}
+
+// A whole-source reference has its own identity budget. The number of
+// sampled edges in its original graph is not part of that budget.
+fn unique_curve_cycle(ss: &SolvedSketch, saved: &[&str]) -> Option<usize> {
+    if saved.len() < 3 || saved.len() != saved.iter().collect::<BTreeSet<_>>().len() {
         return None;
     }
     // Each saved curve is one run, so the profile's runs line up with them from where the first is.
@@ -653,7 +771,7 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, notes: Option<&m
     // When evaluating, a curve loop whose curves are all gone is left out with a note; if every
     // loop of the selection is gone, the error for the first one stands.
     let mut gone = None;
-    let indices = selection_indices_in(ss, selection, notes, &mut gone)?;
+    let indices = selection_indices_in(ss, selection, notes, &mut gone, &OnceCell::new())?;
     if let (true, Some(error)) = (indices.is_empty(), gone) {
         return Err(error);
     }
@@ -674,6 +792,7 @@ fn selection_indices_in(
     selection: &ProfileSel,
     mut notes: Option<&mut Vec<String>>,
     gone: &mut Option<DocError>,
+    source: &SourceProfiles,
 ) -> Result<Vec<usize>> {
     let indices = match selection {
         // These rules build the checked drawn geometry. Its indices can
@@ -743,11 +862,18 @@ fn selection_indices_in(
                             continue;
                         }
                         if let Some(notes) = notes.as_deref_mut()
-                            && let Some((index, note)) = without_hairline_spans(ss, curves)
+                            && let Some((found, note)) = without_hairline_spans(ss, curves).map(|(index, note)| (vec![index], note)).or_else(|| {
+                                if sides.get(k).is_some_and(|s| !s.is_empty()) {
+                                    return None;
+                                }
+                                rebuilt_spans(ss, curves, source)
+                            })
                         {
                             notes.push(note);
-                            if !indices.contains(&index) {
-                                indices.push(index);
+                            for index in found {
+                                if !indices.contains(&index) {
+                                    indices.push(index);
+                                }
                             }
                             continue;
                         }
@@ -804,7 +930,10 @@ fn selection_indices_in(
             }
             associations.iter().map(|id| unique_profile(ss, &ss.sketch.offset_boundary(id)?)).collect::<Result<Vec<_>>>()?
         }
-        ProfileSel::WholeBoundaries { profiles } => whole_profile_indices(ss, profiles)?,
+        ProfileSel::WholeBoundaries { profiles } => match (whole_profile_indices(ss, profiles), notes) {
+            (Err(error @ DocError::Unknown(_)), Some(notes)) => rebuilt_whole_profiles(ss, profiles, source, notes).ok_or(error)?,
+            (result, _) => result?,
+        },
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
         ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
         ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
@@ -821,7 +950,7 @@ fn selection_indices_in(
                 if pick.is_drawn_material() {
                     return Err(DocError::Invalid("a mixed profile selection cannot hold the default pick (`drawn_material`)".into()));
                 }
-                for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone)? {
+                for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone, source)? {
                     // Picks a change of the regions brought into one region name it once.
                     if !indices.contains(&index) {
                         indices.push(index);
@@ -1940,6 +2069,11 @@ mod tests {
         assert_eq!(ss.profiles.len(), 1);
         let (outer, holes) = ss.profiles[0].whole_curve_boundaries().unwrap();
         assert_eq!(outer.len(), sides);
+        // Sampling one curve more than once cannot change the whole-source cycle.
+        let mut spans = ss.profiles[0].outer_curves.clone();
+        spans.insert(0, spans[0].clone());
+        assert_eq!(unique_curve_cycle(&ss, &curve_runs(&spans)), Some(0));
+        assert_eq!(same_curve_runs(&ss, &spans), None);
         let picked = ProfileSel::WholeBoundaries { profiles: vec![WholeProfileBoundary { outer, holes }] };
         assert_eq!(profile_selection_indices(&ss, &picked).unwrap(), vec![0]);
         // Past what a sketch may hold, the refusal says what to do in words the interface translates.

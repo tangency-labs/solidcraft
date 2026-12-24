@@ -169,8 +169,10 @@ radius, by default the offset itself, so the gap is the same all round.
 **A new sketch from inside Extrude.** The Extrude dialog's **New Sketch** button (or a click on
 an origin or construction plane while **Profiles** is still empty) opens a sketch while the
 dialog waits: pick its plane or planar face and draw. **Finish Sketch** (or Extrude's own button
-or shortcut) comes back to the dialog with the dialog's other settings as they were. A sketch
-with one profile has it picked; with more, none is picked and you pick the ones to extrude.
+or shortcut) comes back to the dialog with the dialog's other settings as they were.
+Extrude automatically selects a single profile only if SolidCraft can resolve its boundary
+and all the drawn spline boundaries. If the sketch has more than one profile, select the
+profiles to extrude.
 **Cancel Sketch** comes back without it. **OK** makes the
 sketch and the extrude one undo step; **Cancel** leaves the design and the undo history as they
 were. The sketch is an ordinary timeline entry of its own, and `solid.extrude` is unchanged for
@@ -271,11 +273,20 @@ sketch's chosen occurrence frame.
 
 Newly selected adaptive profiles store complete outer and hole source identities when the
 entire boundary can be qualified. Changing an ellipse or periodic offset after extrusion can
-then change its spline span count while keeping the same selected material region. A partial,
-intersected or ambiguous boundary cannot satisfy that whole-source reference; changing the
-hole identities also makes it lost. Older curve-span selections retain their exact stored
-multisets. If an older feature has already lost its profile after subdivision changed, edit
-the feature and reselect the intended current region to capture the new identity.
+then change its spline span count while keeping the same selected material region. For a new
+whole-source reference, the full source curves must identify only one profile.
+
+During a rebuild, SolidCraft can recover a saved boundary if a spline crossing divides a curve.
+The saved IDs must identify the full outer loop and all its holes before the spline cuts.
+The outer loop must have at least three curves. The sequence of curve IDs in the outer loop
+must identify only one region after the cuts. Then SolidCraft compares the hole IDs.
+They must be the same as the saved hole IDs.
+
+SolidCraft can also use saved span counts to find a profile that a spline crossing divides.
+For this method, the counts must identify one profile before the cuts.
+Together, the pieces must have the same holes as that profile.
+If SolidCraft cannot find the profile after a change to the subdivision, edit the feature.
+Select the profile again.
 
 New symmetric solid extrusions treat the entered distance as the total thickness and split it evenly
 around the start plane: 10 mm spans -5 to +5 mm on an XY sketch. Switching from One Side to

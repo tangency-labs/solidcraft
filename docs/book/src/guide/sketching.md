@@ -855,14 +855,21 @@ and shared midpoint symbols whose deletion could remove other constraints.
 Closed loops become profiles automatically, including regions split by crossing lines and
 islands inside outlines. Extrude, revolve, sweep and loft pick profiles.
 
-A feature remembers a picked profile by the curves around it, not by where it was clicked:
+You can use curve IDs to select a profile.
 `"profiles": [{"curves": ["l1", "l2", "a1", "l3"]}]` (or `[{"curves": ["c1"]}]` for a circle)
 picks the region whose outer loop is made of exactly those curves, or the pieces of them that
 other curves cut off. It is found again on every recompute, so the feature keeps the same region
-when a parameter moves the geometry. Islands inside the region are its holes. When no region, or
-more than one (both halves of a circle cut by a line), is bounded by exactly those curves, the
-feature reports an error rather than taking another region. Profiles picked by index or by point
-(`[{"point": [x, y]}]`) are stored the same way when the feature is made.
+when a parameter moves the geometry. Islands inside the region are its holes.
+
+In a command, the curve IDs must identify one profile. During a rebuild, SolidCraft can
+use two or more pieces of a saved profile. If two profiles have the same curve IDs, SolidCraft
+can save the selected point (`[{"point": [x, y]}]`) or the sides of the curves.
+
+If a projected curve divides a drawn profile, `solid.extrude` can select two or more regions
+for one point or index. If a projected loop is the boundary of a hole, the outer selection
+does not include the region in the hole. To select only the region that the point or index
+identifies, use `"exact_regions": true`. SolidCraft rejects the selection if it cannot resolve
+the boundary of that region.
 
 ## Measurement units
 

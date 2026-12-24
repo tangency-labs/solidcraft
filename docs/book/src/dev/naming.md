@@ -148,15 +148,15 @@ best match and warns, instead of failing and taking its body and everything afte
 If the search cannot resolve a spline of the saved loop, `fallback_loop` stops before step 2.
 If you replace one spline, the other spline can still identify the unresolved pair.
 SolidCraft rejects the selection if `unresolved_boundary` is `true` for a selected profile
-or a piece from step 1. For `All` and `DrawnMaterial`, SolidCraft rejects the selection
-if `unresolved_curves` is not empty. If the drawn curves give no profile, the search
-also includes projected curves.
+or a piece from step 1. For `All`, `DrawnMaterial`, and `DrawnMaterialFilled`, SolidCraft
+rejects the selection if `unresolved_curves` is not empty. If the drawn curves give no
+profile, the search also includes projected curves.
 
 A line, arc or circle listed twice (the pieces a circle was cut into when the pick was saved) is
 one curve to a pick, so a line that ends on a circle and gives it more arcs changes nothing; the
 outputs of an analytic offset take step 1 only, never step 2 (#9368). Loops of free-form offset
 curves, loops with a free curve and an analytic offset's output, and graph-span multisets of free
-curves keep their exact meaning. The one exception is a multiset whose other spans all still match
+curves keep their exact meaning. One exception is a multiset whose other spans all still match
 one profile exactly and that lost only free curves it named once, which are still drawn (not
 offset outputs) with an end on that profile's loop: a hairline spline piece the profile search no
 longer puts in the loop (#25597). It falls back to that profile, with a note. A pick of a region
@@ -167,8 +167,14 @@ flattened into keeps the pick, and the pick falls back as a loop of lines, arcs 
 each make one stretch of its loop, three curves or more, is still found after such a change: by
 the order of those curves round the loop, when exactly one profile has that order (also a loop
 with an offset's output, which only older versions saved span by span). The region
-across a free curve, bounded by the same curves the other way round, never stands for it. Any
-other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
+across a free curve, bounded by the same curves the other way round, never stands for it.
+
+During a rebuild, `rebuilt_spans` can also find a profile that a spline crossing divides.
+The saved span counts must identify one loop before the extra cuts at paired splines.
+SolidCraft uses the connected pieces in that loop. Together, they must have the same
+holes as the loop before the cuts.
+
+Any other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
 after such a change it is an error until the profile is picked again. Commands still check a pick with the exact rule, so a curve list that names no profile is
 refused when given.
 A sketch on such an extrude's cap falls back the same way: its certificate names the loop, and

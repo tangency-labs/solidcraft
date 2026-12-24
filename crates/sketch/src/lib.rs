@@ -235,6 +235,7 @@ pub use profiles::find_profiles;
 pub use profiles::find_profiles_checked;
 pub use profiles::profile_at_point;
 pub use profiles::profile_by_curves;
+pub use profiles::source_profiles;
 pub use profiles::text_counters;
 pub use profiles::without_text_counters;
 pub use profiles::{ENDPOINT_JOIN_TOL, TANGENT_ANGLE_TOL};

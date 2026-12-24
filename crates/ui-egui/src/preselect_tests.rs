@@ -8376,6 +8376,65 @@ fn two_rectangles() -> [(&'static str, serde_json::Value); 2] {
     [("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})), ("sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 10]}))]
 }
 
+pub(super) fn draw_disc_beside_unresolved_splines(h: &mut crate::scenario::Harness) {
+    for x in [7.0000001, 7.] {
+        h.app.run("sketch.spline.control_point", json!({"points":[[0,0],[x,5],[14,0],[20,0]]})).unwrap();
+    }
+    h.app.run("sketch.line", json!({"points":[[20,0],[10,30],[0,0]]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[30,15],"radius":1})).unwrap();
+}
+
+#[test]
+fn extrude_does_not_take_a_surviving_disc_for_a_whole_sketch_with_an_unresolved_spline_pair() {
+    let mut h = crate::scenario::Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap()["sketch"].as_u64().unwrap();
+    draw_disc_beside_unresolved_splines(&mut h);
+    h.app.run("sketch.finish", json!({})).unwrap();
+    for preselected in [true, false] {
+        h.app.session.selection = if preselected { vec![Sel::Feature { id: sketch }] } else { Vec::new() };
+        let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.extrude").unwrap();
+        if !preselected {
+            assert!(d.inputs[0].items.is_empty());
+            assert!(d.pick_sketch(&h.app.session, sketch));
+        }
+        assert!(d.inputs[0].items.is_empty());
+        assert!(d.error.as_deref().is_some_and(|e| e.contains("unresolved spline boundary in S")), "{:?}", d.error);
+        let disc = Sel::Profile { sketch, index: 0 };
+        d.pick(&h.app.session, disc.clone());
+        assert_eq!(d.inputs[0].items, [disc]);
+    }
+}
+
+#[test]
+fn extrude_selects_the_thin_ring_of_a_sketch_made_only_of_projections() {
+    let mut h = crate::scenario::Harness::new();
+    let app = &mut h.app;
+    app.run("sketch.create", json!({"plane":"XY","name":"R"})).unwrap();
+    // Two semicircles per loop. An interior probe of the outer loop can land in the hole.
+    for r in [0.149, -0.149, 0.15, -0.15] {
+        app.run("sketch.arc.three_point", json!({"start":[0,r],"through":[r,0],"end":[0,-r]})).unwrap();
+    }
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let refs = ["a1", "a2", "a3", "a4"].map(|curve| json!({"sketch":"R","curve":curve}));
+    app.run("sketch.project", json!({"refs":refs,"construction":false})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+
+    let state = app.session.world_state().unwrap();
+    let profiles = &state.sketch(sketch).unwrap().profiles;
+    assert_eq!(profiles.len(), 2);
+    let index = profiles.iter().position(|p| p.hole_curves.len() == 1).unwrap();
+    for preselected in [true, false] {
+        app.session.selection = if preselected { vec![Sel::Feature { id: sketch }] } else { Vec::new() };
+        let mut d = crate::dialogs::Dialog::for_command(app, "solid.extrude").unwrap();
+        if !preselected {
+            assert!(d.pick_sketch(&app.session, sketch));
+        }
+        assert_eq!(d.error, None);
+        assert_eq!(d.inputs[0].items, [Sel::Profile { sketch, index }]);
+    }
+}
+
 #[test]
 fn extrude_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_starts() {
     let (items, first) = first_input_after_selecting_a_sketch_in_the_browser("solid.extrude", &two_rectangles());

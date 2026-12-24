@@ -420,6 +420,68 @@ fn profile_invert_retains_the_resolved_sketch_after_clearing_all() {
 }
 
 #[test]
+fn changing_only_the_depth_keeps_a_recovered_boundary_in_a_mixed_pick() {
+    use solidcraft_engine::doc::{Document, ProfileSel};
+
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap()["sketch"].as_u64().unwrap();
+    for points in [[[0., 0.], [0.24, 0.48], [0.9, 0.02], [2., 0.]], [[2., 0.], [0.9, 0.018], [0.18, 0.36], [0., 0.]]] {
+        h.app.run("sketch.spline.control_point", json!({"points":points})).unwrap();
+    }
+    h.app.run("sketch.line", json!({"points":[[2,0],[1,3],[0,0]]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[4,0.7],"radius":0.1})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let params = json!({
+        "sketch":"S", "distance":"2 mm", "operation":"new", "name":"Depth",
+        "profiles":[{"point":[1,0.7]},{"curves":["c1"]}]
+    });
+    h.app.run("solid.extrude", params).unwrap();
+    let feature = h.app.session.doc.find_feature("Depth").unwrap();
+    let FeatureKind::Extrude { profiles, .. } = &feature.kind else { panic!("extrude") };
+    let saved = profiles.clone();
+    assert!(matches!(&saved, ProfileSel::Mixed { picks } if matches!(picks.first(), Some(ProfileSel::WholeBoundaries { .. }))));
+
+    // The closing line now cuts the first spline near its end. Only the
+    // first pick needs recovery. The circle still resolves by its curve ID.
+    h.app.run("sketch.edit", json!({"sketch":"S"})).unwrap();
+    h.app.run("sketch.move_point", json!({"point":"l1.end","to":[1,1.8]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sketch).unwrap();
+    assert!(solidcraft_engine::doc::profile_selection_indices(ss, &saved).is_err());
+    let (indices, notes) = solidcraft_engine::doc::profile_selection_indices_lenient(ss, &saved).unwrap();
+    assert_eq!(indices.len(), 2);
+    assert!(!notes.is_empty());
+
+    open(&mut h);
+    // Picking the same circle again leaves the order intact but requests a new capture.
+    let mut explicit = h.app.dialog.clone().unwrap();
+    assert_eq!(explicit.inputs[0].items.len(), 2);
+    let circle = explicit.inputs[0].items[1].clone();
+    explicit.active = 0;
+    explicit.pick(&h.app.session, circle.clone());
+    explicit.pick(&h.app.session, circle);
+    assert_eq!(explicit.inputs[0].items, h.app.dialog.as_ref().unwrap().inputs[0].items);
+    assert!(crate::dialogs::apply_commands(&h.app, &explicit).unwrap()[0].1["params"]["profiles"].is_array());
+
+    let d = h.app.dialog.as_mut().unwrap();
+    let crate::dialogs::Kind::Extrude { distance, .. } = &mut d.kind else { panic!("extrude") };
+    *distance = "3 mm".into();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let mut reopened = solidcraft_engine::Session::new(Document::from_json(&h.app.session.doc.to_json()).unwrap());
+    let feature = reopened.doc.find_feature("Depth").unwrap();
+    let FeatureKind::Extrude { profiles, extent, .. } = &feature.kind else { panic!("extrude") };
+    assert_eq!(extent.distance.as_str(), "3 mm");
+    assert_eq!(profiles, &saved);
+    let id = feature.id;
+    assert!(reopened.model.result(id).unwrap().error.is_none());
+    reopened.doc_mut().sketch_mut(sketch).unwrap().add_circle(cad_values::Vec2::new(1., 0.7), 0.05, None, None).unwrap();
+    reopened.refresh();
+    assert!(reopened.model.result(id).unwrap().error.as_deref().is_some_and(|e| e.contains("complete source profile")));
+}
+
+#[test]
 fn unchanged_all_profiles_includes_profiles_added_after_edit() {
     let mut h = make(json!({}));
     open(&mut h);

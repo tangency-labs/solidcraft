@@ -20,6 +20,61 @@ fn repeated_profile_fixture() -> (Harness, u64, u64) {
     (h, sketch, path)
 }
 
+#[test]
+fn profile_refill_of_a_drawn_hole_excludes_both_pieces_above_a_projected_spline() {
+    let mut h = Harness::new();
+    let app = &mut h.app;
+    app.run("sketch.create", json!({"plane":"XY","name":"R"})).unwrap();
+    app.run("sketch.line", json!({"points":[[-1,0.001],[3.5,0.001]]})).unwrap();
+    app.run("sketch.spline.control_point", json!({"points":[[0,0],[1,-0.0025],[2,0],[3,0]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0":[-4,-4],"p1":[4,4]})).unwrap();
+    app.run("sketch.spline.control_point", json!({"points":[[0,0],[1,0.0025],[2,0],[3,0]]})).unwrap();
+    app.run("sketch.line", json!({"points":[[0,0],[3,0]]})).unwrap();
+    let refs = ["l1", "s1"].map(|curve| json!({"sketch":"R","curve":curve}));
+    app.run("sketch.project", json!({"refs":refs,"construction":false})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let state = app.session.world_state().unwrap();
+    let ss = &state.sketches[1];
+    let selected = drawn_profiles(ss).unwrap();
+    assert_eq!(selected, profile_indices(ss, &ProfileSel::DrawnMaterial));
+    let area = selected.iter().map(|&i| ss.profiles[i].area).sum::<f64>();
+    assert!((area - (64. - 0.001875)).abs() < 1e-10, "{area}");
+}
+
+#[test]
+fn profile_refill_of_a_saved_spline_corner_keeps_the_rebuilt_region() {
+    let mut h = Harness::new();
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spline-corner-0.69.0.sc");
+    let bytes = std::fs::read(path).unwrap();
+    let (session, _) =
+        solidcraft_engine::Session::opened_container_at(&bytes, path, solidcraft_engine::kernel::Validation::default(), false).unwrap();
+    let solidcraft_engine::doc::FeatureKind::Extrude { profiles, .. } = &session.doc.features.last().unwrap().kind else { panic!("an extrude") };
+    let state = session.world_state().unwrap();
+    let ss = &state.sketches[0];
+    let point = cad_values::Vec2::new(1.0646233091702546, 0.728226890271929);
+    let expected = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, point).unwrap();
+    assert_eq!(profile_indices(ss, profiles), vec![expected]);
+    let saved = profiles.clone();
+    let feature = session.doc.features.last().unwrap().id;
+    h.app.session = session;
+    let mut d = for_feature(&h.app, feature, None).unwrap();
+    let mut commands = apply_commands(&h.app, &d).unwrap();
+    let (command, params) = &mut commands[0];
+    assert_eq!(params["params"]["profiles"], serde_json::to_value(&saved).unwrap());
+    params["params"]["distance"] = json!(3);
+    h.app.run(command, params.clone()).unwrap();
+    let solidcraft_engine::doc::FeatureKind::Extrude { profiles, .. } = &h.app.session.doc.feature(feature).unwrap().kind else {
+        panic!("an extrude")
+    };
+    assert_eq!(profiles, &saved);
+    // A deliberate new pick uses the current region.
+    d.profile_selection_changed = true;
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["params"]["profiles"], json!([expected]));
+}
+
 /// Twins picked by their numbers are saved by the sides of their curves (#22548). After a change
 /// of the sketch's regions the dialog refills with the regions the feature builds, not none: two
 /// circles of radius `r` and a fixed line through both centres, the halves of the lens and of

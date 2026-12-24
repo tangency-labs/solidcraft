@@ -109,6 +109,30 @@ impl Profile {
         Some((self.complete_outer.clone()?, self.complete_holes.clone()?))
     }
 
+    /// The hole identities of a saved boundary. A spline can consist
+    /// entirely of chords in the original graph.
+    pub fn source_holes(&self) -> Option<&[Vec<String>]> {
+        if self.unresolved_boundary || !self.outer_alternates.iter().all(Vec::is_empty) {
+            return None;
+        }
+        self.complete_holes.as_deref()
+    }
+
+    /// Is the outer loop in a component with paired splines? A projection
+    /// can leave a piece bounded entirely by lines in that component.
+    pub fn has_exact_outer(&self) -> bool {
+        self.exact_loops.first() == Some(&0)
+    }
+
+    /// The current region must have a resolved spline on the outer loop.
+    /// The cut outer loop need not be a whole source.
+    pub fn spline_boundary_holes(&self) -> Option<&[Vec<String>]> {
+        if !self.has_exact_outer() || !self.region.outer.segs.iter().any(|s| matches!(s, Seg2::Cubic { .. })) {
+            return None;
+        }
+        self.source_holes()
+    }
+
     /// The whole source curves of the outer loop alone, certified as in
     /// [`Self::whole_curve_boundaries`], whether or not the holes are whole.
     pub fn whole_outer_curves(&self) -> Option<&[String]> {
@@ -123,17 +147,21 @@ impl Profile {
     /// A point clearly outside the outer loop's box ([`hull_box`]) is answered without
     /// sampling anything, so the profiles away from the cursor cost a box test.
     pub fn contains(&self, p: Vec2) -> bool {
-        if self.unresolved_boundary || self.hull.get_or_init(|| hull_box(&self.region.outer)).is_some_and(|b| clearly_excludes(&b, p)) {
-            return false;
-        }
-        if self.exact_loops.is_empty() {
-            return self.outline.get_or_init(|| RegionOutline::new(&self.region)).contains(p);
-        }
-        self.region.loops().enumerate().all(|(i, lp)| self.loop_holds(i, lp, p) == Some(i == 0))
+        !self.unresolved_boundary && self.encloses(p, false)
     }
 
-    fn loop_holds(&self, i: usize, lp: &Loop2, p: Vec2) -> Option<bool> {
-        if self.exact_loops.binary_search(&i).is_ok() {
+    fn encloses(&self, p: Vec2, all_curves: bool) -> bool {
+        if self.hull.get_or_init(|| hull_box(&self.region.outer)).is_some_and(|b| clearly_excludes(&b, p)) {
+            return false;
+        }
+        if !all_curves && self.exact_loops.is_empty() {
+            return self.outline.get_or_init(|| RegionOutline::new(&self.region)).contains(p);
+        }
+        self.region.loops().enumerate().all(|(i, lp)| self.loop_holds(i, lp, p, all_curves) == Some(i == 0))
+    }
+
+    fn loop_holds(&self, i: usize, lp: &Loop2, p: Vec2, all_curves: bool) -> Option<bool> {
+        if all_curves || self.exact_loops.binary_search(&i).is_ok() {
             solidcraft_kernel::affine::loop_holds(lp, p)
         } else {
             self.outline.get_or_init(|| RegionOutline::new(&self.region)).loops.get(i).map(|lp| RegionOutline::holds(lp, p))
@@ -142,7 +170,18 @@ impl Profile {
 
     /// Does a hole contain the point? Use the same boundaries as [`Self::contains`].
     pub fn hole_contains(&self, p: Vec2) -> bool {
-        self.region.holes.iter().enumerate().any(|(i, hole)| self.loop_holds(i + 1, hole, p) == Some(true))
+        self.region.holes.iter().enumerate().any(|(i, hole)| self.loop_holds(i + 1, hole, p, false) == Some(true))
+    }
+
+    /// Test which drawn region owns this piece after a projection split it.
+    /// When one spline of a pair is projected, the drawn region alone would
+    /// test the other spline by its chords. Test both regions on their curves.
+    /// Include unresolved pieces so selection can reject an incomplete group.
+    pub fn drawn_region_test(&self) -> Option<impl Fn(&Profile) -> bool> {
+        let exact = !self.exact_loops.is_empty();
+        let probe =
+            if exact { cad_geom::profile::interior_point_with(&self.region, |p| self.encloses(p, true))? } else { self.region.interior_point() };
+        Some(move |owner: &Profile| owner.encloses(probe, exact))
     }
 
     /// Find a point for nesting and matching regions. For paired splines
@@ -152,6 +191,15 @@ impl Profile {
             return Some(self.region.interior_point());
         }
         cad_geom::profile::interior_point_with(&self.region, |p| self.contains(p))
+    }
+
+    /// A projected edge can divide the drawn profile. An edge that also
+    /// lies on a drawn curve stays in the graph when the projection is removed.
+    /// Hole loops store only their primary ids, so keep them as candidates.
+    pub fn has_projected_edge(&self, projected: &std::collections::BTreeSet<&str>) -> bool {
+        self.outer_curves.iter().enumerate().any(|(i, id)| {
+            projected.contains(id.as_str()) && self.outer_alternates.get(i).into_iter().flatten().all(|other| projected.contains(other.as_str()))
+        }) || self.hole_curves.iter().flatten().any(|id| projected.contains(id.as_str()))
     }
 
     /// All curve ids bounding the profile.
@@ -529,20 +577,14 @@ impl Run {
             Run::Exact { seg, t0, t1, plain, chords, .. } => {
                 let head = plain.first().filter(|_| chords.0).copied();
                 let tail = plain.last().filter(|_| chords.1).copied();
-                let mut part = exact_part(seg, t0, t1);
-                // Two lenses touch at one graph vertex. Splitting each cubic independently
-                // rounds that vertex differently and can leave the cut open. Keep the shared
-                // point only where the exact segment agrees with it to the refinement residual.
-                if let Seg2::Cubic { p0, p3, .. } = &mut part {
-                    for (end, node) in [(p0, plain.first().map(Seg2::start)), (p3, plain.last().map(Seg2::end))] {
-                        if let Some(p) = node
-                            && end.dist(p) < CROSSING_RESIDUAL
-                            && cubic_nodes.contains(p)
-                        {
-                            *end = p;
-                        }
-                    }
-                }
+                // Use the same graph vertex on both sides of a crossing.
+                let node = |p: &Vec2| cubic_nodes.contains(*p);
+                let part = cad_geom::profile::snap_cubic_ends(
+                    exact_part(seg, t0, t1),
+                    plain.first().map(Seg2::start).filter(node),
+                    plain.last().map(Seg2::end).filter(node),
+                    CROSSING_RESIDUAL,
+                );
                 head.into_iter().chain([part]).chain(tail).collect()
             }
         }
@@ -2396,10 +2438,10 @@ fn paired_cubics(
 fn paired_boundary_cuts(
     sk: &Sketch,
     curves: &[usize],
-    paired: &HashSet<usize>,
+    paired: &mut HashSet<usize>,
     pairs: &mut std::collections::HashMap<(usize, usize), CubicCrossings>,
     cubics: &std::collections::HashMap<usize, Seg2>,
-    failed: &HashSet<usize>,
+    failed: &mut HashSet<usize>,
     crossed: &mut std::collections::HashMap<usize, Vec<Vec2>>,
 ) -> Option<std::collections::HashMap<usize, Vec<Vec2>>> {
     use solidcraft_kernel::curves::{crossings, seg_curve};
@@ -2438,7 +2480,13 @@ fn paired_boundary_cuts(
     let mut candidates = ISLAND_PAIR_BUDGET;
     let mut remaining = MAX_EDGES;
     let mut subdivisions = MAX_EDGES;
-    for &ci in curves.iter().filter(|i| paired.contains(i) || failed.contains(i)) {
+    // A third cubic can acquire a partner during this pass. Its own
+    // crossings with other boundaries then need the same exact search.
+    let mut pending: std::collections::VecDeque<_> = curves.iter().copied().filter(|i| paired.contains(i) || failed.contains(i)).collect();
+    let mut checked = HashSet::new();
+    let mut unresolved = HashSet::new();
+    while let Some(ci) = pending.pop_front() {
+        checked.insert(ci);
         let seg = *cubics.get(&ci)?;
         let reach = hull(&seg)?;
         near.clear();
@@ -2456,7 +2504,7 @@ fn paired_boundary_cuts(
             // A second pair can cross this one between samples. Test
             // each combination once. An unresolved curve is never
             // in the boundary tree, so only this order can find it.
-            if paired.contains(&i) && (i == ci || pairs.contains_key(&pair_key(ci, i)) || (ci > i && !failed.contains(&ci))) {
+            if paired.contains(&i) && (pairs.contains_key(&pair_key(ci, i)) || (checked.contains(&i) && !failed.contains(&ci))) {
                 continue;
             }
             if (paired.contains(&i) || matches!(other, Seg2::Line { .. })) && !cubic_crossing_candidate(&seg, &other, MERGE_TOL) {
@@ -2478,9 +2526,18 @@ fn paired_boundary_cuts(
             // A straight span can be an analytic line. It needs its cuts in `points`.
             if !failed.contains(&ci) && cubics.contains_key(&i) && !cubic_on_chord(&seg) && !cubic_on_chord(&other) {
                 let (first, second) = if ci < i { (&seg, &other) } else { (&other, &seg) };
-                if let Ok(Some(pair)) = cubic_crossings(first, second, MERGE_TOL, None, &mut subdivisions) {
-                    points.retain(|p| !pair.points.iter().any(|q| q.dist(*p) <= ON_CARRIER_TOL));
-                    pairs.insert(pair_key(ci, i), pair);
+                if *first != *second && *first != second.reversed() {
+                    match cubic_crossings(first, second, MERGE_TOL, None, &mut subdivisions) {
+                        Ok(Some(pair)) => {
+                            points.retain(|p| !pair.points.iter().any(|q| q.dist(*p) <= ON_CARRIER_TOL));
+                            pairs.insert(pair_key(ci, i), pair);
+                            if paired.insert(i) {
+                                pending.push_back(i);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => unresolved.extend([ci, i]),
+                    }
                 }
             }
             if failed.contains(&ci) {
@@ -2494,10 +2551,36 @@ fn paired_boundary_cuts(
             }
         }
     }
+    failed.extend(unresolved);
     Some(cuts)
 }
 
+/// Check the identity of a saved boundary before the extra cuts at paired
+/// splines. Use all the drawn curves, including possible dividers and holes.
+/// This graph is only for matching source curves. Never cache or build it.
+pub fn source_profiles(sk: &Sketch) -> Option<Vec<Profile>> {
+    let groups = islands(sk, &searched_curves(sk));
+    let mut found = Vec::new();
+    for group in groups {
+        let island = trace_island(sk, &group, MAX_EDGES, &[]);
+        if island.incomplete {
+            return None;
+        }
+        found.push(Arc::new(island));
+    }
+    let mut profiles = assemble(sk, &found);
+    // Compare points on the curves themselves, even for the old graph.
+    for profile in &mut profiles {
+        profile.exact_loops = (0..=profile.region.holes.len()).collect();
+    }
+    Some(profiles)
+}
+
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
+    trace_island(sk, curves, max_edges, curves)
+}
+
+fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidates: &[usize]) -> Island {
     let tol = MERGE_TOL * 10.0;
     let mut incomplete = false;
     let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
@@ -2512,21 +2595,20 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     // Many pairs can fail on the same curve. Store each curve only once.
     let mut unresolved = HashSet::new();
     let mut cubics = std::collections::HashMap::new();
-    let mut pairs = paired_cubics(sk, curves, &mut unresolved, &mut straight, &mut cubics);
-    // Only the original tangent pairs need the boundary search. It adds the order
-    // of other cubics to `pairs` without changing which boundaries must be checked.
+    let mut pairs = paired_cubics(sk, spline_candidates, &mut unresolved, &mut straight, &mut cubics);
     let mut paired_curves: HashSet<_> = pairs.keys().flat_map(|&(i, j)| [i, j]).collect();
     let mut crossed = std::collections::HashMap::new();
-    let boundary_cuts = paired_boundary_cuts(sk, curves, &paired_curves, &mut pairs, &cubics, &unresolved, &mut crossed).unwrap_or_else(|| {
-        // Keep the ordinary graph and its profile order. Partial cuts
-        // cannot establish which boundaries the splines crossed.
-        pairs.clear();
-        crossed.clear();
-        paired_curves.clear();
-        straight.fill(false);
-        unresolved.extend(curves.iter().copied());
-        std::collections::HashMap::new()
-    });
+    let boundary_cuts =
+        paired_boundary_cuts(sk, curves, &mut paired_curves, &mut pairs, &cubics, &mut unresolved, &mut crossed).unwrap_or_else(|| {
+            // Keep the ordinary graph and its profile order. Partial cuts
+            // cannot establish which boundaries the splines crossed.
+            pairs.clear();
+            crossed.clear();
+            paired_curves.clear();
+            straight.fill(false);
+            unresolved.extend(curves.iter().copied());
+            std::collections::HashMap::new()
+        });
     let paired = |i: usize, j: usize| !pairs.is_empty() && pairs.contains_key(&pair_key(i, j));
     for &ci in curves {
         if conic_lies_on_its_chord(sk, ci, MERGE_TOL)
@@ -2558,6 +2640,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         .flatten()
         .filter(|p| p.is_finite())
         .collect();
+    let mut double_points = Vec::new();
     let mut crossings: Vec<_> = pairs.values().flat_map(|pair| pair.points.iter().copied()).collect();
     // A curve through a shared end must not change the tangent order there.
     if !boundary_cuts.is_empty() {
@@ -2569,8 +2652,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     // tolerance. Keep the two hits separate down to the intersection tolerance.
     let cubic_nodes = CurveEndIndex::new(&crossings, ON_CARRIER_TOL);
     let has_crossings = |ci: usize| paired_curves.contains(&ci) || boundary_cuts.get(&ci).is_some_and(|cuts| !cuts.is_empty());
-    let keep_piece =
-        |a: Vec2, b: Vec2, length: f64| length > MERGE_TOL || (length > ON_CARRIER_TOL && cubic_nodes.contains(a) && cubic_nodes.contains(b));
+    let keep_piece = |a: Vec2, b: Vec2, length: f64| {
+        length.is_finite() && !cad_geom::profile::same_cut(length, MERGE_TOL, ON_CARRIER_TOL, || cubic_nodes.contains(a) && cubic_nodes.contains(b))
+    };
     curve_ends.extend(&crossings);
     let paired_boundary = |i: usize, j: usize| i != j && paired_curves.contains(&i) && boundary_cuts.contains_key(&j);
     curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -2612,7 +2696,16 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             // Free-form curves take part as polylines of their exact segments; loops that use
             // a whole segment get the exact one back.
             _ => match cubics.get(&ci).map(|s| vec![*s]).or_else(|| sk.exact_segs(ci)) {
-                Some(ex) => {
+                Some(mut ex) => {
+                    // A boundary can cross itself on its way through a paired
+                    // component. One nearest parameter cannot name both visits.
+                    if !pairs.is_empty()
+                        && let [seg] = ex.as_slice()
+                        && let Some(parts) = cad_geom::profile::split_cubic_loop(seg, CROSSING_RESIDUAL)
+                    {
+                        double_points.push(parts[0].end());
+                        ex = parts.to_vec();
+                    }
                     let mut spans = Vec::with_capacity(ex.len());
                     // Insert the hits into the existing chords on both curves.
                     // Resampling between two close hits can split the edge into
@@ -2704,7 +2797,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             Shape::Round { .. } => {}
         }
     }
-    let mut curve_ends: Vec<Vec2> = Vec::new();
+    // A genuine self-crossing also bounds a region, even if a short
+    // loop there is thinner than a sampling sliver.
+    let mut curve_ends = double_points;
     for pts in by_curve.values() {
         for (i, p) in pts.iter().enumerate() {
             // A chord joint's match is the neighbouring endpoint, so test those first: the scan
@@ -2973,10 +3068,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 if let Some(v) = grid.get(&(cx + dx, cy + dy))
                     && let Some(i) = v.iter().copied().find(|i| {
                         nodes.get(*i).is_some_and(|q| {
-                            let gap = q.dist(p);
-                            gap <= tol
+                            cad_geom::profile::same_cut(q.dist(p), tol, ON_CARRIER_TOL, || cubic_nodes.contains(p) && cubic_nodes.contains(*q))
                                 && (*q == p || sources.get(*i).is_none_or(|&other| !paired(ci, other)))
-                                && (gap <= ON_CARRIER_TOL || !cubic_nodes.contains(p) || !cubic_nodes.contains(*q))
                         })
                     })
                 {
@@ -3027,7 +3120,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         let same = |a: (f64, Cut), b: (f64, Cut), gap: f64| {
             let both_weak = a.1 == Cut::Weak && b.1 == Cut::Weak;
             if a.1 == Cut::Spline && b.1 == Cut::Spline {
-                gap * scale <= ON_CARRIER_TOL
+                cad_geom::profile::cut_distance(gap, scale) <= ON_CARRIER_TOL
             } else if a.1 >= Cut::Apart || b.1 >= Cut::Apart || both_weak {
                 gap <= at_point
             } else {
@@ -3134,7 +3227,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 for (piece, w) in bounds.windows(2).enumerate() {
                     let (t0, t1) = (w[0], w[1]);
                     let seg = Seg2::Arc { center: c, radius: r, start: start + t0, sweep: t1 - t0 };
-                    if !keep_piece(seg.start(), seg.end(), (t1 - t0) * r) {
+                    if !keep_piece(seg.start(), seg.end(), seg.length()) {
                         continue;
                     }
                     let first = !full && piece == 0;
@@ -3402,7 +3495,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 }
                 continue;
             }
-            let keep = without_lobes_of_no_area(&segs, &edge_nodes, |q| curve_end_index.contains(q));
+            // The first chords of two splines can coincide up to their
+            // crossing. Measure the lobe on the arcs before discarding it
+            // and its twin. A proven crossing can close even a thin lens.
+            let arcs = (!pairs.is_empty()).then(|| {
+                hs.iter()
+                    .zip(&segs)
+                    .map(|(&h, &s)| if edges.get(h / 2).is_some_and(|e| paired_curves.contains(&e.curve)) { course(h).unwrap_or(s) } else { s })
+                    .collect::<Vec<_>>()
+            });
+            let keep =
+                without_lobes_of_no_area(arcs.as_deref().unwrap_or(&segs), &edge_nodes, |q| curve_end_index.contains(q) || cubic_nodes.contains(q));
             // The lobe traced from its other side is a loop of its own: no region either (below).
             lobe_twins.extend(hs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(h, _)| h ^ 1));
             if keep.iter().any(|k| !k) {
@@ -3669,7 +3772,13 @@ fn without_lobes_of_no_area(segs: &[Seg2], edge_nodes: &[(usize, usize)], at_end
             let lobe: Vec<Seg2> = idx.iter().filter_map(|&k| segs.get(k).copied()).collect();
             let area = area_about_start(&lobe);
             let perimeter: f64 = lobe.iter().map(Seg2::length).sum();
-            let thin = wide_loop && 2.0 * area.abs() < LOBE_WIDTH * perimeter && !segs.get(i).is_some_and(|s| at_end(s.start()));
+            let at_corner = segs.get(i).is_some_and(|s| at_end(s.start()));
+            // Only paired splines supply cubic arcs to this walk. As for
+            // the opposite face, keep a nonzero lens even below 1e-9 mm².
+            if at_corner && area != 0. && lobe.iter().all(|s| matches!(s, Seg2::Cubic { .. })) {
+                return None;
+            }
+            let thin = wide_loop && 2.0 * area.abs() < LOBE_WIDTH * perimeter && !at_corner;
             (idx.len() < n && (area.abs() <= 1e-9 || thin)).then_some(idx)
         });
         match lobe {
@@ -3736,20 +3845,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64, keep_spans: bool) -> Ve
     if keep_spans {
         // Saved picks can count the pieces of each spline to distinguish
         // two faces with the same curves. Split only the chords with a cut.
-        let n = poly.len().saturating_sub(1);
-        let mut out = Vec::with_capacity(poly.len() + on.len());
-        let mut cuts = on.into_iter().peekable();
-        for (i, p) in poly.into_iter().enumerate() {
-            while let Some((_, q)) = cuts.next_if(|(t, _)| t * n as f64 <= i as f64) {
-                out.push(q);
-            }
-            // A sample between two close hits can split their edge into
-            // two pieces below the merge tolerance. Only the sample can go.
-            if i == 0 || i == n || (out.last().is_none_or(|last| last.dist(p) > tol) && cuts.peek().is_none_or(|(_, q)| q.dist(p) > tol)) {
-                out.push(p);
-            }
-        }
-        return out;
+        return cad_geom::profile::insert_crossings(poly, on, tol);
     }
     // Split the segment at each end in turn and sample the pieces; the end itself joins them,
     // so the curve ending there meets the polyline at exactly its end point.
@@ -5392,6 +5488,22 @@ mod tests {
         for (area, expected) in areas.into_iter().zip([5. / 36., 41. / 288., 9. / 32., 175. / 288.]) {
             assert!((area - expected).abs() < 1e-12, "{area}");
         }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_unresolved_third_cubic_does_not_hide_an_independent_disc() {
+        let mut sk = Sketch::new();
+        // The first two share the end tangent. The third is closer than
+        // MERGE_TOL to the first, but neither end tangent matches.
+        for (a, b) in [(0.125, 0.125), (-0.125, 0.125), (0.1250008, 0.1250008)] {
+            cubic(&mut sk, [(0., 0.), (0.25, a), (0.5, b), (0.75, 0.)]);
+        }
+        sk.add_circle(Vec2::new(4., 0.), 1., None, None).unwrap();
+        let result = find_profiles_checked(&sk);
+        assert!(result.unresolved_curves.contains(&sk.curves[2].id));
+        assert!(profile_at_point(&result.profiles, Vec2::new(0.375, 0.05)).is_none());
+        assert!(profile_at_point(&result.profiles, Vec2::new(4., 0.)).is_some());
     }
 
     #[cfg(feature = "solidcore")]

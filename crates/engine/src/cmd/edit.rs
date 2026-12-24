@@ -6128,6 +6128,32 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     trial.refresh();
     // The model the edited feature drills into: where a hole's entry is found again below.
     let model_before = trial.model.state();
+    // The editor can send the original selection back after a spline cut.
+    // The constructor takes the exact regions. A solid Extrude already handles
+    // a single whole-boundary selection, but cannot take a stored mixed list.
+    let original = match (cid, &old.kind) {
+        ("solid.revolve", FeatureKind::Revolve { sketch, profiles, .. }) => Some((sketch, profiles)),
+        ("solid.extrude", FeatureKind::Extrude { sketch, profiles: profiles @ solidcraft_doc::ProfileSel::Mixed { .. }, thin: None, .. })
+            if !bool_(&params, "thin").unwrap_or(false) && params.get("faces").is_none() =>
+        {
+            Some((sketch, profiles))
+        }
+        _ => None,
+    };
+    let recovered_profiles = if let Some((sketch, profiles)) = original
+        && params.get("face").is_none()
+        && params.get("sketch").and_then(Value::as_u64) == Some(sketch.0)
+        && super::features::exact_regions(&params)
+        && let Some(sent) = params.get("profiles").filter(|p| p.is_object())
+        && *sent == serde_json::to_value(profiles).map_err(|e| EngineError::Other(e.to_string()))?
+        && let Some(ss) = model_before.sketch(sketch.0)
+        && let Ok((indices, true)) = solidcraft_doc::profile_selection_for_edit(ss, profiles)
+    {
+        params["profiles"] = json!(indices);
+        Some((*sketch, profiles))
+    } else {
+        None
+    };
     // An Edge Flange's window sends back the points its edges were picked at. A change before
     // the flange may have moved those edges (a sketch dimension): the rebuild finds them by their
     // names, and so does an edit that sends the same points (#31498). A point the edit moved is
@@ -6195,6 +6221,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    if let Some((before, saved)) = recovered_profiles
+        && let FeatureKind::Revolve { sketch, profiles, .. } | FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &mut new.kind
+        && *sketch == before
+    {
+        *profiles = saved.clone();
+    }
     if let Some(kept) = &kept_vectors {
         keep_saved_values(&old.kind, &mut new.kind, kept).map_err(|why| bad(cmd, why))?;
     }

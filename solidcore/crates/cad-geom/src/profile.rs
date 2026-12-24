@@ -20,6 +20,115 @@ pub fn clockwise_turn(back: f64, outgoing: &Seg2) -> f64 {
     (back - outgoing.start_tangent().angle()).rem_euclid(TAU)
 }
 
+/// Snap only the endpoints of a trimmed cubic to shared crossings.
+/// Keep the original controls if the intersection residual is too large.
+pub fn snap_cubic_ends(
+    mut segment: Seg2,
+    start: Option<Vec2>,
+    end: Option<Vec2>,
+    residual: f64,
+) -> Seg2 {
+    if let Seg2::Cubic { p0, p3, .. } = segment {
+        for (original, node, first) in [(p0, start, true), (p3, end, false)] {
+            if let Some(p) = node
+                && original.dist(p) < residual
+            {
+                segment = crate::sketch::seg_with_end_at(&segment, p, first);
+            }
+        }
+    }
+    segment
+}
+
+/// Merge ordered interior crossings with samples at equal parameter intervals.
+/// A sample close to a crossing gives way to it, never the other way round.
+/// The first and last samples are the original endpoints.
+pub fn insert_crossings(samples: Vec<Vec2>, cuts: Vec<(f64, Vec2)>, tol: f64) -> Vec<Vec2> {
+    let n = samples.len().saturating_sub(1);
+    let mut out: Vec<Vec2> = Vec::new();
+    let mut cuts = cuts.into_iter().peekable();
+    for (i, p) in samples.into_iter().enumerate() {
+        while let Some((_, q)) = cuts.next_if(|(t, _)| t * n as f64 <= i as f64) {
+            out.push(q);
+        }
+        if i == 0
+            || i == n
+            || (out.last().is_none_or(|last| last.dist(p) > tol)
+                && cuts.peek().is_none_or(|(_, q)| q.dist(p) > tol))
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Can two ends use one vertex? Distinct crossings can be closer
+/// than the ordinary merge tolerance. Only query the crossing index
+/// in the interval where it can change the answer.
+pub fn same_cut(
+    distance: f64,
+    merge: f64,
+    crossing: f64,
+    both_crossings: impl FnOnce() -> bool,
+) -> bool {
+    distance <= merge && (distance <= crossing || !both_crossings())
+}
+
+/// Length between two cuts on a line (unit parameter interval) or a circle
+/// (radians). The scale is the line length or circle radius, respectively.
+pub fn cut_distance(parameter_gap: f64, scale: f64) -> f64 {
+    parameter_gap.abs() * scale
+}
+
+/// Split a cubic at both visits to an interior double point. Two arcs
+/// represent the loop so that each span has distinct endpoints. Nearest
+/// point queries on a single span can then distinguish the two branches.
+pub fn split_cubic_loop(segment: &Seg2, residual: f64) -> Option<[Seg2; 4]> {
+    let Seg2::Cubic { p0, p1, p2, p3 } = *segment else {
+        return None;
+    };
+    // With P(t) = a t^3 + b t^2 + c t + p0, divide P(u) - P(v)
+    // by u - v. Cross with a and b to solve for u+v and u²+uv+v².
+    let c = (p1 - p0) * 3.;
+    let b = ((p2 - p1) - (p1 - p0)) * 3.;
+    let a = (p3 - p0) - c - b;
+    let det = a.cross(b);
+    if det == 0. {
+        return None;
+    }
+    let sum = c.cross(a) / det;
+    let delta = 4. * b.cross(c) / det - 3. * sum * sum;
+    if !(0.0..2.0).contains(&sum) || delta <= 0. {
+        return None;
+    }
+    let mid = sum * 0.5;
+    let half = det::sqrt(delta) * 0.5;
+    let (u, v) = (mid - half, mid + half);
+    if !(0. < u && u < mid && mid < v && v < 1.) {
+        return None;
+    }
+    let p = segment.point_at(u);
+    let gap = p.dist(segment.point_at(v));
+    if !gap.is_finite() || !residual.is_finite() || gap >= residual {
+        return None;
+    }
+    let part = |lo, hi, start, end| snap_cubic_ends(segment.part(lo, hi), start, end, residual);
+    let parts @ [a, b, c, d] = [
+        part(0., u, None, Some(p)),
+        part(u, mid, Some(p), None),
+        part(mid, v, None, Some(p)),
+        part(v, 1., Some(p), None),
+    ];
+    // split_at limits very small parameters. In that case the pieces
+    // can miss the double point even when the original parameters agree.
+    (a.end() == p
+        && b.start() == p
+        && c.end() == p
+        && d.start() == p
+        && b.end().dist(c.start()) < residual)
+        .then_some(parts)
+}
+
 /// Whether the cubic covers its chord to within rounding. A control point
 /// beyond the segment cannot certify the chord, even on the same line.
 pub fn cubic_on_chord(seg: &Seg2) -> bool {
@@ -326,6 +435,9 @@ fn control_axis(a: &Seg2, b: &Seg2, chord: Vec2) -> Option<Vec2> {
 /// With `Some(max_tangent_distance)`, require the unit tangents at one
 /// common end to be within that distance. Use `None` to check a boundary
 /// that meets an existing pair at both ends, regardless of its tangents.
+/// With `None`, the caller gets contacts from the curve intersection query.
+/// This comparison gives the branch order at each end and the points
+/// where the curves change sides.
 /// Return `Ok(None)` for other pairs, including two straight spans on the
 /// same chord or a pair with no strictly increasing projection on the axes tested.
 /// Each pair of spans that the search examines uses one unit of the
@@ -337,6 +449,12 @@ pub fn cubic_crossings(
     max_tangent_distance: Option<f64>,
     budget: &mut usize,
 ) -> Result<Option<CubicCrossings>, &'static str> {
+    enum Separation {
+        Unknown,
+        Clear,
+        PossibleTouch,
+    }
+
     if !matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. })) {
         return Ok(None);
     }
@@ -405,6 +523,7 @@ pub fn cubic_crossings(
     let gap = |x| a.point_at(at_x(&a, x)).y - b.point_at(at_x(&b, x)).y;
     let mut stack = vec![(a, b)];
     let mut last = None;
+    let mut separation = Separation::Unknown;
     let mut first = None;
     let mut points = Vec::new();
     while let Some((u, v)) = stack.pop() {
@@ -434,6 +553,9 @@ pub fn cubic_crossings(
         // A shared endpoint is not a crossing. Use the first and last
         // resolvable separation to order the branches at their junctions.
         if right.abs() <= eps {
+            if matches!(separation, Separation::Clear) {
+                separation = Separation::PossibleTouch;
+            }
             continue;
         }
         let above = right > 0.;
@@ -441,6 +563,7 @@ pub fn cubic_crossings(
         if let Some((mut lo, was_above)) = last
             && was_above != above
         {
+            separation = Separation::Unknown;
             let mut hi = q.x;
             for _ in 0..f64::MANTISSA_DIGITS {
                 let x = (lo + hi) * 0.5;
@@ -456,6 +579,16 @@ pub fn cubic_crossings(
                 return Err("non-finite intersection");
             }
             points.push(point);
+        }
+        // Near a shared end the gap can fluctuate around eps. Require
+        // one more rounding margin on both sides of a possible touch,
+        // but keep the original threshold for every change of side.
+        if max_tangent_distance.is_some() && right.abs() > 2. * eps {
+            if matches!(separation, Separation::PossibleTouch) {
+                // Joining the two sides of a touch would select both lobes.
+                return Err("unresolved cubic separation");
+            }
+            separation = Separation::Clear;
         }
         last = Some((q.x, above));
     }
@@ -1736,6 +1869,16 @@ pub fn interior_point_with(region: &Region2, contains: impl Fn(Vec2) -> bool) ->
                 }
             }
         }
+        // The opposite sides can start at different cuts. Equal fractions
+        // then put the midpoint outside a narrow, curved region. Try the
+        // projection on the other side and check the full region again.
+        for (from, to) in [(a, b), (b, a)] {
+            let u = from.point_at(0.5);
+            let p = (u + to.point_at(to.closest_param(u))) * 0.5;
+            if contains(p) {
+                return Some(p);
+            }
+        }
     }
     None
 }
@@ -2505,6 +2648,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_pair_of_crossings_uses_the_smaller_merge_distance() {
+        let merge = 1e-5;
+        let crossing = 1e-8;
+        assert!(same_cut(crossing, merge, crossing, || true));
+        assert!(!same_cut(merge, merge, crossing, || true));
+        assert!(same_cut(merge, merge, crossing, || false));
+        assert!(!same_cut(2. * merge, merge, crossing, || false));
+        assert_eq!(cut_distance(-0.25, 4.), 1.);
+    }
+
+    #[test]
+    fn cubic_crossings_snap_only_the_ends_inside_the_residual() {
+        let p0 = Vec2::ZERO;
+        let p1 = Vec2::new(1., 1.);
+        let p2 = Vec2::new(2., 1.);
+        let p3 = Vec2::new(3., 0.);
+        let s = Seg2::Cubic { p0, p1, p2, p3 };
+        let a = Vec2::new(0., 0.0005);
+        let b = Vec2::new(3., 0.001);
+        assert_eq!(
+            snap_cubic_ends(s, Some(a), Some(b), 0.001),
+            Seg2::Cubic { p0: a, p1, p2, p3 }
+        );
+        assert_eq!(
+            snap_cubic_ends(s, None, Some(b), 0.002),
+            Seg2::Cubic { p0, p1, p2, p3: b }
+        );
+    }
+
+    #[test]
+    fn two_nearby_crossings_replace_only_the_sample_between_them() {
+        let points = [0., 1., 2., 3., 4.].map(|x| Vec2::new(x, 0.));
+        let [a, b] = [1.9999, 2.0001].map(|x| Vec2::new(x, 0.));
+        let out = insert_crossings(points.to_vec(), vec![(a.x / 4., a), (b.x / 4., b)], 0.001);
+        assert_eq!(out, [points[0], points[1], a, b, points[3], points[4]]);
+    }
+
+    #[test]
+    fn a_clamped_split_cannot_supply_a_shared_vertex() {
+        // P(t) = 49152 (t - 2^-31)(t - 1/2)(1,t). The first visit is
+        // closer to the start than the minimum split parameter.
+        let s = Seg2::Cubic {
+            p0: Vec2::new(0.000011444091796875, 0.),
+            p1: Vec2::new(-8191.999996185303, 0.000003814697265625),
+            p2: Vec2::new(-0.000003814697265625, -8192.),
+            p3: Vec2::new(24575.99998855591, 24575.99998855591),
+        };
+        assert!(split_cubic_loop(&s, 1e-11).is_none());
+    }
+
+    #[test]
+    fn both_visits_to_a_cubic_crossing_have_the_same_vertex() {
+        // x = 3t(1-t), y = t(4t-1)(4t-3). Both 1/4 and 3/4 map to (9/16, 0).
+        let s = Seg2::Cubic {
+            p0: Vec2::ZERO,
+            p1: Vec2::new(1., 1.),
+            p2: Vec2::new(1., -10. / 3.),
+            p3: Vec2::new(0., 3.),
+        };
+        let [a, b, c, d] = split_cubic_loop(&s, 1e-11).unwrap();
+        assert!(a.end().dist(Vec2::new(9. / 16., 0.)) < 1e-14);
+        assert_eq!(a.end(), b.start());
+        assert_eq!(a.end(), c.end());
+        assert_eq!(a.end(), d.start());
+        assert!(b.end().dist(c.start()) < 1e-14);
+        assert!(b.end().dist(Vec2::new(0.75, -0.5)) < 1e-14);
+        assert!(split_cubic_loop(&a, 1e-11).is_none());
+    }
+
+    #[test]
     fn text_curvature_corners_have_a_certified_height_bound() {
         // Our own narrow arch, monotone in x: at t=1/2, v=(0.015,0)
         // and a=(-0.06,-72), so R=0.015²/72=0.000003125.
@@ -2740,6 +2953,59 @@ mod tests {
         assert!(result.points.is_empty());
         assert!(result.start.is_gt());
         assert!(result.end.is_lt());
+    }
+
+    #[test]
+    fn an_interior_touch_is_not_one_continuous_lens() {
+        let p = Vec2::new;
+        let cubic = |x, y| Seg2::Cubic {
+            p0: Vec2::ZERO,
+            p1: p(1., 1.5625),
+            p2: p(x, y),
+            p3: p(3., 0.),
+        };
+        let a = cubic(2., -0.6875);
+        let b = |dy| cubic(3., -1.26953125 + dy);
+        // The cubics touch at (15/8, 225/2048) with slope -145/256.
+        assert_eq!(a.point_at(0.625), b(0.).point_at(0.5));
+        let count = |a: Seg2, b: Seg2| {
+            cubic_crossings(&a, &b, 1e-6, Some(1e-6), &mut 4096)
+                .map(|pair| pair.unwrap().points.len())
+        };
+        // A displacement of 2^-44 changes the gap by less than the
+        // rounding threshold. Both signs must stop the same selection.
+        for dy in [0., f64::EPSILON * 256., -f64::EPSILON * 256.] {
+            assert_eq!(count(a, b(dy)), Err("unresolved cubic separation"));
+            assert!(count(b(dy).reversed(), a).is_err());
+        }
+        // At x = 15/8 the second curve moves by 3/8 of dy, or 1.5
+        // times the rounding threshold. The two sides are still distinct.
+        let dy = 768. * f64::EPSILON;
+        assert_eq!(count(a, b(dy)), Ok(2));
+        assert_eq!(count(b(dy).reversed(), a), Ok(2));
+        assert_eq!(count(a, b(-dy)), Ok(0));
+        assert_eq!(count(a, b(-1e-5)), Ok(0));
+        assert_eq!(count(a, b(1e-5)), Ok(2));
+    }
+
+    #[test]
+    fn a_shared_tangent_after_shear_is_not_an_interior_touch() {
+        let p = Vec2::new;
+        // The shear (x, y) -> (x + 5y, y) preserves the single crossing
+        // and turns both middle edges back along the chord.
+        let curve = |x| Seg2::Cubic {
+            p0: Vec2::ZERO,
+            p1: p(x + 25., 5.),
+            p2: p(14., 0.),
+            p3: p(20., 0.),
+        };
+        let (a, b) = (curve(8.), curve(7.));
+        for (u, v) in [(a, b), (b, a), (a.reversed(), b), (b.reversed(), a)] {
+            let pair = cubic_crossings(&u, &v, 1e-6, Some(1e-6), &mut 50_000)
+                .unwrap()
+                .unwrap();
+            assert_eq!(pair.points.len(), 1);
+        }
     }
 
     #[test]

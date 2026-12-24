@@ -594,6 +594,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         )),
 ];
 
+// A depth edit can send a saved boundary back after a spline cut.
+// Only the same reference on the same solid extrude can use the
+// rebuild rule. A new pick must pass the strict command check.
+fn retained_extrude_boundary(s: &Session, sketch: u64, selection: &ProfileSel) -> bool {
+    matches!(s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind),
+        Some(FeatureKind::Extrude { sketch: before, profiles, thin: None, .. })
+            if before.0 == sketch && profiles == selection)
+}
+
 /// Where an extrude starts and which way is positive: a point inside the (first) profile or
 /// face, and the unit normal.
 fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
@@ -614,6 +623,10 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         ProfileSel::All => ps.first()?.region.interior_point(),
         ProfileSel::Indices { indices } => ps.get(*indices.first()?)?.region.interior_point(),
         ProfileSel::Points { points } => *points.first()?,
+        selection @ ProfileSel::WholeBoundaries { .. } if retained_extrude_boundary(s, sid, &selection) => {
+            let (indices, _) = solidcraft_doc::profile_selection_indices_lenient(ss, &selection).ok()?;
+            ps.get(*indices.first()?)?.interior_probe()?
+        }
         selection @ (ProfileSel::Curves { .. }
         | ProfileSel::OffsetBoundaries { .. }
         | ProfileSel::WholeBoundaries { .. }
@@ -954,6 +967,13 @@ pub(crate) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
 /// profile that reference geometry cuts into regions takes the whole drawn profile
 /// ([`drawn_profile_regions`], #5302).
 pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) -> Result<()> {
+    if let FeatureKind::Extrude { sketch, profiles: saved @ ProfileSel::WholeBoundaries { .. }, thin: None, .. } = &*kind
+        && retained_extrude_boundary(s, sketch.0, saved)
+        && let Some(ss) = s.model.state().sketch(sketch.0)
+    {
+        solidcraft_doc::profile_selection_indices_lenient(ss, saved)?;
+        return Ok(());
+    }
     let st = s.model.state();
     for (sketch, sel) in kind.profile_sels_mut() {
         let Some(ss) = st.sketch(sketch) else { continue };
@@ -1064,7 +1084,7 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
         }
         ProfileSel::All | ProfileSel::Mixed { .. } => return Ok(()),
     };
-    let picked = if exact { indices.clone() } else { drawn_profile_regions(ss, &indices) };
+    let picked = if exact { indices.clone() } else { drawn_profile_regions(ss, &indices)? };
     let captured = solidcraft_doc::capture_profile_selection(ss, &picked)?;
     // Twins (regions the curves around them can't tell apart, such as the halves of a lens a
     // line cuts) are captured by the sides of those curves they lie on (#22548), or else by
@@ -1114,14 +1134,31 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
 /// of it, a real boundary of the material, so the pick keeps its own region. The drawn profiles
 /// are the disjoint faces of the drawn graph, so a drawn hole keeps filling only itself
 /// (#5176).
-fn drawn_profile_regions(ss: &solidcraft_doc::SolvedSketch, indices: &[usize]) -> Vec<usize> {
+fn drawn_profile_regions(ss: &solidcraft_doc::SolvedSketch, indices: &[usize]) -> Result<Vec<usize>> {
     const MAX_PROFILES: usize = 10_000;
     if indices.is_empty() || indices.len() > MAX_PROFILES || ss.profiles.len() > MAX_PROFILES {
-        return indices.to_vec();
+        return Ok(indices.to_vec());
     }
-    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
-    if drawn.is_empty() || drawn.len() >= ss.profiles.len() {
-        return indices.to_vec();
+    // A projection can split a lens and hide another loop at the same time.
+    // Equal profile counts do not tell us whether the lens was split.
+    let Some(sketch) = solidcraft_sketch::drawn_sketch(&ss.sketch) else { return Ok(indices.to_vec()) };
+    let projected: std::collections::BTreeSet<_> = ss
+        .sketch
+        .curves
+        .iter()
+        .zip(&sketch.curves)
+        .filter(|(before, after)| !before.construction && after.construction)
+        .map(|(before, _)| before.id.as_str())
+        .collect();
+    // Both pieces of a split have a projected edge. A projection elsewhere
+    // in the sketch must not make us probe an unrelated narrow region.
+    let on_projection: std::collections::BTreeMap<_, _> = ss.profiles.iter().enumerate().filter(|(_, p)| p.has_projected_edge(&projected)).collect();
+    if on_projection.len() < 2 || !indices.iter().any(|i| on_projection.contains_key(i)) {
+        return Ok(indices.to_vec());
+    }
+    let drawn = solidcraft_sketch::find_profiles(&sketch);
+    if drawn.is_empty() || drawn.len() > MAX_PROFILES {
+        return Ok(indices.to_vec());
     }
     // The curves the user drew: the drawn profiles are made of them, the reference geometry is
     // not part of them.
@@ -1135,16 +1172,10 @@ fn drawn_profile_regions(ss: &solidcraft_doc::SolvedSketch, indices: &[usize]) -
         })
         .map(|(_, curve)| curve.id.as_str())
         .collect();
-    let mut out: Vec<usize> = Vec::with_capacity(indices.len());
+    let mut out: std::collections::BTreeSet<_> = indices.iter().copied().collect();
+    let original_count = out.len();
     for index in indices {
-        let Some(picked) = ss.profiles.get(*index) else { continue };
-        // The drawn profile the picked region belongs to: the region around it that the drawn
-        // geometry alone bounds.
-        let probe = picked.region.interior_point();
-        let Some(owner) = drawn.iter().find(|profile| profile.region.contains(probe)) else {
-            out.push(*index);
-            continue;
-        };
+        let Some(&picked) = on_projection.get(index) else { continue };
         // The drawn curves the picked region is bounded by.
         let picked_curves: std::collections::BTreeSet<&str> = picked
             .outer_curves
@@ -1154,30 +1185,52 @@ fn drawn_profile_regions(ss: &solidcraft_doc::SolvedSketch, indices: &[usize]) -
             .filter(|id| drawn_curves.contains(id))
             .collect();
         if picked_curves.is_empty() {
-            out.push(*index);
             continue;
         }
-        // The regions of the drawn profile that share a drawn curve with the picked one: the
-        // parts of the same outline, cut apart by reference geometry crossing it.
-        let pieces: Vec<usize> = ss
-            .profiles
-            .iter()
-            .enumerate()
-            .filter(|(_, profile)| owner.region.contains(profile.region.interior_point()))
-            .filter(|(_, profile)| {
-                profile.outer_curves.iter().chain(profile.hole_curves.iter().flatten()).any(|id| picked_curves.contains(id.as_str()))
-            })
-            .map(|(index, _)| index)
-            .collect();
-        if pieces.is_empty() {
-            out.push(*index);
-        } else {
-            out.extend(pieces);
+        let unlocated = || EngineError::Other("cannot locate a point inside the spline profile".into());
+        let belongs = picked.drawn_region_test().ok_or_else(unlocated)?;
+        // The fallback centre of a thin ring can lie in its hole.
+        if !belongs(picked) {
+            continue;
+        }
+        let Some(owner) = drawn.iter().find(|profile| belongs(profile)) else {
+            continue;
+        };
+        if owner.unresolved_boundary {
+            return Err(EngineError::Other(format!("unresolved spline boundary in {}", ss.name)));
+        }
+        // Two projections can cut opposite ends off a lens. The ends touch
+        // different splines on the same outline. Do not follow an inner rim.
+        let mut outline = std::collections::BTreeSet::new();
+        if picked.has_exact_outer() || owner.has_exact_outer() {
+            outline.extend(owner.outer_curves.iter().map(String::as_str));
+            if !picked.outer_curves.iter().any(|id| outline.contains(id.as_str())) {
+                outline.clear();
+            }
+        }
+        // Keep all parts that share a drawn curve. Capture checks the boundaries
+        // of the entire group, including any unresolved piece.
+        for (&i, &profile) in &on_projection {
+            if i == *index {
+                continue;
+            }
+            let touches = profile.outer_curves.iter().any(|id| outline.contains(id.as_str()) || picked_curves.contains(id.as_str()))
+                || profile.hole_curves.iter().flatten().any(|id| picked_curves.contains(id.as_str()));
+            if !touches {
+                continue;
+            }
+            let belongs = profile.drawn_region_test().ok_or_else(unlocated)?;
+            if belongs(profile) && belongs(owner) {
+                out.insert(i);
+            }
         }
     }
-    out.sort_unstable();
-    out.dedup();
-    out
+    // Keep the pick order when no region was added. Otherwise stable_one
+    // can mistake a permutation for an expansion and discard the points.
+    if out.len() == original_count && original_count == indices.len() {
+        return Ok(indices.to_vec());
+    }
+    Ok(out.into_iter().collect())
 }
 
 /// `exact_regions: true`: each index or point pick is the region it names, never grown to the
