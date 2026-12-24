@@ -2444,8 +2444,10 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
     assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
 }
 
-/// A disc with two round notches centred on its rim, the notches chamfered 2.045 (#38216).
-fn chamfered_two_notch_disc() -> Session {
+/// A disc with two round notches centred on its rim, the notches chamfered 2.045, then a
+/// curvature-continuous round of `radius` on what is left of the rim, with the tangent chain or
+/// without it (#38216).
+fn g2_round_past_two_notches(radius: f64, tangent_chain: bool) -> f64 {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 19.349, "height": 20.024, "operation": "new", "body_name": "Block"}));
     for at in [[-19.279712845018, 1.6359931581910523], [-14.193378920294496, -13.15035344866973]] {
@@ -2457,36 +2459,26 @@ fn chamfered_two_notch_disc() -> Session {
     }
     let notches = [[-14.832694475731973, 1.2586383871431084, 20.024], [-10.919563729779515, -10.117120338875269, 20.024]];
     run(&mut s, "solid.chamfer", json!({"edges": notches, "distance": 2.045}));
-    s
+    let rim = [[18.296747786883156, 6.293871735520702, 20.024], [-18.296747786883152, -6.293871735520704, 20.024]];
+    run(&mut s, "solid.fillet", json!({"edges": rim, "radius": radius, "type": "curvature", "tangent_chain": tangent_chain}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{radius}, chain {tangent_chain}: {:?}", s.model.results);
+    volume(&mut s)
 }
 
-/// #38216: a disc with two round notches centred on its rim, the notches chamfered 2.045, then
-/// a curvature-continuous round of 3.389 on what is left of the rim. The round's rail on the
-/// disc's side is deeper than the chamfers, so it runs past them into the notches' walls; it was
-/// refused ("larger than the faces beside its edges allow"). The volume has no closed form (the
-/// G2 section is a spline): it is the one 0.69.0 and 0.70.0 build, which cross-sections of the
-/// part integrated on their own match within 0.003.
+/// #38216: the round's rail on the disc's side is deeper than the notches' chamfers, so it runs
+/// past them into the notches' walls. With the tangent chain, the default, the disc's seam splits
+/// the round into two, and it was refused ("larger than the faces beside its edges allow"); without
+/// the chain it built. The volume has no closed form (the G2 section is a spline): it is the one
+/// 0.69.0 and 0.70.0 build, which cross-sections of the part integrated on their own match within
+/// 0.003. The chain adds no edge that the picks do not blend already, so both ways give one part.
 #[test]
 fn a_g2_round_wider_than_the_chamfers_of_two_notches_builds() {
-    let mut s = chamfered_two_notch_disc();
-    let rim = [[18.296747786883156, 6.293871735520702, 20.024], [-18.296747786883152, -6.293871735520704, 20.024]];
-    run(&mut s, "solid.fillet", json!({"edges": rim, "radius": 3.389, "type": "curvature"}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    let v = volume(&mut s);
-    assert!((v - 22_065.206_3).abs() < 3e-3, "{v}");
-}
-
-/// Temporary (#38216): fails on purpose, so that CI shows what it prints: how each blend of the
-/// round above is judged and refused, with the tangent chain and without it (which builds). It
-/// goes, with the prints it switches on, once the refusal is found.
-#[test]
-fn the_g2_round_of_two_notches_prints_how_it_is_judged() {
-    let rim = [[18.296747786883156, 6.293871735520702, 20.024], [-18.296747786883152, -6.293871735520704, 20.024]];
     for tangent_chain in [true, false] {
-        println!("tangent chain {tangent_chain}");
-        let mut s = chamfered_two_notch_disc();
-        let made = s.execute("solid.fillet", &json!({"edges": rim, "radius": 3.389, "type": "curvature", "tangent_chain": tangent_chain}));
-        println!("tangent chain {tangent_chain}: {:?}", made.err().map(|e| e.to_string()));
+        let v = g2_round_past_two_notches(3.389, tangent_chain);
+        assert!((v - 22_065.206_3).abs() < 3e-3, "chain {tangent_chain}: {v}");
     }
-    panic!("fails on purpose, to show the lines above");
+    for radius in [2.37, 3.0] {
+        let (chain, picks) = (g2_round_past_two_notches(radius, true), g2_round_past_two_notches(radius, false));
+        assert!((chain - picks).abs() < 3e-3, "{radius}: {chain}, without the chain {picks}");
+    }
 }

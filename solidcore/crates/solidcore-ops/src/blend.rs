@@ -826,12 +826,6 @@ fn session_refusal_in(
     names: Names<'_>,
 ) -> std::result::Result<SessionRefusal, SolidError> {
     let info = s.error_info();
-    if solidcore::blend::fillet_executive::p3::prints_two_notch_round() {
-        println!(
-            "refused: code {}, reason {:?}, \"{}\", at {:?}: {e:?}",
-            info.code, info.no_room, info.comment, info.location
-        );
-    }
     if let SolidError::BlendRefused {
         refusal: BlendRefusal::SetbackTooShort { vertex, least, why },
         ..

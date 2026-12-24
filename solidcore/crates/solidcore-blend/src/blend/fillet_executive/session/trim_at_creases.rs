@@ -491,6 +491,12 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// edge `e` that `f` holds: at the rail's middle, the two faces' normals are further apart than
 /// the tangency tolerance `tangency_tol` (radians). A chamfer's sheet meets the faces it ends on
 /// across; a round's touches them, and a crease of such a face near the rail is no crossing.
+///
+/// The face's normal is its surface's at the rail, over the whole surface, as the rail was found on
+/// it ([`edge_on_surface`]): the face itself may lie elsewhere on that surface. A disc's side is two
+/// faces where notches cut it at its seam, and the rail on one half lies on the other half's
+/// cylinder too. Read at the nearest point of that other half, a round touching the cylinder
+/// passed for one that meets it across, and was refused at the seam (solidcraft#38216).
 fn meets_across_at_rail(
     k: &Kernel,
     sheet: &Brep,
@@ -506,7 +512,7 @@ fn meets_across_at_rail(
     for (normal, (b, face)) in normals.iter_mut().zip([(sheet, s), (target, f)]) {
         let surface =
             face::p2::surface(b, face)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
-        let domain = face::p2::uv_domain(b, face)?;
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
         let dropped =
             surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
         if !dropped.success {
@@ -3611,14 +3617,6 @@ impl FilletSession<'_> {
                         &mut pieces,
                         &mut meet_splits,
                     )?;
-                }
-                if crate::blend::fillet_executive::p3::prints_two_notch_round() {
-                    println!(
-                        "trim: sheet face {s:?} by face {f:?}: holds an edge {}, met across {}, creases {}",
-                        held.contains(&f),
-                        held_across.contains(&f),
-                        pieces.len() - before
-                    );
                 }
                 if pieces.len() > before {
                     // A face past a cliff meets the face the rail leaves (one the blend

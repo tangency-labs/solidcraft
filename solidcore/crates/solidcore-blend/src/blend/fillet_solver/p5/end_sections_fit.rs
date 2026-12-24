@@ -26,7 +26,7 @@ use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId, FilletGeomType};
 use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_solver::p1::{
-    test_manifold_tangent_rollover, FilletSolver, FilletSolverOps, FilletSurfaceGenerator,
+    test_manifold_tangent_rollover, FilletSolver, FilletSolverOps,
 };
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
@@ -1163,15 +1163,9 @@ impl FilletSolver {
                             // run off it between the edge's ends does, and is built as a cliff
                             // overflow, trimmed at its creases. Where the end face runs on
                             // smoothly past the side's end, a round's End is capped by the face
-                            // beyond too, and nothing overflows (#38050). A G^n round doesn't
-                            // overflow either: that overflow refuses it (#38216, a G2 round past
-                            // the chamfers of two notches), and the End builds it.
+                            // beyond too, and nothing overflows (#38050).
                             if crossing.is_none()
                                 && !concave
-                                && !matches!(
-                                    solver.solver().fsg,
-                                    Some(FilletSurfaceGenerator::GnSection(_))
-                                )
                                 && rail_leaves_face_into_air_past(
                                     k,
                                     target,
@@ -1257,16 +1251,6 @@ impl FilletSolver {
                                         break;
                                     }
                                 }
-                            }
-                            if crate::blend::fillet_executive::p3::prints_two_notch_round() {
-                                println!(
-                                    "end at {v_point:?}, rail {ii}: section {:?}, meets the end face at {crossing:?}, fit {fit}",
-                                    solver
-                                        .solver()
-                                        .fsg
-                                        .as_ref()
-                                        .map(FilletSurfaceGenerator::fillet_surface_generator_type)
-                                );
                             }
                         }
                         both = false;
