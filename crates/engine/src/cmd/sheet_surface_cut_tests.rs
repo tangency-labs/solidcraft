@@ -620,6 +620,44 @@ fn small_holes_at_a_slant_through_a_flanged_sheet_are_cut_as_their_shadows() {
     }
 }
 
+/// `sheet-small-slanted-hole-0.71.0.sc` was saved by the released SolidCraft 0.71.0
+/// (`solidcraft-cli run --save`): a hole 0.31 mm wide, half a degree off square, in the web of a
+/// flanged 1 mm sheet. That release took 3.2 % too little for it, 0.075091 mm³; its shadow is
+/// 0.077631 (#39198). It opens as saved, the rebuild says that the plate came out differently,
+/// and Undo shows the hole at its size.
+#[test]
+fn a_small_slanted_hole_saved_by_0_71_0_says_it_came_out_differently() {
+    let (r, tilt, way) = (0.1546, 0.4708864573913729f64.to_radians(), 169.81465173369563f64.to_radians());
+    let axis = [tilt.det_sin() * way.det_cos(), tilt.det_sin() * way.det_sin(), tilt.det_cos()];
+    // Its hull through the 1 mm sheet.
+    let want = PI * r * r / tilt.det_cos() + 2.0 * r * tilt.det_tan();
+    let mut plain = session();
+    rule(&mut plain, "S", 1.0, 0.5, 2.0, 2.0);
+    run(&mut plain, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut plain, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut plain, "sketch.finish", json!({}));
+    run(&mut plain, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut plain, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 1]], "angle": "90 deg", "height": "20 mm"}));
+    let whole = exact_volume(&plain);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-small-slanted-hole-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = whole - exact_volume(&opened);
+    assert!((saved - 0.075091).abs() < 1e-5, "opened as saved: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((whole - exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", whole - exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = whole - exact_volume(&opened);
+    assert!((rebuilt - want).abs() < 1e-3 * want, "rebuilt: {rebuilt} vs {want}");
+
+    let base = [57.0 - 4.0 * axis[0], 20.45 - 4.0 * axis[1], 0.5 - 4.0 * axis[2]];
+    run(&mut plain, "solid.cylinder", json!({"radius": r, "height": 8, "base": base, "axis": axis, "operation": "cut"}));
+    let cut = whole - exact_volume(&plain);
+    assert!((cut - want).abs() < 1e-3 * want, "cut now: {cut} vs {want}");
+}
+
 /// Holes from 0.2 to 1.5 mm wide at 20 to 70 degrees, whichever way they lean.
 #[test]
 fn small_holes_at_any_slant_through_a_plate_are_cut_as_their_shadows() {
