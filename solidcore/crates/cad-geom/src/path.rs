@@ -502,7 +502,7 @@ impl PathSpan {
 
     /// Point at native parameter `t` in `[0, 1]`.
     #[must_use]
-    pub fn point_at(&self, t: f64) -> Option<Vec3> {
+    pub fn point_on(&self, t: f64) -> Option<Vec3> {
         let t = t.clamp(0.0, 1.0);
         match *self {
             PathSpan::Line { a, b } => Some(a + (b - a) * t),
@@ -729,7 +729,7 @@ impl PathSpan {
                 self.points_after_start(tol)
             } else {
                 (1..=steps)
-                    .filter_map(|i| self.point_at(i as f64 / steps as f64))
+                    .filter_map(|i| self.point_on(i as f64 / steps as f64))
                     .collect()
             };
         }
@@ -739,7 +739,7 @@ impl PathSpan {
             .filter_map(|&(o, n)| unit3(n).map(|u| (o, u)))
             .collect();
         let min_plane_dist = |t: f64| -> f64 {
-            let Some(p) = self.point_at(t) else {
+            let Some(p) = self.point_on(t) else {
                 return f64::INFINITY;
             };
             unit_planes
@@ -792,7 +792,7 @@ impl PathSpan {
                 if t >= 1.0 {
                     Some(self.end())
                 } else {
-                    self.point_at(t)
+                    self.point_on(t)
                 }
             })
             .collect()
@@ -1521,7 +1521,7 @@ mod tests {
         let plane_x6 = (Vec3::new(6.0, 0.0, 0.0), Vec3::X);
         let ts = cubic.plane_crossings(plane_x6.0, plane_x6.1);
         assert_eq!(ts.len(), 1, "{ts:?}");
-        let exact = cubic.point_at(ts[0]).unwrap();
+        let exact = cubic.point_on(ts[0]).unwrap();
         assert!((exact.x - 6.0).abs() < 1e-12, "{exact:?}");
         let pts = cubic.points_after_start_at_planes(1e-2, &[plane_x6]);
         let min_d = pts
@@ -1570,7 +1570,7 @@ mod tests {
         };
         let arc_ts = arc.plane_crossings(Vec3::new(5.0, 0.0, 0.0), Vec3::X);
         assert_eq!(arc_ts.len(), 1, "{arc_ts:?}");
-        let arc_p = arc.point_at(arc_ts[0]).unwrap();
+        let arc_p = arc.point_on(arc_ts[0]).unwrap();
         assert!((arc_p.x - 5.0).abs() < 1e-12 && (arc_p.y - 75.0_f64.sqrt()).abs() < 1e-12);
         // S-curve crossing y = 0 twice in its interior.
         let s_curve = PathSpan::Curve {
@@ -1585,7 +1585,7 @@ mod tests {
         let s_ts = s_curve.plane_crossings(Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
         assert_eq!(s_ts.len(), 3, "{s_ts:?}");
         for t in s_ts {
-            assert!(s_curve.point_at(t).unwrap().y.abs() < 1e-12);
+            assert!(s_curve.point_on(t).unwrap().y.abs() < 1e-12);
         }
 
         // Quadratic tangent to y = 0 at t = 0.5: must retain the exact y == 0.0 sample rather
