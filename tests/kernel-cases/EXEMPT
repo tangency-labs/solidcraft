@@ -121,6 +121,9 @@ construct.plane                   builds with the first construct.plane.* method
 construct.plane.square_to_line    a plane through a point, square to a line: plane_through_point_square_to_line_* (crates/engine/tests/unit/construct_tests.rs)
 construct.point                   builds with the first construct.point.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.point.average           the point at the average of two or more points: tested in crates/engine/tests/unit/construct_tests.rs
+design_notes.clear                the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
+design_notes.list                 the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
+design_notes.record               the assistant's design notes: no geometry, tested in crates/ui-egui/src/agent_chat/tests.rs
 diagnostics.crash_report          crash reports
 diagnostics.crash_reports         crash reports
 diagnostics.crash_reports.clear   crash reports
@@ -397,6 +400,7 @@ inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
 inspect.sweep_clearance           read-only query: tested in crates/engine/tests/unit/cmd/sweep_clearance_tests.rs
+inspect.terminals                 read-only terminal faces: tested in crates/engine/src/cmd/terminals_tests.rs and solidcore-ops terminals_tests.rs
 inspect.thickness                 display analysis: shading, and a read-only query tested in crates/engine/src/cmd/surface_analysis.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
@@ -791,6 +795,7 @@ surface.chamfer                   tested in the engine: crates/engine/src/cmd/su
 surface.edit_face                 tested in the engine: crates/engine/src/cmd/edit_face_tests.rs and in solidcore: solidcore/crates/solidcore-ops/tests/face_cvs.rs; the offset field over the face's own net is kernel::nets::field_face
 surface.fillet                    tested in the engine: crates/engine/src/cmd/surface.rs (surface_fillet_* tests); the trim, sewing and fillet are existing kernel operations with their own cases
 surface.from_net                  crates/engine/src/cmd/net_edits_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/surfaces/32924-from-net-*.json (rational quarter cylinder 100π, sphere octant with a pole 50π, a 64 × 64 bicubic, a net of no area refused)
+surface.inset                     tested in the engine: crates/engine/src/cmd/surface.rs (inset_* tests, closed-form areas) and the kernel's crates/kernel-solidcore/src/inset_tests.rs
 surface.loft.handles              read-only query of what the app draws to edit a surface loft's shape (crates/ui-egui/tests/scenarios/surface_loft_outline_click_unpicks.json); builds no body
 surface.midsurface                tested in the engine: crates/engine/tests/unit/schema/surface_midsurface_tests.rs and crates/engine/tests/unit/midsurface_samples_tests.rs (the pairing and sheets in crates/doc/src/midsurface.rs tests)
 surface.midsurface_analyze        read-only analysis, no geometry made: crates/engine/tests/unit/schema/surface_midsurface_tests.rs (the analysis in crates/doc/src/midsurface.rs tests)

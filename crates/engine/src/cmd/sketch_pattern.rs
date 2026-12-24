@@ -110,7 +110,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                 }
             }
         }
-        let _saved = crate::cmd::features::SavedValues::keep(["count", "count2", "spacing", "spacing2", "angle"].into_iter().filter_map(saved));
+        let _saved = crate::cmd::features::SavedValues::keep(doc, ["count", "count2", "spacing", "spacing2", "angle"].into_iter().filter_map(saved));
         for (key, expression) in &expressions {
             let kind = match key.as_str() {
                 "count" | "count2" => solidcraft_doc::expr::Kind::Unitless,

@@ -357,6 +357,9 @@ pub struct Body {
     pub(crate) face_sources: Option<std::sync::Arc<Vec<Option<FaceSource>>>>,
     /// Sticky transient veto: authored face boundaries must survive later rebuilds.
     pub(crate) regularization_protected: bool,
+    /// The axes of the cylinders, cones, spheres and tori Offset Face extended beside the faces it
+    /// moved to make this body ([`crate::extended_rounds`]); any other operation drops it, and it is not saved.
+    pub(crate) rounds_extended: Option<std::sync::Arc<Vec<([f64; 3], [f64; 3])>>>,
     /// Exact history of the operation that made this body, relative to that operation's
     /// operands; `None` when the operation does not report one.
     pub(crate) history: Option<std::sync::Arc<crate::history::History>>,
@@ -1146,6 +1149,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: false,
+            rounds_extended: None,
             history: None,
             display_of: None,
             meshes: None,
@@ -1160,6 +1164,15 @@ impl Body {
     pub(crate) fn left_unchecked(self, what: &str, operands: &[&Body]) -> Body {
         let unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
+    /// This body, its check left to the feature's end, with the reason `fold` to give should that
+    /// check refuse it. A body with no check left is as it was.
+    pub(crate) fn noting_fold(mut self, fold: String) -> Body {
+        if let Some(unchecked) = self.unchecked.as_mut().and_then(std::sync::Arc::get_mut) {
+            unchecked.fold = Some(fold);
+        }
+        self
     }
 
     /// [`Body::left_unchecked`] for a result valid by construction ([`crate::validation::Unchecked::proved`]):
@@ -2493,9 +2506,17 @@ impl Body {
         }
         solidcraft_smlib::start();
         let fast = self.unchecked_faces();
-        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast))
-            .map(|form| Some(std::sync::Arc::new(form)))
-            .map_err(|e| log::debug!("no form for this look: {e}"))
+        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)) {
+            Ok(form) => Ok(Some(std::sync::Arc::new(form))),
+            Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
+                log::debug!("no form for this look: {e}");
+                Err(())
+            }
+            Err(e) => {
+                log::debug!("no form for this look: {e}");
+                if self.ops.refuse(OpsRefusal::of(&e)).is_some() { Ok(None) } else { Err(()) }
+            }
+        }
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
@@ -3379,6 +3400,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
+            rounds_extended: None,
             // A move keeps every face and edge where it was: one history for every placement.
             history: Some(self.kept_identity()),
             display_of,
@@ -3429,6 +3451,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
+            rounds_extended: None,
             history: Some(self.kept_identity()),
             display_of,
             meshes: None,
@@ -5923,6 +5946,32 @@ impl Body {
         Ok(points.into_iter().map(Vec3::from).collect())
     }
 
+    /// Points on every face, about `spacing` apart, each with the area of its face it stands for,
+    /// the spacing coarsened to keep to about `max` points at most
+    /// ([`solidcore_ops::Body::area_samples`]): points of the faces' own surfaces inside their
+    /// trims, exact, no mesh. A face the kernel cannot open, cut or evaluate gives none and is
+    /// listed as unsampled. Stops with the work over this thread.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a spacing that is not a length above zero or a `max` of
+    /// zero; [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body, a
+    /// record the kernel refuses and the kernel's failure.
+    pub fn area_samples(&self, spacing: f64, max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
+            return Err(KernelError::Invalid(format!("area samples: a spacing of {spacing} mm and at most {max} points")));
+        }
+        let form = self.exact_form("area samples")?;
+        let (body, order) = &*form;
+        let made = guard("area samples", || {
+            crate::watch::under_stop(|| body.area_samples(order, spacing, max)).map_err(|e| ops_failure("area samples", e))
+        })?;
+        Ok(solidcraft_kernel_api::AreaSamples {
+            spacing: made.spacing,
+            points: made.points.into_iter().map(|p| solidcraft_kernel_api::AreaSample { face: p.face, point: p.point, area: p.area }).collect(),
+            unsampled: made.unsampled,
+        })
+    }
+
     /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
     /// loose one is already kept, so a pick needs no warm-up for this body.
     pub(crate) fn has_ray_box(&self) -> bool {
@@ -6260,6 +6309,18 @@ impl Body {
         out
     }
 
+    /// Whether a solid is inside out: its volume, integrated, is not positive. Asked only where a
+    /// ray first says that its faces face into what they enclose ([`Body::validity_facing_out`]),
+    /// so it costs little on any other: a ray alone says so of some solids of positive volume too.
+    pub(crate) fn is_inside_out(&self) -> bool {
+        self.shell_faces_out_consistently() && self.ray_tells_faces_out() == Some(false) && !self.has_positive_volume()
+    }
+
+    /// Whether a solid's volume, integrated, is positive.
+    pub(crate) fn has_positive_volume(&self) -> bool {
+        self.volume_fault().is_none()
+    }
+
     /// Whether the record has one face shell and each of its edges is used by its faces exactly
     /// twice, once each way round as the faces face in the shell (a loop runs about its face's
     /// natural normal, so a face used against its natural normal runs its loops the other way).
@@ -6291,9 +6352,14 @@ impl Body {
     /// exact box would first build the body's SMLib form, most of this check's time. `false`
     /// where no ray tells, or the kernel refuses.
     fn faces_out_by_ray(&self) -> bool {
-        let Some(form) = self.ops_body() else { return false };
+        self.ray_tells_faces_out() == Some(true)
+    }
+
+    /// [`Body::faces_out_by_ray`], `None` where no ray tells or the kernel refuses.
+    fn ray_tells_faces_out(&self) -> Option<bool> {
+        let form = self.ops_body()?;
         let (ops, order) = &*form;
-        matches!(ops.faces_out_by_ray(order), Ok(Some(true)))
+        ops.faces_out_by_ray(order).ok().flatten()
     }
 
     /// [`Body::validity`]'s faults of closure: shells that aren't closed, faces that don't mesh.
@@ -6308,8 +6374,14 @@ impl Body {
         out
     }
 
-    /// [`Body::validity`]'s fault of volume: one that is not positive, or not measured.
+    /// [`Body::validity`]'s fault of volume: one that is not positive, or not measured. A body
+    /// whose face shells all close round nothing (a closed surface: no material region) has none:
+    /// it holds no volume by what it is, which a curved one's measure says, 0, and a flat one's
+    /// faceted sum would not.
     fn volume_fault(&self) -> Option<String> {
+        if self.material_region_count() == 0 && self.shell_count() > 0 && self.topology().open_face_shells().is_empty() {
+            return None;
+        }
         match self.validated_volume() {
             Ok(volume) if volume.is_finite() && volume > 0.0 => None,
             Ok(volume) => Some(format!("volume {volume}")),
@@ -6393,7 +6465,11 @@ impl Body {
                     .as_ref()
                     .map(|all| std::sync::Arc::new(part.faces.iter().map(|&f| all.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
                 let history = crate::history::of_part(&part, &counts);
-                let piece = Body::from_record(part.brep)?.with_face_sources(sources).inherit_regularization_protection(self);
+                // A cut copies each face with the bound it states and proves none: a face built fast
+                // stays unchecked in its piece (#38045).
+                let unchecked = crate::rigor::unchecked_from(&history, &[self]);
+                let piece =
+                    Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_face_sources(sources).inherit_regularization_protection(self);
                 Ok(piece.with_checked_history(Some(history), &counts))
             })
             .collect()
@@ -6402,11 +6478,11 @@ impl Body {
     /// [`Body::parts`] as the kernel holding this body cuts it
     /// ([`solidcraft_kernel_api::HeldBody::parts`]): each part adopted with its history over
     /// `[self]` ([`crate::adopt::made_from`]), and with what solidcore's parts keep beside the
-    /// shape: each face's construction source, from the face of this body it is (by the
-    /// history), and this body's regularization protection. `Ok(None)` when no other kernel
-    /// holds the body or its kernel gives no answer, or one with another number of parts than
-    /// groups (logged): the record answers then. A position that is not a lump is refused as
-    /// the record path refuses it; the kernel's own refusal (or panic) is returned.
+    /// shape: each face's construction source and whether it is unchecked, from the face of this
+    /// body it is (by the history), and this body's regularization protection. `Ok(None)` when no
+    /// other kernel holds the body or its kernel gives no answer, or one with another number of
+    /// parts than groups (logged): the record answers then. A position that is not a lump is
+    /// refused as the record path refuses it; the kernel's own refusal (or panic) is returned.
     fn held_parts(&self, groups: &[Vec<usize>]) -> Result<Option<Vec<Body>>> {
         use crate::history::FaceOrigin;
         let Some(held) = self.held_body() else { return Ok(None) };
@@ -6419,7 +6495,11 @@ impl Body {
             log::warn!("the body {} holds answers {} parts for {} groups; its record answers", held.backend(), made.len(), groups.len());
             return Ok(None);
         }
-        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self)).collect::<Result<Vec<_>>>()?;
+        let still_unchecked = |part: Body| match part.history().map(|h| crate::rigor::unchecked_from(h, &[self])) {
+            Some(unchecked) => part.with_unchecked_faces(unchecked),
+            None => part,
+        };
+        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self).map(still_unchecked)).collect::<Result<Vec<_>>>()?;
         let Some(all) = self.face_sources.as_ref() else {
             return Ok(Some(parts.into_iter().map(|p| p.inherit_regularization_protection(self)).collect()));
         };
@@ -7095,6 +7175,17 @@ mod section_tests {
         assert!(matches!(section_failure(what, solidcore_ops::Error::Unsupported("material on both sides")), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
+    }
+
+    /// Area samples asked for under a stopped token end as `Stopped`, not with the points.
+    #[test]
+    fn area_samples_stop_with_the_work_over_the_thread() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        assert!(!body.area_samples(0.5, 1000).unwrap().points.is_empty());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let made = stop.within(|| body.area_samples(0.5, 1000));
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
     }
 
     /// Cancelled and out-of-fuel work reaches the caller as `Stopped`, in the words a failure had:
