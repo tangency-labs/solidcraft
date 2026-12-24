@@ -3905,20 +3905,34 @@ fn blend_impl_tried(
     // 0.994347 (the bound 1.004347 less 0.01) where the reduced round was then built at 1.004.
     // Where the refusal carries the bound, the size built first is the search's own next under
     // it, the size that search ends on where every size under the bound builds; the estimate is
-    // built only where that one is not. Two blends more for a refusal at most, never a search.
-    let under_the_bound = below
-        .filter(|_| kind == Blend::Round && fit == FitKind::Radius)
-        .and_then(|bound| candidate_under(bound, asked, estimate));
+    // built only where that one is not. Never a search.
+    // Where the rounds take a face whole, the bound itself comes first: rounds of a plate, a bar
+    // or a cube at half its width across are its full round, capsule or ball, which build at the
+    // bound and nowhere past it. It is built, and named, as a refusal shows it: at six decimals,
+    // rounded down, so the size read off the refusal is the size that built (a third of 20 shown
+    // as 6.666667 is past the bound). One blend more again, and none for a caller that searches
+    // on from the size named ([`with_searched_sizes`]).
+    let round_bound = below.filter(|_| kind == Blend::Round && fit == FitKind::Radius);
+    let at_the_bound = round_bound
+        .filter(|_| {
+            why == Some(RoomReason::FaceConsumed)
+                && corners == Corners::Filled
+                && !SEARCHED_SIZES.with(std::cell::Cell::get)
+        })
+        .and_then(shown_below)
+        .filter(|&size| size > estimate && size < asked);
+    let under_the_bound = round_bound.and_then(|bound| candidate_under(bound, asked, estimate));
     // (#31451) and, once the caller's own check has refused one of those builds, the search's
     // grid point next under the estimate: that check can refuse a knife-edge just under the
-    // bound (a corner piece thinner than about 1e-4) where the next grid size passes it. Three
+    // bound (a corner piece thinner than about 1e-4) where the next grid size passes it. Four
     // blends more for a refusal at most, never a search.
     // A size that reads as the size asked to six decimals, which is how an application words it
     // ("5" for 4.9999999), would offer the size just refused: it is not named, and where neither
     // is any other the grid point next under the size asked is built instead.
     let is_smaller = |size: &f64| *size < asked && !reads_alike(*size, asked);
-    let mut sizes_tried: Vec<f64> = under_the_bound
+    let mut sizes_tried: Vec<f64> = at_the_bound
         .into_iter()
+        .chain(under_the_bound)
         .chain([estimate])
         .filter(is_smaller)
         .collect();
@@ -4123,6 +4137,45 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(ESTIMATED_SIZES.with(|c| c.replace(true)));
+    f()
+}
+
+/// `size` rounded down to the six decimals a refusal shows it with: the largest number of six
+/// decimals not past it, but for the rounding `size` was computed with (half of 20 comes as
+/// 9.999999999999998, and is 10). `None` where that is not a positive number.
+#[expect(
+    clippy::float_arithmetic,
+    reason = "a size as it is written, not geometry"
+)]
+fn shown_below(size: f64) -> Option<f64> {
+    let nearest: f64 = format!("{size:.6}").parse().ok()?;
+    let shown = if nearest - size > 1e-9 {
+        format!("{:.6}", nearest - 1e-6).parse().ok()?
+    } else {
+        nearest
+    };
+    (shown.is_finite() && shown > 0.0).then_some(shown)
+}
+
+thread_local! {
+    /// [`with_searched_sizes`] is running on this thread.
+    static SEARCHED_SIZES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with a round it makes on this thread refused as too large naming the size a search for
+/// the largest that fits starts from and ends on ([`largest_that_fits`]: the next of its sizes
+/// under the bound, or the kernel's estimate), never the bound itself: for a caller that reduces
+/// a round to fit from the size its refusal names, whose result is saved with designs and so
+/// must not follow what a refusal suggests to a reader.
+pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SEARCHED_SIZES.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SEARCHED_SIZES.with(|c| c.replace(true)));
     f()
 }
 

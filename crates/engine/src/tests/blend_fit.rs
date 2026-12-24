@@ -1173,6 +1173,70 @@ fn a_cube_reduced_to_fit_saved_by_0_69_0_keeps_its_size() {
     stays_as_saved_until_its_size_changes("reduced-cube-half-side-0.69.0.sc", "Round", 9.99, rounded(9.99), rounded(10.0));
 }
 
+/// A 10 x 25 x 9.9 bar with its four long edges asked at 6, reduced to fit, as SolidCraft 0.69.0
+/// saved it (`reduced-bar-long-edges-0.69.0.sc`): reduced to 4.95, so `(4 - pi) 4.95^2` is gone along
+/// 25. A refusal's suggestion may name another size than it did, but a reduced radius is still
+/// searched from the size it was: made new the bar comes out as 0.69.0 made it, and the saved file
+/// opens and rechecks with nothing to say.
+#[test]
+fn a_bar_s_round_reduced_to_fit_comes_out_as_0_69_0_reduced_it() {
+    let want = 25.0 * (10.0 * 9.9 - (4.0 - PI) * 4.95 * 4.95);
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.box", json!({"length": 10, "width": 25, "height": 9.9, "corner": [0, 0, 0]}));
+    let along = json!([[0, 12.5, 0], [10, 12.5, 0], [0, 12.5, 9.9], [10, 12.5, 9.9]]);
+    run(&mut fresh, "solid.fillet", json!({"edges": along, "radius": 6, "fit": "reduce"}));
+    let made = volume(&mut fresh);
+    assert!((made - want).abs() < 1e-6, "made here: {made} vs {want}");
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reduced-bar-long-edges-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let kept = volume(&mut opened);
+    assert!((kept - want).abs() < 1e-6, "opened: {kept} vs {want}");
+}
+
+/// The radius a refusal suggests builds, as it is shown: read back off the words, as the Fillet
+/// dialog's button reads it, on widths whose half has more decimals than are shown and on a
+/// pentagon's prism. Each is half the width to the decimals shown.
+#[test]
+fn a_radius_a_refusal_suggests_builds_as_it_is_shown() {
+    let read = |s: &mut Session, edges: &serde_json::Value, r: f64, what: &str| -> f64 {
+        let refused = s.execute("solid.fillet", &json!({"edges": edges, "radius": r})).map(|_| ()).expect_err(what);
+        match refused.largest_fit() {
+            Some(solidcraft_kernel::BlendFit::Radius(named)) => named,
+            other => panic!("{what}: {other:?} in {refused}"),
+        }
+    };
+    for w in [20.0, 20.0 / 3.0, 7.123_456_789, 13.333_333_4, 333.33] {
+        for long in [1.0, 2.5] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": w, "width": w * long, "height": w, "corner": [0, 0, 0]}));
+            let mid = w * long / 2.0;
+            let edges = json!([[0, mid, 0], [w, mid, 0], [0, mid, w], [w, mid, w]]);
+            for over in [1.001, 1.2] {
+                let what = format!("{w} x {long}, asked {over} of half");
+                let named = read(&mut s, &edges, w / 2.0 * over, &what);
+                assert!((named - w / 2.0).abs() < 2e-6, "{what}: {named}");
+                run(&mut s, "solid.fillet", json!({"edges": edges, "radius": named}));
+                let (got, want) = (volume(&mut s), w * long * (w * w - (4.0 - PI) * named * named));
+                assert!((got - want).abs() < 1e-9 * want, "{what}, at {named}: {got} vs {want}");
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let at: Vec<[f64; 2]> = (0..5).map(|i| (0.3 + f64::from(i) * PI * 0.4).det_sin_cos()).map(|(y, x)| [7.7 * x, 7.7 * y]).collect();
+    run(&mut s, "sketch.line", json!({"points": at, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 31}));
+    let rim: Vec<[f64; 3]> = (0..5).map(|i| [(at[i][0] + at[(i + 1) % 5][0]) / 2.0, (at[i][1] + at[(i + 1) % 5][1]) / 2.0, 31.0]).collect();
+    let named = read(&mut s, &json!(rim), 7.0, "a pentagon's prism");
+    run(&mut s, "solid.fillet", json!({"edges": rim, "radius": named}));
+}
+
 /// The design of `rounded-rim-over-a-hole-0.67.1.sc` (#33635): a disc of radius 20, 10 thick,
 /// a hole of radius 0.5 at (18.5, 0) cut 2 down from the top, and the top rim rounded 3. The
 /// hole stands inside the round's band (the round's face reaches 17 from the axis), and its
