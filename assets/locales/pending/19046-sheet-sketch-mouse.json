@@ -174,5 +174,30 @@
     "ui.drawing_fill_tool.solid": "단색",
     "ui.drawing_sheet_sketch_tool.outline": "이 선은 곡면의 윤곽선입니다. 모서리를 선택하세요.",
     "ui.drawing_sheet_sketch_tool.pick": "스케치할 뷰 또는 그 옆의 시트를 클릭하세요. 뷰 위에서도 시트에 스케치하려면 {key} 키를 누른 채 클릭하세요."
+  },
+  "en-GB": {
+    "ui.drawing_fill_tool.solid": "Solid colour"
+  },
+  "hi": {
+    "cmd.sketch_dimension_value": "डायमेंशन का मान बदलें",
+    "sketch.error.paper_definition": "शीट पर बना डायमेंशन कोई पैरामीटर परिभाषित नहीं कर सकता। एक मान लिखें, या ऐसा व्यंजक जो डिज़ाइन के पैरामीटर इस्तेमाल करता हो।",
+    "sketch_sheet.dimension_gone": "स्केच बदल गया है। डायमेंशन फिर से खोलें।",
+    "sketch_sheet.sizes_in_view": "माप मॉडल के हैं, दृश्य के स्केल पर बने हुए।",
+    "sketch_sheet.sizes_on_paper": "माप वही हैं जो छपेंगे।",
+    "sketch_sheet.view_not_drawn": "इस स्केच का दृश्य नहीं बना है, इसलिए स्केच दिखाया नहीं जा सकता।",
+    "ui.drawing_browser_fill": "भराव {number}",
+    "ui.drawing_fill_tool.crossed": "45° पर आड़ी-तिरछी रेखाएँ",
+    "ui.drawing_fill_tool.edit": "भराव संपादित करें",
+    "ui.drawing_fill_tool.lines": "45° पर रेखाएँ",
+    "ui.drawing_fill_tool.lost": "जिस आकृति के लिए यह भराव बना था, वह अब उसके स्केच में नहीं है। भराव हटाएँ, या स्केच में किया गया बदलाव पूर्ववत करें।",
+    "ui.drawing_fill_tool.no_shape": "यहाँ स्केच की कोई बंद आकृति नहीं है।",
+    "ui.drawing_fill_tool.no_sketch": "इस शीट पर भरने के लिए कोई स्केच नहीं है। पहले {command} से एक बंद आकृति बनाएँ।",
+    "ui.drawing_fill_tool.not_whole": "यह आकृति भरी नहीं जा सकती: एक रेखा इसके किनारे को काटती है। जहाँ रेखाएँ एक-दूसरे को काटती हैं, वहाँ उन्हें ट्रिम करें।",
+    "ui.drawing_fill_tool.pattern": "पैटर्न",
+    "ui.drawing_fill_tool.pen": "रेखा की चौड़ाई",
+    "ui.drawing_fill_tool.pick": "स्केच की किसी बंद आकृति को भरने के लिए उसके अंदर क्लिक करें।",
+    "ui.drawing_fill_tool.solid": "ठोस रंग",
+    "ui.drawing_sheet_sketch_tool.outline": "वह रेखा एक वक्र फलक की बाहरी रेखा है। कोई किनारा चुनें।",
+    "ui.drawing_sheet_sketch_tool.pick": "किसी दृश्य पर स्केच बनाने के लिए उस पर क्लिक करें, या उसके बगल में शीट पर। दृश्य के ऊपर भी शीट पर स्केच बनाने के लिए {key} दबाए रखें।"
   }
 }
