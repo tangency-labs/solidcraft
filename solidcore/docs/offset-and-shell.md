@@ -503,6 +503,13 @@ itself leaves a sliver of the zone and is still refused
 (`a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid`), as is a piece whose corners
 touch a further face.
 
+A face that runs through the point where a dip's ball touches the face beside the round, a pocket's
+wall cut down there, is not tangent to the ball and can cross its zone once both have moved. Most
+such shells build with the two taken as only touching, as the tangent faces there are, and are made
+so. One that is refused is made again with the pair cut (), and kept where no hollow
+is lost and the wall is nowhere thinner than asked
+().
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
