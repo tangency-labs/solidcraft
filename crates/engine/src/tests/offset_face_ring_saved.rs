@@ -200,3 +200,21 @@ fn an_end_moved_in_twice_keeps_the_lip_as_one_move_does() {
         }
     }
 }
+
+/// `offset-face-lip-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`): the part
+/// of #38230 with its end moved in by 1.106. 0.69.0 cut the lip off and saved 8376.493, the same
+/// integral up to the outside meeting, with no error. Opened, it is shown as saved; the rebuild
+/// keeps the lip, says it came out differently and keeps the saved one, and Undo shows the lip.
+#[test]
+fn a_part_0_69_0_cut_the_lip_off_has_it_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-lip-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 8_376.493).abs() < 1e-3, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let want = lipped(REACHES_PAST, 360.0, 1.106);
+    assert!(rel(volume(&mut s), want) < 1e-9, "the rebuild: {} against {want}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
