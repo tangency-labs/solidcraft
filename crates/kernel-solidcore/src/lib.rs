@@ -121,6 +121,9 @@ pub mod history;
 pub mod hlr;
 mod iges_in;
 mod iges_out;
+mod inset;
+#[cfg(test)]
+mod inset_tests;
 mod intersection;
 #[cfg(test)]
 mod intersection_curve_tests;
@@ -514,6 +517,7 @@ pub use iges_in::iges_to_step_bytes;
 pub use iges_in::max_bytes as iges_max_bytes;
 pub use iges_in::set_max_bytes as set_iges_max_bytes;
 pub use iges_out::iges_export_bodies;
+pub use inset::inset_face;
 pub use intersection::MeetingEdge;
 pub use intersection::meeting_edges;
 pub use iso::IsoLine;
@@ -700,7 +704,7 @@ pub use splitface::has_cap_at;
 pub use splitface::has_sweep_end_cap_at;
 pub use splitface::split_at_facing_side;
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
-pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
+pub use splitface::{SplitTool, SweptCurve, curves3d_on_faces, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
 pub use step_crossing::SolidcoreStepCrossing;
@@ -1000,7 +1004,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
         Why::FaceCloses { .. } => Cause::FaceCloses,
         Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
         Why::LoopsCross { .. } => Cause::LoopsCross,
-        Why::LoopGapUncertified => Cause::LoopGap,
+        Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
         _ => return None,

@@ -102,6 +102,7 @@ use crate::surface::surface::p2::{drop_vectors, TsectCurveType, B_SPLINE_SURFACE
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 
+use super::folded_corner::{folded_corner, FoldedCorner};
 use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
@@ -555,10 +556,12 @@ impl SurfaceIntersector<'_> {
     ) -> Result<()> {
         // 1. For each surface, store UVPoint values and compute and save surface
         //    values (pos, 1st & 2nd derivs, and unitized normal).
-        for ((s, uv), (u_side, v_side)) in [SrfIndex::First, SrfIndex::Second]
+        let mut folded = [None; 2];
+        for (((s, uv), (u_side, v_side)), slot) in [SrfIndex::First, SrfIndex::Second]
             .into_iter()
             .zip(uv_values)
             .zip(sides)
+            .zip(&mut folded)
         {
             *point.uv_pos_mut(s) = uv;
             let flags = EvaluateFlags {
@@ -620,6 +623,14 @@ impl SurfaceIntersector<'_> {
 
             // save the unitized normal (status ignored)
             point.srf_eval_matrix_mut(s)[2][2] = norm.unitize_or_z();
+
+            // Not upstream (#37321): at a corner where the first derivatives are parallel, the
+            // normal the curves that cross them meet there
+            let folded = folded_corner(point.srf_eval_matrix(s), uv, self.domain(s));
+            if let Some(corner) = &folded {
+                point.srf_eval_matrix_mut(s)[2][2] = corner.normal;
+            }
+            *slot = folded;
         }
 
         // Classify the UVPoint Params
@@ -656,7 +667,7 @@ impl SurfaceIntersector<'_> {
             match previous {
                 None => {
                     // 3.a ensure the starter direction points into the surfaces
-                    drop_crv_deriv(point)?;
+                    self.drop_crv_deriv_at(&folded, point)?;
                     if leaves_domain(point) {
                         // negate the xsect starter direction
                         point.uv_curve_pv[0][1] = -point.uv_curve_pv[0][1];
@@ -776,7 +787,7 @@ impl SurfaceIntersector<'_> {
         }
 
         // 5. set IntersectCurve UV Tangents
-        drop_crv_deriv(point)?;
+        self.drop_crv_deriv_at(&folded, point)?;
 
         // 6. Compute/Store angle between normal vectors
         normal_angle(point)?;
@@ -827,7 +838,7 @@ impl SurfaceIntersector<'_> {
                     // opposite tangents: invert and recompute the UV tangents
                     if prev.crv_deriv().dot(point.crv_deriv()) < 0.0 {
                         point.curve_pv[1] = -point.curve_pv[1];
-                        drop_crv_deriv(point)?;
+                        self.drop_crv_deriv_at(&folded, point)?;
                     }
                 } else if point.point_type == IntersectionPointType::Crossing
                     && point.tangent_plane_angle_rad < self.start_parallel_tol_radians
@@ -835,10 +846,30 @@ impl SurfaceIntersector<'_> {
                     // the surfaces are tangent: take the previous curve tangent
                     // (unitized, status ignored) and recompute the UV tangents
                     point.curve_pv[1] = prev.crv_deriv().unitize_or_z();
-                    drop_crv_deriv(point)?;
+                    self.drop_crv_deriv_at(&folded, point)?;
                     return Ok(());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// [`drop_crv_deriv`], with the derivative at a corner of `folded` from the corner
+    /// ([`FoldedCorner::uv_deriv`]) over a trace's first step.
+    fn drop_crv_deriv_at(
+        &self,
+        folded: &[Option<FoldedCorner>; 2],
+        p: &mut TsectPnt,
+    ) -> Result<()> {
+        let step = self.compute_step_size(0.0);
+        for (s, corner) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(folded) {
+            *p.uv_deriv_mut(s) = match corner.and_then(|c| c.uv_deriv(p.crv_deriv(), step)) {
+                Some(d) => d,
+                None => drop_vectors(p.srf_du(s), p.srf_dv(s), &[p.crv_deriv()])?
+                    .first()
+                    .copied()
+                    .unwrap_or(Vec2::new(0.0, 0.0)),
+            };
         }
         Ok(())
     }
