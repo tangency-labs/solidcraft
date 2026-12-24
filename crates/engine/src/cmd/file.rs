@@ -11385,6 +11385,48 @@ Shape { geometry Box { size 2 2 2 } }",
         s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
     }
 
+    /// #36009: designs 0.70.0 saved with one region of a rectangle and an ellipse touching its sides,
+    /// where it missed some of the regions found now. A region saved by its curves is the same one,
+    /// though the ellipse's own region runs a hair along the same sides; one saved by its number,
+    /// its curves bounding another region too, is another one now, so the body is kept as it was
+    /// saved and the open says so.
+    #[test]
+    fn a_region_saved_before_the_regions_round_a_touching_ellipse_were_found_keeps_its_body() {
+        let dir = tempfile::tempdir().unwrap();
+        // The design with `pick` saved in its Extrude, and the model with the region of `area` built.
+        let saved = |name: &str, size: [f64; 2], ellipse: Value, circle: Option<Value>, area: f64, pick: Value| {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [-size[0] / 2.0, -size[1] / 2.0], "p1": [size[0] / 2.0, size[1] / 2.0]})).unwrap();
+            s.execute("sketch.ellipse", &ellipse).unwrap();
+            if let Some(circle) = circle {
+                s.execute("sketch.circle.center", &circle).unwrap();
+            }
+            let sketch = s.execute("sketch.inspect", &json!({})).unwrap();
+            let index = sketch["profiles"].as_array().unwrap().iter().position(|p| (p["area_mm2"].as_f64().unwrap() - area).abs() < 1e-2).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"profiles": [index], "distance": 1, "body_name": "Plate"})).unwrap();
+            let model = s.model.saved(&s.doc).unwrap();
+            let mut doc = (*s.doc).clone();
+            let solidcraft_doc::FeatureKind::Extrude { profiles, .. } = &mut doc.features.last_mut().unwrap().kind else { panic!("no extrude") };
+            *profiles = serde_json::from_value(pick).unwrap();
+            let mut opened = Session::default();
+            let reply = opened.execute("doc.open", &json!({"path": with_stale_model(dir.path(), name, &doc, &model)})).unwrap();
+            let volume = volumes(&opened)[0].1;
+            assert!((volume - area).abs() < 1e-2, "{name}: {volume}, not {area}: {reply}");
+            reply.get("warnings").map(Value::to_string).unwrap_or_default()
+        };
+        let touching = json!({"center": [-0.003068872682645182, -0.00005697777832303856], "major": [0.0018499891463146102, 55], "minor_radius": 100});
+        let by_curves = json!({"type": "curves", "loops": [["l1", "e1", "l4"]]});
+        assert_eq!(saved("curves.sc", [200.0, 110.0], touching, None, 1180.459, by_curves), "");
+
+        let ellipse = json!({"center": [10.972337494166979, 0], "major": [10.968004156000779, 45], "minor_radius": 23.42967580915112});
+        let circle = json!({"center": [14.313152536616798, 26.178775229358422], "radius": 16.944018066828974});
+        let by_number = json!({"type": "indices", "indices": [1]});
+        let said = saved("number.sc", [120.0, 90.0], ellipse, Some(circle), 860.357, by_number);
+        assert!(said.contains("Plate came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    }
+
     /// A design opened from a model another build saved, whose rebuild here gives a body another
     /// shape, keeps the body as it was saved (the model the user saw): a Remove feature and a base
     /// feature holding the saved B-rep, one undo step that gives the rebuilt body back, an unsaved

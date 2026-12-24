@@ -23,6 +23,8 @@ mod shell_regressions;
 mod sketch3d_profiles;
 #[path = "sketch_analysis.rs"]
 mod sketch_analysis;
+#[path = "sketch_crossing_curves.rs"]
+mod sketch_crossing_curves;
 #[path = "sketch_drag_target.rs"]
 mod sketch_drag_target;
 #[path = "step_merge_regressions.rs"]
