@@ -514,6 +514,36 @@ takes **Constant radius** and **Exact** fit. Its **Setback** is how far along ea
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
 
+In **Modify → Draft**, turn on **Tangent** to fill an undercut under a round. Pick the curved
+face and a neutral plane that touches or cuts the part. Draft finds the reflect lines where
+the new walls meet the round at the requested slope. It extends those walls to the plane,
+adds the missing material and keeps the part on the far side of the plane. The contact lines
+move when you edit the angle. At 0° they follow the silhouette.
+
+Use a version that supports **Tangent** to edit and export the design. If an older version
+offers **Undo** because it kept the saved shape, close without saving and reopen the original
+in a supporting version. Saving the recovered shape can leave a fixed copy in History
+that still replaces the drafted body after a rebuild.
+
+If you already saved the recovery, use the original file if available. Otherwise, work on
+a copy in a version that supports **Tangent**. For a body named Roll, for example,
+[suppress](timeline-2d.md#suppressing-features) **Roll Saved Model**, then the **Remove Roll**
+step immediately before it. Check any later features that depend on the saved copy.
+Before exporting, change the draft angle, confirm the final body changes, then restore
+the intended angle.
+
+Use the outer cylindrical faces of a convex, uniform extrusion with a line-and-arc profile,
+a whole sphere or a ring torus. Pull perpendicular to the plane, across the extrusion or
+along the ring axis. Other shapes, including freeform faces, are refused. Scripts can set
+`pull` to the opposite plane normal to fill the other side. This example pulls up from XY.
+
+```json
+[
+  {"command": "solid.cylinder", "params": {"base": [0, 0, 10], "axis": "X", "radius": 10, "height": 20}},
+  {"command": "solid.draft", "params": {"faces": [[10, 10, 10]], "neutral": "XY", "angle": "5 deg", "tangent": true}}
+]
+```
+
 Parting Draft drafts every wall of a body away from a parting plane, on both sides, without the
 need to pick faces. It is meant for a pattern or a casting that splits at a parting line. Walls
 are the faces that run along the direction of pull, which is square to the parting plane: flat
@@ -566,21 +596,21 @@ local segment. Preview does not change the design; OK creates one editable timel
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
 
-## Splitting a body with a surface
+## Splitting a body with another body
 
-**Split Body** (Model › Modify, or Surface › Edit) can cut a body with an open surface body of any
-shape. You don't pick the surface body as a whole at first: you pick one of its faces, then say
-that all of it cuts.
+**Split Body** (Model › Modify, or Surface › Edit) can cut a body with a surface body of any shape,
+or with a solid.
 
 1. Start **Split Body**.
 2. For **Body to split**, pick the body you want to cut.
-3. For **Splitting tool**, click a face of the surface body.
-4. A **Cut with** choice appears. Pick **Whole surface body**.
-5. Press OK.
+3. For **Splitting tool**, pick the other body in the Browser. Or click a face of it in the view:
+   a **Cut with** choice appears, and **Whole body** makes all of it cut.
+4. Press OK.
 
-The surface cuts as it is, without being extended, so it must reach all the way through the body.
-To cut with several surface bodies at once, add the rest under **Other surface bodies**; each of
-them must cut something.
+A solid leaves two pieces: the part inside it, and the rest. The solid itself stays as it was. A
+surface cuts as it is, without being extended, so it must reach all the way through the body.
+To cut with several bodies at once, add the rest under **Other bodies**; each of them must cut
+something.
 
 The other two choices under **Cut with** are **Face, extended** (the default: the one face you
 clicked, carried on past its edges) and **Picked faces** (that face and any you add under
@@ -844,7 +874,7 @@ still be added through `set`. The fields of the common features:
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
-| Draft | `angle`, `faces`, `neutral`, `pull`, `body` |
+| Draft | `angle`, `faces`, `neutral`, `pull`, `body`, `tangent` (fill undercuts from the reflect lines) |
 | Parting Draft | `plane`, `angle`, `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
 | Offset face | `distance`, `faces`, `body` |
 | Transform Face | `face`, `body`, `translate`, `rotate_axis`, `origin`, `angle` |

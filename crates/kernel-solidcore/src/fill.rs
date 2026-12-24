@@ -1157,12 +1157,14 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
     for patch in &fill.patches {
         let mut uses = Vec::with_capacity(patch.sides.len());
         for side in &patch.sides {
-            let line = |interval: [f64; 2], at: [[f64; 2]; 2]| Curve2::Spline {
-                knots: vec![interval[0], interval[0], interval[1], interval[1]],
-                points: at.to_vec(),
+            // A polyline in (u, v), its points at their curve parameters, in order.
+            let line = |at: &[(f64, [f64; 2])]| {
+                let mut knots: Vec<f64> = at.iter().take(1).chain(at).map(|(t, _)| *t).collect();
+                knots.extend(at.last().map(|(t, _)| *t));
+                Curve2::Spline { knots, points: at.iter().map(|(_, p)| *p).collect() }
             };
             match *side {
-                IsoSide::Edge { edge: k, from, to, uv } => {
+                IsoSide::Edge { edge: k, from, to, uv, ref via } => {
                     let &Piece { edge: e, forward, interval: [plo, phi] } = chain.get(k).ok_or_else(|| fail("side"))?;
                     let edge = record.edges.get(e).ok_or_else(|| fail("edge reference"))?;
                     let [a, z] = edge.interval;
@@ -1188,8 +1190,14 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                             id
                         }
                     };
-                    let at = if along { uv } else { [uv[1], uv[0]] };
-                    uses.push(PartUse { edge: id, forward: along, given: Some(line([lo, hi], at)) });
+                    let [start, end] = uv;
+                    let mut at = vec![(tf, start)];
+                    at.extend(via.iter().map(|&(t, p)| (tau(t), p)));
+                    at.push((tt, end));
+                    if !along {
+                        at.reverse();
+                    }
+                    uses.push(PartUse { edge: id, forward: along, given: Some(line(&at)) });
                 }
                 IsoSide::Spoke { spoke, forward, uv } => {
                     let id = match spoke_of.get(&spoke) {
@@ -1230,7 +1238,8 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                         }
                     };
                     let at = if forward { uv } else { [uv[1], uv[0]] };
-                    uses.push(PartUse { edge: id, forward, given: Some(line([0.0, 1.0], at)) });
+                    let [start, end] = at;
+                    uses.push(PartUse { edge: id, forward, given: Some(line(&[(0.0, start), (1.0, end)])) });
                 }
             }
         }
