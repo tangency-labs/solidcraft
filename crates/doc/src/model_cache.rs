@@ -2477,7 +2477,6 @@ impl Model {
                 r.warning = crate::eval::without_slow_cut_note(r.warning.take());
             }
         }
-        crate::eval::note_loose_letters(doc, &mut results);
         let has_capture_position = stepper.is_some();
         let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();
         let unkept = results.iter().filter(|r| r.unkept).count();
@@ -2608,6 +2607,8 @@ impl Model {
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
+        // Last, with the bodies each feature made filled in above.
+        crate::eval::note_loose_letters(doc, &mut model.results);
         Ok(model)
     }
 }

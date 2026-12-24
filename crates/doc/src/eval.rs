@@ -36675,6 +36675,7 @@ fn retained_outline_notes(doc: &Document, f: &Feature, st: &ModelState) -> Vec<S
 
 /// The start and end of the note a Combine carries when a text has letters no feature uses.
 const LOOSE_LETTERS_START: &str = "letters left as separate bodies: ";
+const LOOSE_LETTERS_OF: &str = " of the text ";
 const LOOSE_LETTERS_END: &str = " (extrude the text with the operation Join, and new letters join too)";
 /// The most bodies [`loose_letters_note`] names; it counts the rest.
 const MAX_LOOSE_LETTERS_NAMED: usize = 8;
@@ -36688,24 +36689,33 @@ const MAX_LOOSE_LETTERS_NAMED: usize = 8;
 /// the timeline names or changed them: letters left apart in the middle of a word, or used
 /// elsewhere, are meant. One Combine says it, the last of those that pick the most letters. `st`
 /// is the state after the whole timeline: a later Join of all bodies takes letters it never names.
-fn loose_letters_note(doc: &Document, f: &Feature, st: &ModelState) -> Option<String> {
+/// `active` is the timeline's features that take part: a suppressed or rolled back one uses nothing.
+fn loose_letters_note(active: &[&Feature], f: &Feature, st: &ModelState) -> Option<String> {
     use solidcraft_sketch::LinkSource;
     use std::collections::HashSet;
     fn joined(g: &Feature) -> Option<impl Iterator<Item = &str>> {
         match &g.kind {
-            FeatureKind::Combine { target, tools, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } if !g.suppressed => {
+            FeatureKind::Combine { target, tools, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } => {
                 Some(std::iter::once(target).chain(tools).map(|b| b.0.as_str()))
             }
             _ => None,
         }
     }
     let mine: HashSet<&str> = joined(f)?.collect();
-    for g in doc.features.iter().take_while(|g| g.id != f.id) {
+    for g in active.iter().take_while(|g| g.id != f.id) {
         let FeatureKind::Extrude { sketch, operation: Operation::NewBody, .. } = &g.kind else { continue };
         let Some(made) = st.feature_bodies.get(&g.id).filter(|made| made.iter().any(|b| mine.contains(b.as_str()))) else { continue };
         // Every outline of the sketch is a text's: a body made of anything else is no letter.
         let Some(ss) = st.sketch(sketch.0) else { continue };
-        let texts: Vec<&LinkSource> = ss.sketch.links.iter().filter(|l| matches!(l.source, LinkSource::Text { .. })).map(|l| &l.source).collect();
+        let texts: Vec<&str> = ss
+            .sketch
+            .links
+            .iter()
+            .filter_map(|l| match &l.source {
+                LinkSource::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
         let lettered = |c: &solidcraft_sketch::Curve| {
             c.link.as_deref().and_then(|id| ss.sketch.link(id)).is_some_and(|l| matches!(l.source, LinkSource::Text { .. }))
         };
@@ -36713,15 +36723,15 @@ fn loose_letters_note(doc: &Document, f: &Feature, st: &ModelState) -> Option<St
             continue;
         }
         let picks = |h: &Feature| joined(h).map_or(0, |names| names.collect::<HashSet<_>>().iter().filter(|n| made.iter().any(|b| b == *n)).count());
-        if doc.features.iter().max_by_key(|h| picks(h)).is_none_or(|h| h.id != f.id) {
+        if active.iter().max_by_key(|h| picks(h)).is_none_or(|h| h.id != f.id) {
             continue;
         }
         // A feature that takes the extrude itself (a Combine whose tools are the feature's bodies,
         // a Pattern of it) follows its letters.
-        if doc.features.iter().any(|h| h.id != g.id && h.kind.referenced_features().contains(&g.id)) {
+        if active.iter().any(|h| h.id != g.id && h.kind.referenced_features().contains(&g.id)) {
             continue;
         }
-        let used: HashSet<String> = doc.features.iter().filter(|h| h.id != g.id).flat_map(|h| h.kind.input_bodies()).collect();
+        let used: HashSet<String> = active.iter().filter(|h| h.id != g.id).flat_map(|h| h.kind.input_bodies()).collect();
         let Some(last) = made.iter().rposition(|b| used.contains(b)) else { continue };
         if made.iter().filter(|b| used.contains(*b)).count() < 2 {
             continue;
@@ -36738,15 +36748,35 @@ fn loose_letters_note(doc: &Document, f: &Feature, st: &ModelState) -> Option<St
         }
         let mut names = loose.iter().take(MAX_LOOSE_LETTERS_NAMED).map(|b| format!("`{b}`")).collect::<Vec<_>>().join(", ");
         if let Some(more) = loose.len().checked_sub(MAX_LOOSE_LETTERS_NAMED).filter(|n| *n > 0) {
-            names.push_str(&format!(" and {more} more"));
+            names.push_str(&format!(", \u{2026} (+{more})"));
         }
-        let of = match texts.as_slice() {
-            [text] => format!("the {}", text.describe_with(&|id| doc.feature_label(id)).replace(['\n', '\r'], " ")),
-            _ => "the texts".into(),
-        };
-        return Some(format!("{LOOSE_LETTERS_START}{names} of {of}{LOOSE_LETTERS_END}"));
+        let mut of = format!("\"{}\"", texts.first()?.chars().take(20).collect::<String>().replace(['\n', '\r'], " "));
+        if texts.len() > 1 {
+            of.push_str(", \u{2026}");
+        }
+        return Some(format!("{LOOSE_LETTERS_START}{names}{LOOSE_LETTERS_OF}{of}{LOOSE_LETTERS_END}"));
     }
     None
+}
+
+/// The loose-letter note of a Combine's warning, read back from its English wording so the
+/// interface can say it in its own language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LooseLettersText<'a> {
+    pub before: &'a str,
+    /// The bodies, backtick-quoted, and how many more there are.
+    pub bodies: &'a str,
+    /// The text they are letters of, in quotes.
+    pub text: &'a str,
+    pub after: &'a str,
+}
+
+/// The [`LooseLettersText`] in `warning`, when it holds the note.
+pub fn loose_letters_parts(warning: &str) -> Option<LooseLettersText<'_>> {
+    let start = warning.match_indices(LOOSE_LETTERS_START).map(|(i, _)| i).find(|&i| i == 0 || warning[..i].ends_with("; "))?;
+    let (bodies, rest) = warning[start + LOOSE_LETTERS_START.len()..].split_once(LOOSE_LETTERS_OF)?;
+    let (text, after) = rest.split_once(LOOSE_LETTERS_END)?;
+    Some(LooseLettersText { before: &warning[..start], bodies, text, after })
 }
 
 /// Give each Combine the loose-letter note it has now, in place of any it held. It depends on the
@@ -36754,12 +36784,13 @@ fn loose_letters_note(doc: &Document, f: &Feature, st: &ModelState) -> Option<St
 /// a Combine taken over as it was gains or loses its note with a change further on.
 pub(crate) fn note_loose_letters(doc: &Document, results: &mut [FeatureResult]) {
     let Some(last) = results.iter().rev().find(|r| !r.skipped).map(|r| r.state.clone()) else { return };
+    let active: Vec<&Feature> = doc.features.iter().zip(results.iter()).filter(|(_, r)| !r.skipped).map(|(f, _)| f).collect();
     for (f, r) in doc.features.iter().zip(results.iter_mut()) {
         if !matches!(f.kind, FeatureKind::Combine { .. }) || r.skipped || r.error.is_some() {
             continue;
         }
         r.warning = without_loose_letters(r.warning.take());
-        if let Some(note) = loose_letters_note(doc, f, &last) {
+        if let Some(note) = loose_letters_note(&active, f, &last) {
             append_warning(&mut r.warning, note);
         }
     }

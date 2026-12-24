@@ -611,6 +611,10 @@ impl LocaleNames for Locale {
             return format!("{out}{rest}");
         }
 
+        if let Some(note) = solidcraft_engine::doc::loose_letters_parts(text) {
+            let message = tr!(self, "diagnostic.loose_letters", bodies = note.bodies, text = note.text);
+            return format!("{}{message}{}", note.before, note.after);
+        }
         if let Some(before) = text.strip_suffix(solidcraft_engine::doc::WHOLE_PROFILE_TOO_MANY_CURVES) {
             return format!("{before}{}", tr!(self, "diagnostic.whole_profile_too_many_curves"));
         }
