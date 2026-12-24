@@ -123,7 +123,7 @@ fn a_block_a_hair_in_a_rounded_slab_joins_past_both_rounds() {
         run(&mut s, "solid.fillet", json!({"edges": [[50, 80, 20]], "radius": 5, "body": "A", "type": "curvature"}));
         run(&mut s, "solid.fillet", json!({"edges": [[0, 32, 20]], "radius": 3, "body": "A"}));
         let slab = volume(&mut s);
-        let (length, width) = (47.509_831_891_760_835, 104.202_369_295_748_57);
+        let (length, width) = (47.509_831_891_760_83, 104.202_369_295_748_57);
         run(
             &mut s,
             "solid.box",
