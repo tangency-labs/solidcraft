@@ -1659,7 +1659,7 @@ fn short_edges_last(
     other: &Brep,
     state: &ManifoldState,
 ) -> Result<Vec<(EdgeId, EdgeId)>> {
-    let mut pairs = Vec::with_capacity(state.edges.len());
+    let mut pairs = Vec::new();
     let mut short = Vec::new();
     for (&e, &oe) in state.edges.iter().zip(&state.other_edges) {
         let edge = primary.edge(e)?;
@@ -4159,7 +4159,10 @@ fn editing_stages(
     let mut settled = false;
     let mut order = EdgeOrder::Merge;
     let mut contradicted = None;
-    for _ in 0..10 {
+    // each reading of the edges has ten passes of its own to settle in
+    let mut passes = 0;
+    while passes < 10 {
+        passes += 1;
         for &f in faces.keep.iter().chain(&faces.delete) {
             if let Some(of) = intersector.face_mate(f) {
                 intersector.remove_relationship(f, of)?;
@@ -4256,6 +4259,7 @@ fn editing_stages(
                         open_loop_evidence(kernels, primary, other, state, operation, faces)?;
                     if contradicted.is_some() {
                         order = EdgeOrder::ShortLast;
+                        passes = 0;
                         continue;
                     }
                 }
@@ -4265,6 +4269,7 @@ fn editing_stages(
                             .is_some()
                     {
                         order = EdgeOrder::MergeAgain;
+                        passes = 0;
                         continue;
                     }
                     contradicted = None;
@@ -4295,8 +4300,9 @@ fn editing_stages(
     if operation != BooleanOperation::ExtractSeparate {
         repair_lists(primary, other, operation, faces)?;
     }
-    // The stages above can still divide an operand; where they do not, the contradiction stands.
-    let contradicted = contradicted.filter(|_| undivided(operation, faces));
+    // The stages above can still divide an operand; where they do not, or where a later reading
+    // never settled, the contradiction stands.
+    let contradicted = contradicted.filter(|_| !settled || undivided(operation, faces));
     if operation == BooleanOperation::ImprintClassify || options.imprint_and_classify_faces {
         label_classification(state, intersector, faces, attributes)?;
         return Ok(true);
