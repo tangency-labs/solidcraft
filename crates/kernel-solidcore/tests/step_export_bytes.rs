@@ -226,6 +226,9 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
     ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "f7782d6c77101166"),
     ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "181beb71c36cec65"),
+    ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "8c11e609432bf566"),
+    ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "8af2bc7e0866eb6c"),
+    ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "5b50e1879221c959"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "7614453f81959c23"),
@@ -233,6 +236,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/block_hole_two_half_arc_rims.step", "7f4a648928f0c5a8"),
     ("tests/step-regressions/block_hole_two_half_arc_rims_reversed.step", "ff13e4841fd6b528"),
     ("tests/step-regressions/block_vertex_off_its_edges.step", "0d7ed3c3a0dde2c0"),
+    ("tests/step-regressions/box_edge_short_of_its_vertex.step", "48be0d57168efbac"),
     ("tests/step-regressions/cone_band_rims_same_winding.step", "965316f7dce060a6"),
     ("tests/step-regressions/cone_band_split_rim_same_winding.step", "9d5e70fcd44060ad"),
     ("tests/step-regressions/cr_edgetol_0001.step", "e3406ee40ccdfb19"),
@@ -269,6 +273,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/tube_fitted_edge_seam_vertex.step", "7849cb9448066ed5"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "755d089ebdf2a70c"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1316f683b5c0bd50"),
+    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "75791aa3e10d3b28"),
     ("(assembly)", "86173d4e44182a16"),
 ];
 
@@ -417,6 +422,7 @@ fn step_export_keeps_its_bytes_and_reads_back() {
         author: "a".into(),
         organization: "o".into(),
         description: "d".into(),
+        ..Default::default()
     };
     let out = step_export_products(&products, 0, &header).unwrap();
     table.push(("(assembly)".into(), digest(&out)));
