@@ -452,7 +452,8 @@ the intersection tolerance of its edge by enclosure, from where it crosses the e
 vertex and inside the other face, is kept the same way, but only while the curve's next point on
 either side of that vertex lies farther from it than the radius within which the imprint combines
 two vertex definitions (`run_vertex_is_crowded`, `intersect/curve_class/p7.rs`): closer, the vertex
-is not held apart from them and the run is removed. A run within the intersection tolerance is a
+is not held apart from them and the run is removed. The same goes for a run the curve ends with
+at that vertex: it has no neighbour past the vertex to be joined to by mistake. A run within the intersection tolerance is a
 speck, which collapses onto its vertex.
 
 **A face on the surface of the other body's face.** A tool face T that lies on the surface of
