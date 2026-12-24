@@ -571,7 +571,8 @@ pub enum ProfileCorner {
 /// `None` for an open path; where the path crosses the plane between its joints nearer the
 /// profile; where neither holds, as for a profile square to the arriving span alone; and for a
 /// profile at the path's own start across its first span, which is where the path starts already.
-/// Spans are read at `samples + 1` stations; `tol` is how far off the plane counts as on it.
+/// Spans are read at `samples + 1` stations, and where they turn back towards the plane between two;
+/// `tol` is how far off the plane counts as on it.
 #[must_use]
 pub fn profile_corner(
     path: &[PathSpan],
@@ -597,10 +598,34 @@ pub fn profile_corner(
     let at = leaving.start();
     let samples = samples.max(1);
     let stations = |s: &PathSpan| -> Option<Vec<(Vec3, f64)>> {
-        (0..=samples)
-            .map(|i| s.along(i as f64 / samples as f64))
-            .map(|q| q.map(|(p, _)| (p, height(p))))
-            .collect()
+        // The point, its height, and how fast the height grows there.
+        let read = |f: f64| {
+            s.along(f)
+                .map(|(p, t)| (p, height(p), crate::vector::dot(n.into(), t.into())))
+        };
+        let mut out: Vec<(Vec3, f64)> = Vec::with_capacity(samples + 1);
+        let mut last: Option<(f64, f64)> = None;
+        for i in 0..=samples {
+            let f = i as f64 / samples as f64;
+            let (p, h, rate) = read(f)?;
+            // The span turns back between the two stations, and may cross the plane twice there.
+            if let Some((mut lo, before)) = last.filter(|(_, before)| before * rate < 0.0) {
+                let mut hi = f;
+                for _ in 0..50 {
+                    let mid = 0.5 * (lo + hi);
+                    if read(mid)?.2 * before > 0.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let (p, h, _) = read(lo)?;
+                out.push((p, h));
+            }
+            last = Some((f, rate));
+            out.push((p, h));
+        }
+        Some(out)
     };
     let in_plane = |s: &[(Vec3, f64)]| s.iter().all(|(_, h)| h.abs() <= tol);
     let (_, t_in) = arriving.tangents()?;
@@ -781,6 +806,32 @@ mod tests {
         let near = |y: f64| stands(&path, v(0.0, 1.0), y);
         assert_eq!(near(2.0), Some(ProfileCorner::Leaving(4)));
         assert_eq!(near(38.0), None);
+        // An arc of radius 1 whose lowest point, over (1, 0), is `lift` above the plane y = 0 and
+        // between two stations. Below it, the arc crosses the plane at 1 +- sqrt(2e-4), nearer the
+        // profile than the corner at the origin.
+        let dips = |lift: f64| {
+            let (a, b, c) = (v(0.0, 0.0), v(10.0, 0.0), v(2.0, 1.0 + lift));
+            let arc = PathSpan::Arc {
+                a: c,
+                center: v(1.0, 1.0 + lift),
+                axis: up,
+                angle: std::f64::consts::TAU - 0.2,
+            };
+            let line = |a: Vec3, b: Vec3| PathSpan::Line { a, b };
+            let (f, e) = (v(5.0, 5.0), v(0.0, -10.0));
+            let path = [
+                line(a, b),
+                line(b, c),
+                arc,
+                line(arc.end(), f),
+                line(f, e),
+                line(e, a),
+            ];
+            let plane = plane_new(a, v(1.0, 0.0, 0.0), up).unwrap();
+            profile_corner(&path, &plane, v(1.0, 0.0), 32, 1e-6)
+        };
+        assert_eq!(dips(1e-4), Some(ProfileCorner::Arriving(6)));
+        assert_eq!(dips(-1e-4), None);
     }
 
     /// An arc of negative angle runs the other way round its axis, and its tangents say so:
