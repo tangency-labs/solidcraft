@@ -470,6 +470,64 @@ const COUNTERS: usize = 92;
 #[derive(Debug, Default)]
 pub(crate) struct Counted(Vec<(u8, u64)>);
 
+/// Not upstream (tangency-labs/solidcraft#37129): whether the insets of two plane faces that share
+/// an edge are cut where they cross again further along its line, and whether any were. Only a
+/// shell asks for it: one that cut some and is refused is made again without those cuts.
+#[derive(Debug, Default)]
+pub struct InsetCrossings {
+    cut: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl InsetCrossings {
+    /// Whether such crossings are cut.
+    #[must_use]
+    pub fn cut(&self) -> bool {
+        self.cut.get()
+    }
+
+    /// Notes that one was cut.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Cuts them from here on, or not. Whether one was cut since this was last called.
+    pub fn set_cut(&self, cut: bool) -> bool {
+        self.cut.set(cut);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#37233): whether an inset leaves alone the short walls
+/// that close up between a corner of the void and one of the material, and whether it met any
+/// that it did not. Only a shell asks for it: one that was refused after such a wall was taken
+/// out is made again with those walls left to the merge.
+#[derive(Debug, Default)]
+pub struct ShortWalls {
+    left_alone: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl ShortWalls {
+    /// Whether such walls are left alone.
+    #[must_use]
+    pub fn left_alone(&self) -> bool {
+        self.left_alone.get()
+    }
+
+    /// Notes that one was taken out.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Leaves them alone from here on, or not. Whether one was taken out since this was last
+    /// called.
+    pub fn leave_alone(&self, leave: bool) -> bool {
+        self.left_alone.set(leave);
+        self.met.replace(false)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -2768,6 +2826,12 @@ pub struct Kernel {
     /// the steps of a boolean or a blend whose cost once grew with the square of the body's
     /// size, for tests and profiling. They change no result.
     pub work_counters: WorkCounters,
+    /// Not upstream (tangency-labs/solidcraft#37129): how a shell's insets of two plane faces
+    /// that share an edge are taken where they cross again further along it.
+    pub inset_crossings: InsetCrossings,
+    /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
+    /// up beside a corner of the void.
+    pub short_walls: ShortWalls,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -2982,6 +3046,9 @@ impl Kernel {
             )),
             // (building cache trees does none of the counted work)
             work_counters: WorkCounters::default(),
+            // (building cache trees insets no face)
+            inset_crossings: InsetCrossings::default(),
+            short_walls: ShortWalls::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3126,6 +3193,8 @@ impl Kernel {
             certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
+            inset_crossings: InsetCrossings::default(),
+            short_walls: ShortWalls::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
