@@ -252,8 +252,8 @@ pub(crate) const SPLIT_SHEETS: [&str; 3] = ["ui.split_body.cut_with.extended", "
 const SPLIT_SHEET_PARAMS: [&str; 3] = ["extended", "faces", "body"];
 /// Split Body's input for the tool body's other faces, shown when the picked faces cut.
 pub(crate) const SPLIT_TOOL_FACES: &str = "ui.split_body.tool_faces";
-/// Split Body's input for more surface bodies that cut with the tool's, shown when the whole
-/// surface body cuts (#13303).
+/// Split Body's input for more bodies that cut with the tool's, shown when the whole body cuts
+/// (#13303).
 pub(crate) const SPLIT_TOOL_BODIES: &str = "ui.split_body.tool_bodies";
 /// What an extrude's first input picks: profiles or planar faces, or curves too when thin.
 const EXTRUDE_ACCEPT: Accept = PROFILES | PLANAR_FACES;
@@ -744,6 +744,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 named_selections: bool,
                 /// Write the GD&T and dimensions on the model (`pmi`).
                 pmi: bool,
+                /// The AP242 edition declared: an index into `toolbar::STEP_EDITIONS`.
+                edition: usize,
             },
             Package(crate::dialogs_package::Package),
             ViewDxf {
@@ -2214,6 +2216,10 @@ impl Dialog {
                 .then(|| sketch_curve_edge(s, sel))
                 .flatten();
             let sel = as_edge.as_ref().unwrap_or(sel);
+            // A face or edge of a body hidden since it was picked can't be seen: not taken (#38788).
+            if matches!(sel, Sel::Face { body, .. } | Sel::Edge { body, .. } if !s.body_visible(body)) {
+                continue;
+            }
             // Align takes picked geometry as From, then To: what moves follows the From pick.
             if matches!(d.kind, Kind::Align { .. }) && matches!(sel, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }) {
                 if let Some(inp) = d.inputs.iter_mut().skip(1).find(|i| i.items.is_empty() && fits(i.accept, sel)) {
@@ -3704,12 +3710,11 @@ impl Dialog {
             self.error = Some(why);
             return;
         }
-        // Split Body's tool takes a whole body only when it is a surface body, not the one it
-        // splits, and says why not.
+        // Split Body's tool takes any whole body but the one it splits, and says why not.
         if matches!(self.kind, Kind::Split { .. })
             && self.active == 1
             && let Sel::Body { name } = &sel
-            && let Some(why) = split_tool_body_refusal(s, &self.inputs, name)
+            && let Some(why) = split_tool_body_refusal(&self.inputs, name)
         {
             self.error = Some(why);
             return;
@@ -3938,7 +3943,7 @@ impl Dialog {
         if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
             sels.retain(|sel| {
                 self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
-                    && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(s, &self.inputs, name).is_some())
+                    && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(&self.inputs, name).is_some())
             });
             let Some(tool) = sels.first() else { return };
             split_trim::prepare_tool_pick(self, tool);
@@ -8214,7 +8219,7 @@ fn point_cut_into_body(app: &SolveApp, d: &mut Dialog) {
 /// What [`solidcraft_engine::auto_operation`] depends on besides its parameters: the design
 /// (its revision counts every change, shown bodies too), which design it is, and the active
 /// component the extrude goes into.
-fn auto_operation_key(app: &SolveApp, params: &Value) -> u64 {
+pub(crate) fn auto_operation_key(app: &SolveApp, params: &Value) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     params.to_string().hash(&mut h);
@@ -8513,6 +8518,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
+    crate::dialogs_cell_grid::sync_direction(app, &mut d);
     // Target Bodies as they stand for the operation before it is chosen, so the check below runs
     // the inputs OK sends: a box the window's first pass adds after it would change the check's
     // inputs on its next pass (a first frame run again, #32529), setting that check aside.
@@ -8768,6 +8774,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 value_fields = fields;
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
+                // An Enter in this frame applies the mode just chosen with its direction.
+                crate::dialogs_cell_grid::sync_direction(app, d);
                 if cell_enter {
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 }
@@ -10250,6 +10258,17 @@ fn round_size(s: &Session, radius: &str) -> (&'static str, String) {
     }
 }
 
+/// A Cone's two sizes as its edit fields show them, as [`round_size`] shows one (#37527). The dialog
+/// has one choice of Diameter or Radius for both, so where only one was made with a diameter, both
+/// show as radii.
+fn cone_sizes(s: &Session, radius: &str, top_radius: &str) -> [(&'static str, String); 2] {
+    let as_radius = |(key, size): (&'static str, String)| if key == "diameter" { crate::length_input::scaled(&size, false) } else { size };
+    match (round_size(s, radius), round_size(s, top_radius)) {
+        (("diameter", bottom), ("diameter", top)) => [("diameter", bottom), ("top_diameter", top)],
+        (bottom, top) => [("radius", as_radius(bottom)), ("top_radius", as_radius(top))],
+    }
+}
+
 /// A stored value as its edit field shows it (#1936): a bare number is written with the unit the
 /// engine reads it in, "2" as "2 mm" for a length and "5" as "5 deg" for an angle, so the field
 /// and the on-canvas tag name the unit as the other dialogs do. The number keeps its stored text.
@@ -10710,12 +10729,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::SdfExport(f) = &d.kind {
         return crate::dialogs_sdf::run(app, f);
     }
-    if let Kind::StepExport { named_selections, pmi } = d.kind {
+    if let Kind::StepExport { named_selections, pmi, edition } = d.kind {
         // A keyboard confirmation can arrive while a save is holding the picker.
         if !crate::toolbar::FileAction::Export("step").enabled(app) {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
-        crate::toolbar::export_step(app, named_selections, pmi);
+        crate::toolbar::export_step(app, named_selections, pmi, edition);
         return Ok(());
     }
     if let Kind::Package(f) = &d.kind {
@@ -12764,10 +12783,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     }
                     p
                 }
-                // A whole surface body as the tool: what a face of it cutting with the whole
-                // surface body makes, found by a point on its first face.
+                // A whole body as the tool: what a face of it cutting with the whole body makes, found by a point on its first face.
                 Some(Sel::Body { name: b }) => {
-                    if let Some(why) = split_tool_body_refusal(s, &d.inputs, b) {
+                    if let Some(why) = split_tool_body_refusal(&d.inputs, b) {
                         return Err(why);
                     }
                     let world = crate::open_meshing::session_world(s);
@@ -12871,6 +12889,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 })
                 .collect();
             let faces = faces.ok_or("select faces first")?;
+            let mut bodies: Vec<&str> =
+                sels(d, 0).iter().filter_map(|sel| if let Sel::Face { body, .. } = sel { Some(body.as_str()) } else { None }).collect();
+            bodies.sort_unstable();
+            bodies.dedup();
+            if bodies.len() > 1 {
+                return Err(tr!("ui.offset_face_several_bodies", bodies = &bodies.join(", ")));
+            }
             ("solid.offset_face", with_single_body(json!({"faces": faces}), sels(d, 0)))
         }
         Kind::TransformFace { translate, axis, custom_axis, angle, explicit_pivot, origin } => {
@@ -14783,15 +14808,38 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
 }
 
+/// The direction the Plane at Angle dialog turns about for the sketch line `sel`, drawn along
+/// `drawn`: the way the edited plane keeps while it has that line (#38476), else the one the
+/// active component gives a followed axis, as the command reads it.
+pub(crate) fn turning_dir(app: &SolveApp, d: &Dialog, sel: &Sel, drawn: Vec3) -> Vec3 {
+    use solidcraft_engine::doc::construct::GeoRef;
+    let kept = || {
+        let FeatureKind::ConstructionPlane { plane } = &app.session.doc.feature(d.editing?.0)?.kind else { return None };
+        let PlaneRef::AtAngle { line: Some(line), .. } = plane.unreversed().0 else { return None };
+        let GeoRef::SketchCurve { sketch, curve } = line.as_ref() else { return None };
+        (crate::selection::curve_pick(curve, *sketch, app.session.active_sketch) == *sel).then(|| plane.along_line(line)).flatten()
+    };
+    match kept() {
+        Some(true) => drawn,
+        Some(false) => -drawn,
+        None => {
+            let frame = app.session.active_component_frame();
+            let local = solidcraft_engine::doc::mat_inverse(&frame).map_or(drawn, |into| solidcraft_engine::doc::apply_vector(&into, drawn));
+            if solidcraft_engine::doc::construct::canonical_dir(local) == local { drawn } else { -drawn }
+        }
+    }
+}
+
 /// The axis the Plane at Angle dialog turns about, as the command reads it: the picked axis, a
 /// sketch line or an edge, or the axis an edited feature stored (numbers, a name, or a saved
 /// reference).
 pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     if let Some(sel) = d.inputs.get(1).and_then(|i| i.items.first()) {
         // A sketch line goes to the command as a reference (#28545), and the command turns about
-        // it in the direction the model gives every followed axis: the handle turns the same way.
+        // it in the direction the model gives every followed axis, or the one an edited plane keeps
+        // on its line (#38476): the handle turns the same way.
         if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
-            return axis_of(app, sel).map(|(origin, dir)| (origin, solidcraft_engine::doc::construct::canonical_dir(dir)));
+            return axis_of(app, sel).map(|(origin, drawn)| (origin, turning_dir(app, d, sel, drawn)));
         }
         return picked_axis(app, sel);
     }
@@ -16183,13 +16231,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, references } => {
             let mut d = start("solid.cone")?;
+            let [bottom, top] = cone_sizes(s, radius, top_radius);
             d.kind = Kind::Primitive {
                 cmd: "solid.cone",
-                fields: vec![
-                    ("radius", stored_length(s, radius)),
-                    ("top_radius", stored_length(s, top_radius)),
-                    ("height", stored_length(s, height)),
-                ],
+                fields: vec![bottom, top, ("height", stored_length(s, height))],
                 operation: op_index(operation),
                 at: None,
                 refs: Default::default(),
@@ -18029,6 +18074,69 @@ mod refused_ok_tests {
         assert!(dir.x > 0.99, "{dir:?}");
     }
 
+    /// #38476: a plane made about a sketch line keeps its side as the line turns past 135 degrees,
+    /// and the handle of its editor turns the way the plane does, with a plane picked and without.
+    /// A new plane about the turned line takes the side a new one gets there.
+    #[test]
+    fn the_angle_handle_of_an_edited_plane_turns_the_way_the_plane_keeps() {
+        for base in [json!("XY"), Value::Null] {
+            let mut session = solidcraft_engine_app::session();
+            session.execute("parameters.add", &json!({"name": "A", "expression": "134 deg"})).unwrap();
+            let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+            session.execute("sketch.line", &json!({"points":[["0 mm", "0 mm"], ["20 mm*cos(A)", "20 mm*sin(A)"]],"ids":["hinge"]})).unwrap();
+            session.execute("sketch.finish", &json!({})).unwrap();
+            let axis = json!({"sketch": sketch, "curve": "hinge"});
+            let made = session.execute("construct.plane.at_angle", &json!({"base": base, "axis": axis, "angle": "30 deg"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+            session.execute("parameters.change", &json!({"name": "A", "expression": "136 deg"})).unwrap();
+            let app = SolveApp::new(session, Default::default());
+            let about = |d: &Dialog| {
+                if base.is_null() { crate::canvas::one_line_turn(&app, d).unwrap().1.1 } else { angle_axis(&app, d).unwrap().1 }
+            };
+            let edit = for_feature(&app, made, None).expect("the plane edits");
+            assert!(about(&edit).y > 0.6, "along the line as drawn, as at 134 degrees: {:?}", about(&edit));
+            let mut new = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
+            new.inputs[1].items = vec![Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) }];
+            assert!(about(&new).x > 0.6, "a new plane turns about +X there: {:?}", about(&new));
+        }
+    }
+
+    /// #38476: in a part turned half round, a line along the part's X runs against the world's. The
+    /// plane takes its side from the part, so the handle turns about the world's -X there: for a new
+    /// plane, one being edited, and one saved before planes kept their side.
+    #[test]
+    fn the_angle_handle_in_a_turned_part_turns_the_way_its_plane_does() {
+        for base in [json!("XY"), Value::Null] {
+            let mut session = solidcraft_engine_app::session();
+            session.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+            session.execute("occurrence.move", &json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "180 deg"})).unwrap();
+            let sketch = session.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+            session.execute("sketch.line", &json!({"points": [[0, 0], [20, 0]], "ids": ["hinge"], "infer": false})).unwrap();
+            session.execute("sketch.finish", &json!({})).unwrap();
+            let axis = json!({"sketch": sketch, "curve": "hinge"});
+            let made = session.execute("construct.plane.at_angle", &json!({"base": base, "axis": axis, "angle": "30 deg"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+            let mut app = SolveApp::new(session, Default::default());
+            let about = |app: &SolveApp, d: &Dialog| {
+                if base.is_null() { crate::canvas::one_line_turn(app, d).unwrap().1.1 } else { angle_axis(app, d).unwrap().1 }
+            };
+            let mut new = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
+            new.inputs[1].items = vec![Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) }];
+            assert!(about(&app, &new).x < -0.99, "new: {:?}", about(&app, &new));
+            let edit = for_feature(&app, made, None).expect("the plane edits");
+            assert!(about(&app, &edit).x < -0.99, "edited: {:?}", about(&app, &edit));
+            let doc = std::sync::Arc::make_mut(&mut app.session.doc);
+            let FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { along_line, .. } } = &mut doc.feature_mut(made).unwrap().kind else {
+                panic!("a plane at an angle")
+            };
+            assert_eq!(along_line.take(), Some(true));
+            let older = for_feature(&app, made, None).expect("the plane edits");
+            assert!(about(&app, &older).x < -0.99, "saved before: {:?}", about(&app, &older));
+        }
+    }
+
     /// A box, and a hole dialog with a position picked on its top.
     fn hole_dialog() -> Harness {
         let mut h = Harness::new();
@@ -18736,16 +18844,11 @@ fn put_split_tool_bodies(d: &Dialog, tool: &str, first_feature: Option<u64>, p: 
     Ok(())
 }
 
-/// Why Split Body's tool refuses body `name` picked whole: the body it splits, or a solid (a
-/// solid cuts only by a picked face of it). `None` for another surface body.
-fn split_tool_body_refusal(s: &Session, inputs: &[SelInput], name: &str) -> Option<String> {
+/// Why Split Body's tool refuses body `name` picked whole: it is the body it splits. `None` for
+/// any other body.
+fn split_tool_body_refusal(inputs: &[SelInput], name: &str) -> Option<String> {
     let splits = inputs.first().and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { name: b } if b == name));
-    if splits {
-        return Some(tr!("ui.split_body.tool_body_itself").to_string());
-    }
-    let world = crate::open_meshing::session_world(s);
-    let solid = world.body(name).is_some_and(|b| !b.body.is_surface());
-    solid.then(|| tr!("ui.split_body.tool_body_solid", body = name))
+    splits.then(|| tr!("ui.split_body.tool_body_itself").to_string())
 }
 
 /// A point on surface body `b`'s first face, by which `solid.split_body` finds a whole surface

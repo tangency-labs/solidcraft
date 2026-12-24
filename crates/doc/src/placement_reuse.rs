@@ -737,6 +737,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             continuity: _,
             rails_leaning: _,
             measured_spacing: _,
+            measured_ends: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -1310,6 +1311,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        pieces_never_asked: _,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
