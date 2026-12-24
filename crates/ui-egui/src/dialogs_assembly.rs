@@ -2351,11 +2351,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 }
                 let reveal = std::mem::take(&mut f.show_limits);
                 let limits = [Field::section("joint_limits", "Limits", false, limits).reveal(reveal)];
-                enter |= if reveal || f.limits_first_frame.is_some() {
-                    host.show_in_view(limits, &mut f.limits_first_frame)
-                } else {
-                    host.show(limits)
-                };
+                enter |=
+                    if reveal || f.limits_first_frame.is_some() { host.show_in_view(limits, &mut f.limits_first_frame) } else { host.show(limits) };
                 if search_action && let Some(id) = f.editing {
                     if searching {
                         f.search = None;
