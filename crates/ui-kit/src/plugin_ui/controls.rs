@@ -195,10 +195,14 @@ pub static CONTROLS: &[Control] = &[
         draw: |ui, node, out| {
             let label = node.text("label", out);
             let source = node.text("value", out);
-            // While the field has focus its text is the user's; then the usual draft holds it until
-            // the plugin's value follows.
+            // Once the user edits the text it is theirs while the field has focus; then the usual
+            // draft holds it until the plugin's value follows. Until they do, the field shows the
+            // plugin's value, and leaving it sends nothing: with `grant` a path sent is a path
+            // the plugin may read.
             let editing = ui.scope_id().with(("plugin-ui-file-text", node.id));
-            let mut path = ui.ctx().data_mut(|data| data.get_temp::<String>(editing)).unwrap_or_else(|| {
+            let typed = ui.ctx().data_mut(|data| data.get_temp::<String>(editing));
+            let mut edited = typed.is_some();
+            let mut path = typed.unwrap_or_else(|| {
                 out.shown(ui, node, Value::String(source.clone())).as_str().map_or_else(|| source.clone(), str::to_owned)
             });
             let (mut enter, mut browse) = (false, None);
@@ -217,12 +221,13 @@ pub static CONTROLS: &[Control] = &[
                 .inner
             });
             out.publish(node, &response);
-            if response.has_focus() {
-                ui.ctx().data_mut(|data| data.insert_temp(editing, path.clone()));
-            } else {
+            edited |= response.changed();
+            if !response.has_focus() {
                 ui.ctx().data_mut(|data| data.remove::<String>(editing));
+            } else if edited {
+                ui.ctx().data_mut(|data| data.insert_temp(editing, path.clone()));
             }
-            if (enter || response.lost_focus()) && path != source {
+            if edited && (enter || response.lost_focus()) && path != source {
                 out.hold(ui, node, Value::String(source), Value::String(path.clone()));
                 out.change(node, Value::String(path));
             }

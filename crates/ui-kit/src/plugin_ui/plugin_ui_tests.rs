@@ -221,6 +221,45 @@ fn two_file_controls_side_by_side_each_keep_their_own_typing() {
     assert_eq!(entered.fired, vec![Fired { id: "mesh".into(), kind: EventKind::Change, entry: "set-mesh".into(), value: Some(json!("ab")) }]);
 }
 
+/// The plugin changes the path while the user only has the cursor in the field. The old path was
+/// never the user's choice, so it isn't sent, by leaving the field or by Enter, and with
+/// `grant: read` the plugin gets no read of it.
+#[test]
+fn a_file_control_sends_nothing_when_only_the_plugin_changed_the_path() {
+    let tree = file(json!({"grant": "read", "value": {"bind": "/mesh"}}));
+    for enter in [false, true] {
+        let ctx = context();
+        let shown = std::cell::Cell::new("/old/part.stl");
+        let mesh = |path: &str| -> Option<Value> { (path == "/mesh").then(|| json!(shown.get())) };
+        let host = Host { prefix: "plugin-panel:follow:main", data: &mesh, browse: None, read_once: "Read once." };
+        let step = |events: Vec<egui::Event>| {
+            let mut drawn = Drawn::default();
+            frame(&ctx, events, |ui| drawn = draw(ui, &tree, &host, &declared).unwrap());
+            drawn
+        };
+        step(Vec::new());
+        let field = solidcraft_ui_registry::rect_of("plugin-panel:follow:main:mesh").expect("the field publishes its handle");
+        let click = field.left_center() + egui::vec2(8.0, 0.0);
+        let mut fired = Vec::new();
+        for events in [pointer(click, true), pointer(click, false), Vec::new()] {
+            fired.extend(step(events).fired);
+        }
+        assert!(ctx.memory(|memory| memory.focused()).is_some(), "the cursor is in the field");
+        shown.set("/new/part.stl");
+        fired.extend(step(Vec::new()).fired);
+        if enter {
+            fired.extend(step(key(egui::Key::Enter)).fired);
+        } else {
+            let away = field.center_bottom() + egui::vec2(0.0, 200.0);
+            fired.extend(step(pointer(away, true)).fired);
+            fired.extend(step(pointer(away, false)).fired);
+        }
+        fired.extend(step(Vec::new()).fired);
+        assert!(ctx.memory(|memory| memory.focused()).is_none(), "the field was left");
+        assert_eq!(fired, Vec::new(), "enter: {enter}");
+    }
+}
+
 #[test]
 fn a_file_control_without_a_file_dialog_or_grant_has_no_browse_and_no_note() {
     let ctx = context();
