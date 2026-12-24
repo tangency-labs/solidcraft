@@ -700,7 +700,7 @@ pub fn tangent_reach(k: &Kernel, operands: &[&Brep], tol: f64) -> Result<f64> {
         ..BoundingBoxOptions::default()
     };
     let mut joint = Extent3d::new();
-    for b in operands {
+    for &b in operands {
         joint = joint.union(&calculate_bounding_box(k, b, opts)?);
     }
     if joint.is_init() {
