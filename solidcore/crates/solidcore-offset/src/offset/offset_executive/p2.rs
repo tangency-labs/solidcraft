@@ -5639,6 +5639,9 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#38534) An inward shell that kept such a wall because a wall beside
+/// it goes first is held to the same two checks, and refused where it fails one.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -5652,17 +5655,32 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    let wall = -options.offset.distance;
     kernel.short_walls.leave_alone(false);
+    kernel.short_walls.take_stayed();
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);
+    let stayed = kernel.short_walls.take_stayed();
     let refused = match first {
+        Ok(made) if stayed => {
+            let shell = &made.shell;
+            if !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+                && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+            {
+                return Ok(made);
+            }
+            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+            return Err(SolidError::offset(
+                OP_EXTENDED,
+                OffsetFailure::Unsound { what },
+            ));
+        }
         Err(e) if met && !e.is_cancelled() => e,
         r => return r,
     };
     kernel.short_walls.leave_alone(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.short_walls.leave_alone(false);
-    let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
         let shell = &made.shell;
         let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?

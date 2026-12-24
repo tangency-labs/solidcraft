@@ -332,3 +332,35 @@ fn two_short_walls_beside_each_other_are_hollowed() {
         );
     }
 }
+
+/// Two slots turned 30 and 60 degrees on one floor at 8, 2 and 3 deep, in a 30 x 24 x 20 block
+/// shelled 2 with the bottom open (solidcraft#38534). By hand: the block is 14400 less twice the
+/// two outlines' union in it (150 + 80 - 26.166) and once the deeper one's 80 more, 13912.332.
+/// The hollow is 26 x 20 (520) by 18, less each slot grown by the wall: from 6 to 12 the two
+/// cover 198.243 + 91.331 - 58.868 of the 520, from 12 to 13 the deeper one 91.331, which leaves
+/// 7884.433. So 6027.899 is left. A wall that runs on 1.18 past the corner of the grown slots was
+/// taken out, which cut a triangle of 1.216 off them over 6 of height: 6020.602, without a word.
+/// A shell may be refused, but never so.
+#[test]
+fn a_shell_of_two_turned_slots_keeps_the_corner_where_they_cross() {
+    let shallow = [
+        [-10.490_381_056_766_58, -5.830_127_018_922_193],
+        [15.490_381_056_766_58, 9.169_872_981_077_805],
+        [10.490_381_056_766_58, 17.830_127_018_922_195],
+        [-15.490_381_056_766_58, 2.830_127_018_922_194_5],
+    ];
+    let deep = [
+        [-1.535_898_384_862_246_5, 1.339_745_962_155_614],
+        [8.464_101_615_137_755, 18.660_254_037_844_386],
+        [1.535_898_384_862_246_5, 22.660_254_037_844_386],
+        [-8.464_101_615_137_755, 5.339_745_962_155_614_5],
+    ];
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let mut body = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
+    body = less(body, prism(&shallow, 8.0, 2.0));
+    body = less(body, prism(&deep, 8.0, 3.0));
+    assert!((body.volume(1e-10).unwrap() - 13_912.331_615).abs() < 1e-5);
+    if let Ok(v) = shelled(&body, [15.0, 12.0, 0.0], 2.0) {
+        assert!((v - 6_027.898_812).abs() < 1e-5, "{v}");
+    }
+}

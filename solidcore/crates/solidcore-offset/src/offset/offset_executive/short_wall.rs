@@ -24,6 +24,11 @@
 //! changed places along P'. N1' and N2' then meet on the branch they meet on at the distance
 //! where the three curves pass through one point.
 //!
+//! **A neighbour that goes first** (solidcraft#38534). N1 or N2 can shrink to nothing too, and
+//! before P would. P then runs on to the wall beyond that neighbour, and where it is left
+//! between the two it is not out: N1' and N2' do not meet, and joining them cuts a corner off
+//! the void.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::eliminated_strip::neighbour;
@@ -305,6 +310,53 @@ impl Wall {
     }
 }
 
+/// Whether wall `p` is left at the inset `d` although its corners with `kept` and `gone` have
+/// changed places: `gone`, whose other end is on the wall `beyond` it, has shrunk to nothing
+/// before `p` would, and `p` between `kept` and `beyond` has not. `other`, `corner` and `far`
+/// are the walls' own corners of `kept` and `p`, `p` and `gone`, and `gone` and `beyond`.
+/// Decided between planes only, whose lengths change evenly with the inset.
+fn outlasts(
+    p: Section,
+    [kept, gone, beyond]: [Section; 3],
+    [other, corner, far]: [P2; 3],
+    d: f64,
+    tol: f64,
+    parallel: f64,
+) -> bool {
+    let unit = |v: P2| {
+        let l = dot(v, v).sqrt();
+        v.map(|x| x / l)
+    };
+    let (of_p, of_gone) = (unit(sub(corner, other)), unit(sub(far, corner)));
+    // how far the wall `side`, inset by `at`, runs from `from` to `to` along `along`
+    let length = |side: Section, from: Section, to: Section, along: P2, at: f64| {
+        let side = side.inset(at, tol)?;
+        let meet = |s: Section| {
+            let s = s.inset(at, tol)?;
+            let (Section::Line { n: a, .. }, Section::Line { n: b, .. }) = (side, s) else {
+                return None;
+            };
+            if cross(a, b).abs() <= parallel {
+                return None;
+            }
+            side.crossings(s).map(|[x, _]| x)
+        };
+        Some(dot(sub(meet(to)?, meet(from)?), along))
+    };
+    let (Some(open), Some(shut)) = (
+        length(gone, p, beyond, of_gone, 0.0),
+        length(gone, p, beyond, of_gone, d),
+    ) else {
+        return false;
+    };
+    if open <= tol || shut >= -tol {
+        return false;
+    }
+    let first = d * open / (open - shut);
+    length(p, kept, gone, of_p, first).is_some_and(|l| l > tol)
+        && length(p, kept, beyond, of_p, d).is_some_and(|l| l > tol)
+}
+
 /// The straight line of edge `e`: its first point, its unit direction and its length.
 fn ruling(b: &Brep, e: EdgeId) -> Result<Option<(Point3, Vec3, f64)>> {
     let Some(CurveKind::Line(line)) = edge::curve(b, e)?.map(Curve::kind) else {
@@ -402,6 +454,50 @@ pub(super) fn closes(
     {
         return Ok(false);
     }
+    // A neighbour gone before the wall leaves it in place (the module notes).
+    let corners = [[0.0, 0.0], flat(q2)];
+    let neighbours = [(e1, f1, n1), (e2, f2, n2)];
+    for ((&(e, f, gone), &(_, _, kept)), (&corner, &other)) in neighbours
+        .iter()
+        .zip(neighbours.iter().rev())
+        .zip(corners.iter().zip(corners.iter().rev()))
+    {
+        let Some(height) = span(b, e, v, q1)? else {
+            continue;
+        };
+        // along `gone` from its corner with the wall
+        let (np, ns) = (wall.normal(corner), gone.normal(corner));
+        let t = [-ns[1], ns[0]];
+        let sense = (dot(np, t) * dot(ns, sub(other, corner))).signum();
+        let t = t.map(|x| x * sense);
+        // the next wall that way, at the wall's own height
+        let mut next: Option<(f64, P2, FaceId)> = None;
+        for (edge, q, beyond) in round_wall(b, f, gone, &of, v, slack)? {
+            let Some([low, high]) = span(b, edge, v, q1)? else {
+                continue;
+            };
+            let far = flat(q);
+            let along = dot(sub(far, corner), t);
+            if beyond != p
+                && high.min(height[1]) - low.max(height[0]) > tol
+                && along > tol
+                && next.is_none_or(|(nearest, ..)| along < nearest)
+            {
+                next = Some((along, far, beyond));
+            }
+        }
+        let Some((_, far, beyond)) = next else {
+            continue;
+        };
+        let Some(beyond) = of(beyond)? else {
+            continue;
+        };
+        let walls = [kept, gone, beyond];
+        if outlasts(wall, walls, [other, corner, far], d, tol, parallel) {
+            k.short_walls.note_stayed();
+            return Ok(false);
+        }
+    }
     // The walls beyond the two neighbours: where one of them comes back out past the pocket's
     // other end, the outline is not made right with this wall left out either, so the offset is
     // left to the refusal it has.
@@ -428,6 +524,15 @@ pub(super) fn closes(
         }
     }
     Ok(true)
+}
+
+/// How far along `v` from `origin` the straight edge `e` runs.
+fn span(b: &Brep, e: EdgeId, v: Vec3, origin: Point3) -> Result<Option<[f64; 2]>> {
+    Ok(ruling(b, e)?.map(|(from, along, length)| {
+        let start = (from - origin).dot(v);
+        let end = start + along.dot(v) * length;
+        [start.min(end), start.max(end)]
+    }))
 }
 
 /// The edges along `v` round the whole wall that face `f`, of section `wall`, is part of, each
@@ -519,6 +624,29 @@ mod tests {
             let want = 3.7 - (11.6_f64 * 11.6 - 3.8 * 3.8).sqrt() + 3.6;
             assert!((length - want).abs() < 1e-9, "{length} not {want}");
         }
+    }
+
+    /// Two slots turned 30 and 60 degrees. The first's long side runs 4.34 from its end to the
+    /// second's long side, which runs on 3.46 past it to its own end. Inset 2 the corner of the
+    /// two long sides is past that end of the second (-2 long, gone at 1.27), and the first's
+    /// side is left 1.18 long from its own end to the second's end: it is not out. At 1 the
+    /// second's side is still there.
+    #[test]
+    fn a_wall_beside_a_neighbour_that_goes_first_is_left() {
+        let (h, s) = (0.5, 0.866_025_403_784_438_6);
+        let line = |n: P2, on: P2| Section::Line { n, c: dot(n, on) };
+        let other = [10.490_381_056_766_58, 17.830_127_018_922_195];
+        let corner = [6.732_050_807_568_877, 15.660_254_037_844_387];
+        let far = [8.464_101_615_137_755, 18.660_254_037_844_386];
+        let wall = line([h, -s], other);
+        let walls = [
+            line([-s, -h], other),
+            line([-s, h], far),
+            line([-h, -s], far),
+        ];
+        let q = [other, corner, far];
+        assert!(outlasts(wall, walls, q, 2.0, 1e-6, 1e-3));
+        assert!(!outlasts(wall, walls, q, 1.0, 1e-6, 1e-3));
     }
 
     /// A hole of radius 6.4 about (-3.28, 6.3256) across the side x = 0 of a pocket whose
