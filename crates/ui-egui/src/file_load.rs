@@ -984,6 +984,9 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
     let cadmpeg_reads = step || solidcraft_engine::io::is_iges_path(path) || solidcraft_engine::io::is_native_cad_path(path);
     if cadmpeg_reads && app.preferences.cadmpeg_import {
         out.insert("reader".into(), json!("cadmpeg"));
+    } else if step && crate::toolbar::STEP_PMI_BY_DEFAULT {
+        // Only SolidCraft's own reader reads it.
+        out.insert("pmi".into(), json!(true));
     }
     out
 }
@@ -3023,7 +3026,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if request.kind == Kind::ReloadCloud
                         && let Some(panel) = app.tree.cloud_panel.as_mut()
                     {
-                        panel.depth = app.session.undo.len();
+                        panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
                     }
                     if request.kind == Kind::ChangeConfiguration {
                         if let Ok(result) = &r {
@@ -3193,6 +3196,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 crate::print_face_ui::say_left_out(app, text, true);
                             }
                         }
+                        crate::toolbar::say_pmi_read(app, &made.result, true);
                         if !request.insert() {
                             app.say_newer_file();
                             app.say_plugin_data();

@@ -579,10 +579,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("bench-agent") => bench_agent::run(&args[1..]),
         // The standard Assistant model test (#4851), run against a desktop app over its control channel.
         Some("bench-assistant") => bench_assistant::run(&args[1..]),
-        Some("--version" | "-V") => {
-            println!("solidcraft-cli {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
+        Some("--version" | "-V") => print_line(concat!("solidcraft-cli ", env!("CARGO_PKG_VERSION"))),
         // Asked-for help is not an error: usage on stdout, exit 0.
         Some("--help" | "-h" | "help") => {
             use std::io::Write as _;
@@ -2781,7 +2778,7 @@ fn cmd_bench_edit(args: &[String]) -> Result<(), String> {
     time(&mut s, "set back", "parameters.change", json!({"name": param, "expression": old}))?;
     time(&mut s, "undo", "edit.undo", json!({}))?;
     time(&mut s, "redo", "edit.redo", json!({}))?;
-    println!("{}", pretty(&json!(out)));
+    print_line(&pretty(&json!(out)))?;
     Ok(())
 }
 
@@ -2799,7 +2796,7 @@ fn bench_ops(mut s: Session, script: &str) -> Result<Session, String> {
         let t = std::time::Instant::now();
         s.world_state().map_err(|e| e.to_string())?.warm_meshes(|| true);
         let view_ms = t.elapsed().as_secs_f64() * 1000.0;
-        println!("{}", json!({"step": "op", "command": id, "ms": ms, "view_ms": view_ms}));
+        print_line(&json!({"step": "op", "command": id, "ms": ms, "view_ms": view_ms}).to_string())?;
         Ok(r)
     };
     for op in ops {
@@ -2829,7 +2826,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
     }
     let bytes = solidcraft_engine::io::limits::read(path, kind).map_err(|e| format!("{path}: {e}"))?;
     let read_ms = t.elapsed().as_secs_f64() * 1000.0;
-    println!("{}", json!({"step": "read", "ms": read_ms, "bytes": bytes.len()}));
+    print_line(&json!({"step": "read", "ms": read_ms, "bytes": bytes.len()}).to_string())?;
     let t = std::time::Instant::now();
     // The file as read, held until the timeline has evaluated it (as the import command does).
     let mut read = None;
@@ -2844,7 +2841,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
         solidcraft_engine::io::read_design_file(path, None::<fn(solidcraft_engine::io::DesignPreview)>).map_err(|e| e.to_string())?
     };
     let parse_ms = t.elapsed().as_secs_f64() * 1000.0;
-    println!("{}", json!({"step": "parse", "ms": parse_ms, "features": doc.features.len(), "saved_model": saved.is_some()}));
+    print_line(&json!({"step": "parse", "ms": parse_ms, "features": doc.features.len(), "saved_model": saved.is_some()}).to_string())?;
     if args.iter().any(|a| a == "--parse-only") {
         return Ok(());
     }
@@ -2854,9 +2851,11 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
     // Taken from the file: nothing evaluated (SOLIDCRAFT_NO_MODEL_CACHE evaluates anyway), or
     // only the features whose state a thinned file left out.
     let adopted = saved.is_some() && s.model.last_recomputed == 0;
-    println!("{}", json!({"step": "evaluate", "ms": t.elapsed().as_secs_f64() * 1000.0, "adopted": adopted, "recomputed": s.model.last_recomputed}));
+    print_line(
+        &json!({"step": "evaluate", "ms": t.elapsed().as_secs_f64() * 1000.0, "adopted": adopted, "recomputed": s.model.last_recomputed}).to_string(),
+    )?;
     for r in &s.model.results {
-        println!("{}", json!({"step": "feature", "id": r.id, "name": r.name, "ms": r.ms, "error": r.error}));
+        print_line(&json!({"step": "feature", "id": r.id, "name": r.name, "ms": r.ms, "error": r.error}).to_string())?;
     }
     let t = std::time::Instant::now();
     let st = s.world_state().map_err(|e| e.to_string())?;
@@ -2864,10 +2863,10 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
     // As the desktop app prepares a design it opened.
     st.warm_meshes(|| true);
     let triangles: usize = st.bodies.iter().map(|b| b.mesh().triangles.len()).sum();
-    println!(
+    print_line(&format!(
         "{}",
         json!({"step": "mesh", "ms": t.elapsed().as_secs_f64() * 1000.0, "place_ms": place_ms, "bodies": st.bodies.len(), "triangles": triangles})
-    );
+    ))?;
     // The imports' checks run on after the design shows, as in the app, which then takes the
     // parts they healed (an evaluation); each checked import is kept for the next open
     // (`use_step_import_store`). Waited for here, after the open's own steps are timed, so what
@@ -2879,7 +2878,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
     let mut s = s;
     let healed = s.settle_import_checks();
     solidcraft_engine::kernel::wait_for_kept_imports();
-    println!("{}", json!({"step": "import_checks", "ms": t.elapsed().as_secs_f64() * 1000.0, "healed": healed}));
+    print_line(&json!({"step": "import_checks", "ms": t.elapsed().as_secs_f64() * 1000.0, "healed": healed}).to_string())?;
     let flag = |name: &str| args.iter().position(|a| a == name);
     // `--save PATH`: save the opened design without its model cache (to PATH.plain.sc) and
     // as the app does, with it, then read the cache back.
@@ -2908,10 +2907,10 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            println!(
+            print_line(&format!(
                 "{}",
                 json!({"step": "save", "ms": save_ms, "bytes": bytes.len(), "plain_ms": plain_ms, "plain_bytes": plain_bytes, "cached_bodies": cached, "cache_read_ms": read_ms, "refused": refused, "cache_not_saved": saved.get("cache_not_saved")})
-            );
+            ))?;
             s
         }
         None => s,
@@ -2934,7 +2933,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
         (t.elapsed().as_secs_f64() * 1000.0, triangles)
     };
     let (ms, triangles) = plans(&st);
-    println!("{}", json!({"step": "display", "quality": q.id(), "ms": ms, "triangles": triangles}));
+    print_line(&json!({"step": "display", "quality": q.id(), "ms": ms, "triangles": triangles}).to_string())?;
     if let Some(i) = flag("--edit") {
         let (Some(name), Some(expr)) = (args.get(i + 1), args.get(i + 2)) else { return Err("--edit NAME EXPR".into()) };
         let mut s = s;
@@ -2946,10 +2945,10 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
         st.warm_meshes(|| true);
         let mesh_ms = t.elapsed().as_secs_f64() * 1000.0;
         let (ms, triangles) = plans(&st);
-        println!(
+        print_line(&format!(
             "{}",
             json!({"step": "edit", "quality": q.id(), "evaluate_ms": eval_ms, "mesh_ms": mesh_ms, "display_ms": ms, "triangles": triangles})
-        );
+        ))?;
     }
     Ok(())
 }

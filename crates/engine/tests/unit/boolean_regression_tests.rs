@@ -7977,6 +7977,158 @@ fn a_spline_side_combines_whichever_way_its_contact_reads() {
     }
 }
 
+/// #37283: two balls of radius 6 at the origin, A turned about Z, Y and Z again, each with the
+/// quarter a tall box takes beyond its corner on the Z axis cut away, then joined. A box turned
+/// `q` degrees takes the longitudes `q..q + 90`, so the join lacks only the longitudes both
+/// cuts take, `w` degrees of them: a wedge of the ball whose volume is `w / 360` of it.
+/// - quarters at 60 and 160 degrees: 60..150 and 160..250 do not meet, so the whole ball,
+///   4/3 pi 6^3 = 288 pi = 904.778684.
+/// - quarters at 45 and 120 degrees: 45..135 and 120..210 share 15 degrees, so
+///   288 pi (1 - 15 / 360) = 276 pi = 867.079572.
+/// - quarters at 75 and 160 degrees: 75..165 and 160..250 share 5 degrees, so
+///   288 pi (1 - 5 / 360) = 284 pi = 892.212314. These two build with the latitude taken from the
+///   height alone away from the poles.
+/// - quarters at 60 and 160, and 45 and 135 degrees, with other turns: the whole ball. These two
+///   build at the second try, with every latitude from the distance to the axis.
+#[test]
+fn turned_balls_cut_through_their_poles_join() {
+    for (turns, quarters, want) in [
+        ([90, 90, 40], [60, 160], 288.0),
+        ([210, 90, 200], [45, 120], 276.0),
+        ([300, 90, 150], [75, 160], 284.0),
+        ([300, 30, 150], [75, 160], 284.0),
+        ([240, 90, 150], [60, 160], 288.0),
+        ([300, 50, 200], [45, 135], 288.0),
+    ] {
+        let want = want * std::f64::consts::PI;
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{turns:?} {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": 6, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [[0, 0, 1], [0, 1, 0], [0, 0, 1]].into_iter().zip(turns) {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for ((body, tool), angle) in [("A", "QA"), ("B", "QB")].into_iter().zip(quarters) {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{turns:?}");
+        for b in &state.bodies {
+            assert!(b.body.validity().is_empty(), "{turns:?}: {:?}", b.body.validity());
+        }
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{turns:?}: {got} expected {want}");
+    }
+}
+
+/// #37283: two balls of radius 120 at the origin, each turned from its own half circle and with a
+/// wedge of longitudes taken off by a prism along Z, then joined. A is turned about X and loses
+/// 270..360 degrees, B is turned about Z and loses 210..276.46618394499177, so the join lacks the
+/// longitudes both lose, 270..276.46618394499177: it is 4/3 pi 120^3 (1 - 6.46618394499177 / 360) =
+/// 7108219.1316. With the latitude taken from the height alone the join passed every check and had
+/// no positive volume; with every latitude from the distance to the axis it is right.
+#[test]
+fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
+    let (r, lost) = (120.0_f64, 6.466_183_944_991_77);
+    let mut s = crate::session();
+    let mut run = |command: &str, params: Value| {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let b_x = [-0.536_923_575_407_261_2, -0.843_630_887_397_968_1, 0.0];
+    for (name, x_dir, y_dir, axis, from, wide) in
+        [("A", [0.0, half, -half], [1.0, 0.0, 0.0], "X", 270.0, 90.0), ("B", b_x, [0.0, 0.0, 1.0], "Z", 210.0, 60.0 + lost)]
+    {
+        run("sketch.create", json!({"name": format!("P{name}"), "plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": y_dir}}));
+        run("sketch.arc.three_point", json!({"start": [0, -r], "end": [0, r], "through": [r, 0]}));
+        run("sketch.line", json!({"points": [[0, r], [0, -r]], "infer": false}));
+        run("sketch.finish", json!({}));
+        run("solid.revolve", json!({"sketch": format!("P{name}"), "axis": axis, "angle": "360 deg", "operation": "new", "body_name": name}));
+        let mut points = vec![[0.0, 0.0]];
+        points.extend((0..=2).map(|k| {
+            let a = (from + wide * f64::from(k) / 2.0_f64).to_radians();
+            [1200.0 * cad_geom::det::cos(a), 1200.0 * cad_geom::det::sin(a)]
+        }));
+        points.push([0.0, 0.0]);
+        run("sketch.create", json!({"name": format!("W{name}"), "plane": {"origin": [0, 0, -600], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run("sketch.line", json!({"points": points, "infer": false}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", json!({"sketch": format!("W{name}"), "distance": 1600, "operation": "cut", "targets": [name]}));
+    }
+    run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r) * (1.0 - lost / 360.0);
+    let got = volume(&s, "A");
+    assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
+}
+
+/// The joins of #38360: balls of one size and centre, turned against each other, each with a
+/// wedge cut out through the poles, the wedges with nothing in common, so together they are the
+/// whole ball, 4/3 pi r^3. The joined body passed every check and held almost nothing (1e-8 mm3).
+/// A join can't hold less than its largest piece, so it is the whole ball, or it is refused.
+#[test]
+fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
+    for (case, script, r) in [
+        ("two pieces", include_str!("../../../../examples/regressions/ball_pieces_join_1.json"), 120.0_f64),
+        ("two pieces turned otherwise", include_str!("../../../../examples/regressions/ball_pieces_join_2.json"), 120.0),
+        ("three pieces", include_str!("../../../../examples/regressions/ball_pieces_join_3.json"), 6.0),
+    ] {
+        let script: Value = serde_json::from_str(script).unwrap();
+        let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
+        let mut s = crate::session();
+        for c in pieces {
+            s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+        if let Err(e) = s.execute(join["command"].as_str().unwrap(), &join["params"]) {
+            println!("{case}: refused: {e}");
+            continue;
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}");
+        let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
+/// Joins that hold exactly their largest piece, or all of them, stay joins: a ball inside a
+/// block (the block, 40^3) and inside a larger ball (4/3 pi 10^3), and a half ball standing on a
+/// block's top (40^3 + 2/3 pi 10^3).
+#[test]
+fn a_ball_inside_or_on_another_piece_joins() {
+    let ball = |r: f64| 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+    let block = json!({"corner": [-20, -20, -20], "length": 40, "width": 40, "height": 40, "operation": "new", "body_name": "A"});
+    let sphere = |r: f64, z: f64, name: &str| json!({"center": [0, 0, z], "radius": r, "operation": "new", "body_name": name});
+    for (case, target, tool, half, want) in [
+        ("inside a block", ("solid.box", block.clone()), sphere(5.0, 0.0, "B"), false, 64000.0),
+        ("inside a ball", ("solid.sphere", sphere(10.0, 0.0, "A")), sphere(5.0, 0.0, "B"), false, ball(10.0)),
+        ("standing on a block", ("solid.box", block), sphere(10.0, 20.0, "B"), true, 64000.0 + ball(10.0) / 2.0),
+    ] {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        };
+        run(target.0, target.1);
+        run("solid.sphere", tool);
+        if half {
+            run("solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 15, "operation": "new", "body_name": "C"}));
+            run("solid.combine", json!({"target": "B", "tools": ["C"], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        assert_eq!(s.model.state().bodies.len(), 1, "{case}");
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
 /// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
 /// the volume of the one body left, and whether it is valid.
 fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {
@@ -8016,4 +8168,45 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
     let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_fast_strip.step");
     let (volume, _) = imported_wall_drilled("fast-strip", wall, 17.254, 1.097);
     assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
+}
+
+/// #36830: two imported walls crossing where each has two triple knots a hair apart, the tool's pair
+/// 3e-6 mm beside the part's. A trace that has turned on the part's lines has to turn on both of the
+/// tool's: with those passed over, the strip between them was lost and the cut was refused. What is
+/// cut off and what is left add up to the part, 8707 mm³.
+#[test]
+fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() {
+    let dir = std::env::temp_dir().join(format!("sc-walls-crossing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (part, tool) = (dir.join("part.step"), dir.join("tool.step"));
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_part.step");
+    std::fs::write(&part, text).unwrap();
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_tool.step");
+    std::fs::write(&tool, text).unwrap();
+    let volume = |operation: &str| {
+        let mut s = crate::session();
+        s.execute("doc.open", &json!({"path": part.to_string_lossy()})).unwrap();
+        s.execute("file.insert_step", &json!({"path": tool.to_string_lossy()})).unwrap();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let [target, tool] = &names[..] else { panic!("{names:?}") };
+        s.execute(
+            "solid.move",
+            &json!({
+                "bodies": [tool],
+                "axis": [0.9927123834179058, 0.05192531932538789, 0.10874688511262008],
+                "angle": "148.05858093884638 deg",
+                "origin": [20.25, 20.25, 5.0],
+                "translate": [-5.512120440225117e-07, 1.332567921166006e-06, 2.7117897395651046e-06],
+            }),
+        )
+        .unwrap();
+        s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": operation})).unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume
+    };
+    let (left, off) = (volume("cut"), volume("intersect"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(left > 0.0 && off > 0.0);
+    assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
