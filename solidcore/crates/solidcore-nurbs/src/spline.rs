@@ -667,6 +667,39 @@ impl NurbsSurface {
             .ok_or_else(|| SplineError::Invalid(format!("the surface cannot be evaluated at ({u}, {v})")))
     }
 
+    /// The surface's area seen along the unit vector `normal` (what faces away counts against what
+    /// faces it), and the least and the greatest area it covers there per unit of the parameters.
+    /// Those two have opposite signs where the surface folds back over itself, seen that way.
+    /// Sampled at five points each way of every knot span, its ends included, so a fold between
+    /// them can be missed; `None` where it can't be evaluated.
+    pub fn seen_along(&self, normal: Vec3) -> Option<(f64, [f64; 2])> {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        // Boole's rule over a span: exact for polynomials of degree 5.
+        const NODES: [(f64, f64); 5] = [(0.0, 7.0 / 90.0), (0.25, 32.0 / 90.0), (0.5, 12.0 / 90.0), (0.75, 32.0 / 90.0), (1.0, 7.0 / 90.0)];
+        let nodes = |[lo, hi]: [f64; 2], knots: &[f64]| -> Vec<(f64, f64)> {
+            let mut breaks: Vec<f64> = knots.iter().copied().filter(|t| (lo..=hi).contains(t)).collect();
+            breaks.dedup();
+            let spans = breaks.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None });
+            spans.flat_map(|(a, b)| NODES.map(|(x, w)| ((a + (b - a) * x).clamp(a, b), w * (b - a)))).collect()
+        };
+        let ([du, dv], [ku, kv]) = (self.domain(), &self.knots);
+        let (us, vs) = (nodes(du, ku), nodes(dv, kv));
+        let (mut area, mut least, mut greatest) = (0.0, f64::INFINITY, f64::NEG_INFINITY);
+        for &(v, wv) in &vs {
+            for &(u, wu) in &us {
+                let (_, su, sv) = self.derivs([u, v])?;
+                let facing = su.cross(sv).dot(normal);
+                if !facing.is_finite() {
+                    return None;
+                }
+                area += facing * wu * wv;
+                least = facing.min(least);
+                greatest = facing.max(greatest);
+            }
+        }
+        Some((area, [least, greatest]))
+    }
+
     /// The widest gap between this surface along the straight parameter line `line` and `other`
     /// along `other_line`, at `steps + 1` even steps of both from end to end: 0 where two patches
     /// share a seam. It samples, so it is not a bound.
@@ -878,6 +911,29 @@ pub(crate) mod tests {
 
     fn samples() -> Vec<f64> {
         (0..=200).map(|k| k as f64 / 200.0).collect()
+    }
+
+    /// #38273: the bilinear patch on (0, 0), (40, 0), (12, 12), (0, 40), which folds over itself at
+    /// (12, 12): seen from above, its area is the loop's 480 (the fold counts against it), and the
+    /// area it covers per unit there is the cross product of the sides at that corner,
+    /// (12, -28) x (-28, 12) = -640; at (0, 0) it is 1600. Seen from below all signs turn. With
+    /// (30, 30) for the corner nothing faces away.
+    #[test]
+    fn a_patch_seen_from_above_says_where_it_folds() {
+        let up = Vec3 { x: 0.0, y: 0.0, z: 1.0 };
+        let down = Vec3 { x: 0.0, y: 0.0, z: -1.0 };
+        let ends = || vec![0.0, 0.0, 1.0, 1.0];
+        let patch = |k: f64| {
+            let net = [[0.0, 0.0], [40.0, 0.0], [0.0, 40.0], [k, k]].map(|[x, y]| Vec3 { x, y, z: 2.0 });
+            NurbsSurface::new([1, 1], [ends(), ends()], &net, &[1.0; 4]).unwrap()
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9 * b.abs();
+        let (area, [least, greatest]) = patch(12.0).seen_along(up).unwrap();
+        assert!(near(area, 480.0) && near(least, -640.0) && near(greatest, 1600.0), "{area} {least} {greatest}");
+        let (area, [least, greatest]) = patch(12.0).seen_along(down).unwrap();
+        assert!(near(area, -480.0) && near(least, -1600.0) && near(greatest, 640.0), "{area} {least} {greatest}");
+        let (area, [least, _]) = patch(30.0).seen_along(up).unwrap();
+        assert!(near(area, 1200.0) && least > 0.0, "{area} {least}");
     }
 
     /// A square tube 6 × 8 across and 24 long, closed on a seam along z: its four corners lie on
