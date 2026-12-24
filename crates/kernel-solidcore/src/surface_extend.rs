@@ -3116,7 +3116,7 @@ impl Facing<'_> {
     /// Else the edges of `cut` with such points are told ([`Through::Behind`]), all on faces that
     /// nowhere end on `end`. By itself that takes nothing: where this surface is folded, a face of
     /// it can run on behind the end of `other`, and is free there wherever it stops
-    /// ([`bite_each_other`] tells the others).
+    /// ([`parted_from`] tells the others).
     ///
     /// What can't be measured is an error, so no meeting is told that wasn't checked.
     fn run_through(&self, long: &Longer, cut: &Body, other: &Body, end: &Body) -> Result<Through> {
@@ -3186,18 +3186,20 @@ enum Through {
     Behind(Vec<usize>),
 }
 
-/// Whether two surfaces cut back at each other, `ea` and `eb`, have each lost a part to the part of
-/// the other that is cut away: edges of both cuts lie there (`behind_a`, `behind_b`,
-/// [`Through::Behind`]) and come within `near` of each other. Where a second crossing runs through
-/// the line two surfaces meet along, each ends at the one it comes to first, and from where these
-/// cross on there is a gap between them. Where only one of the two is cut so, or both are at
-/// different ends of the line, a face of it runs on behind the other's end.
-fn bite_each_other(ea: &Body, behind_a: &[usize], eb: &Body, behind_b: &[usize], near: f64) -> Result<bool> {
+/// Where two surfaces cut back at each other, `ea` and `eb`, part from each other beside the line
+/// they meet along: edges of both cuts lie where the other is cut away (`behind_a`, `behind_b`,
+/// [`Through::Behind`]) and come within `near` of each other, there. Where a second crossing runs
+/// through that line, each ends at the one it comes to first, and from where these cross on there
+/// is a gap between them. So there is where both fold away at the same end of the line. `None`
+/// where only one of the two is cut so, or both are at different ends of the line: a face of it
+/// runs on behind the other's end.
+fn parted_from(ea: &Body, behind_a: &[usize], eb: &Body, behind_b: &[usize], near: f64) -> Result<Option<Vec3>> {
     if behind_a.is_empty() || behind_b.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    let apart = crate::distance::edges_closest(ea, behind_a, eb, crate::distance::Members::Edges(behind_b))?;
-    Ok(apart.ok_or_else(|| failed("meet", "two cuts can't be measured to each other"))?.distance <= near)
+    let apart = crate::distance::edges_closest(ea, behind_a, eb, crate::distance::Members::Edges(behind_b))?
+        .ok_or_else(|| failed("meet", "two cuts can't be measured to each other"))?;
+    Ok((apart.distance <= near).then_some(apart.from))
 }
 
 /// Whether `cut`, an extension of `body` cut back, still holds the outline of `body`: every corner
@@ -3213,6 +3215,9 @@ fn keeps_all_of(body: &Body, cut: &Body, tol: f64) -> Result<bool> {
 enum Crossed {
     /// Each ends on the other: the two, cut back.
     Met(Box<(Body, Body)>),
+    /// Each ends on the other: the two, cut back, but from a point of the line they meet along on
+    /// there is a gap between them ([`parted_from`]). Shorter, they may meet all along.
+    Parted(Box<(Body, Body)>, Vec3),
     /// One doesn't cut the other all along: too short yet.
     Apart,
     /// Each is cut all along, but at two different crossings, so they end apart: too long.
@@ -3236,14 +3241,16 @@ fn crossed([a, b]: [&Facing; 2], la: &Longer, lb: &Longer) -> Result<Crossed> {
         return Ok(Crossed::Twice);
     }
     // The one cut is cut by the other, which is the one too long.
-    let over = match (b.run_through(lb, &eb, &la.body, &ea)?, a.run_through(la, &ea, &lb.body, &eb)?) {
+    Ok(match (b.run_through(lb, &eb, &la.body, &ea)?, a.run_through(la, &ea, &lb.body, &eb)?) {
         (Through::Behind(behind_b), Through::Behind(behind_a)) => {
             let near = far_tolerance(a.body.size().max(b.body.size()), la.length.max(lb.length));
-            [bite_each_other(&ea, &behind_a, &eb, &behind_b, near)?; 2]
+            match parted_from(&ea, &behind_a, &eb, &behind_b, near)? {
+                Some(from) => Crossed::Parted(Box::new((ea, eb)), from),
+                None => Crossed::Met(Box::new((ea, eb))),
+            }
         }
-        (of_b, of_a) => [matches!(of_b, Through::Cut), matches!(of_a, Through::Cut)],
-    };
-    Ok(if over.contains(&true) { Crossed::Over(over) } else { Crossed::Met(Box::new((ea, eb))) })
+        (of_b, of_a) => Crossed::Over([matches!(of_b, Through::Cut), matches!(of_a, Through::Cut)]),
+    })
 }
 
 /// The length one of two surfaces is continued by while they are searched for one crossing
@@ -3289,8 +3296,10 @@ const CROSSING_HALVINGS: usize = 6;
 /// other: continued far enough to cross twice, each could end at its own first crossing, and a
 /// length between that and the last at which they were apart has only the nearer one. Nor may
 /// either run through the other elsewhere ([`Facing::run_through`]): the one that does is
-/// continued less, by itself, since the other may need all of the length to be reached. The
-/// histories are over `[a.body]` and `[b.body]`.
+/// continued less, by itself, since the other may need all of the length to be reached. Two that
+/// part from each other beside the line they meet along are continued less too, and are no answer
+/// here; the shortest found is kept ([`MeetingTurn::parted`]). The histories are over `[a.body]`
+/// and `[b.body]`.
 pub(crate) fn extend_to_meet(a: &Facing, b: &Facing, within: f64) -> Result<Option<(Body, Body)>> {
     let (for_a, for_b) = (Builds::default(), Builds::default());
     match extended_to_meet(a, b, within, &mut MeetingTurn::new([&for_a, &for_b]), false)? {
@@ -3312,13 +3321,21 @@ pub(crate) struct MeetingTurn<'b> {
     apart: f64,
     /// Halving once found no length with one crossing: a longer one is only tried as it is.
     halved: bool,
+    /// The first two found that part from each other, and from where ([`Crossed::Parted`]).
+    parted: Option<(Box<(Body, Body)>, Vec3)>,
     builds: [&'b Builds; 2],
 }
 
 impl<'b> MeetingTurn<'b> {
     /// A search not begun, over the bodies `builds` are for, in order.
     pub(crate) fn new(builds: [&'b Builds; 2]) -> Self {
-        MeetingTurn { lengths: Lengths::default(), apart: 0.0, halved: false, builds }
+        MeetingTurn { lengths: Lengths::default(), apart: 0.0, halved: false, parted: None, builds }
+    }
+
+    /// The two as they were found to meet along part of the line only, and the point there is a gap
+    /// between them from: for where no length tried has them meet all along.
+    pub(crate) fn parted(&mut self) -> Option<(Box<(Body, Body)>, Vec3)> {
+        self.parted.take()
     }
 }
 
@@ -3331,7 +3348,7 @@ fn extended_to_meet(a: &Facing, b: &Facing, within: f64, turn: &mut MeetingTurn,
         first_length(x.body, x.body.record(), picked.iter().map(|(e, _)| *e), toward_body(other.body), longest)
     };
     let first = least(a, &pa, b).max(least(b, &pb, a));
-    let MeetingTurn { lengths, apart, halved, builds: [builds_a, builds_b] } = turn;
+    let MeetingTurn { lengths, apart, halved, parted, builds: [builds_a, builds_b] } = turn;
     let attempt = |length: f64| -> Attempted<Option<(Body, Body)>> {
         let own = || OwnLength { short: 0.0, long: None };
         let (mut for_a, mut for_b) = (own(), own());
@@ -3352,6 +3369,11 @@ fn extended_to_meet(a: &Facing, b: &Facing, within: f64, turn: &mut MeetingTurn,
                     if for_a.long.is_none() && for_b.long.is_none() && *apart < length {
                         (for_a.short, for_b.short) = (*apart, *apart);
                     }
+                    for_a.too_long(length);
+                    for_b.too_long(length);
+                }
+                Crossed::Parted(met, from) => {
+                    parted.get_or_insert((met, from));
                     for_a.too_long(length);
                     for_b.too_long(length);
                 }
