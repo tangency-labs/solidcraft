@@ -1709,7 +1709,9 @@ pub enum TextCorner {
 /// Where a text cubic's bounding box is largest, of all the ways its plane can lie in space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WidestPlacement {
-    /// The box's diagonal there, and a thousandth: no placement gives a larger one.
+    /// The box's diagonal there, never less than it is, and a thousandth for the directions the
+    /// search leaves out between its steps. It says how much of a curve to cut; whether the cut
+    /// letter is sound is the kernel's check to say.
     pub diagonal: f64,
     /// The direction of the cubic's x axis there, a unit vector.
     pub x: cad_values::Vec3,
@@ -1823,8 +1825,13 @@ pub fn cubic_widest_placement(points: [Vec2; 4]) -> Option<WidestPlacement> {
         }
     }
     let (x, y) = text_plane_axes(best);
-    // The samples and the steps leave out less than a two-thousandth.
-    let diagonal = det::sqrt(largest) * 1.001;
+    // Between two samples the curve leaves their chord by at most an eighth of the step squared
+    // times its second derivative, which is at most 6 times the larger second difference of its
+    // control points. A box can be wider by that at both sides, along each axis times the length
+    // of the axis's shadow, and those shadows' squares add up to 2.
+    let bend = (p2 - p1 * 2.0 + p0).len().max((p3 - p2 * 2.0 + p1).len());
+    let past = 6.0 * bend / (8.0 * 64.0 * 64.0);
+    let diagonal = (det::sqrt(largest) + 2.0 * std::f64::consts::SQRT_2 * past) * 1.001;
     (diagonal.is_finite() && diagonal > 0.0).then_some(WidestPlacement { diagonal, x, y })
 }
 
@@ -2189,6 +2196,14 @@ mod tests {
                 "{degrees}: {again:?}"
             );
         }
+        // A curve that runs out and back along a line turns at t = 0.2109 and 0.7891, between the
+        // samples. x = 8181 t - 24576 t^2 + 16384 t^3 is 1582.90625 apart there.
+        let back = [0.0, 2727.0, -2738.0, -11.0].map(|x| Vec2::new(x, 0.0));
+        let widest = cubic_widest_placement(back).unwrap();
+        assert!(
+            (1582.90625..1590.0).contains(&widest.diagonal),
+            "{widest:?}"
+        );
         // A quarter of a circle, near enough, turns nowhere near that tightly.
         let round = [
             Vec2::new(1.0, 0.0),
