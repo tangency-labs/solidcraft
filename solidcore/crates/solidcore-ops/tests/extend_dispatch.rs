@@ -901,9 +901,12 @@ const HALF_CYLINDER_AND_STRIP: f64 = 728.318_530_717_958_6;
 /// The half circle of radius 10 lofted 20 up is the cylinder the same arc extruded makes, and
 /// extends as it does (#14421), measured all along or at the middle: its top moved up 5 makes it
 /// 25 high, pi 10 25 = 250 pi; its straight side at (10, 0) moved 5 round the axis adds a strip
-/// 5 by 20, 200 pi + 100. One face each time, still a cylinder.
+/// 5 by 20, 200 pi + 100. One face each time, still a cylinder. With every fix on, as SolidCraft
+/// runs the kernel: without `linear_sweep_arc_is_cylinder` an arc of less than a turn sweeps a
+/// surface of extrusion, which is recorded as a spline before it is extended at all.
 #[test]
 fn a_loft_between_equal_arcs_extends_as_the_extruded_arc_does() {
+    common::all_fixes();
     let (lofted, lofted_order) = skin(&[
         vec![half_circle([0.0, 0.0, 0.0], 10.0)],
         vec![half_circle([0.0, 0.0, 20.0], 10.0)],
