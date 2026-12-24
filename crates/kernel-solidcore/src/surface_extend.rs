@@ -1917,7 +1917,7 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
         // built long to be cut back to the target: no distance to say anything about
         let (long, grown, free, _, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
         let cut = match cut_back(body, &long, &grown, tool) {
-            Ok(CutBack::Cut(cut)) => cut,
+            Ok(CutBack::Cut(cut)) => *cut,
             Ok(CutBack::Crosses(face)) => {
                 crosses.get_or_insert(face);
                 return Ok(None);
@@ -1969,7 +1969,7 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
 enum CutBack {
     /// The extension cut where the target meets it past the picked edges, the sheet it grew from
     /// whole in it.
-    Cut(Body),
+    Cut(Box<Body>),
     /// The target crosses the sheet itself, and this extension doesn't reach where the target
     /// meets it past the picked edge of this face of the sheet (nothing may be there to reach).
     Crosses(usize),
@@ -2049,12 +2049,12 @@ fn cut_back(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool) -> Resu
         }
     }
     if crossed {
-        return Ok(CutBack::Cut(cut_outside(long, &split, &map, &kept, reach)?));
+        return Ok(CutBack::Cut(Box::new(cut_outside(long, &split, &map, &kept, reach)?)));
     }
     let dropped: Vec<usize> = kept.iter().enumerate().filter(|(_, k)| !**k).map(|(i, _)| i).collect();
     // The split's lines are the cut back, which the pieces kept do not keep.
     let trimmed = if dropped.is_empty() { split.clone() } else { crate::surfaces::faces_taken_away(&split, &dropped)? };
-    Ok(CutBack::Cut(crate::record::after(trimmed, &split, &crate::record::counts(&[long]))))
+    Ok(CutBack::Cut(Box::new(crate::record::after(trimmed, &split, &crate::record::counts(&[long])))))
 }
 
 /// The piece of face `f` nearest `p` within `reach`: of the faces of `split`, each a piece of the
