@@ -22,6 +22,8 @@ pub use body_transfer::validate_body_transfer;
 pub mod canvas;
 mod clipboard;
 pub use clipboard::ClonePlacements;
+pub use clipboard::FaceMap;
+pub use clipboard::FrozenFaces;
 pub use clipboard::clone_expression;
 pub use clipboard::plane_expressions;
 pub use clipboard::remap_plane_clone;
@@ -100,6 +102,7 @@ pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
 pub use notes::Note;
+pub mod bump_note;
 mod name_lookup;
 mod names;
 pub mod naming;
@@ -107,6 +110,8 @@ pub mod occurrence_mirror;
 mod occurrence_tree;
 mod params;
 pub mod parting_draft;
+mod pattern_pieces;
+pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;
@@ -170,6 +175,7 @@ mod sheet_surface_junction;
 mod sheet_surface_perforation;
 mod sheet_surface_profile;
 mod sheet_surface_shadow;
+mod sheet_surface_split;
 mod sheet_surface_tab;
 pub mod sketch_equation;
 pub use sheet_plain_threads::plain_threaded_holes;
@@ -314,10 +320,10 @@ pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
-pub use eval::pattern_edge_solves;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
+pub use eval::pattern_row_shown;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::resolve_sketch_pattern_rows;
@@ -360,13 +366,16 @@ pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 #[doc(hidden)]
+pub use eval::{SpoiledImports, with_spoiled_imports};
+#[doc(hidden)]
 pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
-pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
+pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
+pub use lineage::SplitBody;
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
@@ -454,6 +463,11 @@ pub struct RefusedFaces {
 pub enum RefusedHead {
     /// Draft faces by `degrees`.
     Draft { degrees: f64 },
+    /// Draft the walls by `degrees` with Enlarge (Parting Draft).
+    Enlarge { degrees: f64 },
+    /// Keep the faces undrafted (Parting Draft: every face listed was picked in Keep undrafted
+    /// and can't stay as drawn).
+    Keep,
 }
 
 /// The faces refused for one reason ([`RefusedFaces`]).
@@ -462,6 +476,18 @@ pub struct RefusedGroup {
     /// Why: a dialog says it, and what to do, in its own words.
     pub why: RefusedWhy,
     pub faces: Vec<RefusedFace>,
+    /// The features the refusing feature could be moved before in the History, so that these
+    /// faces come after it (Parting Draft: the later features that made them); empty where
+    /// moving it isn't the advice.
+    pub move_before: Vec<String>,
+    /// The features whose corners these faces round and that can draw them square instead, to
+    /// round them after the refusing feature (Parting Draft: the body's own feature or a join,
+    /// for corner rounds that aren't full rounds); empty where that isn't the advice.
+    pub draw_square: Vec<String>,
+    /// Where some of these faces can't be helped yet (Parting Draft: full rounds of the body's
+    /// own feature or a join, which must get smaller to follow the drafted walls): the features
+    /// that made them, empty when none is known; `None` where every face has advice.
+    pub cannot_follow: Option<Vec<String>>,
 }
 
 /// Why faces were refused ([`RefusedGroup`]).
@@ -482,6 +508,32 @@ pub enum RefusedWhy {
     NotManifold,
     /// The kernel refused the face for a reason it doesn't name.
     Other,
+    /// Part of the face has negative draft: it leans back toward the parting plane (an undercut).
+    Undercut,
+    /// Kept undrafted, but tangent to a drafted wall: it can't stay as drawn.
+    KeptTangent,
+    /// A hole or inside round whose axis runs across the pull.
+    HoleAcross,
+    /// Already leans away from the parting plane, but by less than the angle.
+    DraftedLess,
+    /// A wall almost square to the pull, but not exactly.
+    NearlySquare,
+    /// A freeform face (a spline: a loft's, a sweep's or a Form's side) with less than the angle
+    /// somewhere: Parting Draft tilts only planes, cylinders and cones.
+    FreeformLess,
+    /// A round with less than the angle somewhere that can't follow the drafted walls.
+    TooLittle,
+    /// Its draft can't be checked (a surface the kernel can't bound).
+    Unproved,
+    /// Enlarged walls would run into each other: the face whose moved outline crossed, one
+    /// involved (the kernel doesn't name the other).
+    GrowsInto,
+    /// As [`RefusedWhy::GrowsInto`], where that face is a floor (a top or a bottom) the
+    /// features that would grow into each other stand on.
+    GrowsIntoOnFloor,
+    /// As [`RefusedWhy::GrowsInto`], where the kernel names no face of the body: the group lists
+    /// none.
+    GrowsIntoUnlisted,
 }
 
 /// What kind of face a refused face is ([`RefusedFace`]), in the words a dialog lists it by:
@@ -580,9 +632,18 @@ impl DocError {
     }
 }
 
+/// How the edge a round or chamfer beside a patch asks for is named in an upgraded design, before the
+/// patches' names and a `)` (`format/v99/patch-3d-loop-arc-names.rs`).
+pub(crate) const LOST_CHAIN: &str = "lost-tangent-chain(";
+
 /// What a feature that lost a reference says ([`DocError::Reselect`]).
 fn reselect_message(feature: &str, reference: &str) -> String {
     let feature = if feature.is_empty() { "this feature" } else { feature };
+    if let Some(patches) = reference.split_once(LOST_CHAIN).and_then(|(_, rest)| rest.strip_suffix(')')) {
+        return format!(
+            "{feature}: it was saved with a side of `{patches}` and with other edges it followed round their outlines, and can't keep both; edit it and select the rest of those outlines"
+        );
+    }
     format!("{feature}: the reference `{reference}` no longer exists as it was picked; reselect it")
 }
 

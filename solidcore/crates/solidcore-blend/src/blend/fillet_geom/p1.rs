@@ -693,6 +693,9 @@ pub struct FilletVertex {
     /// pieces, split by seams) the rail's search found no meeting on, where another End of the
     /// blend stands: the two Ends face each other along that edge. `None` otherwise.
     pub facing_end: Option<VertexId>,
+    /// Not upstream: the point is a rail's traced end standing in until the rails' rollover
+    /// solves this end. Every [`FilletVertex::set_status`] clears it.
+    pub stands_in: bool,
 }
 
 impl FilletVertex {
@@ -710,6 +713,7 @@ impl FilletVertex {
             tangent_end: false,
             end_face_run_on: None,
             facing_end: None,
+            stands_in: false,
         }
     }
 
@@ -819,6 +823,12 @@ impl FilletVertex {
     /// `SetStatus`.
     pub fn set_status(&mut self, status: FilStatus) {
         self.status = status;
+        self.stands_in = false;
+    }
+
+    /// Not upstream: marks the point as a stand-in ([`FilletVertex::stands_in`]).
+    pub fn set_stands_in(&mut self) {
+        self.stands_in = true;
     }
 
     /// `SetFilletCorner`.

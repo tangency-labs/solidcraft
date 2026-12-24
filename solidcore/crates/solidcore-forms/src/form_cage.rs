@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
 pub mod bevel;
+pub mod bridge;
 pub mod extrusion;
 pub mod projection;
 pub mod pull;
