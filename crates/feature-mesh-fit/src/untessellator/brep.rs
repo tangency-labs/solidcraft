@@ -500,7 +500,8 @@ fn lay_out(
 ///
 /// Fitted surfaces miss that point by their own error, which the corners can be closer together than. So where the
 /// edge's two faces touch and it runs out to over ten times its ends' distance and back over itself (no edge of a shape
-/// does), the surfaces need only hold a corner to the tolerance, as they hold every other corner.
+/// does), the surfaces need only hold a corner to the tolerance, as they hold every other corner. Its way out and its
+/// way back stand for one line, each within the tolerance of it, so such an edge may be twice the tolerance wide.
 fn join_corners(
     chains: &mut Vec<Vec<usize>>,
     sides: &mut Vec<(usize, usize)>,
@@ -529,11 +530,17 @@ fn join_corners(
         if !(gap <= tol) {
             continue;
         }
-        // an edge that goes round something on its way back (all but a whole rim) is part of the shape
+        // an edge that goes round something on its way back (all but a whole rim) is part of the shape. Its width is
+        // twice the area it encloses over its length
         let c = &chains[e];
         let along: f64 = c.windows(2).map(|w| norm(sub(pos[w[1]], pos[w[0]]))).sum();
         let twice_area = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(pos[w[0]], pos[va]), sub(pos[w[1]], pos[va])))));
-        if along > tol && !(twice_area < tol * along) {
+        // out and back between two faces that touch there (the sine of the angle between their normals)
+        let touching = surfaces[fa].zip(surfaces[fb]).is_some_and(|(a, b)| norm(cross(a.normal(pos[va]), b.normal(pos[va]))) <= 0.01);
+        let back = touching && along > 10.0 * gap;
+        let width = if back { 2.0 * tol } else { tol };
+        let narrow = twice_area < width * along;
+        if along > tol && !narrow {
             continue;
         }
         let at = |v: usize| joined.get(&v).unwrap_or(&faces_at[v]);
@@ -547,9 +554,7 @@ fn join_corners(
         if on.len() != faces.len() {
             continue;
         }
-        // out and back between two faces that touch there (the sine of the angle between their normals)
-        let touching = surfaces[fa].zip(surfaces[fb]).is_some_and(|(a, b)| norm(cross(a.normal(pos[va]), b.normal(pos[va]))) <= 0.01);
-        let doubled = touching && along > 10.0 * gap && twice_area < tol * along;
+        let doubled = back && narrow;
         // how far the surfaces are from a corner, where they all hold it
         let near = if doubled { tol } else { (0.01 * gap).max(1e-3 * tol) };
         let off = |v: usize| snap(pos[v], &on, near, f64::INFINITY).map(|(_, off)| off).filter(|&off| off <= near);
