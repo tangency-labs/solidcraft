@@ -112,12 +112,9 @@ pub struct PlacedGap {
 
 /// The common local frame and rounding allowance for a placed gap query.
 pub struct GapPlacement {
-    /// The two body placements, relative to the first translation.
-    pub frames: [Matrix; 2],
-    /// Maximum width of the local solid gap search.
-    pub width: f64,
-    /// Cutoff for the local search, including placement rounding.
-    pub cutoff: f64,
+    frames: [Matrix; 2],
+    width: f64,
+    cutoff: f64,
     origin: [f64; 3],
     rounding: f64,
     precision: f64,
@@ -159,6 +156,39 @@ impl GapPlacement {
         })
     }
 
+    /// The two body placements, relative to the first translation.
+    pub const fn frames(&self) -> [Matrix; 2] {
+        self.frames
+    }
+
+    fn world_lower(&self, lower: f64) -> f64 {
+        if self.rounding == 0.0 {
+            lower
+        } else {
+            Interval::point(lower)
+                .sub(Interval::point(self.rounding))
+                .lo
+        }
+    }
+
+    fn world_bounds(&self, lower: f64, upper: f64) -> Interval {
+        let hi = if self.rounding == 0.0 {
+            upper
+        } else {
+            Interval::point(upper)
+                .add(Interval::point(self.rounding))
+                .hi
+        };
+        Interval {
+            lo: self.world_lower(lower),
+            hi,
+        }
+    }
+
+    fn precise(&self, bound: Interval) -> bool {
+        bound.is_finite() && round_up(bound.hi - bound.lo) <= self.precision
+    }
+
     /// Whether the placed boxes, each widened for its body's tolerance, prove
     /// that the gap exceeds the cutoff.
     ///
@@ -193,22 +223,14 @@ impl GapPlacement {
         if gap.verdict == Verdict::No {
             return Ok(None);
         }
-        let mut bound = Interval {
-            lo: gap.lower,
-            hi: gap.upper,
-        };
-        if self.rounding > 0.0 {
-            bound = bound.add(Interval {
-                lo: -self.rounding,
-                hi: self.rounding,
-            });
-        }
+        let bound = self.world_bounds(gap.lower, gap.upper);
         if bound.lo > self.world_cutoff {
             return Ok(None);
         }
-        let Some(at) = gap.witness.filter(|_| {
-            gap.verdict == Verdict::Yes && round_up(bound.hi - bound.lo) <= self.precision
-        }) else {
+        let Some(at) = gap
+            .witness
+            .filter(|_| gap.verdict == Verdict::Yes && self.precise(bound))
+        else {
             return Err([bound.lo, bound.hi]);
         };
         let distance = if bound.lo <= 0.0 && bound.hi <= self.precision {
@@ -1307,31 +1329,30 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
 
 /// Bracket the minimum distance between the solids, including their interiors. A solid
 /// inside the other has zero gap, with the same material point returned for both.
-/// A decided gap has absolute width at most `width` in model units. `No` proves that
-/// the solids are farther apart than `cutoff`. Within the rounding allowance at the
+/// A decided gap has absolute width at most the placement's precision in model units.
+/// `No` proves that the solids are farther apart than the cutoff. Within the rounding allowance at the
 /// inclusive cutoff, `Yes` can enclose a gap on either side of it.
 ///
 /// # Errors
-/// Invalid width or cutoff, or failures preparing, classifying or measuring the faces.
+/// Failures preparing, classifying or measuring the faces.
 pub fn solid_gap(
     k: &Kernel,
     a: &mut Brep,
     b: &mut Brep,
-    width: f64,
-    cutoff: f64,
+    placement: &GapPlacement,
 ) -> Result<Contact> {
-    if !(width.is_finite() && width > 0.0 && cutoff >= 0.0) {
-        return Err(SolidError::invalid_input(
-            SOLID_GAP,
-            "a gap needs a positive width and a non-negative cutoff",
-        ));
-    }
+    let (width, cutoff) = (placement.width, placement.cutoff);
+    let beyond = |lower| placement.world_lower(lower) > placement.world_cutoff;
     k.check_cancelled(SOLID_GAP)?;
     let _exact = NetScope::exact(k);
     // The face boxes used to choose an origin can miss the interior of a
     // ruled face. Only the enclosing ray boxes can rule out containment.
-    let enclosing = |body: &Brep| -> Result<_> {
-        let b = brep_ray_box(k, body)?;
+    let enclosing = |body: &mut Brep| -> Result<_> {
+        let locked = body.locked_bounding_box();
+        body.set_locked_bounding_box(None);
+        let b = brep_ray_box(k, body);
+        body.set_locked_bounding_box(locked);
+        let b = b?;
         Ok((b.min(), b.max()))
     };
     let (a_box, b_box) = (enclosing(a)?, enclosing(b)?);
@@ -1339,7 +1360,7 @@ pub fn solid_gap(
         (a_box.0.to_array(), a_box.1.to_array()),
         (b_box.0.to_array(), b_box.1.to_array()),
     );
-    if box_floor > cutoff {
+    if beyond(box_floor) {
         return Ok(gap_apart(box_floor));
     }
     let scale = [a_box.0, a_box.1, b_box.0, b_box.1]
@@ -1359,7 +1380,7 @@ pub fn solid_gap(
     let pa = Prepared::prepare(k, a, origin, false, Some(SOLID_GAP))?;
     let pb = Prepared::prepare(k, b, origin, false, Some(SOLID_GAP))?;
     let mut floor = box_floor.max(planar_gap_floor(k, a, &pa, b, &pb)?);
-    if floor > cutoff {
+    if beyond(floor) {
         return Ok(gap_apart(floor));
     }
     let analytic = match analytic_gap(k, a, &pa, b, &pb, scale, floor, cutoff, width) {
@@ -1370,10 +1391,12 @@ pub fn solid_gap(
     };
     if let Some(analytic) = analytic {
         floor = analytic.lower;
-        if floor > cutoff {
+        if beyond(floor) {
             return Ok(gap_apart(floor));
         }
-        if analytic.upper <= limit && round_up(analytic.upper - floor) <= width {
+        if analytic.upper <= limit
+            && placement.precise(placement.world_bounds(floor, analytic.upper))
+        {
             return Ok(Contact {
                 verdict: Verdict::Yes,
                 ..analytic
@@ -1382,7 +1405,7 @@ pub fn solid_gap(
     }
     let stop = |lower: f64, upper: f64| {
         let lower = lower.max(floor);
-        lower > cutoff || (upper.is_finite() && upper <= limit && round_up(upper - lower) <= width)
+        beyond(lower) || (upper <= limit && placement.precise(placement.world_bounds(lower, upper)))
     };
     let (lower, upper, witness, done) = bracket(
         k,
@@ -1417,7 +1440,7 @@ pub fn solid_gap(
     }
     let verdict = if !done {
         Verdict::Undecided
-    } else if lower > cutoff {
+    } else if beyond(lower) {
         Verdict::No
     } else {
         Verdict::Yes
@@ -3662,6 +3685,36 @@ fn analytic_separating_cylinder_certifies_disjoint(
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cone};
+
+    #[test]
+    fn a_gap_ignores_locked_boxes_and_preserves_the_lock() {
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let locked = crate::geom::extent3d::Extent3d::from_points(
+            Point3::new(100.0, 0.0, 0.0),
+            Point3::new(110.0, 10.0, 10.0),
+        );
+        a.set_locked_bounding_box(Some(locked));
+        let identity = cad_geom::affine::IDENTITY;
+        let placement = GapPlacement::new(&identity, &identity, 1e-6, 1e-5).unwrap();
+        let gap = solid_gap(&k, &mut a, &mut b, &placement).unwrap();
+        assert_eq!(gap.verdict, Verdict::Yes, "{gap:?}");
+        assert_eq!(placement.answer(gap).unwrap().unwrap().distance, 0.0);
+        assert_eq!(a.locked_bounding_box(), Some(locked));
+    }
+
+    #[test]
+    fn restoring_the_gap_bounds_includes_rounding_at_the_distance_scale() {
+        let identity = cad_geom::affine::IDENTITY;
+        let mut placement = GapPlacement::new(&identity, &identity, 2e-14, f64::INFINITY).unwrap();
+        // Even a small translation allowance rounds the two bound endpoints
+        // outwards at the gap's scale.
+        placement.rounding = 1e-15;
+        let bounds = placement.world_bounds(100.0, 100.0);
+        assert!(bounds.lo < 100.0 && bounds.hi > 100.0);
+        assert!(!placement.precise(bounds));
+    }
 
     #[test]
     fn a_gap_witness_lifts_the_trim_instead_of_the_stored_edge() {

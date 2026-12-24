@@ -853,7 +853,7 @@ pub fn solid_gap_at(
         if *remaining == 0 {
             return Ok(BodyGap::WorkLimit);
         }
-        let [local_a, local_b] = placement.frames;
+        let [local_a, local_b] = placement.frames();
         let a = crate::transform_matrix(a, local_a)?;
         let b = crate::transform_matrix(b, local_b)?;
         let (Some(a), Some(b)) = (exact_body(&a)?, exact_body(&b)?) else {

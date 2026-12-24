@@ -226,7 +226,7 @@ impl Body {
             run_on(CALL, &[("a", self), ("b", other)], |k| {
                 let mut a = copy_of(k, self)?;
                 let mut b = copy_of(k, other)?;
-                c::solid_gap(k, &mut a, &mut b, placement.width, placement.cutoff)
+                c::solid_gap(k, &mut a, &mut b, placement)
             })
         })?;
         placement
