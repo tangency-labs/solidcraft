@@ -1290,6 +1290,10 @@ impl SavedModel {
             let body = bodies.get(index(r.get("body"), bodies.len())?).cloned().ok_or_else(|| bad("saved model: body"))?;
             let mut b =
                 ModelBody::new(text(r.get("name"))?, body, r.get("feature").and_then(Json::as_u64).ok_or_else(|| bad("saved model: feature"))?);
+            // A state at rest, as `detach_state_for_cache` leaves one: a feature that takes a body from it (a
+            // pattern of a Combine takes the Combine's tools from the state before it) takes a body the model
+            // had. Left as not known, the copies had no history, nor had what they were joined to (#37253).
+            b.made = crate::lineage::Made::Before;
             b.component = r.get("component").and_then(Json::as_u64).ok_or_else(|| bad("saved model: component"))?;
             b.key = unhex(r.get("key").unwrap_or(&Json::Null))?;
             let depth =
@@ -1786,6 +1790,17 @@ impl SavedModel {
         self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
     }
 
+    /// The features this model built when it was saved: neither skipped nor failed.
+    pub fn built_features(&self) -> std::collections::BTreeSet<u64> {
+        let features = self.records.get("features").and_then(Json::as_array);
+        features
+            .into_iter()
+            .flatten()
+            .filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true))
+            .filter_map(|f| f.get("id").and_then(Json::as_u64))
+            .collect()
+    }
+
     /// The model's final state (what a picture of it shows), without checking that it is a
     /// document's evaluation.
     pub fn final_state(&self) -> Result<Arc<ModelState>> {
@@ -1804,6 +1819,16 @@ impl SavedModel {
                 .ok_or_else(|| bad("saved model: state")),
             None => Ok(Arc::new(ModelState::default())),
         }
+    }
+
+    /// The state after each feature, by its place in the timeline: `None` for one the file has no
+    /// state of (left out for room, skipped or failed).
+    pub fn states_after(&self) -> Result<Vec<Option<Arc<ModelState>>>> {
+        let states = self.states()?;
+        let features = self.records.get("features").and_then(Json::as_array).ok_or_else(|| bad("saved model: features"))?;
+        let ran = |f: &Json| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true);
+        let state = |f: &Json| f.get("state").and_then(Json::as_u64).and_then(|i| states.get(usize::try_from(i).ok()?)).cloned();
+        Ok(features.iter().map(|f| state(f).filter(|_| ran(f))).collect())
     }
 
     /// The features of `doc` that this model has built and that fail in `model`, the same design
@@ -1834,8 +1859,9 @@ impl SavedModel {
     /// This model with fewer states, for a design file without room for all of them (#3220): the
     /// final state (what the design shows, kept whatever it costs), then the others, the slowest
     /// feature's first (the ones opening would take longest to evaluate again; of equal ones the
-    /// later first), each while what it adds still fits in `budget` bytes: the bodies no state kept
-    /// so far holds, and the records of the state, those bodies, their names and sketches.
+    /// later first; one whose time is not known counts as 100 ms, `cost_ms`), each while what it
+    /// adds still fits in `budget` bytes: the bodies no state kept so far holds, and the
+    /// records of the state, those bodies, their names and sketches.
     /// `pieces[i]` is what keeping body `i` stores, as ids and bytes: a piece that several bodies
     /// or states need counts once. A feature whose state is left out keeps none, and opening
     /// evaluates it again ([`Model::adopt`]). With the model, the index here of each body it keeps,
@@ -1901,8 +1927,11 @@ impl SavedModel {
                 return None;
             };
             let s = at(Some(state_val), states.len())?;
+            // A failing feature leaves the state before it, which that state's own feature made.
+            let failed = f.get("errored").and_then(Json::as_bool) == Some(true);
+            let took = f.get("ms").and_then(Json::as_f64).filter(|t| t.is_finite() && *t > 0.0);
             if let Some(t) = ms.get_mut(s) {
-                *t += f.get("ms").and_then(Json::as_f64).filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
+                *t += took.unwrap_or_else(|| if failed { 0.0 } else { crate::eval::cost_ms(0.0) });
             }
             last = Some(s);
         }
@@ -2770,6 +2799,8 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         FeatureKind::Unstitch { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::Split { .. } => {
             Some(Family::Split)
         }
+        // Its cut lines are each edge's offset along the face (`kernel::inset_face`).
+        FeatureKind::SurfaceInset { .. } => Some(Family::Offset),
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
         // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
