@@ -90,7 +90,7 @@ use crate::geom::matrix::Matrix;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::are_same;
 use crate::geom::vector2d::{Point2, Vec2};
-use crate::geom::vector3d::{Point3, Vec3};
+use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -128,6 +128,17 @@ pub const MAX_GAP_SAMPLES: usize = 2000;
 /// `SM_DEG2RAD(deg)`.
 fn deg2rad(deg: f64) -> f64 {
     deg * (PI / 180.0)
+}
+
+/// The length to give the cubic span from `a` to `b`, whose end tangents are unit vectors, for
+/// it to follow the circular arc through them: with the chord `c` and the turn `t` between the
+/// tangents the arc's radius is `c / (2 sin(t/2))` and the cubic's end tangents are
+/// `4 tan(t/4)` radii long, which is `2 c / (1 + cos(t/2))`. The chord itself leaves the middle
+/// of an arc turning 20 degrees flat by `3e-4` of the chord.
+fn arc_span(a: &TsectPnt, b: &TsectPnt) -> f64 {
+    let chord = a.crv_pos().distance(b.crv_pos());
+    let cos_turn = a.crv_deriv().dot(b.crv_deriv()).clamp(-1.0, 1.0);
+    2.0 * chord / (1.0 + sqrt((1.0 + cos_turn) / 2.0))
 }
 
 /// A status upstream ignores (`Unported` propagates).
@@ -1102,6 +1113,19 @@ impl SurfaceIntersector<'_> {
         let Some(first) = pnts.first() else {
             return Ok(());
         };
+        // Not upstream (solidcore#3781): the spans of a curve that leaves a shallow crossing by
+        // more than the tolerance get the length of the arc they stand for, where two bodies are
+        // joined, cut or intersected (`Caches::arc_spans`)
+        let mut to_arcs = false;
+        let asked = k.caches.arc_spans.get();
+        for w in pnts.windows(2).take_while(|_| asked) {
+            if let [a, b] = w {
+                let near = ignored(self.span_near_crossing(k, a, b))?.unwrap_or(true);
+                to_arcs = to_arcs || !(b.corner || near);
+            }
+        }
+        // what the spans so far have grown by, together
+        let mut grown = 0.0;
 
         // knot and control point arrays
         let mut knots = vec![first.curve_parameter];
@@ -1163,12 +1187,18 @@ impl SurfaceIntersector<'_> {
             }
 
             // 1. add the curve's next knot
-            knots.push(curr.curve_parameter);
+            let mut scale = curr.curve_parameter - prev.curve_parameter;
+            if to_arcs {
+                if let Some(length) = self.arc_length_kept(k, prev, curr)? {
+                    grown += length - scale;
+                    scale = length;
+                }
+            }
+            knots.push(curr.curve_parameter + grown);
 
             // 2. the segment's Hermite end points and tangents (scaled by the span)
             let p1 = prev.crv_pos();
             let p4 = curr.crv_pos();
-            let scale = curr.curve_parameter - prev.curve_parameter;
             let d1 = prev.crv_deriv() * scale;
             let d2 = curr.crv_deriv() * scale;
 
@@ -1243,6 +1273,28 @@ impl SurfaceIntersector<'_> {
         }
         out.curve_types.push(curve_type);
         Ok(())
+    }
+
+    /// Not upstream (solidcore#3781): the [`arc_span`] of the span from `a` to `b`, where the
+    /// span that long passes the trace's own test ([`Self::run_span_keeps_accuracy`]) and
+    /// keeps near the crossing ([`SurfaceIntersector::span_near_crossing`]); `None` where it
+    /// does not, or an end is no plain crossing.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and unported operations from the evaluations.
+    fn arc_length_kept(&self, k: &Kernel, a: &TsectPnt, b: &TsectPnt) -> Result<Option<f64>> {
+        let crossing = |p: &TsectPnt| p.point_type == IntersectionPointType::Crossing;
+        if !crossing(a) || !crossing(b) {
+            return Ok(None);
+        }
+        let length = arc_span(a, b);
+        let mut end = b.clone();
+        end.curve_parameter = a.curve_parameter + length;
+        let kept = length > 0.0
+            && self.run_span_keeps_accuracy(k, a, &end)?
+            && ignored(self.span_near_crossing(k, a, &end))?.unwrap_or(false);
+        Ok(kept.then_some(length))
     }
 
     /// Not upstream: the points of `pnts` with each run of two or more points that lie within

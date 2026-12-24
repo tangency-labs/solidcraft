@@ -475,6 +475,13 @@ pub struct Caches {
     /// other cover keeps upstream's, within the covering surface's own sweep. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_across_sweeps: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcore#3781): whether an intersection curve that leaves a
+    /// shallow crossing by more than the tolerance gets the arc length of each of its spans
+    /// (`SurfaceIntersector::flush_curve`). Set while two bodies are joined, cut or intersected
+    /// ([`Kernel::with_arc_spans`]); the curves a blend or an offset cuts its own sheets with
+    /// keep their chords, and with them the parameters those steps match them by. A [`Cell`] as
+    /// [`Self::refit_raising_trims`].
+    pub(crate) arc_spans: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#23831): whether a face whose surface is not
     /// analytic (a cove refitted as a B-spline) may be taken out by an analytic face it lies
     /// on, the analytic surface covering it (`topology::edge::is_topological`); the analytic
@@ -528,6 +535,7 @@ impl Default for Caches {
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
+            arc_spans: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
@@ -549,6 +557,7 @@ impl Caches {
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
+            arc_spans: Cell::new(self.arc_spans.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
                 self.close_trim_proofs_at_largest_gap.get(),
@@ -3118,6 +3127,7 @@ impl Kernel {
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
+                arc_spans: Cell::new(k.caches.arc_spans.get()),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
@@ -3351,6 +3361,16 @@ impl Kernel {
         let held = self.caches.refit_loose_trims.replace(true);
         let out = f(self);
         self.caches.refit_loose_trims.set(held);
+        out
+    }
+
+    /// Runs `f` with the spans of a curve that leaves a shallow crossing given their arcs'
+    /// length ([`Caches::arc_spans`]), then restores the previous mode, whether `f` returns a
+    /// value or an error (tangency-labs/solidcore#3781).
+    pub fn with_arc_spans<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.arc_spans.replace(true);
+        let out = f(self);
+        self.caches.arc_spans.set(held);
         out
     }
 
