@@ -325,12 +325,14 @@ fn paste_new_keeps_the_ids_of_an_offset_curve_in_a_cut_pocket() {
         let length = |w: &solidcraft_sketch::Wire| w.pts.windows(2).map(|p| p[0].dist(p[1])).sum::<f64>();
         let shape: Vec<_> = made.wires.iter().map(|w| (w.id.as_str(), length(w))).collect();
         assert!(matches!(shape[..], [("w1", a), ("w2", b)] if (a - 3.0).abs() < 0.05 && (b - onward).abs() < 0.05), "{shape:?}");
-        // the second curve's edge is on the same body as the one picked
+        // The second curve comes from an edge of the body its link reads, and in the copy, whose
+        // bodies have names of their own, of no other.
         let stored = s.doc.sketch(sketch).unwrap();
-        let own = |name: &str| name.split(':').next().unwrap().to_string();
-        let picked = stored.links[0].edge_name.clone().unwrap();
+        let read = stored.links[0].source.bodies();
         assert!(stored.wires[0].source.piece.is_empty(), "{:?}", stored.wires[0].source);
-        assert_eq!(own(&stored.wires[1].source.piece), own(&picked), "{:?} {picked}", stored.wires[1].source);
+        let piece = &stored.wires[1].source.piece;
+        let on: Vec<&str> = state.bodies.iter().filter(|b| solidcraft_doc::naming::edge_names(b).contains(piece)).map(|b| b.name.as_str()).collect();
+        assert!(on.contains(&read[0]) && (sketch == id || on.len() == 1), "`{piece}` is on {on:?}, the link reads {read:?}");
     }
 }
 
