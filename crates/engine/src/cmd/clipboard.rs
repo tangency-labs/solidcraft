@@ -71,6 +71,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let names: Vec<String> = copied.iter().map(|f| f.name.clone()).collect();
     s.clipboard_ups = up_frames(s, &copied);
     s.clipboard = copied;
+    s.clipboard_doc = Some(s.doc.clone());
     s.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of_features(s)));
     reply(cmd, CopyResult { copied: names, param_warnings: Vec::new() })
 }
@@ -168,30 +169,35 @@ pub(in crate::cmd) fn explicit_planes(p: &mut PlaneRef) {
 }
 
 /// The bodies the copy of `f` pasted into component `comp` takes part in (#39383), and those of
-/// them that were not copied with it. In its original's component they are the original's: a body
-/// copied before it (`bodies`) as its copy, any other as it is, an entry for every body too. In
-/// another component they are only those copied with it: with none it takes part in that
-/// component's bodies, as a feature made there does.
-fn pasted_participants(s: &Session, f: &Feature, comp: u64, bodies: &BTreeMap<String, String>) -> (Vec<String>, Vec<String>) {
-    let every = |name: &str| name == "*" || name.starts_with(PART_SCOPE);
-    // The list as it was copied. Where a body in it is gone, the original's own, if that is still
-    // there: a body renamed since the copy has its new name in it.
+/// them that were not copied with it. In its original's component they are the ones `f` had when it
+/// was copied: a body copied before it (`bodies`) as its copy, any other as it is, an entry for
+/// every body too. In another component they are only those copied with it: with none it takes part
+/// in that component's bodies, as a feature made there does. `renames` has the new names of the
+/// bodies renamed since the copy: a name alone can be another body's by now.
+fn pasted_participants(
+    s: &Session,
+    f: &Feature,
+    comp: u64,
+    bodies: &BTreeMap<String, String>,
+    renames: &BTreeMap<String, String>,
+) -> (Vec<String>, Vec<String>) {
     let state = s.model.state();
-    let whole = f.participants.iter().all(|name| every(name) || state.body(name).is_some());
-    let listed = if whole { &f.participants } else { s.doc.feature(f.id).map_or(&f.participants, |now| &now.participants) };
-    let here = f.component == comp;
     let mut left = Vec::new();
-    let taken = listed
+    let taken = f
+        .participants
         .iter()
-        .filter_map(|name| match bodies.get(name) {
-            Some(copy) => Some(copy.clone()),
-            None if here => {
-                if !every(name) {
-                    left.push(name.clone());
-                }
-                Some(name.clone())
+        .filter_map(|name| {
+            if name == "*" || name.starts_with(PART_SCOPE) {
+                return (f.component == comp).then(|| name.clone());
             }
-            None => None,
+            let now = renames.get(name).unwrap_or(name);
+            // A copied body whose original is gone is in `bodies` by the name it was copied with.
+            let copy = bodies.get(now).or_else(|| bodies.get(name).filter(|_| state.body(now).is_none()));
+            if copy.is_none() && f.component == comp {
+                left.push(now.clone());
+                return Some(now.clone());
+            }
+            copy.cloned()
         })
         .collect();
     (taken, left)
@@ -285,6 +291,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // original parameter (an offset's instances), and each gets its own.
     let mut fresh_params: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut made = Vec::new();
+    let renames = s.clipboard_doc.as_ref().map(|copied| copied.body_renames_to(&s.doc)).unwrap_or_default();
     for f in feats {
         let mut kind = f.kind.clone();
         kind.remap_refs(&sketches, &names);
@@ -298,7 +305,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
-        let (participants, left) = pasted_participants(s, &f, comp, &bodies);
+        let (participants, left) = pasted_participants(s, &f, comp, &bodies, &renames);
         // A Surface Chamfer's up turns with the copy of the surface whose frame it is in (#38421).
         if let Some((maker, back)) = s.clipboard_ups.get(&f.id)
             && let Some(copied) = copied_frames.get(maker)
