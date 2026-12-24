@@ -2993,7 +2993,15 @@ fn c4_trace(
             extend_before: st.trace.extend_before,
             extend_after: st.trace.extend_after,
             start_dir: Some(st.trace.dir),
-            approx_tol_3d: st.trace.approx_tol_3d,
+            // Between crossed seams both contacts come from the offset
+            // intersection. A short trim can lie inside one fitted span.
+            // Use the initial surface intersection budget of fillet_geom
+            // (p4) for the trace, leaving the edge and trim tolerances alone.
+            approx_tol_3d: if ops.solver().crossed_seams.is_some() {
+                st.trace.approx_tol_3d / 100.0
+            } else {
+                st.trace.approx_tol_3d
+            },
             ang_tol_rad: st.trace.angle_tol,
         };
         let mut points = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;

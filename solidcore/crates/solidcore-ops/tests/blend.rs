@@ -39429,11 +39429,22 @@ fn a_circle_to_hexagon_loft_s_foot_is_rounded() {
 #[test]
 fn short_planar_links_transfer_both_contacts_to_rounds() {
     for (radius, reverse) in [(0.5, false), (1.5, false), (1.5, true)] {
-        check_link(radius, reverse);
+        check_link(-5.2, radius, reverse);
     }
 }
 
-fn check_link(radius: f64, reverse: bool) {
+/// A larger ball or a shorter link puts one rail entirely past its
+/// face. Both contacts still have to transfer, in either pick order.
+#[test]
+fn short_planar_links_with_one_rail_already_past_its_face() {
+    for (y, radius) in [(-5.2, 2.), (-5.4, 1.5)] {
+        let forward = check_link(y, radius, false);
+        let backward = check_link(y, radius, true);
+        assert!(rel(forward, backward) < 1e-9);
+    }
+}
+
+fn check_link(y: f64, radius: f64, reverse: bool) -> f64 {
     use solidcore_ops::{boolean::boolean, BooleanOp::Intersect};
     fn prism(points: &[[f64; 3]], axis: [f64; 3], len: f64) -> Body {
         let lines: Vec<_> = points
@@ -39444,7 +39455,6 @@ fn check_link(radius: f64, reverse: bool) {
         extrude(&lines, axis, len, 0., DraftCorner::default(), true).unwrap()
     }
     all_fixes();
-    let y = -5.2;
     let z = 20.;
     let yz = prism(
         &[
@@ -39505,14 +39515,16 @@ fn check_link(radius: f64, reverse: bool) {
     )
     .unwrap();
     assert_eq!(made.made.len(), 9);
+    assert!(made.dropped.iter().all(|d| !d));
 
     assert!(q.check(CheckLevel::All).unwrap().is_valid());
-    assert!(volume(&q) < before);
-    // The middle of the chain touches y = -5.2. Its centre also lies
+    let after = volume(&q);
+    assert!(after < before);
+    // The middle of the chain touches the end plane. Its centre also lies
     // one radius inside the plane x - 0.3y = 18.6.
     let cx = 18.6 + (y - radius) * 0.3 - radius * 1.09_f64.sqrt();
     let _ = edge_at(&q, [cx, y, 0.]);
-    if radius == 1.5 {
+    if radius != 0.5 {
         // Between the reversed stations both contacts lie on
         // cylinders. Intersect their inward offsets at y = -9.25,
         // then project the centre radially back to each cylinder.
@@ -39522,6 +39534,9 @@ fn check_link(radius: f64, reverse: bool) {
         let slope = 6. / (30. + y);
         let ry = y - 5.;
         let rz = z + 5. * (slope - slope.hypot(1.));
+        let ramp = ry + (5. - radius) * slope / slope.hypot(1.);
+        let wall = wy - (20. - radius) * 0.3 / 1.09_f64.sqrt();
+        assert!(ramp < station && station < wall);
         let foot = |r: f64, dy: f64| {
             let a = r - radius;
             let dx = (a * a - dy * dy).sqrt();
@@ -39534,6 +39549,12 @@ fn check_link(radius: f64, reverse: bool) {
             edge_at(&q, [wx + dx, ry + vy, sign * (rz + vz)]);
         }
     }
+    let (record, _) = q.to_record().unwrap();
+    assert_eq!(record.faces.len(), 19);
+    let (restored, _) = Body::from_record(&record, true).unwrap();
+    assert!(restored.check(CheckLevel::All).unwrap().is_valid());
+    assert!(rel(after, volume(&restored)) < 1e-9);
+    after
 }
 
 /// Asserts that `members` form a single connected closed cycle of at least two edges on `part`.

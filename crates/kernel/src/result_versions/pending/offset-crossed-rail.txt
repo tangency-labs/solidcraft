@@ -1,0 +1,1 @@
+offset: rebuild a tapered round across reversed tangent seams when one contact already lies past its face
