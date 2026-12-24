@@ -5741,33 +5741,6 @@ impl Body {
         Ok(c.map(members_closest))
     }
 
-    /// A box for each edge that encloses its exact curve (the kernel's edge box, never a display
-    /// mesh), `None` for an edge with none ([`solidcore_ops::Body::edge_boxes`]). The body does
-    /// not change, so the boxes serve every [`Body::nearest_edge_by_boxes`] on it.
-    ///
-    /// # Errors
-    /// [`KernelError::Failed`] for a mesh body and the kernel's failure.
-    pub fn edge_boxes(&self) -> Result<Vec<EdgeBox>> {
-        let form = self.exact_form("edge boxes")?;
-        let (body, order) = &*form;
-        body.edge_boxes(order).map_err(|e| ops_failure("edge boxes", e))
-    }
-
-    /// The edge nearest `p` and its distance, as the least of the exact single-edge distances
-    /// ([`Body::closest_to_point`] on one edge), the lowest index at a tie, found by trying the
-    /// edges nearest their box first and stopping at the first whose box is farther than the best
-    /// distance so far ([`solidcore_ops::Body::nearest_edge`]). `boxes` are this body's
-    /// [`Body::edge_boxes`]. `solves` is raised by one for each exact edge distance solved.
-    ///
-    /// # Errors
-    /// [`KernelError::Invalid`] for boxes that are not one per edge or a point that is not
-    /// finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
-    pub fn nearest_edge_by_boxes(&self, boxes: &[EdgeBox], p: [f64; 3], solves: &mut usize) -> Result<Option<(usize, f64)>> {
-        let form = self.exact_form("nearest edge")?;
-        let (body, order) = &*form;
-        body.nearest_edge(order, boxes, p, solves).map_err(|e| ops_failure("nearest edge", e))
-    }
-
     /// [`Body::closest_to_point`] of each of `points` against faces `faces`, in order, in one
     /// kernel call ([`solidcore_ops::Body::closest_to_points`]): the faces' shape and the solve's
     /// search structures are made once for all the points, where a call a point makes them again
@@ -5895,8 +5868,26 @@ impl Body {
         if let Some(p) = points.iter().find(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())) {
             return Err(KernelError::Invalid(format!("point classification: the point {p} is not finite")));
         }
-        if self.mesh.is_some() || points.len() < 2 {
+        if points.len() < 2 {
             return points.iter().map(|&p| self.classify_point(p)).collect();
+        }
+        if let Some(mesh) = &self.mesh {
+            // These are the imported body's own facets. Prepare them once for the whole batch.
+            let mesh = mesh.to_mesh();
+            let boundary = cad_geom::simplify::MeshDistance::new(&mesh);
+            let tolerance = self.record.tolerance;
+            return Ok(points
+                .iter()
+                .map(|&p| {
+                    if boundary.measure(p) <= tolerance {
+                        PointClass::OnBoundary
+                    } else if mesh.contains(p) {
+                        PointClass::Inside
+                    } else {
+                        PointClass::Outside
+                    }
+                })
+                .collect());
         }
         let at: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
         // Its kernel's classes of them all, before its record is made.
@@ -5930,6 +5921,32 @@ impl Body {
         let (body, _) = &*form;
         let points = body.material_points(max).map_err(|e| ops_failure("material points", e))?;
         Ok(points.into_iter().map(Vec3::from).collect())
+    }
+
+    /// Points on every face, about `spacing` apart, each with the area of its face it stands for,
+    /// the spacing coarsened to keep to about `max` points at most
+    /// ([`solidcore_ops::Body::area_samples`]): points of the faces' own surfaces inside their
+    /// trims, exact, no mesh. A face the kernel cannot open, cut or evaluate gives none and is
+    /// listed as unsampled. Stops with the work over this thread.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a spacing that is not a length above zero or a `max` of
+    /// zero; [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body, a
+    /// record the kernel refuses and the kernel's failure.
+    pub fn area_samples(&self, spacing: f64, max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
+            return Err(KernelError::Invalid(format!("area samples: a spacing of {spacing} mm and at most {max} points")));
+        }
+        let form = self.exact_form("area samples")?;
+        let (body, order) = &*form;
+        let made = guard("area samples", || {
+            crate::watch::under_stop(|| body.area_samples(order, spacing, max)).map_err(|e| ops_failure("area samples", e))
+        })?;
+        Ok(solidcraft_kernel_api::AreaSamples {
+            spacing: made.spacing,
+            points: made.points.into_iter().map(|p| solidcraft_kernel_api::AreaSample { face: p.face, point: p.point, area: p.area }).collect(),
+            unsampled: made.unsampled,
+        })
     }
 
     /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
@@ -6402,7 +6419,11 @@ impl Body {
                     .as_ref()
                     .map(|all| std::sync::Arc::new(part.faces.iter().map(|&f| all.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
                 let history = crate::history::of_part(&part, &counts);
-                let piece = Body::from_record(part.brep)?.with_face_sources(sources).inherit_regularization_protection(self);
+                // A cut copies each face with the bound it states and proves none: a face built fast
+                // stays unchecked in its piece (#38045).
+                let unchecked = crate::rigor::unchecked_from(&history, &[self]);
+                let piece =
+                    Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_face_sources(sources).inherit_regularization_protection(self);
                 Ok(piece.with_checked_history(Some(history), &counts))
             })
             .collect()
@@ -6411,11 +6432,11 @@ impl Body {
     /// [`Body::parts`] as the kernel holding this body cuts it
     /// ([`solidcraft_kernel_api::HeldBody::parts`]): each part adopted with its history over
     /// `[self]` ([`crate::adopt::made_from`]), and with what solidcore's parts keep beside the
-    /// shape: each face's construction source, from the face of this body it is (by the
-    /// history), and this body's regularization protection. `Ok(None)` when no other kernel
-    /// holds the body or its kernel gives no answer, or one with another number of parts than
-    /// groups (logged): the record answers then. A position that is not a lump is refused as
-    /// the record path refuses it; the kernel's own refusal (or panic) is returned.
+    /// shape: each face's construction source and whether it is unchecked, from the face of this
+    /// body it is (by the history), and this body's regularization protection. `Ok(None)` when no
+    /// other kernel holds the body or its kernel gives no answer, or one with another number of
+    /// parts than groups (logged): the record answers then. A position that is not a lump is
+    /// refused as the record path refuses it; the kernel's own refusal (or panic) is returned.
     fn held_parts(&self, groups: &[Vec<usize>]) -> Result<Option<Vec<Body>>> {
         use crate::history::FaceOrigin;
         let Some(held) = self.held_body() else { return Ok(None) };
@@ -6428,7 +6449,11 @@ impl Body {
             log::warn!("the body {} holds answers {} parts for {} groups; its record answers", held.backend(), made.len(), groups.len());
             return Ok(None);
         }
-        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self)).collect::<Result<Vec<_>>>()?;
+        let still_unchecked = |part: Body| match part.history().map(|h| crate::rigor::unchecked_from(h, &[self])) {
+            Some(unchecked) => part.with_unchecked_faces(unchecked),
+            None => part,
+        };
+        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self).map(still_unchecked)).collect::<Result<Vec<_>>>()?;
         let Some(all) = self.face_sources.as_ref() else {
             return Ok(Some(parts.into_iter().map(|p| p.inherit_regularization_protection(self)).collect()));
         };
@@ -6545,10 +6570,6 @@ fn edge_chord(e: &brep::Edge, chord: f64) -> f64 {
     }
     chord.min((b.diagonal() * 1e-3).max(1e-9))
 }
-
-/// A box enclosing an edge's exact curve, least corner then greatest; `None` where the kernel
-/// gives none ([`Body::edge_boxes`]).
-pub use solidcore_ops::EdgeBox;
 
 /// The curve an edge runs on, over the edge ([`Body::edge_curve`]): its parameter range from
 /// the edge's start vertex to its end vertex, and the curve's points and tangents in it. The
@@ -7108,6 +7129,17 @@ mod section_tests {
         assert!(matches!(section_failure(what, solidcore_ops::Error::Unsupported("material on both sides")), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
+    }
+
+    /// Area samples asked for under a stopped token end as `Stopped`, not with the points.
+    #[test]
+    fn area_samples_stop_with_the_work_over_the_thread() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        assert!(!body.area_samples(0.5, 1000).unwrap().points.is_empty());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let made = stop.within(|| body.area_samples(0.5, 1000));
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
     }
 
     /// Cancelled and out-of-fuel work reaches the caller as `Stopped`, in the words a failure had:
