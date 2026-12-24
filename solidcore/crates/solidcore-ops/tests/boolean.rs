@@ -2118,6 +2118,88 @@ fn drill(x: f64, z: f64, depth: f64) -> Body {
     revolve(&profile, [x, 0.0, z], [0.0, 1.0, 0.0], TAU, true).unwrap()
 }
 
+/// tangency-labs/solidcraft#37598: a tube with a 45° chamfer at both rims of one wall, and a box
+/// with one side a few 1e-6 inside that wall, which cuts the wall's circle in two points 0.015 to
+/// 0.02 mm apart. The box ends inside the tube's length, so along the wall the two touch in one
+/// line that ends inside the box's side.
+///
+/// The bore's wall (radius 5.54): the touching line's end counts as an open intersection loop,
+/// and the box's faces copied into the tube were not checked for the wrong side: they were built
+/// outside it, and the merge refused the result ("keeps faces that bound no material"). The
+/// outer wall (radius 8.95), joined: the line is drawn twice in the box's side, and its
+/// second use went between two faces that leave the line in the same direction, so the box's
+/// inside opened to the outside ("the solid it bounded merged into the outside").
+///
+/// The volumes are of an independent integration of the sections, the tubes' closed forms.
+#[test]
+fn a_box_side_a_hair_inside_a_chamfered_wall_builds() {
+    all_fixes();
+    // a tube from z = -length to 0, both rims of its wall of radius `rim` chamfered
+    let tube = |outer: f64, bore: f64, length: f64, rim: f64, size: f64, seam: f64| -> Body {
+        let tube = boolean(
+            cylinder_with_seam([0.0, 0.0, -length], outer, length, seam),
+            cylinder_with_seam([0.0, 0.0, -length - 5.0], bore, length + 10.0, seam),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let at = |z: f64| common::edge_at(&tube, [-0.6 * rim, 0.8 * rim, z]);
+        let rims = [at(-length), at(0.0)];
+        blend(
+            &tube,
+            Blend::Chamfer,
+            &rims,
+            &[size, size],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        tube
+    };
+    let (outer, bore, length, size) = (13.94_f64, 5.54_f64, 39.2_f64, 0.45_f64);
+    let whole = PI * (outer * outer - bore * bore) * length
+        - 2.0 * PI * (bore * size * size + size * size * size / 3.0);
+    let common = 3_904.602_208_35;
+    let corner = [-16.728, -10.095, -40.5];
+    let sides = [33.456, 4.555_007_995_052_716, 38.8];
+    for (body, corner, sides, op, want) in [
+        (
+            tube(outer, bore, length, bore, size, 35.0),
+            corner,
+            sides,
+            BooleanOp::Intersect,
+            common,
+        ),
+        (
+            tube(outer, bore, length, bore, size, 35.0),
+            corner,
+            sides,
+            BooleanOp::Subtract,
+            whole - common,
+        ),
+        (
+            tube(8.95, 4.42, 39.4, 8.95, 0.7, 90.0),
+            [-10.74, -8.949_996_860_942_552, -39.19],
+            [21.48, 10.981_900_519_503_808, 37.59],
+            BooleanOp::Union,
+            12_059.958_966_01,
+        ),
+    ] {
+        // as the app hands its bodies over, without the primitives' own copies
+        let block = through_record(&make_box(corner, sides).unwrap());
+        let made = boolean(through_record(&body), block, op)
+            .unwrap_or_else(|e| panic!("{op:?} at {corner:?}: {e:?}"))
+            .unwrap();
+        assert!(
+            near(volume(&made), want),
+            "{op:?}: {} {want}",
+            volume(&made)
+        );
+        let report = made.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{op:?}: {}", report.text);
+    }
+}
+
 /// The bore meets the underside of the dome in a full circle. Each hole touches
 /// the circle at one point. Turning the sphere's seam between contacts used to
 /// lose the arc from the preceding contact to the seam (solidcore#3651).
@@ -5779,6 +5861,93 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
                 Ok(None) => panic!("{deg}° {call}: an empty union of two solids"),
             }
         }
+    }
+}
+
+/// #38227: four cylinders of radius 2 and length 20, their level axes turned half a degree from
+/// one to the next, their heights a few nanometres apart. Joining the fourth onto the other
+/// three gave the fourth alone. At height `z` each cylinder cuts a rectangle 20 long and
+/// `2 sqrt(4 - (z - z_i)^2)` wide; the area of the rectangles' union, taken exactly from the
+/// pieces of their sides that lie in no other rectangle, integrated over `z = z0 + 2 sin u` by
+/// Simpson's rule (1000 and 4000 intervals agree to 3e-7) gives the volumes of the first one,
+/// two, three and four below. Joined one at a time or all in one call, they have it or are
+/// refused: this union can stop earlier, where a crossing of two nearly level sides is left open,
+/// and then nothing is lost. (The engine's test of the same rods joins them in turn.)
+#[test]
+fn four_nearly_coplanar_cylinders_join_whole_or_are_refused() {
+    all_fixes();
+    // (base centre, level axis)
+    let placed: [([f64; 3], [f64; 2]); 4] = [
+        (
+            [
+                -1.567_280_050_326_156_6,
+                14.911_673_600_635_213,
+                24.089_991_141_275_76,
+            ],
+            [-0.994_521_895_368_273_2, -0.104_528_463_267_654_54],
+        ),
+        (
+            [
+                -1.697_515_297_432_162,
+                14.898_900_552_125_38,
+                24.089_993_598_526_79,
+            ],
+            [-0.993_571_855_676_587_2, -0.113_203_213_767_909_01],
+        ),
+        (
+            [
+                -1.827_613_421_163_259_8,
+                14.884_716_838_369_858,
+                24.089_995_486_012_096,
+            ],
+            [-0.992_546_151_641_322_4, -0.121_869_343_405_143_95],
+        ),
+        (
+            [
+                -1.957_561_707_107_690_7,
+                14.869_157_387_676_776,
+                24.089_996_906_220_733,
+            ],
+            [-0.991_444_861_373_810_7, -0.130_526_192_220_049_3],
+        ),
+    ];
+    let cylinder = |i: usize| {
+        let (base, [x, y]) = placed[i];
+        let body = solidcore_ops::make_cylinder([0.0; 3], 2.0, 20.0).unwrap();
+        // rows: the images of x, y and z, then the move
+        body.transform(&[
+            [-y, x, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, y, 0.0, 0.0],
+            [base[0], base[1], base[2], 1.0],
+        ])
+        .unwrap();
+        body
+    };
+    let want = [251.327_412, 259.784_425, 268.263_178, 276.761_183];
+    let check = |what: &str, u: &Body, want: f64| {
+        let v = volume(u);
+        assert!((v - want).abs() <= 1e-6 * want, "{what}: {v}, want {want}");
+        assert_eq!(u.solid_count().unwrap(), 1, "{what}");
+    };
+
+    match union_all((0..4).map(cylinder).collect()) {
+        Ok(u) => check("all at once", &u, want[3]),
+        Err(e) => println!("all at once: refused: {e}"),
+    }
+
+    let mut so_far = cylinder(0);
+    for (i, &volume_so_far) in want.iter().enumerate().skip(1) {
+        match union_copies(&so_far, &cylinder(i)) {
+            Ok(Some(u)) => so_far = u,
+            Ok(None) => panic!("an empty union of two solids"),
+            Err(e) => {
+                println!("one at a time, {i}: refused: {e}");
+                check("kept", &so_far, want[i - 1]);
+                break;
+            }
+        }
+        check("one at a time", &so_far, volume_so_far);
     }
 }
 
