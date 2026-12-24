@@ -74,13 +74,39 @@ mod smlib {
     /// the bodies' tolerances takes away, far below a face or a piece gone missing.
     const LOST: f64 = 1e-4;
 
+    /// How closely [`lost_a_piece`] first measures, and how far (as a share of the volume) a union
+    /// must then stand clear of every piece to hold it without a closer look: ten times that.
+    const COARSE: f64 = 1e-4;
+    const CLEAR: f64 = 10.0 * COARSE;
+
     /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
     /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
     /// union that cannot be measured says nothing here, nor do sheets, which have no volume.
+    ///
+    /// Most unions stand well clear, and a coarse volume shows it: a piece holds at most its box,
+    /// so only the pieces whose box is larger than the union are measured, coarsely too. Where
+    /// that leaves a doubt, every volume is measured in full.
     fn lost_a_piece(body: &Body, pieces: &[&Body]) -> bool {
+        if clear_of(body, pieces) {
+            return false;
+        }
         let Ok(volume) = body.measured_volume() else { return false };
         let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
         volume < largest * (1.0 - LOST)
+    }
+
+    /// Whether coarse volumes already show that `body` holds more than each of `pieces`.
+    fn clear_of(body: &Body, pieces: &[&Body]) -> bool {
+        let coarse = |b: &Body| b.smlib().ok().and_then(|s| s.volume(COARSE).ok());
+        let Some(volume) = coarse(body) else { return false };
+        let reach = volume * (1.0 - CLEAR);
+        pieces.iter().all(|p| {
+            let boxed = p.exact_bounds().ok().map(|b| {
+                let d = b.max - b.min;
+                d.x * d.y * d.z
+            });
+            boxed.is_some_and(|v| v < reach) || coarse(p).is_some_and(|v| v < reach)
+        })
     }
 
     /// The refusal of a union that [`lost_a_piece`].
