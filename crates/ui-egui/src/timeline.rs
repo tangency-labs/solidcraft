@@ -646,7 +646,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         // A law extension (a strip at an angle to the surface) has its own drawing.
         FeatureKind::SurfaceExtend { mode: solidcraft_engine::doc::ExtendMode::Law, .. } => "surface_extend_law",
         FeatureKind::SurfaceExtend { .. } => "surface_extend",
-        FeatureKind::SurfaceTrim { .. } => "surface_trim",
+        FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceInset { .. } => "surface_trim",
         FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => "surface_fillet",
         other => crate::workspace::feature_icon(other).unwrap_or("feature"),
     }
@@ -941,7 +941,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if !rule.many {
         v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
-        v.extend(kept_items(doc, id));
+        v.extend(kept_items(&app.session, id));
     }
     v.extend([
         Item::sep(),
@@ -1080,7 +1080,8 @@ pub(crate) fn feature_tooltip(
         let distance = format!("{distance:.6}");
         lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
     }
-    lines.extend(result.map(|r| format!("{:.1} ms", r.ms)));
+    // No time for a feature taken from a design file that keeps none (#33202).
+    lines.extend(result.and_then(FeatureResult::time_ms).map(|ms| format!("{ms:.1} ms")));
     lines.push(tr!("timeline.feature_hint").to_string());
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
 }
@@ -1314,7 +1315,8 @@ fn rebuilt_to_use(app: &SolveApp) -> bool {
 /// rebuilt one.
 pub(crate) fn offer_rebuilt(app: &mut SolveApp, reply: &Value) {
     let says = |w: &Value| w.as_str().is_some_and(|w| w.contains("The body as it was saved is kept"));
-    if reply.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).is_some_and(says) {
+    let one = |w: &Value| w.as_str().is_some_and(|w| w.contains(solidcraft_engine::cmd::KEPT_AS_ONE));
+    if reply.get("warnings").and_then(Value::as_array).is_some_and(|w| w.first().is_some_and(says) || w.iter().any(one)) {
         app.status_use_rebuilt = rebuilt_to_use(app);
         app.notice_frame.status_history = app.undo_history();
     }
@@ -1365,13 +1367,18 @@ pub(crate) fn kept_tip(doc: &Document, id: u64) -> Option<String> {
     Some(if k.base == id { tr!("kept_body.saved_tip", body = &body) } else { tr!("kept_body.remove_tip", body = &body) })
 }
 
-/// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved.
-pub(crate) fn kept_items(doc: &Document, id: u64) -> Vec<Item> {
+/// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved, and of a
+/// join that keeps one body of pieces that only touch because it was saved so.
+pub(crate) fn kept_items(session: &solidcraft_engine::Session, id: u64) -> Vec<Item> {
     use solidcraft_engine::cmd::kept_body::{kept_as_saved, shown_name};
-    let kept = kept_as_saved(doc);
+    let kept = kept_as_saved(&session.doc);
+    let one = session.one_body_as_saved(id);
+    let one =
+        (!one.is_empty()).then(|| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": one })));
     kept.iter()
         .filter(|k| k.remove.is_some() && (k.base == id || k.remove == Some(id)))
         .map(|k| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": [shown_name(&kept, k)] })))
+        .chain(one)
         .collect()
 }
 
@@ -2793,6 +2800,29 @@ mod tests {
         let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
         let ja_expected = solidcraft_ui_text::Locale::for_language("ja").text("cmd.component_capture_position");
         assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
+    }
+
+    /// A design file whose model cache holds every state keeps no evaluation times, so that its
+    /// bytes do not follow how fast the features ran (#33202): a feature taken from it shows no
+    /// time, not "0.0 ms", until it is evaluated again.
+    #[test]
+    fn a_feature_taken_from_a_saved_design_shows_no_time_until_it_is_evaluated_again() {
+        use solidcraft_engine::Session;
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 40, "height": 10, "name": "Block"})).unwrap();
+        let id = s.doc.find_feature("Block").unwrap().id;
+        let time = |s: &Session| {
+            let tip = super::feature_tooltip("Block", "BoxFeature", s.model.result(id), false, None, None);
+            tip.tail.lines().find(|line| line.ends_with(" ms")).map(str::to_owned)
+        };
+        assert!(time(&s).is_some(), "evaluated here: {:?}", s.model.result(id).map(|r| r.ms));
+        let bytes = s.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).unwrap();
+        let kept = solidcraft_engine::io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().geometry().unwrap();
+        let mut reopened = Session::opened(solidcraft_engine::io::read_design(&bytes).unwrap(), Some(&kept));
+        assert_eq!(reopened.model.recomputed, 0, "taken from the file, not evaluated");
+        assert_eq!(time(&reopened), None, "no time is known for a feature taken from the file");
+        reopened.execute("timeline.edit", &json!({"feature": "Block", "set": {"height": "12"}})).unwrap();
+        assert!(time(&reopened).is_some(), "evaluated again: {:?}", reopened.model.result(id).map(|r| r.ms));
     }
 
     fn two_boxes(left: bool) -> Harness {
