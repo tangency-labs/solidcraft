@@ -304,6 +304,9 @@ pub struct OffsetExecutive {
     /// Not upstream (#36429): whether a local operation carries a torus that stays on round its
     /// tube ([`super::reach::carries_round`]).
     pub(super) carries_round: bool,
+    /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
+    /// a torus as that torus ([`Self::read_tori`]).
+    reads_tori: bool,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
     /// edge uses ([`Self::keep_unmoved_edges`]).
@@ -474,6 +477,7 @@ impl OffsetExecutive {
             covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
             carries_round: false,
+            reads_tori: false,
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
@@ -664,6 +668,12 @@ impl OffsetExecutive {
     pub fn find_carries_round(&mut self, kernel: &Kernel, original: &Brep) -> Result<()> {
         self.carries_round = super::reach::carries_round(kernel, original, &self.moved_faces)?;
         Ok(())
+    }
+
+    /// Not upstream (#38089): a local operation's reach reads a face held as a net that is a torus
+    /// to its rounding as that torus, not as the net.
+    pub fn read_tori(&mut self) {
+        self.reads_tori = true;
     }
 
     /// Not upstream (solidcraft#19904): in a local operation, the faces the move closes
@@ -1148,6 +1158,7 @@ impl OffsetExecutive {
                 self.tangency_tol_radians,
                 &mut self.edge_bounds,
                 self.carries_round,
+                self.reads_tori,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses

@@ -3284,7 +3284,7 @@ fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
 /// A point of face `f`'s surface, at the middle of the face's parameters, and the face's
 /// outward normal there: its surface's normal, turned with the face's use on the outside of
 /// the body; `None` without such a use or a normal.
-fn outward_normal(
+pub(crate) fn outward_normal(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
