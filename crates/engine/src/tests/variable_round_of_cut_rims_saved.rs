@@ -91,11 +91,10 @@ fn a_variable_round_that_runs_on_past_its_edges_end_still_builds() {
 /// A variable round of a pocket's rim that a hole cuts open, picked on both arcs, which meet at
 /// two corners. Before #29650 it was refused: its round ran on over the hole. It builds, 0.5 mm
 /// growing to 0.75 mm, and takes off more than the constant round of 0.5 and less than that of
-/// 0.75. The hole's arc is two edges, split at its seam, and the round cannot run along both: it
-/// takes the picked one, up to the seam. The short edge from there to the corner, 0.17 mm long
-/// once the pocket's arc is round, stays sharp, and the feature's warning says so.
+/// 0.75. The hole's arc is two edges, split at its seam 0.17 mm from the corner, and the round runs
+/// along both, so nothing stays sharp and the feature has no warning.
 #[test]
-fn a_variable_round_of_a_pocket_s_rim_cut_open_by_a_hole_builds_on_the_picked_edges() {
+fn a_variable_round_of_a_pocket_s_rim_cut_open_by_a_hole_builds() {
     let edges = json!([[10, 10, 10], [21, 10, 10]]);
     let rounded = |fillet: serde_json::Value| {
         let mut s = Session::default();
@@ -108,8 +107,8 @@ fn a_variable_round_of_a_pocket_s_rim_cut_open_by_a_hole_builds_on_the_picked_ed
     };
     let (v, said) =
         rounded(json!({"edges": edges, "radius": 0.5, "radius2": 0.75, "type": "variable", "start": [10, 10, 10], "tangent_chain": true}));
-    assert!(rel(v, 5676.530268227065) < 1e-8, "{v}");
-    assert!(said.contains("1 edge that the picked edges run on into smoothly is still sharp"), "{said:?}");
+    assert!(rel(v, 5676.443294413748) < 1e-8, "{v}");
+    assert!(said.is_empty(), "{said:?}");
     let (most, less) = (rounded(json!({"edges": edges, "radius": 0.5})).0, rounded(json!({"edges": edges, "radius": 0.75})).0);
     assert!(less < v && v < most, "{v} not between {less} and {most}");
 }

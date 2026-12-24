@@ -80,7 +80,7 @@ pub use solidcore::blend::fillet_law::RoundSection;
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
-use solidcore::blend::fillet_standard_solver::p2::curve_nearly_closes;
+use solidcore::blend::fillet_standard_solver::p2::curve_ways_past_end;
 use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
@@ -10829,24 +10829,27 @@ pub fn fillet_variable_chains_from(
     fillet_variable_chains_impl(body, &chains, start, degree, knots, radii, section)
 }
 
-/// Whether one of the edges of `body` that `edges` gives, a variable round's, nearly closes on
-/// itself, so that the round has more than one way past its ends ([`PastEnd`]). `false` where
-/// that can't be read: the round then says why.
-fn an_edge_nearly_closes(
+/// The ways past their ends to try for a variable round of the edges of `body` that `edges` gives,
+/// in their order: those of the edge with the most of them ([`curve_ways_past_end`]). Upstream's
+/// alone where that can't be read: the round then says why.
+fn ways_past_ends(
     body: &Body,
     edges: impl FnOnce(&Kernel, &Brep) -> solidcore::Result<Vec<EdgeId>>,
-) -> bool {
+) -> &'static [PastEnd] {
+    let upstream: &[PastEnd] = &[PastEnd::Extension];
     let read = read_body("fillet_variable", body, |k, b| {
+        let mut most = upstream;
         for e in edges(k, b)? {
             if let Some(curve) = &b.edge(e)?.curve {
-                if curve_nearly_closes(k, curve, edge::tolerance(b, e)?)? {
-                    return Ok(true);
+                let ways = curve_ways_past_end(k, curve, edge::tolerance(b, e)?)?;
+                if ways.len() > most.len() {
+                    most = ways;
                 }
             }
         }
-        Ok(false)
+        Ok(Some(most))
     });
-    read.unwrap_or(false)
+    read.ok().flatten().unwrap_or(upstream)
 }
 
 /// The most fuel ([`crate::fuel`]) a try at a variable round may spend where upstream's way is
@@ -10872,26 +10875,43 @@ fn another_try<T>(most: u64, f: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
-/// Runs `f`, a variable round, the ways its edges can take past their ends ([`PastEnd`], #29650),
-/// each on the untouched body, until one builds. Where one of them nearly closes on itself
-/// (`nearly_closes`) that is first the two that stop short of the other end, each as
-/// [`another_try`]; and upstream's way always last, or alone, so that a round that builds there
-/// still does and a round refused every way is refused in its words. A stop is passed on, and a
-/// round refused for the work it or its certificate takes goes straight to upstream's way.
-fn past_either_end<T>(nearly_closes: bool, f: impl Fn(PastEnd) -> Result<T>) -> Result<T> {
-    let short: &[PastEnd] = if nearly_closes {
-        &[PastEnd::ShortExtension, PastEnd::NearerEnd]
-    } else {
-        &[]
-    };
-    for &past in short {
-        match another_try(MOST_FUEL_OF_ANOTHER_TRY, || f(past)) {
-            Err(Error::Unsupported(TOO_MUCH_WORK) | Error::BlendNotCertified { .. }) => break,
-            Err(e) if !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {}
+/// Runs `f`, a variable round, in each of `ways` past its edges' ends ([`ways_past_ends`], #29650),
+/// each on the untouched body, until one builds. Every way but upstream's is [`another_try`], and
+/// upstream's too in a `new_pass`, one that upstream doesn't make. A round refused every way is
+/// refused in the words of upstream's way, or of the first where that isn't one of them. A stop is
+/// passed on, and after a refusal for the work that a try or its certificate takes only upstream's
+/// way is still tried.
+fn past_either_end<T>(
+    ways: &[PastEnd],
+    new_pass: bool,
+    f: impl Fn(PastEnd) -> Result<T>,
+) -> Result<T> {
+    let mut refused = None;
+    let mut too_much = false;
+    for &past in ways {
+        let upstreams = past == PastEnd::Extension;
+        if too_much && !upstreams {
+            continue;
+        }
+        let made = if new_pass || !upstreams {
+            another_try(MOST_FUEL_OF_ANOTHER_TRY, || f(past))
+        } else {
+            f(past)
+        };
+        match made {
+            Err(e) if !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
+                too_much |= matches!(
+                    e,
+                    Error::Unsupported(TOO_MUCH_WORK) | Error::BlendNotCertified { .. }
+                );
+                if refused.is_none() || upstreams {
+                    refused = Some(e);
+                }
+            }
             made_or_stopped => return made_or_stopped,
         }
     }
-    f(PastEnd::Extension)
+    Err(refused.unwrap_or(Error::Argument))
 }
 
 /// [`fillet_variable_chain_from_section`] of each of `chains`, in one pass.
@@ -10904,21 +10924,22 @@ fn fillet_variable_chains_impl(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    let nearly_closes = an_edge_nearly_closes(body, |_, b| {
+    let ways = ways_past_ends(body, |_, b| {
         let list = b.edge_list();
         let picked = chains.iter().flat_map(|chain| chain.iter());
         Ok(picked.filter_map(|&i| list.get(i).copied()).collect())
     });
-    past_either_end(nearly_closes, |past| {
-        let round = || {
-            fillet_variable_chains_once(body, chains, start, degree, knots, radii, section, past)
-        };
-        // several chains in one pass are asked for where one after the other was refused
-        if chains.len() > 1 {
-            another_try(MOST_FUEL_OF_ANOTHER_TRY, round)
-        } else {
-            round()
+    // several chains in one pass are asked for where one after the other was refused
+    let new_pass = chains.len() > 1;
+    let ways = match ways {
+        _ if !new_pass => ways,
+        [PastEnd::ShortExtension, PastEnd::NearerEnd, ..] => {
+            &[PastEnd::ShortExtension, PastEnd::NearerEnd]
         }
+        _ => &[PastEnd::ShortExtension],
+    };
+    past_either_end(ways, new_pass, |past| {
+        fillet_variable_chains_once(body, chains, start, degree, knots, radii, section, past)
     })
 }
 
@@ -11026,13 +11047,13 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    let nearly_closes = an_edge_nearly_closes(body, |k, b| {
+    let ways = ways_past_ends(body, |k, b| {
         let mut chain = asked_edges_on(b, order, &[edge]).unwrap_or_default();
         let on = runs_on_across_seams(k, &mut b.clone_standing_for_self()?, &chain, 10.0)?;
         chain.extend(on.into_iter().map(|piece| piece.edge));
         Ok(chain)
     });
-    past_either_end(nearly_closes, |past| {
+    past_either_end(ways, false, |past| {
         fillet_variable_once(
             body, order, edge, start, degree, knots, radii, contract, section, past,
         )

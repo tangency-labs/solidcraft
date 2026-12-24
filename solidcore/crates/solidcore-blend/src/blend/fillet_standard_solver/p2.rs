@@ -1759,15 +1759,28 @@ pub(crate) fn curve_room_to_run_on(k: &Kernel, curve: &Curve, tol: f64) -> Resul
     Ok(room_to_run_on(turn_of(k, curve, &whole)?))
 }
 
-/// Whether the open `curve` of an edge turns through more than half of a full turn, so that its
-/// two ends face each other across a gap: a rim cut by a notch or a flat ([`PastEnd`], #29650).
+/// The ways past its ends to try for a variable round along an edge of `curve`, in their order
+/// ([`PastEnd`], #29650). An open curve that turns through more than half of a full turn, a rim
+/// cut by a notch or a flat, nearly closes: its ends face each other across a gap that upstream's
+/// run-on can cross, so the ways that stop short of the other end come first. One that turns
+/// through more than a third, a rim's half between two notches, can be run on that far too, by
+/// half of its length ([`LAW_RUN_ON`]): upstream's way comes first there, then the one that stops
+/// short. Any other has upstream's way alone.
 ///
 /// # Errors
 ///
 /// [`SolidError::Unported`] and a cancellation from the curve's evaluation.
-pub fn curve_nearly_closes(k: &Kernel, curve: &Curve, tol: f64) -> Result<bool> {
-    // the gap's turn is less than the curve's own
-    Ok(curve_room_to_run_on(k, curve, tol)?.is_some_and(|room| room < 0.25))
+pub fn curve_ways_past_end(k: &Kernel, curve: &Curve, tol: f64) -> Result<&'static [PastEnd]> {
+    Ok(match curve_room_to_run_on(k, curve, tol)? {
+        // the gap's turn is less than the curve's own
+        Some(room) if room < 0.25 => &[
+            PastEnd::ShortExtension,
+            PastEnd::NearerEnd,
+            PastEnd::Extension,
+        ],
+        Some(room) if room < LAW_RUN_ON => &[PastEnd::Extension, PastEnd::ShortExtension],
+        _ => &[PastEnd::Extension],
+    })
 }
 
 impl VariableRadiusFs {
