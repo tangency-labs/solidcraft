@@ -10805,6 +10805,8 @@ pub fn fillet_variable_chain_from_section(
     if !law_ok(degree, knots, radii) || edges.is_empty() {
         return Err(Error::Argument);
     }
+    // the first and last radius below are the law's own at its ends
+    let (knots, radii) = FilletLaw::without_idle_ends(degree, knots, radii);
     if law_pinches(degree, knots, radii) {
         return Err(Error::Unsupported(
             "a radius law that is zero inside its edge",
@@ -10889,6 +10891,8 @@ fn fillet_variable_impl(
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
+    // the first and last radius below are the law's own at its ends
+    let (knots, radii) = FilletLaw::without_idle_ends(degree, knots, radii);
     if law_pinches(degree, knots, radii) {
         return Err(Error::Unsupported(
             "a radius law that is zero inside its edge",
