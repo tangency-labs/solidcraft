@@ -1071,6 +1071,7 @@ fn a_query_finds_a_distance_on_a_face_projected_whole_by_the_edges_it_is_taken_f
         (json!([format!("{left}.center"), near]), [10, -10]),
         (json!([format!("{near}.start"), format!("{near}.end")]), [-20, 15]),
         (json!([near, far]), [40, -20]),
+        (json!([format!("{near}.end"), far]), [40, -30]),
     ] {
         run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "text_at": text_at}));
     }
@@ -1079,14 +1080,17 @@ fn a_query_finds_a_distance_on_a_face_projected_whole_by_the_edges_it_is_taken_f
         (json!({"face": [26, 20, 15]}), of(&[1, 2])),
         (json!({"edge": [26, 0, 15]}), of(&[1, 2])),
         (json!({"face": [66, 20, 15]}), of(&[1])),
-        (json!({"edge": [0, 0, 10]}), of(&[2, 3, 4])),
-        (json!({"edge": [80, 0, 10]}), of(&[4])),
+        (json!({"edge": [0, 0, 10]}), of(&[2, 3, 4, 5])),
+        (json!({"edge": [80, 0, 10]}), of(&[4, 5])),
+        // The width is taken from a corner of the left side to the right one: k4 from its one end, k5
+        // from its other. The left side runs along the right one, the bottom and the top don't.
         (json!({"edge": [40, 0, 0]}), of(&[])),
+        (json!({"edge": [40, 0, 30]}), of(&[])),
         (json!({"face": [40, 0, 25]}), of(&[])),
     ] {
         assert_eq!(ids(&run(&mut s, "annotation.query", json!({"on": on}))), wanted, "{on}");
     }
-    for (step, wanted) in [("Left", of(&[1, 2])), ("Right", of(&[1])), ("Block", of(&[2, 3, 4]))] {
+    for (step, wanted) in [("Left", of(&[1, 2])), ("Right", of(&[1])), ("Block", of(&[2, 3, 4, 5]))] {
         assert_eq!(ids(&run(&mut s, "annotation.query", json!({"feature": step}))), wanted, "{step}");
     }
 }

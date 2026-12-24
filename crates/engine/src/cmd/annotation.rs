@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
+use cad_geom::loop_lines::parallel;
 use serde_json::Value;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension, missing};
 use solidcraft_doc::drawing::dimension::{EdgePick, Status};
@@ -923,14 +923,8 @@ fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch:
     {
         return vec![along];
     }
-    let way = |curve: usize| {
-        let (a, b) = super::sketch::line_pts(sketch, curve)?;
-        let along = b - a;
-        Some([along.x, along.y, 0.0])
-    };
-    let level = |curve: usize| {
-        way(curve).is_some_and(|along| named.iter().filter_map(|line| way(*line)).any(|to| directions_parallel(along, to, PARALLEL_ANGLE)))
-    };
+    let line = |curve: usize| super::sketch::line_pts(sketch, curve).map(|(a, b)| [a, b]);
+    let level = |curve: usize| line(curve).is_some_and(|along| named.iter().filter_map(|to| line(*to)).any(|to| parallel(along, to)));
     let mut at_points: Vec<usize> = own.iter().copied().filter(|curve| points.iter().any(|point| uses(*curve, *point))).collect();
     if at_points.iter().any(|curve| level(*curve)) {
         at_points.retain(|curve| level(*curve));
