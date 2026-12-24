@@ -473,14 +473,13 @@ fn face_sides(body: &Body, side: &ToolSide) -> Result<Vec<f64>> {
 }
 
 /// For each point, the face of `body` nearest it (the regions are not read): by the exact
-/// distance to each trimmed face, every face measured however far the point is
-/// ([`exact_nearest_face`]), else (a body without solidcore form) over one tessellation, by the
+/// distance to the trimmed faces, however far the point is ([`exact_nearest_faces`]), else (a
+/// body without solidcore form) over one tessellation, by the
 /// triangles' corners and middles. A display triangle's corners are no measure of how near its
 /// face is: two pieces of a long plane cut from one corner share that corner, and a point inside
 /// the short piece can lie as near the long one's corners.
 fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usize>> {
-    let exact = at.iter().map(|p| exact_nearest_face(body, *p)).collect::<Result<Vec<_>>>()?;
-    if let Some(faces) = exact.into_iter().collect::<Option<Vec<usize>>>() {
+    if let Some(faces) = exact_nearest_faces(body, at)?.into_iter().collect::<Option<Vec<usize>>>() {
         return Ok(faces);
     }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
@@ -499,28 +498,93 @@ fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usiz
         .collect()
 }
 
-/// The face of `body` nearest `p` by its exact distance, every face of the body measured: the
-/// kernel measures only the faces whose box is within the reach asked of the point, so the reach
-/// is the point's distance to the far corner of the body's box (past which no face lies), with
-/// room to spare. A fixed reach would leave a far point measured to some faces only, the nearest
-/// of those perhaps not the nearest face. `None` for a body without solidcore form, or one the
-/// kernel can't measure: the caller has the display triangles for those. An error only for a call
-/// stopped part way ([`stopped_part_way`]), which says nothing of the body.
-pub(crate) fn exact_nearest_face(body: &Body, p: Vec3) -> Result<Option<usize>> {
+/// How many points one kernel pass measures: a pass holds a distance per face for each of them.
+const PICKS_PER_PASS: usize = 64;
+
+/// For each point, the face of `body` nearest it by its exact distance (the first of equals).
+/// `None` for a body without solidcore form, or a point the kernel can't measure: the caller has
+/// the display triangles for those. An error only for a call stopped part way
+/// ([`stopped_part_way`]), which says nothing of the body.
+pub(crate) fn exact_nearest_faces(body: &Body, at: &[Vec3]) -> Result<Vec<Option<usize>>> {
+    let mut out = Vec::with_capacity(at.len());
+    for points in at.chunks(PICKS_PER_PASS) {
+        match nearest_in_passes(body, points)? {
+            Some(faces) => out.extend(faces),
+            // One point the kernel can't measure fails the pass for all: each is asked alone.
+            None if points.len() > 1 => {
+                for p in points {
+                    out.push(nearest_in_passes(body, std::slice::from_ref(p))?.and_then(|f| f.first().copied().flatten()));
+                }
+            }
+            None => out.push(None),
+        }
+    }
+    Ok(out)
+}
+
+/// [`exact_nearest_faces`] of `points` together, `None` where the kernel can't measure them all.
+///
+/// The kernel measures only the faces whose box is within the reach asked, so the points are
+/// asked at a growing reach ([`crate::body::nearest_reaches`]): a face found within the reach is
+/// nearer than every face skipped. A point no reach answers is asked last at its distance to the
+/// far corner of the body's box, with room to spare, past which no face lies.
+fn nearest_in_passes(body: &Body, points: &[Vec3]) -> Result<Option<Vec<Option<usize>>>> {
+    if points.iter().any(|p| !p.is_finite()) {
+        return Ok(None);
+    }
     let form = match body.ops_body_result("nearest face", || KernelError::Invalid("nearest face: a mesh body".into())) {
         Ok(form) => form,
         Err(_) if body.ops_settled() => return Ok(None),
         Err(e) => return Err(e),
     };
-    let bounds = match form.0.bounds() {
-        Ok(bounds) => bounds,
-        Err(e) if stopped_part_way(&e) => return Err(crate::body::ops_failure("nearest face", e)),
-        Err(_) => return Ok(None),
+    let mut out = vec![None; points.len()];
+    let mut open: Vec<(usize, Vec3)> = points.iter().copied().enumerate().collect();
+    // A skipped face may measure nearer than its box by its edges' tolerance (an imported edge's
+    // may be larger than the body's): a face that close to the reach is asked again farther.
+    let slack = body.record().edges.iter().map(|e| e.tolerance).fold(body.tolerance(), f64::max);
+    let mut ask = |open: &mut Vec<(usize, Vec3)>, reach: f64, within: f64| -> Result<bool> {
+        let at: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
+        let Some(found) = body.measured_nearest_faces(&at, reach)? else { return Ok(false) };
+        let mut left = Vec::new();
+        for (&(i, p), nearest) in open.iter().zip(found) {
+            match nearest.filter(|(d, _)| *d <= within) {
+                Some((_, face)) => {
+                    if let Some(slot) = out.get_mut(i) {
+                        *slot = Some(face);
+                    }
+                }
+                None => left.push((i, p)),
+            }
+        }
+        *open = left;
+        Ok(true)
     };
-    let Ok(far) = solidcore_ops::measure::box_max_distance_to_point(bounds.0, bounds.1, [p.x, p.y, p.z]) else { return Ok(None) };
-    let reach = far + body.size().max(1.0);
-    let measured = body.measured_face_distances(p, reach)?.unwrap_or_default();
-    Ok(measured.into_iter().filter(|&(_, d)| d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(face, _)| face))
+    let size = body.size().max(1.0);
+    for reach in crate::body::nearest_reaches(size).into_iter().take_while(|r| *r < size) {
+        if open.is_empty() {
+            break;
+        }
+        if !ask(&mut open, reach, reach - slack)? {
+            return Ok(None);
+        }
+    }
+    if !open.is_empty() {
+        let bounds = match form.0.bounds() {
+            Ok(bounds) => bounds,
+            Err(e) if stopped_part_way(&e) => return Err(crate::body::ops_failure("nearest face", e)),
+            Err(_) => return Ok(None),
+        };
+        let mut far = 0.0_f64;
+        for (_, p) in &open {
+            let Ok(d) = solidcore_ops::measure::box_max_distance_to_point(bounds.0, bounds.1, [p.x, p.y, p.z]) else { return Ok(None) };
+            far = far.max(d);
+        }
+        let reach = far + size;
+        if !ask(&mut open, reach, reach)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Whether a solidcore call was stopped rather than refused: cancelled, made from inside another
@@ -1118,6 +1182,34 @@ mod tests {
         let r = both.size().max(1.0) * 100.0;
         let p = Vec3::new(r + 8.0, -(r - 1.0), 0.0);
         assert_eq!(nearest_faces(&both, &[p], &[]).unwrap(), vec![near]);
+    }
+
+    /// One pick on each of the 40 faces of a zigzag sheet, a tenth in from a fold, measures only the
+    /// faces near it (all 40 for every pick would be 1600), and picks the face it lies on; a pick
+    /// the kernel can't measure is `None` and leaves the others' answers.
+    #[test]
+    fn many_picks_measure_only_the_faces_near_them() {
+        let n = 40_usize;
+        let at = |i: usize| Vec2::new(10.0 * i as f64, if i.is_multiple_of(2) { 0.0 } else { 5.0 });
+        let chain: Vec<Seg2> = (0..n).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect();
+        let sheet = extrude_sheet(&Plane::XY, &[chain], 0.0, 20.0).unwrap();
+        assert_eq!(sheet.face_count(), n);
+        let mut picks: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let p = at(i) + (at(i + 1) - at(i)) * 0.1;
+                Vec3::new(p.x, p.y, 10.0)
+            })
+            .collect();
+        let on: Vec<Option<usize>> = picks.iter().map(|p| sheet.face_at_point(*p).unwrap()).collect();
+        assert!(on.iter().all(Option::is_some));
+        let before = crate::body::PICK_SOLVES.with(std::cell::Cell::get);
+        assert_eq!(exact_nearest_faces(&sheet, &picks).unwrap(), on);
+        let solves = crate::body::PICK_SOLVES.with(std::cell::Cell::get) - before;
+        assert!((n..=4 * n).contains(&solves), "{solves} exact distances for {n} picks");
+        picks.push(Vec3::new(f64::NAN, 0.0, 0.0));
+        let mut with_bad = on;
+        with_bad.push(None);
+        assert_eq!(exact_nearest_faces(&sheet, &picks).unwrap(), with_bad);
     }
 
     /// A U-shaped sheet (legs x = 0 and x = 10, 10 high, a base along y = 0, 10 deep in z) cut
