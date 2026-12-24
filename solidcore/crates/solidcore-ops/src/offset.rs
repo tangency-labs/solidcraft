@@ -30,7 +30,9 @@ use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::construction::extract::ConstructionOptions;
-use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
+use solidcore::offset::construction::extract_sheet::{
+    carry_edge_attributes, construct_offset_sheet,
+};
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
@@ -39,8 +41,8 @@ use solidcore::offset::offset_executive::closed_thicken::{
 };
 use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
 use solidcore::offset::offset_executive::p2::{
-    inset_cutting_necks, local_operation_simple, offset_brep_simple, shell_brep_simple,
-    OffsetOptions, ShellOptions,
+    cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
+    shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -574,7 +576,17 @@ fn shell_brep_full(
     distance: f64,
     open: &[FaceId],
 ) -> solidcore::Result<Brep> {
-    shell_brep_full_with_walls(k, b, distance, open).map(|(made, _)| made)
+    shell_brep_full_with_walls(k, b, distance, open).map(|s| s.made)
+}
+
+/// What [`shell_brep_full_with_walls`] makes.
+struct Shelled {
+    made: Brep,
+    /// The walls it left thicker than asked.
+    walls: Vec<ThickWall>,
+    /// Whether booleans put it together shell by shell ([`shell_by_shell`]): it may then touch
+    /// itself along an edge, as a boolean's result may ([`Expect::touching`]).
+    by_shell: bool,
 }
 
 /// [`shell_brep_full`], with the walls it left thicker than asked ([`ThickWall`]).
@@ -583,14 +595,16 @@ fn shell_brep_full_with_walls(
     b: &Brep,
     distance: f64,
     open: &[FaceId],
-) -> solidcore::Result<(Brep, Vec<ThickWall>)> {
+) -> solidcore::Result<Shelled> {
     let options = ShellOptions {
         offset: offset_options(distance),
         create_offset_solid: true,
         merge_sheet_side_walls: true,
     };
     // (solidcraft#32524) a solid with closed cavities, shell by shell: its cavities stay empty
-    let (made, walls) = match shell_by_shell(k, b, options, open)? {
+    let apart = shell_by_shell(k, b, options, open)?;
+    let by_shell = apart.is_some();
+    let (made, walls) = match apart {
         Some(made) => made,
         // (a feature narrower than twice an inward wall stays solid: `thin_features`)
         None => shell_brep_with_walls(k, b, options, open)?,
@@ -600,7 +614,11 @@ fn shell_brep_full_with_walls(
         outside: [w.outside.x, w.outside.y, w.outside.z],
         thickness: w.thickness,
     });
-    Ok((made, walls.collect()))
+    Ok(Shelled {
+        made,
+        walls: walls.collect(),
+        by_shell,
+    })
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid because the feature's
@@ -806,16 +824,22 @@ pub fn shell_with_walls(
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
         match shell_brep_full_with_walls(k, b, thickness, &open) {
-            Ok((made, _)) if closed_inset && made.regions().iter().count() <= regions => {
+            Ok(s) if closed_inset && s.made.regions().iter().count() <= regions => {
                 Ok(Err(Error::Internal(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok((made, walls)) => {
-                thick = walls;
+            Ok(s) => {
+                thick = s.walls;
+                // (solidcraft#38713) a hollow that meets a pocket along an edge still does
+                let expect = if s.by_shell {
+                    expect.touching()
+                } else {
+                    expect
+                };
                 match contract {
-                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
-                    Contract::Closed => replace_closed(k, b, made, expect),
+                    Contract::Proved => replace_keeping(k, b, s.made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, s.made, expect),
                 }
             }
             Err(e) => Ok(Err(status(e, &in_order(order)))),
@@ -932,20 +956,15 @@ pub fn offset_faces_with(
                     None => None,
                 },
             };
-            // (the general move leaves its B-rep unspecified where it fails: the rings' retry
-            // below starts from this copy of the body as it was)
-            let before = if picked.len() > 1 || cut.is_some() {
-                Some(b.clone_standing_for_self()?)
-            } else {
-                None
-            };
+            // (the general move leaves its B-rep unspecified where it fails: the retries below
+            // start from this copy of the body as it was)
+            let before = b.clone_standing_for_self()?;
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
+                let cancelled = e.is_cancelled();
                 let refused =
                     faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
-                if let Some(before) = before {
-                    *b = before;
-                }
+                *b = before;
                 // (not upstream) several complete cylinder walls whose rings reach each other
                 // (two holes grown until they merge): the general move leaves the walls that
                 // cross uncut and is refused; they move by their rings together instead
@@ -971,7 +990,22 @@ pub fn offset_faces_with(
                         None => false,
                     };
                 if !rings && !past_holes {
-                    return Ok(Err(refused));
+                    // (not upstream) an end of a uniform prism is built again from the prism's
+                    // section, with no surfaces intersected: walls that meet at a few degrees
+                    // cross too poorly for the general move's check
+                    let made = if cancelled {
+                        None
+                    } else {
+                        match solidcore::prism::end_move::prism_end_move(k, b, &picked, distance) {
+                            Ok(made) => made,
+                            Err(e) => return Ok(Err(status(e, &in_order(order)))),
+                        }
+                    };
+                    return match (made, contract) {
+                        (Some(made), Contract::Proved) => replace_keeping(k, b, made, expect, kept),
+                        (Some(made), Contract::Closed) => replace_closed(k, b, made, expect),
+                        (None, _) => Ok(Err(refused)),
+                    };
                 }
             }
         }
@@ -1489,7 +1523,8 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
 ///
 /// # Errors
 /// [`Error::Argument`] for a thickness not finite, zero or past 1e6, or a body that is a
-/// manifold solid; the kernel's refusals; those of [`finish_closed`].
+/// manifold solid; [`Error::NotSolid`] for a symmetric wall on a sheet with a cone's tip on its
+/// rim, or that half the thickness back folds onto one; the kernel's refusals; those of [`finish_closed`].
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
@@ -1506,13 +1541,35 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         )]
         let back = -0.5 * thickness;
         if symmetric {
+            // (solidcraft#36969) half of the wall lies on the side where the offset folds at a
+            // cone's tip, so a sheet with such a tip on its rim is refused before it is moved
+            for f in b.face_list().to_vec() {
+                if cone_tip_on_rim(k, b, f)?.is_some() {
+                    return Ok(Err(Error::NotSolid));
+                }
+            }
             match offset_brep_simple(k, b, offset_options(back)) {
                 Ok(moved) => *b = moved,
                 Err(e) => return Ok(Err(status(e, &in_list(b)))),
             }
+            // the move can also fold a sheet cut short of a tip onto one
+            for f in b.face_list().to_vec() {
+                if cone_tip_on_rim(k, b, f)?.is_some() {
+                    return Ok(Err(Error::NotSolid));
+                }
+            }
         }
         match shell_brep_full(k, b, thickness, &[]) {
-            Ok(made) => replace_closed(k, b, made, expect),
+            Ok(made) => match replace_closed(k, b, made, expect)? {
+                Err(refused) if !symmetric => {
+                    if thicken_back_from_moved(k, b, thickness, expect)? {
+                        Ok(Ok(()))
+                    } else {
+                        Ok(Err(refused))
+                    }
+                }
+                other => Ok(other),
+            },
             Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
                 // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
                 // or past it, a half sphere to its centre) is mated across only by an inward
@@ -1536,6 +1593,49 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// A sheet whose one-sided thicken leaves no closed solid, built from the other side: its faces
+/// moved as one sheet by `thickness` ([`construct_offset_sheet`]) and that sheet thickened back
+/// by as much (tangency-labs/solidcraft#37149: where a sharp seam is not square to the sheet's
+/// side edges, the moved sheet has the short edge at the seam's end that the direct thicken has
+/// no wall on). Only for a sheet that turns sharply. `true` where `b` is now the closed solid;
+/// `false` where this way gives none either, for the caller's own refusal.
+///
+/// # Errors
+/// Cancellation, and those of the sharpness test's topology and of closing the result.
+fn thicken_back_from_moved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    thickness: f64,
+    expect: Expect,
+) -> solidcore::Result<bool> {
+    let options = solidcore::offset::construction::mitres::MitreOptions::default();
+    match sheet_meets_sharply(k, b, thickness, &options) {
+        Ok(true) => {}
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(false),
+    }
+    let moved = match construct_offset_sheet(k, b, thickness, &ConstructionOptions::default()) {
+        Ok(moved) => moved,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "the same thickness back from the moved sheet: a sign"
+    )]
+    let back = -thickness;
+    match shell_brep_full(k, &moved, back, &[]) {
+        Ok(mut made) => {
+            // (the moved sheet's edges are new and carry nothing of `b`'s, so without this
+            // the walls would not be known by the edges they stand on)
+            carry_edge_attributes(k, b, &mut made)?;
+            Ok(replace_closed(k, b, made, expect)?.is_ok())
+        }
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Whether `e` is the extended offset's refusal of a face whose offset collapses to no surface
