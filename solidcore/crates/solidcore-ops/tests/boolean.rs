@@ -20280,10 +20280,11 @@ fn a_cylinder_leaving_a_side_in_a_hairpin_too_shallow_to_read_is_cut_to_the_bloc
 /// it changes by 0.965 of the move the other way, and past 2.1e-5 deeper in front the cylinder
 /// leaves the back in a hairpin too. A hairpin
 /// within the tolerance may be refused; none may come out as another volume, the whole
-/// cylinder's least of all.
+/// cylinder's least of all. Some have to be built, or no volume was looked at.
 #[test]
 fn a_hairpin_of_any_depth_gives_the_common_part_or_a_refusal() {
     all_fixes();
+    let mut built = 0;
     for deeper in [-2e-5, -1e-5, -5e-6, 5e-6, 1e-5, 2e-5, 1e-4] {
         let by = [HAIRPIN_SIDES[0][0] * deeper, HAIRPIN_SIDES[0][1] * deeper];
         for (block_first, op, want) in hairpin_combines(hairpin_common(by)) {
@@ -20296,6 +20297,8 @@ fn a_hairpin_of_any_depth_gives_the_common_part_or_a_refusal() {
             let made = made.unwrap_or_else(|| panic!("{at}: nothing"));
             let got = volume(&made);
             assert!((got - want).abs() < 1e-3, "{at}: {got} against {want}");
+            built += 1;
         }
     }
+    assert!(built > 0, "every combine was refused");
 }
