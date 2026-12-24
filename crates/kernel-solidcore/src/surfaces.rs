@@ -4036,15 +4036,14 @@ struct SpanPlace {
     drawn: Option<[Vec3; 2]>,
 }
 
-/// The fraction of the line `to` nearest the point at `fraction` of the line `from`, which has the
-/// same ends to within [`solidcraft_kernel_api::PATH_JOIN`]; an end stays that end.
+/// The fraction of a line as long as `to` at the point that is as far from its end as the point at
+/// `fraction` of the line `from` is from its own: a line whose start was moved keeps its end. An
+/// end, to within the rounding of a point found again, stays that end. With the lines exchanged
+/// this is its own inverse.
 fn fraction_on([a, b]: [Vec3; 2], [c, d]: [Vec3; 2], fraction: f64) -> f64 {
-    if fraction <= 0.0 || fraction >= 1.0 {
-        return fraction;
-    }
-    solidcore_ops::sweep::space_loft_curve_point(&[crate::PathSeg::Line { a, b }], fraction)
-        .and_then(|at| crate::point_path::fraction_on_span(&crate::PathSeg::Line { a: c, b: d }, at.into()).ok())
-        .unwrap_or(fraction)
+    const ROUNDING: f64 = 1e-9;
+    let (from, to) = (a.dist(b), c.dist(d));
+    if fraction <= ROUNDING || fraction >= 1.0 - ROUNDING || !(to > 0.0) { fraction } else { (1.0 - (1.0 - fraction) * (from / to)).clamp(0.0, 1.0) }
 }
 
 /// A span as a line's two ends.
@@ -4166,7 +4165,14 @@ pub fn loft_space_paired(
     let Some(at) = found else { return Ok(None) };
     solidcore_ops::sweep::space_loft_paired_points(&given, &flags, &points, section, at, crate::build::MAX_SEGS)
         .map_err(|e| crate::body::ops_failure("loft pairing", e))?
-        .map(|pair| space_loft_points(&pair, &given, &places))
+        .map(|pair| {
+            let mut points = space_loft_points(&pair, &given, &places)?;
+            // The point asked for is named as it was asked.
+            if let Some(own) = points.get_mut(section) {
+                own.fraction = fraction.clamp(0.0, 1.0);
+            }
+            Ok(points)
+        })
         .transpose()
 }
 
@@ -5181,6 +5187,28 @@ mod tests {
             assert!((low.at.x - x).abs() < 1e-9 && (high.at.x - x).abs() < 1e-9, "{pair:?}");
             assert!((10.0009 + (20.0 - 10.0009) * low.fraction - x).abs() < 1e-9, "{pair:?}");
             assert!((10.0 + 10.0 * high.fraction - x).abs() < 1e-9, "{pair:?}");
+        }
+    }
+
+    /// The same where the gap runs across the curve: the drawn curve starts 0.0009 mm beside the
+    /// end before it and is only 0.02 mm long. The fraction asked for comes back as it was, and the
+    /// other section's names the same pair when it is asked for in turn.
+    #[test]
+    fn a_connector_point_after_a_gap_across_the_curve_comes_back_as_asked() {
+        let line = |a: (f64, f64), b: (f64, f64), z: f64| crate::PointPiece::Polyline(vec![Vec3::new(a.0, a.1, z), Vec3::new(b.0, b.1, z)]);
+        let section = |y: f64, z: f64| {
+            SpaceLoftSection::Space(crate::PointPath { pieces: vec![line((0.0, 0.0), (10.0, 0.0), z), line((10.0, y), (10.02, 0.0), z)] })
+        };
+        let both = [section(0.0009, 0.0), section(0.0, 20.0)];
+        let joins = [vec![], vec![]];
+        for k in [0, 1] {
+            for asked in [0.0, 0.1, 0.25, 0.5, 0.9, 1.0] {
+                let pair = loft_space_paired(&both, &joins, &[], (k, 1, asked)).unwrap().unwrap();
+                assert_eq!((pair[k].piece, pair[k].fraction), (1, asked), "{pair:?}");
+                let back = loft_space_paired(&both, &joins, &[], (1 - k, pair[1 - k].piece, pair[1 - k].fraction)).unwrap().unwrap();
+                assert_eq!(back[k].piece, 1, "{back:?}");
+                assert!((back[k].fraction - asked).abs() < 1e-6, "{asked}: {pair:?} {back:?}");
+            }
         }
     }
 

@@ -147,7 +147,7 @@ pub fn point_path_outline(path: &PointPath) -> Result<Vec<SpaceLoftPoint>> {
 }
 
 /// The fraction of `span`'s own parameter nearest `at` (solidcore's `space_loft_curve_fraction`).
-pub(crate) fn fraction_on_span(span: &PathSeg, at: Vec3) -> Result<f64> {
+fn fraction_on_span(span: &PathSeg, at: Vec3) -> Result<f64> {
     solidcore_ops::sweep::space_loft_curve_fraction(std::slice::from_ref(span), at.into())
         .ok()
         .flatten()
