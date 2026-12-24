@@ -1721,6 +1721,7 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
             "sketch.redefine"
                 | "sketch.mirror"
                 | "sketch.move"
+                | "sketch.scale"
                 | "sketch.pattern.rectangular"
                 | "sketch.pattern.circular"
                 | "sketch.offset"

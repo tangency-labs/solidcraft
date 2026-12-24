@@ -1128,6 +1128,40 @@ fn the_move_window_previews_where_the_entities_will_land() {
     assert!(xs.iter().all(|x| (*x - 10.0).abs() < 1e-6 || (*x - 30.0).abs() < 1e-6), "the rectangle has not moved: {xs:?}");
 }
 
+/// #38539: Sketch Scale showed nothing until OK, so finding the right size took an OK and an undo
+/// for each try. The window draws the entities at the size the typed factor gives them, follows
+/// another factor, and leaves the design as it is until OK.
+#[test]
+fn the_scale_window_previews_the_size_the_factor_gives() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [30, 20]})).unwrap();
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let points = |s: &solidcraft_engine::doc::SolvedSketch| s.sketch.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    let before = points(h.app.session.model.state().sketch(sid).unwrap());
+    h.step(&json!({"start": "sketch.scale"})).unwrap();
+    let picks: Vec<Sel> = curve_ids(&h).iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = picks;
+    for (factor, corner) in [("2", [60.0, 40.0]), ("0.5", [15.0, 10.0])] {
+        h.app.dialog.as_mut().unwrap().kind = Kind::SketchModify(Mod::Scale { factor: factor.into() });
+        let there = |h: &Harness| {
+            let shown = h.app.preview.sketches.first().map(|p| points(&p.sketch)).unwrap_or_default();
+            shown.iter().any(|p| (p.x - corner[0]).abs() < 1e-6 && (p.y - corner[1]).abs() < 1e-6)
+        };
+        // The preview runs on a worker.
+        for _ in 0..200 {
+            h.frames_after_preview(1);
+            if there(&h) {
+                break;
+            }
+        }
+        assert!(there(&h), "the far corner at {factor} times: {:?}", h.app.preview.error);
+        assert_eq!(h.app.preview.sketches[0].curves.len(), 4, "the four sides are drawn");
+        assert_eq!(points(h.app.session.model.state().sketch(sid).unwrap()), before, "the design is untouched until OK");
+    }
+}
+
 #[test]
 fn a_plain_move_takes_the_geometry_with_it() {
     let mut h = Harness::new();
