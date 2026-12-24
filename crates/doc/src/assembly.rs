@@ -758,25 +758,32 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
     map_exprs(&rotation, d, "");
 }
 
-/// The "up" of a Surface Chamfer (`None`: +Z) turned by `m`, as it is saved: `None` where it comes
-/// out as +Z to rounding, so a part that is only moved or turned about Z saves nothing.
+/// The "up" of a Surface Chamfer (`None`: +Z) turned by `m`, as it is saved: `None` where none was
+/// and it comes out as +Z to rounding, so a part that is only moved or turned about Z saves nothing.
+/// One that was saved stays, also as +Z: only along a saved one are faces that lean alike but for
+/// rounding taken as alike, so without it rounding would choose the chamfer's sides again.
 pub(crate) fn turned_up(up: Option<[f64; 3]>, m: &Mat) -> Option<[f64; 3]> {
     let [x, y, z] = up.unwrap_or([0.0, 0.0, 1.0]);
     let v = apply_vector(m, Vec3::new(x, y, z));
     let level = v.x.abs().max(v.y.abs()) < 1e-9 && v.z > 0.0;
-    (!level).then_some([v.x, v.y, v.z])
+    (up.is_some() || !level).then_some([v.x, v.y, v.z])
+}
+
+/// Whether `v`, read from a design, is a direction: finite, with a length.
+pub fn is_direction(v: [f64; 3]) -> bool {
+    v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
 }
 
 impl FeatureKind {
-    /// Whether some of its geometry is kept in the frame of a body it works on, so that it goes
-    /// with that body, whichever feature moves ([`Self::transform_geometry_with_bodies`]).
-    pub fn keeps_geometry_on_bodies(&self) -> bool {
-        matches!(
-            self,
-            FeatureKind::SurfaceExtend { picks_on_bodies: true, .. }
-                | FeatureKind::SurfaceFillet { picks_on_bodies: true, .. }
-                | FeatureKind::SurfaceChamfer { .. }
-        )
+    /// Turns the "up" of a Surface Chamfer by two sizes, +Z where none is saved, by `m`, as the
+    /// surface whose frame it is in ([`crate::ModelState::seam_frame_body`]) goes into another: its
+    /// distances stay on their surfaces. Any other feature is left as it is.
+    pub fn turn_chamfer_up(&mut self, m: &Mat) {
+        if let FeatureKind::SurfaceChamfer { distance2, angle, up, .. } = self
+            && (distance2.is_some() || angle.is_some())
+        {
+            *up = turned_up(*up, m);
+        }
     }
 
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
@@ -785,16 +792,8 @@ impl FeatureKind {
     /// to the new component (re-expressed there), and stays as it is kept for one that does not.
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
-    /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the "up" of a
-    /// Surface Chamfer by two sizes turns with the body whose frame it is in, +Z where none is
-    /// saved, so its distances stay on their surfaces. `before` is the model just before the feature.
-    pub fn transform_geometry_with_bodies(&mut self, m: &Mat, before: &crate::ModelState, moved: &dyn Fn(&str) -> Option<Mat>) {
-        if let FeatureKind::SurfaceChamfer { a, b, distance2, angle, up, .. } = self
-            && (distance2.is_some() || angle.is_some())
-            && let Some(d) = before.seam_frame_body(a, b).and_then(|body| moved(&body.name))
-        {
-            *up = turned_up(*up, &d);
-        }
+    /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too.
+    pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
         if let FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } = self
         {
             for face in [a, b] {

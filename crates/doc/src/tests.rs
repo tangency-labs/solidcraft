@@ -6289,11 +6289,11 @@ fn surface_fillet_and_chamfer_scope_each_face_slot_to_its_body() {
     assert_eq!(thread.face_slot_body(0), Some("T"));
 }
 
-/// A Surface Chamfer saves an `up` only where it is not its frame's +Z (#38421): a turn about z, a
+/// A Surface Chamfer saves an `up` only once it is not its frame's +Z (#38421): a turn about z, a
 /// shift and rounding leave none, a quarter turn about x takes +Z to -Y, half a turn to -Z, and
-/// turning it back leaves none again. A design without the field reads as none, and writes none.
+/// turned back it stays saved, as +Z. A design without the field reads as none, and writes none.
 #[test]
-fn a_surface_chamfer_saves_its_up_only_where_it_is_not_z() {
+fn a_surface_chamfer_saves_its_up_only_once_it_is_not_z() {
     use crate::assembly::turned_up;
     let about_x = |degrees: f64| {
         let (s, c) = (degrees.to_radians().det_sin(), degrees.to_radians().det_cos());
@@ -6304,7 +6304,8 @@ fn a_surface_chamfer_saves_its_up_only_where_it_is_not_z() {
     assert_eq!([turned_up(None, &IDENTITY), turned_up(None, &about_z), turned_up(None, &about_x(1e-10))], [None; 3]);
     let quarter = turned_up(None, &about_x(90.0));
     assert!(near(quarter, [0.0, -1.0, 0.0]), "{quarter:?}");
-    assert_eq!(turned_up(quarter, &about_x(-90.0)), None);
+    let back = turned_up(quarter, &about_x(-90.0));
+    assert!(near(back, [0.0, 0.0, 1.0]), "{back:?}");
     let half = turned_up(quarter, &about_x(90.0));
     assert!(near(half, [0.0, 0.0, -1.0]), "{half:?}");
 

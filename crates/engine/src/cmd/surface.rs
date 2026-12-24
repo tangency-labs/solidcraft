@@ -1225,12 +1225,13 @@ fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
 /// design's +Z as it is seen from the frame the two are cut in, with the moves not captured yet
 /// (#38421). An edit that leaves both surfaces picked where they were keeps the chamfer's own,
 /// also none: made before it was saved, or before its part was tilted, its distances stay where
-/// they are.
+/// they are. One that is no direction, in a damaged file, is not kept.
 fn chamfer_up(s: &Session, a: &FaceAt, b: &FaceAt) -> Option<[f64; 3]> {
     let st = s.model.state();
     if let Some(FeatureKind::SurfaceChamfer { a: old_a, b: old_b, distance2, angle, picks_on_bodies, up, .. }) =
         s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
         && (distance2.is_some() || angle.is_some())
+        && up.is_none_or(solidcraft_doc::is_direction)
         && let Some(first) = st.seam_frame_body(a, b)
     {
         let frames = s.body_frames();
@@ -3296,8 +3297,8 @@ mod tests {
     /// #38421, near and at a tie. The floor and the wall tipped by -t lean cos t and sin t up: at 44
     /// degrees the floor more, at 46 the wall. At 45 they lean alike but for the last digits, which
     /// differ with how the part was drawn and tilted: the same surface is taken each time, in either
-    /// picking order, opened again, edited, picked again, undone and with its steps in another part,
-    /// and `flip` takes the other.
+    /// picking order, opened again, edited, picked again, undone, with its steps in another part and
+    /// then in the root, and `flip` takes the other.
     #[test]
     fn a_two_sided_surface_chamfer_near_a_tie_in_a_tilted_part_is_steady() {
         let chamfer = |first: &str, shown: f64, flip: bool| {
@@ -3345,6 +3346,8 @@ mod tests {
                     let ids = steps(&s);
                     run(&mut s, "component.move_features", json!({"features": ids, "component": "Other"}));
                     see(&s, "in another part");
+                    run(&mut s, "component.move_features", json!({"features": ids, "component": "root"}));
+                    see(&s, "in the root");
                 }
             }
         }
@@ -3499,30 +3502,74 @@ mod tests {
     }
 
     /// #38421: an equal chamfer in a tilted part takes up from the design when Edit Feature by
-    /// field gives it its second distance, and keeps it through the edits after that.
+    /// field gives it its second distance, and keeps it through the edits after that. The same with
+    /// the history rolled back to its start for each edit, where neither surface is built.
     #[test]
     fn a_surface_chamfer_given_its_second_distance_in_a_tilted_part_takes_up_from_the_design() {
-        let mut s = floor_and_wall_in_a_tilted_part(-90.0, &[90.0]);
-        let id = run(&mut s, "surface.chamfer", floor_under_wall_chamfer("Floor", 0.0))["feature"].as_u64().unwrap();
-        assert_eq!(chamfer_up_saved(&s, id), None, "both sides are alike");
-        for (set, reference) in [(json!({"distance2": "1.5"}), "Floor"), (json!({"flip": true}), "Wall"), (json!({"flip": false}), "Floor")] {
-            run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
-            let (want, min, max) = floor_under_wall_left("Floor", reference, 1.5);
-            shown_with(&s, &set.to_string(), "Floor", want, min, max);
+        for rolled_back in [false, true] {
+            let mut s = floor_and_wall_in_a_tilted_part(-90.0, &[90.0]);
+            let id = run(&mut s, "surface.chamfer", floor_under_wall_chamfer("Floor", 0.0))["feature"].as_u64().unwrap();
+            assert_eq!(chamfer_up_saved(&s, id), None, "both sides are alike");
+            for (set, reference) in [(json!({"distance2": "1.5"}), "Floor"), (json!({"flip": true}), "Wall"), (json!({"flip": false}), "Floor")] {
+                if rolled_back {
+                    run(&mut s, "timeline.roll_to", json!({"position": 0}));
+                }
+                run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+                run(&mut s, "timeline.roll_to", json!({}));
+                let (want, min, max) = floor_under_wall_left("Floor", reference, 1.5);
+                shown_with(&s, &format!("{set}, rolled back {rolled_back}"), "Floor", want, min, max);
+            }
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"distance2": null}}));
+            assert_eq!(chamfer_up_saved(&s, id), None, "both sides are alike again");
         }
-        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"distance2": null}}));
-        assert_eq!(chamfer_up_saved(&s, id), None, "both sides are alike again");
+    }
+
+    /// #38421: a pasted chamfer has the 3 along the surface it had it along when it was copied, the
+    /// floor, shown level: also with the originals deleted since, and where the surfaces were made
+    /// in a part that is not tilted and then moved to the tilted one, a step that is not pasted.
+    #[test]
+    fn a_pasted_two_sided_surface_chamfer_keeps_its_sides_without_its_originals() {
+        for moved in [false, true] {
+            for deleted in [false, true] {
+                let what = format!("moved {moved}, deleted {deleted}");
+                let mut s = if moved { floor_and_wall_in_a_tilted_part(0.0, &[]) } else { floor_and_wall_in_a_tilted_part(-90.0, &[90.0]) };
+                if moved {
+                    run(&mut s, "component.activate", json!({"component": "root"}));
+                    run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+                    tilt(&mut s, "Other", 90.0);
+                    run(&mut s, "component.move_bodies", json!({"component": "Other", "bodies": ["Floor", "Wall"]}));
+                }
+                run(&mut s, "component.activate", json!({"component": if moved { "Other" } else { "Part" }}));
+                let mut p = floor_under_wall_chamfer("Floor", 0.0);
+                p["distance2"] = json!(1.5);
+                let id = run(&mut s, "surface.chamfer", p)["feature"].as_u64().unwrap();
+                assert!(chamfer_up_saved(&s, id).is_some(), "{what}");
+                let ids = steps(&s);
+                run(&mut s, "timeline.copy", json!({"features": ids}));
+                if deleted {
+                    run(&mut s, "timeline.delete", json!({"features": ids}));
+                }
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "timeline.paste", json!({}));
+                let st = s.world_state().unwrap();
+                let floors: Vec<&str> = st.bodies.iter().map(|b| b.name.as_str()).filter(|n| n.starts_with("Floor")).collect();
+                assert_eq!(floors.len(), if deleted { 1 } else { 2 }, "{what}: {floors:?}");
+                let (want, min, max) = floor_under_wall_left("Floor", "Floor", 1.5);
+                floors.iter().for_each(|name| shown_with(&s, &what, name, want, min, max));
+            }
+        }
     }
 
     /// A design file can hold any `up` (#38421). One of any length says the same as the unit one; one
-    /// that is no direction fails its step with a message. In a part tilted 90 degrees the
-    /// design's +Z is the part's +Y.
+    /// that is no direction fails its step with a message, and an edit that leaves both surfaces
+    /// picked where they were takes the design's. In a part tilted 90 degrees the design's +Z is the
+    /// part's +Y.
     #[test]
     fn a_surface_chamfers_saved_up_can_be_anything() {
         let mut s = floor_and_wall_in_a_tilted_part(-90.0, &[90.0]);
         let mut p = floor_under_wall_chamfer("Floor", 0.0);
         p["distance2"] = json!(1.5);
-        let id = run(&mut s, "surface.chamfer", p)["feature"].as_u64().unwrap();
+        let id = run(&mut s, "surface.chamfer", p.clone())["feature"].as_u64().unwrap();
         let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
         let with = |up: Value| {
             let mut design = saved.clone();
@@ -3534,9 +3581,18 @@ mod tests {
         for up in [json!([0, 1, 0]), json!([0, 1e300, 0]), json!([0, 1e-300, 0])] {
             assert_eq!(floor_under_wall_reference(&with(up.clone()), &up.to_string(), "Floor"), "Floor", "{up}");
         }
-        let s = with(json!([0, 0, 0]));
-        let error = s.model.result(id).and_then(|r| r.error.clone()).expect("a direction with no length");
-        assert!(error.contains("up"), "{error}");
+        for (cmd, edit) in [
+            ("timeline.redefine", json!({"feature": id, "command": "surface.chamfer", "params": p})),
+            ("timeline.edit", json!({"feature": id, "set": {"distance2": "1.5 mm"}})),
+        ] {
+            let mut s = with(json!([0, 0, 0]));
+            let error = s.model.result(id).and_then(|r| r.error.clone()).expect("a direction with no length");
+            assert!(error.contains("up"), "{error}");
+            run(&mut s, cmd, edit);
+            assert_eq!(floor_under_wall_reference(&s, cmd, "Floor"), "Floor", "{cmd}");
+            let up = chamfer_up_saved(&s, id).unwrap_or_else(|| panic!("{cmd}: the part is tilted"));
+            assert!(up.iter().zip([0.0, 1.0, 0.0]).all(|(g, w)| (g - w).abs() < 1e-9), "{cmd}: {up:?}");
+        }
     }
 
     /// A sheet crossing the box's top face at 45 degrees: the box x -10..10, y -5..5, z -10..0;

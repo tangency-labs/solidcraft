@@ -88,6 +88,14 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let from = s.doc.feature(*origin)?.component;
         Some(mat_mul(&to_dest, &s.doc.component_transform(from)))
     };
+    let picks_on_bodies = |k: &FeatureKind| {
+        matches!(
+            k,
+            FeatureKind::SurfaceExtend { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceFillet { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceChamfer { picks_on_bodies: true, .. }
+        )
+    };
 
     let mut scratch = s.scratch();
     let doc = scratch.doc_mut();
@@ -102,9 +110,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 _ => {}
             }
-            f.kind.transform_geometry_with_bodies(&delta, &s.model.state_before(old.id), &body_delta);
-        } else if f.kind.keeps_geometry_on_bodies() {
-            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &s.model.state_before(old.id), &body_delta);
+            f.kind.transform_geometry_with_bodies(&delta, &body_delta);
+        } else if picks_on_bodies(&f.kind) {
+            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }
         // A Boundary Fill's cells are in its first tool's frame: they move with the tool, below.
         if let (FeatureKind::BoundaryFill { cells, .. }, FeatureKind::BoundaryFill { cells: kept, .. }) = (&mut f.kind, &old.kind) {
@@ -136,8 +144,8 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         if moving.contains(&f.id) {
             continue;
         }
-        if f.kind.keeps_geometry_on_bodies() {
-            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &s.model.state_before(f.id), &body_delta);
+        if picks_on_bodies(&f.kind) {
+            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()
@@ -154,6 +162,14 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(solidcraft_doc::is_placement)
                 .unwrap_or(m);
             f.profile_frame = if dest == f.component && is_identity(&updated) { None } else { Some(updated) };
+        }
+    }
+    // A Surface Chamfer's up turns with the surface whose frame it is in, whichever feature moves (#38421).
+    for f in &mut doc.features {
+        let FeatureKind::SurfaceChamfer { a, b, .. } = &f.kind else { continue };
+        let turned = s.model.state_before(f.id).seam_frame_body(a, b).and_then(|body| body_delta(&body.name));
+        if let Some(m) = turned {
+            f.kind.turn_chamfer_up(&m);
         }
     }
     // A Boundary Fill made of another component's tools or planes keeps its place by the components

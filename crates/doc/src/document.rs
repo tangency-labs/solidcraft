@@ -4682,8 +4682,8 @@ pub enum FeatureKind {
         picks_on_bodies: bool,
         /// With `distance2` or `angle`, the design's +Z when the chamfer was made (#38421), in the
         /// frame the two surfaces are cut in, that of [`crate::ModelState::seam_frame_body`], which
-        /// it turns with ([`FeatureKind::transform_geometry_with_bodies`]). Unset, that frame's own
-        /// +Z: where its part was not tilted, and in designs saved before it, which chose by it.
+        /// it turns with ([`FeatureKind::turn_chamfer_up`]). Unset, that frame's own +Z: where its
+        /// part was not tilted, and in designs saved before it, which chose by it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up: Option<[f64; 3]>,
     },

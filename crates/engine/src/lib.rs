@@ -2000,6 +2000,9 @@ pub struct Session {
     history_traversals: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
     pub clipboard: Vec<solidcraft_doc::Feature>,
+    /// For each Surface Chamfer in [`Self::clipboard`], the feature that made the surface whose frame
+    /// its `up` is in, and the way from that frame to the one the surface was made in (#38421).
+    pub(crate) clipboard_ups: std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
     /// Sketch geometry copied with `sketch.copy` (pasted by `sketch.paste`).
     pub sketch_clipboard: Option<cmd::sketch_clipboard::SketchClip>,
     /// Resolved appearance copied by appearance.copy; transient, outside design/history.
@@ -3032,6 +3035,7 @@ impl Session {
             doc_generation: 0,
             history_traversals: 0,
             clipboard: Vec::new(),
+            clipboard_ups: Default::default(),
             sketch_clipboard: None,
             appearance_clipboard: None,
             foreign_copy: None,
@@ -7085,6 +7089,7 @@ impl Session {
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
+            clipboard_ups: self.clipboard_ups.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
             foreign_copy: self.foreign_copy.clone(),
@@ -7371,6 +7376,7 @@ impl Session {
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
+            clipboard_ups: Default::default(),
             sketch_clipboard: None,
             appearance_clipboard: None,
             foreign_copy: None,

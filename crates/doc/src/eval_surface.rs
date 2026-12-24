@@ -374,7 +374,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
             }
             let two_sided = distance2.is_some() || angle.is_some();
-            if two_sided && up.is_some_and(|up| !up.iter().all(|x| x.is_finite()) || up.iter().all(|x| *x == 0.0)) {
+            if two_sided && up.is_some_and(|up| !crate::is_direction(up)) {
                 return Err(DocError::Invalid("Surface Chamfer: the up saved with it is not a direction: pick one of its surfaces again".into()));
             }
             // In the frame the two are cut in, as the sewn body is.

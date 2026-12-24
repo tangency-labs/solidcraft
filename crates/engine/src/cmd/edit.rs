@@ -2545,6 +2545,19 @@ fn picks_past_marker(cmd: &str, name: &str, what: &str) -> EngineError {
     )
 }
 
+/// A copy of the design with the history marker just before the feature `id`, where it is further
+/// back: what `id` is made on can be read there. `None` where the design itself has it.
+pub(super) fn built_to(s: &Session, id: u64) -> Option<Session> {
+    let at = s.doc.feature_index(id)?;
+    if s.doc.marker.is_none_or(|marker| marker >= at) {
+        return None;
+    }
+    let mut built = s.scratch();
+    built.doc_mut().marker = Some(at);
+    built.refresh();
+    Some(built)
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -2757,7 +2770,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // A Surface Chamfer keeps the up it was made with (#38421). One given its second size, or
-    // another surface, by this edit takes the design's now, as `surface.chamfer` does.
+    // another surface, by this edit takes the design's now, as `surface.chamfer` does, and so does
+    // one whose saved up is no direction.
     if let (
         FeatureKind::SurfaceChamfer { a: old_a, b: old_b, distance2: old_second, angle: old_angle, up: was, .. },
         FeatureKind::SurfaceChamfer { a, b, distance2, angle, up, .. },
@@ -2765,10 +2779,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *up = if distance2.is_none() && angle.is_none() {
             None
-        } else if (old_second.is_some() || old_angle.is_some()) && a == old_a && b == old_b {
+        } else if (old_second.is_some() || old_angle.is_some()) && a == old_a && b == old_b && was.is_none_or(solidcraft_doc::is_direction) {
             *was
         } else {
             s.flush_deferred_edits();
+            let built = built_to(s, id);
+            let s = built.as_ref().unwrap_or(&*s);
             super::surface::design_up(s, &s.model.state_before(id), a, b)
         };
     }
