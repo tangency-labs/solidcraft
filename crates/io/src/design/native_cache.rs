@@ -975,7 +975,8 @@ struct LastEncoded;
 
 /// The most bytes [`LastEncoded`] keeps: a whole saved model, which is at most the design file
 /// limit in force. Someone who raised the limit for a large design saves it as fast again as a
-/// smaller one; the default limit keeps what it always did.
+/// smaller one; the default limit keeps what it always did. A limit lowered since takes effect at
+/// the next save.
 fn last_encoded_bytes() -> usize {
     max_design()
 }
@@ -989,7 +990,9 @@ struct EncodedBody {
 }
 
 impl EncodedBody {
-    fn new(bytes: Vec<u8>) -> Self {
+    /// `bytes` without the room the encoder left behind them, which [`LastEncoded`] would keep too.
+    fn new(mut bytes: Vec<u8>) -> Self {
+        bytes.shrink_to_fit();
         Self { digest: Sha256::digest(&bytes).into(), bytes: std::sync::Arc::new(bytes) }
     }
 }
