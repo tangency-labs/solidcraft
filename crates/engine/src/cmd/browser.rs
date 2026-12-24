@@ -196,9 +196,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "visible: bool; items?: [sketch id (a number) or name | body name | construction name | joint name | joint origin name | O|X|Y|Z|XY|XZ|YZ] (text is a name first, so a body named 1 is that body; text that names nothing is read as an id); \
          or joints?: [joint id or name | joint origin name | {origin: name}] (glyphs only. A joint takes precedence over a joint origin of the same name); \
+         or routes?: [cable route id or name] (their centrelines; their Cable bodies stay as they are); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
-         or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
@@ -208,7 +209,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Otherwise the sketch just before the history marker is drawn anyway, unless it was hidden with items. \
          Showing a used sketch with items keeps it drawn until it is hidden. \
          Saved with the design and undone like any other change (the camera is not). \
-         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, canvas, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
+         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, cable route, canvas, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
     ),
     CommandSpec::new("browser.opacity", "Opacity", crate::checked!("browser.opacity", opacity))
         .icon("style_translucent")
@@ -250,7 +251,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Ctrl+Shift+U")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
-        .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
+        .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, cable route, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
     CommandSpec::new("browser.swap_visibility", "Swap Shown and Hidden", crate::checked!("browser.swap_visibility", swap_visibility))
         .icon("eye")
         .key("Ctrl+Shift+B")
@@ -259,7 +260,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "origin_shown?: bool (whether the design's Origin folder shows while the design keeps no choice of its own: the app's Origin \
          preference; default true). Everything Show All would show (bodies, placements, sketches and their copies on other placements, \
-         construction geometry, origin items, joints) is hidden if it shows now and shown if it is hidden, in one undo step; what \
+         construction geometry, origin items, joints, cable routes) is hidden if it shows now and shown if it is hidden, in one undo step; what \
          shows is judged with its folders and placements. Ends any Isolate. Run again with nothing changed in between, it puts \
          back the view exactly as it was",
     ),
@@ -1202,6 +1203,8 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|n| (n.to_string(), origin_folder && !s.visibility.hidden_origin.iter().any(|h| h == n)))
         .collect();
     let joints: Vec<(u64, bool)> = s.doc.assembly.joints.iter().map(|j| (j.id, s.joint_drawn(j.id))).collect();
+    let routes_folder = !s.folder_hidden("c0/routes");
+    let routes: Vec<(u64, bool)> = s.doc.cable_routes.iter().map(|r| (r.id, routes_folder && !s.visibility.hidden_routes.contains(&r.id))).collect();
 
     // Each placement: does it draw anything, and does everything drawn in it show now? One pass
     // over the items and their paths' prefixes, not one over the items for each placement.
@@ -1268,6 +1271,9 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     }
     for (id, shown) in &joints {
         (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Joint(*id));
+    }
+    for (id, shown) in &routes {
+        (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Route(*id));
     }
     let show_origin = origin.iter().any(|(_, shown)| !shown);
 

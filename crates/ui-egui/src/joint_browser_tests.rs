@@ -386,6 +386,21 @@ fn eyes_hide_and_show_cable_routes_and_the_folder_keeps_their_state() {
     assert!(h.app.session.folder_hidden("c0/routes"));
     click(&mut h, "eye:Cable routes");
     assert_eq!(shown(&h), ["Spare"], "the folder shown again, Lead stays hidden");
+    // With only a route hidden the view's menu offers Show All, and a swap turns the routes round.
+    let show_all = |h: &Harness| {
+        let menu = context_menu::items(&h.app, &Target::Viewport);
+        menu.into_iter().find(|i| i.id == "ui.showAll").expect("Show All").enabled
+    };
+    assert!(show_all(&h), "Show All brings back a hidden route");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead"], "the hidden route shows and the shown one is hidden");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Spare"], "swapped back");
+    h.app.run("browser.show_all", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
+    assert!(!show_all(&h), "nothing is hidden any more");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"]);
     click(&mut h, "eye:Lead");
     assert_eq!(shown(&h), ["Lead", "Spare"]);
 }
