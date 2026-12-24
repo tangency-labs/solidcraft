@@ -4945,6 +4945,7 @@ fn plan_face_split(
                 strip.map(|t| (Vec::new(), t)).or_else(|| {
                     grid::structured(
                         &uvs,
+                        &fixed,
                         &q,
                         &grid::interior(lu, bbox[0]),
                         &grid::interior(lv, bbox[1]),
@@ -4952,6 +4953,7 @@ fn plan_face_split(
                     .or_else(|| {
                         grid::structured(
                             &uvs,
+                            &fixed,
                             &q,
                             &grid::interior(division.lines(0).to_vec(), bbox[0]),
                             &grid::interior(division.lines(1).to_vec(), bbox[1]),
