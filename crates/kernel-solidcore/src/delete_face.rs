@@ -1024,9 +1024,10 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
 fn heal_selection_with(body: &Body, faces: &[usize], cone: bool) -> Result<Body> {
     match heal_selection_joining(body, faces, cone, &crate::body::planar_regularize::merge_edges) {
         // Only a refusal asks for the ring, so no selection healed before changes.
-        Err(refused) if !stopped() => match guard("delete face", || heal_ring_of_rounds(body, faces)) {
+        Err(refused) if !stopped() && !matches!(refused, KernelError::Internal(_)) => match guard("delete face", || heal_ring_of_rounds(body, faces))
+        {
             Ok(Some(healed)) => Ok(healed),
-            Err(e) if stopped() => Err(e),
+            Err(e) if stopped() || matches!(e, KernelError::Internal(_)) => Err(e),
             Ok(None) | Err(_) => Err(refused),
         },
         outcome => outcome,
