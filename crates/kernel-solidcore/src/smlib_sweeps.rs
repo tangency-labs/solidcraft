@@ -1983,14 +1983,13 @@ mod imp {
         let mids: Vec<Vec3> = pieces.iter().map(|x| plane.to_world(x.seg.point_at(0.5))).collect();
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
         // At a corner of a closed path the crossings below cannot tell the two sides apart, and a
-        // start on the profile's plane may be another corner than the profile's (#38472). A profile
-        // that reaches over two corners may stand on either, and is carried as it always was (each
-        // corner looked at a millionth of the way to its middle, so one on its outline counts).
+        // start on the profile's plane may be another corner than the profile's (#38472). Only for a
+        // profile that reaches that corner and no other: one standing clear of the corners, or over
+        // two of them, is carried as it always was.
         let near = (total * 1e-9).max(1e-6);
-        let reached = |q: &Vec3| plane.height(*q).abs() <= near && path_starts_in(plane, pieces, q.lerp(centre, 1e-6));
         if !translate
             && let Some(corner) = cad_geom::path::profile_corner(path, plane, centre, CROSSING_SAMPLES, near)
-            && path.iter().map(crate::PathSeg::start).filter(reached).count() < 2
+            && reaches_only(plane, pieces, centre, path, corner, near)
             && let Some(forward) = carried_to_corner(path, corner)
         {
             return Ok(placed(plane, &affine_inverse(&forward)));
@@ -2035,6 +2034,24 @@ mod imp {
             carried_through(path, along).ok_or_else(|| KernelError::Invalid("a path segment has no direction".into()))?
         };
         Ok(placed(plane, &affine_inverse(&forward)))
+    }
+
+    /// Whether the profile `pieces` on `plane`, its middle at `centre`, reaches `corner` of the closed
+    /// `path` and no other of its joints. Each joint within `near` of the plane is looked at a
+    /// millionth of the way to the profile's middle, so one on the profile's outline counts.
+    fn reaches_only(
+        plane: &Plane,
+        pieces: &[Piece],
+        centre: Vec3,
+        path: &[crate::PathSeg],
+        corner: cad_geom::path::ProfileCorner,
+        near: f64,
+    ) -> bool {
+        use cad_geom::path::ProfileCorner;
+        let (ProfileCorner::Arriving(k) | ProfileCorner::Leaving(k)) = corner;
+        let reached = |q: Vec3| plane.height(q).abs() <= near && path_starts_in(plane, pieces, q.lerp(centre, 1e-6));
+        // The joint after the last segment is the first one's start.
+        path.iter().enumerate().all(|(i, s)| reached(s.start()) == (i == k % path.len()))
     }
 
     /// The rigid motion carrying a section from the start of `path` to `corner`: to the end of the

@@ -327,6 +327,86 @@ fn a_profile_on_a_corner_of_a_closed_path_sweeps_one_body_from_any_first_side() 
     swept(&at(1, side(0)), &wide(-44.0, 0.0), &from(1), 23232.0 - 2112.0 * root, "over the whole of the last side");
 }
 
+/// #38472: a profile clear of the path's corners is swept from the path's start, on its plane, as
+/// before, though another corner on that plane is nearer. Round (0, 0), (100, 0), (100, 140) and
+/// (0, 40), a profile 22 to 26 up the side x = 0, 3 high, is square to the first side and that far
+/// inside it. The outline `d` inside holds `P d - S d^2` less than the path's, with the length
+/// `P = 280 + 100 sqrt 2` and `S = 1 + 1 + tan 67.5 + tan 22.5 = 2 + 2 sqrt 2` (turns of 90, 90, 135
+/// and 45 degrees), so `V = 3 (4 P - (26^2 - 22^2) S) = 2208 + 48 sqrt 2`. Taken as if it stood on
+/// the corner (0, 40) it was about 2649.
+#[test]
+fn a_profile_clear_of_a_closed_paths_corners_is_swept_from_the_paths_start() {
+    let c = [Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), Vec3::new(100.0, 140.0, 0.0), Vec3::new(0.0, 40.0, 0.0)];
+    let path: Vec<crate::PathSeg> = (0..4).map(|i| crate::PathSeg::Line { a: c[i], b: c[(i + 1) % 4] }).collect();
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let profile = region(Loop2::polygon(&[Vec2::new(22.0, 0.0), Vec2::new(26.0, 0.0), Vec2::new(26.0, 3.0), Vec2::new(22.0, 3.0)]));
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false).unwrap();
+    assert_eq!(b.validity(), Vec::<String>::new());
+    close(volume(&b), 2208.0 + 48.0 * 2f64.sqrt(), 1e-6, "clear of the corners");
+}
+
+/// #38472 with an arc for a side: a circle of radius 20 less the piece below y = -10, so 240
+/// degrees of arc and a chord of `20 sqrt 3`, given in halves, that meet at 60 degree turns. From
+/// each of the three starts, a 4 wide, 3 high profile outside:
+/// - square to the arc where it leaves the chord. The chord's band is `4 (20 sqrt 3)`, the arc's
+///   `(4 pi / 3) (20 (4) + 4^2 / 2)`, and each corner's mitre adds `4^2 tan 30`:
+///   `V = 3 (80 sqrt 3 + 352 pi / 3 + 32 / sqrt 3) = 272 sqrt 3 + 352 pi`;
+/// - in the chord's plane beside its start, so drawn across the arc that arrives there, at 60
+///   degrees to it and `d = 4 sin 60 = 2 sqrt 3` wide. Its far end is `r` from the centre with
+///   `r^2 = (10 sqrt 3 + 4)^2 + 10^2 = 416 + 80 sqrt 3`, so the arc's band is
+///   `(4 pi / 3) (r^2 - 20^2) / 2`, the chord's `20 sqrt 3 d = 120` and the mitres `2 d^2 tan 30`:
+///   `V = 3 ((4 pi / 3) (8 + 40 sqrt 3) + 120 + 8 sqrt 3)`.
+#[test]
+fn a_profile_on_a_corner_between_a_line_and_an_arc_sweeps_one_body_from_any_first_side() {
+    let root = 3f64.sqrt();
+    let (a, b) = (Vec3::new(-10.0 * root, -10.0, 0.0), Vec3::new(10.0 * root, -10.0, 0.0));
+    let middle = Vec3::new(0.0, -10.0, 0.0);
+    let path = [
+        crate::PathSeg::Line { a: middle, b },
+        crate::PathSeg::Arc { a: b, center: Vec3::ZERO, axis: Vec3::Z, angle: 4.0 * PI / 3.0 },
+        crate::PathSeg::Line { a, b: middle },
+    ];
+    let wide = |from: f64| {
+        let to = from + 4.0;
+        pieces_of(&region(Loop2::polygon(&[Vec2::new(from, 0.0), Vec2::new(to, 0.0), Vec2::new(to, 3.0), Vec2::new(from, 3.0)])))
+    };
+    let square = Plane { origin: b, x: b * (1.0 / 20.0), y: Vec3::Z };
+    let beside = Plane { origin: a, x: Vec3::X, y: Vec3::Z };
+    for k in 0..3 {
+        let mut path = path;
+        path.rotate_left(k);
+        for (what, plane, from, want) in [
+            ("square to the arc", &square, 0.0, 272.0 * root + 352.0 * PI),
+            ("beside the chord", &beside, -4.0, 3.0 * (4.0 * PI / 3.0 * (8.0 + 40.0 * root) + 120.0 + 8.0 * root)),
+        ] {
+            let body = smlib_sweeps::sweep(plane, &wide(from), &path, false).unwrap_or_else(|e| panic!("{what}, from {k}: {e}"));
+            assert_eq!(body.validity(), Vec::<String>::new(), "{what}, from {k}");
+            close(volume(&body), want, 1e-6, &format!("{what}, from {k}"));
+        }
+    }
+}
+
+/// #38472 with a twist: a 4 x 4 square centred on a corner of a regular octagon of side 40, square
+/// to the side that leaves, turned a quarter (onto itself) on the way round, from each first side.
+/// Its middle is on the path, so the twist and the mitres change nothing: `V = 16 (320) = 5120`.
+#[test]
+fn a_twisted_sweep_from_a_corner_of_a_closed_path_is_one_body_from_any_first_side() {
+    let r = 20.0 / (PI / 8.0).det_sin();
+    let corner = |i: usize| {
+        let a = PI / 4.0 * (i % 8) as f64;
+        Vec3::new(r * a.det_cos(), r * a.det_sin(), 0.0)
+    };
+    let along = (corner(1) - corner(0)).normalized().unwrap();
+    let plane = Plane { origin: corner(0), x: Vec3::Z.cross(along), y: Vec3::Z };
+    let square = numbered(&region(Loop2::polygon(&[Vec2::new(-2.0, -2.0), Vec2::new(2.0, -2.0), Vec2::new(2.0, 2.0), Vec2::new(-2.0, 2.0)])));
+    let ctl = crate::SweepOptions { twist: PI / 2.0, ..Default::default() };
+    for k in 0..8 {
+        let path: Vec<crate::PathSeg> = (k..k + 8).map(|i| crate::PathSeg::Line { a: corner(i), b: corner(i + 1) }).collect();
+        let b = smlib_sweeps::sweep_controlled(&plane, &square, &path, &ctl).unwrap_or_else(|e| panic!("from {k}: {e}"));
+        close(volume(&b), 5120.0, 1e-6, &format!("twisted, from {k}"));
+    }
+}
+
 /// #19621: a closed path of tangent arcs that turn both ways, a six-lobed flower round (60, 60)
 /// in z = 0. Six lobes of radius 12 about the points 30 from the centre at 0°, 60°, ..., and six
 /// valleys of radius d - 12 about the points 40 from it at 30°, 90°, ..., where d, the distance

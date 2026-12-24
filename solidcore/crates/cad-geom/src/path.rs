@@ -565,6 +565,8 @@ pub enum ProfileCorner {
 /// in the profile's plane (carried along it, the profile sweeps nothing), or the span that leaves
 /// is square to the plane (to a thousandth of a radian) and the one that arrives is not. The
 /// answer does not depend on the span the path is given from (#38472).
+/// The corner is the one nearest `centre`; whether the profile reaches it is for the caller to
+/// check, who has its outline.
 ///
 /// `None` for an open path; where the path crosses the plane between its joints nearer the
 /// profile; where neither holds, as for a profile square to the arriving span alone; and for a
