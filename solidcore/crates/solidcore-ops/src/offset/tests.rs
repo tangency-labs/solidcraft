@@ -19139,6 +19139,84 @@ fn a_cavity_offsets_the_other_way() {
     }
 }
 
+/// solidcraft#39494: a solid shrunk by half its thickness or more leaves nothing. Rounded, a
+/// 20 x 10 x 2 plate shrunk by 1.5 came back as a solid of 17 x 7 x 1, its two large faces passed
+/// through each other, by 1.0001 as one 0.0002 thick, and by 2, where each has reached the other's
+/// place, as one of 16 x 6 x 2; so for the plate standing on either edge, and for a disc. Just
+/// under half the plate shrinks to what is left, (20 - 2d)(10 - 2d)(2 - 2d), down to 0.00002 thick.
+#[test]
+fn a_solid_shrunk_past_its_middle_leaves_nothing() {
+    all_fixes();
+    let plates = [[20.0, 10.0, 2.0], [2.0, 20.0, 10.0], [10.0, 2.0, 20.0]];
+    for size in plates {
+        let plate = || make_box([0.0; 3], size).unwrap();
+        for round in [true, false] {
+            for d in [0.9, 0.999, 0.999_99] {
+                let x = plate();
+                offset_solid(&x, -d, round).unwrap_or_else(|e| panic!("{size:?} {d}: {e:?}"));
+                let want: f64 = size.iter().map(|s| s - 2.0 * d).product();
+                // (the volume of a sheet this thin is right to its area times the rounding of
+                // its two faces' places)
+                assert!(
+                    (volume(&x) - want).abs() < 1e-9,
+                    "{size:?} by {d}, round {round}: {} vs {want}",
+                    volume(&x)
+                );
+            }
+            for d in [1.0001, 1.1, 1.5, 2.0] {
+                let x = plate();
+                let made = offset_solid(&x, -d, round);
+                if round {
+                    assert_eq!(made, Err(Error::Empty), "{size:?} by {d}");
+                } else {
+                    assert!(made.is_err(), "{size:?} by {d}, sharp");
+                }
+                assert!(
+                    rel(volume(&x), 400.0) < 1e-12,
+                    "a refused body is as it was"
+                );
+            }
+        }
+    }
+    let disc = || make_cylinder([0.0; 3], 10.0, 2.0).unwrap();
+    let x = disc();
+    offset_solid(&x, -0.9, true).unwrap();
+    let want = PI * 9.1 * 9.1 * 0.2;
+    assert!(rel(volume(&x), want) < 1e-9, "{} vs {want}", volume(&x));
+    for d in [1.1, 1.5] {
+        assert_eq!(offset_solid(&disc(), -d, true), Err(Error::Empty), "{d}");
+    }
+}
+
+/// solidcraft#39494: a closed cavity that the solid's rounded growth fills is gone. The 40 x 30 x
+/// 20 block grown by d is the rounded box abc + 2(ab + bc + ca) d + pi (a + b + c) d^2 +
+/// 4/3 pi d^3; its 20 x 10 x 2 cavity shrinks to 19 x 9 x 1 at 0.5 and to nothing at 1.5, where
+/// a void of 17 x 7 x 1 stayed.
+#[test]
+fn a_cavity_filled_by_the_growth_is_gone() {
+    all_fixes();
+    for (d, left, shells) in [(0.5, 19.0 * 9.0, 2), (1.5, 0.0, 1)] {
+        let x = crate::boolean::boolean(
+            make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap(),
+            make_box([10.0, 10.0, 9.0], [20.0, 10.0, 2.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        offset_solid(&x, d, true).unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        let grown = 24_000.0 + 2.0 * 2_600.0 * d + PI * 90.0 * d * d + 4.0 / 3.0 * PI * d * d * d;
+        assert!(
+            rel(volume(&x), grown - left) < 1e-9,
+            "{d}: {} vs {}",
+            volume(&x),
+            grown - left
+        );
+        // the rounded box has 6 flats, 12 edge rounds and 8 corners; the cavity 6 more
+        assert_eq!(x.counts().unwrap()[0], 26 + 6 * (shells - 1), "{d}");
+        assert!(x.check(crate::CheckLevel::All).unwrap().is_valid(), "{d}");
+    }
+}
+
 /// solidcraft#33641 (found by SCX's truth catalogue, brett19): the block 40 x 30 x 20 less a
 /// blind hole r 5 about (c, c) from z = 10 up through the top, offset -2 with its edges rounded.
 /// The inset is the points at least 2 inside: the block inset, [2, 38] x [2, 28] x [2, 18], less

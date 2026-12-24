@@ -12813,6 +12813,35 @@ fn combine_cut_offset_round_edges() {
     assert_eq!(saved["offset_edges"], "round", "{saved}");
 }
 
+/// #39494: a tool of 24 x 14 x 3 mm shrunk with round edges by less than half its thickness cuts
+/// what is left of it, (24 - 2d)(14 - 2d)(3 - 2d). By half or more nothing is left: the cut is
+/// refused, names the tool, and leaves the block whole, where 1.8 mm cut a 20.4 x 10.4 x 0.6
+/// pocket and 3 mm an 18 x 8 x 3 one.
+#[test]
+fn combine_cut_offset_past_the_tools_middle_is_refused() {
+    let blocks = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-30, -25, -15], "length": 60, "width": 50, "height": 30, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"corner": [-12, -7, -1.5], "length": 24, "width": 14, "height": 3, "body_name": "Tool"}));
+        s
+    };
+    let cut = |d: f64| json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "offset": -d, "offset_edges": "round"});
+    let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+    for d in [0.5, 1.4, 1.49] {
+        let mut s = blocks();
+        run(&mut s, "solid.combine", cut(d));
+        let left = (24.0 - 2.0 * d) * (14.0 - 2.0 * d) * (3.0 - 2.0 * d);
+        assert!(rel(block(&s), 90_000.0 - left) < 1e-9, "{d}: {}", block(&s));
+    }
+    for d in [1.51, 1.8, 2.3, 3.0] {
+        let mut s = blocks();
+        let said = s.execute("solid.combine", &cut(d)).expect_err("nothing is left of the tool").to_string();
+        assert!(said.contains("`Tool`") && said.contains("nothing is left of the body"), "{d}: {said}");
+        assert!(rel(block(&s), 90_000.0) < 1e-12, "{d}: {}", block(&s));
+        assert_eq!(s.doc.features.len(), 2, "{d}: nothing was added");
+    }
+}
+
 /// Regression for #34848: when `solid.combine` cuts with a clearance offset whose grown tool body
 /// fails the kernel validity check, the cut must refuse with a message naming the offset and the
 /// tool body rather than leaving the target unchanged with "the cut removes no material; check

@@ -1921,7 +1921,8 @@ fn sheet_status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, or a body that is not a
-/// closed manifold solid; the kernel's refusals; those of [`finish_closed`].
+/// closed manifold solid; [`Error::Empty`] for a body moved in so far that nothing of it is left;
+/// the kernel's refusals; those of [`finish_closed`].
 pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
     if !distance_ok(distance) {
         return Err(Error::Argument);

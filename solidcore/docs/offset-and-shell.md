@@ -601,10 +601,14 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   on the plane along the mated edge, so it crosses the plane a second time away from it (the
   far side of a cylinder lying through the plane), and the merge finds that cut
   (`opening_cuts_again`, `p1.rs`). When it leaves two or more finite regions,
-  an inset solid offset keeps those `cavity::is_cavity_region` finds cavity: a region with a face
+  an inset solid offset keeps those `cavity::region_sides` finds cavity: a region with a face
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
-  S4's winding number.
+  S4's winding number. The inset of a whole solid (no open face) also drops every region turned
+  inside out, a lone one too: past half the body's thickness its two sides' offsets pass through
+  each other and close one. A face of such a region has the input's face one wall ahead, so the
+  points of the region beside it are nearer the input than the wall, which no point of an inset
+  is. With no other region the inset is empty.
 - **A wall whose loop crosses itself** (`offset_executive/crossing_loops.rs`,
   `resolve_crossing_loops`) is rebuilt before the merge, which does not cut a loop against
   itself. Where a blind hole breaks into a through hole, the inset of the blind floor can lie
@@ -1311,7 +1315,7 @@ local operation.
   one that only touches its side, is the cause. A local operation uses its fixed bound instead.
 - **Check the side and the regions.** A face use opposite its surface negates the distance
   (`faceuse_offset_with_backend`). An inset that keeps a sliver region: check
-  `cavity::is_cavity_region`'s verdict for each finite region of the merge (asked only with two
+  `cavity::region_sides`' verdict for each finite region of the merge (a shell asks only with two
   or more finite regions, §5.2).
 - **Look at the tolerances.** Edge tolerances far above the body's after an offset mean a face
   was built across a collapse or a fold; run `cargo run --release -p diagnostics -- FILE.smb --out

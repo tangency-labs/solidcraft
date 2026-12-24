@@ -179,3 +179,31 @@ fn a_piece_grown_exactly_onto_another_skin_is_not_a_wrong_block() {
         }
     }
 }
+
+/// #39494: `combine-cut-shrunk-past-its-middle-0.71.0.sc`, saved by SolidCraft 0.71.0
+/// (`solidcraft-cli run --save`): a 60 x 50 x 30 `Block` cut by a 24 x 14 x 3 `Tool` (kept) shrunk
+/// 1.8 with round edges, of which nothing is left; 0.71.0 cut a 20.4 x 10.4 x 0.6 pocket. Opened,
+/// the block is shown as saved, and the rebuild keeps it so and says it; Undo shows it whole, the
+/// step refused. Shrunk 0.5 instead, the step cuts the 23 x 13 x 2 that is left.
+#[test]
+fn a_cut_0_71_0_made_with_a_tool_shrunk_past_its_middle_is_kept_and_refused_when_it_runs_again() {
+    let block = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Block").and_then(|b| b["volume_mm3"].as_f64()).unwrap()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-cut-shrunk-past-its-middle-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 90_000.0 - 20.4 * 10.4 * 0.6;
+    assert!(rel(block(&mut s), saved) < 1e-9, "shown as 0.71.0 saved it: {}", block(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!(rel(block(&mut s), saved) < 1e-9, "kept as saved: {}", block(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(block(&mut s), 90_000.0) < 1e-9, "not cut: {}", block(&mut s));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("nothing is left of the body")), "{refused:?}");
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "-0.5 mm"}));
+    assert!(rel(block(&mut s), 90_000.0 - 23.0 * 13.0 * 2.0) < 1e-9, "{}", block(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
