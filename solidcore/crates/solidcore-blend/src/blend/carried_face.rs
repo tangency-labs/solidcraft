@@ -642,7 +642,7 @@ fn widened(outline: &Loop2, per: usize) -> Loop2 {
             segs.push(Seg2::Line { a, b });
         }
     }
-    if sides.iter().all(|&s| s > 0.0) || sides.iter().all(|&s| s < 0.0) {
+    if sides.iter().all(|&s| s >= 0.0) || sides.iter().all(|&s| s <= 0.0) {
         Loop2 { segs }
     } else {
         outline.clone()
