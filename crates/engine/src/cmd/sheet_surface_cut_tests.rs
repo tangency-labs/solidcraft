@@ -2825,3 +2825,44 @@ fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
         assert!((exact_volume(&s) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&s));
     }
 }
+
+/// A 100 x 60 plate of 1 mm sheet with a 30 high flange on y = 0, bent R 2 (K 0.44): the bend is
+/// the quarter ring between radius 2 and 3 about y = z = 3.
+fn thin_bend() -> Session {
+    let mut s = session();
+    rule(&mut s, "Q", 1.0, 0.44, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1.0]], "height": 30}));
+    s
+}
+
+/// #38758: two 6 mm holes straight down through a bend, 4.5 apart, took the whole bend without a
+/// message. The part keeps the bend: the second hole is refused, as 0.70.0 refused it, or cut
+/// right, at 8486.63 mm³ (integrated apart from the kernel). Boxes that really take the bend,
+/// both sides of a 10 mm stretch and then the stretch, still do: they leave 5700 - 90·3 - 10·2 mm³
+/// of the plate and 2700 - 90·3 - 10·2 of the flange.
+#[test]
+fn overlapping_holes_through_a_bend_never_take_the_whole_bend() {
+    let hole = |x: f64| json!({"radius": 3, "height": 43, "base": [x, 3, -10], "axis": "Z", "operation": "cut"});
+    let whole = 100.0 * 57.0 + 100.0 * 27.0 + 100.0 * PI / 4.0 * 5.0;
+    let mut s = thin_bend();
+    assert!((exact_volume(&s) - whole).abs() < 1e-6 * whole);
+    run(&mut s, "solid.cylinder", hole(40.0));
+    let one = exact_volume(&s);
+    match s.execute("solid.cylinder", &hole(44.5)) {
+        Ok(_) => assert!((exact_volume(&s) - 8486.63).abs() < 0.05, "{}", exact_volume(&s)),
+        Err(e) => {
+            assert!(e.to_string().contains("would take bend 1"), "{e}");
+            assert!((exact_volume(&s) - one).abs() < 1e-9 * one, "the part stays as it was");
+        }
+    }
+
+    let mut s = thin_bend();
+    for (x, length, to) in [(-5.0, 45.0, 6.0), (50.0, 55.0, 6.0), (38.0, 14.0, 5.0)] {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, -5], "length": length, "width": to + 5.0, "height": to + 5.0, "operation": "cut"}));
+    }
+    assert!((exact_volume(&s) - 7820.0).abs() < 1e-6 * 7820.0, "{}", exact_volume(&s));
+}

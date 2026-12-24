@@ -1167,9 +1167,34 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     })
 }
 
+/// The middles of a box's cells, `along` of them its longer way and `across` its shorter.
+pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2> {
+    let d = hi - lo;
+    let (nx, ny) = if d.x >= d.y {
+        (along, across)
+    } else {
+        (across, along)
+    };
+    let at = |i: u32, n: u32| (f64::from(i) + 0.5) / f64::from(n);
+    (0..nx)
+        .flat_map(|i| (0..ny).map(move |j| Vec2::new(at(i, nx), at(j, ny))))
+        .map(|p| Vec2::new(lo.x + p.x * d.x, lo.y + p.y * d.y))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A box 4 by 1 cut into 4 by 1 cells, and one standing the other way.
+    #[test]
+    fn points_over_a_box_are_its_cells_middles() {
+        let v = Vec2::new;
+        let lying = points_over(v(1.0, 2.0), v(5.0, 3.0), (4, 1));
+        assert_eq!(lying, [v(1.5, 2.5), v(2.5, 2.5), v(3.5, 2.5), v(4.5, 2.5)]);
+        let standing = points_over(v(0.0, 0.0), v(1.0, 4.0), (2, 1));
+        assert_eq!(standing, [v(0.5, 1.0), v(0.5, 3.0)]);
+    }
 
     /// An L of two 1 x 1 legs with a quarter round of radius 0.25 on the corner at the origin:
     /// five square corners, four of them out and the one inside in, and the round's quarter turn,

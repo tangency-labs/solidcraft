@@ -2295,6 +2295,67 @@ fn without_surviving_panels(
     }
 }
 
+/// Refuses a cut whose regions `across` of the flat take a bend's stretch (of the flat's `pieces`)
+/// that `now`, the body the cut left, still has: an outline read inside out takes the sheet round
+/// the hole for the hole, and the bend went without a message (#38758). A cut takes the fibers it
+/// meets, so one that still stands whole, through the full thickness, is not its to take. Looked
+/// at on a grid: refused where the regions hold all of the stretch and any fiber stands, or where
+/// more than half of the fibers they hold stand (a few beside the outline can, to the grain the
+/// outline is drawn and a fiber is looked at in). Any other cut goes as before, and so does one
+/// whose body can't be looked at there; a cancel still fails the cut.
+fn keeps_bends(
+    sk: &SurfaceSheet,
+    dev: &Development,
+    fold: Option<&Fold>,
+    pieces: &[(Piece, Region2)],
+    now: &Body,
+    across: &[Region2],
+    t: f64,
+) -> std::result::Result<(), String> {
+    use solidcraft_kernel::PointClass::Inside;
+    if across.is_empty() {
+        return Ok(());
+    }
+    // Along the longer way of a stretch's box and across it.
+    const GRID: (u32, u32) = (64, 7);
+    // How deep a fiber is looked at, in thicknesses: just within both faces, and between.
+    const DEPTHS: [f64; 8] = [0.001, 0.999, 0.125, 0.25, 0.375, 0.625, 0.75, 0.875];
+    for (k, (piece, region)) in pieces.iter().enumerate() {
+        let Piece::Zone(z) = *piece else { continue };
+        let bent = match fold {
+            Some(f) => match dev.zones.get(z).and_then(|zone| f.bends.get(zone.joint)).copied().flatten() {
+                Some(bent) => Some(bent),
+                None => continue,
+            },
+            None => None,
+        };
+        let at = |p: Vec2, w: f64| bent.map_or_else(|| sk.flat.point(Vec3::new(p.x, p.y, w)), |b| b.point(p, w));
+        let b = loop_box(&region.outer);
+        let fibers: Vec<Vec2> = cad_geom::sketch::points_over(b.min, b.max, GRID).into_iter().filter(|p| region_holds(region, *p)).collect();
+        let all = fibers.len();
+        let taken: Vec<Vec2> = fibers.into_iter().filter(|p| across.iter().any(|r| region_holds(r, *p))).collect();
+        let stand = || -> std::result::Result<usize, ShadowStep> {
+            let middles: Vec<Vec3> = taken.iter().map(|p| at(*p, t / 2.0)).collect();
+            let classes = shadow_step(now.classify_points(&middles))?;
+            let solid = taken.iter().zip(classes).filter(|(_, c)| *c == Inside).map(|(p, _)| *p);
+            let deep: Vec<Vec3> = solid.flat_map(|p| DEPTHS.map(|d| at(p, d * t))).collect();
+            let classes = shadow_step(now.classify_points(&deep))?;
+            Ok(classes.chunks(DEPTHS.len()).filter(|c| c.iter().all(|c| *c == Inside)).count())
+        };
+        let standing = match stand() {
+            Ok(n) => n,
+            Err(ShadowStep::Cancel(why)) => return Err(why),
+            Err(ShadowStep::Keep) => continue,
+        };
+        let whole = taken.len() == all;
+        if standing > 0 && (whole || 2 * standing > taken.len()) {
+            let bend = names(sk, pieces, &BTreeSet::from([k]));
+            return Err(format!("would take {bend} away where the cut left it standing: not supported yet"));
+        }
+    }
+    Ok(())
+}
+
 /// The sheet `sk` with what its body lost between `was` and `now` read onto its flat panels: what
 /// went through is out of their outlines, and their recesses are the floors `now` has in them.
 /// Reading a cut, `walls` are the faces of `now` it made, and where a panel's walls are not
@@ -2411,6 +2472,7 @@ fn onto_panels(
             taken.shadowed = true;
         }
         drop(folded);
+        keeps_bends(sk, &dev, fold.as_ref(), &pieces, now, &across, t)?;
         match fold {
             Some(f) => whole = Some((f, pieces)),
             None => laid = pieces,
