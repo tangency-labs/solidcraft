@@ -1707,8 +1707,11 @@ pub fn iso_fill(
     };
     // On an edge with narrow spans the fairing's plain weight leaves the points of the others to
     // rounding, and the fill wrinkles without being refused (#38491). Where the better weight finds
-    // no fill, the plain one still may.
-    if let Ok(made) = attempt(false, 1.0, Weigh::Typical) {
+    // no fill, the plain one still may. Above G2 it would hold the neighbours' curvature change and
+    // its rate less closely, so those orders keep the plain one.
+    if order <= 2
+        && let Ok(made) = attempt(false, 1.0, Weigh::Typical)
+    {
         return Ok(made);
     }
     // Near breaks are kept while the fit works with them: making them one changes the fill.
