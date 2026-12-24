@@ -6,6 +6,7 @@
 //! vertex the names of the edges that meet there, so they follow the model when earlier features
 //! change; the picked point is the fallback.
 
+use cad_geom::chain::AtBranch;
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
@@ -55,8 +56,8 @@ pub enum GeoRef {
         name: String,
     },
     /// A body face: the one named `name`, else the one at `at`. `body` is the body the face was
-    /// picked on, saved only where the name alone finds no one face: a face two bodies share the
-    /// name of, as the cut faces of a split body do (#31340).
+    /// picked on, saved only where several bodies have a face of the name, as the halves of a
+    /// split body do (#31340, #33219).
     Face {
         at: Vec3,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,6 +461,13 @@ fn face_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &Optio
     Err(bad(format!("no face at {at}")))
 }
 
+/// For a plane read from a face whose name is on several bodies, with no body saved to tell them
+/// apart: the plane they all lie on ([`crate::name_lookup::same_plane_face`]), as [`face_of`].
+fn same_plane_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Option<(&'a ModelBody, usize, Vec3)> {
+    let hit = crate::name_lookup::same_plane_face(st, name.as_deref()?, at)?;
+    st.bodies.get(hit.body).map(|b| (b, hit.face, hit.point))
+}
+
 /// Why a face pick at `at` finds nothing, where it lies on a mesh body: the body named, and the
 /// way out. None where no mesh body is there.
 pub fn mesh_pick_refusal(st: &ModelState, at: Vec3) -> Option<String> {
@@ -701,30 +709,74 @@ pub(crate) fn shared_ends<E: AsRef<[Vec3]>>(ends: &[E]) -> Vec<Vec3> {
 }
 
 /// The record curves of a sketch curve, each with its interval, in drawing order: the curve
-/// itself, not its points.
+/// itself, not its points; a curve known only as points as its polyline ([`read_sketch_curve`]).
 fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve, [f64; 2])>> {
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    read_sketch_curve(ss, curve).map(|(pieces, _)| pieces)
+}
+
+/// Why a sketch curve has no exact form ([`exact_sketch_curve`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotExact {
+    /// The sketch has no curve of that id.
+    Missing,
+    /// A brush stroke.
+    Brush,
+    /// Known only as points: a curve projected onto a face, an iso curve, a polyline.
+    Points,
+    /// A planar free-form curve with no exact form here (a degree above 9, or rational spans
+    /// other than conics).
+    Degree,
+    /// A traced intersection curve.
+    Intersection,
+}
+
+/// The exact record curves of curve `curve` of `ss` (a sketch already in the frame it is read in),
+/// each with its interval, in drawing order; or why it has none ([`NotExact`]), where
+/// [`sketch_curves`] would give its points instead.
+///
+/// # Errors
+/// A curve with no length, or with numbers that are not finite.
+pub(crate) fn exact_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<std::result::Result<Vec<(Curve, [f64; 2])>, NotExact>> {
+    if !ss.sketch.wires.iter().any(|wire| wire.id == curve) && ss.sketch.curve_index(curve).is_none() {
+        return Ok(Err(NotExact::Missing));
+    }
+    Ok(match read_sketch_curve(ss, curve)? {
+        (pieces, None) => Ok(pieces),
+        (_, Some(why)) => Err(why),
+    })
+}
+
+/// The record curves of curve `curve` of `ss`, each with its interval, in drawing order, and why
+/// they are not its exact form when they are not ([`NotExact`]): one reading of a sketch curve,
+/// which [`sketch_curves`] takes as it is and [`exact_sketch_curve`] only where it is exact.
+fn read_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<(Vec<(Curve, [f64; 2])>, Option<NotExact>)> {
     if let Some(wire) = ss.sketch.wires.iter().find(|wire| wire.id == curve) {
+        // A brush stroke is ink, never a curve to follow exactly, whatever it is drawn through.
+        let brush = wire.ink_diameter.is_some().then_some(NotExact::Brush);
         // Evaluation has already mapped wires into this component's frame. Their coordinates
         // are independent of the sketch plane; applying it again would move the path twice.
         if let Some(arc) = &wire.arc {
             let sweep = solidcraft_sketch::arc_sweep(arc);
-            return Ok(vec![kernel::datum::arc_curve(arc.center, arc.normal, arc.radius, arc.start, sweep)?]);
+            return Ok((vec![kernel::datum::arc_curve(arc.center, arc.normal, arc.radius, arc.start, sweep)?], brush));
         }
         if let Some(c) = wire.control_curve() {
-            return Ok(vec![(c.curve.clone(), c.interval)]);
+            return Ok((vec![(c.curve.clone(), c.interval)], brush));
         }
         if wire.fit.len() >= 3 {
             let spline = kernel::PointPiece::Spline { fit: wire.fit.clone(), reversed: false };
             if let Some(spans) = kernel::piece_spans(&spline)? {
-                return Ok(kernel::datum::record_curves(&spans)?);
+                return Ok((kernel::datum::record_curves(&spans)?, brush));
             }
         }
         if let [a, b] = wire.fit.as_slice() {
-            return Ok(vec![(Curve::Line { start: (*a).into(), end: (*b).into() }, [0.0, 1.0])]);
+            return Ok((vec![(Curve::Line { start: (*a).into(), end: (*b).into() }, [0.0, 1.0])], brush));
         }
         if !wire.exact.is_empty() {
-            return Ok(wire.exact.iter().map(|c| (c.curve.clone(), c.interval)).collect());
+            let pieces: Vec<(Curve, [f64; 2])> = wire.exact.iter().map(|c| (c.curve.clone(), c.interval)).collect();
+            let traced = pieces.iter().any(|(c, _)| matches!(c, Curve::SurfaceIntersection { .. })).then_some(NotExact::Intersection);
+            let points = pieces.iter().any(|(c, _)| matches!(c, Curve::Polyline { .. })).then_some(NotExact::Points);
+            return Ok((pieces, brush.or(traced).or(points)));
         }
         if wire.pts.len() < 2 {
             return Err(bad(format!("curve `{curve}` has no length")));
@@ -732,17 +784,22 @@ fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve
         // A polyline's parameter runs from 0 at its first point to its last point's index.
         let last = (wire.pts.len() - 1) as f64;
         let points = wire.pts.iter().map(|p| (*p).into()).collect();
-        return Ok(vec![(Curve::Polyline { points }, [0.0, last])]);
+        return Ok((vec![(Curve::Polyline { points }, [0.0, last])], Some(brush.unwrap_or(NotExact::Points))));
     }
     let ci = ss.sketch.curve_index(curve).ok_or_else(|| DocError::Unknown(format!("curve `{curve}`")))?;
+    // Lines, arcs and circles are exact from their analytic form; a free-form curve without an
+    // exact form here is read as its polyline segments.
     let pieces = ss.sketch.exact_pieces(ci);
+    let freeform = ss.sketch.curves.get(ci).is_some_and(|c| c.kind.is_freeform());
+    let why = (freeform && ss.sketch.exact_segs(ci).is_none()).then_some(NotExact::Degree);
     if pieces.is_empty() {
         return Err(bad(format!("curve `{curve}` has no length")));
     }
-    pieces
+    let curves = pieces
         .iter()
         .map(|s| kernel::sketch_record_curve(&ss.plane, s).ok_or_else(|| bad(format!("curve `{curve}` has numbers that are not finite"))))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((curves, why))
 }
 
 /// A sketch curve that is a straight line, as it is drawn now: (a point on it, unit direction).
@@ -1268,7 +1325,7 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     match g {
         GeoRef::Plane { plane } => ctx.doc.resolve_plane_in(ctx.vals, plane, ctx.depth + 1, ctx.component, Some(ctx.st)),
         GeoRef::Face { at, name, body } => {
-            let (b, fi, q) = face_of(ctx.st, *at, name, body)?;
+            let (b, fi, q) = face_of(ctx.st, *at, name, body).or_else(|refused| same_plane_of(ctx.st, *at, name).ok_or(refused))?;
             match kernel::face_surface(&b.body, fi) {
                 Some(FaceSurface::Plane { normal, point }) => {
                     let o = q - normal * (q - point).dot(normal);
@@ -1511,17 +1568,15 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
     }
 }
 
-/// Where a sketch curve starts and ends, with its direction of travel at each.
-struct CurveEnds {
-    start: (Vec3, Vec3),
-    end: (Vec3, Vec3),
+/// The curves in walking order, before measuring their lengths. A selection stops at a
+/// fork, while a plane or point positioned by length must refuse an ambiguous path.
+struct SketchStep {
+    id: String,
+    curves: Vec<(Curve, [f64; 2])>,
+    reversed: bool,
 }
 
-/// The curves of sketch `sketch` that `curve` and the curves continuing it tangentially make,
-/// in walking order ([`sketch_chain_order`]), each with its id. `None` when the chain is `curve`
-/// alone. The other curves are those [`sketch_chain_ids`] names; one that cannot be read is left
-/// out. Only the curves the chain takes are measured.
-fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<(String, ChainCurve)>>> {
+fn sketch_steps(st: &ModelState, sketch: u64, curve: &str, branch: AtBranch) -> Result<Option<Vec<SketchStep>>> {
     let mut ends = Vec::new();
     let mut read = Vec::new();
     let mut picked = None;
@@ -1539,14 +1594,35 @@ fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<
         if id == curve {
             picked = Some(read.len());
         }
-        ends.push(CurveEnds { start, end });
+        ends.push(cad_geom::chain::CurveEnds { start: (start.0.into(), start.1.into()), end: (end.0.into(), end.1.into()) });
         read.push(Some((id, curves)));
     }
     let Some(i) = picked else { return Ok(None) };
-    let Some(order) = sketch_chain_order(&ends, i)? else { return Ok(None) };
+    let order = cad_geom::chain::tangent_chain_order_with(&ends, i, solidcraft_geom::TANGENT_CHAIN.det_cos(), |p| point_tolerance(p.into()), branch)
+        .map_err(|_| bad("the tangent chain branches at a point, so it has no one way round: turn Tangent chain off or pick a curve of a chain that doesn't branch"))?;
+    let Some(order) = order else { return Ok(None) };
     let mut pieces = Vec::with_capacity(order.len());
     for (k, reversed) in order {
         let (id, curves) = read.get_mut(k).and_then(Option::take).ok_or_else(|| bad("a curve of the chain is gone"))?;
+        pieces.push(SketchStep { id, curves, reversed });
+    }
+    Ok(Some(pieces))
+}
+
+/// The picked sketch curve and its smooth continuations up to the first corner or fork
+/// in each direction. A pick that cannot be walked stays selected on its own.
+pub fn sketch_curve_chain(st: &ModelState, sketch: u64, curve: &str) -> Vec<String> {
+    match sketch_steps(st, sketch, curve, AtBranch::Stop) {
+        Ok(Some(steps)) => steps.into_iter().map(|step| step.id).collect(),
+        _ => vec![curve.to_string()],
+    }
+}
+
+/// Only the curves used by a Plane or Point Along Path need their lengths measured.
+fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<(String, ChainCurve)>>> {
+    let Some(steps) = sketch_steps(st, sketch, curve, AtBranch::Refuse)? else { return Ok(None) };
+    let mut pieces = Vec::with_capacity(steps.len());
+    for SketchStep { id, curves, reversed } in steps {
         let length: f64 = curves.iter().map(|(c, i)| kernel::curves::arc_length(c, Some(*i)).unwrap_or(f64::NAN)).sum();
         if !(length.is_finite() && length >= 0.0) {
             return Err(bad("a curve of the chain has no length"));
@@ -1576,28 +1652,6 @@ fn sketch_chain_ids(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<Str
         ids.push(curve.to_string());
     }
     Ok(ids)
-}
-
-/// The order a chain of sketch curves is walked from curve `i` ([`chain_order`] for sketch
-/// curves), as [`cad_geom::chain::tangent_chain_order`] walks it, within
-/// [`solidcraft_geom::TANGENT_CHAIN`] — the angle Fillet's Tangent chain allows — and
-/// [`point_tolerance`]. Two things differ from the kernel: an `i` the slice has not got is an
-/// error here, where the kernel answers `None`; and a chain that branches, meaning two curves
-/// continue the walk at one point, is refused with a message.
-fn sketch_chain_order(curves: &[CurveEnds], i: usize) -> Result<Option<Vec<(usize, bool)>>> {
-    // The kernel answers `Ok(None)` for an index it has not got; a bad pick is still an error here.
-    if curves.get(i).is_none() {
-        return Err(bad("pick an edge or sketch curve as the path"));
-    }
-    let ends: Vec<cad_geom::chain::CurveEnds> = curves
-        .iter()
-        .map(|c| cad_geom::chain::CurveEnds { start: (c.start.0.into(), c.start.1.into()), end: (c.end.0.into(), c.end.1.into()) })
-        .collect();
-    cad_geom::chain::tangent_chain_order(&ends, i, solidcraft_geom::TANGENT_CHAIN.det_cos(), |p| point_tolerance(p.into())).map_err(|_| {
-        bad(
-            "the tangent chain branches at a point, so it has no one way round: turn Tangent chain off or pick a curve of a chain that doesn't branch",
-        )
-    })
 }
 
 /// The ids of the curves of sketch `sketch` that a Plane or Point Along Path with Tangent chain
@@ -1798,6 +1852,7 @@ fn tangent_face<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &
             let hit = crate::name_lookup::merged_surface_face(st, n, at)
                 .or_else(|| crate::name_lookup::whole_again_surface_face(st, n, at))
                 .or_else(|| crate::name_lookup::coplanar_level_face(st, n, at))
+                .or_else(|| crate::name_lookup::same_plane_face(st, n, at))
                 .ok_or_else(|| DocError::reselect(n.as_str()))?;
             let b = st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
             Ok((b, hit.face))
@@ -2332,29 +2387,35 @@ impl GeoRef {
     }
 
     /// [`Self::name_picks`] of a pick made on the body called `picked`: a face is named on that
-    /// body, and keeps the body where the name alone finds no one face (#31340).
+    /// body, and keeps the body where several bodies have a face of the name (#31340, #33219). A
+    /// body with no face at the point names none, so the face there is named as with no body given.
     pub fn name_picks_on(&mut self, st: &ModelState, picked: Option<&str>) {
         match self {
             GeoRef::Face { at, name: name @ None, body } => {
                 let on = picked.and_then(|p| st.bodies.iter().find(|b| b.name == p && !b.body.is_mesh()));
-                *name = match on {
-                    Some(b) => face_name_on(b, *at),
+                let on_picked = on.and_then(|b| face_name_on(b, *at).map(|n| (b, n)));
+                let on = on_picked.as_ref().map(|(b, _)| *b);
+                *name = match on_picked {
+                    Some((_, n)) => Some(n),
                     None => crate::naming::face_names_at(st, &[*at]).into_iter().next().filter(|n| !n.is_empty()),
                 };
-                // Where the name alone finds no one face, the body picked on keeps it, or the one
-                // body that has the named face at the point. Several such bodies are not guessed
-                // between ([`Self::face_bodies`]).
-                if let Some(n) = name.as_deref()
-                    && crate::name_lookup::locate_face(st, n, *at).is_none()
-                {
-                    let holding = match on {
-                        Some(b) => crate::name_lookup::locate_face_on_body(st, Some(&b.name), n, *at).map(|_| b.name.clone()),
-                        None => match face_bodies(st, n, *at).as_slice() {
-                            [one] => Some(one.clone()),
-                            _ => None,
-                        },
-                    };
-                    *body = holding.map(crate::BodyName);
+                // Where several bodies have a face of the name, the body picked on is kept, or the
+                // one body whose face of the name is at the point: the point tells them apart only
+                // until an edit moves the face off it (#33219). Several bodies with that face at
+                // the point are not guessed between ([`Self::face_bodies`]).
+                if let Some(n) = name.as_deref() {
+                    let alone = crate::name_lookup::locate_face(st, n, *at);
+                    if alone.is_none() || crate::name_lookup::several_bodies_have_face(st, n) {
+                        let holding = match (on, alone) {
+                            (Some(b), _) => crate::name_lookup::locate_face_on_body(st, Some(&b.name), n, *at).map(|_| b.name.clone()),
+                            (None, Some(hit)) => st.bodies.get(hit.body).map(|b| b.name.clone()),
+                            (None, None) => match face_bodies(st, n, *at).as_slice() {
+                                [one] => Some(one.clone()),
+                                _ => None,
+                            },
+                        };
+                        *body = holding.map(crate::BodyName);
+                    }
                 }
             }
             GeoRef::Edge { at, name: name @ None } => {
