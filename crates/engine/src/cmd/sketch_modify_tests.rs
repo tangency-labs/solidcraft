@@ -5275,6 +5275,99 @@ fn a_fillet_refusal_names_the_construction_lines_it_left_out() {
     assert!(e.contains("exactly two lines") && e.contains("`c1`") && e.contains("`c2`") && e.contains("construction"), "{e}");
 }
 
+/// A refusal says which lines meet at the corner, and which of them lies on another and can't be
+/// seen (#37206). With several corners picked it names the refused one. Nothing changes, and
+/// without the hidden line the corner rounds. Chamfer says the same.
+#[test]
+fn a_fillet_refusal_names_the_lines_at_the_corner_and_the_hidden_one() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]], "ids": ["l1", "side"]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.start", [0, 20]], "ids": ["l2"]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.start", [12, 0]], "ids": ["l3"]}));
+    let k = sketch(&s);
+    let corner = k.points[k.resolve_point("l1.start").unwrap()].id.clone();
+    let before = s.doc.to_json();
+    for (cmd, p) in [
+        ("sketch.fillet", json!({"points": ["l1.start"], "radius": 2})),
+        ("sketch.fillet", json!({"points": ["l1.end", "l1.start"], "radius": 2})),
+        ("sketch.chamfer.equal_distance", json!({"point": "l1.start", "distance": 2})),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("exactly two lines"), "{cmd} {p}: {e}");
+        assert!(e.contains(&format!("3 lines meet at `{corner}`: `l1`, `l2`, `l3`; `l3` lies on `l1`")), "{cmd} {p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{cmd} {p}");
+    }
+    run(&mut s, "sketch.delete", json!({"entities": ["l3"]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.start"], "radius": 2}));
+
+    // Three lines that all show: none is said to lie on another.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0], [50, 30]], "ids": ["a", "b"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.end", [80, 0]], "ids": ["c"]}));
+    let e = s.execute("sketch.fillet", &json!({"point": "a.end", "radius": 2})).unwrap_err().to_string();
+    assert!(e.contains("3 lines meet at") && !e.contains("lies on"), "{e}");
+}
+
+/// Two ends at one place that aren't tied: the refusal says that only one line ends at the corner,
+/// names the other and what to use, and after Tie Loose Ends the corner rounds (#37206).
+#[test]
+fn a_fillet_refusal_names_the_end_that_is_not_tied_to_the_corner() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": ["origin", [0, -20]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line.midpoint", json!({"mid": "l1.end", "end": [15, -20]}));
+    run(&mut s, "sketch.line", json!({"points": ["l2.end", [8, 10]], "infer": false}));
+    run(&mut s, "sketch.mirror", json!({"entities": ["l3"], "line": "l1"}));
+    let k = sketch(&s);
+    let q = k.resolve_point("l2.start").unwrap();
+    let at = k.point(q).unwrap();
+    let copy = k
+        .curves
+        .iter()
+        .find(|c| c.id != "l2" && c.kind.ends().is_some_and(|(a, b)| [a, b].into_iter().any(|e| e != q && k.point(e).unwrap().dist(at) < 1e-9)));
+    let copy = copy.expect("the mirrored line ends there").id.clone();
+    let e = s.execute("sketch.fillet", &json!({"points": ["l2.start"], "radius": 2})).unwrap_err().to_string();
+    let corner = k.points[q].id.clone();
+    assert!(
+        e.contains(&format!("only `l2` ends at `{corner}`: `{copy}` ends at the same place but isn't tied to it (use Tie Loose Ends first)")),
+        "{e}"
+    );
+    run(&mut s, "sketch.loose_ends.tie", json!({}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l2.start"], "radius": 2}));
+}
+
+/// Lines drawn from the origin are tied to each other through it: there is nothing for Tie Loose
+/// Ends to tie, so the refusal says what does round the corner, and it does.
+#[test]
+fn a_fillet_refusal_at_the_origin_says_to_give_the_two_lines() {
+    let refused = |s: &mut Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_err().to_string();
+    // A closed triangle from the origin.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20], [0, 0]], "ids": ["l1", "l2", "l3"]}));
+    let k = sketch(&s);
+    let corner = k.points[k.resolve_point("l1.start").unwrap()].id.clone();
+    assert_ne!(corner, "origin", "the line has a start of its own, tied to the origin");
+    let e = refused(&mut s, "sketch.fillet", json!({"points": ["l1.start"], "radius": 2}));
+    let says = format!("only `l1` ends at `{corner}`: `l3` ends at the same place, tied through `origin` (give the two lines as `a` and `b`)");
+    assert!(e.contains(&says) && !e.contains("Tie Loose Ends"), "{e}");
+    let e = refused(&mut s, "sketch.chamfer.equal_distance", json!({"points": ["l1.start"], "distance": 2}));
+    assert!(e.contains(&says), "{e}");
+    run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l3", "radius": 2}));
+
+    // Three lines of their own from the origin, and one that only touches them there.
+    let mut s = new_sketch();
+    for (id, to) in [("l1", [20, 0]), ("l2", [0, 20]), ("l3", [-20, -5])] {
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], to], "ids": [id]}));
+    }
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, -20]], "ids": ["l4"], "infer": false}));
+    let k = sketch(&s);
+    let e = refused(&mut s, "sketch.fillet", json!({"points": ["l1.start"], "radius": 2}));
+    assert!(e.contains("`l2`, `l3`") && e.contains("tied through `origin` (give the two lines as `a` and `b`)"), "{e}");
+    let start = k.resolve_point("l4.start").unwrap();
+    let loose = solidcraft_sketch::loose_ends(&k).untied.iter().any(|u| u.point == start);
+    assert_eq!(e.contains("`l4` ends at the same place but isn't tied to it (use Tie Loose Ends first)"), loose, "{e}");
+    run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 2}));
+}
+
 #[test]
 fn fillet_circle_and_radial_line() {
     let mut s = new_sketch();
