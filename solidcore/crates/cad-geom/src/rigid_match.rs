@@ -2,6 +2,8 @@
 //! A direction fixes two turns. A second independent one fixes the remaining roll.
 //! After that, the incidence conditions are linear in the translation. A fit must
 //! satisfy every condition, including the dependent ones, within the supplied tolerance.
+//! Directions that are parallel but for noise (an imported face written with few digits) count as
+//! one: they fix no roll, and may miss each other by the supplied lean.
 
 use crate::affine::{self, IDENTITY, Matrix, apply_point};
 use crate::vector::{add, cross, dot, length, length_and_unit, scaled, sub, unit_ortho_vectors};
@@ -71,7 +73,7 @@ impl Reference {
         let v = sub(other.origin(), self.origin());
         match (self, other) {
             (Self::Point(_), Self::Point(_)) => Some(v),
-            (Self::Line(_, d), Self::Line(_, e)) if length(cross(d, e)) < ANGLE => {
+            (Self::Line(_, d), Self::Line(_, e)) if length(cross(d, e)) <= ROLL => {
                 Some(reject(v, d))
             }
             (Self::Line(_, d), Self::Point(_)) | (Self::Point(_), Self::Line(_, d)) => {
@@ -84,6 +86,11 @@ impl Reference {
 
 // Use unit-vector chord length for the angular residual, independent of model units.
 const ANGLE: f64 = 1.0e-9;
+
+/// A picked direction fixes the roll only when it leans more than this from the first one, about
+/// 0.06 degrees. Below, it is taken as parallel: the roll it would give is noise, or at best a
+/// guess, and a refusal is better than a part turned by any angle.
+const ROLL: f64 = 1.0e-3;
 
 fn reject(v: V, n: V) -> V {
     sub(v, scaled(n, dot(n, v)))
@@ -99,12 +106,13 @@ struct Turn {
 }
 
 impl Turn {
-    fn add(&mut self, a: V, b: V) -> Option<()> {
+    /// `apart`: how far both directions must lean from the first ones to fix the roll.
+    fn add(&mut self, a: V, b: V, apart: f64) -> Option<()> {
         let Some((x, u)) = self.first else {
             self.first = Some((a, b));
             return Some(());
         };
-        if self.fixed.is_none() && length(cross(x, a)) > ANGLE && length(cross(u, b)) > ANGLE {
+        if self.fixed.is_none() && length(cross(x, a)) > apart && length(cross(u, b)) > apart {
             let [x, y, z] = unit_ortho_vectors(x, Some(a)).ok()?;
             let [u, v, w] = unit_ortho_vectors(u, Some(b)).ok()?;
             let image = |e| {
@@ -148,11 +156,16 @@ const Z: V = [0., 0., 1.];
 /// Fit in pick order. The first point stays as close as possible to its initial
 /// position in free directions. `None` if a pair is incompatible, a direction is
 /// degenerate, an input is non-finite, or the final residual exceeds `tolerance`.
+///
+/// `lean` is the angle in radians by which matched directions may miss each other, such as the
+/// length that may be lost over the size of the part. Where directions do lean, a position may
+/// be off by as much as that lean makes over the distance between the picks.
 #[must_use]
-pub fn fit(matches: &[(Reference, Reference)], tolerance: f64) -> Option<Placement> {
-    if !tolerance.is_finite() || tolerance <= 0. {
+pub fn fit(matches: &[(Reference, Reference)], tolerance: f64, lean: f64) -> Option<Placement> {
+    if !tolerance.is_finite() || tolerance <= 0. || lean.is_nan() {
         return None;
     }
+    let lean = lean.clamp(ANGLE, ROLL);
     let mut turn = Turn::default();
     let mut pairs: Vec<(Reference, Reference)> = Vec::new();
     for &(a, b) in matches {
@@ -161,7 +174,7 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64) -> Option<Placeme
             return None;
         }
         if let Some(d) = a.direction() {
-            turn.add(d, b.direction()?)?;
+            turn.add(d, b.direction()?, ROLL)?;
         }
         pairs.push((a, b));
     }
@@ -191,11 +204,19 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64) -> Option<Placeme
             }
         }
         let Some((d, e)) = best else { break };
-        turn.add(length_and_unit(d)?.1, length_and_unit(e)?.1)?;
+        turn.add(length_and_unit(d)?.1, length_and_unit(e)?.1, ANGLE)?;
     }
 
+    // How far a target direction leans from the first one, when that is no more than noise.
+    let first = turn.first.map(|(_, u)| u);
+    let noise = |d: V| {
+        first
+            .map(|u| length(cross(u, d)))
+            .filter(|off| *off <= lean)
+    };
     let (rotation, turns) = turn.matrix()?;
-    let anchor = pairs.first()?.0.origin();
+    let &(start, end) = pairs.first()?;
+    let anchor = start.origin();
     let mut shift = sub(anchor, apply_point(&rotation, anchor));
     let mut basis = Vec::new();
     for &(a, b) in &pairs {
@@ -222,7 +243,9 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64) -> Option<Placeme
             Reference::Point(_) => [X, Y, Z].into_iter().for_each(constrain),
             Reference::Plane(_, n) => constrain(n),
             Reference::Line(_, d) => {
-                let [_, x, y] = unit_ortho_vectors(d, None).ok()?;
+                // Two axes that lean apart by noise meet somewhere far away. Do not slide there.
+                let along = first.filter(|_| noise(d).is_some()).unwrap_or(d);
+                let [_, x, y] = unit_ortho_vectors(along, None).ok()?;
                 constrain(x);
                 constrain(y);
             }
@@ -230,14 +253,21 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64) -> Option<Placeme
     }
 
     let matrix = affine::then(&rotation, &affine::translation_of(shift)).ok()?;
+    let reach = pairs.iter().fold(0_f64, |far, &(a, b)| {
+        far.max(length(sub(a.origin(), start.origin())))
+            .max(length(sub(b.origin(), end.origin())))
+    });
     for (a, b) in pairs {
-        if let Some(d) = a.direction() {
-            let error = length(sub(apply_point(&rotation, d), b.direction()?));
-            if !error.is_finite() || error > ANGLE {
+        let delta = sub(apply_point(&matrix, a.origin()), b.origin());
+        let mut tolerance = tolerance;
+        if let (Some(d), Some(e)) = (a.direction(), b.direction()) {
+            let error = length(sub(apply_point(&rotation, d), e));
+            if !error.is_finite() || error > lean {
                 return None;
             }
+            // The picks of both sides stand that far along directions that lean.
+            tolerance += (error + 2. * noise(e).unwrap_or(0.)) * (reach + length(delta));
         }
-        let delta = sub(apply_point(&matrix, a.origin()), b.origin());
         let error = match b {
             Reference::Point(_) => length(delta),
             Reference::Line(_, d) => length(reject(delta, d)),

@@ -135,6 +135,14 @@ fn moving(app: &SolveApp, d: &Dialog, from: &Sel) -> Result<Moving, String> {
 }
 
 impl Moving {
+    /// The angle by which a match may miss its direction, for a part of this size.
+    fn lean(&self, app: &SolveApp) -> f64 {
+        let st = crate::open_meshing::session_world(&app.session);
+        let boxes = self.bodies.iter().filter_map(|name| st.body(name)?.body.exact_bounds().ok());
+        let size = boxes.reduce(|a, b| a.union(&b)).map_or(0., |b| b.diagonal());
+        if size > 0. { LEAN_MM / size } else { 0. }
+    }
+
     // Match ownership at the placement where the feature is actually shown.
     // Two copies share a construction feature id, but only one may be moving.
     fn contains(&self, app: &SolveApp, sel: &Sel) -> Option<bool> {
@@ -218,6 +226,10 @@ fn label(r: Reference) -> &'static str {
 
 const TOLERANCE_MM: f64 = 1e-7;
 
+/// How far a part may stand off a matched direction from end to end. Faces of an imported part
+/// are square only to the digits its file has.
+const LEAN_MM: f64 = 1e-3;
+
 impl Draft {
     pub(crate) fn is_empty(&self) -> bool {
         self.kept.is_empty()
@@ -251,13 +263,14 @@ impl Draft {
         }
         let mut pairs: Vec<_> = self.kept.iter().map(|m| m.pair).collect();
         pairs.push((from, to));
-        let pose = fit(&pairs, TOLERANCE_MM).ok_or_else(|| {
+        let lean = objects.lean(app);
+        let pose = fit(&pairs, TOLERANCE_MM, lean).ok_or_else(|| {
             // Find the earliest prefix the new pair contradicts. Each accepted
             // match removes a freedom, so at most six prefixes are possible.
             let mut prefix = vec![(from, to)];
             let conflict = self.kept.iter().position(|m| {
                 prefix.push(m.pair);
-                fit(&prefix, TOLERANCE_MM).is_none()
+                fit(&prefix, TOLERANCE_MM, lean).is_none()
             });
             match conflict {
                 Some(i) => tr!("align.conflict", number = &(i + 1).to_string()),
@@ -272,7 +285,8 @@ impl Draft {
 
     // Rebuild every affected prefix so Undo restores the inverted direction.
     // Refuse the entire change if even one later match would break.
-    fn reversed(&self, index: usize) -> Option<Vec<Match>> {
+    fn reversed(&self, app: &SolveApp, index: usize) -> Option<Vec<Match>> {
+        let lean = self.moving.as_ref()?.lean(app);
         let mut kept = self.kept.clone();
         let m = kept.get_mut(index)?;
         if matches!(m.pair.0, Reference::Point(_)) {
@@ -283,7 +297,7 @@ impl Draft {
         for (i, m) in kept.iter_mut().enumerate() {
             pairs.push(m.pair);
             if i >= index {
-                m.pose = fit(&pairs, TOLERANCE_MM)?;
+                m.pose = fit(&pairs, TOLERANCE_MM, lean)?;
             }
         }
         Some(kept)
@@ -428,7 +442,7 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
             if matches!(m.pair.0, Reference::Point(_)) {
                 continue;
             }
-            let reversed = draft.reversed(i);
+            let reversed = draft.reversed(app, i);
             let mut flip = false;
             let id = if i == 0 { "flip_kept".to_owned() } else { format!("flip_kept_{}", i + 1) };
             let title = tr!("align.reverse", number = &(i + 1).to_string());

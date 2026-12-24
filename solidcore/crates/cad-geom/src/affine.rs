@@ -570,6 +570,42 @@ mod tests {
         assert!((linear_determinant(&m) - 2.0).abs() < 1e-12);
     }
 
+    // The angle matches may miss by in these tests: 0.001 mm over 100 mm.
+    const LEAN: f64 = 1e-5;
+
+    /// Imported faces are square or parallel only to the digits their file has. That noise turns
+    /// no part and refuses no match (review of #37748).
+    #[test]
+    fn rigid_matches_take_a_noisy_direction_for_the_one_it_is_meant_as() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (origin, z) = ([0.; 3], [0., 0., 1.]);
+        let near = |p: Matrix, from, to| {
+            let off = vector::length(vector::sub(apply_point(&p, from), to));
+            assert!(off < 1e-4, "{off}");
+        };
+        let axis = (Line(origin, z), Line([30., 0., 0.], z));
+        for lean in [0., 5e-10, 2e-9, 1e-8, 1e-7, 1e-6] {
+            let (a, b) = ([lean, 0., 1.], [0., lean, 1.]);
+            for (from, to) in [(a, z), (z, b), (a, b)] {
+                let seat = (Plane(origin, from), Plane([30., 0., 6.], to));
+                let p = fit(&[axis, seat], 1e-7, LEAN).expect("a hair off square still seats");
+                assert_eq!((p.slides, p.turns), (0, 1), "{lean}");
+                near(p.matrix, [10., 0., 0.], [40., 0., 6.]);
+                // Two bores with such axes still fix the turn between them, and leave the slide.
+                let second = (Line([17., 0., 5.], from), Line([30., 17., 5.], to));
+                let p = fit(&[axis, second], 1e-7, LEAN).expect("two bores fit");
+                assert_eq!((p.slides, p.turns), (1, 0), "{lean}");
+                near(p.matrix, [17., 0., 0.], [30., 17., 0.]);
+            }
+        }
+        // A lean that is no noise is still a conflict, and a clear one still sets the turn.
+        let seat = |from, to| [axis, (Plane(origin, from), Plane([30., 0., 6.], to))];
+        assert!(fit(&seat([1e-4, 0., 1.], z), 1e-7, LEAN).is_none());
+        let p = fit(&seat([0.1, 0., 1.], [0., 0.1, 1.]), 1e-7, LEAN).unwrap();
+        assert_eq!(p.turns, 0);
+        near(p.matrix, [10., 0., 0.], [30., 10., 6.]);
+    }
+
     #[test]
     fn rigid_matches_retain_axis_roll_and_height_and_refuse_incompatible_pairs() {
         use crate::rigid_match::{Reference::*, fit};
@@ -578,19 +614,19 @@ mod tests {
         let axis = (Line(origin, z), Line([30., 0., 6.], z));
         let flat = (Plane(x, x), Plane([30., 1., 0.], y));
         let seat = (Plane(origin, z), Plane([0., 0., 6.], z));
-        let p = fit(&[axis], 1e-7).unwrap();
+        let p = fit(&[axis], 1e-7, LEAN).unwrap();
         assert_eq!((p.slides, p.turns), (1, 1));
         assert_eq!(apply_point(&p.matrix, origin), [30., 0., 0.]);
-        let p = fit(&[axis, flat, seat], 1e-7).unwrap();
+        let p = fit(&[axis, flat, seat], 1e-7, LEAN).unwrap();
         assert_eq!((p.slides, p.turns), (0, 0));
         assert_eq!(apply_point(&p.matrix, x), [30., 1., 6.]);
         let wrong = (Point(origin), Point([40., 0., 6.]));
-        assert!(fit(&[axis, flat, seat, wrong], 1e-7).is_none());
-        assert!(fit(&[seat, axis, flat, seat], 1e-7).is_some());
-        assert!(fit(&[axis, (seat.0, seat.1.reversed())], 1e-7).is_none());
-        assert!(fit(&[(Point(origin), Line(x, z))], 1e-7).is_none());
-        assert!(fit(&[(Point(origin), Point([f64::NAN; 3]))], 1e-7).is_none());
-        assert!(fit(&[(Line(x, origin), Line(y, z))], 1e-7).is_none());
+        assert!(fit(&[axis, flat, seat, wrong], 1e-7, LEAN).is_none());
+        assert!(fit(&[seat, axis, flat, seat], 1e-7, LEAN).is_some());
+        assert!(fit(&[axis, (seat.0, seat.1.reversed())], 1e-7, LEAN).is_none());
+        assert!(fit(&[(Point(origin), Line(x, z))], 1e-7, LEAN).is_none());
+        assert!(fit(&[(Point(origin), Point([f64::NAN; 3]))], 1e-7, LEAN).is_none());
+        assert!(fit(&[(Line(x, origin), Line(y, z))], 1e-7, LEAN).is_none());
     }
 
     #[test]
@@ -608,7 +644,7 @@ mod tests {
             [c, a, b],
             [c, b, a],
         ] {
-            let pose = fit(&order, 1e-7).expect("all orders of the same three points fit");
+            let pose = fit(&order, 1e-7, LEAN).expect("all orders of the same three points fit");
             assert_eq!(pose.turns, 0);
             for p in points {
                 assert!(
@@ -627,10 +663,11 @@ mod tests {
         let (o, z, n) = ([0.; 3], [0., 0., 1.], [1e-10, 0., 1.]);
         let base = (Plane(o, z), Plane(o, z));
         let shift = |v| (Plane(o, v), Plane([0., 0., 1e-6], v));
-        let pose = fit(&[base, shift(n)], 1e-7).expect("sliding along X satisfies both planes");
+        let pose =
+            fit(&[base, shift(n)], 1e-7, LEAN).expect("sliding along X satisfies both planes");
         assert_eq!(pose.slides, 1);
         assert!((apply_point(&pose.matrix, o)[0] - 10000.).abs() < 1e-7);
-        assert!(fit(&[base, shift(z)], 1e-7).is_none());
+        assert!(fit(&[base, shift(z)], 1e-7, LEAN).is_none());
     }
 
     #[test]
@@ -647,7 +684,7 @@ mod tests {
             vec![(Point(x), Point(y)), (Line(origin, z), Line(origin, z))],
             vec![(Line(origin, z), Line(origin, z)), (Line(x, z), Line(y, z))],
         ] {
-            let p = fit(&pairs, 1e-7).unwrap();
+            let p = fit(&pairs, 1e-7, LEAN).unwrap();
             assert_eq!(p.turns, 0);
             assert_eq!(apply_point(&p.matrix, x), y);
             assert_eq!(apply_point(&p.matrix, z), z);
@@ -655,11 +692,19 @@ mod tests {
         let p = fit(
             &[(Point(origin), Point(x)), (Point(x), Point(origin))],
             1e-7,
+            LEAN,
         )
         .unwrap();
         assert_eq!((p.slides, p.turns), (0, 1));
         assert!(vector::length(apply_point(&p.matrix, x)) < 1e-12);
-        assert!(fit(&[(Point(origin), Point(x)), (Point(x), Point(x))], 1e-7).is_none());
+        assert!(
+            fit(
+                &[(Point(origin), Point(x)), (Point(x), Point(x))],
+                1e-7,
+                LEAN
+            )
+            .is_none()
+        );
     }
 
     #[test]
