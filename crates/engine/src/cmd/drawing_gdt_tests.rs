@@ -1179,6 +1179,39 @@ fn an_edges_length_is_a_width_on_a_moved_part_and_on_a_shorter_one() {
     }
 }
 
+/// #36558: a height on a plane of the whole design is told from the faces of a part that is moved or
+/// turned there, by its two corners or by the edge between them.
+#[test]
+fn a_height_on_an_assemblys_plane_is_a_width_on_a_moved_and_on_a_turned_part() {
+    let corners = |x: i32, top: i32| json!([{"vertex": [x, 0, 0], "body": "Box"}, {"vertex": [x, 0, top], "body": "Box"}]);
+    let edge = |x: i32, middle: i32| json!([{"edge": [x, 0, middle], "body": "Box"}]);
+    let turn = json!({"axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0], "space": "world"});
+    // Turned about X, the part's width of 50 stands up and its height lies along -Y.
+    for (placed, picks) in [(json!({"translate": [200, 0, 0]}), [corners(200, 30), edge(200, 15)]), (turn, [corners(0, 50), edge(0, 25)])] {
+        for picked in picks {
+            let mut s = Session::default();
+            let part = run(&mut s, "component.create", json!({"name": "Block"}));
+            run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "Box"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let mut params = placed.clone();
+            params["occurrence"] = part["occurrence"].clone();
+            params["move_grounded"] = json!(true);
+            run(&mut s, "occurrence.move", params);
+            let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+            run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": picked, "type": "vertical", "text_at": [-20, 15]}));
+            let on = json!({"dimension": "k1"});
+            run(
+                &mut s,
+                "annotation.frame.add",
+                json!({"plane": plane, "controls": on, "at": [-60, 15], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true}),
+            );
+            let checked = run(&mut s, "annotation.check", json!({}));
+            assert_eq!(checked["counts"], json!([{"kind": "zone_shape", "count": 1}]), "{picked}: {checked}");
+            assert!(checked.get("unchecked").is_none(), "{picked}: {checked}");
+        }
+    }
+}
+
 /// #36558: a datum that isn't found could be the feature itself, so that rule doesn't pass; and the
 /// choices for a pick are read off the model as it is now, never as it was before an edit.
 #[test]

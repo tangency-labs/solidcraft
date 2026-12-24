@@ -13,12 +13,13 @@
 use std::fmt::Write as _;
 
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg};
+use solidcraft_doc::Mat;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_doc::drawing::dimension::{ModelEdge, Reference, ReferencePart, ReferenceShape};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
 use solidcraft_kernel::api::record::Vec3;
-use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, LinkSource, Sketch};
+use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, Link, LinkSource, Sketch};
 
 use super::annotation::{PlaneNow, plane_now};
 use super::annotation_check::{linked_ends, not_a_size, other_component};
@@ -455,9 +456,9 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
         _ => {
             let [a, b] = linked_ends(sketch, kind)?;
             let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
-            let along = frame.dir_to_world(dir);
-            let ends = if a == b { edge_ends(s, sketch, a)? } else { [end(source(sketch, a)?)?, end(source(sketch, b)?)?] };
-            ends.iter().all(|(body, at)| ends_on_a_flat_face(s, body, *at, along)).then(|| Shape::Width(placed(along)))
+            let along = placed(frame.dir_to_world(dir));
+            let ends = if a == b { edge_ends(s, sketch, a)? } else { [end(s, plane, sketch, a)?, end(s, plane, sketch, b)?] };
+            ends.iter().all(|end| ends_on_a_flat_face(s, end, along)).then_some(Shape::Width(along))
         }
     }
 }
@@ -466,32 +467,60 @@ fn source<'a>(sketch: &'a Sketch, link: &str) -> Option<&'a LinkSource> {
     sketch.links.iter().find(|l| l.id == link).map(|l| &l.source)
 }
 
-/// The body and the point of it a dimension's end is linked to.
-fn end(source: &LinkSource) -> Option<(&str, Vec3)> {
-    match source {
-        LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at } => Some((body, *at)),
-        _ => None,
-    }
+/// One end of a distance: a point of a body in the body's own place, where the kernel reads it, and
+/// the way there from the design's frame.
+struct End<'a> {
+    body: &'a str,
+    own: Mat,
+    at: Vec3,
 }
 
-/// The body and the two ends of the straight edge that `link`, a dimension of its length, projects.
-/// The edge is the one the link names: the point it was picked at may be a corner by now, or lie
-/// elsewhere on a part that was moved.
-fn edge_ends<'a>(s: &Session, sketch: &'a Sketch, link: &str) -> Option<[(&'a str, Vec3); 2]> {
+/// The occurrences the part `link` was picked on is placed through: empty for a link that reads its
+/// source where the plane's component has it.
+fn link_path(link: &Link) -> &[u64] {
+    link.placement.as_ref().map_or(&[][..], |placement| placement.source.as_slice())
+}
+
+/// The way from the design's frame into the own place of `body`, on the placement `link` reads.
+fn own_place(s: &Session, link: &Link, body: &str) -> Option<Mat> {
+    let state = s.model.state();
+    solidcraft_doc::mat_inverse(&s.doc.body_frame_at(state.body(body)?, link_path(link)).ok()?)
+}
+
+/// The point of a body that `link`, one end of a distance on `plane`, projects.
+fn end<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch, link: &str) -> Option<End<'a>> {
+    let link = sketch.links.iter().find(|l| l.id == link)?;
+    let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &link.source else { return None };
+    let own = own_place(s, link, body)?;
+    // A pick on one of several placements keeps its point in the body's own place, any other in the
+    // frame of the plane's component.
+    let at = match link.placement {
+        Some(_) => *at,
+        None => solidcraft_doc::apply_point(&own, solidcraft_doc::apply_point(&s.doc.component_transform(plane.component), *at)),
+    };
+    Some(End { body, own, at })
+}
+
+/// The two ends of the straight edge that `link`, a dimension of its length, projects. The edge is
+/// the one the link names: the point it was picked at may be a corner by now, or lie elsewhere on a
+/// part that was moved.
+fn edge_ends<'a>(s: &Session, sketch: &'a Sketch, link: &str) -> Option<[End<'a>; 2]> {
     let link = sketch.links.iter().find(|l| l.id == link)?;
     let (LinkSource::Edge { body, .. }, Some(name)) = (&link.source, &link.edge_name) else { return None };
+    let own = own_place(s, link, body)?;
     let origin_feature = s.model.state().body(body)?.feature;
-    let edge = ModelEdge { body: body.clone(), origin_feature, name: name.clone(), path: Vec::new() };
-    Some(s.doc.straight_edge_ends(&s.model, &edge)?.map(|p| (body.as_str(), p)))
+    let edge = ModelEdge { body: body.clone(), origin_feature, name: name.clone(), path: link_path(link).to_vec() };
+    Some(s.doc.straight_edge_ends(&s.model, &edge)?.map(|at| End { body, own, at }))
 }
 
-/// Whether a flat face of `body` square to `along` passes through `at`.
-fn ends_on_a_flat_face(s: &Session, body: &str, at: Vec3, along: Vec3) -> bool {
+/// Whether a flat face square to `along`, a direction of the design's frame, passes through `end`.
+fn ends_on_a_flat_face(s: &Session, end: &End<'_>, along: Vec3) -> bool {
     let state = s.model.state();
-    let Some(b) = state.body(body) else { return false };
+    let Some(b) = state.body(end.body) else { return false };
+    let way = solidcraft_doc::apply_vector(&end.own, along);
     let reach = (b.body.size() * 1e-9).max(1e-6);
-    let faces = solidcraft_kernel::query::Query::of(&b.body).faces_at(at, reach);
+    let faces = solidcraft_kernel::query::Query::of(&b.body).faces_at(end.at, reach);
     faces
         .iter()
-        .any(|(_, face)| b.body.planar_face(*face).is_some_and(|plane| directions_parallel(plane.normal().into(), along.into(), PARALLEL_ANGLE)))
+        .any(|(_, face)| b.body.planar_face(*face).is_some_and(|plane| directions_parallel(plane.normal().into(), way.into(), PARALLEL_ANGLE)))
 }
