@@ -16039,6 +16039,106 @@ fn a_tall_wall_with_a_lip_is_mitred_with_a_short_one_only_beside_it() {
     }
 }
 
+/// A hem on the top of the taller of two walls at a corner keeps clear of the shorter one
+/// (#19758). The taller wall steps out to its own end c = gap/√2 above the shorter wall's top, so
+/// its top edge runs to the part's corner, over the shorter wall. A hem there that folds to the
+/// shorter wall's side, with a leg that comes down past the step, stops at the wall's set-back
+/// line, 1 + c from the corner, as the wall does beside its neighbour: before, it ran the whole
+/// edge and its leg went through the shorter wall. A leg that stays over the step keeps the whole
+/// edge, and so does a hem folded the other way, by its pick or by `flip`.
+///
+/// By hand (1 mm sheet, R 1, K 0.5, gap 1, a 60 x 50 base, walls `short` and `tall` high on its
+/// x = 0 and y = 50 edges, a hem 6 long at gap 1 with a leg of 4.5): the base 58 x 48 and its
+/// two bends, the short wall (short − 2)(49 − c), the tall wall (tall − 2)·60 less the cut
+/// (short − 2 + c)(1 + c), and π + 4.5 for each mm of hem. The step is tall − short − c under
+/// the top edge.
+#[test]
+fn a_hem_on_the_taller_walls_top_keeps_clear_of_the_shorter_wall() {
+    let (bend, c) = (FRAC_PI_2 * 1.5, FRAC_1_SQRT_2);
+    let walls = |short: f64, tall: f64| {
+        let mut s = Session::default();
+        rule_19758(&mut s, 1.0);
+        base(&mut s, 60.0, 50.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[0, 25, 1]], "height": short}));
+        run(&mut s, "sheet.flange", json!({"edges": [[30, 50, 1]], "height": tall}));
+        s
+    };
+    // The walls' heights, the hem's pick across the tall wall's top (its outer edge at y = 50,
+    // its inner at 49) and flip, and the hem's run.
+    let cases = [
+        ("walls 2 apart", 20.0, 22.0, 50.0, false, 59.0 - c),
+        ("walls 1 apart", 20.0, 21.0, 50.0, false, 59.0 - c),
+        ("the leg just past the step", 20.0, 25.0, 50.0, false, 59.0 - c),
+        ("the leg over the step", 20.0, 26.0, 50.0, false, 60.0),
+        ("flipped away", 20.0, 22.0, 50.0, true, 60.0),
+        ("the inner edge", 20.0, 22.0, 49.0, false, 60.0),
+        ("the inner edge, flipped back", 20.0, 22.0, 49.0, true, 59.0 - c),
+    ];
+    for (what, short, tall, y, flip, hem) in cases {
+        let mut s = walls(short, tall);
+        run(&mut s, "sheet.hem", json!({"edges": [[30, y, tall]], "length": 6, "gap": 1, "flip": flip}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{what}: {:?}", s.model.results);
+        assert_eq!(panel_overlaps(&s, &[[0.0, 50.0, short]], 15.0, 0.25), Vec::<String>::new(), "{what}");
+        assert_eq!(run(&mut s, "diagnostics.validation", json!({"prove": true}))["crossings"], json!([]), "{what}");
+        let want = 58.0 * 48.0 + 106.0 * bend + (short - 2.0) * (49.0 - c) + (tall - 2.0) * 60.0 - (short - 2.0 + c) * (1.0 + c) + (PI + 4.5) * hem;
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-9, "{what}: {got} mm³, not {want}");
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!(rel(volume(&mut s), got) < 1e-9, "{what}: refolds");
+    }
+    // The same part with the shorter wall on the base's other side, or made after the taller one.
+    let short = |x: f64| json!({"edges": [[x, 25, 1]], "height": 20});
+    let tall = json!({"edges": [[30, 50, 1]], "height": 22});
+    for (what, flanges, x) in [("mirrored", [short(60.0), tall.clone()], 60.0), ("the tall wall first", [tall.clone(), short(0.0)], 0.0)] {
+        let mut s = Session::default();
+        rule_19758(&mut s, 1.0);
+        base(&mut s, 60.0, 50.0);
+        for flange in flanges {
+            run(&mut s, "sheet.flange", flange);
+        }
+        run(&mut s, "sheet.hem", json!({"edges": [[30, 50, 22]], "length": 6, "gap": 1}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{what}: {:?}", s.model.results);
+        assert_eq!(panel_overlaps(&s, &[[x, 50.0, 20.0]], 15.0, 0.25), Vec::<String>::new(), "{what}");
+        let want = 58.0 * 48.0 + 106.0 * bend + 18.0 * (49.0 - c) + 20.0 * 60.0 - (18.0 + c) * (1.0 + c) + (PI + 4.5) * (59.0 - c);
+        assert!(rel(volume(&mut s), want) < 1e-9, "{what}: {} mm³, not {want}", volume(&mut s));
+    }
+    // A second hem on the taller wall's end over the step, folded the same way: the hem on the
+    // top no longer runs to the corner the two would close between them, so a leg that reaches
+    // past where it starts (1 + c from the corner) would lie in it, and whichever of the two is
+    // made second is refused, the part left as it was. A leg short of that builds beside it.
+    let top = json!({"edges": [[30, 50, 24]], "length": 6, "gap": 1});
+    let end = |length: f64| json!({"edges": [[0, 50, 22.5]], "length": length, "gap": 1});
+    for (what, first, second, builds) in
+        [("top, then end", &top, end(6.0), false), ("end, then top", &end(6.0), top.clone(), false), ("a short end leg", &top, end(3.0), true)]
+    {
+        let mut s = walls(20.0, 24.0);
+        run(&mut s, "sheet.hem", first.clone());
+        let before = volume(&mut s);
+        match s.execute("sheet.hem", &second) {
+            Ok(_) => assert!(builds, "{what}: built"),
+            Err(e) => {
+                assert!(!builds && e.to_string().contains("can't meet a hem on the wall's end") && rel(volume(&mut s), before) < 1e-12, "{what}: {e}")
+            }
+        }
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{what}: {:?}", s.model.results);
+        assert_eq!(panel_overlaps(&s, &[[0.0, 50.0, 20.0]], 15.0, 0.25), Vec::<String>::new(), "{what}");
+    }
+    // A flange picked on the top of the shorter wall at its end, under the hem, stands on that
+    // wall as it does with no hem there: before, the hem lay in the wall and took the pick.
+    let adds = |hem: bool| {
+        let mut s = walls(20.0, 22.0);
+        if hem {
+            run(&mut s, "sheet.hem", json!({"edges": [[30, 50, 22]], "length": 6, "gap": 1}));
+        }
+        let before = volume(&mut s);
+        run(&mut s, "sheet.flange", json!({"edges": [[0, 48.29, 20]], "height": 5}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "end flange, hem {hem}: {:?}", s.model.results);
+        volume(&mut s) - before
+    };
+    assert!(rel(adds(true), adds(false)) < 1e-9, "{} with the hem, {} without", adds(true), adds(false));
+}
+
 /// #19758: between the returns the web's top is its own edge again, on the line the two corners'
 /// rips lie on. It is a free edge, and a flange stands on it.
 #[test]

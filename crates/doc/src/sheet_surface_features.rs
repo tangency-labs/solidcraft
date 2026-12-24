@@ -4201,6 +4201,122 @@ impl SurfaceSheet {
         [back(a, b), back(b, a)]
     }
 
+    /// How far back from each end of the straight free edge `edge`, at `a` and at `b`, a hem with
+    /// a leg `leg` deep, folded toward the material (`toward`) or away from it, has to stop to
+    /// stay clear of a shorter wall beside that end (#19758).
+    ///
+    /// A wall taller than its neighbour at a corner is set back from the corner only beside the
+    /// neighbour and for the corner's gap above it, and steps out to its own end over that. An
+    /// edge across that end starts over the step, and a hem on it that folds to the neighbour's
+    /// side, with a leg that comes down past the step, would run into the neighbour: it stops at
+    /// the set-back line instead, where the wall itself keeps clear. A leg that stays over the
+    /// step, or a hem folded the other way, keeps the whole edge, and 0 is given there.
+    fn hem_setbacks_beside_walls(&self, edge: &FreeEdge, leg: f64, toward: bool) -> [f64; 2] {
+        let Ok((a, b, _)) = straight(edge) else { return [0.0; 2] };
+        let t = self.sheet.thickness;
+        let Some(outline) = self.sheet.panels.get(edge.panel).map(|p| &p.region.outer.segs) else { return [0.0; 2] };
+        let back = |p: Vec2, other: Vec2| {
+            self.sheet
+                .joints
+                .iter()
+                .filter_map(|j| {
+                    let JointKind::Rip(rip) = &j.kind else { return None };
+                    let on_a = if j.a.panel == edge.panel {
+                        true
+                    } else if j.b.panel == edge.panel {
+                        false
+                    } else {
+                        return None;
+                    };
+                    // The neighbour stands on the side the sheet turns to across the rip; a slit
+                    // through a flat panel turns nowhere and has no wall beside it.
+                    if rip.turns.first().is_none_or(|turn| !(turn.abs() > 1e-9) || (*turn > 0.0) != toward) {
+                        return None;
+                    }
+                    let band = lap_band(rip, on_a, t).filter(|band| band.cut.is_finite() && band.cut > ON_LAP)?;
+                    if band.at(p).1 >= band.cut - ON_LAP || band.at(other).1 <= band.cut + ON_LAP {
+                        return None;
+                    }
+                    let along = other - p;
+                    let x = cad_geom::plate_layout::lines_meet(p, along, band.inner(0.0), band.way)?;
+                    // How far a point lies past the rip's end, the one the edge runs over.
+                    let far = band.at(x).0 > band.length;
+                    let past = |q: Vec2| if far { band.at(q).0 - band.length } else { -band.at(q).0 };
+                    if !(past(x) > ON_LAP) {
+                        return None;
+                    }
+                    // The step's corner: the farthest past that end the outline stays on the
+                    // set-back line.
+                    let on_line = |q: Vec2| (band.at(q).1 - band.cut).abs() <= ON_LAP;
+                    let corner = outline
+                        .iter()
+                        .filter_map(|g| match *g {
+                            Seg2::Line { a, b } if on_line(a) && on_line(b) => Some(if past(a) > past(b) { a } else { b }),
+                            _ => None,
+                        })
+                        .filter(|q| past(*q) > ON_LAP)
+                        .max_by(|u, v| past(*u).total_cmp(&past(*v)))?;
+                    // Square to the edge, as the leg runs: where the corner lies under the edge.
+                    let under = |q: Vec2| {
+                        cad_geom::plate_layout::lines_meet(q, along.perp(), p, along).filter(|f| p.dist(*f) + f.dist(other) <= p.dist(other) + ON_LAP)
+                    };
+                    let foot = under(corner)?;
+                    let drop = corner.dist(foot);
+                    if !(drop > ON_LAP && leg > drop + 1e-9) {
+                        return None;
+                    }
+                    // Beside a leaning neighbour the set-back line slants: the hem stops where
+                    // the line is farthest in over the leg's depth, at the corner or at the
+                    // leg's own edge.
+                    let deep =
+                        cad_geom::plate_layout::lines_meet(p + (corner - foot) * (leg / drop), along, band.inner(0.0), band.way).and_then(under);
+                    Some(p.dist(foot).max(deep.map_or(0.0, |f| p.dist(f))))
+                })
+                .filter(|s| s.is_finite())
+                .fold(0.0, f64::max)
+        };
+        [back(a, b), back(b, a)]
+    }
+
+    /// Whether a hem with a leg `leg` deep on `edge`, folded `toward` the material or away, set
+    /// back `beside` at its ends (see [`SurfaceSheet::hem_setbacks_beside_walls`]), would lie in
+    /// a hem already on the next edge round a corner of the panel: one of the two is on the
+    /// taller wall's top and stops short of the corner to clear a shorter wall, the other is on
+    /// the wall's end over the step, and its leg reaches past where the first one starts. Hems
+    /// that both run to the corner close it between them (see [`close_corners_on`]); these
+    /// two don't meet there.
+    fn hem_lies_in_a_set_back_hem(&self, edge: &FreeEdge, leg: f64, toward: bool, beside: [f64; 2]) -> bool {
+        let Ok((a, b, _)) = straight(edge) else { return false };
+        self.sheet.joints.iter().any(|j| {
+            let JointKind::Bend(bend) = &j.kind else { return false };
+            if !(j.a.panel == edge.panel
+                && bend.datum == Datum::Tangent
+                && bend.angle >= std::f64::consts::PI - 1e-9
+                && bend.toward_material == toward)
+            {
+                return false;
+            }
+            let ends = [j.a.origin, j.a.origin + j.a.dir * bend.length];
+            // The other hem's leg, in its own chart below its bend's line.
+            let other_leg = self.sheet.panels.get(j.b.panel).map_or(0.0, |x| x.region.outer.segs.iter().map(|g| -g.start().y).fold(0.0, f64::max));
+            [(a, beside[0]), (b, beside[1])].into_iter().any(|(p, back)| {
+                // This hem stops short of the corner the other one runs to.
+                if back > ON_LAP && other_leg > back + 1e-9 && ends.iter().any(|e| e.dist(p) <= ON_LAP) {
+                    return true;
+                }
+                // The other one stops short, by its own set-back, of the corner this one runs to.
+                [(ends[0], ends[1]), (ends[1], ends[0])].into_iter().any(|(near, end)| {
+                    let gap = near.dist(p);
+                    let whole = FreeEdge { a: p, b: end, ..*edge };
+                    gap > ON_LAP
+                        && leg > gap + 1e-9
+                        && (p.dist(end) - gap - bend.length).abs() <= ON_LAP
+                        && (self.hem_setbacks_beside_walls(&whole, other_leg, toward)[0] - gap).abs() <= ON_LAP
+                })
+            })
+        })
+    }
+
     /// [`SurfaceSheet::add_hem`] on an edge already found.
     pub fn add_hem_on(&mut self, edge: FreeEdge, corners: [bool; 2], length: f64, gap: f64, flip: bool) -> Result<usize> {
         let (a, b, d) = straight(&edge)?;
@@ -4250,6 +4366,20 @@ impl SurfaceSheet {
         if !(len > 1e-9) {
             return err(format!(
                 "this edge, {:.3} mm long, lies within the bends at its ends: a hem stops where a bend starts and can't follow it",
+                a.dist(b)
+            ));
+        }
+        let beside = self.hem_setbacks_beside_walls(&edge, leg, toward);
+        if self.hem_lies_in_a_set_back_hem(&edge, leg, toward, beside) {
+            return err(
+                "not supported yet: a hem on a taller wall's top that stops short of the corner to clear the shorter wall beside it can't meet a hem on the wall's end there; fold one of the two the other way",
+            );
+        }
+        let inset = (inset.0 + beside[0], inset.1 + beside[1]);
+        let len = len - beside[0] - beside[1];
+        if !(len > 1e-9) {
+            return err(format!(
+                "this edge, {:.3} mm long, lies over the shorter walls beside its ends: a hem this deep would run into them",
                 a.dist(b)
             ));
         }
