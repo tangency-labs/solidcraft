@@ -8906,6 +8906,74 @@ fn carried_face_indices(
     Ok(Ok(out))
 }
 
+/// What stands up on a carried face (the kernel's [`solidcore::blend::carried_face::Raised`]):
+/// the edges of its feet by index, their outlines, and the bores that run down through it past the
+/// face, in the frame of the face's slab ([`CarriedFace::origin`], `along`, `across`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Raised {
+    /// The edges of its feet on the face.
+    pub rims: Vec<usize>,
+    /// Its feet's outlines there.
+    pub feet: Vec<solidcore_record::Region2>,
+    /// The bores' outlines there.
+    pub bores: Vec<solidcore_record::Region2>,
+}
+
+/// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
+/// but not what the edge `picked` runs round: the faces and edges indexed by `order`.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the faces or the edges; the kernel's refusals; those of
+/// [`Body::copy_with_order`].
+pub fn raised_ordered(
+    body: &Body,
+    order: &crate::Order,
+    c: &CarriedFace,
+    picked: usize,
+) -> Result<Raised> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("raised", &copy, |k, b| {
+        let (Some(&face), Some(&e)) = (mapped.faces.get(c.face), mapped.edges.get(picked)) else {
+            return Ok(Err(Error::Argument));
+        };
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let carried = solidcore::blend::carried_face::CarriedFace {
+            face,
+            origin: v(c.origin),
+            along: v(c.along),
+            across: v(c.across),
+            outline: c.outline,
+            length: c.length,
+            ends: c.ends,
+            depth: c.depth,
+            reach: c.reach,
+            other_side: c.other_side,
+            other: None,
+            other_turns: None,
+        };
+        let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
+        Ok(raised
+            .rims
+            .iter()
+            .map(|r| mapped.edges.iter().position(|g| g == r))
+            .collect::<Option<Vec<_>>>()
+            .map(|rims| Raised {
+                rims,
+                feet: raised
+                    .feet
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+                bores: raised
+                    .bores
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+            })
+            .ok_or(Error::Exception))
+    })?
+}
+
 /// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
 /// that face on (the kernel's [`solidcore::blend::carried_face::CarriedLoop`], its faces by
 /// index): the slab is `outline` in the frame (`origin`, `x`, `y`) extruded from `depth[0]` to
