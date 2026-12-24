@@ -2391,7 +2391,35 @@ fn classify_face_interval_on<O: ClassObject>(
     }
 
     // 5. check for endPoint-based classification conflicts
-    if did_min && did_max && min.inside != max.inside {
+    let conflict = did_min && did_max && min.inside != max.inside;
+    // Not upstream (#37415): a point inside the interval says which end is right, where the
+    // operation is done again without that if its result does not stand
+    // ([`crate::kernel::AddedCrossings::further`])
+    let at_inside = if conflict && k.contact_readings().adds_further() {
+        inside_at_interior(k, access, ctx, &ivl.interval)?
+    } else {
+        None
+    };
+    if let Some(inside) = at_inside {
+        let start_dev = ivl.start.deviation();
+        let end_dev = ivl.end.deviation();
+        let by_ends = if min.possible_problem != max.possible_problem {
+            if min.possible_problem {
+                max.inside
+            } else {
+                min.inside
+            }
+        } else if start_dev > end_dev + 1.0E-10 {
+            max.inside
+        } else {
+            start_dev < end_dev - 1.0E-10 && min.inside
+        };
+        if inside != by_ends {
+            k.contact_readings().crossings().note_further();
+        }
+        min.inside = inside;
+        max.inside = inside;
+    } else if conflict {
         // Fix 1: use lone classification not marked as problematic
         if min.possible_problem && !max.possible_problem {
             min.inside = max.inside;
@@ -2493,6 +2521,59 @@ fn classify_face_interval_on<O: ClassObject>(
     }
 
     Ok(())
+}
+
+/// Whether a point inside `interval` of the context's curve lies in its face (not upstream,
+/// #37415): `None` where it is on the face's boundary, or where that cannot be told.
+///
+/// # Errors
+///
+/// An unported or cancelled evaluation or classification; any other failure tells nothing.
+fn inside_at_interior<O: ClassObject>(
+    k: &Kernel,
+    access: &mut impl FaceQueries<O>,
+    ctx: &FaceIntervalContext<O>,
+    interval: &Extent1d,
+) -> Result<Option<bool>> {
+    let param = interval.evaluate(0.4567);
+    let mut sample = PointClassification::new(ctx.src_zone_tol_3d);
+    let uv_curve = context_uv_curve1(access.geometry(), ctx)?.filter(|_| ctx.uv_space_okay);
+    let uv = match uv_curve {
+        Some(curve) => ignored(curve.evaluate_point(k, param))?,
+        None => None,
+    };
+    let known = if let Some(uv) = uv {
+        let uv = Point2::new(uv.x, uv.y);
+        ignored(access.point_classify(
+            k,
+            ctx.face,
+            uv,
+            ctx.src_zone_tol_3d,
+            false,
+            true,
+            &mut sample,
+        ))?
+        .is_some()
+    } else {
+        let point = ignored(context_curve(access.geometry(), ctx)?.evaluate_point(k, param))?;
+        match point {
+            Some(point) => ignored(access.point_3d_classify(
+                k,
+                ctx.face,
+                point,
+                ctx.src_zone_tol_3d,
+                false,
+                &mut sample,
+            ))?
+            .is_some(),
+            None => false,
+        }
+    };
+    Ok(match sample.point_class() {
+        PointClassType::Face if known => Some(true),
+        PointClassType::Unknown if known => Some(false),
+        _ => None,
+    })
 }
 
 // ---- partial coincidence ---------------------------------------------------------------
