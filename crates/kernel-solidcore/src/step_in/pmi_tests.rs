@@ -392,6 +392,16 @@ fn a_zone_reads_as_the_zone_its_form_stands_for() {
         assert_eq!(read.not_read, Vec::<String>::new(), "{form}");
         assert_eq!(read.pmi.tolerances[2].zone, zone, "{form}");
     }
+    // A name longer than any STEP has is not looked through: many tolerances can share it (Codex on
+    // #38945). So what it says further on is not known, and it is listed by its start.
+    for end in ["", " non-equidistant"] {
+        let form = format!("between two {}{end}", "x".repeat(1_000));
+        let read = edited(&[(ZONE_FORM, &format!("#239=TOLERANCE_ZONE_FORM('{form}');"))]);
+        assert_eq!(tolerance_names(&read), ["F1", "F2", "F4"]);
+        let start: String = form.chars().take(60).collect();
+        let [listed] = read.not_read.as_slice() else { panic!("one line: {:?}", read.not_read) };
+        assert!(listed.ends_with(&format!("the zone form `{start}`")), "{listed}");
+    }
 }
 
 /// #38934: Ⓜ and Ⓛ still read, in a list or alone as the CAx-IF practice's examples have them.

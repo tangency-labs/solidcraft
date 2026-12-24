@@ -484,7 +484,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
 /// What the file's other records say of a tolerance.
 #[derive(Default)]
 struct About<'a> {
-    /// The names of its zones' forms.
+    /// The names of its zones' forms, each cut by [`form_start`].
     forms: BTreeSet<&'a str>,
     /// What of it SolidCraft has no place for, in plain words.
     lost: BTreeSet<&'static str>,
@@ -521,7 +521,7 @@ fn about_tolerances(ex: &Exchange) -> BTreeMap<u64, About<'_>> {
     }
     for (zone, own, directed) in zones {
         let form = own.get(1).and_then(Param::as_ref_id).and_then(|f| ex.get(f)).and_then(|f| f.params().first()).and_then(Param::as_str);
-        let form = form.unwrap_or("missing");
+        let form = form_start(form.unwrap_or("missing"));
         for tolerance in own.first().and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
             let about = about.entry(tolerance).or_default();
             about.forms.insert(form);
@@ -544,6 +544,15 @@ fn zone_definition(entity: &str) -> Option<&'static str> {
     }
 }
 
+/// The longest name of a zone form that is read, in bytes: about twice the longest one STEP has.
+const FORM_LEN: usize = 100;
+
+/// The start of a zone form's name, enough to tell a name that is too long. Many tolerances can share
+/// one form, so none of them looks through a name of megabytes.
+fn form_start(form: &str) -> &str {
+    form.char_indices().nth(FORM_LEN + 1).and_then(|(end, _)| form.get(..end)).unwrap_or(form)
+}
+
 /// The zone a `TOLERANCE_ZONE_FORM` of this name stands for: a diameter, a sphere's diameter, or
 /// the space of one width between two of a kind, which a frame gives no sign for. None for the rest.
 fn zone_of(form: &str) -> Option<PmiZone> {
@@ -551,7 +560,7 @@ fn zone_of(form: &str) -> Option<PmiZone> {
         "cylindrical or circular" | "within a cylinder" | "within a circle" => Some(PmiZone::Diameter),
         "spherical" | "within a sphere" => Some(PmiZone::SphericalDiameter),
         "" | "unknown" => Some(PmiZone::Width),
-        _ if form.starts_with("between two ") && !form.contains("non-equidistant") => Some(PmiZone::Width),
+        _ if form.len() <= FORM_LEN && form.starts_with("between two ") && !form.contains("non-equidistant") => Some(PmiZone::Width),
         _ => None,
     }
 }
