@@ -8428,6 +8428,33 @@ fn a_ball_joined_of_two_parts_comes_back_from_its_step_file() {
     }
 }
 
+/// #38714: a ball of radius 6 less a wedge of 150 degrees, joined to the same ball less a wedge of
+/// 90 degrees elsewhere. The wedges do not overlap, so the join is the whole ball, 4/3 pi 6^3 =
+/// 288 pi. It came out as a body without a volume, with no message: it is the ball or refused.
+#[test]
+fn a_join_of_two_ball_pieces_is_the_whole_ball_or_refused() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_pieces_joined_without_a_volume.json")).unwrap();
+    let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
+    let mut s = crate::session();
+    for c in pieces {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let ball = 288.0 * std::f64::consts::PI;
+    for (name, part) in [("A", 210.0 / 360.0), ("B", 0.75)] {
+        assert!((volume(&s, name) - ball * part).abs() < 1e-6 * ball, "{name}");
+    }
+    assert_eq!(join["command"], "solid.combine");
+    let made = s.execute("solid.combine", &join["params"]);
+    if made.is_err() || s.model.results.iter().any(|r| r.error.is_some()) {
+        return;
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let volume = solidcraft_kernel::measure(&state.bodies[0].body).map(|m| m.volume);
+    assert!(volume.as_ref().is_ok_and(|v| (v - ball).abs() < 1e-6 * ball), "{volume:?}");
+}
+
 /// Two balls of radius 6 with one centre, the first turned about z, y and z, a quarter cut out of
 /// each along z from the two angles given. The quarters do not overlap, so the join is the whole
 /// ball, 288 pi. solidcore#3780: with the seam put in by the union stored as a curve of its own,
