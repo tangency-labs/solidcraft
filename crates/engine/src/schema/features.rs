@@ -2484,7 +2484,7 @@ pub struct DraftParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "FaceRefs")]
     pub faces: Option<FaceRefs>,
-    /// The draft angle.
+    /// The draft angle. Added to the wall's own slope.
     pub angle: AngleExpr,
     /// The neutral plane: the faces keep their size where they cross it.
     #[serde(default, deserialize_with = "neutral_plane")]

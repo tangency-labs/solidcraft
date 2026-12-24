@@ -514,6 +514,10 @@ takes **Constant radius** and **Exact** fit. Its **Setback** is how far along ea
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
 
+Draft leans the faces you pick by an angle to the direction of pull, about the line where each one
+crosses the neutral plane. The angle is added to the wall's own slope: a wall that already leans 5°,
+drafted 2° more, ends at 7°. To end at a known slope, give the difference.
+
 Parting Draft drafts every wall of a body away from a parting plane, on both sides, without the
 need to pick faces. It is meant for a pattern or a casting that splits at a parting line. Walls
 are the faces that run along the direction of pull, which is square to the parting plane: flat
