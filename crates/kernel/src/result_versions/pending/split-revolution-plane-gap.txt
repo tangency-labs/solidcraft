@@ -1,1 +1,0 @@
-split: bound revolution tangent faces against planes using their restricted exact rational net
