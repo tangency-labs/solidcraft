@@ -7,12 +7,16 @@
 //! away (or added), though part of it was none. A separate piece of the body the face moves partly
 //! over, or along, can come out as a hollow too (#38490). [`trimmed`] finds that, and makes the
 //! body with a boolean of the swept space instead, which every other face of the body trims.
+//!
+//! A piece the face comes nowhere near can be lost as well, where it touches the moved one: the
+//! kernel can take it for lying inside that one, and the body comes out without it or with a
+//! hollow in its place (#39274). [`loses_a_piece`] finds that.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::affine::directions_parallel;
 use cad_geom::axis_geom::is_square_to;
-use solidcore_record::brep::Curve;
+use solidcore_record::brep::{Curve, Shell};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
@@ -57,11 +61,12 @@ fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
 
 /// The body that `moved` should be, `None` where `moved` is right as it is: [`trimmed`] for flat
 /// faces that are not turned (`along`, how far they moved along their outward normals), and where
-/// that cannot tell, or for a turned one, `moved` as long as no face of it runs through another.
+/// that cannot tell, or for a turned one, `moved` as long as no face of it runs through another and
+/// it has every piece of `body`.
 ///
 /// # Errors
-/// A face ran through another face of `body` and the space it swept cannot be trimmed, or a
-/// stop.
+/// A face ran through another face of `body`, or a piece of `body` is lost in `moved`
+/// ([`loses_a_piece`]), and the space the face swept cannot be trimmed, or a stop.
 pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>, moved: &Body) -> Result<Option<Body>> {
     let Some(flat) = faces.iter().map(|&f| Some((f, body.planar_face(f)?))).collect::<Option<Vec<(usize, Plane)>>>() else { return Ok(None) };
     // A move of a body of separate pieces or with a hollow can lose the face it moves (#38145): where
@@ -72,9 +77,11 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
     let (before, after) = (body.face_boxes(), moved.face_boxes());
     let swept: Vec<Option<Aabb3>> =
         flat.iter().map(|(f, plane)| swept_box(*f, before.as_deref()?, after.as_deref()?, moved, ways(*f, plane))).collect();
+    let space = swept.iter().copied().collect::<Option<Vec<Aabb3>>>().map(|all| all.iter().fold(Aabb3::EMPTY, |space, one| space.union(one)));
+    let lost = several && loses_a_piece(body, faces, space.as_ref(), moved)?;
     let mut met: Vec<BTreeSet<usize>> =
         faces.iter().zip(&swept).map(|(&f, swept)| met_by(body, f, faces, before.as_deref(), swept.as_ref())).collect();
-    if met.iter().all(BTreeSet::is_empty) {
+    if !lost && met.iter().all(BTreeSet::is_empty) {
         return Ok(None);
     }
     // A face that comes to lie on the plane of one that faces the other way may close a gap to it.
@@ -83,7 +90,7 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
             leave_out_touched(body, *f, moved, ways(*f, plane), met);
         }
     }
-    if met.iter().all(BTreeSet::is_empty) {
+    if !lost && met.iter().all(BTreeSet::is_empty) {
         return Ok(None);
     }
     if let Some(along) = along {
@@ -92,6 +99,9 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
             Swept::Trimmed(body) => return Ok(Some(*body)),
             Swept::Untold => {}
         }
+    }
+    if lost {
+        return Err(KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; try another distance or angle")));
     }
     // A hollow the face passed whole is left standing in the space it emptied as a loose lump.
     let mut through = moved.material_region_count() > body.material_region_count();
@@ -136,7 +146,8 @@ enum Swept {
     Right,
     /// It is not: this is.
     Trimmed(Box<Body>),
-    /// The space the face swept is not the face's own shape carried along, or a step failed.
+    /// The space the face swept is not the face's own shape carried along, a step failed, or the
+    /// boolean lost a piece of the body.
     Untold,
 }
 
@@ -212,8 +223,80 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Op
         return Err(KernelError::Invalid(format!("{op}: the face would cut the body into separate pieces; try a smaller distance")));
     }
     let faces: Vec<usize> = flat.iter().map(|(face, _)| *face).collect();
+    if body.shell_count() > 1 {
+        let boxes: Option<Vec<Vec<Aabb3>>> = spaces.iter().map(|(_, _, swept)| swept.face_boxes()).collect();
+        let space = boxes.map(|all| all.iter().flatten().fold(Aabb3::EMPTY, |space, one| space.union(one)));
+        if loses_a_piece(body, &faces, space.as_ref(), &made)? {
+            return Ok(Swept::Untold);
+        }
+    }
     let history = made.history().cloned();
     Ok(Swept::Trimmed(Box::new(crate::offset_backend::moved_faces(made, history, body, &faces))))
+}
+
+/// Whether a piece of `body` (a region of material, with the hollows in it) is lost in `result`,
+/// `body` with its faces `faces` moved through `space`, the box round what they swept (`None` where
+/// it has none): no face of a piece that holds no moved face is left, though the piece reaches out
+/// of `space` and so was not moved over whole, or the faces left of a piece are inside out, which
+/// makes it a hollow. The moved faces themselves are not asked. A piece that cannot be told, and a
+/// `result` without a history, counts as kept.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn loses_a_piece(body: &Body, faces: &[usize], space: Option<&Aabb3>, result: &Body) -> Result<bool> {
+    let Some(history) = result.history() else { return Ok(false) };
+    // for each face of `body` left in `result`, one that is a piece of it
+    let mut now: BTreeMap<usize, usize> = BTreeMap::new();
+    for (g, face) in history.faces.iter().enumerate() {
+        for origin in &face.origins {
+            if let FaceOrigin::Face { operand: 0, face } = origin {
+                now.entry(*face).or_insert(g);
+            }
+        }
+    }
+    let record = body.record();
+    for region in record.material_regions() {
+        // a region's first shell is its outer one
+        let outer = record.regions.get(region).and_then(|r| r.shells.first()).and_then(|&s| record.shells.get(s as usize));
+        let Some(Shell::Faces { faces: skin, .. }) = outer else { continue };
+        let skin: Vec<usize> = skin.iter().map(|f| f.face as usize).collect();
+        if !skin.iter().any(|f| now.contains_key(f)) {
+            if !skin.iter().any(|f| faces.contains(f)) && reaches_out_of(body, &skin, space) {
+                return Ok(true);
+            }
+            continue;
+        }
+        for &f in skin.iter().filter(|f| !faces.contains(f)) {
+            let Some(&g) = now.get(&f) else { continue };
+            match inside_out(body, f, result, g)? {
+                Some(true) => return Ok(true),
+                Some(false) => break,
+                None => {}
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a face of `skin` reaches out of `space`. Not where either has no box.
+fn reaches_out_of(body: &Body, skin: &[usize], space: Option<&Aabb3>) -> bool {
+    let (Some(space), Some(boxes)) = (space, body.face_boxes()) else { return false };
+    let space = space.inflated(body.tolerance());
+    skin.iter().filter_map(|&f| boxes.get(f)).any(|b| !(space.contains(b.min) && space.contains(b.max)))
+}
+
+/// Whether face `g` of `result`, a piece of face `f` of `body` that did not move, faces the other
+/// way than `f`. `None` where a point inside `f` is not on `g`, or a normal there cannot be told.
+///
+/// # Errors
+/// A stop.
+fn inside_out(body: &Body, f: usize, result: &Body, g: usize) -> Result<Option<bool>> {
+    let Some(p) = unless_stopped(body.point_inside_face(f))? else { return Ok(None) };
+    let was = unless_stopped(body.face_normal_at(f, p))?.flatten();
+    let now = unless_stopped(result.face_normal_at(g, p))?.flatten();
+    let (Some(was), Some(now)) = (was, now) else { return Ok(None) };
+    let Some(turned) = Plane::from_normal(p, was).map(|plane| plane.flipped(false)) else { return Ok(None) };
+    Ok(Some(turned.matches_oriented_face(p, now, 0.0, body.tolerance())))
 }
 
 /// Whether `made` has less surface than `moved`, a body of its volume: `moved` has two faces lying on
