@@ -106,3 +106,31 @@ fn a_join_behind_a_hairline_step_saved_by_0_69_0_says_it_came_out_differently() 
     let (_, volume) = part(&opened);
     assert!((volume - rounded(24.0)).abs() < 1e-3, "{volume}");
 }
+
+/// `cylinder-groove-0.71.0.sc` was saved by SolidCraft 0.71.0 from a 40 x 30 x 10 block and a
+/// cylinder of radius 5 along its top, cut 0.000015 mm deep into it (#21194). 0.71.0 read the
+/// cylinder's lowest strip and the top as one face and gave the block back whole. The groove, a
+/// circular segment 0.0245 mm wide, now parts the top in two. Opened now, the saved block is shown
+/// first, the rebuild says it came out differently and keeps it, and Undo shows the grooved one.
+#[test]
+fn a_cylinder_groove_lost_by_0_71_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cylinder-groove-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let part = |s: &Session| {
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        (bodies[0].body.face_count(), solidcraft_kernel::measure(&bodies[0].body).unwrap().volume)
+    };
+    let (faces, volume) = part(&opened);
+    assert_eq!(faces, 6, "shown as 0.71.0 saved it");
+    assert!((volume - 12_000.0).abs() < 1e-6, "{volume}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    assert_eq!(part(&opened).0, 6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let (faces, volume) = part(&opened);
+    // The block's sides and bottom, the top's two halves and the groove's floor.
+    assert_eq!(faces, 8);
+    assert!((volume - 12_000.0).abs() < 1e-3, "{volume}");
+}
