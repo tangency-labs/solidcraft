@@ -328,14 +328,107 @@ fn lies_on(g: &Group, s: &Surface, mesh: &Mesh) -> bool {
             || ((g.kind == Some(s.kind()) || worst_distance(&g.tris, mesh, s, mesh.exact()) <= mesh.exact()) && faces_along_coarse(&g.tris, mesh, s)))
 }
 
-/// For each candidate, the groups lying on it.
+/// For each candidate, the groups lying on it: a flat face only where it is a chord of it (`Chords`).
 fn holdings(mesh: &Mesh, groups: &[Group], candidates: &[Surface], watch: &Watch) -> Vec<Vec<usize>> {
+    let chords = Chords::of(mesh, groups);
     par_map(candidates.len(), |c| {
         if watch.cancelled() {
             return Vec::new();
         }
-        (0..groups.len()).filter(|&g| lies_on(&groups[g], &candidates[c], mesh)).collect()
+        let s = &candidates[c];
+        (0..groups.len()).filter(|&g| lies_on(&groups[g], s, mesh) && !chords.too_coarse(&groups[g], s, mesh)).collect()
     })
+}
+
+/// A flat face is no facet of a curved surface when it turns over WIDER times as far round it as any facet of the
+/// part's own cylinders and cones does round its own, and stands over HIGHER times as far off it. A mesher steps round
+/// by one angle, or keeps one chord height, for the whole part: the same angle gives the same turn at any radius, the
+/// same height a smaller turn at a larger one. HIGHER leaves room for rounding to whole steps on a small hole.
+const WIDER: f64 = 1.25;
+const HIGHER: f64 = 2.0;
+
+/// How coarsely the part's round faces are meshed: the most a facet turns round a cylinder or cone it is on (radians),
+/// and the furthest one stands off it. The six flats of a nut have their corners on a cylinder too, about the axis of
+/// its bore, but turn 60 degrees each where the bore's facets turn a few.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Chords {
+    turn: f64,
+    height: f64,
+}
+
+impl Chords {
+    /// Of the cylinders and cones among `groups` that hold their own facets exactly, each of more than one flat's.
+    pub(crate) fn of(mesh: &Mesh, groups: &[Group]) -> Chords {
+        let mut most = Chords::default();
+        for g in groups {
+            let Some(s) = g.fit.map(|f| f.surface) else { continue };
+            if matches!(s, Surface::Cylinder { .. } | Surface::Cone { .. }) && g.max_deviation <= mesh.exact() && g.tris.len() > 2 {
+                let own = Chords::on(&g.tris, mesh, &s);
+                most = Chords { turn: most.turn.max(own.turn), height: most.height.max(own.height) };
+            }
+        }
+        most
+    }
+
+    /// Of `tris` on `s`.
+    fn on(tris: &[usize], mesh: &Mesh, s: &Surface) -> Chords {
+        let mut most = Chords::default();
+        for &t in tris.iter().filter(|&&t| !mesh.degenerate[t]) {
+            let p = [0, 1, 2].map(|k| mesh.corner(t, k));
+            for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
+                most.turn = most.turn.max(dot(s.normal(a), s.normal(b)).clamp(-1.0, 1.0).det_acos());
+                most.height = most.height.max(s.distance(scale(add(a, b), 0.5)).abs());
+            }
+        }
+        most
+    }
+
+    /// Of the circles of the mesh round the axis of `s` that are not on `s`: the finest of them, for a part whose round
+    /// faces are not found yet (a shaft and the round at its end can be one patch until it is split).
+    fn round_axis_of(s: &Surface, mesh: &Mesh) -> Chords {
+        let (axis, at) = match *s {
+            Surface::Cylinder { axis, point, .. } => (axis, point),
+            Surface::Cone { axis, apex, .. } => (axis, apex),
+            _ => return Chords::default(),
+        };
+        let tol = mesh.exact();
+        // a point's height along the axis, and the way out to it
+        let place = |p: V3| {
+            let d = sub(p, at);
+            let h = dot(d, axis);
+            (h, sub(d, scale(axis, h)))
+        };
+        let mut steps: Vec<Chords> = Vec::new();
+        for t in (0..mesh.count).filter(|&t| !mesh.degenerate[t]) {
+            for k in 0..3 {
+                let (p, q) = (mesh.corner(t, k), mesh.corner(t, (k + 1) % 3));
+                let ((h, u), (i, v)) = (place(p), place(q));
+                let (r, w) = (norm(u), norm(v));
+                if (h - i).abs() > tol || (r - w).abs() > tol || r <= tol || s.distance(p).abs() <= tol {
+                    continue;
+                }
+                let turn = (dot(u, v) / (r * w)).clamp(-1.0, 1.0).det_acos();
+                if turn > 0.0 {
+                    steps.push(Chords { turn, height: r * (1.0 - (0.5 * turn).det_cos()) });
+                }
+            }
+        }
+        let finest = steps.iter().map(|c| c.turn).fold(f64::INFINITY, f64::min);
+        let alike = steps.iter().filter(|c| c.turn <= WIDER * finest);
+        alike.fold(Chords::default(), |most, c| Chords { turn: finest, height: most.height.max(c.height) })
+    }
+
+    /// Whether the flat face `g` is no facet of the cylinder or cone `s`: coarser both ways than the part's round faces
+    /// are (WIDER, HIGHER), or than the circles round its axis where none is found yet. Never where there is nothing to
+    /// tell by.
+    pub(crate) fn too_coarse(&self, g: &Group, s: &Surface, mesh: &Mesh) -> bool {
+        if g.kind != Some(Kind::Plane) || !matches!(s, Surface::Cylinder { .. } | Surface::Cone { .. }) {
+            return false;
+        }
+        let part = if self.turn > 0.0 { *self } else { Chords::round_axis_of(s, mesh) };
+        let own = Chords::on(&g.tris, mesh, s);
+        part.turn > 0.0 && own.turn > WIDER * part.turn && own.height > (HIGHER * part.height).max(mesh.exact())
+    }
 }
 
 /// The supergroups of a painted part (after join_neighbours: what is left are groups apart on one surface).
