@@ -410,8 +410,7 @@ impl Body {
         // joined here, so an offset gives the same faces with or without the names.
         let protected = self.regularization_protected || input.regularization_protected;
         let kept = Body { regularization_protected: true, ..self.clone() };
-        kept.map_planar_sources(&[input], None, None, &[], false, landed)
-            .map_or(self, |named| Body { regularization_protected: protected, ..named })
+        kept.map_planar_sources(&[input], None, None, &[], false, landed).map_or(self, |named| Body { regularization_protected: protected, ..named })
     }
 
     /// `landed`: planes that name no face of the result, whatever support lies on them.

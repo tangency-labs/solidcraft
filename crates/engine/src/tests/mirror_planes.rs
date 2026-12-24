@@ -1248,20 +1248,25 @@ fn a_sketch_on_the_source_keeps_its_cap_after_an_offset_face_on_the_merged_piece
     assert!((post.centroid.z - 3.5).abs() < 1e-6, "{:?}", post.centroid);
 }
 
-/// A round bar joined with its mirror image, one of its walls 0.01 mm or more thicker by an Offset
-/// Face made before the sketch on the source's end: as in the design of #19104, whose two bars
-/// cross at an angle.
+/// The design of #19104: a round bar joined with its mirror image, an Offset Face on a round wall,
+/// a sketch on the source's cap, and a cut and a new body from it. The bar's length changes after
+/// the sketch is drawn, so only the cap's own mark finds it, not the place it was in.
+///
+/// Where the two bars cross at an angle, the wall moved by 0.01 mm leaves two slivers of
+/// 0.0001 mm² level with the image's cap. They carry its mark, so they were joined to it, and where
+/// that failed every cap lost its mark and the sketch its face.
 #[test]
 fn a_sketch_on_a_round_cap_keeps_it_when_a_round_wall_is_offset() {
     // Two bars of radius 4 on one axis, and two of radius 2.5 crossing at the mirror plane. The
-    // pick is on the wall that moves, the cap at `cap` faces along `normal`.
+    // pick is on the wall that moves. The cap is at `cap`, facing along `normal`, and moves by
+    // `further` along it when the bar's length becomes `longer`.
     let level = json!({"plane": "XY", "offset": -1, "name": "S"});
     let slanted = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0.6, -0.8, 0], "y_dir": [0, 0, 1]}, "name": "S"});
     let up = json!({"sketch": "S", "distance": 3, "operation": "new", "body_name": "Block", "name": "Seed"});
     let both = json!({"sketch": "S", "distance": 6, "direction": "symmetric", "convention": "total_distance", "operation": "new", "body_name": "Block", "name": "Seed"});
-    for (sketch, centre, radius, seed, mirror, wall, by, cap, normal) in [
-        (level, [0.0, 0.0], 4.0, up, "XY", [4.0, 0.0, 1.5], 1.0, Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, 1.0)),
-        (slanted, [-6.0, 6.0], 2.5, both, "YZ", [3.6, 4.8, 8.5], 0.01, Vec3::new(-6.0, 3.0, 6.0), Vec3::new(-0.8, -0.6, 0.0)),
+    for (sketch, centre, radius, seed, mirror, wall, by, cap, normal, longer, further) in [
+        (level, [0.0, 0.0], 4.0, up, "XY", [4.0, 0.0, 1.5], 1.0, Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, 1.0), "4", 1.0),
+        (slanted, [-6.0, 6.0], 2.5, both, "YZ", [3.6, 4.8, 8.5], 0.01, Vec3::new(-6.0, 3.0, 6.0), Vec3::new(-0.8, -0.6, 0.0), "6.5", 0.25),
     ] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", sketch);
@@ -1272,15 +1277,24 @@ fn a_sketch_on_a_round_cap_keeps_it_when_a_round_wall_is_offset() {
         run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": [wall], "distance": by, "name": "Grow"}));
         run(&mut s, "timeline.suppress", json!({"feature": "Grow", "suppressed": true}));
         run(&mut s, "sketch.create", json!({"plane": {"face": [cap.x, cap.y, cap.z]}, "project_edges": false, "name": "OnCap"}));
-        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1, 1]}));
+        // 1 x 1 mm in the middle of the cap.
+        let corner = |out: f64| centre.map(|c| c + out);
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": corner(-0.5), "p1": corner(0.5)}));
         run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnCap", "distance": -0.4, "operation": "cut", "name": "Pocket"}));
         run(&mut s, "solid.extrude", json!({"sketch": "OnCap", "distance": 1, "operation": "new", "body_name": "Post"}));
+        run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"extent.distance": longer}}));
         run(&mut s, "timeline.suppress", json!({"feature": "Grow", "suppressed": false}));
-        // 1 x 1 x 1 mm out from the cap.
+        // 1 x 1 x 1 mm out from the cap where it is now.
         assert_builds(&s, "Post", 1.0);
-        let state = s.model.state();
-        let post = solidcraft_kernel::measure(&state.body("Post").unwrap().body).unwrap();
-        assert!(((post.centroid - cap).dot(normal) - 0.5).abs() < 1e-6, "{:?}", post.centroid);
+        let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+        let post = solidcraft_kernel::measure(&s.model.state().body("Post").unwrap().body).unwrap();
+        assert!(((post.centroid - cap).dot(normal) - further - 0.5).abs() < 1e-6, "{:?}", post.centroid);
+        // The pocket takes 1 x 1 x 0.4 mm.
+        let cut = block(&s);
+        run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+        let whole = block(&s);
+        assert!((whole - cut - 0.4).abs() < 1e-6, "{whole} less the pocket is {cut}");
     }
 }
 
