@@ -5484,6 +5484,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // edge read from either face) rebuild once.
         "recognize-start-face-rounding".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. })
+        && doc.features.iter().take_while(|g| g.id != f.id).any(|g| matches!(g.kind, FeatureKind::SheetCornerJoin { .. }))
+    {
+        // Saved flanges after a Corner Join kept the rule's gap from the wall beside, not the
+        // join's (#34234): they rebuild once.
+        "flange-keeps-corner-join-gap-34234".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetRecognize { face: None, .. }) {
         // Saved sheet-metal recognitions with no picked start face predating outer-outline and
         // hole-count start-face ranking (#35292) rebuild once, with the features after them.
