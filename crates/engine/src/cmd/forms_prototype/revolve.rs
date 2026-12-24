@@ -232,6 +232,29 @@ mod tests {
         assert!((volume - 2304.0 * PI).abs() < within(12.0), "{volume}");
     }
 
+    /// What Finish makes stays as the card chose it when the Form is turned again: a sphere's
+    /// closed cage set to make a surface still makes one with 24 around the axis, and with
+    /// regeneration after a sculpt.
+    #[test]
+    fn form_revolve_keeps_the_chosen_result_when_it_turns_the_profile_again() {
+        use crate::doc::forms::FormResult;
+        let mut s = Session::default();
+        let sketch = half_disc(&mut s);
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":"axis"})).unwrap();
+        assert_eq!(s.execute("form.prototype.finish_options", &json!({"result":"surface"})).unwrap()["result"], "surface");
+        let reply = s.execute("form.revolve", &json!({"around":24})).unwrap();
+        assert_eq!(reply["result"], "surface", "{reply}");
+        assert_eq!(open_form(&s).cage.points.len(), 24 * 11 + 2 * 25);
+        let p = s.forms_prototype.as_ref().unwrap().control_positions()[0] + Vec3::X;
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x,p.y,p.z]]})).unwrap();
+        s.execute("form.revolve", &json!({"around":16,"regenerate":true})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().result, Some(FormResult::Surface));
+        let feature = s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        let state = s.model.state();
+        let body = &state.bodies.iter().find(|b| b.feature == feature).unwrap().body;
+        assert!(body.is_surface(), "the closed cage makes the surface the card chose");
+    }
+
     #[test]
     fn form_revolve_turns_a_closed_profile_into_a_ring_and_a_part_of_one_with_closed_ends() {
         let mut s = Session::default();
@@ -736,6 +759,66 @@ mod tests {
         let bounds = |model: &crate::doc::Model| model.state().bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap();
         let (now, afresh) = (bounds(&s.model), bounds(&fresh));
         assert!(now.min.dist(afresh.min) < 1e-6 && now.max.dist(afresh.max) < 1e-6, "{now:?} {afresh:?}");
+    }
+
+    /// An edge of one placement of a component (`placed_edge`, as a Coil's axis is picked) is
+    /// placed once. The component Arm holds a 20 mm cube at its origin and stands 30 mm along X,
+    /// so the cube's upright edge at x = 20, y = 0 is at x = 50 in the design. The rectangle 10 mm
+    /// wide about the vertical of the XZ plane, which is down Z, and 20 mm along it, turned about
+    /// that edge, is the ring from 45 to 55 mm round it: x from -5 to 105 and y from -55 to 55.
+    /// The edge picked in the design and picked on the placement give the same ring. The Form
+    /// read the placed edge in a model already in its frame and placed it a second time, about
+    /// x = 80.
+    #[test]
+    fn form_revolve_about_an_edge_of_a_placement_reads_it_where_the_placement_puts_it() {
+        use crate::doc::construct::GeoRef;
+        let mut s = Session::default();
+        let made = s.execute("component.create", &json!({"name":"Arm","grounded":false})).unwrap();
+        let occurrence = made["occurrence"].as_u64().unwrap();
+        let edge = cube(&mut s);
+        let name = crate::doc::naming::edge_names(s.model.state().body("Support").unwrap())[edge].clone();
+        s.execute("component.activate", &json!({"component":0})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":occurrence,"translate":[30,0,0]})).unwrap();
+        let sketch = sketched(&mut s, "XZ", "Section", &[("sketch.rectangle.two_point", json!({"p0":[-5,0],"p1":[5,20]}))]);
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":{"edge":[50,0,10]},"segments":12})).unwrap();
+        let feature = s.execute("form.prototype.commit", &json!({"name":"Ring","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        let want = [[-5.0, -55.0, -20.0], [105.0, 55.0, 0.0]];
+        let ring = boxed(&mut s, "Support", false);
+        assert!(near(ring, want), "picked in the design: {ring:?}");
+        let placed = crate::doc::AxisRef::Model {
+            geo: GeoRef::PlacedEdge { body: "Support".into(), path: vec![occurrence], author_path: Vec::new(), at: Vec3::new(20.0, 0.0, 10.0), name },
+        };
+        let Some(crate::doc::FeatureKind::Form { definition, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) else { panic!("no Form") };
+        *definition.pipe.as_deref_mut().and_then(Pipe::axis_mut).unwrap() = placed;
+        s.refresh();
+        assert!(s.model.result(feature).unwrap().error.is_none(), "{:?}", s.model.result(feature));
+        let ring = boxed(&mut s, "Support", false);
+        assert!(near(ring, want), "picked on the placement: {ring:?}");
+        // Edit Form rebuilds the cage about the same edge: the one saved, built about the edge
+        // picked in the design.
+        let Some(crate::doc::FeatureKind::Form { definition, .. }) = s.doc.feature(feature).map(|f| &f.kind) else { panic!("no Form") };
+        let saved = definition.cage.points.clone();
+        s.execute("form.edit", &json!({"feature":feature})).unwrap();
+        let reopened = open_form(&s).cage.points;
+        assert_eq!(reopened.len(), saved.len());
+        assert!(reopened.iter().zip(&saved).all(|(a, b)| a.dist(*b) < 1e-6), "{:?} {:?}", reopened.first(), saved.first());
+        s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap();
+        let ring = boxed(&mut s, "Support", false);
+        assert!(near(ring, want), "finished again: {ring:?}");
+        // Moved 40 mm back, the placement puts the edge at x = 10, and the section from 5 to
+        // 15 mm beside it turns from x = -5 to 25. Placed twice over (x = 0), the edge would
+        // run through the section, and Check, Edit Form and Finish would refuse it.
+        s.execute("occurrence.move", &json!({"occurrence":occurrence,"translate":[-40,0,0]})).unwrap();
+        let want = [[-5.0, -15.0, -20.0], [25.0, 15.0, 0.0]];
+        let ring = boxed(&mut s, "Support", false);
+        assert!(near(ring, want), "placement moved: {ring:?}");
+        s.execute("form.edit", &json!({"feature":feature})).unwrap();
+        let checked: crate::schema::forms_prototype::ValidationReply =
+            serde_json::from_value(s.execute("form.prototype.validate", &json!({"tolerance":0.01})).unwrap()).unwrap();
+        assert_eq!(checked.conversion.status, crate::schema::forms_prototype::CheckStatus::Passed, "{:?}", checked.conversion.message);
+        s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap();
+        let ring = boxed(&mut s, "Support", false);
+        assert!(near(ring, want), "finished after the move: {ring:?}");
     }
 
     #[test]

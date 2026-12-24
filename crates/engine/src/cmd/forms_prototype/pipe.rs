@@ -46,22 +46,30 @@ pub(super) fn add_feature(s: &mut Session, p: &Value, mut kind: crate::doc::Feat
     }
     crate::cmd::features::add_feature_local(s, p, kind)
 }
-pub(super) fn state(s: &Session, component: u64, editing: Option<u64>) -> Result<(crate::doc::ModelState, crate::doc::Mat)> {
+/// The model the Form reads its source in, in the frame of its author `component`; that frame;
+/// and the same model before it was moved into the frame, where an edge of one placement is
+/// found (`SourceModel::unframed`).
+pub(super) fn state(
+    s: &Session,
+    component: u64,
+    editing: Option<u64>,
+) -> Result<(crate::doc::ModelState, crate::doc::Mat, std::sync::Arc<crate::doc::ModelState>)> {
     let frame = frame(s, component);
     crate::kernel::affine::inverse(&frame).map_err(|_| error("the pipe author frame is not invertible"))?;
     let before = editing.map_or_else(|| s.model.state(), |id| s.model.state_before(id));
     let state = pipe_source_state(&s.doc, &before, component, frame)?.into_owned();
-    Ok((state, frame))
+    Ok((state, frame, before))
 }
 pub(super) fn recompute(s: &Session, definition: &mut Definition, component: u64, editing: Option<u64>) -> Result<()> {
     let Some(pipe) = &definition.pipe else {
         return Ok(());
     };
-    let (state, frame) = state(s, component, editing)?;
+    let (state, frame, unframed) = state(s, component, editing)?;
     let inverse = crate::kernel::affine::inverse(&frame).map_err(|_| error("the pipe author frame is not invertible"))?;
     let mut local = pipe.as_ref().clone();
     local.transform_picks(&inverse);
-    definition.cage = local.recompute(&definition.cage, &SourceModel::new(&s.doc, component, &state))?;
+    let model = SourceModel::new(&s.doc, component, &state, &unframed);
+    definition.cage = local.recompute(&definition.cage, &model)?;
     Ok(())
 }
 /// The words of a command that makes a Form from sketch curves or CAD edges.
@@ -85,11 +93,13 @@ pub(super) struct Authoring {
     pub state: crate::doc::ModelState,
     pub frame: crate::doc::Mat,
     pub old_source: Option<PipeSource>,
+    /// `state` before it was moved into the frame.
+    pub unframed: std::sync::Arc<crate::doc::ModelState>,
 }
 impl Authoring {
     /// The model the Form reads its source in.
     pub fn model<'a>(&'a self, s: &'a Session) -> SourceModel<'a> {
-        SourceModel::new(&s.doc, self.component, &self.state)
+        SourceModel::new(&s.doc, self.component, &self.state, &self.unframed)
     }
     /// The source state and the open Form's source, as [`pick_source`] reads a source.
     pub fn source(&self) -> (&crate::doc::ModelState, Option<&PipeSource>) {
@@ -111,13 +121,13 @@ pub(super) fn authoring(s: &Session, wording: &Wording) -> Result<Authoring> {
     }
     let component = current.map_or(s.active_component, |f| f.authoring_component);
     let editing = current.and_then(|f| f.editing_feature);
-    let (state, frame) = state(s, component, editing)?;
+    let (state, frame, unframed) = state(s, component, editing)?;
     let inverse = crate::kernel::affine::inverse(&frame).map_err(|_| error("the pipe author frame is not invertible"))?;
     let mut old_source = current.and_then(|f| f.pipe.as_deref()).map(|p| p.source.clone());
     if let Some(source) = &mut old_source {
         source.transform_picks(&inverse);
     }
-    Ok(Authoring { component, state, frame, old_source })
+    Ok(Authoring { component, state, frame, old_source, unframed })
 }
 /// The sketch curves or body edges a request names in `state`, or `old_source`, what the open
 /// Form has in their place, when it names none. Curves or edges without their sketch or body
@@ -175,7 +185,8 @@ pub(super) fn pick_source(
     }
 }
 /// Opens the generated cage as the editable Form. A Form that already follows a source keeps
-/// its placement. `size` is the nominal dimension its primitive parameters record.
+/// its placement and what Finish makes; any other starts with no choice of that. `size` is the
+/// nominal dimension its primitive parameters record.
 pub(super) fn install(
     s: &mut Session,
     frame: &crate::doc::Mat,
@@ -184,11 +195,10 @@ pub(super) fn install(
     size: f64,
 ) -> Result<Value> {
     pipe.transform_picks(frame);
-    let current = s.forms_prototype.as_ref();
-    let placement = if current.is_some_and(|f| f.pipe.is_some()) {
-        current.map(|f| f.placement.clone()).ok_or_else(|| error("the pipe edit session ended"))?
-    } else {
-        Placement::from_matrix(frame)?
+    let following = s.forms_prototype.as_ref().filter(|f| f.pipe.is_some());
+    let (placement, result) = match following {
+        Some(form) => (form.placement.clone(), form.result),
+        None => (Placement::from_matrix(frame)?, None),
     };
     let definition = Definition {
         imported: None,
@@ -201,7 +211,7 @@ pub(super) fn install(
         hierarchy: None,
         symmetry: None,
         frozen: Default::default(),
-        result: None,
+        result,
     };
     if let Some(current) = &mut s.forms_prototype {
         current.adopt_pipe(definition)?;

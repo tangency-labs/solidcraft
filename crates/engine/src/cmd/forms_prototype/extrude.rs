@@ -148,6 +148,27 @@ mod tests {
         assert!((volume - 37_500.0).abs() < 0.01 * 7000.0, "{volume}");
     }
 
+    /// A Form that follows its profile keeps what the card chose Finish to make when it is
+    /// extruded again; a Form the extrusion replaces starts with no choice, as a new one does.
+    #[test]
+    fn form_extrude_keeps_the_chosen_result_of_the_form_it_extrudes_again() {
+        use crate::doc::forms::FormResult;
+        let mut s = Session::default();
+        let sketch = plate(&mut s);
+        s.execute("form.extrude", &json!({"sketch":sketch,"distance":20})).unwrap();
+        s.execute("form.prototype.finish_options", &json!({"result":"surface"})).unwrap();
+        let reply = s.execute("form.extrude", &json!({"distance":25})).unwrap();
+        assert_eq!(reply["result"], "surface", "{reply}");
+        assert_eq!(s.forms_prototype.as_ref().unwrap().result, Some(FormResult::Surface));
+        // A primitive set to make a solid is replaced by the extrusion, which has no choice yet.
+        let mut s = Session::default();
+        let sketch = plate(&mut s);
+        let solid = json!({"primitive":"box","dimensions":[10,10,10],"segments":[1,1,1],"levels":0,"result":"solid"});
+        s.execute("form.prototype.create", &solid).unwrap();
+        let reply = s.execute("form.extrude", &json!({"sketch":sketch,"distance":20})).unwrap();
+        assert!(reply["result"].is_null(), "{reply}");
+    }
+
     #[test]
     fn form_extrude_previews_a_circle_to_both_sides_and_leaves_open_ends_open() {
         let mut s = Session::default();
