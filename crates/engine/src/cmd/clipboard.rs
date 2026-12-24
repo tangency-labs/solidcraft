@@ -670,6 +670,111 @@ mod tests {
         assert!(state.body("Frame (3)").is_some_and(|b| b.mesh().bounds().max.x < 11.0));
     }
 
+    /// Two 40 x 40 x 10 plates over each other, `Top` (z 0 to 10) and `Under` (z -20 to -10).
+    fn two_plates() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Top", "name": "TopBox"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, -20], "body_name": "Under", "name": "UnderBox"}));
+        s
+    }
+
+    /// What each body has lost of the plate's 16000 mm³, in 5 mm holes through 10 mm.
+    fn holes_in(s: &Session, name: &str) -> f64 {
+        let state = s.model.state();
+        let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+        let lost = 16000.0 - solidcraft_kernel::measure(&body.body).unwrap().volume;
+        (lost / (std::f64::consts::PI * 6.25 * 10.0) * 1e6).round() / 1e6
+    }
+
+    /// The hole and the cuts of the tests below, 5 mm wide through both plates at (10, 10): each
+    /// made to change `Top` alone, the extrude by having `Under` hidden.
+    fn cut_top(s: &mut Session, how: &str) {
+        match how {
+            "hole" => run(s, "solid.hole", json!({"position": [10, 10, 10], "direction": [0, 0, -1], "diameter": 5, "body": "Top", "name": "Cut"})),
+            "cylinder" => run(
+                s,
+                "solid.cylinder",
+                json!({"base": [10, 10, -30], "diameter": 5, "height": 60, "operation": "cut", "targets": ["Top"], "name": "Cut"}),
+            ),
+            _ => {
+                run(s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+                run(s, "sketch.circle.center", json!({"center": [10, 10], "radius": 2.5}));
+                run(s, "sketch.finish", json!({}));
+                run(s, "browser.visibility", json!({"items": ["Under"], "visible": false}));
+                let cut = json!({"sketch": "Round", "distance": 60, "direction": "symmetric", "operation": "cut", "name": "Cut"});
+                let made = run(s, "solid.extrude", cut);
+                run(s, "browser.visibility", json!({"items": ["Under"], "visible": true}));
+                made
+            }
+        };
+        assert_eq!((holes_in(s, "Top"), holes_in(s, "Under")), (1.0, 0.0), "{how}");
+    }
+
+    /// #39383: a pasted hole or cut changes the bodies its original changes, and no other.
+    #[test]
+    fn a_pasted_hole_or_cut_changes_the_bodies_its_original_does() {
+        for how in ["hole", "cylinder", "hidden"] {
+            let mut s = two_plates();
+            cut_top(&mut s, how);
+            // The extrude is copied with its sketch, which places it.
+            let copied = if how == "hidden" { json!(["Round", "Cut"]) } else { json!(["Cut"]) };
+            run(&mut s, "timeline.copy", json!({"features": copied}));
+            let reply = run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+            assert_eq!(reply["errors"], json!([]), "{how}");
+            assert_eq!((holes_in(&s, "Top"), holes_in(&s, "Under")), (2.0, 0.0), "{how}");
+        }
+    }
+
+    /// #39383: copied together with the plate it is in, a hole or cut changes the plate's copy
+    /// alone, not the original or what lies under it.
+    #[test]
+    fn a_hole_pasted_with_its_body_changes_the_bodys_copy() {
+        for how in ["hole", "cylinder"] {
+            let mut s = two_plates();
+            cut_top(&mut s, how);
+            run(&mut s, "timeline.copy", json!({"features": ["TopBox", "Cut"]}));
+            let reply = run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+            assert_eq!((&reply["errors"], &reply["notices"]), (&json!([]), &json!([])), "{how}");
+            assert_eq!([holes_in(&s, "Top"), holes_in(&s, "Under"), holes_in(&s, "Top (2)")], [1.0, 0.0, 1.0], "{how}");
+        }
+    }
+
+    /// #39383: one made to change every body changes every body when pasted.
+    #[test]
+    fn a_pasted_cut_of_every_body_cuts_every_body() {
+        let mut s = two_plates();
+        let cut = json!({"base": [10, 10, -30], "diameter": 5, "height": 60, "operation": "cut", "targets": ["*"], "name": "Cut"});
+        run(&mut s, "solid.cylinder", cut);
+        run(&mut s, "timeline.copy", json!({"features": ["Cut"]}));
+        run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+        assert_eq!((holes_in(&s, "Top"), holes_in(&s, "Under")), (2.0, 2.0));
+    }
+
+    /// #39383: a body renamed after its hole was copied is still the one the pasted hole changes.
+    #[test]
+    fn a_hole_pasted_after_its_body_was_renamed_changes_that_body() {
+        let mut s = two_plates();
+        cut_top(&mut s, "hole");
+        run(&mut s, "timeline.copy", json!({"features": ["Cut"]}));
+        run(&mut s, "body.rename", json!({"body": "Top", "name": "Lid"}));
+        run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+        assert_eq!((holes_in(&s, "Lid"), holes_in(&s, "Under")), (2.0, 0.0));
+    }
+
+    /// #39383: a hole pasted into another component changes the bodies there, not the ones its
+    /// original changes in its own.
+    #[test]
+    fn a_hole_pasted_into_another_component_changes_that_components_bodies() {
+        let mut s = two_plates();
+        cut_top(&mut s, "hole");
+        run(&mut s, "component.create", json!({"name": "Other", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, -40], "body_name": "Third"}));
+        run(&mut s, "timeline.copy", json!({"features": ["Cut"]}));
+        let reply = run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+        assert_eq!((&reply["errors"], &reply["notices"]), (&json!([]), &json!([])));
+        assert_eq!([holes_in(&s, "Top"), holes_in(&s, "Under"), holes_in(&s, "Third")], [1.0, 0.0, 1.0]);
+    }
+
     /// A pasted feature keeps its own settings, as Paste New and a paste from another design
     /// keep them: a cut that keeps the material it removes keeps it, a join that keeps touching
     /// pieces one body keeps them so, and a suppressed feature stays suppressed.
