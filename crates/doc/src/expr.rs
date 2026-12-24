@@ -989,6 +989,19 @@ pub fn is_literal(s: &str) -> bool {
     }
 }
 
+/// `e`'s value when it means the same whatever unit the design is in, `None` when a number in it
+/// is read as a length, an area or a volume without a unit of its own (`max(w, 1)`, `n + 1 mm`
+/// with `n` a count). This is so for every value of the parameters: both branches of an `if`
+/// count, and so does a number that makes no difference now. A result without a unit is the
+/// caller's to read.
+pub fn eval_with_units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
+    let unknown = Defaults { len: f64::NAN, area: f64::NAN, vol: f64::NAN, ..Defaults::default() };
+    // A count that is 0 now, and so 0 in every unit, can be another number later.
+    let counted = |name: &str| lookup(name).map(|v| if v.unitless() && v.v == 0.0 { Value::num(1.0) } else { v });
+    eval_with_defaults(e, &counted, unknown).ok()?;
+    eval_with_defaults(e, lookup, unknown).ok()
+}
+
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
 /// a formula (#4681), so `=20` is the same bare number.
 /// Whether `e` reads a bare number as a length (`w - 0.15`, not `0.5 * Thickness`): its value
@@ -1374,11 +1387,15 @@ impl Parser<'_> {
     }
 }
 
-/// A unit-less number next to a value with these powers, in that value's default unit.
-fn scale_bare(x: Value, dims: Dims, d: Defaults) -> f64 {
+/// A unit-less number next to a value with these powers, in that value's default unit. 0 is 0 in
+/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]).
+fn scale_bare(x: Value, dims: Dims, d: Defaults) -> Result<f64, DocError> {
     match Kind::of_dims(dims) {
-        Some(k) if x.unitless() => x.v * d.scale(k),
-        _ => x.v,
+        Some(k) if x.unitless() && x.v != 0.0 => {
+            let scale = d.scale(k);
+            if scale.is_nan() { Err(DocError::Expr("a number needs a unit".into())) } else { Ok(x.v * scale) }
+        }
+        _ => Ok(x.v),
     }
 }
 
@@ -1390,7 +1407,7 @@ fn add(a: Value, b: Value, sub: bool, d: Defaults) -> Result<Value, DocError> {
     } else {
         return Err(DocError::Expr(format!("cannot {} {} and {}", if sub { "subtract" } else { "add" }, a.describe(), b.describe())));
     };
-    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
+    let (x, y) = (scale_bare(a, dims, d)?, scale_bare(b, dims, d)?);
     Ok(Value::with_dims(if sub { x - y } else { x + y }, dims))
 }
 
@@ -1417,7 +1434,7 @@ fn modulo(a: Value, b: Value, d: Defaults) -> Result<Value, DocError> {
     if !(a.unitless() || b.unitless() || a.same_dims(&b)) {
         return Err(DocError::Expr(format!("cannot take {} modulo {}", a.describe(), b.describe())));
     }
-    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
+    let (x, y) = (scale_bare(a, dims, d)?, scale_bare(b, dims, d)?);
     if y == 0.0 {
         return Err(DocError::Expr("modulo by zero".into()));
     }
@@ -1546,7 +1563,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         "floor" | "ceil" | "round" | "trunc" => {
             let a = one()?;
             // Round in the value's own default unit (round(2.4 in) = 2 in for an inch parameter).
-            let scale = scale_bare(Value::num(1.0), a.dims(), d);
+            let scale = scale_bare(Value::num(1.0), a.dims(), d)?;
             let x = if scale != 0.0 { a.v / scale } else { a.v };
             // Unit conversions leave a rounding error of an ulp or two (`3 in / 1 in` is
             // 2.9999999999999996): a value that close to a whole number is that number, so `floor`
@@ -2045,6 +2062,37 @@ mod tests {
 
     fn def(n: &str, e: &str, u: &str) -> ParamDef {
         ParamDef { name: n.into(), expr: e.into(), unit: u.into() }
+    }
+
+    /// What an expression means without the design's unit, whatever the values are: a number that
+    /// makes no difference now (`max(w, 1)`, the branch not taken, two lengths compared first)
+    /// still needs its unit, and a count, a factor and a 0 don't.
+    #[test]
+    fn units_are_given_or_not_whatever_the_values_are() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(10.0)),
+            "v" => Ok(Value::length(5.0)),
+            "n" => Ok(Value::num(0.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for (e, want) in [("w + 1 mm", 11.0), ("2 * w", 20.0), ("max(w, 0)", 10.0), ("if(gt(w, 0), w, 0)", 10.0), ("pow(w / 1 mm, 2) * 1 mm", 100.0)]
+        {
+            assert_eq!(eval_with_units_given(e, &look), Some(Value::length(want)), "{e}");
+        }
+        assert_eq!(eval_with_units_given("n + 1", &look), Some(Value::num(1.0)));
+        for e in [
+            "w + 1",
+            "max(w, 1)",
+            "if(gt(w, 3), w, 0)",
+            "if(gt(w, v), w, if(gt(v, 3), 0, w))",
+            "if(1, w, 7)",
+            "w + n",
+            "sqrt(w * w + 1)",
+            "w % 3",
+            "round(w)",
+        ] {
+            assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
     }
 
     /// `Kind::ALL` lists every kind once: a new kind fails to build in this match, which counts

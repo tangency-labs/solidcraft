@@ -894,6 +894,78 @@ fn dragging_circles_and_arcs() {
     assert!(pt(&s, "a1.start").dist(v(70.0, 0.0)) < 1e-9, "{:?}", pt(&s, "a1.start"));
 }
 
+/// A circle whose diameter is dimensioned can't change size, so a drag on its edge moves it, the
+/// grabbed place staying under the pointer (#37811).
+#[test]
+fn dragging_the_edge_of_a_dimensioned_circle_moves_it() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [60, 0], "radius": 3}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": "6"}));
+    // Grabbed 3 mm right of the centre and taken by (7, 20): the centre goes to (67, 20).
+    let out = run(&mut s, "sketch.drag", json!({"entity": "c1", "from": [63, 0], "to": [70, 20]}));
+    assert!(pt(&s, "c1.center").dist(v(67.0, 20.0)) < 1e-9, "{:?}", pt(&s, "c1.center"));
+    assert!((snap(&s, "c1").1.unwrap_or(0.0) - 3.0).abs() < 1e-9);
+    assert_eq!(out["reached"].as_f64(), Some(1.0), "{out}");
+    let at = &out["at"];
+    assert!(v(at[0].as_f64().unwrap(), at[1].as_f64().unwrap()).dist(v(70.0, 20.0)) < 1e-9, "{out}");
+}
+
+/// Tangent to a large fixed circle, the same drag slides it round: the centres stay 20 + 3 apart,
+/// and it lands where dragging its centre the same way does (#37811).
+#[test]
+fn dragging_the_edge_of_a_dimensioned_tangent_circle_slides_it_round() {
+    let slid = |entity: &str, from: [f64; 2], to: [f64; 2]| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "c1"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [23, 0], "radius": 3}));
+        run(&mut s, "sketch.constraint.tangent", json!({"a": "c1", "b": "c2"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["c2"], "value": "6"}));
+        drag(&mut s, entity, from, to);
+        assert!((snap(&s, "c2").1.unwrap_or(0.0) - 3.0).abs() < 1e-6);
+        pt(&s, "c2.center")
+    };
+    let by_edge = slid("c2", [26.0, 0.0], [26.0, 8.0]);
+    let by_centre = slid("c2.center", [23.0, 0.0], [23.0, 8.0]);
+    assert!((by_edge.dist(v(0.0, 0.0)) - 23.0).abs() < 1e-6 && by_edge.y > 5.0, "{by_edge:?}");
+    assert!(by_edge.dist(by_centre) < 1e-9, "{by_edge:?} {by_centre:?}");
+}
+
+/// An Equal to a dimensioned circle holds the radius too; an Equal between two free circles
+/// does not, and the edge drag still resizes both (#37811).
+#[test]
+fn an_equal_circle_moves_by_its_edge_only_when_the_radius_is_held() {
+    for dimensioned in [true, false] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 40], "radius": 4}));
+        run(&mut s, "sketch.circle.center", json!({"center": [50, 40], "radius": 4}));
+        run(&mut s, "sketch.constraint.equal", json!({"a": "c1", "b": "c2"}));
+        if dimensioned {
+            run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius", "value": 4}));
+        }
+        // Grabbed at the right of c2 and taken 5 mm up and 3 mm right.
+        drag(&mut s, "c2", [54.0, 40.0], [57.0, 45.0]);
+        let (centre, radius) = (pt(&s, "c2.center"), snap(&s, "c2").1.unwrap_or(0.0));
+        // Free, the radius becomes the distance from (50, 40) to (57, 45): √(49 + 25).
+        let (at, r) = if dimensioned { (v(53.0, 45.0), 4.0) } else { (v(50.0, 40.0), 74f64.sqrt()) };
+        assert!(centre.dist(at) < 1e-6 && (radius - r).abs() < 1e-6, "{dimensioned}: {centre:?} {radius}");
+        assert!(pt(&s, "c1.center").dist(v(10.0, 40.0)) < 1e-6);
+        assert!((snap(&s, "c1").1.unwrap_or(0.0) - r).abs() < 1e-6);
+    }
+}
+
+/// An arc with a radius dimension, grabbed on its curve, moves whole (#37811).
+#[test]
+fn dragging_the_edge_of_a_dimensioned_arc_moves_it_with_its_ends() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.arc.center_point", json!({"center": [50, 30], "start": [60, 30], "end": [50, 40]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": 10}));
+    drag(&mut s, "a1", [57.07, 37.07], [62.07, 40.07]);
+    for (id, at) in [("a1.center", v(55.0, 33.0)), ("a1.start", v(65.0, 33.0)), ("a1.end", v(55.0, 43.0))] {
+        assert!(pt(&s, id).dist(at) < 1e-9, "{id}: {:?}", pt(&s, id));
+    }
+}
+
 #[test]
 fn dragging_a_conic_reads_rho_off_the_cursor_and_its_apex_slides_like_any_point() {
     let mut s = new_sketch();
