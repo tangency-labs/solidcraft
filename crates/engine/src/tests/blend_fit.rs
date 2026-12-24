@@ -2926,3 +2926,30 @@ fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
         }
     }
 }
+
+/// #37950: `fillet-ends-split-line-then-shell-0.70.0.sc`, saved by SolidCraft 0.70.0, is the same
+/// block with its split top and its fillet of 1, then a Shell of 2 open at the top. 0.70.0 joined the
+/// halves of the top, so the Shell took both away. The saved fillet goes on joining them: nothing is
+/// said as the design opens, and a thinner wall and back leaves the block open over its whole top.
+/// The cavity is 36 x 26 x 18 for a wall of 2 and 38 x 28 x 19 for 1.
+#[test]
+fn a_shell_0_70_0_opened_at_a_joined_top_stays_open_over_the_whole_of_it() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-ends-split-line-then-shell-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let block = 24000.0 - 30.0 * (1.0 - PI / 4.0);
+    let holds = |s: &mut Session, cavity: f64, when: &str| {
+        let got = volume(s);
+        assert!((got - (block - cavity)).abs() < 1e-6, "{when}: {got} vs {}", block - cavity);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+    };
+    let (two, one) = (36.0 * 26.0 * 18.0, 38.0 * 28.0 * 19.0);
+    holds(&mut s, two, "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    holds(&mut s, two, "checked");
+    run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "1 mm"}}));
+    holds(&mut s, one, "a thinner wall");
+    run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "2 mm"}}));
+    holds(&mut s, two, "and back");
+}
