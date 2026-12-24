@@ -1298,8 +1298,8 @@ fn the_title_is_the_description_and_the_name_while_there_is_none() {
 }
 
 /// The gap under each label of the built-in block (#22084), from its baseline to the top of the value's capitals: the
-/// same in the top row, whose text runs down from the label, as in the rows of 10 mm. A date touches neither its label
-/// nor the format under it. Text that needs the room has it.
+/// same in the top row, whose text runs down from the label, as in the rows of 10 mm. A date stands as far from
+/// its label as from the format under it, and that as far from the line. Text that needs the room has it.
 #[test]
 fn every_value_stands_as_far_under_its_label() {
     let (mut s, sheet) = drawing();
@@ -1314,8 +1314,8 @@ fn every_value_stands_as_far_under_its_label() {
     }
     let drawn = runs(&s, sheet);
     let (date, format) = (find(&drawn, "2026-12-24").origin.y, find(&drawn, "YYYY-MM-DD").origin.y);
-    assert!(gap(&s, "date_of_issue", 2.5) >= 0.9, "{}", gap(&s, "date_of_issue", 2.5));
-    assert!(date - format - 1.8 >= 0.5 && format - placed(&s, "date_of_issue").rect.min.y >= 0.9, "{date} {format}");
+    let gaps = [gap(&s, "date_of_issue", 2.5), date - format - 1.8, format - placed(&s, "date_of_issue").rect.min.y];
+    assert!(gaps.iter().all(|gap| (0.8..=1.0).contains(gap)), "label to date, date to format, format to line: {gaps:?}");
     // Two rows have the room for it too.
     typed(&mut s, json!({"legal_owner": "One\nTwo"}));
     let two = gap(&s, "legal_owner", 2.5);
