@@ -912,6 +912,16 @@ pub fn periodic_uniform(count: usize, degree: usize) -> Result<Vec<f64>> {
     Ok(knots)
 }
 
+/// Not upstream: whether the parameters `a` and `b`, on a range from `ends[0]` to `ends[1]`, are
+/// one but for the rounding of getting to them: a cone's height is carried to its generator's
+/// parameters and back by the length of the generator, which can move an end by the last place.
+/// Closer than `1e-12` of one and the range's length; `false` for a value that is not a number.
+#[must_use]
+pub fn same_parameter(a: f64, b: f64, ends: [f64; 2]) -> bool {
+    let [from, to] = ends;
+    (a - b).abs() <= 1e-12 * (1.0 + (to - from).abs())
+}
+
 /// Whether `knots` are a periodic curve's of `degree`: unclamped (`U[0] < U[p]`), and every
 /// knot `n` places on, `n = len - 2 degree - 1` the curve's distinct control points, one
 /// period `T = U[n + p] - U[p]` (the domain's length) past it: `U[i + n] - U[i] = T` for
