@@ -3,9 +3,10 @@
 
 use std::cell::RefCell;
 
+use super::largest_with_room;
 use super::{
-    candidate_under, fit_step, largest_that_fits, largest_that_fits_near, largest_with_room,
-    FitRefusal, FIT_CANDIDATES,
+    candidate_under, fit_step, largest_that_fits, largest_that_fits_near, FitRefusal,
+    FIT_CANDIDATES,
 };
 
 /// The size a refusal builds to name the size a search for the largest ends on: the search's
