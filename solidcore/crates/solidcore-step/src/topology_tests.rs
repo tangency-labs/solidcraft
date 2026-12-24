@@ -5878,6 +5878,94 @@ fn surfaces_of_revolution_read_as_placed_revolutions() {
     faces_away(&s.brep, 0, |_| [0.0; 3]);
 }
 
+/// A ball of radius 6.5 about the origin with flat openings 5.2 from its centre, 3.9 in radius,
+/// towards each of `openings` (square to x), and nothing else on its face: no seam. The ball is a
+/// half circle turned about x, from the pole at +x (STEP's normal points into the ball) or from
+/// the one at -x (out of it). As a solid with flats across its openings, or as a `pocket` in a
+/// block whose top, and bottom where there are two, are the openings' planes.
+fn turned_ball_with_openings(openings: &[V], from_plus_x: bool, pocket: bool) -> Solid {
+    let (r, h, rim) = (6.5, 5.2, 3.9);
+    let x = [1.0, 0.0, 0.0];
+    let mut w = W::default();
+    let rims: Vec<u64> = openings
+        .iter()
+        .map(|a| {
+            let c = a.map(|q| h * q);
+            let v = w.vertex([rim, c[1], c[2]]);
+            let k = w.circle(c, *a, x, rim);
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+        })
+        .collect();
+    let start = if from_plus_x { x } else { [-1.0, 0.0, 0.0] };
+    let k = w.circle([0.0; 3], [0.0, 1.0, 0.0], start, r);
+    let half = w.add(format!("TRIMMED_CURVE('',#{k},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({})),.T.,.PARAMETER.)", real(PI)));
+    let (o, d) = (w.pt([0.0; 3]), w.dir(x));
+    let about = w.add(format!("AXIS1_PLACEMENT('',#{o},#{d})"));
+    let surface = w.add(format!("SURFACE_OF_REVOLUTION('',#{half},#{about})"));
+    // Counter-clockwise about its opening's direction, a rim has the pocket's wall on its left
+    // and, seen from outside, the flat; the ball's own face is on its right.
+    let bounds: Vec<u64> = rims
+        .iter()
+        .map(|e| {
+            let u = w.oe(*e, pocket);
+            w.bound(&[u], false, true)
+        })
+        .collect();
+    let ball = w.face(&bounds, surface, from_plus_x == pocket);
+    let mut faces = if pocket {
+        let low = if openings.len() > 1 { -h } else { -16.0 };
+        box_faces(&mut w, [-11.0, -12.0, low], [11.0, 12.0, h], BoxStyle::default(), &mut |w, up| {
+            openings
+                .iter()
+                .zip(&rims)
+                .filter(|(a, _)| a[2] * up > 0.0)
+                .map(|(_, e)| {
+                    let u = w.oe(*e, false);
+                    w.bound(&[u], false, true)
+                })
+                .collect()
+        })
+    } else {
+        openings
+            .iter()
+            .zip(&rims)
+            .map(|(a, e)| {
+                let u = w.oe(*e, true);
+                let bound = w.bound(&[u], true, true);
+                let plane = w.plane(a.map(|q| h * q), *a, x);
+                w.face(&[bound], plane, true)
+            })
+            .collect()
+    };
+    faces.push(ball);
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+    one_solid(&w.file(&[solid]))
+}
+
+/// A ball written as a half circle turned about its axis, whose openings lie beside the axis and
+/// are all that bounds its face: it was read as the inside of its openings, a pocket too big by two
+/// balls with no word of it, a solid with no volume. It is the ball less a cap of height 1.3 at
+/// each opening, 4/3 π 6.5³ − n π 1.3² (3 · 6.5 − 1.3) / 3, and nothing is turned over.
+#[test]
+fn a_turned_half_circle_with_openings_beside_its_axis_is_the_ball_less_its_caps() {
+    let (up, down, side) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
+    let left = |n: usize| 4.0 / 3.0 * PI * 274.625 - n as f64 * PI * 1.69 * 18.2 / 3.0;
+    for from_plus_x in [true, false] {
+        for (openings, pocket) in [(vec![up], false), (vec![up, down], false), (vec![up, side], false), (vec![up], true), (vec![up, down], true)] {
+            let what = format!("{} openings, pocket {pocket}, from +x {from_plus_x}", openings.len());
+            let s = turned_ball_with_openings(&openings, from_plus_x, pocket);
+            let (volume, report) = volume_and_check(&s);
+            let ball = left(openings.len());
+            let block = 22.0 * 24.0 * if openings.len() > 1 { 10.4 } else { 21.2 };
+            let expected = if pocket { block - ball } else { ball };
+            assert!((volume - expected).abs() < 1e-6 * expected, "{what}: {volume}, {expected} expected");
+            assert!(report.is_valid(), "{what}: {report}");
+            assert!(!s.notes.iter().any(|n| n.contains("turned")), "{what}: {:?}", s.notes);
+        }
+    }
+}
+
 #[test]
 fn surfaces_of_extrusion_read_as_splines_or_cylinders() {
     // A half elliptic prism: the ellipse (6 by 3) from −y round +x to +y, extruded 5 up, cut

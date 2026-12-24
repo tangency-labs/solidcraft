@@ -957,6 +957,45 @@ fn canonical(s: &Surface, reversed: &mut bool) -> Option<BSurface> {
     }
 }
 
+/// A half circle turned about the axis both its ends lie on, as the sphere it is, for a face whose
+/// bounds stay clear of the sphere's poles, and whether the sphere's natural normal, outward, is
+/// opposite STEP's (∂angle × ∂profile). A face like that has no seam of its own: openings beside
+/// the axis are all that bounds it, and what they leave of a sphere is known
+/// ([`crate::assembly::Assembly::complete_outsides`]), where the profile's meridians from pole to
+/// pole had nothing to start from and the face came in as the inside of its openings.
+///
+/// `None` for anything else, which is read as the revolution it is: a face that reaches a pole (its
+/// seam runs from one to the other), a whole circle, which covers the ball twice, once each way
+/// round, and a profile trimmed against its circle's direction.
+pub(super) fn turned_ball(s: &Surface, ext: &Extent, tol: f64) -> Option<(BSurface, bool)> {
+    let Surface::Revolution { profile, axis } = s else { return None };
+    let Curve::Trimmed { basis, sense: true, .. } = &**profile else { return None };
+    let Curve::Circle { position, radius } = &**basis else { return None };
+    let (lo, hi) = trimmed_range(profile)?;
+    if (hi - lo - PI).abs() > 1e-6 {
+        return None;
+    }
+    let (o, k) = (v3(axis.origin), v3(axis.direction).normalized()?);
+    let centre = v3(position.origin);
+    let ends = [v3(basis.point(lo)?), v3(basis.point(hi)?)];
+    let on_axis = |p: Vec3| {
+        let d = p - o;
+        (d - k * d.dot(k)).len() <= 1e-9 * (1.0 + d.len())
+    };
+    if !(on_axis(centre) && ends.iter().all(|p| on_axis(*p))) {
+        return None;
+    }
+    if ext.points.iter().any(|p| ends.iter().any(|pole| p.dist(*pole) <= tol)) {
+        return None;
+    }
+    // From the centre to the profile's middle, square to the axis.
+    let middle = v3(basis.point(0.5 * (lo + hi))?) - centre;
+    let x = (middle - k * middle.dot(k)).normalized()?;
+    let step_normal = k.cross(x).cross(v3(position.axis).cross(x));
+    let frame = Frame { origin: position.origin, x_axis: p3(x), y_axis: p3(k.cross(x)) };
+    Some((BSurface::Sphere { frame, radius: *radius }, step_normal.dot(x) < 0.0))
+}
+
 /// `composed` says the mapped surface is an OFFSET_SURFACE's basis, composed on top of it: a
 /// cone basis is not simplified to its cylinder here, for the composed surface — not the basis —
 /// is what must stay within `tol` of its cylinder, and the Offset branch tests the composed cone.
