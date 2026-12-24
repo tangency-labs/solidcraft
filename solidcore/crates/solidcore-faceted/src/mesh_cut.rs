@@ -10,6 +10,7 @@ const OPERATION: &str = "mesh.cut";
 const MEMORY: &str = "not enough memory for the mesh cut";
 const AMBIGUOUS: &str = "the cut branches at a mesh edge or vertex; move the plane slightly";
 const COLLAPSED: &str = "the cut would produce a collapsed triangle; move the plane slightly";
+const UNCERTAIN: &str = "uncertain mesh vertex relative to the cutting plane";
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OPERATION, reason)
@@ -69,6 +70,14 @@ struct Corner {
 }
 
 impl Corner {
+    // The distance found while sorting the corners is only sure of its sign. Where
+    // an edge crosses the plane, its size places the new point.
+    fn measured(self, origin: Vec3, normal: Vec3) -> Result<Self> {
+        let distance =
+            crossing_distance(self.point, origin, normal).ok_or_else(|| invalid(UNCERTAIN))?;
+        Ok(Self { distance, ..self })
+    }
+
     // Always interpolate in the same order, even across a shading seam with
     // opposite edge traversal. The nearer endpoint avoids rounding t up to 1.
     fn crossing(self, other: Self) -> Result<Self> {
@@ -227,18 +236,21 @@ pub struct Source<'a> {
     pub normals: &'a [[[f64; 3]; 3]],
 }
 
-// The three subtractions, products and two additions round by less than
-// 8 eps times the sum of the product magnitudes in the normal range. Near
-// cancellation, use the same exact expansions as mesh reduction. An empty
-// expansion is an exact zero, never a tolerance band across the cut.
-fn signed_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
+// The rounded distance and a bound on its error. The three subtractions, products
+// and two additions round by less than 8 eps times the sum of the product
+// magnitudes in the normal range.
+fn rounded_distance(point: Vec3, origin: Vec3, normal: Vec3) -> (f64, f64) {
     let v = point - origin;
     let [x, y, z] = [v.x * normal.x, v.y * normal.y, v.z * normal.z];
-    let d = x + y + z;
     let bound = 8.0 * f64::EPSILON * (x.abs() + y.abs() + z.abs()) + 8.0 * f64::MIN_POSITIVE;
-    if d.abs() > bound {
-        return Some(d);
-    }
+    (x + y + z, bound)
+}
+
+// The distance to within a few units in the last place, by the same exact
+// expansions as mesh reduction. An empty expansion is an exact zero, never a
+// tolerance band across the cut. The largest term alone can be far off when the
+// next one nearly cancels it, so add them all, smallest first.
+fn exact_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
     let mut exact = Vec::new();
     for ((a, b), n) in point
         .to_array()
@@ -252,7 +264,28 @@ fn signed_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
             }
         }
     }
-    Some(exact.last().copied().unwrap_or(0.0))
+    Some(exact.into_iter().fold(0.0, |sum, term| sum + term))
+}
+
+// Which side of the plane, for every corner: only the sign is certain. The exact
+// expansions are left to the corners near the plane.
+fn signed_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
+    let (d, bound) = rounded_distance(point, origin, normal);
+    if d.abs() > bound {
+        Some(d)
+    } else {
+        exact_distance(point, origin, normal)
+    }
+}
+
+// The distance to interpolate with, right in size too: a far plane origin can
+// cancel most digits of the rounded one while its sign still holds. A product
+// outside the exact range leaves the rounded one, if it is good to 1e-9 of itself.
+fn crossing_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
+    exact_distance(point, origin, normal).or_else(|| {
+        let (d, bound) = rounded_distance(point, origin, normal);
+        (d.abs() > bound * 1.0e9).then_some(d)
+    })
 }
 
 /// Split an indexed mesh in its own coordinates at a plane through the given origin.
@@ -299,8 +332,8 @@ pub fn cut(
                 .get(id as usize)
                 .ok_or_else(|| invalid("mesh triangle refers to a missing vertex"))?;
             let point = Vec3::from(point);
-            let distance = signed_distance(point, origin, normal)
-                .ok_or_else(|| invalid("uncertain mesh vertex relative to the cutting plane"))?;
+            let distance =
+                signed_distance(point, origin, normal).ok_or_else(|| invalid(UNCERTAIN))?;
             let shading = normals
                 .get(index)
                 .and_then(|n| n.get(at))
@@ -361,7 +394,10 @@ pub fn cut(
             *ring.get_mut(count).ok_or_else(|| invalid(AMBIGUOUS))? = p;
             count += 1;
             if (p.distance > 0.0 && q.distance < 0.0) || (p.distance < 0.0 && q.distance > 0.0) {
-                *ring.get_mut(count).ok_or_else(|| invalid(AMBIGUOUS))? = p.crossing(q)?;
+                let crossing = p
+                    .measured(origin, normal)?
+                    .crossing(q.measured(origin, normal)?)?;
+                *ring.get_mut(count).ok_or_else(|| invalid(AMBIGUOUS))? = crossing;
                 count += 1;
             }
         }
@@ -486,6 +522,72 @@ mod tests {
             assert!(piece.positions.contains(&[0.; 3]));
             assert!(piece.positions.contains(&[1., 0., 0.]));
         }
+    }
+
+    // The cut's own points (those not in the source), the same on both pieces.
+    fn rim(source: Source<'_>, origin: [f64; 3], normal: [f64; 3]) -> Vec<[f64; 3]> {
+        let result = cut(source, origin, normal, Keep::Both, 6, || false).unwrap();
+        let [above, below] = [result.positive, result.negative].map(|piece| {
+            let mut points = piece.unwrap().positions;
+            points.retain(|p| !source.positions.contains(p));
+            points.sort_by(|a, b| a[2].total_cmp(&b[2]));
+            points
+        });
+        assert_eq!(above, below);
+        above
+    }
+
+    #[test]
+    fn a_far_plane_origin_does_not_move_the_cut() {
+        // Both origins lie on x + y = 0. From the far one 101 - 1e16 rounds to the
+        // next even number, so the plain sum gives 100, not 101.
+        let normal = [1., 1., 0.];
+        let far = [1e16, -1e16, 0.];
+        let right = Vec3::new(101., 0., 0.);
+        assert_eq!(rounded_distance(right, far.into(), normal.into()).0, 100.);
+        assert_eq!(
+            crossing_distance(right, far.into(), normal.into()),
+            Some(101.)
+        );
+        // x runs from -100 to 101, so the plane meets the slanted edge 100/201 of
+        // the way along, where z has risen by the same share of 100.
+        let slanted = 100. * (100. / 201.);
+        let corners = [[0., 0., 0.], [0., 0., slanted], [0., 0., 100.]];
+        // The slanted edge joins vertices 0 and 2: run 2 to 0, then 0 to 2, then
+        // both ways by the two triangles that share it.
+        for (triangles, count) in [
+            (&[[0, 1, 2]][..], 2),
+            (&[[0, 2, 1]][..], 2),
+            (&[[0, 1, 2], [0, 2, 3]][..], 3),
+        ] {
+            let source = Source {
+                positions: &[
+                    [-100., 0., 0.],
+                    [101., 0., 0.],
+                    [101., 0., 100.],
+                    [-100., 0., 100.],
+                ],
+                triangles,
+                normals: &[],
+            };
+            for origin in [[0.; 3], far] {
+                assert_eq!(rim(source, origin, normal), corners[..count]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_product_outside_the_exact_range_does_not_refuse_a_clear_cut() {
+        // y * 1e-300 is too small for an exact product and shifts x = 0 by nothing.
+        let normal = [1., 1e-300, 0.];
+        let source = Source {
+            positions: &[[-1., 1., 0.], [1., 1., 0.], [1., 1., 1.]],
+            triangles: &[[0, 1, 2]],
+            normals: &[],
+        };
+        let near = Vec3::new(1., 1., 0.);
+        assert_eq!(exact_distance(near, Vec3::ZERO, normal.into()), None);
+        assert_eq!(rim(source, [0.; 3], normal), [[0., 1., 0.], [0., 1., 0.5]]);
     }
 
     #[test]
