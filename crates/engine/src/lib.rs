@@ -2930,7 +2930,8 @@ impl Session {
         let (mut doc, mut model) = Self::with_fold_sides(doc, model);
         let places = pattern_names::places_to_keep(&doc, &model);
         if !places.is_empty() {
-            pattern_names::store_places(&mut doc, &mut model, places);
+            let keep = model.pinned_prefix(&doc, &[]);
+            pattern_names::store_places(&mut doc, &mut model, places, keep);
         }
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);

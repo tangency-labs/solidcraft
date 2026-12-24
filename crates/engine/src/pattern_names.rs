@@ -126,8 +126,9 @@ impl Session {
     pub(crate) fn keep_copy_places(&mut self) {
         let places = places_to_keep(&self.doc, &self.model);
         if !places.is_empty() {
+            let keep = self.model.pinned_prefix(&self.doc, &[]);
             self.forget_document_caches();
-            store_places(&mut self.doc, &mut self.model, places);
+            store_places(&mut self.doc, &mut self.model, places, keep);
         }
     }
 }
@@ -146,8 +147,7 @@ pub(crate) fn places_to_keep(doc: &Document, model: &Model) -> CopyPlaces {
 
 /// Store `places` in `doc`. The copies have these numbers already, so no fingerprint changes and
 /// nothing is evaluated.
-pub(crate) fn store_places(doc: &mut Arc<Document>, model: &mut Model, places: CopyPlaces) {
-    let keep = model.pinned_prefix(doc, &[]);
+pub(crate) fn store_places(doc: &mut Arc<Document>, model: &mut Model, places: CopyPlaces, keep: usize) {
     let changed = Arc::make_mut(doc);
     for (id, places) in places {
         if let Some(f) = changed.feature_mut(id) {

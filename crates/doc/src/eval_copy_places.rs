@@ -19,8 +19,7 @@ use super::{
 use crate::expr::Value;
 use crate::{CopyLevel, DocError, FeatureId, PatternDistance};
 
-/// How many places the kept grids of one feature may have in all. A grid past it is not kept: the
-/// places it adds are numbered after the kept ones, through the grid as it is laid out.
+/// A feature cannot expose new names if their places would not fit in its saved history.
 const MAX_KEPT_PLACES: usize = 4 * MAX_INSTANCES * MAX_NESTING;
 
 fn size(grid: &[CopyLevel]) -> usize {
@@ -44,12 +43,15 @@ fn places(grid: &[CopyLevel]) -> impl Iterator<Item = Vec<PatternStep>> + '_ {
 /// The kept grids that count, up to [`MAX_KEPT_PLACES`].
 fn counted(kept: &[Vec<CopyLevel>]) -> impl Iterator<Item = &[CopyLevel]> {
     let mut left = MAX_KEPT_PLACES;
-    kept.iter().map(Vec::as_slice).take_while(move |grid| match left.checked_sub(size(grid)) {
-        Some(rest) => {
-            left = rest;
-            true
+    kept.iter().map(Vec::as_slice).take_while(move |grid| {
+        // As in walk: the outer copier plus at most MAX_NESTING sources. Each place
+        // allocates one step per level, even for levels with a single copy.
+        if grid.len() > MAX_NESTING + 1 {
+            return false;
         }
-        None => false,
+        let Some(rest) = left.checked_sub(size(grid)) else { return false };
+        left = rest;
+        true
     })
 }
 
@@ -73,7 +75,7 @@ fn continues(last: &[CopyLevel], grid: &[CopyLevel]) -> bool {
 }
 
 /// `kept` with the grids `now` that have places none of them has.
-fn keeping(kept: &[Vec<CopyLevel>], now: &[Vec<CopyLevel>]) -> Vec<Vec<CopyLevel>> {
+fn keeping(kept: &[Vec<CopyLevel>], now: &[Vec<CopyLevel>]) -> Result<Vec<Vec<CopyLevel>>> {
     let mut grids = kept.to_vec();
     for grid in now {
         if grids.iter().any(|kept| covers(kept, grid)) {
@@ -84,7 +86,10 @@ fn keeping(kept: &[Vec<CopyLevel>], now: &[Vec<CopyLevel>]) -> Vec<Vec<CopyLevel
         }
         grids.push(grid.clone());
     }
-    if counted(&grids).count() == grids.len() { grids } else { kept.to_vec() }
+    if counted(&grids).count() != grids.len() {
+        return Err(DocError::Invalid("pattern copy history exceeds the supported size or nesting depth".into()));
+    }
+    Ok(grids)
 }
 
 /// One level: `pattern` laid out by feature `owner`, or a mirror's one copy.
@@ -128,6 +133,13 @@ fn level(vals: &BTreeMap<String, Value>, owner: FeatureId, pattern: Option<&Patt
     Ok(CopyLevel(owner, places.saturating_sub(1), columns))
 }
 
+/// A To Object pattern without a seed produces no transforms, even if its count is positive.
+fn no_reference_seed(doc: &Document, features: &[FeatureId], pattern: Option<&PatternKind>) -> bool {
+    matches!(pattern, Some(PatternKind::Rectangular { reference1, reference2, .. }) if reference1.is_some() || reference2.is_some())
+        && !features.is_empty()
+        && features.iter().all(|id| doc.feature(id.0).is_some_and(|f| f.suppressed))
+}
+
 /// The grids a pattern (`pattern`) or mirror of `features` lays its copies out in now, in the order
 /// [`super::copy_plan`] numbers them: its own, then one for each pattern or mirror among its sources.
 fn grids(doc: &Document, vals: &BTreeMap<String, Value>, features: &[FeatureId], pattern: Option<&PatternKind>) -> Result<Vec<Vec<CopyLevel>>> {
@@ -142,6 +154,9 @@ fn grids(doc: &Document, vals: &BTreeMap<String, Value>, features: &[FeatureId],
         for id in copy_order(doc, features)? {
             let src = source_feature(doc, id)?;
             let Some((inner, pattern)) = copied_sources(doc, src).filter(|_| !src.suppressed) else { continue };
+            if no_reference_seed(doc, inner, pattern) {
+                continue;
+            }
             let mut grid = outer.to_vec();
             grid.push(level(vals, id, pattern)?);
             let places = size(&grid);
@@ -155,6 +170,9 @@ fn grids(doc: &Document, vals: &BTreeMap<String, Value>, features: &[FeatureId],
             }
         }
         Ok(())
+    }
+    if no_reference_seed(doc, features, pattern) {
+        return Ok(Vec::new());
     }
     let own = vec![level(vals, FeatureId::DANGLING, pattern)?];
     match size(&own) {
@@ -196,7 +214,8 @@ impl CopyNumbers {
         if now == kept {
             return Ok(Self(None));
         }
-        Ok(Self(Some(numbers(kept, &now))))
+        let history = keeping(kept, &now)?;
+        Ok(Self(Some(numbers(&history, &[]))))
     }
 
     pub(super) fn are_through_the_grids(&self) -> bool {
@@ -250,7 +269,7 @@ pub(super) fn kept_apart(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fea
     }
     let (features, pattern) = numbered(doc, f)?;
     let now = grids(doc, vals, features, pattern).unwrap_or_default();
-    Some(keeping(&f.copy_places, &now)).filter(|kept| *kept != now)
+    Some(keeping(&f.copy_places, &now).unwrap_or_else(|_| f.copy_places.clone())).filter(|kept| *kept != now)
 }
 
 /// The patterns and mirrors of `doc` that lay out copies in places they do not keep yet, by id,
@@ -283,7 +302,7 @@ pub fn copy_places_to_keep(doc: &Document, model: &Model) -> Vec<(u64, Vec<Vec<C
         if f.copy_places.is_empty() && now.len() < 2 && !matches!(pattern, Some(PatternKind::Rectangular { .. })) {
             continue;
         }
-        let kept = keeping(&f.copy_places, &now);
+        let Ok(kept) = keeping(&f.copy_places, &now) else { continue };
         if kept != f.copy_places {
             found.push((f.id, kept));
         }
@@ -319,9 +338,9 @@ mod tests {
         let (mut kept, mut first) = (Vec::new(), HashMap::new());
         for now in &counts {
             let found = numbers(&kept, now);
-            let grown = keeping(&kept, now);
+            let grown = keeping(&kept, now).unwrap();
             assert_eq!(found, numbers(&grown, now), "storing {now:?} after {kept:?}");
-            assert_eq!(keeping(&grown, now), grown);
+            assert_eq!(keeping(&grown, now).unwrap(), grown);
             for place in now.iter().flat_map(|g| places(g)) {
                 let number = found[&place];
                 assert_eq!(*first.entry(place.clone()).or_insert(number), number, "{place:?} in {now:?} after {kept:?}");
@@ -340,13 +359,27 @@ mod tests {
         let steps = |i, j| vec![PatternStep(OWN, i, j)];
         let found = numbers(&[], &[grid(2, 3)]);
         assert_eq!([steps(0, 1), steps(0, 2), steps(1, 0), steps(1, 2)].map(|place| found[&place]), [1, 2, 3, 5]);
-        let mut kept = keeping(&[], &[grid(2, 3)]);
+        let mut kept = keeping(&[], &[grid(2, 3)]).unwrap();
         for rows in 3..50 {
-            kept = keeping(&kept, &[grid(rows, 3)]);
+            kept = keeping(&kept, &[grid(rows, 3)]).unwrap();
         }
         assert_eq!(kept, [grid(49, 3)]);
-        assert_eq!(keeping(&kept, &[grid(7, 2)]), kept, "its places are all kept");
-        assert_eq!(keeping(&kept, &[grid(2, 4)]), [grid(49, 3), grid(2, 4)]);
+        assert_eq!(keeping(&kept, &[grid(7, 2)]).unwrap(), kept, "its places are all kept");
+        assert_eq!(keeping(&kept, &[grid(2, 4)]).unwrap(), [grid(49, 3), grid(2, 4)]);
+    }
+
+    #[test]
+    fn refuses_unrecordable_names_and_deep_saved_paths() {
+        let mut kept = Vec::new();
+        for columns in 1..=32 {
+            kept = keeping(&kept, &[grid(MAX_INSTANCES / columns, columns)]).unwrap();
+        }
+        assert!(keeping(&kept, &[grid(MAX_INSTANCES / 33, 33)]).is_err());
+        assert_eq!(keeping(&kept, &[grid(2, 2)]).unwrap(), kept);
+
+        let mut deep = vec![CopyLevel(FeatureId(7), 1, 1); 10_001];
+        deep[0] = CopyLevel(OWN, 100_000, 1);
+        assert!(keeping(&[deep], &[grid(2, 2)]).is_err());
     }
 
     /// Grids from a damaged file: no levels, no columns, counts past every limit, and more grids
@@ -354,15 +387,15 @@ mod tests {
     #[test]
     fn damaged_kept_grids_are_counted_up_to_a_limit() {
         let huge = CopyLevel(OWN, usize::MAX, usize::MAX);
-        let kept =
-            [vec![], vec![CopyLevel(OWN, 3, 0)], vec![CopyLevel(OWN, 0, 5)], vec![CopyLevel(FeatureId(9), 2, 1); 12], vec![huge, huge], grid(9, 9)];
+        let nested = vec![CopyLevel(FeatureId(9), 2, 1); MAX_NESTING + 1];
+        let kept = [vec![], vec![CopyLevel(OWN, 3, 0)], vec![CopyLevel(OWN, 0, 5)], nested, vec![huge, huge], grid(9, 9)];
         let now = [grid(3, 3)];
         let found = numbers(&kept, &now);
         // The first grid with places is a column of 3, two of them in the present grid. The huge one
         // and what follows it do not count.
-        assert_eq!(found.len(), 3 + (1 << 12) + (8 - 2));
+        assert_eq!(found.len(), 3 + (1 << (MAX_NESTING + 1)) + (8 - 2));
         assert!(places(&now[0]).all(|place| found.contains_key(&place)));
-        assert_eq!(keeping(&kept, &now), kept, "nothing is added past the limit");
+        assert!(keeping(&kept, &now).is_err());
         let many = vec![grid(100, 100); 40];
         assert!(counted(&many).count() < many.len());
         assert_eq!(numbers(&many, &now).len(), 9999);

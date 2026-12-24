@@ -11496,6 +11496,16 @@ fn rectangular_pattern_reference_distributes_seven_holes_and_follows_the_edge() 
         }}),
     );
     check(&reopened, 230.0, 16.0, Some(3));
+
+    // An older design has no stored grids. A referenced pattern with no live seed
+    // must not reserve numbers before the first actual copy is made.
+    let mut doc = (*s.doc).clone();
+    let pattern = doc.features.last_mut().unwrap();
+    pattern.copy_places.clear();
+    let id = pattern.id;
+    doc.features.iter_mut().find(|f| f.name == "Seed hole").unwrap().suppressed = true;
+    let suppressed = Session::new(doc);
+    assert!(suppressed.doc.feature(id).unwrap().copy_places.is_empty());
 }
 
 #[test]

@@ -651,8 +651,20 @@ impl crate::Feature {
     /// [`Feature::copy_places`] for a copy of this feature whose sources have the ids `ids` gives them.
     pub fn copy_places_with(&self, ids: &BTreeMap<u64, u64>) -> Vec<Vec<crate::CopyLevel>> {
         let mut places = self.copy_places.clone();
+        if places.is_empty() || ids.is_empty() {
+            return places;
+        }
+        // A retired source may have the same id as a new destination. Give those
+        // destinations' former owners the ids vacated by this transfer. This extends
+        // a one-to-one transfer to a permutation, including paths kept only in history.
+        let sources: BTreeSet<_> = ids.keys().copied().collect();
+        let targets: BTreeSet<_> = ids.values().copied().collect();
+        let retired: BTreeMap<_, _> = targets.difference(&sources).copied().zip(sources.difference(&targets).copied()).collect();
         for level in places.iter_mut().flatten() {
-            level.0 = crate::FeatureId(ids.get(&level.0.0).copied().unwrap_or(level.0.0));
+            let crate::FeatureId(owner) = level.0;
+            if let Some(&mapped) = ids.get(&owner).or_else(|| retired.get(&owner)) {
+                level.0 = crate::FeatureId(mapped);
+            }
         }
         places
     }
@@ -1159,7 +1171,10 @@ mod clone_tests {
         let bodies = BTreeMap::from([("Source".into(), "Joined".into())]);
         assert!(feature.remap_clone(&ids, &BTreeMap::new(), &bodies, &BTreeMap::new(), None).is_err());
         let mut feature = before.clone();
+        let level = |id| crate::CopyLevel(crate::FeatureId(id), 1, 1);
+        feature.copy_places = vec![vec![level(0), level(17)], vec![level(0), level(7)]];
         feature.remap_references_in_place(&ids, &BTreeMap::new(), &bodies).unwrap();
+        assert_eq!(feature.copy_places, [vec![level(0), level(7)], vec![level(0), level(17)]]);
         let FeatureKind::Mirror { features, plane, bodies, placements, .. } = &feature.kind else { panic!("expected mirror") };
         assert_eq!(features, &[crate::names::FeatureId(17)]);
         assert_eq!(bodies, &[crate::BodyName("Joined".into())]);
