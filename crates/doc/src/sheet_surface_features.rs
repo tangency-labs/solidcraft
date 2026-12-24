@@ -9,8 +9,9 @@
 //! at its own angle and height, to its own side: the stretches' bends butt where they meet. A
 //! flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
 //! the edge by the rule's relief width at each corner of the hole, where its bend reliefs lie
-//! inside the hole and leave the hole's sides as drawn (a hem there likewise); one whose flat does
-//! not lie clear in the hole is refused when the sheet is built (see
+//! inside the hole and leave the hole's sides as drawn (a hem there likewise). With no relief width
+//! the flange takes the edge's whole width, and the blank is cut with no width along its sides. One
+//! whose flat does not lie clear in the hole is refused when the sheet is built (see
 //! `sheet_surface::refuse_overlaps`).
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
@@ -5252,6 +5253,11 @@ impl LapBand {
     /// The point of the band's inner line `s` along the rip from its start.
     pub(crate) fn inner(&self, s: f64) -> Vec2 {
         self.start + self.way * s + self.into * self.cut
+    }
+
+    /// The band's part from `lo` to `hi` along the rip from its start.
+    pub(crate) fn stretch(&self, lo: f64, hi: f64) -> Region2 {
+        cad_geom::loop_lines::band_beside(self.start, self.way, (lo, hi), self.into * self.cut)
     }
 
     /// Whether both ends of the edge `a`–`b` lie in the band, within a rounding.
