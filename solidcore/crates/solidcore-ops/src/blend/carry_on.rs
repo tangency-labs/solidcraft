@@ -9,8 +9,6 @@
 //! itself; this module holds the order of the steps and what each keeps. It computes no
 //! geometry of its own.
 
-use std::cell::Cell;
-
 use cad_geom::Aabb3;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
@@ -245,11 +243,8 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
 ///
 /// A face whose blend fails with the face carried on, that rolls off the other face and
 /// loses the carried face, or whose blend adds material behind the other face
-/// ([`fills_behind_other`]), gives way to the next. After the last of these there is no next where
-/// the other face runs on smoothly into a face that turns back within the blend's reach
-/// ([`CarriedFace::other_turns`]): what the blend adds would be kept only as far as that face's flat
-/// part goes, and end there in a step. `Ok(None)` where no face builds and none failed at a later
-/// step.
+/// ([`fills_behind_other`]), gives way to the next. `Ok(None)` where no face builds and none
+/// failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -260,7 +255,6 @@ pub fn carry_on<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
-    let cut_off = Cell::new(false);
     // `Err(None)`: the face does not apply.
     let carry = |c: &CarriedFace| -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
         let plane = Plane {
@@ -363,10 +357,6 @@ pub fn carry_on<O: CarryOnOps>(
             }
         };
         if added.is_some_and(|added| fills_behind_other(ops, c, &added, room.room)) {
-            // the other face carried on would be cut off where its flat part ends
-            if c.other_turns.is_some_and(|turns| turns.from < room.room) {
-                cut_off.set(true);
-            }
             return Err(None);
         }
         let joined = ops
@@ -396,7 +386,6 @@ pub fn carry_on<O: CarryOnOps>(
     for c in found {
         match carry(c) {
             Ok(b) => return Ok(Some(b)),
-            Err(None) if cut_off.get() => break,
             Err(None) => {}
             Err(Some(f)) => {
                 first.get_or_insert(f);

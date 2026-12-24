@@ -593,6 +593,15 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         let cos = normal.dot(other).clamp(-1.0, 1.0);
         let half_tan = ((1.0 - cos) / (1.0 + cos).max(f64::MIN_POSITIVE)).sqrt();
         let need = radius * half_tan.max(1.0);
+        // a face that turns back before the contact line: the round rolls on over what it turns
+        // into, and carried on it would be kept only as far as the flat part (solidcraft#38511)
+        let off = normal.cross(along);
+        let off = if off.dot(other) < 0.0 { -off } else { off };
+        if turns_back(k, b, (face, e), origin, [normal, off], tol)?
+            .is_some_and(|t| t.from < radius * half_tan)
+        {
+            continue;
+        }
         let Some(outline) = slab_outline(length, at_start, at_end, need, reach)? else {
             continue;
         };
