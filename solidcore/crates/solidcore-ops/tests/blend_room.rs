@@ -3132,19 +3132,28 @@ fn an_edge_between_two_narrow_faces_is_chamfered_with_the_edges_beyond_both() {
     }
 }
 
-/// A strip's top edge picked with its two long ones, a small boss in the band's way (#36478): the
-/// chain's own construction builds it, as in 0.69.0, whose volumes these are.
+/// A strip's top edge picked with its two long ones, a small boss on the top in the band's way
+/// (#36478, #36570): 0.69.0 cut the boss loose and took its foot. It stands on the blends, whole
+/// above the top, in one solid with the part.
+///
+/// The volume is the part's without the boss, the `3 pi r^2` of the boss above the top and the
+/// column kept under it. The section `h` below the top is the block's less what the two long
+/// blends take and what lies nearer the strip than the top blend's section there. Under the round
+/// the column reaches down to the blends' faces: 7760.264135 + 1.026358 + 0.284740. Under the
+/// chamfer that is 7967.968603, but the long chamfers' planes miss 0.0126 mm2 of the boss's foot,
+/// and that sliver goes on down as far as the kept layer does, four times the chamfer.
 #[test]
-fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
+fn a_strip_with_its_end_edge_beside_a_boss_keeps_the_boss() {
     all_fixes();
-    for (c, size, kind, [x, y], r, named) in [
+    for (c, size, kind, [x, y], r, want, sliver) in [
         (
             1.0,
             1.309,
             Blend::Chamfer,
             [2.12, 19.89],
             0.11,
-            7967.913992065221,
+            7967.968603,
+            0.0126378 * 4.0 * 1.309,
         ),
         (
             3.0,
@@ -3152,7 +3161,8 @@ fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
             Blend::Round,
             [9.06, 19.67],
             0.33,
-            7761.013820990624,
+            7761.575233,
+            0.0,
         ),
     ] {
         let cut = [
@@ -3176,7 +3186,21 @@ fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
         blend(&b, kind, &edges, &[size; 3], &[], Corners::Filled).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         let got = b.volume(1e-12).unwrap();
-        assert!((got - named).abs() < 1e-6, "{kind:?}: {got} vs {named}");
+        assert!(
+            got > want - 2e-5 && got < want + sliver + 2e-5,
+            "{kind:?}: {got} vs {want}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{kind:?}");
+        let over = prism(
+            &[(-1.0, -1.0), (21.0, -1.0), (21.0, 21.0), (-1.0, 21.0)],
+            9.0,
+        );
+        let over = placed(over, [0.0, 0.0, 20.0], [0.0, 0.0, 1.0]);
+        let above = with_tool(b, over, BooleanOp::Intersect)
+            .volume(1e-12)
+            .unwrap();
+        let whole = 3.0 * std::f64::consts::PI * r * r;
+        assert!((above - whole).abs() < 1e-6, "{kind:?}: {above} vs {whole}");
     }
 }
 
