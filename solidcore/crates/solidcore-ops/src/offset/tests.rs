@@ -18546,8 +18546,7 @@ fn footed_boss(boss: &Boss, r: f64, f: f64) -> Body {
 }
 
 /// Shells `boss` on its plate by each of `walls`, open at the bottom and closed, and compares the
-/// volume, the counts and the check with the closed forms of [`Boss`]. The misses. Closed only up
-/// to a wall of `r`: with no face open a thicker one is still refused.
+/// volume, the counts and the check with the closed forms of [`Boss`]. The misses.
 fn footed_boss_misses(
     boss: &Boss,
     r: f64,
@@ -18563,9 +18562,6 @@ fn footed_boss_misses(
     let first = order(&made);
     for &t in walls {
         for open in [true, false] {
-            if !open && t > r {
-                continue;
-            }
             let (body, o) = made.copy_with_order(&first).unwrap();
             let bottom = body.face_at(&o, [30.0, 23.0, 0.0], 1.0).unwrap().unwrap();
             if let Some(m) = turn {
@@ -18647,6 +18643,26 @@ fn a_boss_with_a_rounded_foot_too_narrow_for_the_wall_is_left_as_it_is() {
     assert!(shell(&body, &o, &[bottom], -10.5).is_err());
     assert_eq!(body.counts().unwrap(), counts);
     assert!(rel(volume(&body), was) < 1e-12);
+}
+
+/// solidcraft#33240: with no face open, a wall of which two are thicker than the plate (7.5 in a
+/// plate 14 thick) lets the hollow's floor and the inset of the plate's top pass each other round
+/// the boss: the hollow left in the boss has no plate part, a shape that is not made here. A wall of
+/// 12 leaves no hollow at all. The deepest point is under the middle of the boss, as far from the
+/// bottom as from the foot rounds, whose axes run 12.5 to each side at the height 16.5:
+/// `z = sqrt(12.5^2 + (16.5 - z)^2) - 2.5`, so `38 z = 422.25` and `z = 11.11`. Both are refused,
+/// and the body stays as it was.
+#[test]
+fn a_closed_boss_on_a_plate_thinner_than_two_walls_is_left_as_it_is() {
+    all_fixes();
+    let body = footed_boss(&Boss::block(true), 4.0, 2.5);
+    let o = order(&body);
+    let (was, counts) = (volume(&body), body.counts().unwrap());
+    for t in [7.5, 12.0] {
+        assert!(shell(&body, &o, &[], -t).is_err(), "wall {t}");
+        assert_eq!(body.counts().unwrap(), counts, "wall {t}");
+        assert!(rel(volume(&body), was) < 1e-12, "wall {t}");
+    }
 }
 
 /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
