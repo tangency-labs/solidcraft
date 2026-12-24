@@ -1,0 +1,34 @@
+{
+  "en": {
+    "settings.planar_face_joints": "Mate planar faces in Joint",
+    "settings.planar_face_joints_help": "When two planar faces are selected, keep the second component in place, move the first as little as possible, and allow sliding and turning in the plane."
+  },
+  "ja": {
+    "settings.planar_face_joints": "Jointで平面を面拘束",
+    "settings.planar_face_joints_help": "2つの平面を選択したとき、2番目のコンポーネントを固定し、1番目のコンポーネントを最小限移動します。面内の移動と回転は許容します。"
+  },
+  "ar": {
+    "settings.planar_face_joints": "قيّد الأوجه المستوية في المفصل",
+    "settings.planar_face_joints_help": "عند تحديد وجهين مستويين، أبقِ المكوّن الثاني في موضعه، وحرّك الأول بأقل قدر ممكن، واسمح بالانزلاق والدوران في المستوى."
+  },
+  "he": {
+    "settings.planar_face_joints": "הצמד פאות מישוריות במפרק",
+    "settings.planar_face_joints_help": "בעת בחירת שתי פאות מישוריות, השאר את הרכיב השני במקומו, הזז את הראשון מעט ככל האפשר ואפשר החלקה וסיבוב במישור."
+  },
+  "vi": {
+    "settings.planar_face_joints": "Ghép các mặt phẳng trong Khớp",
+    "settings.planar_face_joints_help": "Khi chọn hai mặt phẳng, giữ nguyên vị trí thành phần thứ hai, dịch chuyển thành phần đầu tiên ít nhất có thể và cho phép trượt và xoay trong mặt phẳng."
+  },
+  "zh": {
+    "settings.planar_face_joints": "在接头中配合平面",
+    "settings.planar_face_joints_help": "选择两个平面时，保持第二个组件的位置，以最小幅度移动第一个组件，并允许在平面内滑动和转动。"
+  },
+  "de": {
+    "settings.planar_face_joints": "Ebene Flächen im Gelenk zusammenfügen",
+    "settings.planar_face_joints_help": "Bei Auswahl zweier ebener Flächen bleibt die zweite Komponente an ihrem Platz. Die erste wird möglichst wenig bewegt und kann in der Ebene gleiten und sich drehen."
+  },
+  "ko": {
+    "settings.planar_face_joints": "조인트에서 평면 결합",
+    "settings.planar_face_joints_help": "두 평면을 선택하면 두 번째 구성요소를 제자리에 두고 첫 번째 구성요소를 최소한으로 이동하며 평면 내 이동과 회전을 허용합니다."
+  }
+}

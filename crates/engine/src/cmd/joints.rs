@@ -85,6 +85,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          b's z against a's as two faces meet - two plane or axis datums mate aligned, each part keeping its side of the datum, and flip mates them; \
          true: b's z along a's, so two origins given at one point with the same z and x stay as they are; \
          a point origin without x takes its x from z, so give x on both, or use joint.as_built, to keep a turned part where it is); \
+         match_planar_faces?: bool (planar joint between two planar faces only: a stays, b moves as little as possible, flip reverses the nearest facing, offset is taken from b's current side); \
          offset_x?, offset_y?: lateral mm in a's frame or an expression the joint follows; offset?: mm or an expression; angle?: deg or an expression (an angle relation's tilt from mated; for other joints a fixed turn about the joint's axis that `values` start from and don't include, and the default \
          is none, or a half turn where that turns b less, so faces that already meet stay as they are); name?; quiet?: bool (leave \
          out dof and fixed). An expression for offset, angle or a value is \
@@ -2708,17 +2709,19 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     for side in [&j.a, &j.b] {
         not_placed_by_mirror(s, side, cmd)?;
     }
+    let match_faces = cmd == "joint.create" && bool_(p, "match_planar_faces") == Some(true);
+    let fixed_face = if match_faces { Some(match_planar_faces(s, &mut j, p, cmd)?) } else { None };
     // Relations, constraints and loop-closing typed joints start where their parts are. A typed joint in
     // an open chain keeps its usual initial values; explicitly supplied values also keep theirs.
     // A joint on a plane or axis side anchors its part to that geometry: it starts where its
     // parts are too, so the part keeps its place on the plane (or along the axis) instead of
     // jumping to the geometry's origin.
-    if p.get("values").is_none()
-        && p.get("value").is_none()
-        && (j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j))
-        && let Some(q) = joints::relation_values(&s.doc, &s.model.state(), &j)
-    {
-        j.values = q;
+    if p.get("values").is_none() && p.get("value").is_none() && (match_faces || j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j)) {
+        if let Some(q) = joints::relation_values(&s.doc, &s.model.state(), &j) {
+            j.values = q;
+        } else if match_faces {
+            return Err(bad(cmd, "the planar faces could not be matched"));
+        }
     }
     // It starts at its values inside its limits. A value moved to a limit moves the part as it
     // is joined, which the answer says.
@@ -2760,8 +2763,14 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
     s.doc_mut().assembly.joints.push(j);
     let mut sol = resolve(s);
-    if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
+    if !match_faces && sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
         sol = resolve(s);
+    }
+    if let Some((origin, before)) = fixed_face {
+        let after = s.doc.origin_world(&s.model.state(), &origin).map_err(|e| bad(cmd, e.to_string()))?;
+        if sol.conflicts.iter().any(|(c, ..)| *c == id) || after.iter().flatten().zip(before.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-8) {
+            return Err(bad(cmd, "the planar faces cannot be matched while the fixed component stays in place"));
+        }
     }
     // Welded parts are fixed to each other: a joint whose loop through a weld can't close would
     // pull them apart, and is refused (the design goes back as after any failed command).
@@ -2791,6 +2800,33 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     let marker =
         if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[id], &[id])? } else { None };
     reply(cmd, JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
+}
+
+/// Set the facing and signed gap for the nearest match of two planar face origins. Keep the
+/// reference frame to check that the solve does not move the fixed side.
+fn match_planar_faces(s: &Session, j: &mut Joint, p: &Value, cmd: &str) -> Result<(JointOrigin, solidcraft_doc::Mat)> {
+    if j.kind != JointKind::Planar || !matches!(j.a.snap, Snap::FaceCenter { .. }) || !matches!(j.b.snap, Snap::FaceCenter { .. }) {
+        return Err(bad(cmd, "`match_planar_faces` needs a planar joint between two planar faces"));
+    }
+    if ["offset_x", "offset_y", "angle"].iter().any(|key| filled(p, key).is_some())
+        || persistent_alignment(&j.a).is_some()
+        || persistent_alignment(&j.b).is_some()
+    {
+        return Err(bad(cmd, "face matching uses only a normal offset and the two face references"));
+    }
+    let st = s.model.state();
+    let a = s.doc.origin_world(&st, &j.a).map_err(|e| bad(cmd, e.to_string()))?;
+    let b = s.doc.origin_world(&st, &j.b).map_err(|e| bad(cmd, e.to_string()))?;
+    let normal = solidcraft_doc::apply_vector(&a, Vec3::Z);
+    let other = solidcraft_doc::apply_vector(&b, Vec3::Z);
+    j.flip ^= normal.dot(other) > 0.0;
+    j.angle = 0.0;
+    let gap = (solidcraft_doc::apply_point(&b, Vec3::ZERO) - solidcraft_doc::apply_point(&a, Vec3::ZERO)).dot(normal);
+    if gap < 0.0 {
+        j.offset = -j.offset;
+        j.exprs.offset = j.exprs.offset.take().map(|expr| format!("-({expr})"));
+    }
+    Ok((j.a.clone(), a))
 }
 
 /// The weld (`W1`, from its joint's name `W1 weld`) on a loop through joint `id` that does not close, if

@@ -357,6 +357,10 @@ pub struct JointForm {
     lost_sides_key: Option<u64>,
     /// Backend A/B -> primary UI row, captured when this creation dialog opens.
     pub primary_order: [usize; 2],
+    /// Whether the creation dialog uses the planar face preference.
+    planar_face_joints: bool,
+    /// The type the dialog had before two planar faces were picked.
+    before_face_match: Option<usize>,
     /// As-built: each component picked whole (its Browser row, or the component selected when
     /// the dialog opened). Its bodies are one side, not parts to separate; a record goes once any
     /// of its bodies leaves Components.
@@ -428,6 +432,8 @@ impl JointForm {
             lost_sides: Default::default(),
             lost_sides_key: None,
             primary_order: [0, 1],
+            planar_face_joints: false,
+            before_face_match: None,
             whole_components: Vec::new(),
         }
     }
@@ -501,6 +507,20 @@ impl JointForm {
     }
     pub(crate) fn joint_kind(&self) -> JointKind {
         TYPES.get(self.kind).and_then(|t| JointKind::parse(t)).unwrap_or(JointKind::Rigid)
+    }
+
+    fn matches_planar_faces(&self, app: &SolveApp, inputs: &[SelInput]) -> bool {
+        self.planar_face_joints
+            && self.editing.is_none()
+            && !self.as_built
+            && self.between_faces == [false; 2]
+            && inputs.iter().skip(self.alignment_base()).all(|input| input.items.is_empty())
+            && (0..2).all(|row| {
+                inputs
+                    .get(row)
+                    .and_then(|input| snap_in(app, input, input.items.first()?))
+                    .is_some_and(|snap| snap.kind == SnapKind::FaceCenter && snap.param.get("face").is_some())
+            })
     }
 
     fn side_start(&self, row: usize) -> usize {
@@ -594,6 +614,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "component.create" => (Asm::NewComponent { name: String::new(), activate: true }, vec![SelInput::new("Bodies (optional)", BODIES, true)]),
         "joint.create" => {
             let mut form = JointForm::new(false, &app.session.doc);
+            form.planar_face_joints = app.preferences.planar_face_joints;
             let moving_first = app.preferences.joint_moving_first;
             if moving_first {
                 form.primary_order = [1, 0];
@@ -2228,14 +2249,31 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 let target = format!("dialog:joint_error_{i}");
                 host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
+            let face_match = f.matches_planar_faces(app, inputs);
+            if face_match {
+                f.before_face_match.get_or_insert(f.kind);
+                if let Some(planar) = TYPES.iter().position(|kind| *kind == "planar") {
+                    f.select_kind(planar, &app.session.doc);
+                }
+            } else if let Some(previous) = f.before_face_match.take() {
+                f.select_kind(previous, &app.session.doc);
+            }
             let mut selected = f.kind;
-            host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
-            kind_icons(host, &mut selected);
-            f.select_kind(selected, &app.session.doc);
+            host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS).enabled(!face_match)]);
+            if !face_match {
+                kind_icons(host, &mut selected);
+                f.select_kind(selected, &app.session.doc);
+            }
             let hint = f.unnamed(&app.session.doc);
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
-            if !f.as_built {
+            if face_match {
+                enter |= host.show([Field::expr("joint_offset_z", "ui.offset", &mut f.offset[2], "")]);
+                host.show([
+                    Field::toggle("flip", "Flip", &mut f.flip),
+                    Field::toggle("capture_position", "joint.capture_position", &mut f.capture_position),
+                ]);
+            } else if !f.as_built {
                 let base = f.alignment_base();
                 let selected = f
                     .alignment_order
@@ -4117,6 +4155,19 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             out
         }
         Asm::Joint(f) => {
+            if f.matches_planar_faces(app, inputs) {
+                let a = snap(1, "component 2's joint origin")?;
+                let b = snap(0, "component 1's joint origin")?;
+                let mut p = json!({ "type": "planar", "a": a.param, "b": b.param, "match_planar_faces": true,
+                    "flip": f.flip, "offset": f.offset[2], "capture": f.capture_position });
+                if !f.name.trim().is_empty() {
+                    p["name"] = json!(f.name.trim());
+                }
+                if f.joint_kind() == JointKind::Planar {
+                    p["limits"] = json!(f.limits.iter().map(|(on, lo, hi)| if *on { json!([lo, hi]) } else { Value::Null }).collect::<Vec<_>>());
+                }
+                return Ok(cmd("joint.create", p));
+            }
             let alignment = alignment_params(s, f, inputs)?;
             let kind = TYPES.get(f.kind).copied().unwrap_or("rigid");
             let jk = f.joint_kind();

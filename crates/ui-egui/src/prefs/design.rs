@@ -368,6 +368,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_section(ui, "assemblies", tr!(app, "prefs.assemblies"), |ui| {
             let response = setting::joint_moving_first(app, ui);
             crate::scenario::publish_target("prefs:joint_moving_first", response.rect);
+            let response = setting::planar_face_joints(app, ui);
+            crate::scenario::publish_target("prefs:planar_face_joints", response.rect);
 
             ui.horizontal_wrapped(|ui| {
                 let response = setting::joint_drag_trackball(app, ui).backing_on_hover_text(tr!(app, "prefs.joint_drag_trackball_help"));

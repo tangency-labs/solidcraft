@@ -784,6 +784,11 @@ pub struct CreateJointParams {
     /// or use joint.as_built, to keep a turned part where it is.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// Match two picked planar faces with the least movement of b, keeping a in place. Only
+    /// for a planar joint. Flip reverses the nearest facing; offset is measured from the side
+    /// where b lies. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_planar_faces: Option<bool>,
     /// The distance from a's frame to b's along z, in mm or an expression. Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
@@ -851,6 +856,7 @@ impl<'de> Deserialize<'de> for CreateJointParams {
             value,
             limits,
             flip: flag(&m, "flip")?,
+            match_planar_faces: flag(&m, "match_planar_faces")?,
             offset,
             offset_x,
             offset_y,
