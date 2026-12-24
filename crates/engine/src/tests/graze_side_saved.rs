@@ -198,6 +198,135 @@ fn cuts_along_a_spline_side_that_touches_the_flat_stay_as_they_were() {
     }
 }
 
+/// A plate and a bar whose flat y = 0 its spline side touches exactly and crosses close behind
+/// ([`a_crossing_close_behind_a_touch_never_gives_a_wrong_volume`]).
+struct TouchedPlate {
+    name: &'static str,
+    /// The sketch plane's origin and x direction.
+    at: ([f64; 3], [f64; 2]),
+    spline: &'static str,
+    /// The side's control points, evenly spaced along `long`: their heights over the flat.
+    heights: &'static [f64],
+    long: f64,
+    /// The plate's straight side, and its height.
+    top: f64,
+    high: f64,
+    /// How deep the bar reaches below the flat, where it starts, and its height.
+    bar: (f64, f64, f64),
+    operation: &'static str,
+    want: f64,
+    /// Whether it may be refused instead.
+    or_refused: bool,
+}
+
+/// #38047, review: an exact touch and a crossing behind it, between which the side leaves the flat by
+/// 4e-9 to 9e-6 mm only. With the crossing in, the strip between the two can be put on the wrong
+/// side of the flat, and the result then has the whole of the side below it. That is seen where the side is
+/// farthest from the flat, and the combine is done again without the crossing. The volumes are the
+/// integral of the plate's area on its side of the flat, over the height the bar takes.
+#[test]
+fn a_crossing_close_behind_a_touch_never_gives_a_wrong_volume() {
+    let plates = [
+        TouchedPlate {
+            name: "3.6e-7 between",
+            at: ([-0.521_220_918_121_954_9, 0.217_188_852_753_380_96, 0.0], [0.161_239_142_844_945_84, 0.986_915_365_578_339_4]),
+            spline: "sketch.spline.control_point",
+            heights: &[0.106_694_873_480_424_49, -0.333_628_396_032_151_3, 1.043_071_284_932_319_8, -3.260_604_976_667_28],
+            long: 29.515_216_153_881_11,
+            top: 4.801_407_993_826_551,
+            high: 2.0,
+            bar: (5.100_809_475_402_468, -1.0, 4.0),
+            operation: "cut",
+            want: 283.0477,
+            or_refused: false,
+        },
+        TouchedPlate {
+            name: "8.6e-6 between",
+            at: ([0.0; 3], [1.0, 0.0]),
+            spline: "sketch.spline.control_point",
+            heights: &[-0.104_563_443_041_764_08, 0.190_236_301_033_527_84, -0.345_514_502_208_187_2, 0.626_373_431_440_642_4],
+            long: 43.616_646_034_825_28,
+            top: 3.079_189_192_537_458_4,
+            high: 2.0,
+            bar: (3.179_467_861_405_321_6, -1.0, 4.0),
+            operation: "cut",
+            want: 259.8061,
+            or_refused: false,
+        },
+        TouchedPlate {
+            name: "4.0e-9 between",
+            at: ([-18.317_175_308_387_696, -9.300_041_890_209_911, 0.0], [0.806_306_384_274_021_5, 0.591_498_110_461_017_4]),
+            spline: "sketch.spline.control_point",
+            heights: &[-0.015_969_115_315_998_688, 0.078_978_582_678_864_35, -0.390_596_221_173_799, 1.931_687_495_177_979_2],
+            long: 12.244_819_957_886_182,
+            top: 4.107_017_927_463_634,
+            high: 8.0,
+            bar: (2.018_893_548_389_107, -1.0, 10.0),
+            operation: "cut",
+            want: 362.9679,
+            or_refused: false,
+        },
+        TouchedPlate {
+            name: "7.1e-6 between, degree 5",
+            at: ([-40.767_409_768_331_49, -11.930_983_007_326_745, -40.869_328_556_915_306], [-0.389_539_547_607_992_64, 0.921_009_739_823_287_8]),
+            spline: "sketch.spline.control_point_5",
+            heights: &[
+                1.368_522_362_629_966_3,
+                -0.978_962_455_719_428_3,
+                -0.277_410_413_086_274_9,
+                0.280_234_047_246_686_9,
+                -0.128_235_183_335_519_53,
+                0.045_714_121_219_906_145,
+            ],
+            long: 39.498_410_062_307_76,
+            top: 6.0,
+            high: 3.412_614_901_318_320_5,
+            bar: (9.0, -1.0, 5.412_614_901_318_321),
+            operation: "cut",
+            want: 793.9166,
+            or_refused: false,
+        },
+        TouchedPlate {
+            name: "2.6e-6 between, the part below the flat",
+            at: ([0.0; 3], [1.0, 0.0]),
+            spline: "sketch.spline.control_point",
+            heights: &[-0.605_286_246_107_007_2, 0.775_029_377_746_389_9, -0.992_050_638_679_948_4, 1.269_411_923_527_623],
+            long: 40.621_440_434_588_39,
+            top: 6.0,
+            high: 1.085_802_016_418_197_6,
+            bar: (9.0, 0.0, 0.542_901_008_209_098_8),
+            operation: "intersect",
+            want: 1.4632,
+            // (main refuses it)
+            or_refused: true,
+        },
+    ];
+    for p in plates {
+        let mut s = Session::default();
+        let ([x, y, z], [c, d]) = p.at;
+        let plane = |up: f64| json!({"origin": [x, y, z + up], "x_dir": [c, d, 0], "y_dir": [-d, c, 0]});
+        let steps = (p.heights.len() - 1) as f64;
+        let points: Vec<[f64; 2]> = p.heights.iter().enumerate().map(|(i, &h)| [p.long * (i as f64 / steps), h]).collect();
+        run(&mut s, "sketch.create", json!({"plane": plane(0.0), "name": "A"}));
+        run(&mut s, p.spline, json!({"points": points}));
+        run(&mut s, "sketch.line", json!({"points": [points.last(), [p.long, p.top], [0, p.top], points.first()]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": p.high, "operation": "new", "body_name": "P"}));
+        let (deep, from, thick) = p.bar;
+        run(&mut s, "sketch.create", json!({"plane": plane(from), "name": "B"}));
+        run(&mut s, "sketch.line", json!({"points": [[-1, -deep], [p.long + 1.0, -deep], [p.long + 1.0, 0], [-1, 0]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": thick, "operation": "new", "body_name": "T"}));
+        match s.execute("solid.combine", &json!({"target": "P", "tools": ["T"], "operation": p.operation})) {
+            Ok(_) => {
+                let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+                assert!((got - p.want).abs() < 1e-3, "{}: {got} against {}", p.name, p.want);
+            }
+            Err(why) => assert!(p.or_refused, "{}: {why}", p.name),
+        }
+    }
+}
+
 /// The volume the post of radius 2 and height 5 about the z axis shares with the ball of radius 3
 /// about (0, -2, 4), by Simpson's rule over z from the ball's pole at 1 to the post's top at 5. At each
 /// height the post's circle and the ball's, of radius `q` with `q² = 9 - (z - 4)²`, stand 2 apart and
