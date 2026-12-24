@@ -130,6 +130,23 @@ fn a_setback_too_short_for_the_fill_is_refused_naming_the_one_that_builds() {
     assert!(out.validity().is_empty(), "{:?}", out.validity());
 }
 
+/// #13832: a corner no setback builds is refused naming the corner and what rules the setbacks
+/// out, not only as "larger than the faces beside its edges allow". It stays the kind of refusal
+/// a smaller radius may cure ([`KernelError::TooLarge`]), which a fillet set to reduce its radius
+/// goes on from. The box of 40 x 30 x 3.55 rounded 3 and set back 3.5 at (40, 30, 3.55): the
+/// patch builds from 3.5595 on (the test above), longer than the upright edge.
+#[test]
+fn a_corner_no_setback_builds_is_named_with_the_cause() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 3.55)).unwrap();
+    let edges = [Vec3::new(20.0, 30.0, 3.55), Vec3::new(40.0, 15.0, 3.55), Vec3::new(40.0, 30.0, 1.775)];
+    let why = match fillet_setback(&b, &edges, 3.0, &[(Vec3::new(40.0, 30.0, 3.55), 3.5)]) {
+        Err(KernelError::TooLarge(why)) => why,
+        other => panic!("{:?}", other.map(|b| b.face_count())),
+    };
+    assert!(why.contains("the corner at (40.000, 30.000, 3.550)"), "{why}");
+    assert!(why.contains("the setback the patch needs does not fit on the corner's edges"), "{why}");
+}
+
 /// The pyramid on the rectangle (±10, ±6, 0) with its apex at (0, 0, 12), all eight edges
 /// rounded r 3/2 (brep-bench `fillet/rectangular-pyramid-all-edges`, MIT/Apache). No ball
 /// touches the four faces at the apex (the rectangle has no inscribed circle), so the apex
