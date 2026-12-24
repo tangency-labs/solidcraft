@@ -18,8 +18,9 @@
 //! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
 
 use solidcore::blend::round_into_wall::{
-    all_on, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
-    plan_on_spheres, run_no_further, sphere_faces, SphereWall, WallColumn, WallPiece,
+    all_on, edge_samples, end_points, join_pieces, lies_in_columns, on_feet, on_picked,
+    picked_points, plan, plan_on_spheres, run_no_further, sphere_faces, SphereWall, WallColumn,
+    WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, EdgeId};
@@ -578,8 +579,10 @@ fn build(
         .map(|c| c.tolerance)
         .chain(spheres.iter().map(|w| w.tolerance))
         .fold(0.0_f64, f64::max);
-    // the edges found, and whether the middles alone found all of them
-    let picked_again = |without: &Body| -> Result<Option<(Vec<usize>, bool)>> {
+    // the edges through the middles where those alone round all that shows, and all the pieces
+    // where they do
+    type Found = (Option<Vec<usize>>, Option<Vec<usize>>);
+    let picked_again = |without: &Body| -> Result<Found> {
         let samples = with_body("blend_into_walls", without, |k, b| {
             Ok(Ok::<_, Error>(edge_samples(k, b)?))
         })??;
@@ -600,7 +603,7 @@ fn build(
                     tolerance,
                 )?;
                 if through.is_empty() {
-                    return Ok(Ok::<_, Error>(None));
+                    return Ok(Ok::<_, Error>((None, None)));
                 }
                 for e in through {
                     if let Some(i) = native.iter().position(|&n| n == e) {
@@ -610,33 +613,42 @@ fn build(
                     }
                 }
             }
-            let through_middles = at.len();
-            for (i, &piece) in pieces.iter().enumerate() {
+            // what would be left sharp, or rounded past the picked edges' ends
+            let mut rounds_all = |at: &[usize]| -> solidcore::Result<bool> {
+                let found: Vec<EdgeId> =
+                    at.iter().filter_map(|&i| native.get(i).copied()).collect();
+                Ok(all_on(k, b, &found, &asked, tolerance)?
+                    && match ends {
+                        Some(ends) => run_no_further(b, &found, columns, ends)?,
+                        None => true,
+                    })
+            };
+            let mut every = at.clone();
+            let mut missed = Vec::new();
+            for (i, (&piece, &e)) in pieces.iter().zip(&native).enumerate() {
                 if piece && !at.contains(&i) {
-                    at.push(i);
+                    every.push(i);
+                    missed.push(e);
                 }
             }
-            let found: Vec<EdgeId> = at.iter().filter_map(|&i| native.get(i).copied()).collect();
-            // a stretch of a picked edge that is on none of them would be left sharp
-            if !all_on(k, b, &found, &asked, tolerance)? {
-                return Ok(Ok(None));
+            let middles_do = rounds_all(&at)?;
+            let every_does = rounds_all(&every)?;
+            // a missed piece matters only where it shows, outside the walls given back
+            let mut hidden = true;
+            for e in missed {
+                hidden = hidden && lies_in_columns(k, b, e, columns)?;
             }
-            if let Some(ends) = ends {
-                if !run_no_further(b, &found, columns, ends)? {
-                    return Ok(Ok(None));
-                }
-            }
-            let whole = at.len() == through_middles;
-            Ok(Ok(Some((at, whole))))
+            Ok(Ok((
+                (hidden && middles_do).then_some(at),
+                every_does.then_some(every),
+            )))
         })?
     };
-    let Some((mut at, whole)) = picked_again(&without)? else {
-        return Ok(None);
-    };
-    // Where the middles found every piece, the round is built on them as they lie: a design saved
-    // with it has a face for each, which its later features name. The pieces are joined only where
-    // the middles missed one, or where the round on them as they lie is refused.
-    if whole {
+    let (middles, every) = picked_again(&without)?;
+    // Where the middles found all that shows, the round is built on those edges as they lie: a
+    // design saved with it has a face for each, which its later features name. The pieces are
+    // joined only where the middles missed one, or where that round is refused.
+    if let Some(at) = &middles {
         let mut kept = Vec::new();
         for b in &back {
             kept.push(b.copy()?);
@@ -646,7 +658,7 @@ fn build(
         }
         match blend_and_give_back(
             without.copy()?,
-            &at,
+            at,
             kept,
             expect,
             kind,
@@ -659,6 +671,9 @@ fn build(
             Ok(None) | Err(_) => {}
         }
     }
+    let Some(mut at) = every else {
+        return Ok(None);
+    };
     let picked_ends = with_body("blend_into_walls", snapshot, |_, b| {
         Ok(Ok::<_, Error>(end_points(b, picked)?))
     })??;
@@ -674,11 +689,11 @@ fn build(
         )?))
     })??;
     if joined {
-        let Some((again, _)) = picked_again(&without)? else {
+        let Some(again) = picked_again(&without)?.1 else {
             return Ok(None);
         };
         at = again;
-    } else if whole {
+    } else if middles.as_ref() == Some(&at) {
         return Ok(None);
     }
     let kept = back.into_iter().chain(leaning).collect();

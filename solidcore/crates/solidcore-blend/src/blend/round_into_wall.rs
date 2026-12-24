@@ -1077,6 +1077,21 @@ pub fn picked_points(
     Ok(points)
 }
 
+/// Whether the edge `e` of the body `b` without the walls lies within the outlines of `columns`
+/// from end to end: the part's material is given back there, so a blend of it would not show.
+///
+/// # Errors
+/// The kernel's errors reading the edge.
+pub fn lies_in_columns(k: &Kernel, b: &Brep, e: EdgeId, columns: &[WallColumn]) -> Result<bool> {
+    for i in 0..=COVER {
+        let p = edge_point(k, b, e, f64::from(i) / f64::from(COVER))?;
+        if !columns.iter().any(|c| c.covers(p, c.tolerance)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether each of `points` ([`picked_points`]) lies on one of the edges `found` of the body `b`
 /// without the walls: elsewhere the picked edge would be left sharp.
 ///
