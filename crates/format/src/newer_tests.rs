@@ -410,7 +410,7 @@ fn a_list_many_elements_share_is_indexed_once() {
     let Some(kept) = kept else { panic!("nothing kept") };
     let (mut written, mut expected, mut not_back) = (known.clone(), known.clone(), Vec::new());
     let mut put = Restore::default();
-    apply(&kept, &mut written, &TOP, &mut put);
+    apply(&kept, &mut written, &TOP, false, &mut put);
     assert_eq!(put.lists.indexed, 2);
     apply_before(&kept, &mut expected, "", &mut not_back, &mut 0);
     assert_eq!(written, expected);
@@ -458,7 +458,7 @@ fn only_long_lists_looked_in_by_id_or_name_are_indexed() {
     let Some(kept) = kept else { panic!("nothing kept") };
     let mut written = known.clone();
     let mut put = Restore::default();
-    apply(&kept, &mut written, &TOP, &mut put);
+    apply(&kept, &mut written, &TOP, false, &mut put);
     assert_eq!((put.lists.indexed, put.lists.partners.len()), (1, 1));
     assert_eq!(written, file);
 }
