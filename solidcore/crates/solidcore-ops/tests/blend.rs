@@ -31550,30 +31550,45 @@ fn the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size() {
 /// F is 15 for the wide hexagon and 11 for the square, whose corner (6, 0) moves to (11, 0).
 /// The moved hexagon's farthest corners are (11, +-3.6): F = sqrt(133.96) < 11.6. The issue
 /// asks 2 of it, which does not fit and stays refused; 1 is chamfered.
+///
+/// Before the chamfer each loft has two caps and n walls, and 3 n edges. The n bands take the
+/// place of the foot's n arcs with two rails each and meet each other in n edges: n faces and
+/// 2 n edges more. The corners add to that where a crease between two walls is not square to
+/// the foot. The crease runs from P = 10 (cos a, sin a) to a corner of the polygon moved m
+/// sideways, a the corner's direction from the polygon's centre, so along the foot's tangent
+/// at P it leans m |sin a| over 20. With no lean (the centred polygon, and the corners on the
+/// line the polygon moved along) the two rails meet in one point on the crease. A leaning
+/// crease has them end at different points, joined by one more short edge, and at the most
+/// leaning ones, sin a = +-1, the corner is closed by a small triangle: one face and three
+/// edges more. The moved hexagon has two such triangles and four short edges (sin a = +-0.51),
+/// the moved square two triangles, the wide hexagon neither.
 #[test]
 fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
     all_fixes();
     let wide = HEXAGON.map(|[x, y]| [x * 12.5 / 6.0, y * 12.5 / 6.0]);
     let square = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]];
+    // the last two: the corner triangles and the short edges
     let cases = [
-        ("moved hexagon", &HEXAGON[..], 5.0, 11.6),
-        ("wide hexagon", &wide[..], 0.0, 15.0),
-        ("square", &square[..], 5.0, 11.0),
+        ("moved hexagon", &HEXAGON[..], 5.0, 11.6, 2, 4),
+        ("wide hexagon", &wide[..], 0.0, 15.0, 0, 0),
+        ("square", &square[..], 5.0, 11.0, 2, 0),
     ];
     let d = 1.0;
-    for (name, corners, aside, far) in cases {
+    let (mut counted, mut expected) = (Vec::new(), Vec::new());
+    for (name, corners, aside, far, triangles, short) in cases {
         let (loft, foot) = loft_from_circle_aside(corners, aside);
         let made = chamfered_copy(&loft, &foot, d).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{name}");
-        // n sides: two caps, n walls, n bands; 3 n edges before, less the foot's n, with two
-        // rails for each and n where two bands meet
         let n = corners.len();
-        let order = made.own_order();
+        let before = loft.own_order();
         assert_eq!(
-            (order.faces.len(), order.edges.len()),
-            (2 + 2 * n, 5 * n),
+            (before.faces.len(), before.edges.len()),
+            (2 + n, 3 * n),
             "{name}"
         );
+        let order = made.own_order();
+        counted.push((name, order.faces.len(), order.edges.len()));
+        expected.push((name, 2 + 2 * n + triangles, 5 * n + 3 * triangles + short));
         let h = |u: f64| (det::sqrt(u * u + 400.0) - u) / 20.0;
         let least_setback = d * h(10.0 + far) / h(10.0 - far);
         let least_sine = 20.0 / det::sqrt((10.0 + far) * (10.0 + far) + 400.0);
@@ -31585,6 +31600,8 @@ fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
             "{name}: {removed} removed, not between {least} and {most}"
         );
     }
+    // faces and edges of all three at once, so that one run shows each that differs
+    assert_eq!(counted, expected);
 
     let (loft, foot) = loft_from_circle_aside(&HEXAGON, 5.0);
     let refused = chamfered_copy(&loft, &foot, 2.0).map(|_| ());
