@@ -239,7 +239,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&ARC_CENTER_POINT_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("center, start, end (counter-clockwise from start; clockwise?: bool for clockwise) | center, start, sweep: signed degrees; construction?: bool", sketch_target_doc!(), connect_doc!(), created_doc!())),
+        .params(concat!("center, start, end (counter-clockwise from start; clockwise?: bool for clockwise) | center, start, sweep: signed degrees (with end: it must lie on the sweep's ray, within 1e-3 rad, else refused; clockwise: true beside a positive sweep is refused, clockwise: false beside a negative sweep is accepted and ignored); construction?: bool", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.polygon.inscribed", "Inscribed Polygon", crate::checked!("sketch.polygon.inscribed", polygon_inscribed))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -854,6 +854,7 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
         sk.wires.clone_from(&unsolved.wires);
     }
     if strict && !rep.keeps_orientation() {
+        let mut held = String::new();
         if rep.folded.is_empty() && rep.oversized.is_none() && !rep.failing.is_empty() {
             // The solve names the constraints it gave up on, which may leave out ones the conflict
             // needs and take in ones it does not: the edit's own new constraints, probed against
@@ -862,14 +863,15 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
             let probed = if new.is_empty() { Vec::new() } else { conflict_probe(sk, &new) };
             let had: Vec<String> =
                 if probed.is_empty() { rep.failing.iter().filter(|id| pre.iter().any(|p| p == *id)).cloned().collect() } else { probed };
+            held = fixed_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
             if had.is_empty() {
-                return Err(EngineError::Other(
-                    "that would over-constrain the sketch (it conflicts with what the other constraints already determine)".into(),
-                ));
+                return Err(EngineError::Other(format!(
+                    "that would over-constrain the sketch (it conflicts with what the other constraints already determine){held}"
+                )));
             }
             rep.failing = had;
         }
-        return Err(EngineError::Other(rep.failure(|f| format!("that would over-constrain the sketch (conflicts with {f})"))));
+        return Err(EngineError::Other(rep.failure(|f| format!("that would over-constrain the sketch (conflicts with {f}){held}"))));
     }
     // A solve that throws points far beyond the sketch found a far solution of its constraints,
     // not the one the edit means (a line squeezed to a point under a direction constraint, an
@@ -1485,7 +1487,7 @@ fn point_number_in(
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), Kind::Length) };
-            match doc.eval_point_expr(sk, &e) {
+            match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e)) {
                 Ok(x) => {
                     let x = crate::params::finite(x).ok_or_else(|| bad(cmd, must))?;
                     // The expression is kept when it names a parameter or a point, so the point
@@ -1729,6 +1731,9 @@ fn plane_ref_with(s: &Session, p: &Value, cmd: &str, index: face::IndexMode) -> 
         Some(Value::String(t)) if t.trim().is_empty() => None,
         given => Some(expr(p, "offset").ok_or_else(|| bad(cmd, format!("`offset` {}", crate::params::expr_problem(given))))?),
     };
+    if let Some(e) = &offset {
+        crate::cmd::features::typed(e).map_err(|why| bad(cmd, format!("offset: {why}")))?;
+    }
     Ok(match offset {
         Some(d) => PlaneRef::Offset { base: Box::new(base), distance: d },
         None => base,
@@ -3124,6 +3129,7 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
 /// (`sqrt(w*w + 1)` adds 1 in², not 1 mm²). Any other value is read as [`rebuilt_value`] reads it.
 pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
     use solidcraft_doc::expr;
+    crate::cmd::features::typed(e)?;
     if paper || kind != Kind::Length || expr::references(e).is_empty() {
         return rebuilt_value(doc, e, kind, paper);
     }
@@ -3140,6 +3146,7 @@ pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, p
 /// area or volume stays in mm² or mm³ ([`solidcraft_doc::Document::eval_as_features`]). A
 /// drawing sheet (`paper`) reads its own expressions in mm.
 pub(super) fn rebuilt_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
+    crate::cmd::features::typed(e)?;
     if paper || solidcraft_doc::expr::references(e).is_empty() {
         return doc.eval(e, kind);
     }
@@ -3390,6 +3397,45 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "`sweep` must be between -360 and 360 degrees (not 0)"));
             }
             let end = c.pos() + Vec2::from_angle((a.pos() - c.pos()).angle() + sw.to_radians()) * a.pos().dist(c.pos());
+            // The sweep decides the end, so an `end` beside it that lies elsewhere, or a
+            // `clockwise` that turns the other way, would be dropped without a word.
+            if p.get("end").is_some_and(|v| !v.is_null()) {
+                let given = req_parg_in(sk, doc, p, "end", cmd, paper)?;
+                // `end` only gives a direction from the centre: bring it to the radius, then compare.
+                // Two ends agree when their rays lie within 1e-3 rad (the chord at the radius is
+                // 1e-3 of it), so an `end` rounded to three or four figures, as scripts write
+                // it, still draws; only an end on a clearly different ray is refused.
+                let (radius, reach) = (a.pos().dist(c.pos()), given.pos().dist(c.pos()));
+                // An end on the centre has no direction, so it cannot agree with the sweep's.
+                if reach <= 1e-9 {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`end` [{}, {}] is at the centre, so it names no direction: give an `end` away from the centre, or `sweep` alone",
+                            given.pos().x,
+                            given.pos().y
+                        ),
+                    ));
+                }
+                if (c.pos() + (given.pos() - c.pos()) * (radius / reach)).dist(end) > 1e-3 * radius {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`sweep` {sw} ends the arc at [{}, {}], not at `end` [{}, {}]: give `end` or `sweep`, not two that differ",
+                            end.x,
+                            end.y,
+                            given.pos().x,
+                            given.pos().y
+                        ),
+                    ));
+                }
+            }
+            if sw > 0.0 && bool_(p, "clockwise").unwrap_or(false) {
+                return Err(bad(
+                    cmd,
+                    format!("`clockwise` turns the arc the other way from `sweep` {sw}: give a negative `sweep`, or drop `clockwise`"),
+                ));
+            }
             let cid = match &id {
                 Some(i) => i.clone(),
                 None => sk.fresh("a")?,
@@ -4240,6 +4286,13 @@ fn joined_to(sk: &Sketch, q: usize, new: &[String]) -> Vec<usize> {
 /// A sketch this large is not probed constraint by constraint for a conflict message.
 const CONFLICT_PROBE_MAX: usize = 64;
 
+/// Whether a probed sketch solves without collapsing or flinging anything.
+fn probe_holds(s: &Sketch) -> bool {
+    let mut t = s.clone();
+    let rep = solve_with(&mut t, &Hold::default(), None, Analysis::StatusOnly, None);
+    rep.ok() && shrunk(s, &t).is_none() && !flung(s, &t)
+}
+
 /// The sketch's own constraints (ids, in creation order) that keep the just-added constraints
 /// `new` unsatisfiable: each constraint whose removal lets the sketch solve again is dropped,
 /// so what is left is a set the new constraint genuinely conflicts with (a constraint the
@@ -4248,12 +4301,7 @@ const CONFLICT_PROBE_MAX: usize = 64;
 /// the sketch's own constraints — the new one asks the impossible of the geometry itself.
 pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     let is_new = |c: &solidcraft_sketch::Constraint| new.contains(&c.id);
-    let holds = |s: &Sketch| {
-        let mut t = s.clone();
-        let rep = solve_with(&mut t, &Hold::default(), None, Analysis::StatusOnly, None);
-        rep.ok() && shrunk(s, &t).is_none() && !flung(s, &t)
-    };
-    if sk.constraints.len() > CONFLICT_PROBE_MAX || holds(sk) {
+    if sk.constraints.len() > CONFLICT_PROBE_MAX || probe_holds(sk) {
         return Vec::new();
     }
     let mut keep: std::collections::HashSet<String> = sk.constraints.iter().filter(|c| !is_new(c)).map(|c| c.id.clone()).collect();
@@ -4263,11 +4311,46 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
         }
         let mut t = sk.clone();
         t.constraints.retain(|c| is_new(c) || (c.id != id && keep.contains(&c.id)));
-        if !holds(&t) {
+        if !probe_holds(&t) {
             keep.remove(&id);
         }
     }
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
+}
+
+/// The fixed curves that take part in the conflict of the constraints `conflict` (ids), in words
+/// to put after a refusal's list of constraints: Fix on a curve is a flag, not a constraint, so
+/// that list cannot name it (#36177). A fixed curve the conflict does not need is dropped, as
+/// [`conflict_probe`] drops constraints. Empty when none takes part or there are too many to probe.
+pub(crate) fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    // Projected geometry stays with its source: Fix/Unfix does not release it.
+    let fixed: Vec<usize> = sk.curves.iter().enumerate().filter(|(_, c)| c.fixed && c.link.is_none()).map(|(i, _)| i).collect();
+    if fixed.is_empty() || fixed.len() > CONFLICT_PROBE_MAX || conflict.len() > CONFLICT_PROBE_MAX {
+        return String::new();
+    }
+    let mut t = sk.clone();
+    t.constraints.retain(|c| conflict.contains(&c.id));
+    if probe_holds(&t) {
+        return String::new();
+    }
+    let mut held: Vec<String> = Vec::new();
+    for i in fixed {
+        let release = |t: &mut Sketch, fixed: bool| {
+            if let Some(c) = t.curves.get_mut(i) {
+                c.fixed = fixed;
+            }
+        };
+        release(&mut t, false);
+        if probe_holds(&t) {
+            release(&mut t, true);
+            held.extend(sk.curves.get(i).map(|c| format!("`{}` ({})", c.id, super::sketch_modify::kind_name(c))));
+        }
+    }
+    match held.split_last() {
+        None => String::new(),
+        Some((one, [])) => format!("; {one} is fixed, so it cannot move: Fix/Unfix releases it"),
+        Some((last, rest)) => format!("; {} and {last} are fixed, so they cannot move: Fix/Unfix releases them", rest.join(", ")),
+    }
 }
 
 /// The existing direction constraints (horizontal, vertical, angle, parallel …) that read one
@@ -7539,9 +7622,11 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
                     .collect::<Result<Vec<_>>>()?
             }
         };
-        if let Some(link) = super::sketch_create::text_link(sk, r).map(str::to_owned) {
+        if sk.closed_group_with(r).is_none()
+            && let Some(link) = super::sketch_create::text_link(sk, r).map(str::to_owned)
+        {
             let moving = sk.link_points(&link).into_iter().filter_map(|i| sk.point(i).map(|p| (i, p))).collect();
-            super::sketch_create::move_text(sk, &link, to - from, 0.0, Vec2::ZERO, false)?;
+            super::sketch_create::move_text(sk, &link, to - from, 0.0, Vec2::ZERO)?;
             return Ok((drag::Dragged { reached: 1.0, moving, ..Default::default() }, Left::Unsolved));
         }
         // The held solves work on the dimensions' current values (a solved step applies them).

@@ -25,7 +25,7 @@ mod smlib {
 
     #[cfg(test)]
     thread_local! {
-        /// For tests: how often this thread ran a boolean of two bodies, second tries counted.
+        /// For tests: how often this thread ran a boolean of two bodies, further tries counted.
         static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -52,16 +52,21 @@ mod smlib {
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
-    /// a spherical face still fails, once more with the latitudes on it found the other way
+    /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
     /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
-        let contacts =
-            || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r));
+        let contacts = || {
+            solidcore_ops::session::settling_contacts_held(
+                || boolean_as_read(a, b, op),
+                |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
+                |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
+            )
+        };
         let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made }
+        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -90,9 +95,57 @@ mod smlib {
         )
     }
 
-    /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
-    /// `operands` has a spherical face and the first answer fails `passes`
-    /// ([`solidcore_ops::session::settling_latitudes`], #37283).
+    /// `e`, with what to change where the kernel refused a union for lost material
+    /// ([`solidcore_ops::Error::UnionLostMaterial`]) and one of `operands` folds through itself:
+    /// the union is refused before its result is checked, where the fold is named otherwise.
+    fn naming_a_fold(e: KernelError, operands: &[&Body]) -> KernelError {
+        match e {
+            KernelError::Wrapper { call, error, note } if error.to_string().contains("the union lost material") => {
+                let folds = |b: &&Body| {
+                    let check = smlib_operand_ordered(b).ok().map(|(s, _)| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
+                    check.is_some_and(|c| crate::validation::folds(&c))
+                };
+                let note = if operands.iter().any(folds) { format!("{note}\n{}", crate::validation::FOLD_NOTE) } else { note };
+                KernelError::Wrapper { call, error, note }
+            }
+            e => e,
+        }
+    }
+
+    /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong
+    /// ([`solidcraft_smlib::Brep::refuting_point`], #36862), or the stop where the work was stopped.
+    /// `None` where none does, or where that cannot be told.
+    fn refuted(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, dips: &[[f64; 3]]) -> Option<KernelError> {
+        if dips.is_empty() {
+            return None;
+        }
+        let at = || -> Result<Option<[f64; 3]>> {
+            let (sa, sb, whole) = (a.smlib()?, b.smlib()?, result.map(Body::smlib).transpose()?);
+            sa.refuting_point(&sb, kind(op), whole.as_deref(), dips).map_err(|e| failed("operation", e))
+        };
+        match at() {
+            Ok(at) => at.map(|[x, y, z]| {
+                KernelError::Failed(format!(
+                    "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body dips through a face of the other and runs flush with it nearby: an intersection was missed"
+                ))
+            }),
+            Err(e) => stopped(&e).then_some(e),
+        }
+    }
+
+    /// `op` as SMLib names it.
+    fn kind(op: BoolOp) -> BooleanOp {
+        match op {
+            BoolOp::Union => BooleanOp::Union,
+            BoolOp::Cut => BooleanOp::Subtract,
+            BoolOp::Intersect => BooleanOp::Intersect,
+        }
+    }
+
+    /// `attempt`, tried again with the spheres read the other ways where one of `operands` has a
+    /// spherical face and the first answer fails `passes`: every latitude taken from the distance
+    /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
+    /// ([`solidcore_ops::session::settling_latitudes`]).
     fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
         let mut attempt = attempt;
         if operands.iter().any(|b| has_ball_face(b)) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
@@ -182,11 +235,7 @@ mod smlib {
 
     /// [`boolean`] of `a` and `b` as SMLib's `sa` and `sb`, each with its numbering.
     fn combine(a: &Body, b: &Body, (sa, oa): Operand, (sb, ob): Operand, op: BoolOp) -> Result<Option<Body>> {
-        let kind = match op {
-            BoolOp::Union => BooleanOp::Union,
-            BoolOp::Cut => BooleanOp::Subtract,
-            BoolOp::Intersect => BooleanOp::Intersect,
-        };
+        let kind = kind(op);
         // The operands tagged and combined, the tagged copies consumed (solidcore#3359). Where the
         // step is not checked now, an operand made for this operation alone (not a body's kept
         // form) is handed over and tagged itself, not copied first: nothing reads it after.
@@ -221,11 +270,12 @@ mod smlib {
                 Err(ref err)
                     if op == BoolOp::Union
                         && (ka.is_none() || kb.is_none())
-                        && matches!(
-                            err,
-                            solidcraft_smlib::Error::Solidcore(msg)
-                                if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use")
-                        ) =>
+                        && (matches!(err, solidcraft_smlib::Error::NotSolid)
+                            || matches!(
+                                err,
+                                solidcraft_smlib::Error::Solidcore(msg)
+                                    if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use")
+                            )) =>
                 {
                     let retry_a = match ka {
                         Some(s) => Ok(s),
@@ -277,7 +327,7 @@ mod smlib {
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made }
+        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.

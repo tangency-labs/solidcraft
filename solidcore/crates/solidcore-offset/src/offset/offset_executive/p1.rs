@@ -255,6 +255,8 @@ pub struct OffsetExecutive {
     shell_faces: Vec<FaceId>,
     /// The cavity source's collapsed triangles were given planar charts.
     pub(super) recharted_shell_triangles: bool,
+    /// (not upstream, solidcraft#37182) Which gaps in the offset faces' loops are closed.
+    pub(super) loop_gaps: super::step_gaps::LoopGaps,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -281,6 +283,11 @@ pub struct OffsetExecutive {
     exact_blunt_ends: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
+    /// (not upstream, #37378) whether a skin of the body moved over another whole
+    /// ([`Self::skin_swallowed`]).
+    skin_swallowed: bool,
+    /// (not upstream, #37378) whether such skins are taken out ([`Self::set_drop_swallowed`]).
+    drop_swallowed: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -297,6 +304,9 @@ pub struct OffsetExecutive {
     /// Not upstream (#36429): whether a local operation carries a torus that stays on round its
     /// tube ([`super::reach::carries_round`]).
     pub(super) carries_round: bool,
+    /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
+    /// a torus as that torus ([`Self::read_tori`]).
+    reads_tori: bool,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
     /// edge uses ([`Self::keep_unmoved_edges`]).
@@ -444,6 +454,7 @@ impl OffsetExecutive {
             create_offset_solid: false,
             shell_faces: Vec::new(),
             recharted_shell_triangles: false,
+            loop_gaps: super::step_gaps::LoopGaps::default(),
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
@@ -459,11 +470,14 @@ impl OffsetExecutive {
             rounded_thread_seam_joined: false,
             exact_blunt_ends: false,
             blunt_end_made: false,
+            skin_swallowed: false,
+            drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
             carries_round: false,
+            reads_tori: false,
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
@@ -654,6 +668,12 @@ impl OffsetExecutive {
     pub fn find_carries_round(&mut self, kernel: &Kernel, original: &Brep) -> Result<()> {
         self.carries_round = super::reach::carries_round(kernel, original, &self.moved_faces)?;
         Ok(())
+    }
+
+    /// Not upstream (#38089): a local operation's reach reads a face held as a net that is a torus
+    /// to its rounding as that torus, not as the net.
+    pub fn read_tori(&mut self) {
+        self.reads_tori = true;
     }
 
     /// Not upstream (solidcraft#19904): in a local operation, the faces the move closes
@@ -1138,6 +1158,7 @@ impl OffsetExecutive {
                 self.tangency_tol_radians,
                 &mut self.edge_bounds,
                 self.carries_round,
+                self.reads_tori,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses
@@ -1186,6 +1207,29 @@ impl OffsetExecutive {
     /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
     pub(crate) fn blunt_end_made(&self) -> bool {
         self.blunt_end_made
+    }
+
+    /// Has the offset keep the material by its winding where a skin of the body moved over
+    /// another whole. Without it the offset keeps every skin and only says so
+    /// ([`Self::skin_swallowed`]), for the caller to check the body as it is first.
+    pub(crate) fn set_drop_swallowed(&mut self) {
+        self.drop_swallowed = true;
+    }
+
+    /// Whether [`Self::set_drop_swallowed`] was asked for.
+    pub(super) fn drop_swallowed(&self) -> bool {
+        self.drop_swallowed
+    }
+
+    /// Says that a skin of the body moved over another whole.
+    pub(super) fn set_skin_swallowed(&mut self) {
+        self.skin_swallowed = true;
+    }
+
+    /// Whether the offset moved a skin of the body over another whole (a piece past the walls of
+    /// the hollow it lies in): the moved faces may then all lie inside the material and be gone.
+    pub(crate) fn skin_swallowed(&self) -> bool {
+        self.skin_swallowed
     }
 
     pub(super) fn refined_rounded_thread_corners(&self) -> bool {
@@ -2045,11 +2089,26 @@ impl OffsetExecutive {
         apex: crate::math::Point3,
         notifications: Option<&mut NotifyState<'_>>,
     ) -> Result<()> {
-        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
-        use crate::offset::construction::mitres::edges::{collapsed_rail, curve_to_bspline_rail};
         let curve = present(edge::curve(original_brep, edge)?, NO_OFFSET)?.clone();
         let interval = edge::interval(original_brep, edge)?;
-        let rail = curve_to_bspline_rail(kernel, &curve, interval)?;
+        self.build_wall_to_point(kernel, &curve, interval, apex, notifications)
+    }
+
+    /// Not upstream: the closing face ruled from `curve` over `interval` to the one point
+    /// `apex`, added to the offset B-rep. The rail collapsed onto the point keeps the
+    /// curve's degree, knots and weights, so the face is the exact ruled surface between
+    /// them.
+    pub(super) fn build_wall_to_point(
+        &mut self,
+        kernel: &mut Kernel,
+        curve: &Curve,
+        interval: Extent1d,
+        apex: crate::math::Point3,
+        notifications: Option<&mut NotifyState<'_>>,
+    ) -> Result<()> {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::offset::construction::mitres::edges::{collapsed_rail, curve_to_bspline_rail};
+        let rail = curve_to_bspline_rail(kernel, curve, interval)?;
         let to_apex = collapsed_rail(&rail, apex)?;
         let ruled = BSplineSurface::create_ruled_surface(&rail, &to_apex, SurfParamType::U)?;
         let new_surface = Surface::from(ruled);
@@ -3068,6 +3127,23 @@ impl OffsetExecutive {
                 }
             }
         }
+        // (not upstream, solidcraft#35983) A ball's zone at a dip merges before the faces it
+        // touches: its own two edges are then there for each of them to join, where two faces
+        // merged before it would meet along the thin zone's two sides as along one curve.
+        let mut first = Vec::new();
+        for &faceuse in &faceuses {
+            let touching = self.touching_at_ball_zone(kernel, original, faceuse)?;
+            if !touching.is_empty() {
+                first.extend(self.faceuse_to_faces.seconds(faceuse));
+            }
+            for [one, other] in touching {
+                for a in self.faceuse_to_faces.seconds(one) {
+                    for b in self.faceuse_to_faces.seconds(other) {
+                        relate_surface_pair(result, &mut no_ssi, a, b)?;
+                    }
+                }
+            }
+        }
         // (not in the fork, solidcore#3329) a wall and the strip carrying it on share a
         // surface
         for &(wall, strip) in &self.wall_extensions {
@@ -3106,10 +3182,89 @@ impl OffsetExecutive {
             offset,
             original.tolerance(),
             &no_ssi,
+            &first,
             notifications,
         );
         self.offset_brep = offset;
         result
+    }
+
+    /// (not upstream, solidcraft#35983) The pairs of face uses that meet only at an end of
+    /// `faceuse`, where its face is the zone of a ball between two circles through the same two
+    /// points and runs on smoothly across both: the ball at a dip in a round's radius, between
+    /// the round's two sides. Those are the two sides, and the zone with each face the round
+    /// runs along, which the ball touches at that point. Moved, they still only touch there. A
+    /// slight dip leaves the zone under a micron wide, and the merge would find the zone and the
+    /// face beside it, or the two sides, to coincide along a part of it.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology's selection and of the tangency test.
+    fn touching_at_ball_zone(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        faceuse: FaceuseId,
+    ) -> Result<Vec<[FaceuseId; 2]>> {
+        let face = input_faceuse_face(original, faceuse)?;
+        let ball = original
+            .face(face)?
+            .surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::BallPatch(_)));
+        if !ball {
+            return Ok(Vec::new());
+        }
+        let &[first, second] = face_edges(original, face)?.as_slice() else {
+            return Ok(Vec::new());
+        };
+        let mut beside = Vec::new();
+        let mut ends = Vec::new();
+        for edge_id in [first, second] {
+            if !edge::is_manifold(original, edge_id)? {
+                return Ok(Vec::new());
+            }
+            let start = edge::vertex(original, edge_id)?;
+            let mut at = [start, edge::other_vertex(original, edge_id, start)?];
+            at.sort_unstable();
+            ends.push(at);
+            let primary = present(eu::primary_edgeuse(original, edge_id)?, EDGE_NO_EDGEUSE)?;
+            if !eu2::is_tangent_sector(
+                kernel,
+                original,
+                primary,
+                self.tangency_tol_degrees(),
+                false,
+                true,
+            )? {
+                return Ok(Vec::new());
+            }
+            for edgeuse in edge::edgeuses(original, edge_id, None, None)? {
+                if eu::faceuse(original, edgeuse)? == Some(faceuse) {
+                    let radial = input_edgeuse_radial(original, edgeuse)?;
+                    beside.push(input_edgeuse_faceuse(original, radial)?);
+                }
+            }
+        }
+        let (&[a, b], &[before, after]) = (ends.as_slice(), beside.as_slice()) else {
+            return Ok(Vec::new());
+        };
+        if a != b || a[0] == a[1] || before == after {
+            return Ok(Vec::new());
+        }
+        let mut pairs = vec![[before, after]];
+        for v in a.into_iter().flatten() {
+            for other in self.faceuse_to_faces.all_firsts() {
+                if other == faceuse || other == before || other == after {
+                    continue;
+                }
+                let at_v = face_vertices(original, input_faceuse_face(original, other)?)?;
+                if at_v.contains(&v) {
+                    pairs.push([faceuse, other]);
+                }
+            }
+        }
+        Ok(pairs)
     }
 
     fn stitch_assembled_offset(
