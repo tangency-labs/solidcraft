@@ -34569,6 +34569,11 @@ mod pinched_floor {
     /// seam at [`APP_SEAM_DEG`] about its axis as the Cylinder tool makes it, the post's turned
     /// `turn_deg` more.
     fn bar_with_post(s: f64, turn_deg: f64) -> Body {
+        bar_with_post_at(s, 25.0, turn_deg)
+    }
+
+    /// [`bar_with_post`] with the post's axis at `x` (at scale 1).
+    fn bar_with_post_at(s: f64, x: f64, turn_deg: f64) -> Body {
         use solidcore_ops::boolean::union_all;
         let turned = |c: Body, x: f64, deg: f64| {
             let (sn, cs) = deg.to_radians().sin_cos();
@@ -34594,8 +34599,8 @@ mod pinched_floor {
             APP_SEAM_DEG,
         );
         let post = turned(
-            make_cylinder([25.0 * s, 0.0, 0.0], 10.0 * s, 20.0 * s).unwrap(),
-            25.0 * s,
+            make_cylinder([x * s, 0.0, 0.0], 10.0 * s, 20.0 * s).unwrap(),
+            x * s,
             APP_SEAM_DEG + turn_deg,
         );
         let bar = union_all(vec![bar, left, right]).unwrap();
@@ -34794,6 +34799,44 @@ mod pinched_floor {
     #[test]
     fn issue_36264_one_rim_and_the_foot_chamfer_1_by_0_5() {
         one_rim_and_the_foot_keep_the_unturned_solid(PostBlend::ChamferSides(1.0, 0.5));
+    }
+
+    /// tangency-labs/solidcraft#36264: a post as wide as the bar, on its middle: a 1 mm round of a
+    /// top rim and the post's foot with their tangent chain takes the whole foot, both its halves
+    /// between the two points where the rims touch it, so the foot leaves the post's seam no gap to
+    /// be turned into. What rounding left between the ends of the foot's arcs was taken for one,
+    /// the seam was put on such a point, and at some turns (0 in the app) the round was refused.
+    /// It is one solid at every turn, 16262.357258 mm³, as 0.70.0 gives it turned 60
+    /// degrees.
+    ///
+    /// The rounds of a ball rolling on these faces (the rims' first, then the foot's on what they
+    /// left) would leave 16260.0480 mm³, by quadrature: the corner patches at the two points hold
+    /// 2.3 mm³ more, in 0.70.0 too.
+    #[test]
+    fn issue_36264_post_on_the_middle_of_the_bar_rounds_at_every_turn() {
+        all_fixes();
+        let mut wrong = Vec::new();
+        for turn in (0..360).step_by(30) {
+            let b = bar_with_post_at(1.0, 10.0, f64::from(turn));
+            let picks = [[-15.0, 10.0, 10.0], [0.0, 0.0, 10.0]].map(|p| edge_at(&b, p));
+            let chain = tangent_chain(&b, None, &picks, &[], 2.0_f64.to_radians())
+                .unwrap()
+                .members;
+            match blend(&b, Blend::Round, &chain, &[1.0], &[], Corners::Filled) {
+                Ok(_) => {
+                    let faces = b.counts().unwrap()[0];
+                    let valid = b.check(CheckLevel::All).unwrap().is_valid();
+                    let v = volume(&b);
+                    if !valid || (v - 16_262.357_258).abs() > 1e-4 {
+                        wrong.push(format!(
+                            "turn {turn}: {v} mm³, {faces} faces, valid {valid}"
+                        ));
+                    }
+                }
+                Err(e) => wrong.push(format!("turn {turn}: {e}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// tangency-labs/solidcraft#36264: the post's foot, its seam at 180 degrees, picked as two

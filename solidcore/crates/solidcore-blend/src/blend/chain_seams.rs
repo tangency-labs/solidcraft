@@ -459,6 +459,13 @@ fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
 /// surface), with the turn in degrees, in `[0, 360)` from the input's seam. `None` where they
 /// leave no gap, or `f` has no surface.
 ///
+/// A gap no wider than twice the kernel's angular tolerance is none, as for the gaps between
+/// vertices ([`crate::topology::brep::seam_turn::cone_seam_in_vertex_gap`]): two arcs that meet
+/// at a vertex have their ends' angles computed apart, and what rounding leaves between them
+/// would put the seam on that vertex. A post as wide as the bar it stands on, all of its foot
+/// blended with the bar's rims, had its seam put on the point where a rim runs tangentially
+/// into the foot, five edges meeting there, and the round was refused (solidcraft#36264).
+///
 /// # Errors
 /// Those of reading the arcs and of [`seam_into_widest_gap`].
 pub fn analytic_seam_in_gap(
@@ -504,7 +511,11 @@ fn seam_in_gap(
         })
         .collect();
     let placed = seam_into_widest_gap(k, surface, &loops, &[], None, tol)?;
-    Ok(placed.u.angle.map(|by| (placed.surface, by)))
+    let least = 2.0 * k.tolerances.ang_tol_deg;
+    Ok(match (placed.u.angle, placed.u.gap) {
+        (Some(by), Some(gap)) if gap.length() > least => Some((placed.surface, by)),
+        _ => None,
+    })
 }
 
 /// The surface of face `f` (a closed B-spline or extrusion) with its seam on the u isoline in
