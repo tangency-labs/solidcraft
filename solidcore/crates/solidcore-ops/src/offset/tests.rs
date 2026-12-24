@@ -12083,7 +12083,7 @@ mod drafts {
             let closes = matches!(
                 refused,
                 Err(Error::OffsetRefused {
-                    why: OffsetRefusal::DraftConeCloses,
+                    why: crate::OffsetRefusal::DraftConeCloses,
                     ..
                 })
             );
