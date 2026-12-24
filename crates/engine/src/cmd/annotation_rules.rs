@@ -498,7 +498,7 @@ pub(super) struct Span<'a> {
     /// Square to that: through the plane, and in it.
     pub through: Vec3,
     pub beside: Vec3,
-    /// It runs from one end of an edge to its other end.
+    /// It runs from one end of an edge of the model, or of a projected face's outline, to its other end.
     pub one_edge: bool,
     pub ends: [End<'a>; 2],
 }
@@ -548,10 +548,14 @@ pub(super) fn span<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch,
         _ => return None,
     };
     let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
+    // A line drawn between two corners, a section or another sketch's curve is no edge of the model.
+    let projected = |link: &str| {
+        sketch.link(link).is_some_and(|l| l.kind != LinkKind::Intersect && matches!(l.source, LinkSource::Edge { .. } | LinkSource::Face { .. }))
+    };
     let one_edge = match taken {
-        [Taken::Point(p), Taken::Point(q)] => {
-            sketch.curves.iter().any(|curve| curve.kind.ends().is_some_and(|(a, b)| (a, b) == (p, q) || (a, b) == (q, p)))
-        }
+        [Taken::Point(p), Taken::Point(q)] => sketch.curves.iter().any(|curve| {
+            curve.kind.ends().is_some_and(|(a, b)| (a, b) == (p, q) || (a, b) == (q, p)) && curve.link.as_deref().is_some_and(projected)
+        }),
         _ => false,
     };
     let [a, b] = taken.map(|taken| end(s, plane, sketch, frame, dir, taken));

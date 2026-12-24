@@ -876,6 +876,47 @@ fn annotation_check_lists_a_frame_on_a_dimension_that_measures_no_feature_of_siz
     assert!(findings.iter().all(|f| f["fix"].as_str().unwrap().contains("annotation.frame.edit")), "{checked}");
 }
 
+/// #36558: a line drawn between two projected corners is no edge of the model, so the step between them
+/// stays no size. The model's own edge between the same two faces is one, and its length is a size.
+#[test]
+fn a_line_drawn_between_two_corners_leaves_a_step_no_size_and_an_edge_there_is_one() {
+    // The plate with a notch cut from its top right: its top (z 30) and the notch's floor (z 20) both
+    // face up, 10 apart. The notch's upright edge at x 60 runs from one to the other.
+    let notch = json!({"corner": [60, -1, 20], "length": 21, "width": 42, "height": 11, "operation": "cut"});
+    let corners = json!([{"vertex": [0, 0, 30], "body": "Box"}, {"vertex": [80, 0, 20], "body": "Box"}]);
+    let edge = json!([{"edge": [60, 0, 25], "body": "Box"}]);
+    for (entities, drawn, shape, found) in
+        [(&corners, false, "unknown", "not_a_size"), (&corners, true, "unknown", "not_a_size"), (&edge, false, "width", "zone_shape")]
+    {
+        let row = format!("{entities}, with a line drawn: {drawn}");
+        let mut s = model_fixture();
+        run(&mut s, "solid.box", notch.clone());
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let step = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]}));
+        assert!((step["measured"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{row}: {step}");
+        if drawn {
+            let sketch = &s.doc.annotations.planes[0].sketch;
+            let (ends, _) = sketch.constraints.iter().find(|c| c.id == "k1").unwrap().kind.indices();
+            let points: Vec<String> = ends.iter().map(|p| sketch.points[*p].id.clone()).collect();
+            run(&mut s, "sketch.line", json!({"sketch": plane, "points": points, "construction": true}));
+            let line = s.doc.annotations.planes[0].sketch.curves.last().unwrap();
+            assert_eq!((line.kind.ends(), line.link.as_deref()), (Some((ends[0], ends[1])), None), "{row}: it runs between the same two points");
+        }
+        let on = json!({"dimension": "k1"});
+        let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on, "characteristic": "position"}));
+        assert_eq!(choices["shape"], shape, "{row}: {choices}");
+        // A diameter zone fits no distance between two faces, and nothing is asked of a step's.
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": on, "at": [-60, 15], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true}),
+        );
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert_eq!(checked["counts"], json!([{"kind": found, "count": 1}]), "{row}: {checked}");
+        assert!(checked.get("unchecked").is_none(), "{row}: {checked}");
+    }
+}
+
 /// [`model_fixture`]'s box with its hole along Y, and one more of each shape a tolerance can be on:
 /// a counterbore on the hole's axis, a countersink in the top, a face at 45° and, on a second body,
 /// a free-form wall. On a front plane, datum A is the bottom (square to Z) and B the hole's wall (its
