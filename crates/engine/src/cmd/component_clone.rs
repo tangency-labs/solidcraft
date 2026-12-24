@@ -31,8 +31,8 @@ fn proof_work(members_a: usize, members_b: usize) -> Result<()> {
 
 /// Whether the copy's body is the original's own shape where the original's was: the same record
 /// (and, for a mesh body, the same mesh) under the same body offset. Nothing was rebuilt, so there
-/// is nothing to measure. A body made again (from STEP, or by features that came out differently)
-/// is not, and is measured.
+/// is nothing to measure. A body made again (from STEP, an imported mesh, whose copy gets a mesh of
+/// its own, or by features that came out differently) is not, and is measured.
 fn copied_exactly(original: &solidcraft_kernel::Body, from: Option<&Mat>, copy: &solidcraft_kernel::Body, to: Option<&Mat>) -> bool {
     from.unwrap_or(&solidcraft_doc::IDENTITY) == to.unwrap_or(&solidcraft_doc::IDENTITY)
         && (original.same_shape(copy) || (!original.is_mesh() && !copy.is_mesh() && original.same_content(copy)))

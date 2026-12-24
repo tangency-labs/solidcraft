@@ -3149,6 +3149,26 @@ fn a_pasted_component_equals_the_original_and_is_not_measured() {
     near(volume(&mut s, new), 8.0);
 }
 
+/// A body held with an offset, as the parts of an imported assembly are: its copy has the same
+/// offset, so it is not measured either (#35940).
+#[test]
+fn a_copied_body_with_the_same_offset_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    let offset = solidcraft_doc::rigid(cad_values::Vec3::new(7.0, -3.0, 11.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.5);
+    s.doc_mut().body_offsets.insert("Cube".into(), offset);
+    s.refresh();
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    let state = s.model.state();
+    let copied = state.bodies.iter().find(|b| s.doc.model_body_component(b) == new).unwrap();
+    assert_eq!(s.doc.model_body_offset(copied), Some(&offset));
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, new), 8.0);
+}
+
 /// What still has to be measured: another shape, and the same shape somewhere else.
 #[test]
 fn only_the_same_shape_in_the_same_place_is_an_exact_copy() {
