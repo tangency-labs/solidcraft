@@ -3872,10 +3872,10 @@ pub(crate) fn locate_projected_face(body: &ModelBody, name: &str, p: Vec3) -> Op
     }
 }
 
-/// A thread's saved face the body no longer has, recovered as the one round face it is now: a
-/// numbered piece of a round side ([`recover_numbered_round_face`]) or a round wall under an old
-/// index ([`recover_renumbered_round_face`]).
-fn recover_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
+/// The saved face of a thread or a joint origin the body no longer has, recovered as the one round
+/// face it is now: a numbered piece of a round side ([`recover_numbered_round_face`]) or a round
+/// wall under an old index ([`recover_renumbered_round_face`]).
+pub(crate) fn recover_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     recover_numbered_round_face(body, name, pick).or_else(|| recover_renumbered_round_face(body, name, pick))
 }
 
@@ -3939,7 +3939,8 @@ pub(crate) fn edge_inside_whole_face(body: &ModelBody, name: &str, at: Vec3) -> 
 
 /// A thread's numbered piece of a round side (`F1:side#2`) found as the whole side: it is the one
 /// face of its stem, a cylinder or cone (#16602). The pick may predate a diameter edit. A thread wants
-/// the whole face whatever piece it was saved on; no other feature may use this.
+/// the whole face whatever piece it was saved on, and a joint origin only its axis and rims, which
+/// are the same from every piece; no other feature may use this.
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
     // Thread recovery may project a stale pick only onto a face certified by history.

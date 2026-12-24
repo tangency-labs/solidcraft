@@ -41,6 +41,9 @@ fn gone(name: &str) -> DocError {
 /// When a change split the face into pieces that keep its name (a slot cut across a linked part's
 /// face), the piece the pick lies on stands for it, else the nearest piece when all of them lie on
 /// one plane ([`crate::name_lookup::split_face_piece_on`], #32313).
+///
+/// A hole's wall saved by a version that built it in pieces (`F13:bore:side:1`) is the one round
+/// wall it is now, when the pick lies on it or the piece's name still tells the wall ([`crate::name_lookup::recover_round_face`]).
 pub(super) fn named_face<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Vec3, name: &str) -> Result<NamedFace<'a>> {
     let bodies = component_bodies(doc, st, component);
     let nearest = |find: &dyn Fn(&ModelBody, Vec3) -> Option<(usize, Vec3)>, split: bool| {
@@ -56,7 +59,10 @@ pub(super) fn named_face<'a>(doc: &Document, st: &'a ModelState, component: u64,
             .min_by(|(a, _), (b, _)| a.total_cmp(b))
     };
     let whole = nearest(&|body, at| crate::naming::face_on_body(body, name, at), false);
-    if let Some((_, nf)) = whole.or_else(|| nearest(&|body, at| crate::name_lookup::split_face_piece_on(body, name, at), true)) {
+    if let Some((_, nf)) = whole
+        .or_else(|| nearest(&|body, at| crate::name_lookup::split_face_piece_on(body, name, at), true))
+        .or_else(|| nearest(&|body, at| crate::name_lookup::recover_round_face(body, name, at), false))
+    {
         return Ok(nf);
     }
     // On none of them (the face's body has gone to another component since): wherever the name
