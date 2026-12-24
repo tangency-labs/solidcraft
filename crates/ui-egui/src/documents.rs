@@ -502,6 +502,10 @@ fn answer_row(app: &mut SolveApp, i: usize, save: bool) {
 
 /// Remove an answered tab and adjust every remaining target after the tab strip shifts.
 fn close_group_row(app: &mut SolveApp, i: usize) {
+    if review_blocks_close(app, std::iter::once(i)) {
+        answer_prompt(app, Answer::Cancel);
+        return;
+    }
     let Some(mut group) = app.docs.group.take() else { return };
     let mut batch = app.docs.batch.clone();
     let mut quitting = app.docs.quitting.clone();
@@ -3593,7 +3597,15 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         return;
     }
     let n = app.docs.count();
-    if i >= n || (!discard && review_blocks_close(app, std::iter::once(i))) {
+    if i >= n {
+        return;
+    }
+    // A design save prompt can outlive a review edit. Only an explicit document.close
+    // discard may drop the review, never a forced close after answering that prompt.
+    if (force || !discard) && review_blocks_close(app, std::iter::once(i)) {
+        app.docs.closing = None;
+        app.docs.busy_close_confirmed = None;
+        app.docs.batch = None;
         return;
     }
     let tab_id = tab_id_mut(app, i);
@@ -3653,6 +3665,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         app.bom = None;
         let mut old = app.session.replace_design_keeping_old(Session::default());
         old.release_for_close();
+        app.review.reset_document();
         *app.forms_prototype = Default::default();
         forget_sketch_views(app);
         give_up_renames_of_other_designs(app);
@@ -3965,6 +3978,10 @@ fn quit_step(app: &mut SolveApp) {
         return;
     };
     if app.docs.closing.is_some() || app.docs.closing_busy.is_some() {
+        return;
+    }
+    if review_blocks_close(app, 0..app.docs.count()) {
+        app.docs.quitting = None;
         return;
     }
     match (0..app.docs.count()).find(|i| !skip.contains(i) && dirty(app, *i)) {

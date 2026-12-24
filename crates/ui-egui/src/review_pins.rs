@@ -347,6 +347,10 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn reset_document(&mut self) {
+        *self = Self { open: self.open, stale: true, ..Self::default() };
+    }
+
     pub(crate) fn exit_history(&mut self) -> bool {
         self.open && self.history.take().is_some()
     }
@@ -427,7 +431,7 @@ pub(crate) fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     let text = p.get("text").and_then(Value::as_str).ok_or("missing review text")?;
     let review = solidcraft_engine::io::markups::Hosted::import(text, revision)?;
     app.session.hosted_review = Some(Box::new(review));
-    app.review = State { open: app.review.open, stale: true, ..State::default() };
+    app.review.reset_document();
     Ok(json!({"document_id":app.session.document_id, "revision":revision, "dirty":false}))
 }
 
@@ -1445,11 +1449,13 @@ fn card(app: &mut SolveApp, ctx: &egui::Context, view: Rect, list: Option<Rect>,
         }
         Some(Do::Add) => add(app),
         Some(Do::Run(id, params)) => {
-            if write(app, &id, params).is_some() && id == "markup.edit" {
-                app.review.history = None;
+            if write(app, &id, params).is_some() {
+                if id == "markup.edit" {
+                    app.review.history = None;
+                }
+                app.review.ask = None;
+                app.review.reply.clear();
             }
-            app.review.ask = None;
-            app.review.reply.clear();
         }
         Some(Do::Delete(id)) => {
             if write(app, "markup.delete", json!({"markup": id})).is_some() {

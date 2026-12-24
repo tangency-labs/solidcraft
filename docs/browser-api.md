@@ -90,7 +90,10 @@ editor session only. If a newer edit arrives during a write, the acknowledgement
 Export again and save the newer version. On a conflict keep the local edits available.
 To refresh a clean review, pass its last known `revision` to `review.import` with the new text.
 The editor refuses to replace unsaved changes or an unfinished comment. A pending review
-also blocks closing the tab until the host acknowledges the save. An explicit
+also blocks closing the tab or restoring a checkpoint from a different design until
+the host acknowledges the save. The editor requests the browser's leave-page warning
+while a review is pending in any tab. Browsers can suppress that warning, so the host
+should save on the change event. An explicit
 `document.close` with `discard: true` drops the pending changes.
 
 The browser limits a request to 16 MiB. The editor checks the review as an escaped JSON

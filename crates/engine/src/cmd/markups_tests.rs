@@ -50,6 +50,13 @@ fn returning_to_a_replaced_design_restores_its_latest_review() {
     assert_eq!(listed(&mut s)[0]["thread"].as_array().unwrap().len(), 2);
     run(&mut s, "file.new", json!({}));
     assert!(s.hosted_review.is_none());
+    s.hosted_review = Some(Box::new(solidcraft_io::markups::Hosted::import(text, 1).unwrap()));
+    run(&mut s, "markup.add", json!({"at":[4,5,6],"text":"Save before leaving"}));
+    let other = s.document_id.clone();
+    assert!(s.restore_checkpoint(checkpoint).is_err());
+    assert_eq!(s.document_id, other);
+    assert_eq!(listed(&mut s)[0]["thread"][0]["text"], "Save before leaving");
+    s.hosted_review.as_mut().unwrap().dirty = false;
     s.restore_checkpoint(checkpoint).unwrap();
     assert_eq!(s.document_id, id);
     assert!(s.review_dirty());

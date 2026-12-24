@@ -1825,7 +1825,7 @@ mod web {
         wasm_bindgen_futures::spawn_local(async {
             let Some(window) = web_sys::window() else { return };
             let launch = crate::Launch::parse(&query());
-            if launch.persists() {
+            if launch.persists() || launch.editor {
                 ask_before_unload(&window);
             }
             leave_browser_keys_to_the_browser(&window);

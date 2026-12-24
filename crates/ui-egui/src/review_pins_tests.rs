@@ -580,11 +580,37 @@ fn a_pending_review_protects_a_clean_design_in_either_tab() {
     assert_eq!(h.app.session.document_id, active);
 
     let empty = json!({"document_id":active,"text":r#"{"format":1,"next_id":1,"markups":[]}"#});
-    assert_eq!(h.call("review.import", empty)["ok"], true);
+    assert_eq!(h.call("review.import", empty.clone())["ok"], true);
     assert!(!crate::documents::active_is_blank(&h.app));
     h.app.run("markup.add", json!({"at":[1,2,3],"text":"Drop this"})).unwrap();
+    h.app.review.reply = "An unfinished reply".into();
     assert_eq!(h.call("document.close", json!({"discard":true}))["ok"], true);
     assert!(h.app.session.hosted_review.is_none());
+    assert!(h.app.review.reply.is_empty());
+    let id = h.app.session.document_id.clone();
+    assert_eq!(h.call("review.import", json!({"document_id":id,"text":empty["text"]}))["ok"], true);
+}
+
+#[test]
+fn a_design_save_prompt_cannot_discard_a_later_review_edit() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("parameters.add", json!({"name":"width","expression":"12 mm"})).unwrap();
+    let id = h.app.session.document_id.clone();
+    let empty = json!({"document_id":id,"text":r#"{"format":1,"next_id":1,"markups":[]}"#});
+    assert_eq!(h.call("review.import", empty)["ok"], true);
+    crate::documents::close(&mut h.app, 0, false);
+    assert!(h.app.docs.save_prompt_busy());
+    h.app.run("markup.add", json!({"at":[1,2,3],"text":"Keep this edit"})).unwrap();
+    crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::DontSave);
+    assert!(!h.app.docs.save_prompt_busy());
+    assert_eq!(h.app.session.document_id, id);
+    assert!(h.app.session.review_dirty());
+    let exported = h.call("review.export", json!({}))["result"].clone();
+    assert_eq!(h.call("review.saved", exported)["ok"], true);
+    h.app.review.reply = "Unsent".into();
+    h.app.run("file.new", json!({})).unwrap();
+    assert!(h.app.review.reply.is_empty());
 }
 
 #[test]

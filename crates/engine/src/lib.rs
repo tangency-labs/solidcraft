@@ -6927,6 +6927,10 @@ impl Session {
             ))
         };
         let i = self.checkpoints.iter().position(|c| c.id == id).ok_or_else(missing)?;
+        // Refuse before consuming the checkpoint so the host can save and try again.
+        if self.review_dirty() && self.checkpoints[i].document_id != self.document_id {
+            return Err(EngineError::Other("save the current review before restoring another design".into()));
+        }
         let c = if keep {
             // A kept checkpoint with no Form of its own yet was taken with the editor as it is
             // now: it gets that one, before this restore puts another in its place.
