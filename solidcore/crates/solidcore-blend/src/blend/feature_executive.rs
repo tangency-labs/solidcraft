@@ -945,10 +945,13 @@ impl<'a> FeatureExecutive<'a> {
             // root round): `ext_surface_rebuild`'s `manifold_xor` punches a hole out of shrinking
             // neighbours, so this branch handles that geometric class directly without attempting
             // and catching the growing-neighbour patch builder.
-            if trim_neighbours::has_shrinking_neighbour(k, self.base, feature)? {
+            let shrinks = trim_neighbours::has_shrinking_neighbour(k, self.base, feature)?;
+            if shrinks != trim_neighbours::Shrinks::No {
                 if trim_neighbours::remove(k, self.base, feature, pending)? {
                     off += 1;
-                } else {
+                    continue;
+                }
+                if shrinks == trim_neighbours::Shrinks::InsideEdge {
                     untouched.push(i);
                     kept.push(KeptFeature {
                         feature: i,
