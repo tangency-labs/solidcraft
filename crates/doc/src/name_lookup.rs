@@ -2687,7 +2687,7 @@ pub(crate) fn moved_sheet_note(st: &ModelState, name: &str, p: Vec3, hit: &FaceH
 /// left to find it by.
 pub(crate) fn doubtful_sheet(maker: &str, name: &str) -> String {
     format!(
-        "the sheets of {maker} moved, and another of them is now where `{}` was picked, or as near to it: check that this is still on the right sheet, and select the sheet again if it is not",
+        "the sheets of {maker} moved, and more than one of them can be the one where `{}` was picked: check that this is still on the right sheet, and select the sheet again if it is not",
         quoted(name)
     )
 }
@@ -2707,7 +2707,8 @@ pub(crate) fn doubtful_sheet(maker: &str, name: &str) -> String {
 /// went to another.
 ///
 /// The number stands as well where its sheet still holds `p`: the sheet may have been picked after
-/// an edit had moved the walls.
+/// an edit had moved the walls. Where the walls are another sheet's, that and a parallel sheet of the
+/// number both fit what was saved, and the boolean says so.
 pub(crate) fn midsurface_sheet_by_walls(
     st: &ModelState,
     body: Option<&str>,
@@ -2737,9 +2738,6 @@ pub(crate) fn midsurface_sheet_by_walls(
     let on = |face: usize, q: Vec3| b.body.point_lies_on_face(face, q, tol).ok().flatten().is_some();
     let names = naming::names(b);
     let numbered = sheets.iter().copied().find(|&f| names.faces.get(f).is_some_and(|own| own == name));
-    if numbered.is_some_and(|f| on(f, p)) {
-        return None;
-    }
     // Each sheet halfway between the walls the point was halfway between, and whether it reaches
     // the place the point went to with them.
     let mut found: Vec<(usize, bool, usize)> = Vec::new();
@@ -2770,6 +2768,12 @@ pub(crate) fn midsurface_sheet_by_walls(
     let mut reached = found.iter().filter(|(_, reaches, _)| *reaches);
     let (first, second) = (reached.next(), reached.next());
     let own = numbered.and_then(|f| found.iter().find(|(face, ..)| *face == f));
+    if let Some(f) = numbered.filter(|&f| on(f, p)) {
+        return if own.is_some() || found.is_empty() { None } else { Some((hit(f)?, true)) };
+    }
+    // The number of a sheet beside the one found: the point may have been picked on that, after its
+    // walls had moved to where the others were.
+    let beside = |face: usize| own.is_none() && numbered.is_some_and(|f| !flat_and_not_parallel(b, f, face));
     let (face, doubtful) = match (own, found.as_slice(), first, second) {
         (Some((own, false, i)), _, Some((face, _, k)), None) => {
             if parted(*i, *k) {
@@ -2779,7 +2783,7 @@ pub(crate) fn midsurface_sheet_by_walls(
             }
         }
         (Some((own, reaches, _)), ..) => (own, !reaches && first.is_some()),
-        (None, [(face, ..)], ..) | (None, _, Some((face, ..)), None) => (face, false),
+        (None, [(face, ..)], ..) | (None, _, Some((face, ..)), None) => (face, beside(*face)),
         _ => return None,
     };
     Some((hit(*face)?, doubtful))
