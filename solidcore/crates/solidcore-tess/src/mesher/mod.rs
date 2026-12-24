@@ -2876,7 +2876,7 @@ fn keep_narrow_faces_open(
     let reach = 2.0 * rules.tol;
     let gaps = edge_gaps(b, nodes, reach);
     let thin = thin_loop_edges(b, nodes);
-    let mut kept = Vec::new();
+    let mut narrow: Vec<(usize, f64, size::Rules)> = Vec::new();
     for (e, &gap) in gaps.iter().enumerate() {
         // A loop of fewer than three segments (a lens of two arcs) is split evenly on all its
         // edges by [`split_thin_loops`]; a node added to one of them here would make it a
@@ -2894,10 +2894,19 @@ fn keep_narrow_faces_open(
             tol: (gap * NARROW_SHARE).max(rules.tol * NARROW_FLOOR),
             ..*rules
         };
+        narrow.push((e, h, tight));
+    }
+    let solved = narrow.iter().filter(|(e, ..)| b.edges.get(*e).is_some_and(|e| matches!(e.curve, Curve::SurfaceIntersection { .. }))).count();
+    let dense = narrow.iter().filter_map(|(e, ..)| nodes.get(*e)).map(|n| n.points.len()).sum::<usize>() >= crate::par::SHARED;
+    let finer = crate::par::map("narrow edges", &narrow, dense || solved >= PARALLEL_CURVES || narrow.len() >= PARALLEL_EDGES, |(e, h, tight)| {
+        edges::sample_edge_sized(b, *e, tight, *h, size_at, true)
+    });
+    let mut kept = Vec::new();
+    for ((e, ..), finer) in narrow.into_iter().zip(finer) {
         // An edge whose finer sampling fails keeps the nodes it has (valid, only coarser than
         // the band asks), named with why.
         if let Some(slot) = nodes.get_mut(e) {
-            match edges::sample_edge_sized(b, e, &tight, h, size_at, true) {
+            match finer {
                 Ok(n) => {
                     if let Some(reason) = take_finer(slot, n) {
                         kept.push(crate::RefusedEdge { edge: e, reason });
@@ -2968,12 +2977,15 @@ fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
     let meet = |e: usize, k: usize| ends(k).iter().any(|v| ends(e).contains(v));
     let boxes: Vec<EdgeBox> = nodes.iter().map(|n| EdgeBox::new(&n.points, reach)).collect();
     let (boundaries, _) = edge_faces_map(b, nodes.len());
-    for es in &boundaries {
+    // The gaps found on one face. No face needs another's, and a node's nearest chord no other
+    // node's, so a body with many nodes has them looked for on the worker pool: a long thread's
+    // flanks alone have tens of thousands.
+    let on_face = |es: &Vec<usize>| {
         let mut es = es.clone();
         es.sort_unstable();
         es.dedup();
         if !es.iter().any(|&e| curved(e)) {
-            continue;
+            return Vec::new();
         }
         // Each edge to measure, and every edge near one: the only chords that can be the nearest.
         let mut near = std::collections::BTreeSet::new();
@@ -2985,11 +2997,21 @@ fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
         let near: Vec<usize> = near.into_iter().collect();
         let asking: Vec<usize> = near.iter().copied().filter(|&e| curved(e)).collect();
         if asking.is_empty() {
-            continue;
+            return Vec::new();
         }
         let index = ChordIndex::new(&near, nodes, reach);
-        for e in asking {
-            let gap = index.nearest(nodes.get(e).map_or(&[][..], |n| &n.points[..]), reach, |k| k != e && !meet(e, k));
+        let gap = |e: usize| {
+            let points = nodes.get(e).map_or(&[][..], |n| &n.points[..]);
+            crate::par::runs("edge gaps", points.len(), |run| index.nearest(points.get(run).unwrap_or_default(), reach, |k| k != e && !meet(e, k)))
+                .into_iter()
+                .fold(reach, f64::min)
+        };
+        asking.into_iter().map(|e| (e, gap(e))).collect()
+    };
+    let many = nodes.iter().map(|n| n.points.len()).sum::<usize>() >= crate::par::SHARED;
+    let found = crate::par::map("face gaps", &boundaries, many, |es| Ok(on_face(es)));
+    for (es, found) in boundaries.iter().zip(found) {
+        for (e, gap) in found.unwrap_or_else(|_| on_face(es)) {
             if let Some(slot) = gaps.get_mut(e) {
                 *slot = slot.min(gap);
             }
@@ -3068,7 +3090,7 @@ const MAX_CHORD_CELLS: f64 = 4096.0;
 struct ChordIndex {
     cell: f64,
     chords: Vec<(Vec3, Vec3, usize)>,
-    grid: HashMap<(i64, i64, i64), Vec<usize>>,
+    grid: crate::hash::BitsMap<[i64; 3], Vec<usize>>,
     /// Chords too long to file in every cell they cross (over [`MAX_CHORD_CELLS`] half cells):
     /// every query measures them, so no point near one is missed. A face has few of them.
     long: Vec<usize>,
@@ -3089,7 +3111,7 @@ impl ChordIndex {
         let total = chords.iter().map(|(a, b, _)| (*b - *a).length()).sum::<f64>();
         let mean = if chords.is_empty() { 0.0 } else { total / chords.len() as f64 };
         let cell = reach.max(mean);
-        let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+        let mut grid: crate::hash::BitsMap<[i64; 3], Vec<usize>> = crate::hash::BitsMap::default();
         let mut long = Vec::new();
         for (i, &(a, b, _)) in chords.iter().enumerate() {
             let wanted = ((b - a).length() / (0.5 * cell)).ceil();
@@ -3116,8 +3138,8 @@ impl ChordIndex {
         ChordIndex { cell, chords, grid, long }
     }
 
-    fn key(cell: f64, p: Vec3) -> (i64, i64, i64) {
-        ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64)
+    fn key(cell: f64, p: Vec3) -> [i64; 3] {
+        [p.x, p.y, p.z].map(|x| (x / cell).floor() as i64)
     }
 
     /// The first and last cell along each axis that can hold a filing of a chord within `reach`
@@ -3147,11 +3169,14 @@ impl ChordIndex {
             for &(a, b, _) in self.long.iter().filter_map(|&c| self.chords.get(c)).filter(|ch| keep(ch.2)) {
                 gap = gap.min(to_chord(p, a, b));
             }
-            let [x, y, z] = self.cells_near(p, reach);
+            // Only a chord nearer than the nearest so far can change the answer, so only its cells
+            // are searched: along a narrow band the first nodes find it, and the rest look round
+            // themselves alone.
+            let [x, y, z] = self.cells_near(p, gap);
             for i in x.0..=x.1 {
                 for j in y.0..=y.1 {
                     for k in z.0..=z.1 {
-                        for &c in self.grid.get(&(i, j, k)).map_or(&[][..], |v| &v[..]) {
+                        for &c in self.grid.get(&[i, j, k]).map_or(&[][..], |v| &v[..]) {
                             if let Some(&(a, b, _)) = self.chords.get(c).filter(|ch| keep(ch.2)) {
                                 gap = gap.min(to_chord(p, a, b));
                             }
@@ -5096,14 +5121,14 @@ fn plan_face_split(
                 return Ok(Planned::Split(sides));
             }
         }
-        let refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
+        let mut refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
         if refinement.capped {
             caps.push(crate::Cap::Refine);
         }
         // The mesh path's triangles are the surface's Delaunay ones, shaped in 3D: flips toward
         // the surface's normals, for shading, would undo their shape.
         if matches!(purpose, Purpose::Display) {
-            sag::flip_with_pos(s, tol, &poles, &refinement.pos, &all, &mut triangles);
+            sag::flip_with_pos(s, tol, &poles, &mut refinement, &all, &mut triangles);
         }
         // Measure finished triangles with their held positions when a bound or a remaining
         // departure involving the shared boundary can leave them outside the tolerance.
@@ -5514,7 +5539,7 @@ fn closed_boundary(
     }
     // By value: −0.0 and 0.0 are one point.
     let key = |q: &[f64; 2]| [(q[0] + 0.0).to_bits(), (q[1] + 0.0).to_bits()];
-    let mut first: HashMap<[u64; 2], u32> = HashMap::with_capacity(uvs.len());
+    let mut first: crate::hash::BitsMap<[u64; 2], u32> = crate::hash::BitsMap::default();
     for (i, q) in uvs.iter().enumerate().take(fixed.len()) {
         let i = i as u32;
         let f = *first.entry(key(q)).or_insert(i);
@@ -5526,7 +5551,7 @@ fn closed_boundary(
         let (ra, rb) = (root(&one, a), root(&one, b));
         (ra != rb).then_some((ra < rb, (ra.min(rb), ra.max(rb))))
     };
-    let mut sides: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 3);
+    let mut sides: crate::hash::BitsMap<(u32, u32), u32> = crate::hash::BitsMap::with_capacity_and_hasher(triangles.len() * 2, std::hash::BuildHasherDefault::default());
     for t in triangles {
         // On two copies of one vertex, its other two sides are one side both ways: it bounds nothing.
         if (0..3).map(|e| rot3(*t, e)).any(|[a, b, _]| side(a, b).is_none()) {

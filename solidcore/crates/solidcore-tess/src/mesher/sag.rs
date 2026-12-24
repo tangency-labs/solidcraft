@@ -6,6 +6,14 @@
 //! that leave it are split in two, both triangles on them together, so the face stays
 //! conforming. Sides on the face's boundary are never split: they are the edges' own nodes,
 //! which the neighbouring face shares.
+//!
+//! Faces are planned beside each other, so a plan takes as long as its slowest face, and on a
+//! long thread that is one flank with a few hundred thousand triangles. Measuring a triangle or
+//! a side needs nothing of its neighbours, so a face with at least [`crate::par::SHARED`]
+//! triangles has them all measured on the worker pool first ([`refine`], [`flip_with_pos`],
+//! [`worst`]). The splits and the flips themselves are then made one after another, in the same
+//! order as without the pool, and look again only at the triangles that changed: the mesh is the
+//! same whichever way it was measured.
 
 use crate::vec::VecExt as _;
 use crate::hash::BitsMap;
@@ -19,6 +27,93 @@ pub(crate) struct Refinement {
     pub(crate) capped: bool,
     pub(crate) pos: Vec<Vec3>,
     displaced: Vec<bool>,
+    /// The triangles on every side of the refined triangulation, for [`flip_with_pos`].
+    sides: Sides,
+}
+
+/// The triangles on one side of a triangulation.
+#[derive(Clone, Copy, Default)]
+struct Side {
+    /// The first two of them. A side with more (where a face touches itself) is neither split nor
+    /// flipped, so only their number is kept.
+    on: [u32; 2],
+    count: u32,
+    /// The surface's distance from the middle of the side, where [`refine`] measured it ahead.
+    sag: Option<f64>,
+}
+
+impl Side {
+    /// One more triangle on the side.
+    fn put(&mut self, t: u32) {
+        if let Some(slot) = self.on.get_mut(self.count as usize) {
+            *slot = t;
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// Its two triangles, where the side lies inside the face.
+    fn pair(&self) -> Option<[u32; 2]> {
+        (self.count == 2).then_some(self.on)
+    }
+}
+
+/// Every side of a triangulation, by its two nodes, the lower first.
+type Sides = BitsMap<(u32, u32), Side>;
+
+/// The sides of `tris`, each with its triangles in their order.
+fn sides_of(tris: &[[u32; 3]]) -> Sides {
+    let mut sides = Sides::with_capacity_and_hasher(tris.len() * 2, std::hash::BuildHasherDefault::default());
+    for (ti, t) in tris.iter().enumerate() {
+        for [a, b, _] in (0..3).map(|k| rot3(*t, k)) {
+            sides.entry(key(a, b)).or_default().put(ti as u32);
+        }
+    }
+    sides
+}
+
+/// Which parameter directions are collapsed at a node, asked by its number and its parameters.
+trait PoleFlags {
+    fn flags(&self, node: u32, q: [f64; 2]) -> [bool; 2];
+}
+
+/// The answers for every node of a triangulation, by its number, for the threads that measure it:
+/// [`Poles`] keeps its answers where only one thread may look.
+struct KnownPoles(Vec<[bool; 2]>);
+
+impl PoleFlags for KnownPoles {
+    fn flags(&self, node: u32, _: [f64; 2]) -> [bool; 2] {
+        self.0.get(node as usize).copied().unwrap_or_default()
+    }
+}
+
+impl PoleFlags for Poles<'_> {
+    fn flags(&self, _: u32, q: [f64; 2]) -> [bool; 2] {
+        self.at(q)
+    }
+}
+
+/// The mean of the parameters of `nodes`, as the surface point between them: at a pole the
+/// parameter along the degenerate direction is free (the pole copy carries a neighbour's), so
+/// there the mean takes it from the other points alone.
+fn mean<const N: usize>(poles: &impl PoleFlags, nodes: [(u32, [f64; 2]); N]) -> [f64; 2] {
+    let mut free_sum = [0.0; 2];
+    let mut free_cnt = [0usize; 2];
+    let mut all_sum = [0.0; 2];
+    for (i, q) in nodes {
+        let flags = poles.flags(i, q);
+        for (((all, sum), cnt), (x, pole)) in all_sum.iter_mut().zip(&mut free_sum).zip(&mut free_cnt).zip(q.into_iter().zip(flags)) {
+            *all += x;
+            if !pole {
+                *sum += x;
+                *cnt += 1;
+            }
+        }
+    }
+    let n = N.max(1) as f64;
+    [
+        if free_cnt[0] > 0 { free_sum[0] / free_cnt[0] as f64 } else { all_sum[0] / n },
+        if free_cnt[1] > 0 { free_sum[1] / free_cnt[1] as f64 } else { all_sum[1] / n },
+    ]
 }
 
 impl Refinement {
@@ -42,14 +137,108 @@ pub(crate) struct RefineLimits {
     pub(crate) seam_periods: [Option<f64>; 2],
 }
 
+/// A face's nodes as its curvature is measured: where the surface lies at each node's parameters
+/// for the first ones (the boundary's, whose held positions may lie off it), the node itself for
+/// the rest.
+struct Nodes<'a> {
+    s: &'a super::poles::Face,
+    surface_boundary: &'a [Vec3],
+    uv: &'a [[f64; 2]],
+    pos: &'a [Vec3],
+    tol: f64,
+    /// No side is split below this length.
+    shortest: f64,
+}
+
+impl Nodes<'_> {
+    /// Node `i`: its position, and its parameters.
+    fn node(&self, i: u32) -> Option<(Vec3, [f64; 2])> {
+        self.pos.get(i as usize).copied().zip(self.uv.get(i as usize).copied())
+    }
+
+    /// The surface at node `i`, which lies at `actual`.
+    fn on_surface(&self, i: u32, actual: Vec3) -> Vec3 {
+        self.surface_boundary.get(i as usize).copied().unwrap_or(actual)
+    }
+
+    /// How far the flat point `c` lies from the surface, measured along the normal at the surface
+    /// point of the same parameters: those parameters need not be the nearest (a straight line in
+    /// the parameters is no geodesic near a pole), and only the departure across the surface
+    /// counts. Where the normal is undefined (a pole), the whole distance.
+    fn off(&self, q: [f64; 2], c: Vec3) -> f64 {
+        match self.s.derivs(q[0], q[1]).map(crate::vec::k3) {
+            Some((p, su, sv)) => su.cross(sv).normalized().map_or_else(|| p.dist(c), |n| (p - c).dot(n).abs()),
+            None => Vec3::ZERO.dist(c),
+        }
+    }
+
+    /// How far the surface leaves the middle of side `e`, and the side's length; none for a side
+    /// too short to split.
+    fn side(&self, e: (u32, u32), known: Option<f64>, poles: &impl PoleFlags) -> Option<(f64, f64)> {
+        let ((xa, ua), (xb, ub)) = self.node(e.0).zip(self.node(e.1))?;
+        let len = xa.dist(xb);
+        if len <= self.shortest {
+            return None;
+        }
+        let sag = known.unwrap_or_else(|| {
+            self.off(mean(poles, [(e.0, ua), (e.1, ub)]), (self.on_surface(e.0, xa) + self.on_surface(e.1, xb)) * 0.5)
+        });
+        Some((sag, len))
+    }
+
+    /// The side of triangle `t` to split, where the surface leaves the triangle past the tolerance.
+    /// `sag_of` gives a side's sag and length ([`Self::side`]).
+    fn split(&self, t: [u32; 3], sides: &Sides, poles: &impl PoleFlags, mut sag_of: impl FnMut((u32, u32), &Side) -> Option<(f64, f64)>) -> Option<(u32, u32)> {
+        let [(pa, qa), (pb, qb), (pc, qc)] = [self.node(t[0])?, self.node(t[1])?, self.node(t[2])?];
+        // A triangle whose corners lie on one line in (u, v) bounds no part of the face: its
+        // sides' middles lie on that line too, so its children would lie on it as well and stay
+        // as far off the surface, split round after round, each round a node, until the bound of
+        // points (a sphere's face along a parameter line, a long helical pipe's wall: the meshes
+        // of brep-bench's chain-of-three-balls-halved and helical-pipe-forty-turns did not close,
+        // their triangles repeated thousands of times at one place). It is not split.
+        if flat_in_uv(qa, qb, qc) {
+            return None;
+        }
+        // The side inside the face (two triangles on it), long enough to split, that sags most
+        // (the last of equals).
+        let mut worst: Option<(f64, (u32, u32))> = None;
+        for [a, b, _] in (0..3).map(|k| rot3(t, k)) {
+            let e = key(a, b);
+            let Some(side) = sides.get(&e).filter(|side| side.pair().is_some()) else { continue };
+            let Some((sag, _)) = sag_of(e, side) else { continue };
+            if worst.is_none_or(|(most, _)| most.total_cmp(&sag).is_le()) {
+                worst = Some((sag, e));
+            }
+        }
+        // The surface's departure from a flat triangle is about quadratic over it: at the
+        // centroid it is 4/9 of the sum of the sags at the sides' middles, which splitting a side
+        // inside the face divides by four. A triangle whose middle is off splits its side inside
+        // the face that sags most, while that side still contributes; what is left comes from
+        // its boundary sides, which the edges' own sampling keeps within the tolerance.
+        match worst {
+            Some((sag, e)) if sag > self.tol => Some(e),
+            Some((sag, e)) if sag > 0.25 * self.tol => {
+                let [a, b, c] = t;
+                let centroid = mean(poles, [(a, qa), (b, qb), (c, qc)]);
+                let center = (self.on_surface(a, pa) + self.on_surface(b, pb) + self.on_surface(c, pc)) * (1.0 / 3.0);
+                (self.off(centroid, center) > self.tol).then_some(e)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Split triangles whose curvature takes them farther than `tol` from the surface, adding
 /// at most the point limit. For the curvature comparison use the surface point at each corner's
 /// parameters where it evaluates. Held positions still determine side lengths and shape.
 pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec3], uv: &mut Vec<[f64; 2]>, tris: &mut Vec<[u32; 3]>, limits: RefineLimits) -> Refinement {
     let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).map_or(Vec3::ZERO, |d| d.0);
+    let mut pos: Vec<Vec3> = crate::par::runs("node positions", uv.len(), |run| {
+        run.map(|i| fixed.get(i).copied().or_else(|| uv.get(i).map(|q| at(*q))).unwrap_or(Vec3::ZERO)).collect::<Vec<_>>()
+    })
+    .concat();
     if !(tol.is_finite() && tol > 0.0) || tris.is_empty() {
-        let pos = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at(*q))).collect();
-        return Refinement { capped: false, pos, displaced: Vec::new() };
+        return Refinement { capped: false, pos, displaced: Vec::new(), sides: Sides::default() };
     }
     let mut displaced = Vec::with_capacity(fixed.len());
     let surface_boundary: Vec<Vec3> = uv.iter().zip(fixed).map(|(&q, &held)| {
@@ -59,27 +248,10 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         displaced.push(point != held);
         point
     }).collect();
-    let surface_corner = |i: u32, actual| surface_boundary.get(i as usize).copied().unwrap_or(actual);
-    let mean = |qs: &[[f64; 2]]| poles.mean(qs);
-    // How far the flat point `c` lies from the surface, measured along the normal at the surface
-    // point of the same parameters: those parameters need not be the nearest (a straight line in
-    // the parameters is no geodesic near a pole), and only the departure across the surface
-    // counts. Where the normal is undefined (a pole), the whole distance.
-    let off = |q: [f64; 2], c: Vec3| match s.derivs(q[0], q[1]).map(crate::vec::k3) {
-        Some((p, su, sv)) => su.cross(sv).normalized().map_or_else(|| p.dist(c), |n| (p - c).dot(n).abs()),
-        None => Vec3::ZERO.dist(c),
-    };
-    let mut pos: Vec<Vec3> = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at(*q))).collect();
     // No side is split below this length: a surface whose parameters bend sharply (at a pole) is
     // not chased to the last bit.
     let shortest = tol * 1e-3;
-    let mut sides: BitsMap<(u32, u32), Vec<u32>> = BitsMap::with_capacity_and_hasher(tris.len() * 2, std::hash::BuildHasherDefault::default());
-    for (ti, t) in tris.iter().enumerate() {
-        for [a, b, _] in (0..3).map(|k| rot3(*t, k)) {
-            sides.entry(key(a, b)).or_default().push(ti as u32);
-        }
-    }
-    let mut sag_of: BitsMap<(u32, u32), f64> = BitsMap::default();
+    let mut sides = sides_of(tris);
     let limit = uv.len().saturating_add(limits.points);
     for edge in overlapping_seam_edges(uv, fixed, &sides, poles, limits.seam_periods) {
         let Some((a, b)) = uv.get(edge.0 as usize).zip(uv.get(edge.1 as usize)) else { continue };
@@ -87,71 +259,54 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         // can have the same endpoints, so the straight 3D chord does not choose the route.
         let middle = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
         let Some(point) = point_at(s, middle) else { continue };
-        let Ok(vertex) = u32::try_from(uv.len()) else { return Refinement { capped: true, pos, displaced } };
+        let Ok(vertex) = u32::try_from(uv.len()) else { return Refinement { capped: true, pos, displaced, sides } };
         if uv.len() >= limit {
-            return Refinement { capped: true, pos, displaced };
+            return Refinement { capped: true, pos, displaced, sides };
         }
         uv.push(middle);
         pos.push(point);
         split_side(tris, &mut sides, edge, vertex);
     }
+    // On a big face every side and every triangle is measured here, on the pool: `settled` holds
+    // whether a triangle needs no split, until a split changes it.
+    let mut settled: Vec<bool> = Vec::new();
+    if let Some(known) = poles.known(uv, tris) {
+        let nodes = Nodes { s, surface_boundary: &surface_boundary, uv: uv.as_slice(), pos: &pos, tol, shortest };
+        let mut inside: Vec<((u32, u32), &mut Side)> = sides.iter_mut().filter(|(_, side)| side.pair().is_some()).map(|(e, side)| (*e, side)).collect();
+        let sags = crate::par::runs("side sags", inside.len(), |run| {
+            inside.get(run).unwrap_or_default().iter().map(|(e, _)| nodes.side(*e, None, &known).map(|(sag, _)| sag)).collect::<Vec<_>>()
+        });
+        for ((_, side), sag) in inside.iter_mut().zip(sags.into_iter().flatten()) {
+            side.sag = sag;
+        }
+        settled = crate::par::runs("triangle sags", tris.len(), |run| {
+            let split = |t: &[u32; 3]| nodes.split(*t, &sides, &known, |e, side| nodes.side(e, side.sag, &known));
+            tris.get(run).unwrap_or_default().iter().map(|t| split(t).is_none()).collect::<Vec<_>>()
+        })
+        .concat();
+    }
+    let mut sag_of: BitsMap<(u32, u32), f64> = BitsMap::default();
     let mut queue: Vec<u32> = (0..tris.len() as u32).rev().collect();
     while let Some(ti) = queue.pop() {
         if uv.len() >= limit {
-            return Refinement { capped: true, pos, displaced };
+            return Refinement { capped: true, pos, displaced, sides };
+        }
+        if settled.get(ti as usize) == Some(&true) {
+            continue;
         }
         let Some(&t) = tris.get(ti as usize) else { continue };
-        let p = |i: u32| pos.get(i as usize).copied();
-        let q = |i: u32| uv.get(i as usize).copied();
-        let (Some(pa), Some(pb), Some(pc), Some(qa), Some(qb), Some(qc)) = (p(t[0]), p(t[1]), p(t[2]), q(t[0]), q(t[1]), q(t[2])) else {
-            continue;
-        };
-        // Sides inside the face (two triangles on them), long enough to split, with their sag.
-        let mut inner: Vec<(f64, f64, (u32, u32))> = Vec::with_capacity(3);
-        for [a, b, _] in (0..3).map(|k| rot3(t, k)) {
-            let e = key(a, b);
-            if sides.get(&e).is_none_or(|ts| ts.len() != 2) {
-                continue;
+        let nodes = Nodes { s, surface_boundary: &surface_boundary, uv: uv.as_slice(), pos: &pos, tol, shortest };
+        #[cfg(test)]
+        poles.looks.set(poles.looks.get() + 1);
+        let split = nodes.split(t, &sides, poles, |e, side| {
+            let known = side.sag.or_else(|| sag_of.get(&e).copied());
+            let measured = nodes.side(e, known, poles)?;
+            if known.is_none() {
+                sag_of.insert(e, measured.0);
             }
-            let (Some(xa), Some(xb), Some(ua), Some(ub)) = (p(a), p(b), q(a), q(b)) else { continue };
-            let len = xa.dist(xb);
-            if len <= shortest {
-                continue;
-            }
-            let sag = *sag_of.entry(e).or_insert_with(|| {
-                off(mean(&[ua, ub]), (surface_corner(a, xa) + surface_corner(b, xb)) * 0.5)
-            });
-            inner.push((sag, len, e));
-        }
-        // The surface's departure from a flat triangle is about quadratic over it: at the
-        // centroid it is 4/9 of the sum of the sags at the sides' middles, which splitting a side
-        // inside the face divides by four. A triangle whose middle is off splits its side inside
-        // the face that sags most, while that side still contributes; what is left comes from
-        // its boundary sides, which the edges' own sampling keeps within the tolerance.
-        // A triangle whose corners lie on one line in (u, v) bounds no part of the face: its
-        // sides' middles lie on that line too, so its children would lie on it as well and stay
-        // as far off the surface, split round after round, each round a node, until the bound of
-        // points (a sphere's face along a parameter line, a long helical pipe's wall: the meshes
-        // of brep-bench's chain-of-three-balls-halved and helical-pipe-forty-turns did not close,
-        // their triangles repeated thousands of times at one place). It is not split.
-        if flat_in_uv(qa, qb, qc) {
-            continue;
-        }
-        let worst = inner.iter().max_by(|x, y| x.0.total_cmp(&y.0)).copied();
-        let split = match worst {
-            Some((sag, _, e)) if sag > tol => e,
-            Some((sag, _, e)) if sag > 0.25 * tol => {
-                let centroid = mean(&[qa, qb, qc]);
-                let [a, b, c] = t;
-                let center = (surface_corner(a, pa) + surface_corner(b, pb) + surface_corner(c, pc)) * (1.0 / 3.0);
-                if off(centroid, center) > tol {
-                    e
-                } else {
-                    continue;
-                }
-            }
-            _ => continue,
-        };
+            Some(measured)
+        });
+        let Some(split) = split else { continue };
         // Splitting a triangle's shorter side leaves a child with its long side and a wider
         // angle, and where the long side's middle lies on the surface (a section with an
         // inflection) the children flatten toward it without end. So a triangle flattened onto its
@@ -161,7 +316,7 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         // so it ends). Only sides inside the face are split.
         let mut split = flat_long_side(&t, &pos, &sides, shortest, 150.0).unwrap_or(split);
         let mut from = ti;
-        while let Some(&across) = sides.get(&split).and_then(|ts| ts.iter().find(|&&o| o != from)) {
+        while let Some(across) = sides.get(&split).and_then(|side| side.pair()?.into_iter().find(|&o| o != from)) {
             match tris.get(across as usize).and_then(|o| flat_long_side(o, &pos, &sides, shortest, 90.0)) {
                 Some(long) if long != split => (split, from) = (long, across),
                 _ => break,
@@ -171,22 +326,28 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         if from != ti {
             queue.push(ti);
         }
-        let (Some(ua), Some(ub)) = (q(split.0), q(split.1)) else { continue };
-        let m = mean(&[ua, ub]);
+        let (Some(&ua), Some(&ub)) = (uv.get(split.0 as usize), uv.get(split.1 as usize)) else { continue };
+        let m = mean(poles, [(split.0, ua), (split.1, ub)]);
         let mi = uv.len() as u32;
         uv.push(m);
         pos.push(at(m));
         sag_of.remove(&split);
-        queue.extend(split_side(tris, &mut sides, split, mi));
+        let changed = split_side(tris, &mut sides, split, mi);
+        for t in &changed {
+            if let Some(done) = settled.get_mut(*t as usize) {
+                *done = false;
+            }
+        }
+        queue.extend(changed);
     }
-    Refinement { capped: false, pos, displaced }
+    Refinement { capped: false, pos, displaced, sides }
 }
 
 /// Chart edges that become an interior edge with extra triangle uses when the seam is welded.
 fn overlapping_seam_edges(
     uv: &[[f64; 2]],
     fixed: &[Vec3],
-    sides: &BitsMap<(u32, u32), Vec<u32>>,
+    sides: &Sides,
     poles: &Poles<'_>,
     periods: [Option<f64>; 2],
 ) -> Vec<(u32, u32)> {
@@ -237,7 +398,7 @@ fn overlapping_seam_edges(
             continue;
         }
         let (boundary, interior) = by_ends.entry(key(pa, pb)).or_default();
-        if on.len() == 2 {
+        if on.pair().is_some() {
             interior.push((a, b));
         } else {
             *boundary = true;
@@ -270,22 +431,27 @@ fn point_at(s: &super::poles::Face, q: [f64; 2]) -> Option<Vec3> {
 /// sides' middles, along the surface normal there, using the held boundary positions. Also
 /// counts how many of those middles could not be measured (a shared side counts twice).
 pub(crate) fn worst(s: &super::poles::Face, poles: &Poles, fixed: &[Vec3], uv: &[[f64; 2]], tris: &[[u32; 3]]) -> (f64, usize) {
-    let pos: Vec<Option<Vec3>> = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().or_else(|| point_at(s, *q))).collect();
+    let pos: Vec<Option<Vec3>> = crate::par::runs("node positions", uv.len(), |run| {
+        run.map(|i| fixed.get(i).copied().or_else(|| point_at(s, *uv.get(i)?))).collect::<Vec<_>>()
+    })
+    .concat();
     let at = |i: u32| pos.get(i as usize).copied().flatten();
-    let (mut worst, mut unmeasured) = (0.0f64, 0usize);
-    for t in tris {
-        for d in triangle_sag(s, poles, uv, t, &at) {
-            match d {
-                Some(d) => worst = worst.max(d),
-                None => unmeasured += 1,
-            }
-        }
-    }
-    (worst, unmeasured)
+    let farthest = |(worst, unmeasured): (f64, usize), d: Option<f64>| match d {
+        Some(d) => (worst.max(d), unmeasured),
+        None => (worst, unmeasured + 1),
+    };
+    let Some(known) = poles.known(uv, tris) else {
+        return tris.iter().flat_map(|t| triangle_sag(s, poles, uv, t, &at)).fold((0.0f64, 0usize), farthest);
+    };
+    crate::par::runs("finished sags", tris.len(), |run| {
+        tris.get(run).unwrap_or_default().iter().flat_map(|t| triangle_sag(s, &known, uv, t, &at)).fold((0.0f64, 0usize), farthest)
+    })
+    .into_iter()
+    .fold((0.0f64, 0usize), |(worst, unmeasured), (w, u)| (worst.max(w), unmeasured + u))
 }
 
-fn triangle_sag(s: &super::poles::Face, poles: &Poles, uv: &[[f64; 2]], t: &[u32; 3], at: &impl Fn(u32) -> Option<Vec3>) -> [Option<f64>; 4] {
-    let corner = |i: u32| Some((at(i)?, *uv.get(i as usize)?));
+fn triangle_sag(s: &super::poles::Face, poles: &impl PoleFlags, uv: &[[f64; 2]], t: &[u32; 3], at: &impl Fn(u32) -> Option<Vec3>) -> [Option<f64>; 4] {
+    let corner = |i: u32| Some((at(i)?, (i, *uv.get(i as usize)?)));
     let [Some((a, qa)), Some((b, qb)), Some((c, qc))] = t.map(corner) else { return [None; 4] };
     let off = |q: [f64; 2], x: Vec3| {
         let (p, su, sv) = s.derivs(q[0], q[1]).map(crate::vec::k3)?;
@@ -293,10 +459,10 @@ fn triangle_sag(s: &super::poles::Face, poles: &Poles, uv: &[[f64; 2]], t: &[u32
         d.is_finite().then_some(d)
     };
     [
-        off(poles.mean(&[qa, qb, qc]), (a + b + c) * (1.0 / 3.0)),
-        off(poles.mean(&[qa, qb]), (a + b) * 0.5),
-        off(poles.mean(&[qb, qc]), (b + c) * 0.5),
-        off(poles.mean(&[qc, qa]), (c + a) * 0.5),
+        off(mean(poles, [qa, qb, qc]), (a + b + c) * (1.0 / 3.0)),
+        off(mean(poles, [qa, qb]), (a + b) * 0.5),
+        off(mean(poles, [qb, qc]), (b + c) * 0.5),
+        off(mean(poles, [qc, qa]), (c + a) * 0.5),
     ]
 }
 
@@ -310,15 +476,20 @@ pub(crate) struct Poles<'a> {
     reach: f64,
     /// The answers so far, by the node's parameters bit for bit.
     flags: std::cell::RefCell<BitsMap<[u64; 2], [bool; 2]>>,
+    /// Triangles from which a face is measured ahead, on the worker pool.
+    ahead: usize,
     /// Pole questions asked of the surface, for the tests.
     #[cfg(test)]
     pub(crate) asked: std::cell::Cell<usize>,
+    /// Triangles and sides looked at one after another, for the tests.
+    #[cfg(test)]
+    looks: std::cell::Cell<usize>,
 }
 
 impl<'a> Poles<'a> {
     /// The poles of `s`, a node within `reach` mm of one taken as one.
     pub(crate) fn new(s: &'a super::poles::Face, reach: f64) -> Self {
-        Poles { s, reach, flags: std::cell::RefCell::new(BitsMap::default()), #[cfg(test)] asked: std::cell::Cell::new(0) }
+        Poles { s, reach, flags: std::cell::RefCell::new(BitsMap::default()), ahead: crate::par::SHARED, #[cfg(test)] asked: std::cell::Cell::new(0), #[cfg(test)] looks: std::cell::Cell::new(0) }
     }
 
     /// Whether each direction is collapsed at the node of parameters `q`.
@@ -334,28 +505,23 @@ impl<'a> Poles<'a> {
         f
     }
 
-    /// The mean of parameter points, as the surface point between them: at a pole the parameter
-    /// along the degenerate direction is free (the pole copy carries a neighbour's), so there the
-    /// mean takes it from the other points alone.
-    fn mean(&self, qs: &[[f64; 2]]) -> [f64; 2] {
-        let mut free_sum = [0.0; 2];
-        let mut free_cnt = [0usize; 2];
-        let mut all_sum = [0.0; 2];
-        for &q in qs {
-            let flags = self.at(q);
-            for (((all, sum), cnt), (x, pole)) in all_sum.iter_mut().zip(&mut free_sum).zip(&mut free_cnt).zip(q.into_iter().zip(flags)) {
-                *all += x;
-                if !pole {
-                    *sum += x;
-                    *cnt += 1;
-                }
+    /// The answers for the nodes `uv` of the triangles `tris`, by their number, where there are
+    /// enough triangles to measure them ahead. None as well where the kernel cannot tell at some
+    /// node: a face is refused for such a node once a pass asks about it, so which ones are asked
+    /// about is left to the passes themselves.
+    fn known(&self, uv: &[[f64; 2]], tris: &[[u32; 3]]) -> Option<KnownPoles> {
+        if tris.len() < self.ahead {
+            return None;
+        }
+        let mut known: Vec<Option<[bool; 2]>> = vec![None; uv.len()];
+        for &i in tris.iter().flatten() {
+            let Some((slot, q)) = known.get_mut(i as usize).zip(uv.get(i as usize)) else { continue };
+            if slot.is_none() {
+                self.s.told(*q, self.reach)?;
+                *slot = Some(self.at(*q));
             }
         }
-        let n = qs.len().max(1) as f64;
-        [
-            if free_cnt[0] > 0 { free_sum[0] / free_cnt[0] as f64 } else { all_sum[0] / n },
-            if free_cnt[1] > 0 { free_sum[1] / free_cnt[1] as f64 } else { all_sum[1] / n },
-        ]
+        Some(KnownPoles(known.into_iter().map(Option::unwrap_or_default).collect()))
     }
 }
 
@@ -375,7 +541,7 @@ fn flat_in_uv(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
 
 /// The longest side of triangle `t` when the angle opposite it is past `degrees` and the side lies
 /// inside the face (two triangles on it) and is long enough to split.
-fn flat_long_side(t: &[u32; 3], pos: &[Vec3], sides: &BitsMap<(u32, u32), Vec<u32>>, shortest: f64, degrees: f64) -> Option<(u32, u32)> {
+fn flat_long_side(t: &[u32; 3], pos: &[Vec3], sides: &Sides, shortest: f64, degrees: f64) -> Option<(u32, u32)> {
     let p = |i: u32| pos.get(i as usize).copied();
     let len = |i: u32, j: u32| p(i).zip(p(j)).map(|(a, b)| a.dist(b));
     let [t0, t1, t2] = *t;
@@ -384,7 +550,7 @@ fn flat_long_side(t: &[u32; 3], pos: &[Vec3], sides: &BitsMap<(u32, u32), Vec<u3
     let [l, a, b] = rot3(lengths, k);
     let [ta, tb, _] = rot3(*t, k);
     let side = key(ta, tb);
-    let inside = sides.get(&side).is_some_and(|ts| ts.len() == 2) && l > shortest;
+    let inside = sides.get(&side).is_some_and(|on| on.pair().is_some()) && l > shortest;
     let flat = a > 0.0 && b > 0.0 && (a * a + b * b - l * l) / (2.0 * a * b) < det::cos(degrees.to_radians());
     (inside && flat).then_some(side)
 }
@@ -394,9 +560,9 @@ fn key(a: u32, b: u32) -> (u32, u32) {
 }
 
 /// Move triangle `from` to `to` in the list of side `(a, b)`.
-fn retag(sides: &mut BitsMap<(u32, u32), Vec<u32>>, a: u32, b: u32, from: u32, to: u32) {
-    if let Some(ts) = sides.get_mut(&key(a, b)) {
-        for t in ts.iter_mut().filter(|t| **t == from) {
+fn retag(sides: &mut Sides, a: u32, b: u32, from: u32, to: u32) {
+    if let Some(side) = sides.get_mut(&key(a, b)) {
+        for t in side.on.iter_mut().zip(0..side.count).map(|(t, _)| t).filter(|t| **t == from) {
             *t = to;
         }
     }
@@ -404,10 +570,10 @@ fn retag(sides: &mut BitsMap<(u32, u32), Vec<u32>>, a: u32, b: u32, from: u32, t
 
 /// Split side `e` at the new point `m`: each triangle on it becomes two, in its own winding.
 /// The triangles touched, old and new.
-fn split_side(tris: &mut Vec<[u32; 3]>, sides: &mut BitsMap<(u32, u32), Vec<u32>>, e: (u32, u32), m: u32) -> Vec<u32> {
-    let on = sides.remove(&e).unwrap_or_default();
+fn split_side(tris: &mut Vec<[u32; 3]>, sides: &mut Sides, e: (u32, u32), m: u32) -> Vec<u32> {
+    let on = sides.remove(&e).and_then(|side| side.pair());
     let mut touched = Vec::with_capacity(4);
-    for ti in on {
+    for ti in on.into_iter().flatten() {
         let Some(&t) = tris.get(ti as usize) else { continue };
         // Turn the triangle so the side comes first, as it winds: [a, b, c].
         let Some([a, b, c]) = (0..3).map(|k| rot3(t, k)).find(|[a, b, _]| key(*a, *b) == e) else { continue };
@@ -417,11 +583,11 @@ fn split_side(tris: &mut Vec<[u32; 3]>, sides: &mut BitsMap<(u32, u32), Vec<u32>
         }
         tris.push([m, b, c]);
         retag(sides, b, c, ti, new);
-        sides.entry(key(a, m)).or_default().push(ti);
-        sides.entry(key(m, b)).or_default().push(new);
+        sides.entry(key(a, m)).or_default().put(ti);
+        sides.entry(key(m, b)).or_default().put(new);
         let mc = sides.entry(key(m, c)).or_default();
-        mc.push(ti);
-        mc.push(new);
+        mc.put(ti);
+        mc.put(new);
         touched.extend([ti, new]);
     }
     touched
@@ -449,51 +615,79 @@ pub(crate) fn flip(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec
         .enumerate()
         .map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| s.derivs(q[0], q[1]).map(crate::vec::k3).map_or(Vec3::ZERO, |d| d.0)))
         .collect();
-    flip_with_pos(s, tol, poles, &pos, uv, tris);
+    let sides = sides_of(tris);
+    flip_with_pos(s, tol, poles, &mut Refinement { capped: false, pos, displaced: Vec::new(), sides }, uv, tris);
 }
 
-/// [`flip`] reusing the evaluated 3D vertex positions `pos` already computed by [`refine`].
-pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos: &[Vec3], uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
-    if !(tol.is_finite() && tol > 0.0) || tris.len() < 2 {
-        return;
+/// A triangle against the surface at its centroid, evaluated once per triangle.
+#[derive(Clone, Copy)]
+struct TriMetrics {
+    /// The angle between its facet and the surface.
+    dev: f64,
+    /// Its facet's normal along the surface's, for its side of the surface.
+    dot_n: Option<f64>,
+    /// How far its centroid lies from the surface, along the normal there.
+    off: f64,
+}
+
+/// Two triangles that would take the place of the two on a side.
+struct Flipped {
+    tris: [[u32; 3]; 2],
+    metrics: [TriMetrics; 2],
+}
+
+/// What a flip is judged by: the nodes of the triangulation and the surface under it. No
+/// question asks about any triangle but the ones given, so any thread can answer it.
+struct Flips<'a, P: PoleFlags> {
+    s: &'a super::poles::Face,
+    tol: f64,
+    poles: &'a P,
+    pos: &'a [Vec3],
+    uv: &'a [[f64; 2]],
+}
+
+impl<P: PoleFlags> Flips<'_, P> {
+    fn p(&self, i: u32) -> Option<Vec3> {
+        self.pos.get(i as usize).copied()
     }
-    let mean = |qs: &[[f64; 2]]| poles.mean(qs);
-    let p = |i: u32| pos.get(i as usize).copied();
-    let q = |i: u32| uv.get(i as usize).copied();
-    let off = |m: [f64; 2], c: Vec3| match s.derivs(m[0], m[1]).map(crate::vec::k3) {
-        Some((x, su, sv)) => su.cross(sv).normalized().map_or_else(|| x.dist(c), |n| (x - c).dot(n).abs()),
-        None => Vec3::ZERO.dist(c),
-    };
-    // Twice the signed area in (u, v).
-    let area_uv = |t: [u32; 3]| match (q(t[0]), q(t[1]), q(t[2])) {
-        (Some(a), Some(b), Some(c)) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
-        _ => 0.0,
-    };
-    // The triangle's smallest angle in 3D.
-    let min_angle = |t: [u32; 3]| -> f64 {
-        let (Some(a), Some(b), Some(c)) = (p(t[0]), p(t[1]), p(t[2])) else { return 0.0 };
+
+    fn q(&self, i: u32) -> Option<[f64; 2]> {
+        self.uv.get(i as usize).copied()
+    }
+
+    fn off(&self, m: [f64; 2], c: Vec3) -> f64 {
+        match self.s.derivs(m[0], m[1]).map(crate::vec::k3) {
+            Some((x, su, sv)) => su.cross(sv).normalized().map_or_else(|| x.dist(c), |n| (x - c).dot(n).abs()),
+            None => Vec3::ZERO.dist(c),
+        }
+    }
+
+    /// Twice the signed area in (u, v).
+    fn area_uv(&self, t: [u32; 3]) -> f64 {
+        match (self.q(t[0]), self.q(t[1]), self.q(t[2])) {
+            (Some(a), Some(b), Some(c)) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
+            _ => 0.0,
+        }
+    }
+
+    /// The triangle's smallest angle in 3D.
+    fn min_angle(&self, t: [u32; 3]) -> f64 {
+        let (Some(a), Some(b), Some(c)) = (self.p(t[0]), self.p(t[1]), self.p(t[2])) else { return 0.0 };
         let angle = |o: Vec3, x: Vec3, y: Vec3| match ((x - o).normalized(), (y - o).normalized()) {
             (Some(u), Some(v)) => det::acos(u.dot(v).clamp(-1.0, 1.0)),
             _ => 0.0,
         };
         angle(a, b, c).min(angle(b, c, a)).min(angle(c, a, b))
-    };
-    // Centroid surface evaluation computed once per triangle: facet normal deviation, alignment
-    // with surface normal (for upright check), and normal sag at the centroid.
-    #[derive(Clone, Copy)]
-    struct TriMetrics {
-        dev: f64,
-        dot_n: Option<f64>,
-        off: f64,
     }
-    let metrics = |t: [u32; 3]| -> TriMetrics {
-        let (Some(a), Some(b), Some(c), Some(qa), Some(qb), Some(qc)) = (p(t[0]), p(t[1]), p(t[2]), q(t[0]), q(t[1]), q(t[2])) else {
+
+    fn metrics(&self, t: [u32; 3]) -> TriMetrics {
+        let (Some(a), Some(b), Some(c), Some(qa), Some(qb), Some(qc)) = (self.p(t[0]), self.p(t[1]), self.p(t[2]), self.q(t[0]), self.q(t[1]), self.q(t[2])) else {
             return TriMetrics { dev: 0.0, dot_n: Some(0.0), off: f64::INFINITY };
         };
-        let m = mean(&[qa, qb, qc]);
+        let m = mean(self.poles, [(t[0], qa), (t[1], qb), (t[2], qc)]);
         let cross_f = (b - a).cross(c - a);
         let center = (a + b + c) * (1.0 / 3.0);
-        match s.derivs(m[0], m[1]).map(crate::vec::k3) {
+        match self.s.derivs(m[0], m[1]).map(crate::vec::k3) {
             Some((x, su, sv)) => {
                 let sn = su.cross(sv);
                 let dot_n = Some(cross_f.dot(sn));
@@ -507,49 +701,21 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos
             }
             None => TriMetrics { dev: 0.0, dot_n: None, off: Vec3::ZERO.dist(center) },
         }
-    };
-    let mut sides: BitsMap<(u32, u32), Vec<u32>> = BitsMap::with_capacity_and_hasher(tris.len() * 2, std::hash::BuildHasherDefault::default());
-    for (ti, t) in tris.iter().enumerate() {
-        for [a, b, _] in (0..3).map(|k| rot3(*t, k)) {
-            sides.entry(key(a, b)).or_default().push(ti as u32);
-        }
     }
-    let mut queue: Vec<(u32, u32)> = sides.iter().filter(|(_, ts)| ts.len() == 2).map(|(e, _)| *e).collect();
-    queue.sort_unstable();
-    let mut budget = tris.len().saturating_mul(8);
-    // Each triangle's centroid metrics, until it is flipped.
-    let mut metrics_of: Vec<Option<TriMetrics>> = vec![None; tris.len()];
-    while let Some(e) = queue.pop() {
-        if budget == 0 {
-            break;
-        }
-        let Some(&[t1, t2]) = sides.get(&e).map(|v| v.as_slice()) else { continue };
-        let (Some(&ta), Some(&tb)) = (tris.get(t1 as usize), tris.get(t2 as usize)) else { continue };
-        // [a, b, c] on one side of a -> b, [b, a, d] on the other.
-        let Some([a, b, c]) = (0..3).map(|k| rot3(ta, k)).find(|[a, b, _]| key(*a, *b) == e) else { continue };
-        let Some(d) = tb.iter().copied().find(|&v| v != a && v != b) else { continue };
-        if c == d || sides.contains_key(&key(c, d)) {
-            continue;
-        }
+
+    /// The flip of the side a-b between `ta` (a, b, c) and `tb` (b, a, d), where it is one that
+    /// brings the pair closer along the surface. `of` gives the metrics of the first or the
+    /// second triangle of the pair.
+    fn flip(&self, [a, b, c, d]: [u32; 4], [ta, tb]: [[u32; 3]; 2], mut of: impl FnMut(usize) -> TriMetrics) -> Option<Flipped> {
         let (n1, n2) = ([a, d, c], [d, b, c]);
-        let sign = area_uv(ta).signum();
-        if sign == 0.0 || area_uv(tb).signum() != sign || area_uv(n1) * sign <= 0.0 || area_uv(n2) * sign <= 0.0 {
-            continue;
+        let sign = self.area_uv(ta).signum();
+        if sign == 0.0 || self.area_uv(tb).signum() != sign || self.area_uv(n1) * sign <= 0.0 || self.area_uv(n2) * sign <= 0.0 {
+            return None;
         }
         // The pair the other way must lie closer along the surface (its facets turn less from
         // the surface normal), by more than a degree: a pair within a degree of the surface is
         // left as the layout made it.
-        let mut cached = |ti: u32, t: [u32; 3]| match metrics_of.get(ti as usize).copied().flatten() {
-            Some(m) => m,
-            None => {
-                let m = metrics(t);
-                if let Some(slot) = metrics_of.get_mut(ti as usize) {
-                    *slot = Some(m);
-                }
-                m
-            }
-        };
-        let (ma, mb) = (cached(t1, ta), cached(t2, tb));
+        let (ma, mb) = (of(0), of(1));
         // A triangle facing against the surface (its corners on the surface, its facet turned
         // over: a sliver across a narrow band that the surface bends under) has folded onto its
         // neighbour, whatever its angle to the surface: any flip that turns both new triangles
@@ -558,51 +724,141 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos
         let worse = if folded(ma) || folded(mb) { f64::INFINITY } else { ma.dev.max(mb.dev) };
         let degree = 1f64.to_radians();
         if worse < degree {
-            continue;
+            return None;
         }
-        let m1 = metrics(n1);
+        let m1 = self.metrics(n1);
         if m1.dev >= worse - degree {
-            continue;
+            return None;
         }
-        let m2 = metrics(n2);
+        let m2 = self.metrics(n2);
         if m2.dev >= worse - degree {
-            continue;
+            return None;
         }
         // ... and have area in 3D (three corners on one line of a cone have none, however they
         // lie in (u, v)).
-        if min_angle(n1).min(min_angle(n2)) < MIN_FLIP_ANGLE {
-            continue;
+        if self.min_angle(n1).min(self.min_angle(n2)) < MIN_FLIP_ANGLE {
+            return None;
         }
         if !(m1.dot_n.is_none_or(|v| v * sign > 0.0) && m2.dot_n.is_none_or(|v| v * sign > 0.0)) {
-            continue;
+            return None;
         }
-        let (Some(pa), Some(pb), Some(pc), Some(pd), Some(qa), Some(qb), Some(qc), Some(qd)) = (p(a), p(b), p(c), p(d), q(a), q(b), q(c), q(d))
-        else {
-            continue;
+        let (pa, pb, pc, pd) = (self.p(a)?, self.p(b)?, self.p(c)?, self.p(d)?);
+        let (qa, qb, qc, qd) = (self.q(a)?, self.q(b)?, self.q(c)?, self.q(d)?);
+        let allowed = self.tol.max(self.off(mean(self.poles, [(a, qa), (b, qb)]), (pa + pb) * 0.5)).max(ma.off).max(mb.off);
+        if self.off(mean(self.poles, [(c, qc), (d, qd)]), (pc + pd) * 0.5) > allowed || m1.off > allowed || m2.off > allowed {
+            return None;
+        }
+        Some(Flipped { tris: [n1, n2], metrics: [m1, m2] })
+    }
+}
+
+/// The corners [a, b, c, d] of the two triangles on side `e`: [a, b, c] on one side of a -> b as
+/// `ta` winds, [b, a, d] on the other.
+fn corners(e: (u32, u32), ta: [u32; 3], tb: [u32; 3]) -> Option<[u32; 4]> {
+    let [a, b, c] = (0..3).map(|k| rot3(ta, k)).find(|[a, b, _]| key(*a, *b) == e)?;
+    let d = tb.into_iter().find(|&v| v != a && v != b)?;
+    (c != d).then_some([a, b, c, d])
+}
+
+/// A side waiting for its first look, with the triangles it had when the flipping began.
+struct Waiting {
+    side: (u32, u32),
+    on: [u32; 2],
+    /// Judged ahead: it is not flipped while its triangles are those.
+    settled: bool,
+}
+
+/// [`flip`] on what [`refine`] left in `refined`: its evaluated 3D vertex positions, and the
+/// triangles on every side, which it takes.
+pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, refined: &mut Refinement, uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
+    if !(tol.is_finite() && tol > 0.0) || tris.len() < 2 {
+        return;
+    }
+    let mut sides = std::mem::take(&mut refined.sides);
+    let pos = &refined.pos;
+    // Each side's triangles in the order of the triangulation, which the splits leave mixed: which
+    // of the two new triangles takes which place follows from it.
+    for side in sides.values_mut().filter(|side| side.pair().is_some()) {
+        side.on.sort_unstable();
+    }
+    let mut waiting: Vec<Waiting> = sides.iter().filter_map(|(e, side)| Some(Waiting { side: *e, on: side.pair()?, settled: false })).collect();
+    waiting.sort_unstable_by_key(|w| w.side);
+    // Each triangle's centroid metrics, until it is flipped.
+    let mut metrics_of: Vec<Option<TriMetrics>> = vec![None; tris.len()];
+    // On a big face every triangle and every side is judged here, on the pool.
+    if let Some(known) = poles.known(uv, tris) {
+        let flips = Flips { s, tol, poles: &known, pos, uv };
+        metrics_of = crate::par::runs("triangle turns", tris.len(), |run| {
+            tris.get(run).unwrap_or_default().iter().map(|t| Some(flips.metrics(*t))).collect::<Vec<_>>()
+        })
+        .concat();
+        let settled = |w: &Waiting| {
+            let (Some(&ta), Some(&tb)) = (tris.get(w.on[0] as usize), tris.get(w.on[1] as usize)) else { return true };
+            let of = |k: usize| w.on.get(k).and_then(|&t| metrics_of.get(t as usize).copied().flatten()).unwrap_or_else(|| flips.metrics(if k == 0 { ta } else { tb }));
+            corners(w.side, ta, tb).and_then(|quad| flips.flip(quad, [ta, tb], of)).is_none()
         };
-        let allowed = tol.max(off(mean(&[qa, qb]), (pa + pb) * 0.5)).max(ma.off).max(mb.off);
-        if off(mean(&[qc, qd]), (pc + pd) * 0.5) > allowed || m1.off > allowed || m2.off > allowed {
+        let judged = crate::par::runs("side flips", waiting.len(), |run| waiting.get(run).unwrap_or_default().iter().map(settled).collect::<Vec<_>>());
+        for (w, settled) in waiting.iter_mut().zip(judged.into_iter().flatten()) {
+            w.settled = settled;
+        }
+    }
+    let flips = Flips { s, tol, poles, pos, uv };
+    let mut changed = vec![false; tris.len()];
+    let mut budget = tris.len().saturating_mul(8);
+    // The sides round a flip are looked at next, before the ones still waiting for a first look.
+    let mut queue: Vec<(u32, u32)> = Vec::new();
+    loop {
+        let e = match queue.pop() {
+            Some(e) => e,
+            None => match waiting.pop() {
+                Some(w) if w.settled && w.on.iter().all(|t| changed.get(*t as usize) == Some(&false)) => continue,
+                Some(w) => w.side,
+                None => break,
+            },
+        };
+        if budget == 0 {
+            break;
+        }
+        let Some([t1, t2]) = sides.get(&e).and_then(Side::pair) else { continue };
+        let (Some(&ta), Some(&tb)) = (tris.get(t1 as usize), tris.get(t2 as usize)) else { continue };
+        let Some([a, b, c, d]) = corners(e, ta, tb) else { continue };
+        if sides.contains_key(&key(c, d)) {
             continue;
         }
+        #[cfg(test)]
+        poles.looks.set(poles.looks.get() + 1);
+        let of = |k: usize| {
+            let (ti, t) = if k == 0 { (t1, ta) } else { (t2, tb) };
+            match metrics_of.get(ti as usize).copied().flatten() {
+                Some(m) => m,
+                None => {
+                    let m = flips.metrics(t);
+                    if let Some(slot) = metrics_of.get_mut(ti as usize) {
+                        *slot = Some(m);
+                    }
+                    m
+                }
+            }
+        };
+        let Some(Flipped { tris: new, metrics }) = flips.flip([a, b, c, d], [ta, tb], of) else { continue };
         budget -= 1;
-        if let Some(slot) = metrics_of.get_mut(t1 as usize) {
-            *slot = Some(m1);
-        }
-        if let Some(slot) = metrics_of.get_mut(t2 as usize) {
-            *slot = Some(m2);
-        }
-        if let Some(slot) = tris.get_mut(t1 as usize) {
-            *slot = n1;
-        }
-        if let Some(slot) = tris.get_mut(t2 as usize) {
-            *slot = n2;
+        for (ti, (t, m)) in [t1, t2].into_iter().zip(new.into_iter().zip(metrics)) {
+            if let Some(slot) = metrics_of.get_mut(ti as usize) {
+                *slot = Some(m);
+            }
+            if let Some(slot) = tris.get_mut(ti as usize) {
+                *slot = t;
+            }
+            if let Some(slot) = changed.get_mut(ti as usize) {
+                *slot = true;
+            }
         }
         sides.remove(&e);
-        sides.insert(key(c, d), vec![t1, t2]);
+        sides.insert(key(c, d), Side { on: [t1, t2], count: 2, sag: None });
         // a-d moves from t2 to t1, b-c from t1 to t2.
         retag(&mut sides, a, d, t2, t1);
         retag(&mut sides, b, c, t1, t2);
-        queue.extend([key(a, d), key(d, b), key(b, c), key(c, a)].into_iter().filter(|s| sides.get(s).is_some_and(|ts| ts.len() == 2)));
+        queue.extend([key(a, d), key(d, b), key(b, c), key(c, a)].into_iter().filter(|s| sides.get(s).is_some_and(|side| side.pair().is_some())));
     }
 }
 
@@ -648,5 +904,98 @@ mod tests {
         assert!(uv.len() > 2 * start, "{} nodes: not refined", uv.len());
         assert!(poles.asked.get() > 0);
         assert!(poles.asked.get() <= 2 * uv.len(), "{} questions for {} nodes", poles.asked.get(), uv.len());
+    }
+
+    /// A vase turned round Z: its profile bends sharply at the neck and hardly elsewhere, so of a
+    /// grid of equal cells only the ones there leave the surface past the tolerance.
+    fn vase() -> super::super::poles::Face {
+        use solidcore::eval::plan::EvalCurve;
+        let profile = EvalCurve {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.45, 0.5, 0.55, 1.0, 1.0, 1.0, 1.0],
+            ctrl: vec![[9.0, 0.0, 0.0, 1.0], [9.0, 0.0, 3.0, 1.0], [9.0, 0.0, 6.0, 1.0], [5.0, 0.0, 7.0, 1.0], [9.0, 0.0, 8.0, 1.0], [9.0, 0.0, 11.0, 1.0], [9.0, 0.0, 14.0, 1.0]],
+        };
+        let s = EvalSurface::Revolved { profile, origin: (Vec3::ZERO).into(), axis: (Vec3::Z).into(), transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], swap: false };
+        super::super::poles::Face::new(s, 0.0)
+    }
+
+    /// `n` by `n` cells over the vase, each in two triangles. Every fourth row lies close above
+    /// the one below it, its nodes half a cell on: the long, low triangles between the two stand
+    /// across the surface, and are flipped to lie along it.
+    fn cells(n: u32) -> (Vec<[f64; 2]>, Vec<[u32; 3]>) {
+        let f = f64::from;
+        let mut uv = Vec::new();
+        for i in 0..=n {
+            let low = i % 4 == 1;
+            let u = if low { f(i - 1) + 0.02 } else { f(i) } / f(n);
+            uv.extend((0..=n).map(|j| [u, 3.0 * (f(j) + if low && j > 0 && j < n { 0.5 } else { 0.0 }) / f(n)]));
+        }
+        let at = |i: u32, j: u32| i * (n + 1) + j;
+        let tris = (0..n).flat_map(|i| (0..n).flat_map(move |j| [[at(i, j), at(i + 1, j), at(i + 1, j + 1)], [at(i, j), at(i + 1, j + 1), at(i, j + 1)]])).collect();
+        (uv, tris)
+    }
+
+    /// What a pass leaves: the nodes to the last bit, the triangles in their order, and how many
+    /// triangles and sides it looked at one after another.
+    type Left = (Vec<[u64; 2]>, Vec<[u32; 3]>, usize);
+
+    /// The vase refined, then flipped, measured ahead from `ahead` triangles.
+    fn passes(ahead: usize) -> [Left; 2] {
+        let s = vase();
+        let (mut uv, mut tris) = cells(64);
+        assert!(tris.len() >= crate::par::SHARED);
+        let mut poles = Poles::new(&s, 1e-9);
+        poles.ahead = ahead;
+        let bits = |uv: &[[f64; 2]]| uv.iter().map(|q| q.map(f64::to_bits)).collect::<Vec<_>>();
+        let mut refined = refine(&s, 0.01, &poles, &[], &mut uv, &mut tris, RefineLimits { points: 100_000, seam_periods: [None; 2] });
+        assert!(!refined.capped);
+        let split = (bits(&uv), tris.clone(), poles.looks.replace(0));
+        flip_with_pos(&s, 0.01, &poles, &mut refined, &uv, &mut tris);
+        [split, (bits(&uv), tris, poles.looks.get())]
+    }
+
+    /// #33085: a big face is measured ahead on the worker pool, and its mesh is the one measured
+    /// triangle after triangle: the same nodes to the last bit, and the same triangles in the same
+    /// order, after the splits and after the flips. The passes themselves then look only at what
+    /// they change. Without the measuring ahead (as before) they look at every triangle and at
+    /// every side of the face, one after another, while the other threads wait for that face.
+    #[test]
+    fn a_big_face_is_measured_ahead_and_meshes_the_same() {
+        let (_, start) = cells(64);
+        let ([split, flipped], [split_alone, flipped_alone]) = (passes(crate::par::SHARED), passes(usize::MAX));
+        let added = split.1.len() - start.len();
+        assert!(added > 100 && added < start.len(), "{added} triangles added to {}", start.len());
+        let turned = split.1.iter().zip(&flipped.1).filter(|(a, b)| a != b).count();
+        assert!(turned > 100, "{turned} triangles flipped");
+        assert_eq!((&split.0, &split.1), (&split_alone.0, &split_alone.1), "after the splits");
+        assert_eq!((&flipped.0, &flipped.1), (&flipped_alone.0, &flipped_alone.1), "after the flips");
+        // One after another: every triangle once, and every one a split made or changed.
+        assert!(split_alone.2 >= start.len(), "{} looks", split_alone.2);
+        assert!(split.2 <= 4 * added, "{} looks for {added} triangles added", split.2);
+        assert!(flipped_alone.2 >= split.1.len(), "{} looks", flipped_alone.2);
+        assert!(flipped.2 <= 6 * turned, "{} looks for {turned} triangles flipped", flipped.2);
+    }
+
+    /// The sag of a finished mesh is its farthest triangle's whichever run of triangles holds it,
+    /// and every triangle that cannot be measured is counted: one node of the last triangle is
+    /// lifted 0.25 along the axis off the vase's wall there, where the wall is steep, and three
+    /// triangles name a node there is not.
+    #[test]
+    fn the_worst_sag_of_a_big_face_is_found_in_any_run() {
+        let s = vase();
+        let (uv, mut tris) = cells(64);
+        let poles = Poles::new(&s, 1e-9);
+        let within = worst(&s, &poles, &[], &uv, &tris);
+        assert_eq!(within.1, 0);
+        // The same, triangle by triangle.
+        let at = |i: u32| point_at(&s, uv[i as usize]);
+        let direct = tris.iter().flat_map(|t| triangle_sag(&s, &poles, &uv, t, &at)).map(Option::unwrap).fold(0.0, f64::max);
+        assert_eq!(within.0.to_bits(), direct.to_bits());
+        let none = uv.len() as u32;
+        let len = tris.len();
+        for i in [0, 3000, len - 1] {
+            tris[i] = [none; 3];
+        }
+        assert_eq!(worst(&s, &poles, &[], &uv, &tris).1, 12);
     }
 }

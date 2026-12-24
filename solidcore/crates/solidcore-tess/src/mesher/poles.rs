@@ -84,6 +84,14 @@ impl Face {
         }
     }
 
+    /// Whether the kernel can classify `q` ([`Face::pole`]) in both directions, asked without
+    /// refusing the face where it cannot.
+    pub(crate) fn told(&self, q: [f64; 2], reach: f64) -> Option<()> {
+        self.classified(q, 0, reach).ok()?;
+        self.classified(q, 1, reach).ok()?;
+        Some(())
+    }
+
     /// Why the kernel could not classify a point of this face, if it could not.
     pub(crate) fn refusal(&self) -> Option<String> {
         self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()

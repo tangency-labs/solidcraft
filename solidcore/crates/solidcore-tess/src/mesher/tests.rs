@@ -1888,3 +1888,48 @@ fn a_stopped_chords_excess_counts_each_rule_on_its_own() {
     assert!((excess(angle, tol, h, across) - 3.0).abs() < 1e-9, "{}", excess(angle, tol, h, across));
     assert!(excess(None, tol, h, across) < 1.0, "without the facet angle the turn is inside half a quarter turn");
 }
+
+/// #33085: the edges of a long thread or coil have thousands of nodes, and their gaps are looked for
+/// on the worker pool, a run of an edge's nodes at a time. They are still what measuring every
+/// node against every chord gives, to the last bit.
+#[test]
+fn edge_gaps_of_long_edges_are_those_of_every_chord() {
+    use crate::fixtures::{fixture, size_of};
+    for name in ["smlib_coil_lower_half", "smlib_thread_in_bore"] {
+        let b = fixture(name);
+        let mut tol = 1e-3 * size_of(name);
+        let sampled = |tol: f64| -> Vec<edges::Nodes> {
+            let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None };
+            (0..b.edges.len()).map(|e| edges::sample_edge(&b, e, &rules, f64::INFINITY).unwrap()).collect()
+        };
+        let mut nodes = sampled(tol);
+        while nodes.iter().map(|n| n.points.len()).max() < Some(crate::par::SHARED + 100) {
+            tol *= 0.25;
+            nodes = sampled(tol);
+        }
+        let reach = 0.02 * size_of(name);
+        let mut near = 0;
+        for (e, gap) in edge_gaps(&b, &nodes, reach).into_iter().enumerate() {
+            let mut direct = reach;
+            for f in &b.faces {
+                let es: Vec<usize> = face_edges(f).map(|oe| oe.edge as usize).collect();
+                if !es.contains(&e) || matches!(b.edges[e].curve, Curve::Line { .. }) {
+                    continue;
+                }
+                for &k in es.iter().filter(|&&k| k != e && !b.edges[k].vertices.iter().any(|v| b.edges[e].vertices.contains(v))) {
+                    for w in nodes[k].points.windows(2) {
+                        let (a, d) = (w[0], w[1] - w[0]);
+                        for &p in &nodes[e].points {
+                            let along = (p - a).dot(d);
+                            let foot = if along <= 0.0 { p - a } else if along >= d.dot(d) { p - w[1] } else { a + d * (along / d.dot(d)) - p };
+                            direct = direct.min(foot.length());
+                        }
+                    }
+                }
+            }
+            assert_eq!(gap.to_bits(), direct.to_bits(), "{name}, edge {e}: {gap}, directly {direct}");
+            near += usize::from(gap < reach);
+        }
+        assert!(near > 0, "{name}: no edge near another");
+    }
+}
