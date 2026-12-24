@@ -506,7 +506,7 @@ fn a_linked_joint_leaves_the_sweep_uncertain() {
     block(&mut s, "C", "BC", -40.0);
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [0, 5, 5]}, "b": {"face": [-30, 5, 5]}, "name": "Other"}));
-    run(&mut s, "motion.link", json!({"a": "Rail", "b": "Other", "ratio": 1}));
+    run(&mut s, "joint.motion_link", json!({"a": "Rail", "b": "Other", "ratio": 1}));
     let b = occurrence(&s, "B");
     let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Rail", "from": 5, "to": 15, "step": 5, "against": ["BA"], "gap_tolerance": 0.01}));
     let p = pair(&r, "BB", "BA");

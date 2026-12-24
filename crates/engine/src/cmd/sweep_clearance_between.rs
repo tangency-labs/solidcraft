@@ -40,9 +40,10 @@ use crate::{Result, Session};
 /// How exactly a gap is measured and a part is placed (mm): `inspect.clearance` gives 0 for a gap
 /// below it. A bound worked out from a gap is lowered by it.
 const SLACK: f64 = 1e-6;
-/// Boxes that reach no farther than this into each other hold bodies that touch at most (mm): each
-/// is a little larger than its body.
-const TOUCH: f64 = 1e-5;
+/// Most that two bodies' boxes are grown by together (mm) and still show that the two touch at
+/// most. A body made here has a tolerance of 0.00002; one that is known less well may reach
+/// farther into the other than a touch.
+const MOST_GROWN: f64 = 1e-4;
 /// How long the search between the positions may take (s). The browser's one thread has less.
 const SEARCH_S: f64 = if cfg!(target_arch = "wasm32") { 10.0 } else { 60.0 };
 /// The nearest pairs, by their boxes, tried for a first gap that tells how far apart a pair may be
@@ -93,6 +94,8 @@ struct Traveller {
     back: Mat,
     /// A box that holds it there. `None`: none is known to.
     bounds: Option<Aabb3>,
+    /// What the box was grown by on every side: how exactly the body is known.
+    grown: f64,
     /// The box is not the exact one, which has not been asked for yet.
     enclosing: bool,
     goes: Goes,
@@ -132,8 +135,9 @@ impl Course {
             let boxes = meshes.iter().map(|b| (b.mesh_bounds(), BoxKind::Exact)).chain(sweep_boxes(&solids));
             for (b, (bounds, kind)) in meshes.iter().chain(&solids).zip(boxes) {
                 let Some(back) = placed.get(&b.name).and_then(mat_inverse) else { continue };
-                let bounds = (kind != BoxKind::Outline && !bounds.is_empty()).then(|| bounds.inflated(b.body.tolerance().max(0.0) + SLACK));
-                course.bodies.insert(b.name.clone(), Traveller { back, bounds, enclosing: kind != BoxKind::Exact, goes: Goes::Still });
+                let grown = b.body.tolerance().max(0.0) + SLACK;
+                let bounds = (kind != BoxKind::Outline && !bounds.is_empty()).then(|| bounds.inflated(grown));
+                course.bodies.insert(b.name.clone(), Traveller { back, bounds, grown, enclosing: kind != BoxKind::Exact, goes: Goes::Still });
             }
         }
         course.along = match &sweep.motion {
@@ -220,7 +224,13 @@ impl Course {
     /// How far apart the pair is at least from position `x` to `y`, by its boxes alone: 0 where
     /// they show that it touches at most. `None`: they say nothing.
     fn apart(&self, a: &str, b: &str, x: f64, y: f64) -> Option<f64> {
-        apart(self.bounds_over(a, x, y), self.bounds_over(b, x, y))
+        let (over_a, over_b) = (self.bounds_over(a, x, y)?, self.bounds_over(b, x, y)?);
+        let gap = apart(Some(over_a), Some(over_b));
+        if gap > 0.0 {
+            return Some(gap);
+        }
+        let grown = self.bodies.get(a)?.grown + self.bodies.get(b)?.grown;
+        (grown <= MOST_GROWN && !over_a.may_penetrate(&over_b, grown + SLACK)).then_some(0.0)
     }
 
     /// Takes the exact boxes of the bodies `names` that so far have a larger one. True when there
@@ -235,7 +245,7 @@ impl Course {
             if let (Some(body), Ok(exact)) = (self.bodies.get_mut(&b.name), b.body.exact_bounds()) {
                 body.enclosing = false;
                 if !exact.is_empty() {
-                    body.bounds = Some(exact.inflated(b.body.tolerance().max(0.0) + SLACK));
+                    body.bounds = Some(exact.inflated(body.grown));
                 }
             }
         }
@@ -243,12 +253,9 @@ impl Course {
     }
 }
 
-/// How far apart what two boxes hold is at least, 0 where it touches at most. `None`: a box is not
-/// known, or the two share more than that.
-fn apart(a: Option<Aabb3>, b: Option<Aabb3>) -> Option<f64> {
-    let (a, b) = a.zip(b)?;
-    let gap = box_gap(&a, &b);
-    (gap.is_finite() && (gap > 0.0 || !a.may_penetrate(&b, TOUCH))).then_some(gap)
+/// How far apart what two boxes hold is at least. 0 where the boxes meet or one is not known.
+fn apart(a: Option<Aabb3>, b: Option<Aabb3>) -> f64 {
+    a.zip(b).map(|(a, b)| box_gap(&a, &b)).filter(|gap| gap.is_finite()).unwrap_or(0.0)
 }
 
 fn stop_if_cancelled() -> Result<()> {
@@ -614,9 +621,7 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
         for a in &sweep.moving {
             stop_if_cancelled()?;
             let bounds = course.bounds_over(a, from, to);
-            near.extend(
-                candidates.iter().filter(|(_, c)| apart(bounds, *c).unwrap_or(0.0) <= reach + 2.0 * SLACK).map(|(b, _)| (a.clone(), (*b).clone())),
-            );
+            near.extend(candidates.iter().filter(|(_, c)| apart(bounds, *c) <= reach + 2.0 * SLACK).map(|(b, _)| (a.clone(), (*b).clone())));
         }
         Ok(near)
     };
@@ -744,7 +749,7 @@ fn nearest<'a>(s: &Session, sweep: &'a Sweep, course: &Course, from: f64, to: f6
     for a in &sweep.moving {
         let bounds = course.bounds_over(a, from, to);
         for (b, other) in &candidates {
-            let gap = apart(bounds, *other).unwrap_or(0.0);
+            let gap = apart(bounds, *other);
             let full = out.len() == NEAREST_TRIED;
             if (full && out.last().is_some_and(|(last, ..)| gap >= *last)) || declared.reason(a, b).is_some() {
                 continue;
