@@ -37,6 +37,18 @@ mod order;
 mod pierce;
 pub use pierce::pierced_curve;
 
+/// Apply the paste offset after resolving the support plane, so picks and evaluation
+/// use the same sketch coordinates even when the support moves.
+pub fn translated_sketch_plane(mut plane: Plane, sketch: &Sketch) -> Result<Plane> {
+    if let Some(delta) = sketch.plane_translation {
+        plane.origin = cad_geom::affine::translated_point(plane.origin.into(), delta.into()).into();
+        if !plane.origin.is_finite() {
+            return Err(DocError::Invalid("invalid sketch plane translation".into()));
+        }
+    }
+    Ok(plane)
+}
+
 /// Sketch definitions read by one link, including the two sides of an intersection.
 pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet<u64>> {
     let mut sketches = std::collections::BTreeSet::new();
