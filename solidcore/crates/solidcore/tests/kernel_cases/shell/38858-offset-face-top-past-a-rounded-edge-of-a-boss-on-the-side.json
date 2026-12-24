@@ -1,0 +1,153 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b16": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b19": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b22": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b16"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b17"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b17"
+      ],
+      "op": "offset_faces",
+      "outputs": [
+        "b18"
+      ],
+      "params": {
+        "distance": -3.0,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "b19"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b20"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b20"
+      ],
+      "op": "thicken",
+      "outputs": [
+        "b21"
+      ],
+      "params": {
+        "symmetric": false,
+        "thickness": -3.0
+      }
+    },
+    {
+      "inputs": [
+        "b16",
+        "b22"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b24"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "case": "38858-offset-face-top-past-a-rounded-edge-of-a-boss-on-the-side",
+  "expected": {
+    "body_count": 1,
+    "faces": 13,
+    "method": "V = 40*40*17 + 10*10*8 + (1 - pi/4) * 2^2 * 10 = 27200 + 800 + 8.584073 = 28008.584073; faces: the block's 6, the boss's 5, the round, and its back at x = 40 from z 17 to 18: 13",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#38858"
+    ],
+    "volume_mm3": 28008.584073,
+    "what": "Offset Face -3 on the top of a 40 x 40 x 20 block with a 10 x 10 x 8 boss on its side x = 40 (z 8 to 16), the edge between the boss's top and that side rounded 2 (z 16 to 18): the top moves to z = 17, inside the round. Its edge crosses the round's flat ends, not its rail, so the round keeps its shape and stands above the top, closed at x = 40"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 31,
+      "faces": 13,
+      "vertices": 20
+    }
+  },
+  "records": "38858-offset-face-top-past-a-rounded-edge-of-a-boss-on-the-side.bodies.json.gz",
+  "result": [
+    {
+      "body": "P",
+      "made": "b18"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 6293.132741228718,
+      "body_count": 1,
+      "edges": 31,
+      "faces": 13,
+      "vertices": 20,
+      "volume_mm3": 28008.584073464095
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#38858"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "tagged",
+    "blend_dropping",
+    "tagged",
+    "merge_faces_keeping_edges",
+    "tagged",
+    "offset_faces",
+    "tagged",
+    "thicken",
+    "boolean_tagged"
+  ],
+  "ungraded": [],
+  "what": "Offset Face -3 on the top of a 40 x 40 x 20 block with a 10 x 10 x 8 boss on its side x = 40 (z 8 to 16), the edge between the boss's top and that side rounded 2 (z 16 to 18): the top moves to z = 17, inside the round. Its edge crosses the round's flat ends, not its rail, so the round keeps its shape and stands above the top, closed at x = 40",
+  "why_not": []
+}
