@@ -246,6 +246,8 @@ fn a_listed_constraint_loads_for_editing() {
     form(&mut app).pair = Some((plate, block));
     let (text, out) = shown(&mut app);
     assert!(text.iter().any(|t| t.starts_with("A constraint with a long name")), "{text:?}");
+    // The list counts its rules.
+    assert!(text.iter().any(|t| t == "1"), "no count on the list's heading: {text:?}");
     let dialog = app.viewport.dialog_rect.expect("dialog bounds");
     let delete = crate::test_support::text_shapes(&out).find(|t| t.galley.text() == solidcraft_ui_text::tr_label("Delete")).unwrap();
     assert!(!delete.galley.elided, "Delete is cut off");
@@ -890,7 +892,7 @@ fn concentric_between_blind_slot_arc_and_round_hole_succeeds_in_dialog() {
 }
 
 /// Both picked parts grounded: the dialog says the rule would move neither, as the Joint dialog
-/// does, and Unground frees the moving part.
+/// does, and Unground frees the moving part. The Type row shows each rule with its icon.
 #[test]
 fn both_parts_grounded_offers_to_unground_the_moving_one() {
     let mut h = crate::scenario::Harness::new();
@@ -901,6 +903,7 @@ fn both_parts_grounded_offers_to_unground_the_moving_one() {
     let why = tr!("joint.moves_neither", joint = label(Constraint::Mate), a = "Plate:1", b = "Block:1");
     let (text, _) = shown(&mut h.app);
     assert!(text.contains(&why), "{why:?} not in {text:?}");
+    assert!(crate::scenario::rect_of("dialog:dropdown_icon:constraint_mate").is_some(), "the Type row has no rule icon");
     // Under the picks, above the rule's own rows, so it shows without scrolling.
     let line = |t: &str| text.iter().position(|x| x == t);
     assert!(line(&why) < line(tr!("constrain.type")), "the warning is not above Type: {text:?}");
@@ -937,5 +940,7 @@ fn the_freedom_line_is_above_the_rule_list() {
     let (_, out) = shown(&mut app);
     let top = |start: &str| crate::test_support::text_shapes(&out).find(|t| t.galley.text().starts_with(start)).map(|t| t.pos.y).unwrap();
     let freedom = tr!("constrain.dof", part = "Block:1", count = "3");
-    assert!(top(&freedom) < top(tr!("constrain.between")) && top(tr!("constrain.between")) < top("Lid ("));
+    // A section's heading is drawn in capitals.
+    let heading = tr!("constrain.between").to_uppercase();
+    assert!(top(&freedom) < top(&heading) && top(&heading) < top("Lid ("));
 }
