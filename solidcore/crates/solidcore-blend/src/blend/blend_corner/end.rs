@@ -3021,10 +3021,12 @@ fn refuse_end_past_side_edge(
 /// single side face to end on: past P the round's end is cut partly by the side edge's other
 /// face and partly by the faces beyond P (a box's upright edge rounded with the lower edge of
 /// a chamfer narrower than the radius, the rail on the side face running on past the chamfer
-/// onto the top). The corner is refused, as an End whose rail runs past its side edge is
-/// ([`end_refusal_past_side_edge`]), naming the largest radius whose rail still reaches P,
-/// the least over the two blends; the refusal's reason is
-/// [`crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge`]. `None` where the
+/// onto the top). Judged as an End whose rail runs past its side edge is
+/// ([`end_refusal_past_side_edge`]): the refusal such an End would take, naming the largest
+/// radius whose rail still reaches P, the least over the two blends, with the reason
+/// [`crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge`]. The session notes
+/// the Turn's blends as crossing past the side edge's end where this is `Some` after its
+/// edges failed (`note_turn_crossing_past_side_edge`). `None` where the
 /// corner is no such Turn, where every rail end the corner placed on the side edge lies on
 /// it within the corner's tolerance (a rail end found past P on an edge beyond, across a
 /// seam or a tangent run-on, is on that edge and is kept), or where no blend's rail runs

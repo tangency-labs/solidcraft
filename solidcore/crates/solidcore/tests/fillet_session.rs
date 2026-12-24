@@ -851,6 +851,7 @@ fn turn_kernel() -> Kernel {
 }
 
 /// The edge nearest `q`, within 0.1.
+#[allow(clippy::expect_used)] // a test helper
 fn turn_pick(k: &Kernel, b: &solidcore::Brep, q: Point3) -> solidcore::topology::EdgeId {
     b.edges()
         .ids()
@@ -865,6 +866,7 @@ fn turn_pick(k: &Kernel, b: &solidcore::Brep, q: Point3) -> solidcore::topology:
         .0
 }
 
+#[allow(clippy::unwrap_used)] // a test helper
 fn turn_volume(k: &Kernel, b: &mut solidcore::Brep) -> f64 {
     let store = solidcore::geom::attribute::AttributeStore::default();
     let attrs = solidcore::mass::integrator::properties::PropertyAttributes {
@@ -875,6 +877,7 @@ fn turn_volume(k: &Kernel, b: &mut solidcore::Brep) -> f64 {
 }
 
 /// The box with its top front edge chamfered `d`, checked against `L W H - d^2 / 2 L`.
+#[allow(clippy::unwrap_used)] // a test helper
 fn turn_chamfered_box(k: &mut Kernel, d: f64) -> solidcore::Brep {
     let [l, w, h] = TURN_BOX;
     let mut b = create_box(k, Point3::ZERO, l, w, h).unwrap();
@@ -900,6 +903,7 @@ fn turn_rounded(d: f64) -> [Point3; 2] {
 
 /// The two edges at `at` rounded `r` together in one fillet session: what the session did,
 /// and the pairs it noted as bands that cross past their edges' ends.
+#[allow(clippy::unwrap_used)] // a test helper
 fn turn_session(
     k: &mut Kernel,
     b: &mut solidcore::Brep,
