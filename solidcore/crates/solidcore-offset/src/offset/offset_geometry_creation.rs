@@ -247,6 +247,7 @@
 //! existing meaning.
 //!
 
+mod mitre;
 mod net_cells;
 mod thread_cap_rail;
 mod thread_corner;
@@ -9011,7 +9012,44 @@ impl OffsetGeometryCreation {
         other_offset_edgeuse: Option<O>,
         mark: MarkType,
     ) -> Result<()> {
+        self.extend_trim_edges_along(
+            k,
+            brep,
+            executive,
+            edgeuse,
+            other_edgeuse,
+            offset_edgeuse,
+            other_offset_edgeuse,
+            mark,
+            None,
+        )
+    }
+
+    /// [`Self::extend_trim_edges`], along the edge's own UV curves, or along `mitre`, the UV
+    /// curve on `edgeuse`'s offset face of the line where the two offset faces of an edge that is
+    /// not tangent meet ([`mitre::mitre_uv_curve`]). A mitre is lifted as finely as an
+    /// intersection is marched, and is installed only where the lifted curve, trimmed, is proved
+    /// within the edge's tolerance of both offset faces.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::extend_trim_edges`]; [`OffsetFailure::ExtendedEdgeUntrimmed`] for a
+    /// mitre that is not proved.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn extend_trim_edges_along<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        edgeuse: O,
+        other_edgeuse: Option<O>,
+        offset_edgeuse: Option<O>,
+        other_offset_edgeuse: Option<O>,
+        mark: MarkType,
+        mitre: Option<BSplineCurve>,
+    ) -> Result<()> {
         // locals
+        let is_mitre = mitre.is_some();
         let mut uv_curve = brep
             .edgeuse_uv_trim_curve(edgeuse)?
             .ok_or(dangling("edge use without UV trim curve"))?;
@@ -9075,7 +9113,7 @@ impl OffsetGeometryCreation {
             if shifted_rail.is_some() {
                 shifted_rail_tolerance = Some(brep.brep_tolerance(edge)?);
             }
-            if shifted_rail.unwrap_or(default_radial) {
+            if !is_mitre && shifted_rail.unwrap_or(default_radial) {
                 other_uv_curve = Some(uv_curve);
                 uv_curve = uv_rad;
                 use_rad_uv = true;
@@ -9087,6 +9125,9 @@ impl OffsetGeometryCreation {
             let orig_ivl = curve_of(brep, other)?.natural_interval();
             other_mid = curve_of(brep, other)?.evaluate_point(k, orig_ivl.evaluate(0.5))?;
         } // end edgeuse is not lamina check
+        if let Some(mitre) = mitre {
+            uv_curve = store_curve(brep, Curve::from(mitre))?;
+        }
 
         // Create a greatly extended curve and trim it to the bounding box of the extended surface.
         let uv_bs = b_spline_of(brep, uv_curve)?
@@ -9230,6 +9271,11 @@ impl OffsetGeometryCreation {
         // curve stay paired within tolerance at equal parameters (needed both when trimming at
         // UV-space tangent intersections and when trimming both curves to `common_trim_interval`).
         let edge_tol = brep.edge_tolerance(edge)?;
+        let lift_tol = if is_mitre {
+            brep.brep_tolerance(edge)? / 4.0
+        } else {
+            thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance)
+        };
         let ext_surface = surface_of(brep, ext_surf_h)?.clone_for_evaluation()?;
         // Not upstream (#33282): the fit broken at the edge's own ends, where the extension
         // starts and where an edge that ends on its face's side runs onto the surface's
@@ -9241,7 +9287,7 @@ impl OffsetGeometryCreation {
                 &ext_domain,
                 &Curve::from(uv_curve_extended.clone()),
                 &ext_ivl,
-                thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance),
+                lift_tol,
                 false,
                 &[ivl.min(), ivl.max()],
             )?
@@ -9473,6 +9519,18 @@ impl OffsetGeometryCreation {
             trim_ivl,
             OP_EXTEND,
         )?;
+        if is_mitre {
+            let (other_ext_h, _) = other_ext_surf.ok_or(dangling("no other extended surface"))?;
+            if !crate::offset::curve_on_surfaces::curve_on_surfaces(
+                k,
+                curve_of(brep, lifted_h)?,
+                ti,
+                [&ext_surface, surface_of(brep, other_ext_h)?],
+                brep.brep_tolerance(edge)?,
+            )? {
+                return Err(failed(OP_EXTEND, OffsetFailure::ExtendedEdgeUntrimmed));
+            }
+        }
         let mut handles = vec![lifted_h, uv_curve_extended_h];
         if let Some(other) = other_uv_h {
             handles.push(other);
@@ -9626,6 +9684,9 @@ impl OffsetGeometryCreation {
     /// on the curved face's side of the edge are candidates; where they are two cylinders on
     /// parallel axes, one of them moved, those on the kept face's side
     /// ([`Self::kept_cylinder_use`]).
+    /// Where the two offsets meet at both the edge's ends and no curve found runs between them,
+    /// the mitre solved from the edge is taken instead, if it is proved
+    /// ([`Self::mate_along_mitre`]).
     /// A disappearing periodic seam instead requires the unique branch incident
     /// to its already mated opposite boundary; midpoint distance does not select it.
     ///
@@ -10219,7 +10280,8 @@ impl OffsetGeometryCreation {
         };
         // (#22792) no branch was cut because a seam end waits for the boundaries at the
         // edge's far corner: the edge is mated again once every other edge is
-        if claim.is_none() && min_curve.is_none() && executive.take_periodic_pending() {
+        let waits = claim.is_none() && min_curve.is_none() && executive.take_periodic_pending();
+        if waits {
             executive.note_pending_periodic_mate(edgeuse, other_edgeuse);
         }
         if let Some(claim) = claim {
@@ -10229,6 +10291,39 @@ impl OffsetGeometryCreation {
             unreached = claim.unreached;
             dropped_vertices = claim.dropped_vertices;
             periodic_ends = claim.ends;
+        }
+
+        // Not upstream (solidcraft#36147): the two offsets meet at both the edge's ends, and no
+        // curve found runs from one to the other: the intersection was lost at a node there. The
+        // mitre solved from the edge is taken instead, where it is proved.
+        let short = match &min_curve {
+            Some((c3, ..)) => {
+                !dropped_vertices.is_empty()
+                    && !Self::runs_between_offset_ends(
+                        k,
+                        brep,
+                        (edgeuse, &s1),
+                        (*c3, &trim_ivl),
+                        tol,
+                    )?
+            }
+            None => !waits,
+        };
+        if short
+            && curved_side.is_none()
+            && periodic_ends.is_empty()
+            && !same
+            && self.mate_along_mitre(
+                k,
+                brep,
+                executive,
+                [edgeuse, other_edgeuse],
+                [offset_edgeuse, other_offset_edgeuse],
+                [&s1, other],
+                mark,
+            )?
+        {
+            return Ok(());
         }
 
         // Error Exit - no XSectCurve found: no curve was cut at the edge's ends
@@ -10336,6 +10431,92 @@ impl OffsetGeometryCreation {
 
         // all done
         Ok(())
+    }
+
+    /// Not upstream (solidcraft#36147): whether `curve` over its interval ends, within `tol`, at
+    /// the two ends of the offset of `edgeuse`'s edge on its face's extended offset `surface`.
+    fn runs_between_offset_ends<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        (edgeuse, surface): (O, &Surface),
+        (curve, over): (O, &Extent1d),
+        tol: f64,
+    ) -> Result<bool> {
+        let Some(uv) = brep.edgeuse_uv_trim_curve(edgeuse)? else {
+            return Ok(true);
+        };
+        let (uv, curve) = (curve_of(brep, uv)?, curve_of(brep, curve)?);
+        let uv_over = uv.natural_interval();
+        let image = |t: f64| -> Result<Point3> {
+            let p = uv.evaluate_point(k, t)?;
+            surface.evaluate_point(k, Point2::new(p.x, p.y))
+        };
+        let (a, b) = (image(uv_over.min())?, image(uv_over.max())?);
+        let (c, d) = (
+            curve.evaluate_point(k, over.min())?,
+            curve.evaluate_point(k, over.max())?,
+        );
+        let within = |p: Point3, q: Point3| distance(p, q) <= tol;
+        Ok((within(a, c) && within(b, d)) || (within(a, d) && within(b, c)))
+    }
+
+    /// Not upstream (solidcraft#36147): the edge of `uses` mated along the mitre of its two
+    /// offset faces ([`mitre::mitre_uv_curve`] on their extended `surfaces`), where the offsets
+    /// meet at both its ends and the mitre is proved on both. `false`, with the edge not mated,
+    /// where they do not or it is not.
+    ///
+    /// # Errors
+    ///
+    /// Those that cannot be ignored ([`mating_result`]).
+    #[allow(clippy::too_many_arguments)]
+    fn mate_along_mitre<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        uses: [O; 2],
+        offset_uses: [O; 2],
+        surfaces: [&Surface; 2],
+        mark: MarkType,
+    ) -> Result<bool> {
+        let edge = brep
+            .edgeuse_edge(uses[0])?
+            .ok_or(dangling("edge use without edge"))?;
+        let tol = brep.brep_tolerance(edge)?;
+        let (Some(uv1), Some(uv2)) = (
+            brep.edgeuse_uv_trim_curve(uses[0])?,
+            brep.edgeuse_uv_trim_curve(uses[1])?,
+        ) else {
+            return Ok(false);
+        };
+        {
+            let (uv1, uv2) = (curve_of(brep, uv1)?, curve_of(brep, uv2)?);
+            if !offset_edges_meet(k, surfaces[0], uv1, surfaces[1], uv2, tol)? {
+                return Ok(false);
+            }
+        }
+        // (an eighth of the tolerance: the lift takes a quarter, the proof the whole)
+        let made = mitre::mitre_uv_curve(
+            k,
+            surfaces,
+            [curve_of(brep, uv1)?, curve_of(brep, uv2)?],
+            tol / 8.0,
+        );
+        let Some(mitre) = ignore_soft(made)?.flatten() else {
+            return Ok(false);
+        };
+        let mated = mating_result(self.extend_trim_edges_along(
+            k,
+            brep,
+            executive,
+            uses[0],
+            Some(uses[1]),
+            Some(offset_uses[0]),
+            Some(offset_uses[1]),
+            mark,
+            Some(mitre),
+        ))?;
+        Ok(mated.is_some())
     }
 
     /// `HaveTangentGaps(lNumSamples, cpOffsetEdgeuse, cpOtherOffsetEdgeuse)`: whether

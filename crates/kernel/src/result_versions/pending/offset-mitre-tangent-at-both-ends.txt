@@ -1,0 +1,1 @@
+offset: a wall over two faces that are tangent at both ends of their shared edge and part a little between, as a loft's neighbouring faces do, has its mitre run from one end to the other, where it stopped at an end or left on another branch and the wall was refused or left open (#36147)

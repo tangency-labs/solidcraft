@@ -2543,3 +2543,180 @@ fn an_elliptical_loft_of_degree_12_thickens_inward_with_a_compact_offset() {
         "the inner skin lies {least} to {largest} from the loft, not {t} ± 1e-3"
     );
 }
+
+/// Two smooth patches, each a height over the xy plane, joined along x = 0 and thickened by `t`
+/// upwards: `z = s x + ka x^2` for x from -13.2 to 0 and `z = (s + 16 part tau^2 (1 - tau)^2) x +
+/// kb x^2` for x from 0 to 18.4, `tau = y / 34.6`, y from 0 to 34.6, `s = 0.05`. Their slopes along x
+/// agree at both ends of the joint and part by `part` at its middle.
+struct Joined {
+    part: f64,
+    ka: f64,
+    kb: f64,
+}
+
+impl Joined {
+    const LENGTH: f64 = 34.6;
+    const SIDES: [f64; 2] = [-13.2, 18.4];
+    const SLOPE: f64 = 0.05;
+
+    /// The slope along x at the joint of the patch on side `side` (0 or 1), with its first two
+    /// derivatives in y.
+    fn slope(&self, side: usize, y: f64) -> [f64; 3] {
+        let (l, a) = (Self::LENGTH, if side == 0 { 0.0 } else { 16.0 * self.part });
+        let t = y / l;
+        [
+            Self::SLOPE + a * t * t * (1.0 - t) * (1.0 - t),
+            a * (2.0 * t - 6.0 * t * t + 4.0 * t * t * t) / l,
+            a * (2.0 - 12.0 * t + 12.0 * t * t) / (l * l),
+        ]
+    }
+
+    /// The joined sheet: each patch a net of degree 2 along x and 4 along y, its points from
+    /// the blossom of its height (a quadratic in x, a quartic in y).
+    fn sheet(&self) -> Body {
+        let patch = |side: usize, k: f64| {
+            let (x0, x1) = if side == 0 {
+                (Self::SIDES[0], 0.0)
+            } else {
+                (0.0, Self::SIDES[1])
+            };
+            // 16 part tau^2 (1 - tau)^2 has the one Bernstein coefficient 16 part / 6
+            let bump = if side == 0 {
+                0.0
+            } else {
+                16.0 * self.part / 6.0
+            };
+            let points: Vec<Vec<[f64; 3]>> = [(x0, x0), (x0, x1), (x1, x1)]
+                .iter()
+                .map(|&(p, q)| {
+                    (0..5)
+                        .map(|j| {
+                            let slope = Self::SLOPE + if j == 2 { bump } else { 0.0 };
+                            let x = 0.5 * (p + q);
+                            [x, Self::LENGTH * f64::from(j) / 4.0, slope * x + k * p * q]
+                        })
+                        .collect()
+                })
+                .collect();
+            let (record, _) =
+                solidcore_ops::net_sheet::sheet_from_net([2, 4], None, &points, None).unwrap();
+            Body::from_record(&record, true).unwrap().0
+        };
+        let (a, b) = (patch(0, self.ka), patch(1, self.kb));
+        let sewn = solidcore_ops::stitch::sew(&[&a, &b], 1e-5).unwrap();
+        assert_eq!(sewn.open_edges.len(), 6, "one joint, six free edges");
+        sewn.body
+    }
+
+    /// The volume of the wall `t` thick above the sheet, from the shape's own formulas.
+    ///
+    /// Over a patch `z(x, y)` with `W = sqrt(1 + zx^2 + zy^2)`, the layer at height `h` along the
+    /// upward normal has the area element `(1 - 2 H h + K h^2) W dx dy`, H and K the mean and the
+    /// Gaussian curvature (H positive where the patch curves up): over `h` from 0 to `t` that is
+    /// `(t - H t^2 + K t^3 / 3) W`. The two layers miss a wedge along the joint where the sheet
+    /// bends down there, and share one where it bends up. Across the joint it is the kite between
+    /// the two normals and the mitre, `t^2 tan(theta / 2)` for a bend by `theta`.
+    ///
+    /// Only the wedge is not exact: its sides curve with the patches, by at most their curvature
+    /// times `t` (0.06 * 1.2 = 0.072 here) of its area, and it is 0.25 at most: 0.02 in all.
+    fn wall_volume(&self, t: f64) -> f64 {
+        // Simpson's rule
+        let sum = |x0: f64, x1: f64, f: &dyn Fn(f64) -> f64| {
+            let n = 200;
+            let step = (x1 - x0) / f64::from(n);
+            (0..=n)
+                .map(|i| {
+                    let weight = match i {
+                        0 => 1.0,
+                        i if i == n => 1.0,
+                        i if i % 2 == 1 => 4.0,
+                        _ => 2.0,
+                    };
+                    weight * f(x0 + step * f64::from(i))
+                })
+                .sum::<f64>()
+                * step
+                / 3.0
+        };
+        let layer = |side: usize, k: f64, x0: f64, x1: f64| {
+            sum(0.0, Self::LENGTH, &|y| {
+                let [a, a1, a2] = self.slope(side, y);
+                sum(x0, x1, &|x| {
+                    let (zx, zy) = (a + 2.0 * k * x, a1 * x);
+                    let (zxx, zxy, zyy) = (2.0 * k, a1, a2 * x);
+                    let w = (1.0 + zx * zx + zy * zy).sqrt();
+                    let h = ((1.0 + zy * zy) * zxx - 2.0 * zx * zy * zxy + (1.0 + zx * zx) * zyy)
+                        / (2.0 * w.powi(3));
+                    let gauss = (zxx * zyy - zxy * zxy) / w.powi(4);
+                    (t - h * t * t + gauss * t.powi(3) / 3.0) * w
+                })
+            })
+        };
+        let wedge = sum(0.0, Self::LENGTH, &|y| {
+            let bend = self.slope(0, y)[0].atan() - self.slope(1, y)[0].atan();
+            t * t * (0.5 * bend).tan()
+        });
+        layer(0, self.ka, Self::SIDES[0], 0.0) + layer(1, self.kb, 0.0, Self::SIDES[1]) + wedge
+    }
+}
+
+/// (solidcraft#36147) Two patches tangent at both ends of their joint and up to 1° or 1.7° apart
+/// between, as neighbouring faces of a loft are, thicken into one solid: the two offsets meet in
+/// a mitre that runs from one end of the joint to the other. It was lost where the patches are
+/// tangent, and the wall was refused ("a bridge across a gap in its offset's loops") or came out
+/// open. The tightest bend has a radius of 1 / (2 * 0.03) = 16.7, so no wall here folds.
+///
+/// Each wall has 8 faces: the 2 patches, their 2 offsets, a side on each of the free edges at
+/// x = -13.2 and x = 18.4, and one at each end of the joint, where the patches run square to the
+/// planes y = 0 and y = 34.6 and both their sides lie in that plane.
+#[test]
+fn patches_tangent_only_at_the_ends_of_their_joint_thicken_into_a_solid() {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    all_fixes();
+    for (part, ka, kb, t) in [
+        (0.018, 0.0, 0.0, 1.2),
+        (0.018, -0.02, -0.03, 1.2),
+        (0.018, 0.0, -0.03, 1.2),
+        (0.018, -0.02, -0.03, 0.8),
+        (-0.03, -0.02, -0.03, 0.9),
+    ] {
+        let joined = Joined { part, ka, kb };
+        let wall = joined.sheet();
+        thicken(&wall, t, false).unwrap_or_else(|e| panic!("{part} {ka} {kb} by {t}: {e}"));
+        assert!(wall.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(wall.to_record().unwrap().0.faces.len(), 8);
+        let (got, want) = (wall.volume(1e-6).unwrap(), joined.wall_volume(t));
+        assert!(
+            (got - want).abs() < 0.05,
+            "{part} {ka} {kb} by {t}: {got}, not {want}"
+        );
+    }
+}
+
+/// The same joint on patches that curve up with a radius of 1 / (2 * 0.5) = 1 at their lowest
+/// line: a wall of 1.2 above them folds over itself and is refused, one of 0.4 is not.
+#[test]
+fn patches_tangent_only_at_the_ends_of_their_joint_are_refused_where_the_wall_folds() {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    all_fixes();
+    let joined = Joined {
+        part: 0.018,
+        ka: 0.5,
+        kb: 0.5,
+    };
+    let folds = thicken(&joined.sheet(), 1.2, false);
+    let Err(solidcore_ops::Error::WallFolds {
+        largest: Some(largest),
+        ..
+    }) = folds
+    else {
+        panic!("a wall of 1.2 on a radius of 1 folds: {folds:?}");
+    };
+    // the radius is 1 exactly at the first patch's lowest line, x = -0.05
+    assert!(largest <= 1.0 + 1e-6 && largest > 0.99, "{largest}");
+    let wall = joined.sheet();
+    thicken(&wall, 0.4, false).unwrap();
+    assert!(wall.check(CheckLevel::All).unwrap().is_valid());
+}
