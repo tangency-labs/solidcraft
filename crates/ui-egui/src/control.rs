@@ -746,16 +746,18 @@ fn with_timings(mut reply: Value, timed: bool, rows: Vec<Value>, total_ms: f64) 
 pub(crate) const OUTSIDE_ACTIVE_DESIGN_ERR: &str = "the active design is outside the folders this caller may use; use document.list and document.activate to switch to a design in your folders, or doc.open / file.new with new_tab: true";
 
 /// Whether `req` is confined to explicit caller folders (not an in-app assistant turn and without
+/// `allow_open_design: true`).
+fn is_confined_request(req: &ControlRequest) -> bool {
+    req.chat_turn.is_none()
+        && req.params.get("allow_paths").is_some_and(Value::is_array)
+        && req.params.get("allow_open_design").and_then(Value::as_bool) != Some(true)
+}
+
+/// Whether `req` is confined to explicit caller folders (not an in-app assistant turn and without
 /// `allow_open_design: true`), returning its parsed caller scope for deferred TOCTOU checks
 /// (pending screenshots and queued file-load operations, #26031).
 pub(crate) fn confined_request_scope(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<vfs::PathScope> {
-    if req.chat_turn.is_some()
-        || !req.params.get("allow_paths").is_some_and(Value::is_array)
-        || req.params.get("allow_open_design").and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
-    request_scope_for_control(session, req).ok().flatten()
+    is_confined_request(req).then(|| request_scope_for_control(session, req).ok().flatten()).flatten()
 }
 
 /// Whether a scoped caller whose folders exclude the active design may still send this request:
@@ -1132,7 +1134,7 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         Ok(scope) => scope,
         Err(e) => return err(e),
     };
-    if matches!(req.method.as_str(), "assistant.wait" | "ui.intent") {
+    if matches!(req.method.as_str(), "assistant.send" | "assistant.wait" | "ui.intent") {
         let mut p = req.params.clone();
         if let Some(o) = p.as_object_mut() {
             o.remove("allow_paths");
@@ -1141,6 +1143,14 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
             o.remove("param_check");
         }
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
+            if req.method == "assistant.send" {
+                let q: params::AssistantSend = match params::parse(&p) {
+                    Ok(q) => q,
+                    Err(e) => return err(e),
+                };
+                let control_scope = is_confined_request(req).then_some(stored).flatten();
+                return wrap(crate::agent_chat::bridge::send(app, ctx, q, control_scope));
+            }
             if req.method == "ui.intent" {
                 // A scoped caller is authorised against the active design only. An intent that
                 // switches or loads a design would let the rest of its batch run on another one.
@@ -1448,7 +1458,6 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         // chat's gate never lets the Assistant itself call, and no engine command.
         "assistant.list" => wrap(crate::agent_chat::bridge::list(app)),
         "assistant.read" => with(p, |q| wrap(crate::agent_chat::bridge::read(app, q))),
-        "assistant.send" => with(p, |q| wrap(crate::agent_chat::bridge::send(app, ctx, q))),
         "assistant.stop" => with(p, |q| wrap(crate::agent_chat::bridge::stop(app, q))),
         "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),

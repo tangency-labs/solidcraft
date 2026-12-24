@@ -500,7 +500,15 @@ fn plan(chat: &AgentChat) -> Result<Plan, String> {
         State::Busy if chat.pending.len() >= MAX_PENDING => Err(format!("the Assistant's queue is full ({MAX_PENDING} messages)")),
         State::Busy => Ok(Plan::Pending),
         State::Ready if !chat.pending.is_empty() => {
-            Err("the person using SolidCraft left messages waiting in this Assistant: they send or clear them first".into())
+            if chat.pending.iter().all(|p| p.from_control) {
+                if chat.pending_edit.is_some() {
+                    Err("a queued message is being edited in SolidCraft: finish or cancel the edit first".into())
+                } else {
+                    Err("queued messages are still waiting in this Assistant: clear them with assistant.stop or send them in the window".into())
+                }
+            } else {
+                Err("the person using SolidCraft left messages waiting in this Assistant: they send or clear them first".into())
+            }
         }
         State::Ready => Ok(Plan::Start),
         State::Starting | State::Off | State::Exited | State::Failed if chat.queued.is_some() => Err(waiting()),
@@ -512,9 +520,24 @@ fn plan(chat: &AgentChat) -> Result<Plan, String> {
 
 /// Put `text` in the conversation as `plan` says, as the person's own message would go, but with
 /// nothing of the message box: no picks, no selection, no files. The place of its item.
-fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan: &Plan, text: String) -> Option<usize> {
+fn place(
+    chat: &mut AgentChat,
+    session: &Session,
+    target_tab: Option<u64>,
+    plan: &Plan,
+    text: String,
+    control_scope: Option<vfs::PathScope>,
+) -> Option<usize> {
     if matches!(plan, Plan::Pending) {
-        chat.pending.push(Pending { text, image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
+        chat.pending.push(Pending {
+            text,
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+            from_control: true,
+            control_scope,
+        });
         return None;
     }
     chat.push(Item::User {
@@ -531,6 +554,8 @@ fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan:
         start_turn_with_on(chat, session, target_tab, text, false, at, Vec::new(), None, None);
     } else {
         chat.queued = Some((text, false, at, Vec::new()));
+        chat.queued_from_control = true;
+        chat.queued_control_scope = control_scope;
     }
     at
 }
@@ -552,6 +577,8 @@ fn retract_if_failed(chat: &mut AgentChat, at: Option<usize>) -> Result<(), Stri
         return Ok(());
     }
     chat.queued = None;
+    chat.queued_from_control = false;
+    chat.queued_control_scope = None;
     drop_message(chat, at);
     let why = chat
         .items
@@ -595,7 +622,7 @@ fn connect_background(_app: &mut SolveApp, _index: usize, _ctx: &egui::Context) 
 /// now when it is ready, the prompt queues behind a turn that runs, and an Assistant that is not
 /// running is started first. Refused while the person has messages waiting in it, while it needs
 /// a sign-in, and for a tab behind the shown one when the conversation is shared.
-pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) -> Result<Value, String> {
+pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend, control_scope: Option<vfs::PathScope>) -> Result<Value, String> {
     require_shown(app)?;
     let prompt = q.prompt.trim().to_string();
     if prompt.is_empty() {
@@ -619,7 +646,7 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
     let connect = matches!(planned, Plan::Connect);
     let target_tab = (tab.active || shared).then_some(tab.tab_id);
     super::sync_all_instructions(app);
-    let at = with_chat(app, tab, shared, |chat, session| place(chat, session, target_tab, &planned, prompt)).ok_or_else(gone)?;
+    let at = with_chat(app, tab, shared, |chat, session| place(chat, session, target_tab, &planned, prompt, control_scope)).ok_or_else(gone)?;
     if connect {
         if tab.active || shared {
             connect_active(app, ctx);
@@ -635,7 +662,8 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
 
 /// `assistant.stop {document?}`: stop the turn the tab's Assistant is working on, as Stop does
 /// (what waits for approval is declined; messages queued meanwhile stay queued). A prompt still
-/// waiting for the agent to start is taken back.
+/// waiting for the agent to start, or held queued messages that all came from `assistant.send`,
+/// are taken back.
 pub(crate) fn stop(app: &mut SolveApp, q: AssistantStop) -> Result<Value, String> {
     require_shown(app)?;
     let shared = app.preferences.agent_shared_session;
@@ -647,7 +675,16 @@ pub(crate) fn stop(app: &mut SolveApp, q: AssistantStop) -> Result<Value, String
         State::Busy => (true, false),
         State::Starting if chat.queued.is_some() => {
             let at = chat.queued.take().and_then(|(_, _, at, _)| at);
+            chat.queued_from_control = false;
+            chat.queued_control_scope = None;
             drop_message(chat, at);
+            (false, true)
+        }
+        State::Ready if !chat.pending.is_empty() && chat.pending_edit.is_none() && chat.pending.iter().all(|p| p.from_control) => {
+            chat.pending.clear();
+            chat.pending_edit = None;
+            chat.stopped = false;
+            chat.deliver_control_after_close = false;
             (false, true)
         }
         _ => (false, false),
@@ -723,9 +760,12 @@ fn clear_conversation(
     chat.by_path.clear();
     chat.pending_edit = None;
     chat.queued = None;
+    chat.queued_from_control = false;
+    chat.queued_control_scope = None;
     chat.last = None;
     chat.unfinished = None;
     chat.steering = false;
+    chat.deliver_control_after_close = false;
     chat.stopped = false;
     chat.ended = None;
     chat.seen = None;
@@ -1071,6 +1111,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Probe {
         calls: Arc<Mutex<Vec<String>>>,
+        events: Arc<Mutex<Vec<Event>>>,
     }
 
     impl Probe {
@@ -1082,11 +1123,16 @@ mod tests {
                 calls.push(call);
             }
         }
+        fn push_event(&self, event: Event) {
+            if let Ok(mut events) = self.events.lock() {
+                events.push(event);
+            }
+        }
     }
 
     impl ChatBackend for Probe {
         fn poll(&mut self) -> Vec<Event> {
-            Vec::new()
+            self.events.lock().map(|mut events| std::mem::take(&mut *events)).unwrap_or_default()
         }
         fn prompt(&mut self, parts: &[PromptPart]) {
             let text = parts.iter().find_map(|p| if let PromptPart::Text(t) = p { Some(t.clone()) } else { None }).unwrap_or_default();
@@ -1137,7 +1183,7 @@ mod tests {
     }
 
     fn send_to(app: &mut SolveApp, ctx: &egui::Context, document: Option<IdOrName>, prompt: &str) -> Result<Value, String> {
-        send(app, ctx, AssistantSend { prompt: prompt.into(), document })
+        send(app, ctx, AssistantSend { prompt: prompt.into(), document }, None)
     }
 
     fn read_of(app: &mut SolveApp, document: Option<IdOrName>) -> Value {
@@ -1163,6 +1209,8 @@ mod tests {
             context: Chips::default(),
             files: Vec::new(),
             quotes: Vec::new(),
+            from_control: false,
+            control_scope: None,
         });
         let listed = list(&mut app).expect("the tabs list");
         let tabs = listed["tabs"].as_array().expect("a list of tabs");
@@ -1212,7 +1260,7 @@ mod tests {
             let by = || doc(name);
             let refused = [
                 vfs::scoped(scope(), || read(&mut app, AssistantRead { document: by(), ..Default::default() })),
-                vfs::scoped(scope(), || send(&mut app, &ctx, AssistantSend { prompt: "hello".into(), document: by() })),
+                vfs::scoped(scope(), || send(&mut app, &ctx, AssistantSend { prompt: "hello".into(), document: by() }, None)),
                 vfs::scoped(scope(), || stop(&mut app, AssistantStop { document: by() })),
             ];
             for result in refused {
@@ -1328,7 +1376,15 @@ mod tests {
     #[test]
     fn send_does_not_mix_with_the_persons_waiting_messages_or_a_sign_in() {
         let (mut app, probe, ctx) = fixture();
-        app.agent_chat.pending.push(Pending { text: "mine".into(), image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
+        app.agent_chat.pending.push(Pending {
+            text: "mine".into(),
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+            from_control: false,
+            control_scope: None,
+        });
         let error = send_to(&mut app, &ctx, None, "harness").expect_err("refused");
         assert!(error.contains("left messages waiting"), "{error}");
         assert_eq!(app.agent_chat.pending.len(), 1);
@@ -2035,6 +2091,8 @@ mod tests {
             context: Chips::default(),
             files: Vec::new(),
             quotes: Vec::new(),
+            from_control: false,
+            control_scope: None,
         });
 
         // Unknown agent is refused atomically, listing available agents, without clearing state.
@@ -2074,5 +2132,428 @@ mod tests {
         assert!(behind(&mut app).items.is_empty());
         assert!(hidden.calls().iter().any(|c| c == "cancel"));
         assert_eq!(app.agent_chat.items.len(), 1, "active tab untouched");
+    }
+
+    fn pending_msg(text: &str, from_control: bool) -> Pending {
+        Pending {
+            text: text.into(),
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+            from_control,
+            control_scope: None,
+        }
+    }
+
+    #[test]
+    fn control_queued_message_delivers_to_open_tab_when_original_tab_closes() {
+        let (mut app, probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "TabA".into();
+        let _b = tab_behind(&mut app, "TabB", None);
+
+        let started = send_to(&mut app, &ctx, None, "first on A").expect("started");
+        assert_eq!(started["status"], "started", "{started}");
+        let queued = send_to(&mut app, &ctx, doc("TabA"), "follow up").expect("queued");
+        assert_eq!((queued["status"].as_str(), queued["queued"].as_u64()), (Some("queued"), Some(1)), "{queued}");
+        assert!(matches!(app.agent_chat.pending.as_slice(), [Pending { text, from_control: true, .. }] if text == "follow up"));
+
+        crate::documents::close(&mut app, 0, true);
+        assert_eq!(app.session.doc.name, "TabB");
+        assert!(app.agent_chat.deliver_control_after_close);
+
+        probe.push_event(Event::TurnEnded { reason: "cancelled".into() });
+        super::super::poll(&mut app, &ctx);
+
+        assert!(app.agent_chat.pending.is_empty(), "control-queued message should deliver on TabB");
+        assert!(!app.agent_chat.stopped);
+        assert!(!app.agent_chat.deliver_control_after_close);
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        assert_eq!(app.agent_chat.target_tab(), Some(app.docs.current_tab()));
+        let calls = probe.calls();
+        assert!(calls.iter().any(|c| c.starts_with("prompt: ") && c.contains("follow up")), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains(super::super::INTERRUPT_NOTE)), "{calls:?}");
+
+        probe.push_event(Event::TurnEnded { reason: String::new() });
+        super::super::poll(&mut app, &ctx);
+        assert_eq!(app.agent_chat.state(), State::Ready);
+        assert_eq!(list(&mut app).expect("lists")["tabs"][0]["queued"], 0);
+        assert_eq!(send_to(&mut app, &ctx, None, "third").expect("not blocked")["status"], "started");
+    }
+
+    #[test]
+    fn after_turn_delivers_control_only_for_closed_target_and_pauses_human_or_open_tab() {
+        // Closed target with control-only pending delivers cleanly without pausing.
+        let (mut app, probe, ctx) = fixture();
+        app.agent_chat.pending.push(pending_msg("ctrl", true));
+        app.agent_chat.ended = Some(String::new());
+        super::super::after_turn(&mut app, &ctx, true, true);
+        assert!(app.agent_chat.pending.is_empty());
+        assert!(!app.agent_chat.stopped);
+        assert_eq!(probe.calls(), ["prompt: ctrl"]);
+
+        // Still-open background target keeps even control-only pending paused.
+        let (mut app, probe, ctx) = fixture();
+        app.agent_chat.pending.push(pending_msg("ctrl", true));
+        app.agent_chat.ended = Some(String::new());
+        super::super::after_turn(&mut app, &ctx, true, false);
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert!(app.agent_chat.stopped);
+        assert!(probe.calls().is_empty());
+
+        // Closed target with mixed [control, human] pending keeps both paused.
+        let (mut app, probe, ctx) = fixture();
+        app.agent_chat.pending.push(pending_msg("ctrl", true));
+        app.agent_chat.pending.push(pending_msg("human", false));
+        app.agent_chat.ended = Some(String::new());
+        super::super::after_turn(&mut app, &ctx, true, true);
+        assert_eq!(app.agent_chat.pending.len(), 2);
+        assert!(app.agent_chat.stopped);
+        assert!(probe.calls().is_empty());
+    }
+
+    #[test]
+    fn human_or_mixed_pending_messages_stay_paused_when_tab_closes() {
+        for queued in [vec![pending_msg("human draft", false)], vec![pending_msg("ctrl", true), pending_msg("human draft", false)]] {
+            let expected = queued.len();
+            let (mut app, probe, ctx) = fixture();
+            app.preferences.agent_shared_session = true;
+            app.session.doc_mut().name = "TabA".into();
+            let _b = tab_behind(&mut app, "TabB", None);
+            send_to(&mut app, &ctx, None, "first on A").expect("started");
+            app.agent_chat.pending = queued;
+
+            crate::documents::close(&mut app, 0, true);
+            assert_eq!(app.session.doc.name, "TabB");
+            assert!(!app.agent_chat.deliver_control_after_close);
+
+            probe.push_event(Event::TurnEnded { reason: "cancelled".into() });
+            super::super::poll(&mut app, &ctx);
+
+            assert_eq!(app.agent_chat.state(), State::Ready);
+            assert!(app.agent_chat.stopped);
+            assert_eq!(app.agent_chat.pending.len(), expected);
+            assert!(!probe.calls().iter().any(|c| c.contains("human draft") || c.contains("ctrl")), "{:?}", probe.calls());
+        }
+    }
+
+    #[test]
+    fn stop_and_plan_distinguish_control_only_from_human_pending_messages() {
+        // Control-only held pending messages: accurate error and `assistant.stop` clears them.
+        let (mut app, probe, ctx) = fixture();
+        app.agent_chat.pending.push(pending_msg("ctrl", true));
+        app.agent_chat.stopped = true;
+        let error = send_to(&mut app, &ctx, None, "next").expect_err("held control queue blocks start");
+        assert!(error.contains("assistant.stop") && !error.contains("the person using SolidCraft"), "{error}");
+        let stopped = stop(&mut app, AssistantStop { document: None }).expect("stop clears control queue");
+        assert_eq!(
+            (stopped["stopped"].as_bool(), stopped["dropped_queued"].as_bool(), stopped["queued"].as_u64()),
+            (Some(false), Some(true), Some(0)),
+            "{stopped}"
+        );
+        assert!(app.agent_chat.pending.is_empty() && !app.agent_chat.stopped);
+        assert_eq!(send_to(&mut app, &ctx, None, "next").expect("unblocked")["status"], "started");
+        assert_eq!(probe.calls(), ["prompt: next"]);
+
+        // Human-only and mixed held pending messages: original message and never cleared by `assistant.stop`.
+        for queued in [vec![pending_msg("mine", false)], vec![pending_msg("ctrl", true), pending_msg("mine", false)]] {
+            let expected = queued.len();
+            let (mut app, _probe, ctx) = fixture();
+            app.agent_chat.pending = queued;
+            app.agent_chat.stopped = true;
+            let error = send_to(&mut app, &ctx, None, "next").expect_err("refused");
+            assert!(error.contains("the person using SolidCraft left messages waiting"), "{error}");
+            let stopped = stop(&mut app, AssistantStop { document: None }).expect("stop leaves human queue");
+            assert_eq!(
+                (stopped["stopped"].as_bool(), stopped["dropped_queued"].as_bool(), stopped["queued"].as_u64()),
+                (Some(false), Some(false), Some(expected as u64)),
+                "{stopped}"
+            );
+            assert_eq!(app.agent_chat.pending.len(), expected);
+            assert!(app.agent_chat.stopped);
+        }
+    }
+
+    #[test]
+    fn queued_control_prompt_preserves_origin_on_leave_document() {
+        let (mut app, _probe, ctx) = app_starting();
+        let held = send_to(&mut app, &ctx, None, "when ready").expect("held");
+        assert_eq!(held["status"], "waiting_for_agent", "{held}");
+        assert!(app.agent_chat.queued_from_control);
+
+        super::super::leave_document(&mut app);
+        assert!(!app.agent_chat.queued_from_control);
+        assert!(app.agent_chat.stopped);
+        assert!(matches!(app.agent_chat.pending.as_slice(), [Pending { text, from_control: true, .. }] if text == "when ready"));
+
+        app.agent_chat.state = Some(State::Ready);
+        let error = send_to(&mut app, &ctx, None, "next").expect_err("held control queue blocks start");
+        assert!(error.contains("assistant.stop") && !error.contains("the person using SolidCraft"), "{error}");
+        let stopped = stop(&mut app, AssistantStop { document: None }).expect("stop clears held control queue");
+        assert_eq!(stopped["dropped_queued"], true, "{stopped}");
+        assert!(app.agent_chat.pending.is_empty());
+    }
+
+    #[test]
+    fn scoped_control_queue_does_not_deliver_to_out_of_scope_tab_after_close() {
+        let root = scratch("closed-scope");
+        let (inside, outside) = (root.join("inside"), root.join("outside"));
+        std::fs::create_dir_all(&inside).expect("inside folder");
+        std::fs::create_dir_all(&outside).expect("outside folder");
+        let (tab_a, tab_b, tab_c) = (inside.join("a.sc"), outside.join("b.sc"), inside.join("c.sc"));
+        for file in [&tab_a, &tab_b, &tab_c] {
+            std::fs::write(file, b"{}").expect("fixture file");
+        }
+        let call_send = |app: &mut SolveApp, ctx: &egui::Context, params: Value, in_chat_turn: bool| {
+            let (mut req, _) = ControlRequest::new("assistant.send", params);
+            if in_chat_turn {
+                req.chat_turn = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            }
+            let crate::control::Outcome::Done(reply) = crate::control::handle(app, ctx, &req) else {
+                panic!("expected synchronous assistant.send reply");
+            };
+            reply
+        };
+
+        // Confined caller queues on authorized Tab A -> A closes -> out-of-scope Tab B becomes active:
+        // delivery MUST be refused and held stopped.
+        let (mut app, probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "TabA".into();
+        app.session.path = Some(tab_a.to_string_lossy().into_owned());
+        let _b = tab_behind(&mut app, "TabB", Some(&tab_b.to_string_lossy()));
+        send_to(&mut app, &ctx, None, "first on A").expect("started");
+        let queued =
+            call_send(&mut app, &ctx, json!({"document": "TabA", "prompt": "scoped follow up", "allow_paths": [inside.to_string_lossy()]}), false);
+        assert_eq!(queued["ok"], true, "{queued}");
+        assert!(app.agent_chat.pending[0].control_scope.is_some());
+
+        crate::documents::close(&mut app, 0, true);
+        assert_eq!(app.session.doc.name, "TabB");
+        probe.push_event(Event::TurnEnded { reason: "cancelled".into() });
+        super::super::poll(&mut app, &ctx);
+
+        assert_eq!(app.agent_chat.pending.len(), 1, "out-of-scope Tab B must not receive scoped prompt");
+        assert!(app.agent_chat.stopped);
+        assert!(!app.agent_chat.deliver_control_after_close);
+        assert!(!probe.calls().iter().any(|c| c.contains("scoped follow up")), "{:?}", probe.calls());
+
+        // `after_turn` must refuse denied queues on both the `ended_on_other_tab && target_closed`
+        // gate and the `deliver_after_close` gate (without falling through on `reason == ""`).
+        app.agent_chat.stopped = false;
+        app.agent_chat.ended = Some(String::new());
+        super::super::after_turn(&mut app, &ctx, true, true);
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert!(app.agent_chat.stopped);
+        assert!(probe.calls().iter().all(|c| !c.contains("scoped follow up")), "{:?}", probe.calls());
+
+        app.agent_chat.stopped = false;
+        app.agent_chat.deliver_control_after_close = true;
+        app.agent_chat.ended = Some(String::new());
+        super::super::after_turn(&mut app, &ctx, false, false);
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert!(app.agent_chat.stopped);
+        assert!(probe.calls().iter().all(|c| !c.contains("scoped follow up")), "{:?}", probe.calls());
+
+        // Unconfined callers (`allow_open_design: true`, `chat_turn: Some(...)`, or no `allow_paths`)
+        // must not attach a confinement scope.
+        let (mut app, _probe, ctx) = fixture();
+        app.session.doc_mut().name = "TabA".into();
+        app.session.path = Some(tab_a.to_string_lossy().into_owned());
+        send_to(&mut app, &ctx, None, "first on A").expect("started");
+        for (params, in_chat_turn) in [
+            (json!({"prompt": "open design", "allow_paths": [inside.to_string_lossy()], "allow_open_design": true}), false),
+            (json!({"prompt": "in chat turn", "allow_paths": [inside.to_string_lossy()]}), true),
+            (json!({"prompt": "plain"}), false),
+        ] {
+            let reply = call_send(&mut app, &ctx, params, in_chat_turn);
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert!(app.agent_chat.pending.last().expect("queued").control_scope.is_none());
+        }
+
+        // In-scope Tab C DOES receive the scoped prompt when Tab A closes.
+        let (mut app, probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "TabA".into();
+        app.session.path = Some(tab_a.to_string_lossy().into_owned());
+        let _c = tab_behind(&mut app, "TabC", Some(&tab_c.to_string_lossy()));
+        send_to(&mut app, &ctx, None, "first on A").expect("started");
+        let queued =
+            call_send(&mut app, &ctx, json!({"document": "TabA", "prompt": "scoped follow up", "allow_paths": [inside.to_string_lossy()]}), false);
+        assert_eq!(queued["ok"], true, "{queued}");
+        crate::documents::close(&mut app, 0, true);
+        assert_eq!(app.session.doc.name, "TabC");
+        probe.push_event(Event::TurnEnded { reason: "cancelled".into() });
+        super::super::poll(&mut app, &ctx);
+
+        assert!(app.agent_chat.pending.is_empty(), "in-scope Tab C should receive scoped prompt");
+        assert!(!app.agent_chat.stopped);
+        assert!(probe.calls().iter().any(|c| c.contains("scoped follow up")), "{:?}", probe.calls());
+
+        // `queued_control_scope` moves into `Pending.control_scope` on `leave_document` and clears on stop.
+        let (mut app, _probe, ctx) = app_starting();
+        app.session.doc_mut().name = "TabA".into();
+        app.session.path = Some(tab_a.to_string_lossy().into_owned());
+        let held = call_send(&mut app, &ctx, json!({"prompt": "when ready", "allow_paths": [inside.to_string_lossy()]}), false);
+        assert_eq!(held["ok"], true, "{held}");
+        assert!(app.agent_chat.queued_control_scope.is_some());
+        super::super::leave_document(&mut app);
+        assert!(app.agent_chat.queued_control_scope.is_none());
+        assert!(app.agent_chat.pending[0].control_scope.is_some());
+
+        let (mut app, _probe, ctx) = app_starting();
+        app.session.doc_mut().name = "TabA".into();
+        app.session.path = Some(tab_a.to_string_lossy().into_owned());
+        let held = call_send(&mut app, &ctx, json!({"prompt": "when ready", "allow_paths": [inside.to_string_lossy()]}), false);
+        assert_eq!(held["ok"], true, "{held}");
+        let stopped = stop(&mut app, AssistantStop { document: None }).expect("stop clears held prompt");
+        assert_eq!(stopped["dropped_queued"], true, "{stopped}");
+        assert!(app.agent_chat.queued_control_scope.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_edit_blocks_ready_stop_and_closed_tab_auto_delivery() {
+        // Ready-state `assistant.stop` leaves the queue and active edit untouched, and `assistant.send`
+        // reports the active edit instead of telling callers to run `assistant.stop`.
+        let (mut app, _probe, ctx) = fixture();
+        app.agent_chat.pending.push(pending_msg("ctrl", true));
+        app.agent_chat.pending_edit = Some((0, "edited draft".into()));
+        app.agent_chat.stopped = true;
+        let error = send_to(&mut app, &ctx, None, "next").expect_err("active edit blocks send");
+        assert!(error.contains("being edited") && !error.contains("assistant.stop"), "{error}");
+        let stopped = stop(&mut app, AssistantStop { document: None }).expect("stop succeeds");
+        assert_eq!(stopped["dropped_queued"], false, "{stopped}");
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert_eq!(app.agent_chat.pending_edit, Some((0, "edited draft".into())));
+        assert!(app.agent_chat.stopped);
+
+        // Closing a busy shared tab with an active edit neither sets `deliver_control_after_close`
+        // nor delivers the unedited message when the cancelled turn finishes.
+        let (mut app, probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "TabA".into();
+        let _b = tab_behind(&mut app, "TabB", None);
+        send_to(&mut app, &ctx, None, "first on A").expect("started");
+        send_to(&mut app, &ctx, doc("TabA"), "ctrl").expect("queued");
+        app.agent_chat.pending_edit = Some((0, "edited draft".into()));
+        assert!(!app.agent_chat.should_deliver_control_after_close());
+
+        crate::documents::close(&mut app, 0, true);
+        assert_eq!(app.session.doc.name, "TabB");
+        assert!(!app.agent_chat.deliver_control_after_close);
+        probe.push_event(Event::TurnEnded { reason: "cancelled".into() });
+        super::super::poll(&mut app, &ctx);
+
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert_eq!(app.agent_chat.pending_edit, Some((0, "edited draft".into())));
+        assert!(app.agent_chat.stopped);
+        assert!(probe.calls().iter().all(|c| !c.contains("ctrl")), "{:?}", probe.calls());
+
+        // `after_turn` also blocks delivery when an edit starts after `close` (both gates, no fallthrough).
+        app.agent_chat.stopped = false;
+        app.agent_chat.deliver_control_after_close = true;
+        app.agent_chat.ended = Some(String::new());
+        super::super::after_turn(&mut app, &ctx, false, false);
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert_eq!(app.agent_chat.pending_edit, Some((0, "edited draft".into())));
+        assert!(app.agent_chat.stopped);
+        assert!(probe.calls().iter().all(|c| !c.contains("ctrl")), "{:?}", probe.calls());
+
+        app.agent_chat.stopped = false;
+        app.agent_chat.ended = Some(String::new());
+        super::super::after_turn(&mut app, &ctx, true, true);
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert_eq!(app.agent_chat.pending_edit, Some((0, "edited draft".into())));
+        assert!(app.agent_chat.stopped);
+        assert!(probe.calls().iter().all(|c| !c.contains("ctrl")), "{:?}", probe.calls());
+    }
+
+    #[test]
+    fn scoped_starting_prompt_is_held_when_tab_changes_to_out_of_scope_before_ready() {
+        let root = scratch("starting-scope");
+        let (inside, outside) = (root.join("inside"), root.join("outside"));
+        std::fs::create_dir_all(&inside).expect("inside folder");
+        std::fs::create_dir_all(&outside).expect("outside folder");
+        let (tab_a, tab_b) = (inside.join("a.sc"), outside.join("b.sc"));
+        std::fs::write(&tab_a, b"{}").expect("tab A file");
+        std::fs::write(&tab_b, b"{}").expect("tab B file");
+
+        let (mut app, probe, ctx) = app_starting();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "TabA".into();
+        app.session.path = Some(tab_a.to_string_lossy().into_owned());
+        let _b = tab_behind(&mut app, "TabB", Some(&tab_b.to_string_lossy()));
+
+        let (req, _) = ControlRequest::new("assistant.send", json!({"prompt": "when ready", "allow_paths": [inside.to_string_lossy()]}));
+        let crate::control::Outcome::Done(held) = crate::control::handle(&mut app, &ctx, &req) else {
+            panic!("expected synchronous assistant.send reply");
+        };
+        assert_eq!(held["ok"], true, "{held}");
+        assert_eq!(held["result"]["status"], "waiting_for_agent", "{held}");
+        assert!(app.agent_chat.queued.is_some());
+        assert!(app.agent_chat.queued_control_scope.is_some());
+
+        // Case 1: Closing Tab A while `Starting` calls `leave_document`, moving `queued` into
+        // `pending` immediately with its scope intact and paused so `Event::Ready` never sends it on
+        // out-of-scope Tab B.
+        crate::documents::close(&mut app, 0, true);
+        assert_eq!(app.session.doc.name, "TabB");
+        assert!(app.agent_chat.queued.is_none());
+        assert!(!app.agent_chat.queued_from_control);
+        assert!(app.agent_chat.queued_control_scope.is_none());
+        assert!(app.agent_chat.stopped);
+        assert!(matches!(
+            app.agent_chat.pending.as_slice(),
+            [Pending { text, from_control: true, control_scope: Some(_), .. }] if text == "when ready"
+        ));
+        assert!(app.agent_chat.items.iter().all(|item| !matches!(item, Item::User { text, .. } if text == "when ready")));
+
+        probe.push_event(Event::Ready { agent: "probe".into(), images: false });
+        super::super::poll(&mut app, &ctx);
+
+        assert!(app.agent_chat.stopped);
+        assert!(matches!(
+            app.agent_chat.pending.as_slice(),
+            [Pending { text, from_control: true, control_scope: Some(_), .. }] if text == "when ready"
+        ));
+        assert!(probe.calls().iter().all(|c| !c.contains("when ready")), "{:?}", probe.calls());
+
+        // Case 2: In-place path change while `queued` is still waiting for startup — when
+        // `Event::Ready` arrives, `poll()` must hold the prompt in `pending` with its scope intact
+        // rather than calling `start_turn` on out-of-scope Tab B.
+        let (mut app, probe, ctx) = app_starting();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "TabA".into();
+        app.session.path = Some(tab_a.to_string_lossy().into_owned());
+        let (req, _) = ControlRequest::new("assistant.send", json!({"prompt": "when ready", "allow_paths": [inside.to_string_lossy()]}));
+        let crate::control::Outcome::Done(held) = crate::control::handle(&mut app, &ctx, &req) else {
+            panic!("expected synchronous assistant.send reply");
+        };
+        assert_eq!(held["ok"], true, "{held}");
+        assert_eq!(held["result"]["status"], "waiting_for_agent", "{held}");
+        assert!(app.agent_chat.queued.is_some());
+        assert!(app.agent_chat.queued_control_scope.is_some());
+
+        app.session.path = Some(tab_b.to_string_lossy().into_owned());
+        app.session.doc_mut().name = "TabB".into();
+
+        probe.push_event(Event::Ready { agent: "probe".into(), images: false });
+        super::super::poll(&mut app, &ctx);
+
+        assert!(app.agent_chat.queued.is_none());
+        assert!(!app.agent_chat.queued_from_control);
+        assert!(app.agent_chat.queued_control_scope.is_none());
+        assert!(app.agent_chat.stopped);
+        assert!(matches!(
+            app.agent_chat.pending.as_slice(),
+            [Pending { text, from_control: true, control_scope: Some(_), .. }] if text == "when ready"
+        ));
+        assert!(app.agent_chat.items.iter().all(|item| !matches!(item, Item::User { text, .. } if text == "when ready")));
+        assert!(probe.calls().iter().all(|c| !c.contains("when ready")), "{:?}", probe.calls());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

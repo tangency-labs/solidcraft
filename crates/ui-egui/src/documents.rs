@@ -3642,6 +3642,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         free_off_window(old);
         return;
     }
+    let deliver_control_after_close = closing_shared_busy && app.agent_chat.should_deliver_control_after_close();
     if closing_shared_busy
         || (app.docs.slot_for_tab(closing_tab).is_some() && !app.agent_chat.following_document && app.agent_chat.is_busy_on_tab(closing_tab))
     {
@@ -3666,6 +3667,9 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     }
     if app.docs.active > i {
         app.docs.active -= 1;
+    }
+    if deliver_control_after_close && app.agent_chat.state() == crate::agent_chat::State::Busy {
+        app.agent_chat.deliver_control_after_close = true;
     }
     release_panels(app, closing_id.as_deref());
     // The rest of the tab is gone; only the design is left, as memory.

@@ -6961,7 +6961,15 @@ fn a_full_queue_keeps_the_words_and_their_picks() {
     let sels = box_selection(&mut app);
     app.agent_chat.state = Some(State::Busy);
     app.agent_chat.pending = (0..MAX_PENDING)
-        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new() })
+        .map(|_| Pending {
+            text: "x".into(),
+            image: false,
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+            from_control: false,
+            control_scope: None,
+        })
         .collect();
     app.agent_chat.input = "see ".into();
     pick_pill(&mut app, 4, &sels[3..]);
@@ -8623,6 +8631,8 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
         context: Context::default(),
         files: Vec::new(),
         quotes: Vec::new(),
+        from_control: false,
+        control_scope: None,
     });
     h.app.preferences.agents =
         (0..24).map(|n| agents::AgentConfig { id: format!("review-{n}"), name: format!("Review provider {n}"), ..Default::default() }).collect();
@@ -8771,8 +8781,15 @@ fn editing_a_queued_message_keeps_its_marks_and_groups_together() {
     let mut context = context::describe(&mut app.session, &sels[3..]).in_group(1, "Body1");
     context.merge(context::describe(&mut app.session, &sels[2..3]).in_group(2, "the feature"));
     context.merge(context::describe(&mut app.session, &sels[..1]));
-    let mut queued =
-        Pending { text: "fit «1: Body1» to «2: the feature» now".into(), image: false, context, files: Vec::new(), quotes: Vec::new() };
+    let mut queued = Pending {
+        text: "fit «1: Body1» to «2: the feature» now".into(),
+        image: false,
+        context,
+        files: Vec::new(),
+        quotes: Vec::new(),
+        from_control: false,
+        control_scope: None,
+    };
     queued.text = "fit «2: the feature» to «9: typed» now".into();
     queued.regroup();
     assert_eq!(queued.text, "fit «1: the feature» to ‹9: typed› now");

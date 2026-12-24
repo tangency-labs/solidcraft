@@ -3974,6 +3974,8 @@ fn conversation_in_viewport(
     if let Some((n, text)) = edit_done {
         if let (Some(text), Some(p)) = (text.filter(|t| !t.trim().is_empty()), chat.pending.get_mut(n)) {
             p.text = text;
+            p.from_control = false;
+            p.control_scope = None;
             p.regroup();
         }
         chat.pending_edit = None;

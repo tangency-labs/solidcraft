@@ -15849,6 +15849,8 @@ fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_
         context: Default::default(),
         files: Vec::new(),
         quotes: Vec::new(),
+        from_control: false,
+        control_scope: None,
     });
     let pending = h.app.agent_chat.pending.clone();
     let state = h.app.agent_chat.state();
