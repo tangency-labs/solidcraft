@@ -145,8 +145,8 @@ pub fn open_chains_held_stationwise() -> u64 {
 
 /// `f`, with the open chains and single edges whose wedge varies chamfered with one offset for
 /// the chain, as before T-7073, not station by station. Not where that takes a straight edge
-/// beside a curved face, one of `own_offset_chamfers`, to another size than the two distances
-/// asked (#37207).
+/// beside a curved face to another size than the two distances asked: it keeps its own offset
+/// (`own_offset_chamfers`, #37207), or its chain is still held (#38782).
 pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

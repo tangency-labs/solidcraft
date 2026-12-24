@@ -1,0 +1,1 @@
+blend: a chamfer of two distances on an open chain with no edge between flat faces, whose straight edge took another offset than its own (that of the sharp end it runs on into), is held at every station, or refused where it cannot be, unless one offset keeps every size within 1 % (#38782)

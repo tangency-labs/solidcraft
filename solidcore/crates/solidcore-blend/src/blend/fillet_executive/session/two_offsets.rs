@@ -785,13 +785,6 @@ fn steady_beside_planes<C: PartialEq>(
 ) -> Result<Vec<(usize, bool)>> {
     let [planes, knife] = flags;
     let tol = 0.5 * b.tolerance();
-    let offsets = |size: ChamferSize, w: f64| {
-        ChamferDefinition::new(size, w)
-            .and_then(|c| c.offsets())
-            .ok()
-    };
-    let apart =
-        |[a0, a1]: [f64; 2], [b0, b1]: [f64; 2]| (a0 - b0).abs() > tol || (a1 - b1).abs() > tol;
     let mut out = Vec::new();
     for (index, (&id, &own)) in edges.iter().zip(wedges).enumerate() {
         let is = |list: &[bool], i: usize| list.get(i).copied().unwrap_or(false);
@@ -799,7 +792,7 @@ fn steady_beside_planes<C: PartialEq>(
             continue;
         }
         let size = value(OP_ALONG, sizes, index)?;
-        let Some(here) = offsets(size, own) else {
+        let Some(here) = offsets_at(size, own) else {
             continue;
         };
         let mut other_offset = false;
@@ -811,37 +804,117 @@ fn steady_beside_planes<C: PartialEq>(
             {
                 continue;
             }
-            let Some(there) = offsets(size, w).filter(|&there| apart(here, there)) else {
+            let Some(there) = offsets_at(size, w).filter(|&there| apart(here, there, tol)) else {
                 continue;
             };
             other_offset = true;
-            if let ChamferSize::Distances(asked) = size {
-                other_size |= !ChamferDefinition::of_offsets(there, own).is_ok_and(|made| {
-                    made.setbacks()
-                        .iter()
-                        .zip(asked)
-                        .all(|(made, asked)| (made - asked).abs() <= NEAR_THE_SIZE * asked)
-                });
-            }
+            other_size |= makes_another_size(size, there, own);
         }
         if !other_offset {
             continue;
         }
-        let mut along = wedge_samples(k, b, id, size, Some(own))?;
-        let gap = edge::tolerance(b, id)? / (2.0 * size.right_wedge_reach());
-        match widest_wedge_bound(k, b, id, gap) {
-            Ok(widest) => along.push(widest.wedge),
-            Err(e) if e.is_cancelled() => return Err(e),
-            Err(_) => continue,
-        }
-        if along
-            .iter()
-            .all(|&w| offsets(size, w).is_some_and(|there| !apart(here, there)))
-        {
+        if one_offset_holds(k, b, id, size, own)? {
             out.push((index, other_size));
         }
     }
     Ok(out)
+}
+
+/// The offsets a chamfer of `size` takes at the wedge `w`, if it has any there.
+fn offsets_at(size: ChamferSize, w: f64) -> Option<[f64; 2]> {
+    ChamferDefinition::new(size, w)
+        .and_then(|c| c.offsets())
+        .ok()
+}
+
+/// Whether two pairs of offsets differ by more than `tol`.
+fn apart([a0, a1]: [f64; 2], [b0, b1]: [f64; 2], tol: f64) -> bool {
+    (a0 - b0).abs() > tol || (a1 - b1).abs() > tol
+}
+
+/// Whether the offsets `there` give an edge of wedge `own` two distances more than
+/// [`NEAR_THE_SIZE`] off those of `size`; never for an angle or a chord.
+fn makes_another_size(size: ChamferSize, there: [f64; 2], own: f64) -> bool {
+    let ChamferSize::Distances(asked) = size else {
+        return false;
+    };
+    !ChamferDefinition::of_offsets(there, own).is_ok_and(|made| {
+        made.setbacks()
+            .iter()
+            .zip(asked)
+            .all(|(made, asked)| (made - asked).abs() <= NEAR_THE_SIZE * asked)
+    })
+}
+
+/// Whether the offsets of `size` at the wedge `own` of edge `id`'s middle are the same all along
+/// it, to within half the body's tolerance ([`wedge_samples`] and [`widest_wedge_bound`]). Not
+/// where its widest wedge cannot be bounded.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn one_offset_holds(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    size: ChamferSize,
+    own: f64,
+) -> Result<bool> {
+    let tol = 0.5 * b.tolerance();
+    let Some(here) = offsets_at(size, own) else {
+        return Ok(false);
+    };
+    let mut along = wedge_samples(k, b, id, size, Some(own))?;
+    let gap = edge::tolerance(b, id)? / (2.0 * size.right_wedge_reach());
+    match widest_wedge_bound(k, b, id, gap) {
+        Ok(widest) => along.push(widest.wedge),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    }
+    Ok(along
+        .iter()
+        .all(|&w| offsets_at(size, w).is_some_and(|there| !apart(here, there, tol))))
+}
+
+/// Whether one offset for a chain with no edge between planes, that of two distances `size` at
+/// the wedge `measured`, takes a straight edge on it, whose own offset would hold all along it
+/// ([`one_offset_holds`]), off its size (#38782): `None` where it takes none off, else whether
+/// one is taken to another size ([`makes_another_size`]). `on_chain` are the chain's edges
+/// (indices into `edges`). A straight edge at the chain's own wedge is never off.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn straight_edge_off_size(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+    wedges: &[f64],
+    size: ChamferSize,
+    measured: f64,
+) -> Result<Option<bool>> {
+    let tol = b.tolerance();
+    let Some(there) = offsets_at(size, measured) else {
+        return Ok(None);
+    };
+    let mut off = None;
+    for &index in on_chain {
+        let (Some(&id), Some(&own)) = (edges.get(index), wedges.get(index)) else {
+            return Err(defect(OP_ALONG, ONE_PER_EDGE));
+        };
+        if !offsets_at(size, own).is_some_and(|here| apart(here, there, 0.5 * tol)) {
+            continue;
+        }
+        let straight = match edge::evaluation_curve(b, id)? {
+            Some(curve) => curve.is_linear(k, tol, false)?.linear,
+            None => false,
+        };
+        if straight && one_offset_holds(k, b, id, size, own)? {
+            off = Some(off.unwrap_or(false) || makes_another_size(size, there, own));
+        }
+    }
+    Ok(off)
 }
 
 /// Whether an edge of `edges` off the chain `on_chain` (indices into `edges`) has a face one of
@@ -1738,6 +1811,8 @@ impl FilletSession<'_> {
         // a closed chain held station by station is main's and keeps main's checks
         let mut open_held: Vec<EdgeId> = Vec::new();
         let mut widest: Vec<Option<f64>> = vec![None; edges.len()];
+        // `straight_edge_off_size` of each chain asked, by its first edge
+        let mut off_size: Vec<(usize, Option<bool>)> = Vec::new();
         for index in 0..edges.len() {
             if knife.get(index).copied().unwrap_or(false) {
                 measured.push((0.0, false));
@@ -1848,6 +1923,44 @@ impl FilletSession<'_> {
                     .get(index)
                     .copied()
                     .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+            }
+            // An open chain with no edge between planes took the offset at its narrowest wedge,
+            // mostly its end's: at an end 43 degrees off square, 0.11 times what the size takes
+            // from a straight edge beside an arc (#38782). Where that takes a straight edge off
+            // its size, every edge is solved at each station. The straight one too: its setbacks
+            // are measured in the faces' tangent planes at the feet there, as its neighbour's
+            // are, and the two would not meet at their join with the edge's own fixed offset.
+            // Held or refused where one offset would make it another size, as beside a flat
+            // face (#37207); else the chain may still be built so, as before.
+            let anchored = on_chain.iter().any(planes);
+            if !(conic || varying_chain || anchored)
+                && matches!(size, ChamferSize::Distances(_))
+                && !closed_unanchored.get(index).copied().unwrap_or(false)
+            {
+                // one answer for all the chain's edges of this size
+                let first = on_chain.first().copied().unwrap_or(index);
+                let known = off_size.iter().find(|&&(of, _)| of == first);
+                let off = match known {
+                    Some(&(_, off)) => off,
+                    None => {
+                        let off = straight_edge_off_size(
+                            k, target, edges, &on_chain, &wedges, size, wedge,
+                        )?;
+                        off_size.push((first, off));
+                        off
+                    }
+                };
+                let one_offset = super::open_chains_one_offset();
+                if off.is_some_and(|other_size| other_size || !one_offset) {
+                    if off == Some(false) {
+                        super::note_open_chain_stationwise();
+                    }
+                    varying_chain = true;
+                    wedge = wedges
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                }
             }
             // An open chain or a single edge (or a chain anchored by a planar edge) keeps one
             // offset for all of it, measured at one wedge: where the wedge varies along its
