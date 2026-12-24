@@ -3682,3 +3682,68 @@ fn two_parallel_cylinders_overlapping_by_2e_5_join_and_intersect_across_scales()
         failed.join("\n")
     );
 }
+
+/// The prism over polygon `q` (counterclockwise) from `z.0` to `z.1`.
+fn prism_over(k: &mut Kernel, q: &[(f64, f64)], z: (f64, f64)) -> Brep {
+    let sides: Vec<Curve> = q
+        .iter()
+        .zip(q.iter().cycle().skip(1))
+        .map(|(a, b)| {
+            Curve::from(
+                solidcore::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, a.1, z.0),
+                    Point3::new(b.0, b.1, z.0),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let refs: Vec<_> = sides.iter().map(Some).collect();
+    create_linear_sweep(k, &refs, Vec3::Z, z.1 - z.0, true).unwrap()
+}
+
+/// tangency-labs/solidcraft#31189: a wedge standing on a plate with one side on the plate's
+/// wall, `gap` lower, and the other `turn` degrees off it, running into the plate from the corner
+/// the two walls share. That other side crosses the plate's wall `gap / sin(turn)` from the
+/// corner. The plate's wall is one with the wedge's first side, and a wedge's two sides meet
+/// only at its corner, so the crossing is the corner; past the two tolerances' sum (2e-5) it
+/// was a second vertex, and the union was refused ("another entity is already related to the
+/// other one"). The first three crossings lie 2.2e-5, 3.1e-5 and 3.9e-5 off; the last two,
+/// 1.4e-5 and 1.9e-5, always united. The prisms touch in the plane z = 0 only, so the volume
+/// is the sum of theirs.
+#[test]
+fn a_wedge_whose_side_leaves_a_shared_corner_at_a_shallow_angle_joins_its_plate() {
+    for (turn, gap) in [
+        (9.0_f64, 3.5e-6),
+        (15.0, 8e-6),
+        (5.625, 3.8e-6),
+        (15.0, 3.5e-6),
+        (25.0, 8e-6),
+    ] {
+        let t = turn.to_radians();
+        let foot = (-4.0 * det::cos(t), -4.0 * det::sin(t));
+        let plate = [
+            foot,
+            (0.0, 0.0),
+            (3.5, 3.5),
+            (3.5, 14.0),
+            (-12.0, 14.0),
+            (-12.0, foot.1),
+        ];
+        let wedge = [(foot.0, foot.1 - gap), (0.0, -gap), (foot.0, -gap)];
+        let want = signed_area(&plate) * 5.0 + signed_area(&wedge) * 7.0;
+        let mut k = rig_kernel();
+        let a = prism_over(&mut k, &plate, (-5.0, 0.0));
+        let b = prism_over(&mut k, &wedge, (0.0, 7.0));
+        let mut u = boolean_union(&mut k, a, b)
+            .unwrap_or_else(|e| panic!("{turn} degrees, {gap} apart: {e}"));
+        let check = check_brep(&mut k, &mut u, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "{turn} degrees: {:?}", check.lines());
+        assert!(solidcore::topology::brep::p2::is_manifold_solid(&u).unwrap());
+        let got = volume_of(&k, &mut u);
+        assert!(
+            (got - want).abs() <= VOLUME_REL_TOL * want,
+            "{turn} degrees, {gap} apart: volume {got} vs {want}"
+        );
+    }
+}
