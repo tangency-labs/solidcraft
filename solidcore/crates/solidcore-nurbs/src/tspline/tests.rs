@@ -3199,3 +3199,33 @@ fn a_ring_merge_after_a_move_drops_the_moved_point() {
     assert_eq!(merged.chart_defs(), base.chart_defs());
     assert_eq!(merged.homogeneous(), base.homogeneous());
 }
+
+/// A star point at its charts' high corner is on the sheet at any spacing `w` of the lines: across
+/// its square, 9 w / w is past 9 for some `w` (0.96 among them), where no blending function
+/// reaches. Five kites that meet at (3 w, 3 w), every cage point at one place: the sheet is there.
+#[test]
+fn a_star_square_evaluates_at_its_high_corner_at_any_spacing() {
+    let place = Vec3::new(3.0, -2.0, 5.0);
+    let mut past = 0;
+    for k in 1..200 {
+        let w = 0.01 * f64::from(k);
+        let grid = [0.0, w, 2.0 * w, 3.0 * w];
+        let (defs, _, count) = kites(5, &grid);
+        let joins: Vec<Join> = (0..5)
+            .map(|k| Join {
+                a: (k, Side::S1),
+                b: ((k + 1) % 5, Side::T1),
+            })
+            .collect();
+        let ctrl = vec![HPoint::weighted(place, 1.0); count];
+        let ts = TSpline::from_charts([3, 3], &defs, &joins, ctrl).unwrap();
+        let wide = grid[3] - grid[2];
+        past += usize::from(9.0 * wide / wide > 9.0);
+        let at = ts.eval_in(0, grid[3], grid[3]);
+        assert!(
+            at.as_ref().is_ok_and(|p| p.dist(place) < 1e-9),
+            "w = {w}: {at:?}"
+        );
+    }
+    assert!(past > 0, "a spacing that rounds past 9 is among them");
+}

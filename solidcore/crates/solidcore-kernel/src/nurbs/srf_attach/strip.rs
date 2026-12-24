@@ -763,24 +763,24 @@ pub const KNOT_REACH: f64 = 16.0 * f64::EPSILON;
 /// than its degree times (module notes, Knots that are one).
 pub(super) fn onto_knots(c: &mut Curve, face: &[f64], reach: f64) {
     let p = c.degree();
-    let before: Vec<f64> = c.knots().to_vec();
-    let Some(end) = before.len().checked_sub(p + 1) else {
+    let mut now: Vec<f64> = c.knots().to_vec();
+    let Some(end) = now.len().checked_sub(p + 1) else {
         return;
     };
-    let count = |v: f64| before.iter().filter(|&&k| k == v).count();
-    let Some(inner) = c.knots_mut().get_mut(p + 1..end) else {
-        return;
-    };
-    for x in inner.iter_mut() {
-        let here = *x;
+    for i in p + 1..end {
+        let Some(&here) = now.get(i) else {
+            return;
+        };
         let near = face
             .iter()
             .copied()
             .filter(|&f| f != here && (f - here).abs() <= reach)
             .min_by(|a, b| (a - here).abs().total_cmp(&(b - here).abs()));
-        if let Some(f) = near {
-            if count(f) + count(here) <= p {
-                *x = f;
+        // counted with the knots moved before it, so a knot value's copies move all or none
+        let count = |v: f64| now.iter().filter(|&&k| k == v).count();
+        if let Some(f) = near.filter(|&f| count(f) + count(here) <= p) {
+            if let (Some(x), Some(k)) = (now.get_mut(i), c.knots_mut().get_mut(i)) {
+                (*x, *k) = (f, f);
             }
         }
     }

@@ -712,3 +712,23 @@ fn tensor_and_nurbs_copies_are_exact() {
     assert_eq!(n.homogeneous(), &ctrl[..]);
     assert_eq!(surface_from_nurbs(&n).unwrap(), s);
 }
+
+/// A target of degree 2 with a knot a rounding below and one a rounding above its knot at 0.5, a
+/// knot of the face: one of them moves onto it, and the other stays, as three copies would let the
+/// target jump there. Two copies a rounding above move together or not at all.
+#[test]
+fn knots_moved_onto_a_face_knot_never_pass_the_degree() {
+    let e = f64::EPSILON;
+    let moved = |inner: &[f64]| {
+        let knots = [&[0.0; 3][..], inner, &[1.0; 3][..]].concat();
+        let cps: Vec<[f64; 4]> = (0..inner.len() + 3)
+            .map(|i| [i as f64, 0.0, 0.0, 1.0])
+            .collect();
+        let mut c = curve(&cps, 2, &knots);
+        onto_knots(&mut c, &[0.0, 0.5, 1.0], KNOT_REACH);
+        c.knots()[3..3 + inner.len()].to_vec()
+    };
+    assert_eq!(moved(&[0.5 - e, 0.5, 0.5 + e]), [0.5, 0.5, 0.5 + e]);
+    assert_eq!(moved(&[0.5 + e, 0.5 + e]), [0.5, 0.5]);
+    assert_eq!(moved(&[0.5, 0.5 + e, 0.5 + e]), [0.5, 0.5 + e, 0.5 + e]);
+}
