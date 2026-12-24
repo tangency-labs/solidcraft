@@ -885,7 +885,42 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   sides of a step retain their existing joint construction or refusal.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
   (the shared face closes to a point there), have rails that run side by side or coincide at
-  every size, and are refused saying so. One such vertex is built: two plane faces that only
+  every size, and are refused saying so. Where the face that closes is flat and what closes it
+  is the foot of a cylinder wall standing on it, a foot that ends on the rounded edge at both
+  ends (a pocket's wall crossing a ledge's rim a few degrees off tangent), the application
+  builds the step (`solidcore-ops/src/blend/round_into_wall.rs`): the round
+  of the closing face on the part without the wall, the wall carried on through the face and
+  the part within it given back, then the edges past the foot's ends, each ending there as an
+  End of its own (cut square at the smooth vertex, or run on onto the wall where the End reads
+  the edge the wall cut as turning towards the blend). Only the rounded edges of the closing
+  face, with those they meet in corners, are rounded on the part without the wall, each such
+  set as a round of its own; every other rounded edge is rounded with those past the foot's
+  ends, since the part without the wall lacks the edges on the wall's side of the face and the
+  wall given back takes back what a round took off an edge within it
+  (`solidcore-blend` `round_into_wall::turns`). A size at which that step is not built
+  (a round too large, or none left outside the wall of one built without it, whatever the
+  others left) is refused as too large, not as a face no size fits; a step that fails with an
+  error of its own (the check of the body built, say) gives that error. Only a wall standing
+  outside its circle is carried on so (a cavity's: the rounded edges lie within the circle,
+  and the part on the wall's side is cut away over the whole body); a wall standing within it
+  (a post across the rim) is not planned, since the box cut away round its circle would cross
+  the rounded edges and leave the round short of the wall. The same construction carries on
+  an open run of planar walls with one leaning over the flat face (an overhang), each
+  wall along its own slope as a half-space, and the two kinds of feet that close no loop meet
+  in three places. The plan (`solidcore-blend` `round_into_wall::plan`) settles the feet of the
+  walls ruled along the face's normal first: where each of their chains closes into a loop or
+  is such a cylinder's foot, the loops and cylinders are planned, and the planes off square to
+  the face beside them in their runs; where it does not, no loop or cylinder of that face is
+  planned and the planes square to it join those runs, of which only a run with a leaning wall
+  is planned, or, as a caller's last try (`BlendOptions::square_wall_runs`), a run of walls all
+  square to the face that a straight rounded edge runs into at its end. A round refused as having no room on the flat face is built this way under one
+  condition, a planned wall that leaves none at any size: one leaning over the face, or one
+  whose foot ends on the rounded edge. And where the build with the columns of such feet gives
+  nothing, the round is built with the columns of the faces whose feet all close into loops,
+  alone, as before either kind was planned (not for a round refused as having no room, which
+  was not built then); only where those give nothing too does a refusal stand, the kernel's
+  beside a run of planes, too large beside a cylinder's foot. One such vertex is built in the
+  kernel: two plane faces that only
   touch there, sharing no edge (a flat cut tangent to a cone's top rim), with two rounded edges
   on each, all four of one radius, convex, leaving the vertex along the planes' common line.
   The rounds are the opening of the body by the ball (convex edges, one radius), and the

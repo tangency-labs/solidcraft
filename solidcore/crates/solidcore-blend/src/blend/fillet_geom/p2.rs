@@ -236,11 +236,13 @@ use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::query::brep::BrepFaceServices;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::normal_cone::{crossing_line_in_ball, CrossingLine};
 use crate::surface::plane::p2::stop_on_warning;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::p1::SurfaceSolveContext;
+use crate::surface::surface::p11::extract_iso_curve;
 use crate::surface::surface::p2::SurfaceIntersection;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -1480,16 +1482,20 @@ fn rail_edgeuse_intersect(
 /// The side edge parameters the search for a rail's end tries, in order. `defaults` are the
 /// radius-based guess and then the fixed fractions of the side edge; `corner_guess` is where the
 /// corner's section touches the side edge ([`corner_section_on_side_edge`]), tried first. At the
-/// corner's own side edge (`at_corner`) it takes the radius-based guess's place. On a side edge
-/// further along a chain every default stays after it, so the radius-based guess, which looked
-/// for the end there before the corner's section did, is still tried.
+/// corner's own side edge (`at_corner`) it takes the radius-based guess's place, where it is the
+/// section in the vertex's own plane ([`CornerContact::in_plane`]). On a side edge further along a
+/// chain every default stays after it, so the radius-based guess, which looked for the end there
+/// before the corner's section did, is still tried; so does it after a section the solve found off
+/// that plane, which can lie anywhere along the edge (#37468: 11 mm from a chamfer of 0.15, and
+/// from no other guess was the end found).
 fn rail_end_guesses(
-    corner_guess: Option<f64>,
+    corner_guess: Option<CornerGuess>,
     at_corner: bool,
     defaults: &[f64],
 ) -> impl Iterator<Item = f64> + '_ {
-    let skip = usize::from(at_corner && corner_guess.is_some());
+    let skip = usize::from(at_corner && corner_guess.is_some_and(|guess| guess.in_plane));
     corner_guess
+        .map(|guess| guess.t)
         .into_iter()
         .chain(defaults.iter().skip(skip).copied())
 }
@@ -1521,6 +1527,26 @@ fn rail_surface_point(
     with_out_of_bounds_enabled_in_place(base, || base.evaluate_point(k, uv))
 }
 
+/// Where a corner's section touches a support ([`corner_section_contact`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CornerContact {
+    /// The contact.
+    pub(crate) point: Point3,
+    /// Whether it lies in the plane through the vertex normal to the edge there, within the
+    /// solver's tolerance. The solve lets that plane move where it finds no section in it
+    /// (`FilletSolver::point_on_plane_solve`), and the section is then another station's.
+    pub(crate) in_plane: bool,
+}
+
+/// Where a corner's section touches a side edge ([`corner_section_on_side_edge`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CornerGuess {
+    /// The side edge's parameter there.
+    t: f64,
+    /// [`CornerContact::in_plane`].
+    in_plane: bool,
+}
+
 /// Where the rolling ball in the normal section at the vertex touches one support.
 /// The end topology also needs this point to size a continuation along a tangent seam.
 pub(crate) fn corner_section_contact(
@@ -1529,7 +1555,7 @@ pub(crate) fn corner_section_contact(
     target: &mut Brep,
     vertex: Option<VertexId>,
     rail_index: usize,
-) -> Result<Option<Point3>> {
+) -> Result<Option<CornerContact>> {
     let (Some(vertex), Some(edgeuse)) = (vertex, ops.solver().edgeuse(0)?) else {
         return Ok(None);
     };
@@ -1571,11 +1597,19 @@ pub(crate) fn corner_section_contact(
     } else {
         SrfIndex::Second
     };
-    let contact = rail
+    let point = rail
         .surface
         .base_surface()
         .evaluate_point(k, section.uv_pos(srf))?;
-    Ok(Some(contact))
+    // (the section's own point and tangent: `edge_section`)
+    let jet = curve.evaluate(k, t, 1, true, false)?;
+    let in_plane = match (jet.first(), jet.get(1)) {
+        (Some(&at), Some(&tangent)) => {
+            (point - at).dot(tangent.unitize()?).abs() <= ops.solver().approx_tol_3d
+        }
+        _ => false,
+    };
+    Ok(Some(CornerContact { point, in_plane }))
 }
 
 /// Where the round of `ops`'s edge touches `side_edge` at the corner `vertex`: the rail
@@ -1596,7 +1630,7 @@ fn corner_section_on_side_edge(
     rail_index: usize,
     side_edge: EdgeId,
     interval: &Extent1d,
-) -> Result<Option<f64>> {
+) -> Result<Option<CornerGuess>> {
     let Some(contact) = corner_section_contact(k, ops, target, vertex, rail_index)? else {
         return Ok(None);
     };
@@ -1607,7 +1641,7 @@ fn corner_section_on_side_edge(
         k,
         interval,
         SolverOperation::Minimize,
-        contact,
+        contact.point,
         ops.solver().approx_tol_3d,
         SolutionRequested::Single,
         &GlobalPointSolveOptions::<ObjectHandle>::default(),
@@ -1615,7 +1649,11 @@ fn corner_section_on_side_edge(
     if sols.len() != 1 {
         return Ok(None);
     }
-    sols.get(0).map(|sol| sol.start.param(0)).transpose()
+    let t = sols.get(0).map(|sol| sol.start.param(0)).transpose()?;
+    Ok(t.map(|t| CornerGuess {
+        t,
+        in_plane: contact.in_plane,
+    }))
 }
 
 // ---- sm_SrfSrfIntersection --------------------------------------------------------------
@@ -1938,6 +1976,103 @@ fn on_closed_seam(
         }
     }
     Ok(false)
+}
+
+/// Not upstream (solidcore-native, #37198): the piece from the first of `ends` to the second of
+/// a side of one surface's domain, where it lies on the other surface: both ends are within
+/// `tol` of it, and its UV curves on the two surfaces are proved to follow it within `tol`
+/// ([`trim_same_parameter_gap_bound_within`]). `None` where no side is.
+///
+/// # Errors
+/// Those of the drops, the evaluations and the curves.
+fn curve_along_a_side(
+    k: &Kernel,
+    surfaces: [(&Surface, &Extent2d); 2],
+    ends: [Point3; 2],
+    tol: f64,
+) -> Result<Option<SrfSrfCurves>> {
+    let [start, end] = ends;
+    let length = start.distance(end);
+    if length <= tol {
+        return Ok(None);
+    }
+    let span = Extent1d::from_min_max(0.0, length);
+    let [first, second] = surfaces;
+    for (own_first, (own, own_domain), (other, other_domain)) in
+        [(true, first, second), (false, second, first)]
+    {
+        let mut uvs = [Point2::new(0.0, 0.0); 2];
+        for (uv, p) in uvs.iter_mut().zip(ends) {
+            let d = own.drop_point::<NoObject>(k, p, own_domain, &DropPointOptions::default())?;
+            if !d.success {
+                return Ok(None);
+            }
+            *uv = d.result_uv;
+        }
+        let (min, max) = (own_domain.min(), own_domain.max());
+        for (along_u, side) in [(true, min.y), (true, max.y), (false, min.x), (false, max.x)] {
+            let [from, to] = uvs.map(|uv| {
+                if along_u {
+                    Point2::new(uv.x, side)
+                } else {
+                    Point2::new(side, uv.y)
+                }
+            });
+            if own.evaluate_point(k, from)?.distance(start) > tol
+                || own.evaluate_point(k, to)?.distance(end) > tol
+            {
+                continue;
+            }
+            let mut on_own = BSplineCurve::create_line_segment(
+                2,
+                Point3::new(from.x, from.y, 0.0),
+                Point3::new(to.x, to.y, 0.0),
+            )?;
+            on_own.scale_knot_vector(span.min(), span.max())?;
+            let on_own = Curve::from(on_own);
+            let Some((curve, _)) = extract_iso_curve(k, own, own_domain, &on_own, &span, tol)?
+            else {
+                continue;
+            };
+            let Some(on_other) = surface_drop_curve(k, other, other_domain, &curve, &span, tol)?
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
+            let follows = |surface: &Surface, uv: &Curve| -> Result<bool> {
+                Ok(trim_same_parameter_gap_bound_within(
+                    k,
+                    surface,
+                    &curve,
+                    uv,
+                    [span.min(), span.max()],
+                    0.0,
+                    [tol, tol],
+                    None,
+                )?
+                .is_some_and(|gap| gap <= tol))
+            };
+            if !is_b_spline_kind(&curve)
+                || !is_b_spline_kind(&on_other)
+                || !follows(own, &on_own)?
+                || !follows(other, &on_other)?
+            {
+                continue;
+            }
+            let (uv1, uv2) = if own_first {
+                (on_own, on_other)
+            } else {
+                (on_other, on_own)
+            };
+            return Ok(Some(SrfSrfCurves {
+                curve_3d: Some(curve),
+                uv_curve1: Some(uv1),
+                uv_curve2: Some(uv2),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Not upstream (solidcore-native, #21416): the intersection curve `traced` from the start,
@@ -3085,6 +3220,29 @@ pub fn srf_srf_intersection_with_context(
                 OP_SRF_SRF,
                 BlendFailure::SrfSrfHeadingNotFollowed,
             ));
+        }
+        // Not upstream (#37198): surfaces that touch along a side of one of them, as a round and
+        // the face its rail runs on do. A trace from an end where they are tangent has no way to
+        // set out, but the side between the ends is the curve
+        if let (Some(start_pnt), Some(end_pnt)) = (start, end) {
+            // (a failure leaves the search empty, as it was)
+            if let Some(along) = ignore_status(curve_along_a_side(
+                k,
+                [(surf1, &domain1), (surf2, &domain2)],
+                [start_pnt, end_pnt],
+                approx_tol,
+            ))?
+            .flatten()
+            {
+                let headed = match (wanted_heading, along.curve_3d.as_ref()) {
+                    (Some(h), Some(c)) => leaves_along(k, c, h)?,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if headed {
+                    return Ok(along);
+                }
+            }
         }
         return Err(SolidError::blend(
             OP_SRF_SRF,
@@ -7349,17 +7507,21 @@ mod tests {
     #[test]
     fn a_side_edge_chain_keeps_every_default_guess_after_the_corner_section() {
         let defaults = [0.4, 0.05, 0.1, 0.23, 0.5, 0.77, 0.9, 0.95, 0.99];
+        let corner = |in_plane| Some(CornerGuess { t: 0.7, in_plane });
         // further along a chain: the corner's guess first, then all nine defaults, the
         // radius-based one included
-        let chain: Vec<f64> = rail_end_guesses(Some(0.7), false, &defaults).collect();
+        let chain: Vec<f64> = rail_end_guesses(corner(true), false, &defaults).collect();
         assert_eq!(chain.len(), 10);
         assert_eq!(chain[0], 0.7);
         assert_eq!(chain[1..], defaults);
         // at the corner's own side edge it takes the radius-based guess's place
-        let at_corner: Vec<f64> = rail_end_guesses(Some(0.7), true, &defaults).collect();
+        let at_corner: Vec<f64> = rail_end_guesses(corner(true), true, &defaults).collect();
         assert_eq!(at_corner.len(), 9);
         assert_eq!(at_corner[0], 0.7);
         assert_eq!(at_corner[1..], defaults[1..]);
+        // a section found off the vertex's own plane can lie anywhere: the radius-based guess stays
+        let off_plane: Vec<f64> = rail_end_guesses(corner(false), true, &defaults).collect();
+        assert_eq!(off_plane, chain);
         // without a corner guess the defaults are tried as they are, on either edge
         for edge in [false, true] {
             let none: Vec<f64> = rail_end_guesses(None, edge, &defaults).collect();

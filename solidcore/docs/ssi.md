@@ -455,6 +455,12 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   (locally increasing in `s` near `s = 0`), solves for `s` with safeguarded Newton-bisection,
   computes the exact 3D tangent all the way to `x = 0` (`P*`), inverts onto each surface
   separately, and ends the half-branch cleanly once `P*` is reached (`terminal_contact`).
+- **At a corner with parallel derivatives.** Where a ruling is tangent to one of a ruled patch's
+  curves (the ends of an oloid's patches), `S_u` and `S_v` are parallel. A
+  curve that crosses them there leaves along the one direction in the parameters that holds the
+  point to first order, at a speed without bound: a length `s` takes `sqrt(s)`. The point takes
+  its normal from the second derivatives along that direction, and its UV derivative from the
+  first step's length (`surface_intersector/folded_corner.rs`).
 - **Grazing a domain boundary.** When a curve approaches a domain edge at a higher-order
   tangency (for example, a plane cutting a torus along a boundary tangent to its top circle,
   approaching the edge quartically), `Extent2d::clip_line` can clip the step to zero as soon as
