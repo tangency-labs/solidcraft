@@ -476,6 +476,8 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
                 "shell/31237-offset-tilted-rounded-thread-moved-cap.json:b1",
                 "shell/3752-offset-slot-rim-r3-twice-pm.json:b19",
                 "shell/3752-offset-slot-rim-r3-twice-pp.json:b19",
+                // the rim's r 11.9 round turning on the r 12 corners: a torus of major radius 0.1
+                "shell/3755-offset-block-top-rim-r11-9-on-r12-corners.json:b18",
             ],
         ),
         // an extruded circle the flat hop left a spline, proved a cylinder
@@ -559,6 +561,17 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
         (
             "surfaces/cov-reverse-normal-then-thicken-goes-down.json:b1",
             with(&[&plane]),
+        ),
+        // a rational sheet face used on its reverse side: the turn's classes, plus its
+        // pcurves' points and its surface's net and knot lengths
+        (
+            "surfaces/stitch-half-turned-blunt-nose-to-its-mirror-image.json:b2",
+            with(&[&[
+                ".faces[*].loops[*].edges[*].pcurve.points[*][*]",
+                ".faces[*].surface.homogeneous: length",
+                ".faces[*].surface.u_knots: length",
+                ".faces[*].surface.v_knots: length",
+            ]]),
         ),
     ] {
         out.insert(b.to_owned(), classes);
