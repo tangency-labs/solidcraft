@@ -422,9 +422,10 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
 }
 
 /// A refusal of the shell's offset, which other rules for it can cure: not of its arguments or for
-/// want of room inside, found before any offset is made.
+/// want of room inside, found before any offset is made, and not for two faces measured apart at a
+/// corner ([`gap_left_open`]), which a fast run refuses at once and finally (#37063).
 fn rules_may_cure(e: &SmError) -> bool {
-    !matches!(e, SmError::Argument | SmError::NoRoom | SmError::WallLeavesNoRoom { .. })
+    !matches!(e, SmError::Argument | SmError::NoRoom | SmError::WallLeavesNoRoom { .. }) && gap_left_open(e).is_none()
 }
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.

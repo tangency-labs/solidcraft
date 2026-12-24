@@ -1200,8 +1200,9 @@ draws the curve ends again where two faces touch (`settling_node_ends`), and wit
 geometry" off it leaves the rules out of the fast run, because the certified run that follows a
 refusal can build the shell without them
 (`a_shell_only_the_certified_run_builds_keeps_the_body_0_70_0_made`,
-`crates/engine/src/tests/robustness.rs`). A shell that builds without the rules therefore keeps
-its result. No other operation takes them.
+`crates/engine/src/tests/robustness.rs`). Two faces measured apart at a corner
+(`OffsetFailure::LoopGapOpen`) are refused at once there, without the rules. A shell that builds
+without the rules therefore keeps its result. No other operation takes them.
 
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
