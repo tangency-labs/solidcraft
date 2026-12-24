@@ -332,7 +332,7 @@ mod tests {
         h.app.start("design_notes.list");
         h.frames(2);
         assert_eq!(window(&h).feature, None);
-        h.app.run("select.set", json!({"items": [{"kind": "feature", "id": last}]})).unwrap();
+        h.app.run("select.set", json!({"items": [{"type": "feature", "id": last}]})).unwrap();
         act(&mut h.app, &ctx, Act::New);
         assert_eq!(window(&h).draft, Some(Draft { features: vec![last], ..Draft::default() }));
         act(&mut h.app, &ctx, Act::Keep);
