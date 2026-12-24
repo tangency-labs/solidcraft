@@ -59,8 +59,12 @@ mod smlib {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let contacts = || {
-            let whole = |r: &Result<Option<Body>>| whole(r.as_ref().ok().and_then(Option::as_ref), a);
-            solidcore_ops::session::settling_splits(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r), whole)
+            solidcore_ops::session::settling_splits_held(
+                || boolean_as_read(a, b, op),
+                |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
+                |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
+                |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
+            )
         };
         let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
         if lost(&made) { Err(lost_material()) } else { made }
@@ -90,6 +94,36 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong
+    /// ([`solidcraft_smlib::Brep::refuting_point`], #36862), or the stop where the work was stopped.
+    /// `None` where none does, or where that cannot be told.
+    fn refuted(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, dips: &[[f64; 3]]) -> Option<KernelError> {
+        if dips.is_empty() {
+            return None;
+        }
+        let at = || -> Result<Option<[f64; 3]>> {
+            let (sa, sb, whole) = (a.smlib()?, b.smlib()?, result.map(Body::smlib).transpose()?);
+            sa.refuting_point(&sb, kind(op), whole.as_deref(), dips).map_err(|e| failed("operation", e))
+        };
+        match at() {
+            Ok(at) => at.map(|[x, y, z]| {
+                KernelError::Failed(format!(
+                    "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body dips through a face of the other and runs flush with it nearby: an intersection was missed"
+                ))
+            }),
+            Err(e) => stopped(&e).then_some(e),
+        }
+    }
+
+    /// `op` as SMLib names it.
+    fn kind(op: BoolOp) -> BooleanOp {
+        match op {
+            BoolOp::Union => BooleanOp::Union,
+            BoolOp::Cut => BooleanOp::Subtract,
+            BoolOp::Intersect => BooleanOp::Intersect,
+        }
     }
 
     /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
@@ -194,11 +228,7 @@ mod smlib {
 
     /// [`boolean`] of `a` and `b` as SMLib's `sa` and `sb`, each with its numbering.
     fn combine(a: &Body, b: &Body, (sa, oa): Operand, (sb, ob): Operand, op: BoolOp) -> Result<Option<Body>> {
-        let kind = match op {
-            BoolOp::Union => BooleanOp::Union,
-            BoolOp::Cut => BooleanOp::Subtract,
-            BoolOp::Intersect => BooleanOp::Intersect,
-        };
+        let kind = kind(op);
         // The operands tagged and combined, the tagged copies consumed (solidcore#3359). Where the
         // step is not checked now, an operand made for this operation alone (not a body's kept
         // form) is handed over and tagged itself, not copied first: nothing reads it after.
