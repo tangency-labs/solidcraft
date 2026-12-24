@@ -1682,6 +1682,8 @@ struct SourceProperties {
     /// Names of the browser body groups from the top of the body's component folder down to the
     /// group holding it (empty when ungrouped), carried into the linked component (#26207).
     folder: Vec<String>,
+    /// The design leaves this body out of the mass (`body.mass`), so the link does too (#37781).
+    massless: bool,
 }
 
 struct LruNode<K, V> {
@@ -3783,7 +3785,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 None => Vec::new(),
             };
             let folder = part.doc.model_body_group_path(source);
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder }
+            let massless = !part.doc.adds_mass(key);
+            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4559,6 +4562,26 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         let (faces, face_changed) = inherit_faces(s, name, source, old);
         next.faces = Some(faces);
         changed |= face_changed;
+        // Left out of the mass as the source body is, unless `body.mass` said otherwise here.
+        let left_out_here = !s.doc.adds_mass(name);
+        let follows = match old.and_then(|old| old.massless) {
+            Some(took) => left_out_here == took,
+            None => !left_out_here || source.massless,
+        };
+        if follows {
+            if left_out_here != source.massless {
+                changed = true;
+                let doc = s.doc_mut();
+                if source.massless {
+                    doc.massless_bodies.insert(name.clone());
+                } else {
+                    doc.massless_bodies.remove(name);
+                }
+            }
+            next.massless = Some(source.massless);
+        } else {
+            next.massless = next.massless.or(Some(false));
+        }
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
         }
@@ -6247,7 +6270,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             settled_skip[slot] = true;
             continue;
         }
-        let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some()));
+        let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded));
         // An older link may have the same bodies without a record of the source's suppressions.
         let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
         let kept_faces = s
@@ -6508,7 +6531,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 let kept_faces = s
                     .doc
                     .feature(link.feature)
-                    .filter(|_| link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some())))
+                    .filter(|_| {
+                        link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded))
+                    })
                     .filter(|_| !holds_unsettled_expressions(&s.doc, comp, &link))
                     .map(|f| digest(f.link_faces.as_slice()));
                 if let Some((known, properties, metadata, body_names)) = kept_faces.and_then(|faces| {
