@@ -1178,6 +1178,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_move_triad"));
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_transform_face_triad"));
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_occ_triad"));
+        crate::gizmo::cancel(ctx, egui::Id::unique(crate::dialogs_capture::TRIAD_ID));
         if let Some(focus) = app.issue_report.cad_focus.take() {
             ctx.memory_mut(|m| m.request_focus(focus));
         }

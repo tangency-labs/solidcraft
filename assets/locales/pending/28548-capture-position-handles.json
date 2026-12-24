@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.capture_position.handles_on": "Handles on"
+  },
+  "ar": {
+    "ui.capture_position.handles_on": "المقابض على"
+  },
+  "he": {
+    "ui.capture_position.handles_on": "ידיות על"
+  },
+  "ja": {
+    "ui.capture_position.handles_on": "ハンドルの対象"
+  },
+  "vi": {
+    "ui.capture_position.handles_on": "Tay nắm trên"
+  },
+  "zh": {
+    "ui.capture_position.handles_on": "手柄作用于"
+  },
+  "de": {
+    "ui.capture_position.handles_on": "Griffe an"
+  },
+  "ko": {
+    "ui.capture_position.handles_on": "핸들 대상"
+  }
+}
