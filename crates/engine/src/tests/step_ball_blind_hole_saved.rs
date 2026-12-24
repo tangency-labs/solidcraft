@@ -37,3 +37,44 @@ fn a_ball_with_a_blind_hole_imported_by_0_69_0_says_it_came_out_differently() {
     let got = ball(&mut opened);
     assert!(rel(got, whole) < 1e-6, "the whole ball less its hole: {got} against {whole}");
 }
+
+/// `step-elliptic-ring-seam-0.69.0.sc`, saved by SolidCraft 0.69.0, is an imported STEP file
+/// (`tests/step-regressions/elliptic_ring_seam_opposite_spline_start.step`): a ring of an elliptic
+/// tube, half-axes 1 and 0.6 mm, 3 mm from its axis, as two faces on a closed spline surface whose
+/// seam they use half a turn from where the spline starts. 0.69.0 left the trims a period off and
+/// measured 32.39957 mm3 when saving it.
+///
+/// The design is first shown as saved. The rebuild says that the ring came out differently and
+/// shows it, because the part is a component linked to its STEP file. By Pappus it has
+/// `2 pi 3` times the ellipse's `pi 1 0.6`: `3.6 pi^2`.
+#[test]
+fn an_elliptic_ring_imported_by_0_69_0_with_its_seam_half_way_round_gets_its_volume() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-elliptic-ring-seam-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = ball(&mut opened);
+    assert!((saved - 32.39957).abs() < 1e-5, "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Ring came out differently") && said.contains("it is shown as rebuilt, not kept as saved"), "{said}");
+    let got = ball(&mut opened);
+    assert!(rel(got, 3.6 * PI * PI) < 1e-6, "the whole ring: {got}");
+}
+
+/// `step-ring-flat-off-its-edge-0.70.0.sc`, saved by SolidCraft 0.70.0, is an imported STEP file
+/// (#39138): a ring of radius 20 and tube radius 5 with a flat at x = 23 whose plane the file has
+/// 1e-5 mm off the edge round it. 0.70.0 read the piece ground off, 131.04 mm3. The design is
+/// first shown as saved; the rebuild says that the ring came out differently, and gives the ring:
+/// `2 pi^2 20 5^2` less the piece, to within the 0.06 mm3 the file's edge is off the torus by.
+#[test]
+fn a_ring_imported_by_0_70_0_with_its_flat_a_hair_off_its_edge_says_it_came_out_differently() {
+    let piece = 131.036_361_658_9;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-ring-flat-off-its-edge-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = ball(&mut opened);
+    assert!((saved - piece).abs() < 0.06, "shown as 0.70.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("it is shown as rebuilt, not kept as saved"), "{said}");
+    let got = ball(&mut opened);
+    assert!((got - (2.0 * PI * PI * 20.0 * 25.0 - piece)).abs() < 0.06, "the whole ring: {got}");
+}
