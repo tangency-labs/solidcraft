@@ -2189,6 +2189,23 @@ impl Document {
         crate::recognized_gap(mb, face, skip, values, &crate::IDENTITY).filter(|own| *own < values.gap)
     }
 
+    /// Why Convert, every face of body `mb` a panel less the faces at `skip`, bent at `bends`
+    /// under `rule`, would refuse it: none where it converts. Read as a new Convert is made, to
+    /// recognize instead a body that is sheet metal already and that Convert refuses (T-7526).
+    pub fn whole_convert_refusal(
+        &self,
+        vals: &BTreeMap<String, Value>,
+        rule: &sheet::SheetRule,
+        mb: &ModelBody,
+        bends: &[Vec3],
+        skip: &[Vec3],
+    ) -> Option<DocError> {
+        let values = |t: Option<f64>| -> Result<crate::ConvertRule> { Ok(convert_rule(&self.rule_values_at(vals, rule, t)?)) };
+        let plain = crate::sheet_plain_threads::plain_threads(mb);
+        let source = plain.as_ref().map_or(mb, |(p, _)| p);
+        crate::convert_surfaces(source, &values, bends, crate::SheetFaces::AllBut(skip), &[], false, &crate::IDENTITY).err()
+    }
+
     /// The side a fold keeps put (see [`crate::FoldSide`]), decided as the fold is made, on the
     /// sheet as `st` has it before the fold: by its `fixed` point, else as the sheet joins on
     /// either side ([`crate::SurfaceSheet::fold_side`]). None for a feature that is no fold on a

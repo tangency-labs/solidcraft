@@ -818,14 +818,16 @@ fn a_channel_with_its_bends_modelled_folds_back_into_itself_under_its_own_radius
     assert!((volume(&mut s) - solid).abs() < 1e-3 * solid);
 }
 
-/// A recognized shell is the rule's, as the tooling makes it (#6748): an L shell 2 thick, its bend
-/// modelled R 2 inside, recognized under the default rule (2.5 thick, bends R `Thickness`) is a
-/// sheet 2.5 thick bent R 2.5 from its picked side; an edge flange added to it bends R 2.5.
+/// A recognized shell is the rule's named, as the tooling makes it (#6748): an L shell 2 thick, its
+/// bend modelled R 2 inside, recognized under the default rule named (2.5 thick, bends R
+/// `Thickness`) is a sheet 2.5 thick bent R 2.5 from its picked side; an edge flange added to it
+/// bends R 2.5. (With no rule named, Recognize keeps the body's own thickness, T-7526.)
 #[test]
 fn a_converted_shell_takes_the_rules_thickness_and_radius() {
     let mut s = Session::default();
     let (outer, _) = bent_section(&mut s, &[(0.0, 40.0), (0.0, 0.0), (60.0, 0.0)], 2.0, 2.0, 100.0)[0];
-    run(&mut s, "sheet.recognize", json!({"body": "Section", "face": [30, 0, 50], "bends": [outer]}));
+    let steel = solidcraft_doc::sheet::SheetRule::steel().name;
+    run(&mut s, "sheet.recognize", json!({"body": "Section", "face": [30, 0, 50], "bends": [outer], "rule": steel}));
     let f = flat(&mut s);
     let radii = |f: &Value| f["bends"].as_array().into_iter().flatten().filter_map(|b| b["radius"].as_f64()).collect::<Vec<f64>>();
     assert!(f["thickness"].as_f64() == Some(2.5) && f["rolls"] == 0 && radii(&f).iter().all(|r| (r - 2.5).abs() < 1e-9), "{f}");
@@ -2845,6 +2847,89 @@ mod threads {
         run(&mut s, "solid.thread", json!({"face": [5, 0, 1.5], "designation": "M10", "modeled": true}));
         assert!(!plain_of(&s, "Tube"), "thin threaded tube");
     }
+}
+
+/// A 60 x 40 block `t` thick with a 20 x 10 window cut through it, its four corners rounded R 3,
+/// under a 2.5 mm rule. Converting, every face is a panel, the window's walls too, and its
+/// rounded corners are bends modelled with their radius: the walls and those bends close a ring
+/// round the window that no edge picked to bend made (T-7526).
+fn block_with_round_cornered_window(t: f64) -> Session {
+    let mut s = Session::default();
+    rule(&mut s, "Test", 2.5, 0.44, 2.5, 0.5);
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": t, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Window"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 15], "p1": [40, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Window", "distance": 4.0 * t, "operation": "cut", "direction": "symmetric"}));
+    let z = t / 2.0;
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, z], [40, 15, z], [40, 25, z], [20, 25, z]], "radius": 3}));
+    s
+}
+
+/// The 1.5 mm plate's volume: the 60 x 40 block less the window, 20 x 10 less what its four R 3
+/// rounds leave of their corners' squares, (4 - pi) 3².
+fn round_cornered_window_plate_volume(t: f64) -> f64 {
+    (60.0 * 40.0 - (20.0 * 10.0 - (4.0 - PI) * 9.0)) * t
+}
+
+/// T-7526: a cover that is sheet metal already, 1.5 mm thick, with a window whose corners are
+/// rounded, converted whole under a 2.5 mm rule. Every face a panel, the window's walls closed a
+/// ring of bends and Convert refused it, telling the user to leave out of the bends an edge they
+/// had not picked. Now it is recognized as it is: one sheet of the plate's own 1.5 mm, under a rule
+/// made from the plate, and the reply says so.
+#[test]
+fn converting_a_plate_with_a_round_cornered_window_recognizes_it_as_it_is() {
+    let mut s = block_with_round_cornered_window(1.5);
+    let got = run(&mut s, "sheet.convert", json!({"body": "Block"}));
+    let warning = got["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("sheet metal 1.5 mm thick already: recognized as it is"), "{got}");
+    assert!(!s.model.state().surface_sheets.is_empty(), "{got}");
+    let want = round_cornered_window_plate_volume(1.5);
+    assert!((volume(&mut s) - want).abs() < 1e-6 * want, "{} vs {want}", volume(&mut s));
+    assert!(s.doc.sheet.rules.iter().any(|r| r.name == "1.5 mm sheet" && r.thickness == "1.5 mm"), "{:?}", s.doc.sheet.rules);
+}
+
+/// Recognize under no rule named keeps a body's own thickness too (T-7526): the 1.5 mm plate
+/// under the active 2.5 mm rule stays 1.5 mm. A second plate as thick takes the same rule again
+/// rather than another. Under a rule named, the plate is that rule's sheet, as before.
+#[test]
+fn recognizing_under_no_rule_named_keeps_the_bodys_own_thickness() {
+    let want = round_cornered_window_plate_volume(1.5);
+    let mut s = block_with_round_cornered_window(1.5);
+    run(&mut s, "sheet.recognize", json!({"body": "Block", "face": [10, 10, 1.5]}));
+    assert!((volume(&mut s) - want).abs() < 1e-6 * want, "{} vs {want}", volume(&mut s));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 1.5, "body_name": "Second", "corner": [0, 100, 0]}));
+    run(&mut s, "sheet.recognize", json!({"body": "Second", "face": [10, 110, 1.5]}));
+    let made: Vec<&str> = s.doc.sheet.rules.iter().map(|r| r.name.as_str()).filter(|n| n.contains("mm sheet")).collect();
+    assert_eq!(made, ["1.5 mm sheet"]);
+    let mut s = block_with_round_cornered_window(1.5);
+    run(&mut s, "sheet.recognize", json!({"body": "Block", "face": [10, 10, 1.5], "rule": "Test"}));
+    assert!((volume(&mut s) - want).abs() > 1e-3 * want, "{} vs {want}", volume(&mut s));
+}
+
+/// Converting the plate but keeping the body beside the sheet is Convert's alone, every face a
+/// panel: the ring round the window is refused, and the refusal says to Recognize the body.
+#[test]
+fn converting_a_plate_kept_beside_its_sheet_says_to_recognize_it() {
+    let mut s = block_with_round_cornered_window(1.5);
+    let e = s.execute("sheet.convert", &json!({"body": "Block", "keep_body": true})).expect_err("a ring round the window").to_string();
+    assert!(e.contains("closes a ring of bends and seams"), "{e}");
+    assert!(e.contains("sheet metal 1.500 mm thick already") && e.contains("Recognize it instead"), "{e}");
+    assert!(!e.contains("out of the bends"), "{e}");
+}
+
+/// The same window through a block 20 mm thick, no sheet: the ring's bends are modelled with their
+/// radius, so no edge of theirs was picked to leave out. The refusal names the faces its bend
+/// joins to skip instead, and skipping one opens the ring.
+#[test]
+fn a_ring_round_a_round_cornered_window_names_faces_to_skip() {
+    let mut s = block_with_round_cornered_window(20.0);
+    let e = s.execute("sheet.convert", &json!({"body": "Block"})).expect_err("a ring round the window").to_string();
+    assert!(e.contains("closes a ring of bends and seams") && e.contains("skip one of the faces its bend joins"), "{e}");
+    assert!(!e.contains("out of the bends") && !e.contains("Recognize"), "{e}");
+    // The window's wall at y = 15, between its rounded corners.
+    let skipped = s.execute("sheet.convert", &json!({"body": "Block", "skip": [[30, 15, 10]]}));
+    assert!(skipped.as_ref().err().is_none_or(|e| !e.to_string().contains("closes a ring")), "{skipped:?}");
 }
 
 /// A converted sheet's panels are keyed by the model's names for the faces they were, never by

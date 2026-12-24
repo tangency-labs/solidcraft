@@ -574,13 +574,21 @@ face of that side has its other side one thickness behind it; a body whose walls
 one thickness is refused, naming them. A bend can be picked on either side, on its edge or on its
 modeled cylinder, and the sharp edges that are not picked are cut open. A modeled cylinder is a
 bend or a roll as in Convert, its inside radius measured in the body's own thickness. Round walls
-that a STEP file writes in pieces (a hole as two half-cylinders) are one circle each. The sheet
-is still the rule's: the rule's thickness, taken into the material from the surface side, and
-the rule's bend radius, whatever the body's, and the feature's warning says where they differ.
-To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a rule of the
-body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
-and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
-without changing the design.
+that a STEP file writes in pieces (a hole as two half-cylinders) are one circle each. With no
+rule named (the active rule in the dialog), the sheet keeps the body's own thickness: where the
+active rule is as thick as the body the sheet takes it; otherwise Recognize first makes a rule
+of the body's thickness and of the inside radius most of its modeled bends have, named after the
+thickness (`1.5 mm sheet`), or takes again a rule of the design with those values. A rule named
+(`rule`) wins over the body: the sheet is the rule's thickness, taken into the material from the
+surface side, and the rule's bend radius, and the feature's warning says where they differ.
+`new_rule` (New Rule in the dialog) makes a rule from the body under the name given, its K-factor,
+reliefs and gaps the active rule's; `sheet.measure_body` reads those values without changing the
+design.
+
+Convert to Sheet Metal of a whole body (no faces picked or engraved, the material inside, the
+body not kept) that is sheet metal already and that Convert would refuse (its two sides' material
+meets, or the walls round an opening with rounded corners close a ring of bends) recognizes it
+instead, as Recognize with no face picked does, and the warning says so.
 
 A rule has one bend radius, so Recognize cannot keep bends of different radii. Take a part 1.5 mm
 thick with three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of
