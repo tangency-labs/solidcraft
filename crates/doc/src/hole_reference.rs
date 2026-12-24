@@ -474,6 +474,35 @@ pub fn reference_scope(st: &ModelState, f: &crate::Feature) -> Vec<String> {
     }
 }
 
+/// Carries the design's origin and axes that `kind`'s references are measured from (#33236) by `m`,
+/// the map its geometry was just taken by: the hole, cylinder or cone keeps its place in the
+/// world while its offsets and distances stay as written. Composed onto the frame an earlier move
+/// gave them. Every command that takes a feature into another frame calls it: Move Features, a
+/// paste, and a copy of a component a root feature cuts (#34880 review). Pinned by
+/// `a_copied_component_keeps_a_hole_from_the_air_placed_from_the_origin_or_the_axes`.
+pub fn carry_datums(kind: &mut crate::FeatureKind, m: &crate::Mat) {
+    use crate::FeatureKind;
+    if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } = kind {
+        for r in references.iter_mut().filter(|r| r.datum.is_some()) {
+            r.datum_frame = Some(r.datum_frame.map_or(*m, |d| crate::mat_mul(m, &d)));
+        }
+    }
+}
+
+/// The model a hole's references are found in: for one placed from the air, whose position is in
+/// the frame of its component `component`, the bodies where that component sees them, as
+/// evaluation drills it. Every other feature's position is in the frame of the body it stands on:
+/// the model itself (#34880 review). Pinned by
+/// `a_hole_from_the_air_over_a_moved_component_is_placed_from_its_references`.
+pub fn reference_state<'a>(doc: &crate::Document, st: &'a ModelState, kind: &crate::FeatureKind, component: u64) -> std::borrow::Cow<'a, ModelState> {
+    match kind {
+        crate::FeatureKind::Hole { position_in_component: true, references, .. } if !references.is_empty() => {
+            crate::state_in_frame(doc, st, component).unwrap_or(std::borrow::Cow::Borrowed(st))
+        }
+        _ => std::borrow::Cow::Borrowed(st),
+    }
+}
+
 /// A picked reference edge: a point on it, and its stored name when it has one.
 type Pick<'a> = (Vec3, Option<&'a str>);
 
@@ -538,19 +567,32 @@ fn nearest_with_edges<'a>(near: &[Near<'a>], picks: &[Pick]) -> Option<(&'a Mode
 /// The body the picked edges `picks` of a feature at `at` are read on, for its place and for the
 /// names it keeps ([`reference_names`]) alike. Of the bodies `scope` names, the ones it cuts, the
 /// nearest at `at`: where two bodies meet there and both have such an edge, the one that is cut
-/// has it (#34880 review). An edge that body has not is looked for on every body, as designs saved
+/// has it (#34880 review), unless another body has one closer to a pick without a name: a thin
+/// sheet on the cut body, whose own edges lie within reach of a pick on the sheet's (bherbruck).
+/// An edge that body has not is looked for on every body, as designs saved
 /// by 0.70.0 have it: a cylinder that stands on one body and cuts another is placed from the edges
 /// of the one it stands on. An edge the cut body has by its name alone, moved off its point, stays
 /// that body's unless another body has it at the point (two placements of one part name their
 /// edges alike).
 ///
-/// Pinned by `a_reference_edge_on_a_body_the_feature_leaves_alone_places_it` and
+/// Pinned by `a_reference_edge_on_a_body_the_feature_leaves_alone_places_it`,
+/// `a_reference_edge_on_a_thin_sheet_is_not_taken_from_the_body_under_it` and
 /// `references_saved_by_0_70_on_a_body_left_alone_open_as_they_were`.
 fn body_of_edges<'a>(st: &'a ModelState, at: Vec3, picks: &[Pick], scope: &[String]) -> Result<Option<&'a ModelBody>> {
     let mut near = bodies_near(st, at, |b| in_scope(scope, &b.name))?;
     let cut = nearest_with_edges(&near, picks);
     if let Some((b, HasEdges::AtPoints)) = cut {
-        return Ok(Some(b));
+        // A pick without a name is found within a reach that can span a thin body: the edge is
+        // the cut body's only where no other body has one closer to the pick.
+        let gap = |b: &ModelBody| {
+            let unnamed = picks.iter().filter(|(_, name)| name.is_none_or(str::is_empty));
+            let far = |&(p, _): &Pick| b.body.nearest_edge(p, (b.body.size() * 1e-4).max(1e-6)).ok().flatten().map_or(f64::INFINITY, |(_, d)| d);
+            unnamed.map(far).fold(0.0, f64::max)
+        };
+        let most = gap(b) - (b.body.size() * 1e-4).max(1e-6);
+        if most <= 0.0 || !st.bodies.iter().any(|o| !o.body.is_mesh() && gap(o) < most) {
+            return Ok(Some(b));
+        }
     }
     let by_name = matches!(cut, Some((_, HasEdges::ByName)));
     near.extend(bodies_near(st, at, |b| !in_scope(scope, &b.name) && (!by_name || has_edges(b, picks) == HasEdges::AtPoints))?);

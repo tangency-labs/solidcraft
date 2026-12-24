@@ -2921,6 +2921,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 // cuts by default, not every body (#34880 review)
                 let st = s.model.state_before(id);
                 let scope = solidcraft_doc::hole_reference::reference_scope(&st, &nf);
+                let st = solidcraft_doc::hole_reference::reference_state(&s.doc, &st, &nf.kind, nf.component);
                 nf.edge_names = solidcraft_doc::hole_reference::reference_names(&st, position.0, a, &scope);
             }
         }
@@ -5018,6 +5019,7 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
             FeatureKind::Hole { references, position, .. } if missing(references) => {
                 let st = s.model.state_before(old.id);
                 let scope = solidcraft_doc::hole_reference::reference_scope(&st, f);
+                let st = solidcraft_doc::hole_reference::reference_state(&s.doc, &st, &f.kind, f.component);
                 solidcraft_doc::hole_reference::reference_names(&st, position.0, references, &scope)
             }
             FeatureKind::Cylinder { references, base, .. } | FeatureKind::Cone { references, base, .. } if missing(references) => {

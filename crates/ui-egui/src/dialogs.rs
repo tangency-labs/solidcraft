@@ -14893,7 +14893,7 @@ fn saved_base_is(s: &Session, b: &Value, point: Vec3) -> bool {
         return false;
     }
     let base: solidcraft_engine::doc::PointExpr = [x.into(), y.into(), z.into()];
-    solidcraft_engine::doc::hole_reference::base_point(&s.doc, &base).is_some_and(|q| (q - point).len() < 1e-9)
+    solidcraft_engine::doc::hole_reference::base_point(&s.doc, &base).is_some_and(|q| crate::hole_refs::same_place(q, point))
 }
 
 /// The origin axis a unit direction runs along (either way), if any.
@@ -14927,8 +14927,16 @@ fn stand_on_face(
         (Some(x), Some(y), Some(z)) => Some(Vec3::new(x, y, z)),
         _ => solidcraft_engine::doc::hole_reference::base_point(&s.doc, base),
     };
+    // The base is in the feature's component's frame: its face is looked for where that component
+    // shows it, so a body elsewhere with a face at the same numbers is not taken for the one it
+    // stands on (#34880 review). Else, as before, on each body in its own frame (a body moved
+    // since). Pinned by `a_cylinder_in_a_moved_component_is_edited_on_its_own_face`.
+    let face_at = |p: Vec3| {
+        let shown = solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), p);
+        face_sel_shown(s, shown).or_else(|| face_sel(s, p))
+    };
     if let Some(Vec3 { x, y, z }) = at
-        && let Some(face @ Sel::Face { .. }) = face_sel(s, Vec3::new(x, y, z))
+        && let Some(face @ Sel::Face { .. }) = face_at(Vec3::new(x, y, z))
         && let Sel::Face { body, index, .. } = &face
         && let Some(now) = axis_now(s, &pt_expr(axis))
         && planar_face(s, body, *index)

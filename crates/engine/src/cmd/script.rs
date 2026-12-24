@@ -400,6 +400,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
                 // a datum (the origin, an axis) has no name, and its point finds no edge: named
                 // as `solid.hole` and an edit name them (#34880 review)
                 let scope = solidcraft_doc::hole_reference::reference_scope(&st, f);
+                let st = solidcraft_doc::hole_reference::reference_state(&s.doc, &st, &f.kind, f.component);
                 let names = solidcraft_doc::hole_reference::reference_names(&st, position.0, references, &scope);
                 if names.iter().any(|n| !n.is_empty()) {
                     f.edge_names = names;

@@ -2053,6 +2053,40 @@ fn a_reference_edge_on_a_body_the_feature_leaves_alone_places_it() {
     cut(&s, 15.0, 16.0, 3.0);
 }
 
+/// #34880 review (bherbruck's part): the sheet B, 0.3 mm thick and set in by 0.4 mm, lies on the
+/// plate A, so A's own top edges pass 0.5 mm from the points picked on B's, within the 0.65 mm in
+/// which an edge without a name is found on A. A cylinder and a hole (Ø4, 3 mm down from B's top,
+/// 9.6 mm from two of B's edges) cut A alone: 2.7 mm deep at (10, 10), 10.8π mm³, with B's edges by
+/// name. Sent again with 11.6 mm, the references move them to (12, 12). Before, the edges were
+/// taken from A: 3 mm deep at (9.6, 9.6), without a message.
+#[test]
+fn a_reference_edge_on_a_thin_sheet_is_not_taken_from_the_body_under_it() {
+    let from_sheet = |d: f64| json!([{"edge": [0.4, 15, 10.3], "distance": d}, {"edge": [20, 0.4, 10.3], "distance": d}]);
+    let kinds = [
+        ("solid.cylinder", json!({"base": [10, 10, 10.3], "axis": [0, 0, -1], "radius": 2, "height": 3, "operation": "cut"})),
+        ("solid.hole", json!({"position": [10, 10, 10.3], "direction": [0, 0, -1], "diameter": 4, "depth": 3})),
+    ];
+    for (id, mut params) in kinds {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 0.3, "corner": [0.4, 0.4, 10], "operation": "new", "body_name": "B"}));
+        params["targets"] = json!(["A"]);
+        params["name"] = json!("F");
+        params["references"] = from_sheet(9.6);
+        run(&mut s, id, params);
+        let cut = |s: &Session, at: f64| {
+            let (a, b) = (volume_of(s, "A"), volume_of(s, "B"));
+            assert!((a - (20_000.0 - 2.7 * PI * 4.0)).abs() < 1e-6, "{id}: A is cut 2.7 mm deep: {a}");
+            assert!((b - 360.0).abs() < 1e-6, "{id}: B is left whole: {b}");
+            body_bored_at(s, "A", [at, at, 9.0], 2.0);
+            assert_eq!(s.doc.find_feature("F").unwrap().edge_names, ["F2:+z|F2:-x", "F2:+z|F2:-y"], "{id}: the names of B's edges");
+        };
+        cut(&s, 10.0);
+        run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"references": from_sheet(11.6)}}));
+        cut(&s, 12.0);
+    }
+}
+
 /// #34880 review: the same for whatever else takes references, each as 0.70.0 builds it on
 /// [`block_on_plate`]: a hole and a cone that cut A from B's edges, a cylinder on B joined to A,
 /// upwards (a lump of A's own) and down through A, and a cylinder that names no body where B is
@@ -2271,5 +2305,47 @@ fn a_cylinder_whose_base_holds_a_formula_beside_edges_can_be_edited() {
             assert!(err.contains("given as numbers, not length expressions"), "{err}");
             stands(&s, [20.0, 11.0], 3.0);
         }
+    }
+}
+
+/// #34880 review: a hole started in the air over a plate whose component is moved, placed from
+/// the origin or from an edge of the plate and the X axis, is drilled where the plate is shown.
+/// The plate (50 x 40 x 10) stands 100 mm along +x: a start at (110, 8, 20) goes onto its top and
+/// to (125, 20), its own (25, 20), by an origin offset of (125, 20) or by 25 mm from its left edge
+/// and 20 mm from the axis. Turned a quarter about the origin instead, its (25, 20) is shown at
+/// (-20, 25). The start was looked for where the plate is modelled, and the hole was refused.
+#[test]
+fn a_hole_from_the_air_over_a_moved_component_is_placed_from_its_references() {
+    let origin = |x: f64, y: f64| json!([{"origin": true, "offset": [x, y]}]);
+    let edge = json!([{"edge": [100, 20, 10], "distance": 25}, {"axis": "x", "distance": 20}]);
+    let across = json!({"translate": [100, 0, 0]});
+    let turned = json!({"axis": [0, 0, 1], "angle": "90 deg"});
+    for (moved, start, references) in
+        [(&across, [110, 8, 20], origin(125.0, 20.0)), (&across, [110, 8, 20], edge), (&turned, [-8, 10, 20], origin(-20.0, 25.0))]
+    {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "body_name": "Plate"}));
+        let occurrence = s.doc.occurrences[0].id;
+        let mut place = moved.clone();
+        place["occurrence"] = json!(occurrence);
+        run(&mut s, "occurrence.move", place);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"name": "H", "position": start, "direction": [0, 0, -1], "depth": 4, "diameter": 5, "participants": ["Plate"], "references": references}),
+        );
+        let named = |s: &Session| s.doc.features.last().unwrap().edge_names.iter().filter(|n| !n.is_empty()).count();
+        let edges = usize::from(references[0]["edge"].is_array());
+        assert_eq!(named(&s), edges, "a reference edge is named on the plate");
+        bore_at(&s, 25.0, 20.0, 10.0);
+        // a new size keeps its place; the references stored again find the same edge
+        run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"depth": 5}}));
+        bore_at(&s, 25.0, 20.0, 10.0);
+        let (_, stored) = hole(&s);
+        run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"references": stored}}));
+        assert_eq!(named(&s), edges, "the edge is named again after an edit");
+        bore_at(&s, 25.0, 20.0, 10.0);
     }
 }

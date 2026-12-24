@@ -2998,3 +2998,40 @@ fn a_copied_import_that_needs_repair_is_the_same_body() {
     check(&mut target, component);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// #34880 review: a component copied with a hole that the root design drills into it from the air,
+/// placed from the root's origin or its axes, keeps the hole as a feature of the copy, in its
+/// place. The component is itself a copy, made 100 mm along +x, so its plate stands there from the
+/// start of the timeline, and the hole is at the plate's own (25, 20): 125 and 20 mm from the
+/// root's origin. Measured from the copy's own origin that is off the plate, so the hole failed
+/// there and the paste fell back to a fixed body: the right shape, with no feature left to edit.
+/// The shape alone therefore proves nothing here; `frozen_bodies` and the copy's hole do.
+#[test]
+fn a_copied_component_keeps_a_hole_from_the_air_placed_from_the_origin_or_the_axes() {
+    let origin = json!([{"origin": true, "offset": [125, 20]}]);
+    let axes = json!([{"axis": "y", "distance": 125}, {"axis": "x", "distance": 20}]);
+    for references in [origin, axes] {
+        let mut s = Session::default();
+        let first = component(&mut s, "Part");
+        run(&mut s, "solid.box", json!({"length":50,"width":40,"height":10,"body_name":"Plate"}));
+        let part = run(&mut s, "component.paste_new", json!({"component":first,"translate":[100,0,0]}))["component"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":0}));
+        run(&mut s, "solid.hole", json!({"position":[110,8,20],"direction":[0,0,-1],"depth":4,"diameter":5,"references":references}));
+        let drilled = 20_000.0 - std::f64::consts::PI * 6.25 * 4.0;
+        near(volume(&mut s, part), drilled);
+        let copied = run(&mut s, "component.paste_new", json!({"component":part,"translate":[0,80,0]}));
+        assert_eq!(copied["frozen_bodies"], json!([]), "the copy keeps its features: {copied}");
+        let new = copied["component"].as_u64().unwrap();
+        near(volume(&mut s, new), drilled);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut reopened] {
+            near(volume(s, new), drilled);
+            let holes = s.doc.features.iter().filter(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. })).count();
+            assert_eq!(holes, 1, "the hole is a feature of the copy");
+            let state = s.model.state();
+            let copy = state.bodies.iter().find(|b| s.doc.model_body_component(b) == new).unwrap();
+            let inside = |x: f64| copy.body.classify_point(cad_values::Vec3::new(x, 20.0, 8.0)).unwrap() == solidcraft_kernel::PointClass::Inside;
+            assert!(!inside(25.0) && !inside(23.0) && !inside(27.0) && inside(22.0) && inside(28.0), "the copy's hole is at its (25, 20)");
+        }
+    }
+}

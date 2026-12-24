@@ -811,3 +811,32 @@ fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
     let FeatureKind::Hole { references, .. } = &f.kind else { panic!("a hole") };
     assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.00 mm".into()), "{references:?}");
 }
+
+/// #34880 review: a Cylinder in a component moved 100 mm along +x, its base at that component's
+/// (20, 15, 10), is edited on the face of the part it stands on. A plate of the root design has a
+/// face at the same numbers and was taken instead, for a base of numbers and one of a parameter.
+#[test]
+fn a_cylinder_in_a_moved_component_is_edited_on_its_own_face() {
+    for x in [json!(20), json!("bx")] {
+        let mut h = plate();
+        h.app.run("parameters.add", json!({"name": "bx", "expression": "20 mm"})).unwrap();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 50, "width": 40, "height": 10, "body_name": "Top"})).unwrap();
+        h.app.run("solid.cylinder", json!({"base": [x, 15, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join"})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let occurrence = h.app.session.doc.occurrences[0].id;
+        h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [100, 0, 0]})).unwrap();
+        h.settle();
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(4);
+        let picked: Vec<String> = h.app.dialog.as_ref().unwrap().inputs[0]
+            .items
+            .iter()
+            .filter_map(|i| if let Sel::Face { body, .. } = i { Some(body.clone()) } else { None })
+            .collect();
+        assert!(picked.len() == 1 && picked[0].starts_with("Top"), "the face of the part, not of the root's plate: {picked:?}");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert!(solid_at(&h, Vec3::new(20.0, 15.0, 12.5)), "the cylinder keeps its place on its part");
+    }
+}

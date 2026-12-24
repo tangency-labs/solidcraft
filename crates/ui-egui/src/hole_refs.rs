@@ -769,15 +769,20 @@ fn datum_place(
     solidcraft_engine::doc::hole_reference::reference_frame_in(&st, at, dir, &lines, false, &scope).ok()?.place(at, &distances?).ok()
 }
 
-/// The kept references measured again from the placement, when it moved away from where they put
-/// the hole: the origin's offset, or each axis's and edge's distance, as numbers. Unmoved, they
-/// keep their expressions, and once the design changed (a parameter they name) the placement
-/// goes where they put the hole now, which is where OK puts it (#34880 review).
+/// Whether two placements are the same point, within rounding.
+pub(crate) fn same_place(a: Vec3, b: Vec3) -> bool {
+    a.is_finite() && b.is_finite() && !cad_geom::constraint::values::distinct_points(a, b, 1e-9)
+}
+
 /// The names saved with the kept references, one per reference (empty where none is known).
 fn kept_names(refs: &Refs, n: usize) -> Vec<String> {
     if refs.kept_names.len() == n { refs.kept_names.clone() } else { vec![String::new(); n] }
 }
 
+/// The kept references measured again from the placement, when it moved away from where they put
+/// the hole: the origin's offset, or each axis's and edge's distance, as numbers. Unmoved, they
+/// keep their expressions, and once the design changed (a parameter they name) the placement
+/// goes where they put the hole now, which is where OK puts it (#34880 review).
 fn keep_up(s: &Session, d: &mut Dialog) {
     let Some(p) = place(d) else { return };
     let drill = drill_input(d);
@@ -785,7 +790,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     if d.editing.is_none() || refs.kept.is_empty() {
         return;
     }
-    let unmoved = refs.kept_at.is_some_and(|q| (q - p).length() <= 1e-9);
+    let unmoved = refs.kept_at.is_some_and(|q| same_place(q, p));
     if unmoved && refs.kept_revision == Some(s.revision) && refs.kept_drill == drill {
         return;
     }

@@ -865,6 +865,8 @@ pub(super) fn prepare_brought_feature(
             _ => {}
         }
         f.kind.transform_geometry(&delta);
+        // The origin or axis a brought hole is placed from comes with it (#34880 review).
+        solidcraft_doc::hole_reference::carry_datums(&mut f.kind, &delta);
         let dep_delta = |id: u64| brought.get(&id).and_then(|b| b.frame_delta).unwrap_or(solidcraft_doc::IDENTITY);
         match &mut f.kind {
             FeatureKind::Sketch { plane, sketch } => {

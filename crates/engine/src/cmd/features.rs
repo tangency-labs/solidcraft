@@ -1681,6 +1681,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             // (`reference_scope`), not on another component's body that shares the edge; named
             // participants keep their own scope (#34880 review).
             let own = if participants.is_empty() { default_cut_bodies(s, &st) } else { None };
+            let st = solidcraft_doc::hole_reference::reference_state(&s.doc, &st, &kind, s.active_component);
             solidcraft_doc::hole_reference::reference_names(&st, position.0, references, own.as_deref().unwrap_or(participants.as_slice()))
         }
         FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
@@ -3616,7 +3617,7 @@ fn standing_references(
         v if v.is_empty() => string_list(cmd, p, "targets")?,
         v => v,
     };
-    Ok((point_expr(referenced_centre(s, cmd, &references, at, -axis, &named)?), references))
+    Ok((point_expr(referenced_centre(s, &s.model.state(), cmd, &references, at, -axis, &named)?), references))
 }
 
 /// What [`edge_points`] found: a point on each edge, in its body's frame, and the body the
@@ -8517,7 +8518,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         None => None,
     };
     // Reference edges (#37): the centre sits at these distances from straight edges of its face.
-    let references = hole_reference_params(s, p, cmd)?;
+    let mut references = hole_reference_params(s, p, cmd)?;
     if !references.is_empty() && (points.is_some() || at.is_some()) {
         return Err(bad(cmd, "`references` place a hole by its `position` given as numbers, not at sketch points or length expressions"));
     }
@@ -8683,6 +8684,26 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     } else {
         None
     };
+    // A position in the air is in the frame the hole is drilled in, and so are the bodies its
+    // entry face and references are looked for on: a body of a moved component where it is shown,
+    // as evaluation meets it, not where it was modelled (#34880 review). An edge picked on such a
+    // body reached here in that body's frame: it goes into the hole's, as `to` does below.
+    let state = s.model.state();
+    let placed = if position_in_component && !references.is_empty() {
+        if crate::frames::mapped()
+            && let Some(inverse) = solidcraft_doc::mat_inverse(&s.active_component_frame())
+        {
+            for r in references.iter_mut().filter(|r| r.datum.is_none()) {
+                if let Some(world) = crate::frames::picked_world(r.edge.0, 0) {
+                    r.edge = Position(solidcraft_doc::apply_point(&inverse, world));
+                }
+            }
+        }
+        // a position no pick mapped is still in the world, the root's frame
+        solidcraft_doc::state_in_frame(&s.doc, &state, if crate::frames::mapped() { s.active_component } else { 0 })?
+    } else {
+        std::borrow::Cow::Borrowed(&*state)
+    };
     // The hole is placed on the bodies it is stored to drill below (#34880 review).
     let named = if !given.is_empty() {
         given.clone()
@@ -8696,28 +8717,29 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // put the centre off the part's top while the hole is drilled into it (#34880 review).
     let entry = (!references.is_empty() && off_face && can_snap && measure_from == solidcraft_doc::HoleMeasure::EntryFace)
         .then(|| {
-            let st = s.model.state();
+            let st = &*placed;
             let scope: Vec<String> = if named.is_empty() {
                 // its start snaps onto the bodies it cuts alone: not onto a body of another
                 // component above them (#34880 review)
-                default_cut_bodies(s, &st)?
+                default_cut_bodies(s, st)?
             } else {
-                let scope = solidcraft_doc::scope_bodies(&st, &named);
+                let scope = solidcraft_doc::scope_bodies(st, &named);
                 if scope.iter().any(|b| b == "*") { Vec::new() } else { scope.into_owned() }
             };
-            solidcraft_doc::hole_entry_point(&st, &scope, position, direction)
+            solidcraft_doc::hole_entry_point(st, &scope, position, direction)
         })
         .flatten();
     // how far the snap moved the start: evaluation reports it only for a hole without references,
     // whose stored position is still in the air (#34880 review)
-    let snapped = entry.map(|e| e.dist(position)).filter(|d| *d > 1e-6);
+    // (along the axis, the only way the snap moves it)
+    let snapped = entry.map(|e| solidcraft_kernel::affine::distance_along(position.into(), direction.into(), e.into()).abs()).filter(|d| *d > 1e-6);
     let position = entry.unwrap_or(position);
     // A hole that names no bodies measures its references on the bodies it cuts, as its start is
     // taken and as evaluation measures them: not on another component's body that shares the face
     // (#34880 review).
-    let own = if named.is_empty() { default_cut_bodies(s, &s.model.state()) } else { None };
+    let own = if named.is_empty() { default_cut_bodies(s, &placed) } else { None };
     let scope = own.as_deref().unwrap_or(named.as_slice());
-    let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction, scope)? };
+    let position = if references.is_empty() { position } else { referenced_centre(s, &placed, cmd, &references, position, direction, scope)? };
     // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
     // 273 clearance hole for a bolt size (close, normal or loose fit).
     // A diameter number out of range says so, rather than that none was given (#9625).
@@ -9085,12 +9107,19 @@ fn default_cut_bodies(s: &Session, st: &solidcraft_doc::ModelState) -> Option<Ve
 /// Where reference edges (#37) put a hole's (or a cylinder's or a cone's) centre picked at `at` on a flat
 /// face, `dir` into it: at their distances from the edges, which must be straight edges at the
 /// given points, and cross. A bare distance or offset is in the design's unit, as the feature
-/// keeps it ([`in_design_units`]).
-fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleReference], at: Vec3, dir: Vec3, scope: &[String]) -> Result<Vec3> {
+/// keeps it ([`in_design_units`]). `st` is the model in the frame `at` is given in.
+fn referenced_centre(
+    s: &Session,
+    st: &solidcraft_doc::ModelState,
+    cmd: &str,
+    references: &[solidcraft_doc::HoleReference],
+    at: Vec3,
+    dir: Vec3,
+    scope: &[String],
+) -> Result<Vec3> {
     let length = |e: &str| built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")));
-    let st = s.model.state();
     // a part scope is that part's bodies, as evaluation reads it (#34880 review)
-    let scope = solidcraft_doc::scope_bodies(&st, scope);
+    let scope = solidcraft_doc::scope_bodies(st, scope);
     let scope: &[String] = &scope;
     // A reference circle (#18047): on its centre, moved by the offset.
     if let [r] = references
@@ -9103,7 +9132,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
         // at the centre instead (#34880 review). (A hole's position is checked, and snapped,
         // before this.)
         if r.datum == Some(solidcraft_doc::HoleDatum::Origin) && cmd != "solid.hole" {
-            match solidcraft_doc::hole_reference::on_origin_face(&st, at, dir, at, scope).map_err(|e| bad(cmd, e.to_string()))? {
+            match solidcraft_doc::hole_reference::on_origin_face(st, at, dir, at, scope).map_err(|e| bad(cmd, e.to_string()))? {
                 Some(true) => {}
                 Some(false) => {
                     return Err(bad(cmd, format!("`base` [{}, {}, {}] lies off the face the origin reference is measured on", at.x, at.y, at.z)));
@@ -9121,9 +9150,9 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
             *v = length(e)?;
         }
         let frame = if r.datum == Some(solidcraft_doc::HoleDatum::Origin) {
-            solidcraft_doc::hole_reference::origin_frame(&st, at, dir, r.datum_frame.as_ref(), scope)
+            solidcraft_doc::hole_reference::origin_frame(st, at, dir, r.datum_frame.as_ref(), scope)
         } else {
-            solidcraft_doc::hole_reference::circle_frame_in(&st, at, dir, (r.edge.0, None), true, scope)
+            solidcraft_doc::hole_reference::circle_frame_in(st, at, dir, (r.edge.0, None), true, scope)
         }
         .map_err(|e| bad(cmd, e.to_string()))?;
         let centre = frame.place(offset).map_err(|e| bad(cmd, e.to_string()))?;
@@ -9131,7 +9160,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
         // before the centre replaces the position: evaluation then finds the face at the centre,
         // which may be another body's face at the same height (#34880 review).
         if r.datum == Some(solidcraft_doc::HoleDatum::Origin)
-            && solidcraft_doc::hole_reference::on_origin_face(&st, at, dir, centre, scope).map_err(|e| bad(cmd, e.to_string()))? == Some(false)
+            && solidcraft_doc::hole_reference::on_origin_face(st, at, dir, centre, scope).map_err(|e| bad(cmd, e.to_string()))? == Some(false)
         {
             return Err(bad(cmd, format!("the origin reference's offset puts the {} off its face", placed_what(cmd))));
         }
@@ -9144,15 +9173,15 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     // The frame a move into a placed component gave the datums, as evaluation takes it.
     let framed = references.iter().find_map(|r| r.datum_frame.as_ref());
     let lines = solidcraft_doc::hole_reference::line_refs(references, &[], framed);
-    let frame = solidcraft_doc::hole_reference::reference_frame_in(&st, at, dir, &lines, true, scope).map_err(|e| bad(cmd, e.to_string()))?;
+    let frame = solidcraft_doc::hole_reference::reference_frame_in(st, at, dir, &lines, true, scope).map_err(|e| bad(cmd, e.to_string()))?;
     // With an axis among them, the base itself must lie on the face the distances are measured
     // on, as with the origin: the face is looked up at the base, which may pick a coplanar face
     // it is off, and the centre alone would pass (#34880 review). Edges alone keep their check.
-    if cmd != "solid.hole" && references.iter().any(|r| r.datum.is_some()) && !solidcraft_doc::hole_reference::on_reference_face(&st, &frame, at) {
+    if cmd != "solid.hole" && references.iter().any(|r| r.datum.is_some()) && !solidcraft_doc::hole_reference::on_reference_face(st, &frame, at) {
         return Err(bad(cmd, format!("`base` [{}, {}, {}] lies off the face the references are measured on", at.x, at.y, at.z)));
     }
     let centre = frame.place(at, &distances).map_err(|e| bad(cmd, e.to_string()))?;
-    if !solidcraft_doc::hole_reference::on_reference_face(&st, &frame, centre) {
+    if !solidcraft_doc::hole_reference::on_reference_face(st, &frame, centre) {
         return Err(bad(cmd, format!("the reference distances put the {} off its face", placed_what(cmd))));
     }
     Ok(centre)
