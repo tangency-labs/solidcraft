@@ -5011,7 +5011,7 @@ pub fn duplicate(app: &mut SolveApp, i: usize) {
     let source = &app.session;
     let mut doc = (*source.doc).clone();
     let saved = source.model.saved(&source.doc);
-    doc.visibility = source.visibility.clone();
+    doc.set_visibility(source.visibility.clone());
     doc.name = tr!("document.copy_name", name = &doc.name);
     let mut copy = Session::opened_validating(doc, saved.as_ref(), source.validation());
     copy.mark_unsaved();

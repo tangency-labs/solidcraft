@@ -1375,6 +1375,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         home_view,
         saved_sections,
         visibility,
+        hidden_sketch_copies,
         point_clouds,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
@@ -1443,6 +1444,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *visibility == b.visibility
+        && *hidden_sketch_copies == b.hidden_sketch_copies
         && *point_clouds == b.point_clouds
 }
 

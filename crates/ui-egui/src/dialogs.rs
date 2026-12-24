@@ -8299,7 +8299,7 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         .dialog
         .as_ref()
         .and_then(|d| d.picked_from_sketch)
-        .filter(|id| app.session.doc.feature(*id).is_some() && !app.session.visibility.hidden_sketches.contains(id));
+        .filter(|id| app.session.doc.feature(*id).is_some() && !app.session.sketch_hidden(*id, None));
     app.session.feature_edit_sketch = edited.or(started_from).or(picked_from);
 }
 
