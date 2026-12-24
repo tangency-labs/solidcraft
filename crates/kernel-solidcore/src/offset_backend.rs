@@ -635,15 +635,6 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     Ok(r.with_checked_history(h, &record::counts(&[b])))
 }
 
-/// `wall`, the sheet `source` thickened half each way as two half walls joined
-/// ([`crate::surfaces::thicken_opposite_sides`]), checked and named as [`thicken`] does its own
-/// symmetric wall: it has a volume, and its skin behind the sheet keeps the source face's name.
-pub(crate) fn half_walls_named(wall: Body, source: &Body, thickness: f64) -> Result<Body> {
-    require_volume(&wall)?;
-    let h = wall.history().cloned().map(|h| behind_keeps_source(&wall, source, h, thickness.abs() / 2.0));
-    Ok(wall.with_checked_history(h, &record::counts(&[source])))
-}
-
 /// Refuses a thickened sheet that has no volume. SMLib gives the wall by the topology test alone
 /// (its walls are offset surfaces, on which it takes no volume), and a sheet left open along a seam
 /// whose edges lie on each other can pass that test with walls that cross (#38961). The record `r`

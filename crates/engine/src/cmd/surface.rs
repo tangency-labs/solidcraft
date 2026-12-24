@@ -11257,7 +11257,7 @@ mod tests {
     /// polygon's 14.3, and the spline's pitch, which turns under 2.0 rad back and forth, times its
     /// longest rail, under 19.7): 31. Together under 45, growing with the size.
     #[test]
-    fn walls_joined_by_a_tangent_surface_thicken_to_either_side_and_both() {
+    fn walls_joined_by_a_tangent_surface_thicken_to_either_side() {
         for (k, mirrored) in [(1.0, false), (1.5, true)] {
             let mut s = walls_joined_by_a_tangent_surface(k, mirrored, None);
             let st = s.world_state().unwrap();
@@ -11266,17 +11266,15 @@ mod tests {
             let a = area(&s, "WB");
             // what the fitted middle face's offsets may be off by, over the whole sheet
             let fit = 5e-4 * a;
-            let mut wall = |t: f64, symmetric: bool| {
-                let params = json!({"bodies": ["WB"], "thickness": t, "symmetric": symmetric, "operation": "new", "body_name": "Wall"});
+            let mut wall = |t: f64| {
+                let params = json!({"bodies": ["WB"], "thickness": t, "operation": "new", "body_name": "Wall"});
                 run(&mut s, "surface.thicken", params);
                 let st = s.world_state().unwrap();
                 let body = &st.body("Wall").unwrap().body;
-                let what = format!("size {k}, thickness {t}, symmetric {symmetric}");
+                let what = format!("size {k}, thickness {t}");
                 assert!(!body.is_surface() && body.shell_count() == 1, "{what}");
                 assert!(matches!(solidcraft_kernel::validity(body).smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{what}");
-                if !symmetric {
-                    assert_eq!(body.face_count(), 14, "{what}");
-                }
+                assert_eq!(body.face_count(), 14, "{what}");
                 let v = volume(&s, "Wall");
                 run(&mut s, "edit.undo", json!({}));
                 v
@@ -11284,14 +11282,12 @@ mod tests {
             let one = |t: f64, v: f64| {
                 assert!((v - a * t.abs()).abs() < 45.0 * k * t * t + fit, "size {k}, thickness {t}: {v} for an area of {a}");
             };
-            let (front, back) = (wall(1.0, false), wall(-1.0, false));
+            let (front, back) = (wall(1.0), wall(-1.0));
             one(1.0, front);
             one(-1.0, back);
             assert!((front + back - 2.0 * a).abs() < 2.1 + fit, "size {k}: {front} + {back} for an area of {a}");
-            one(0.5, wall(0.5, false));
-            one(2.0, wall(2.0, false));
-            let both = wall(2.0, true);
-            assert!((both - 2.0 * a).abs() < 2.1 + fit, "size {k}: {both} half each way for an area of {a}");
+            one(0.5, wall(0.5));
+            one(2.0, wall(2.0));
         }
     }
 

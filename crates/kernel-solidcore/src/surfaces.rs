@@ -1795,29 +1795,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if thickness.is_finite() && thickness.abs() > 1e6 {
         return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
     }
-    let made = imp::thicken(body, thickness, symmetric);
-    if !(symmetric && body.is_surface()) || symmetric_wall_stands(&made, body)? {
-        return made;
-    }
-    // Half each way is made by moving the sheet back and thickening the moved sheet, whose faces
-    // are offsets already; a wall that cannot be built that way may build as one half on each side
-    // of the sheet itself (#38961). Where that fails too, the first answer stands.
-    match thicken_opposite_sides(body, thickness).and_then(|(wall, _)| crate::offset_backend::half_walls_named(wall, body, thickness)) {
-        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => Err(e),
-        Ok(wall) if crate::validation::would_keep("SMLib thicken", &wall, &[body])? => Ok(wall),
-        _ => made,
-    }
-}
-
-/// Whether `made`, the direct symmetric wall of `body`, is the answer: a wall the check at the
-/// feature's end will keep (asked here only where the check is left to it), or a refusal no other
-/// way of building changes (a wrong input, a fold, work that was stopped).
-fn symmetric_wall_stands(made: &Result<Body>, body: &Body) -> Result<bool> {
-    match made {
-        Ok(wall) if crate::validation::step() == crate::validation::Step::Defer => crate::validation::would_keep("SMLib thicken", wall, &[body]),
-        Err(KernelError::Failed(_) | KernelError::Wrapper { .. }) => Ok(crate::watch::stopped()),
-        _ => Ok(true),
-    }
+    imp::thicken(body, thickness, symmetric)
 }
 
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
