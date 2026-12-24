@@ -143,16 +143,15 @@ pub(super) fn difference(a: f64, b: f64) -> Option<Vec<f64>> {
     grow(&[a], -b)
 }
 
+// The rounding error of a product smaller than this can be too small for an f64.
+pub(super) const LEAST_EXACT_PRODUCT: f64 = f64::MIN_POSITIVE * 18_014_398_509_481_984.0;
+
 pub(super) fn product(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
     let mut result = Vec::new();
     for &x in a {
         for &y in b {
             let high = x * y;
-            if !high.is_finite()
-                || (x != 0.0
-                    && y != 0.0
-                    && high.abs() < f64::MIN_POSITIVE * 18_014_398_509_481_984.0)
-            {
+            if !high.is_finite() || (x != 0.0 && y != 0.0 && high.abs() < LEAST_EXACT_PRODUCT) {
                 return None;
             }
             let low = x.mul_add(y, -high);

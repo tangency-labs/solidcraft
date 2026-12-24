@@ -2,7 +2,7 @@
 //! identified by a vertex or the two ends of a crossed edge. Never apply this to
 //! a solid's display tessellation.
 
-use crate::mesh_reduce::{difference, grow, orient2, product};
+use crate::mesh_reduce::{difference, grow, orient2, product, LEAST_EXACT_PRODUCT};
 use crate::{Result, SolidError, Vec3};
 use std::collections::HashMap;
 
@@ -74,7 +74,7 @@ impl Corner {
     // an edge crosses the plane, its size places the new point.
     fn measured(self, origin: Vec3, normal: Vec3) -> Result<Self> {
         let distance =
-            crossing_distance(self.point, origin, normal).ok_or_else(|| invalid(UNCERTAIN))?;
+            exact_distance(self.point, origin, normal).ok_or_else(|| invalid(UNCERTAIN))?;
         Ok(Self { distance, ..self })
     }
 
@@ -249,9 +249,12 @@ fn rounded_distance(point: Vec3, origin: Vec3, normal: Vec3) -> (f64, f64) {
 // The distance to within a few units in the last place, by the same exact
 // expansions as mesh reduction. An empty expansion is an exact zero, never a
 // tolerance band across the cut. The largest term alone can be far off when the
-// next one nearly cancels it, so add them all, smallest first.
+// next one nearly cancels it, so add them all, smallest first. A product too small
+// to be exact is left out, and the distance is certain only where all of those
+// together are below its last place.
 fn exact_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
     let mut exact = Vec::new();
+    let mut left_out = 0.0;
     for ((a, b), n) in point
         .to_array()
         .into_iter()
@@ -259,12 +262,19 @@ fn exact_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
         .zip(normal.to_array())
     {
         if a != b && n != 0.0 {
-            for term in product(&difference(a, b)?, &[n])? {
-                exact = grow(&exact, term)?;
+            for part in difference(a, b)? {
+                if (part * n).abs() < LEAST_EXACT_PRODUCT {
+                    left_out += LEAST_EXACT_PRODUCT;
+                    continue;
+                }
+                for term in product(&[part], &[n])? {
+                    exact = grow(&exact, term)?;
+                }
             }
         }
     }
-    Some(exact.into_iter().fold(0.0, |sum, term| sum + term))
+    let distance: f64 = exact.into_iter().fold(0.0, |sum, term| sum + term);
+    (left_out == 0.0 || left_out < distance.abs() * f64::EPSILON).then_some(distance)
 }
 
 // Which side of the plane, for every corner: only the sign is certain. The exact
@@ -276,16 +286,6 @@ fn signed_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
     } else {
         exact_distance(point, origin, normal)
     }
-}
-
-// The distance to interpolate with, right in size too: a far plane origin can
-// cancel most digits of the rounded one while its sign still holds. A product
-// outside the exact range leaves the rounded one, if it is good to 1e-9 of itself.
-fn crossing_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
-    exact_distance(point, origin, normal).or_else(|| {
-        let (d, bound) = rounded_distance(point, origin, normal);
-        (d.abs() > bound * 1.0e9).then_some(d)
-    })
 }
 
 /// Split an indexed mesh in its own coordinates at a plane through the given origin.
@@ -545,10 +545,7 @@ mod tests {
         let far = [1e16, -1e16, 0.];
         let right = Vec3::new(101., 0., 0.);
         assert_eq!(rounded_distance(right, far.into(), normal.into()).0, 100.);
-        assert_eq!(
-            crossing_distance(right, far.into(), normal.into()),
-            Some(101.)
-        );
+        assert_eq!(exact_distance(right, far.into(), normal.into()), Some(101.));
         // x runs from -100 to 101, so the plane meets the slanted edge 100/201 of
         // the way along, where z has risen by the same share of 100.
         let slanted = 100. * (100. / 201.);
@@ -577,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn a_product_outside_the_exact_range_does_not_refuse_a_clear_cut() {
+    fn a_product_below_the_exact_range_is_left_out_only_where_it_cannot_tell() {
         // y * 1e-300 is too small for an exact product and shifts x = 0 by nothing.
         let normal = [1., 1e-300, 0.];
         let source = Source {
@@ -585,8 +582,19 @@ mod tests {
             triangles: &[[0, 1, 2]],
             normals: &[],
         };
-        let near = Vec3::new(1., 1., 0.);
-        assert_eq!(exact_distance(near, Vec3::ZERO, normal.into()), None);
+        for (point, distance) in [
+            ([1., 1., 0.], Some(1.)),
+            ([-1., 1., 0.], Some(-1.)),
+            // Here it is all there is, so the side stays open.
+            ([0., 1., 0.], None),
+            // y is zero, so nothing is left out: the point lies on the plane.
+            ([0., 0., 1.], Some(0.)),
+        ] {
+            assert_eq!(
+                exact_distance(point.into(), Vec3::ZERO, normal.into()),
+                distance
+            );
+        }
         assert_eq!(rim(source, [0.; 3], normal), [[0., 1., 0.], [0., 1., 0.5]]);
     }
 
