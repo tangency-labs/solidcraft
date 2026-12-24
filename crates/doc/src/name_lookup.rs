@@ -2352,6 +2352,12 @@ pub fn locate_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     locate_face_with(st, name, p, false)
 }
 
+/// Resolve a mesh body's facet group for a saved sketch attachment.
+/// Other face consumers still require B-rep faces.
+pub(crate) fn locate_mesh_facet(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    locate_in(st.bodies.iter().enumerate().filter(|(_, b)| b.body.is_mesh()), name, Some(p)).ok()
+}
+
 fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option<FaceHit> {
     // A `sheet:<body>:<panel>:<side>` name a design saved before keeps finds no face: no sheet
     // names a face so now (see [`crate::sheet::sheet_face_name`]).

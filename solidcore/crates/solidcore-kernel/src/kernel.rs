@@ -176,6 +176,9 @@ pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
+    /// Whether an edge is split only at a vertex strictly within the tolerance of it
+    /// ([`Self::strict`]).
+    strict: bool,
     crossings: AddedCrossings,
 }
 
@@ -356,6 +359,44 @@ impl ContactReadings {
     #[must_use]
     pub fn turned_a_pair(&self) -> bool {
         self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0
+    }
+}
+
+/// Whether a vertex of one body exactly the tolerance off an edge of the other may split that
+/// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
+impl ContactReadings {
+    /// (the top bit of the record, clear of the contacts' and nodes' above)
+    const SPLIT_AT_TOLERANCE: u8 = 1 << 7;
+
+    /// These readings with an edge split only at a vertex of the other body strictly within
+    /// the tolerance of it, never at one exactly the tolerance off. They note into the same
+    /// record.
+    #[must_use]
+    pub fn strict(&self) -> Self {
+        Self {
+            strict: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether an edge is split only at a vertex strictly within the tolerance of it
+    /// ([`Self::strict`]).
+    #[must_use]
+    pub const fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    /// Notes that an edge was split at a vertex exactly the tolerance off it, which
+    /// [`Self::strict`] readings would have left whole.
+    pub(crate) fn note_split_at_tolerance(&self) {
+        self.given
+            .fetch_or(Self::SPLIT_AT_TOLERANCE, Ordering::Relaxed);
+    }
+
+    /// Whether an edge was split at a vertex exactly the tolerance off it.
+    #[must_use]
+    pub fn split_at_tolerance(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
     }
 }
 
