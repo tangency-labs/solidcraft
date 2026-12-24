@@ -18,7 +18,7 @@
 //! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
 
 use solidcore::blend::round_into_wall::{
-    all_on, edge_samples, end_points, join_pieces, lies_in_columns, on_feet, on_picked,
+    all_on, any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked,
     picked_points, plan, plan_on_spheres, run_no_further, sphere_faces, SphereWall, WallColumn,
     WallPiece,
 };
@@ -579,14 +579,14 @@ fn build(
         .map(|c| c.tolerance)
         .chain(spheres.iter().map(|w| w.tolerance))
         .fold(0.0_f64, f64::max);
-    // the edges through the middles where those alone round all that shows, and all the pieces
-    // where they do
-    type Found = (Option<Vec<usize>>, Option<Vec<usize>>);
+    // the edges through the middles, all the pieces, and points along what was asked for outside
+    // the walls given back: none may lie on an edge of the blended body
+    type Found = (Option<Vec<usize>>, Option<Vec<usize>>, Vec<Vec3>);
     let picked_again = |without: &Body| -> Result<Found> {
         let samples = with_body("blend_into_walls", without, |k, b| {
             Ok(Ok::<_, Error>(edge_samples(k, b)?))
         })??;
-        let (pieces, asked) = with_body("blend_into_walls", snapshot, |k, b| {
+        let (pieces, mut asked) = with_body("blend_into_walls", snapshot, |k, b| {
             Ok(Ok::<_, Error>((
                 on_picked(k, b, picked, &samples, tolerance)?,
                 picked_points(k, b, picked, columns)?,
@@ -603,7 +603,7 @@ fn build(
                     tolerance,
                 )?;
                 if through.is_empty() {
-                    return Ok(Ok::<_, Error>((None, None)));
+                    return Ok(Ok::<_, Error>((None, None, Vec::new())));
                 }
                 for e in through {
                     if let Some(i) = native.iter().position(|&n| n == e) {
@@ -613,15 +613,14 @@ fn build(
                     }
                 }
             }
-            // what would be left sharp, or rounded past the picked edges' ends
-            let mut rounds_all = |at: &[usize]| -> solidcore::Result<bool> {
+            // whether the blend would stop at the picked edges' ends
+            let stops = |at: &[usize]| -> solidcore::Result<bool> {
                 let found: Vec<EdgeId> =
                     at.iter().filter_map(|&i| native.get(i).copied()).collect();
-                Ok(all_on(k, b, &found, &asked, tolerance)?
-                    && match ends {
-                        Some(ends) => run_no_further(b, &found, columns, ends)?,
-                        None => true,
-                    })
+                match ends {
+                    Some(ends) => run_no_further(b, &found, columns, ends),
+                    None => Ok(true),
+                }
             };
             let mut every = at.clone();
             let mut missed = Vec::new();
@@ -631,23 +630,25 @@ fn build(
                     missed.push(e);
                 }
             }
-            let middles_do = rounds_all(&at)?;
-            let every_does = rounds_all(&every)?;
-            // a missed piece matters only where it shows, outside the walls given back
-            let mut hidden = true;
-            for e in missed {
-                hidden = hidden && lies_in_columns(k, b, e, columns)?;
-            }
+            let (at_stops, every_stops) = (stops(&at)?, stops(&every)?);
+            let all: Vec<EdgeId> = every
+                .iter()
+                .filter_map(|&i| native.get(i).copied())
+                .collect();
+            let every_does = every_stops && all_on(k, b, &all, &asked, tolerance)?;
+            // a short piece may lie between the picked edges' points
+            asked.extend(picked_points(k, b, &missed, columns)?);
             Ok(Ok((
-                (hidden && middles_do).then_some(at),
+                at_stops.then_some(at),
                 every_does.then_some(every),
+                asked,
             )))
         })?
     };
-    let (middles, every) = picked_again(&without)?;
-    // Where the middles found all that shows, the round is built on those edges as they lie: a
-    // design saved with it has a face for each, which its later features name. The pieces are
-    // joined only where the middles missed one, or where that round is refused.
+    let (middles, every, mut asked) = picked_again(&without)?;
+    // The blend on the edges through the middles first. It may run on over a piece they missed,
+    // and a design saved with it has a face for each edge, which its later features name. The
+    // pieces are joined only where that blend leaves one sharp, or is refused.
     if let Some(at) = &middles {
         let mut kept = Vec::new();
         for b in &back {
@@ -660,6 +661,8 @@ fn build(
             without.copy()?,
             at,
             kept,
+            &asked,
+            tolerance,
             expect,
             kind,
             size,
@@ -689,24 +692,29 @@ fn build(
         )?))
     })??;
     if joined {
-        let Some(again) = picked_again(&without)?.1 else {
+        let (_, Some(again), points) = picked_again(&without)? else {
             return Ok(None);
         };
-        at = again;
+        (at, asked) = (again, points);
     } else if middles.as_ref() == Some(&at) {
         return Ok(None);
     }
     let kept = back.into_iter().chain(leaning).collect();
-    blend_and_give_back(without, &at, kept, expect, kind, size, options, split)
+    blend_and_give_back(
+        without, &at, kept, &asked, tolerance, expect, kind, size, options, split,
+    )
 }
 
 /// The last steps of [`build`]: the blend on the edges `at` of `without`, the part without its
-/// walls, and the walls' solids `back` joined on again.
+/// walls, and the walls' solids `back` joined on again. `None` too where one of the points `asked`,
+/// on the edges to be blended, still lies on an edge of the body: the blend left it sharp.
 #[allow(clippy::too_many_arguments)]
 fn blend_and_give_back(
     without: Body,
     at: &[usize],
     back: Vec<Body>,
+    asked: &[Vec3],
+    tolerance: f64,
     expect: crate::body::Expect,
     kind: Blend,
     size: f64,
@@ -736,6 +744,12 @@ fn blend_and_give_back(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(_) => return Ok(None),
     };
+    let sharp = with_body("blend_into_walls", &without, |k, b| {
+        Ok(Ok::<_, Error>(any_on_an_edge(k, b, asked, tolerance)?))
+    })??;
+    if sharp {
+        return Ok(None);
+    }
     with_body("blend_into_walls", &without, |_, b| {
         let faces = b.face_list().to_vec();
         for i in &blended {

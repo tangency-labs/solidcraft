@@ -36493,6 +36493,159 @@ mod round_into_wall {
         }
     }
 
+    /// The edges of `b` round the circle of radius `rho` about the z axis at the height `z`.
+    fn round_the_rim(b: &Body, rho: f64, z: f64) -> Vec<usize> {
+        let rim: std::collections::BTreeSet<usize> = (0..24)
+            .map(|i| (f64::from(i) * 15.0 + 7.3).to_radians().sin_cos())
+            .map(|(sin, cos)| edge_at(b, [rho * cos, rho * sin, z]))
+            .collect();
+        rim.into_iter().collect()
+    }
+
+    /// #39360: the same on the rims of cylinders, cones and balls, and for chamfers. `wall` stands
+    /// on the flat of `start`, and `held` is as wide and goes down past the blend: the blend beside
+    /// the wall is that of the rim without the wall, with the part's material within `held` given
+    /// back. A blend that SolidCraft 0.71.0 built whole keeps its number of faces, which the later
+    /// features of a saved design name.
+    #[test]
+    fn a_rim_blend_into_a_wall_is_the_rim_blend_with_the_wall_given_back() {
+        all_fixes();
+        let block =
+            |x: f64, low: f64| make_box([x - 2.1, -2.1, -low], [4.2, 4.2, 6.0 + low]).unwrap();
+        let post = |[x, y, z]: [f64; 3], r: f64, low: f64| {
+            make_cylinder([x, y, z - low], r, 2.0 * r + low).unwrap()
+        };
+        let ball = |r: f64, flat: f64| {
+            let above = make_box([-2.0 * r, -2.0 * r, flat], [4.0 * r, 4.0 * r, 2.0 * r]).unwrap();
+            let ball = make_sphere([0.0; 3], r).unwrap();
+            boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let check = |case: &str,
+                     start: Body,
+                     [wall, held]: [Body; 2],
+                     (rho, z): (f64, f64),
+                     kind: Blend,
+                     size: f64,
+                     faces: Option<usize>| {
+            let part = boolean(start.copy().unwrap(), wall, BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let within = boolean(part.copy().unwrap(), held, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            let before = volume(&part);
+            let rim = round_the_rim(&start, rho, z);
+            blend(&start, kind, &rim, &[size], &[], Corners::Filled).unwrap();
+            let want = boolean(start, within, BooleanOp::Union).unwrap().unwrap();
+            let want = before - volume(&want);
+            let rim = round_the_rim(&part, rho, z);
+            blend(&part, kind, &rim, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            assert_eq!(part.solid_count().unwrap(), 1, "{case}");
+            let got = before - volume(&part);
+            assert!(rel(got, want) < 1e-6, "{case}: took {got} for {want}");
+            if let Some(faces) = faces {
+                let have = part.to_record().unwrap().1.faces.len();
+                assert_eq!(have, faces, "{case}");
+            }
+        };
+
+        // a cone that widens upward
+        for (x, size) in [(-16.7, 1.0), (16.7, 1.0), (-17.4, 1.0), (-16.7, 2.0)] {
+            check(
+                &format!("cone, block at {x}, round {size}"),
+                make_cone([0.0, 0.0, -8.0], 14.0, 20.0, 8.0).unwrap(),
+                [block(x, 0.0), block(x, 2.0 * size)],
+                (20.0, 0.0),
+                Blend::Round,
+                size,
+                None,
+            );
+        }
+        // an upright cylinder with a turned block, right in 0.71.0
+        let (r, corners) = (
+            1.986_880_836_283_634,
+            [
+                (-0.982_416_204, -1.116_299_643),
+                (-1.052_453_418, -1.563_477_747),
+                (-0.605_275_314, -1.633_514_961),
+                (-0.535_238_1, -1.186_336_856),
+            ],
+        );
+        let turned = |low: f64| {
+            let sides: Vec<_> = (0..4)
+                .map(|i| segment(corners[i], corners[(i + 1) % 4]))
+                .collect();
+            let b = swept(&sides, 1.5 + low);
+            b.transform(&solidcore_ops::affine::translation([0.0, 0.0, -low]).unwrap())
+                .unwrap();
+            b
+        };
+        check(
+            "cylinder",
+            make_cylinder([0.0, 0.0, -2.7], r, 2.7).unwrap(),
+            [turned(0.0), turned(0.4)],
+            (r, 0.0),
+            Blend::Round,
+            0.198_688_083_628_363_43,
+            Some(10),
+        );
+        // a ball with a post, right in 0.71.0
+        let (r, flat) = (2.752_567_240_193_600_6, 1.084_319_301_370_230_8);
+        let foot = [1.304_700_745_866_443_7, 1.304_588_367_158_835, flat];
+        check(
+            "ball",
+            ball(r, flat),
+            [0.0, 0.8].map(|low| post(foot, 0.554_382_907_193_456_2, low)),
+            ((r * r - flat * flat).sqrt(), flat),
+            Blend::Round,
+            0.358_295,
+            Some(7),
+        );
+        // chamfers, with a round leg out of the ball under the post
+        for (r, flat, (leg_r, leg_z, leg_at), foot, post_r, size) in [
+            (
+                21.060_487_773_341_6,
+                12.109_743_597_923_05,
+                (4.248_632_920_080_546, 7.736_729_733_842_063, 167.086),
+                [-6.604_300_929_280_774, 13.549_905_434_328_997],
+                1.803_162_290_257_034_8,
+                0.939_280_927_108_430_9,
+            ),
+            (
+                3.555_184_751_706_245,
+                1.226_407_527_710_152_5,
+                (0.876_898_917_481_013_7, 0.319_900_057_145_716_1, 159.252),
+                [-1.393_737_912_319_762_9, 2.316_313_686_719_451],
+                0.502_108_761_986_668_9,
+                0.232_567_187_663_120_23,
+            ),
+        ] {
+            let (sin, cos) = f64::to_radians(leg_at).sin_cos();
+            let leg = make_cylinder([0.0, 0.0, 0.4 * r], leg_r, 1.2 * r).unwrap();
+            // z out along the leg, x up
+            leg.transform(&[
+                [0.0, 0.0, 1.0, 0.0],
+                [sin, -cos, 0.0, 0.0],
+                [cos, sin, 0.0, 0.0],
+                [0.0, 0.0, leg_z, 1.0],
+            ])
+            .unwrap();
+            check(
+                &format!("chamfer {size}"),
+                boolean(ball(r, flat), leg, BooleanOp::Union)
+                    .unwrap()
+                    .unwrap(),
+                [0.0, 2.0 * size].map(|low| post([foot[0], foot[1], flat], post_r, low)),
+                ((r * r - flat * flat).sqrt(), flat),
+                Blend::Chamfer,
+                size,
+                None,
+            );
+        }
+    }
+
     /// The same between two such legs, out of the ball either way along x: each gives back what
     /// it holds.
     #[test]

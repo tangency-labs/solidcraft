@@ -1077,21 +1077,6 @@ pub fn picked_points(
     Ok(points)
 }
 
-/// Whether the edge `e` of the body `b` without the walls lies within the outlines of `columns`
-/// from end to end: the part's material is given back there, so a blend of it would not show.
-///
-/// # Errors
-/// The kernel's errors reading the edge.
-pub fn lies_in_columns(k: &Kernel, b: &Brep, e: EdgeId, columns: &[WallColumn]) -> Result<bool> {
-    for i in 0..=COVER {
-        let p = edge_point(k, b, e, f64::from(i) / f64::from(COVER))?;
-        if !columns.iter().any(|c| c.covers(p, c.tolerance)) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Whether each of `points` ([`picked_points`]) lies on one of the edges `found` of the body `b`
 /// without the walls: elsewhere the picked edge would be left sharp.
 ///
@@ -1116,6 +1101,29 @@ pub fn all_on(
         }
     }
     Ok(true)
+}
+
+/// Whether any of `points` ([`picked_points`]) lies on an edge of `b`: of the body blended, where
+/// the blend left the picked edge sharp.
+///
+/// # Errors
+/// The kernel's errors reading the edges and measuring the points from them.
+pub fn any_on_an_edge(k: &Kernel, b: &Brep, points: &[Point3], tolerance: f64) -> Result<bool> {
+    for &e in b.edge_list() {
+        if edge::curve(b, e)?.is_none() {
+            continue;
+        }
+        let bounds = edge_bounding_box(k, b, e, false)?;
+        for &p in points {
+            if bounds.contains_point(p, tolerance)
+                && crate::query::edge::closest_point(k, b, e, p)?
+                    .is_some_and(|c| c.distance <= tolerance)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
