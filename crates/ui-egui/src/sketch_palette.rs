@@ -199,6 +199,12 @@ fn takes_drawing_line_type(id: &str) -> bool {
                 | "sketch.spun_profile"
                 | "sketch.isoparametric_curve"
                 | "sketch.fit_curves_to_section"
+                // The 3D drawing commands are on no panel of the ribbon.
+                | "sketch.line3d"
+                | "sketch.arc3d"
+                | "sketch.spline3d"
+                | "sketch.spline3d.control_point"
+                | "sketch.blend_curve3d"
         )
 }
 
@@ -1600,6 +1606,11 @@ mod tests {
             "sketch.spun_profile",
             "sketch.isoparametric_curve",
             "sketch.fit_curves_to_section",
+            "sketch.line3d",
+            "sketch.arc3d",
+            "sketch.spline3d",
+            "sketch.spline3d.control_point",
+            "sketch.blend_curve3d",
         ] {
             assert!(takes_drawing_line_type(id), "{id}");
         }
