@@ -464,6 +464,330 @@ fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const NO_TURN: &str = "1 0 0 0 1 0 0 0 1";
+/// Where the x, y and z axes of a part point after a quarter turn about Z.
+const QUARTER: &str = "0 1 0 -1 0 0 0 0 1";
+
+fn cartesian(turn: &str, shift: &str) -> String {
+    format!(
+        "<CartesianTransformation uid=\"t{}\"><RotationMatrix>{turn}</RotationMatrix><TranslationVector>{shift}</TranslationVector></CartesianTransformation>",
+        shift.replace([' ', '.', '-'], "_")
+    )
+}
+
+/// A STEP XML file written by hand: each part by its name, with the file it is in (none: "") and
+/// the parts placed in it, each as (part, occurrence, what is in its `Placement`). `unit` is the
+/// name of the file's unit of length, `more` what else is in it.
+fn step_xml(unit: &str, parts: &[(&str, &str, &[(&str, &str, String)])], more: &str) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <n0:Uos xmlns:n0=\"http://standards.iso.org/iso/ts/10303/-4442/ed-3/tech/xml-schema/domain_model\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\
+         <Header><Name>by hand</Name><OriginatingSystem>a test</OriginatingSystem></Header><DataContainer xsi:type=\"n0:AP242DataContainer\">\n",
+    );
+    let (prefix, name) = unit.split_once(' ').unwrap_or(("", unit));
+    let prefix = if prefix.is_empty() { String::new() } else { format!("<Prefix><ClassString>{prefix}</ClassString></Prefix>") };
+    out += &format!(
+        "<Unit uid=\"unit\"><Name><ClassString>{name}</ClassString></Name>{prefix}<Quantity><ClassString>length</ClassString></Quantity></Unit>\
+         <ExchangeContext uid=\"context\"><DefaultUnit uidRef=\"unit\"/></ExchangeContext>\n"
+    );
+    for (i, (part, file, placed)) in parts.iter().enumerate() {
+        out += &format!(
+            "<Part uid=\"p{i}\"><Id id=\"{part}-01\"/><Name><CharacterString>{part}</CharacterString></Name>\
+             <Versions><PartVersion uid=\"pv{i}\"><Id id=\"1\"/><Views><PartView uid=\"v{i}\" xsi:type=\"n0:AssemblyDefinition\">"
+        );
+        if !file.is_empty() {
+            out += &format!("<DefiningGeometry uidRef=\"m{i}\"/>");
+        }
+        for (_, occurrence, _) in parts.iter().flat_map(|(.., placed)| *placed).filter(|(of, ..)| of == part) {
+            out += &format!("<Occurrence uid=\"o-{occurrence}\" xsi:type=\"n0:SingleOccurrence\"><Id id=\"{occurrence}\"/></Occurrence>");
+        }
+        for (_, occurrence, placement) in *placed {
+            out += &format!(
+                "<ViewOccurrenceRelationship uid=\"u-{occurrence}\" xsi:type=\"n0:NextAssemblyOccurrenceUsage\"><Related uidRef=\"o-{occurrence}\"/>\
+                 <Placement>{placement}</Placement></ViewOccurrenceRelationship>"
+            );
+        }
+        out += "</PartView></Views></PartVersion></Versions></Part>\n";
+        if !file.is_empty() {
+            let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
+            let folder = if folder.is_empty() { String::new() } else { format!("<Source id=\"{folder}\"/>") };
+            out += &format!(
+                "<RepresentationContext uid=\"c{i}\"><Representations><Representation uid=\"m{i}\" xsi:type=\"n0:ExternalGeometricModel\"><ExternalFile uidRef=\"f{i}\"/>\
+                 </Representation></Representations></RepresentationContext>\
+                 <File uid=\"f{i}\" xsi:type=\"n0:DigitalFile\"><Locations><ExternalItem uid=\"e{i}\"><Id id=\"{name}\"/>{folder}</ExternalItem></Locations></File>\n"
+            );
+        }
+    }
+    out + more + "</DataContainer></n0:Uos>\n"
+}
+
+/// A box from the origin, as the STEP file `file` in `dir`.
+fn box_file(dir: &std::path::Path, file: &str, size: [f64; 3]) {
+    let body = box_solid(Vec3::ZERO, Vec3::new(size[0], size[1], size[2])).unwrap();
+    let name = std::path::Path::new(file).file_stem().unwrap().to_string_lossy().to_string();
+    let product = ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.clone(),
+        bodies: vec![ExportBody { name, body: &body, color: None }],
+        children: Vec::new(),
+    };
+    let path = dir.join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, step_export_products(&[product], 0, &StepHeader::default()).unwrap()).unwrap();
+}
+
+fn written(dir: &std::path::Path, name: &str, text: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+/// Boxes in millimetres as [`shown_boxes`] gives them.
+fn boxes(mm: &[[f64; 6]]) -> Vec<[i64; 6]> {
+    let mut out: Vec<[i64; 6]> = mm.iter().map(|b| b.map(|v| (v * 1000.0).round() as i64)).collect();
+    out.sort();
+    out
+}
+
+fn shown_volume(s: &Session) -> f64 {
+    s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum()
+}
+
+fn warnings(reply: &Value) -> Vec<String> {
+    reply["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
+}
+
+/// A plate and a block twice, one block turned a quarter turn about Z. By hand, for a block of
+/// 10 × 20 × 30 moved by (50, 5, 7) after the turn: a point (x, y, z) of it goes to
+/// (50 - y, 5 + x, 7 + z), so the block spans x 30 to 50, y 5 to 15 and z 7 to 37.
+#[test]
+fn a_step_xml_assembly_brings_in_the_step_files_beside_it() {
+    let dir = temp_dir("stpx");
+    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
+    box_file(&dir, "parts/plate.step", [100.0, 60.0, 5.0]);
+    let placed = [
+        ("Plate", "plate.1", cartesian(NO_TURN, "0 0 0")),
+        ("Block", "block.1", cartesian(NO_TURN, "100 0 0")),
+        ("Block", "block.2", cartesian(QUARTER, "50 5 7")),
+    ];
+    let xml = step_xml("milli metre", &[("Cart", "", &placed), ("Plate", "parts/plate.step", &[]), ("Block", "block.stp", &[])], "");
+    let path = written(&dir, "cart.stpx", &xml);
+    let expected = boxes(&[[0.0, 0.0, 0.0, 100.0, 60.0, 5.0], [100.0, 0.0, 0.0, 110.0, 20.0, 30.0], [30.0, 5.0, 7.0, 50.0, 15.0, 37.0]]);
+
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(shown_boxes(&s), expected);
+    // 100 × 60 × 5 and twice 10 × 20 × 30.
+    assert!((shown_volume(&s) - 42_000.0).abs() < 1e-6, "{}", shown_volume(&s));
+    assert_eq!(warnings(&r), Vec::<String>::new());
+    let list = components(&mut s);
+    let id = |n: &str| component(&list, n)["id"].as_u64().unwrap();
+    assert_eq!((list.len(), &r["component"], &r["component_name"]), (4, &json!(id("cart")), &json!("cart")), "{list:?}");
+    for part in ["Plate", "Block"] {
+        assert_eq!(component(&list, part)["parent"], id("cart"));
+        assert_eq!(component(&list, part)["bodies"].as_array().unwrap().len(), 1, "{part}");
+    }
+    let mut names: Vec<&str> = s.doc.occurrences.iter().filter(|o| o.component == id("Block")).map(|o| o.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["block.1", "block.2"]);
+    // One Import feature for each part file, and one rigid group around the three placements.
+    assert_eq!((s.doc.features.len(), r["features_added"].as_array().map(Vec::len)), (2, Some(2)), "{r}");
+    assert_eq!((&r["subcomponents"], &r["rigid_members"], &r["system"]), (&json!(2), &json!(3), &json!("a test")), "{r}");
+    assert!(s.doc.links.is_empty(), "no link is kept to a STEP XML file");
+
+    // The design holds the parts: it opens again without the files.
+    let design = dir.join("cart.sc").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": design}));
+    std::fs::remove_file(dir.join("block.stp")).unwrap();
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": design}));
+    assert_eq!(shown_boxes(&again), expected);
+
+    // The whole import is one step to undo, and one placement to move.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.features.is_empty() && s.doc.components.is_empty() && s.doc.occurrences.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each column of the matrix in turn, a file in inches and a subassembly placed twice. The axes of
+/// the 1 × 2 × 3 inch pin go x to y, y to z, z to x, so it spans 3, 1 and 2 inches; the arm holding
+/// it is moved by 10 inches in x, and once more turned about Z: a point (x, y, z) goes to (-y, x, z).
+#[test]
+fn a_step_xml_subassembly_keeps_turns_and_the_files_unit() {
+    let dir = temp_dir("stpx-nested");
+    const INCH: f64 = 25.4;
+    box_file(&dir, "pin.stp", [INCH, 2.0 * INCH, 3.0 * INCH]);
+    let arm = [("Pin", "pin.1", cartesian("0 1 0 0 0 1 1 0 0", "0 5 0"))];
+    let top = [("Arm", "arm.1", cartesian(NO_TURN, "10 0 0")), ("Arm", "arm.2", cartesian(QUARTER, "0 0 0"))];
+    let xml = step_xml("inch", &[("Pin", "pin.stp", &[]), ("Arm", "", &arm), ("Top", "", &top)], "");
+    let path = written(&dir, "top.stpx", &xml);
+    let mut s = Session::default();
+    let r = run(&mut s, "doc.open", json!({"path": path}));
+    // In the arm: x 0 to 3, y 5 to 6, z 0 to 2 inches.
+    let expected = [[10.0, 5.0, 0.0, 13.0, 6.0, 2.0], [-6.0, 0.0, 0.0, -5.0, 3.0, 2.0]].map(|b: [f64; 6]| b.map(|v| v * INCH));
+    assert_eq!(shown_boxes(&s), boxes(&expected));
+    assert!((shown_volume(&s) - 2.0 * 6.0 * INCH * INCH * INCH).abs() < 1e-6 * shown_volume(&s));
+    assert_eq!((warnings(&r).len(), &r["subcomponents"], &r["import_reused"]), (0, &json!(2), &json!(false)), "{r}");
+    assert_eq!(s.model.state().bodies.len(), 1, "the pin is read once and placed twice");
+    let list = components(&mut s);
+    assert_eq!(component(&list, "Pin")["parent"], component(&list, "Arm")["id"]);
+
+    // `up: y` stands the whole assembly up: y becomes z, z becomes -y.
+    let mut up = Session::default();
+    run(&mut up, "doc.open", json!({"path": path, "up": "y"}));
+    let expected = [[10.0, -2.0, 5.0, 13.0, 0.0, 6.0], [-6.0, -2.0, 0.0, -5.0, 0.0, 3.0]].map(|b: [f64; 6]| b.map(|v| v * INCH));
+    assert_eq!(shown_boxes(&up), boxes(&expected));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A placement by two frames. The part's has its origin at (10, 0, 0), z along the part's x and x
+/// along its y, so its y is the part's z; the assembly's stands at (100, 50, 0), unturned. The point
+/// (x, y, z) of the block goes to (100 + y, 50 + z, x - 10): x 100 to 120, y 50 to 80, z -10 to 0.
+#[test]
+fn a_step_xml_part_placed_by_two_frames_goes_where_they_meet() {
+    let dir = temp_dir("stpx-frames");
+    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
+    let placed = [("Block", "block.1", "<RepresentationRelationship uidRef=\"r\"/>".to_string())];
+    let frames = "<RepresentationContext uid=\"space\"><Representations><Representation uid=\"m\" xsi:type=\"n0:ComposedGeometricModel\">\
+        <RepresentationRelationship uid=\"r\" xsi:type=\"n0:GeometricRepresentationRelationshipWithPlacementTransformation\"><Related uidRef=\"m1\"/>\
+        <Origin uidRef=\"from\"/><Target uidRef=\"to\"/></RepresentationRelationship></Representation></Representations><Items>\
+        <RepresentationItem uid=\"from\" xsi:type=\"n0:AxisPlacement\"><Axis>1 0 0</Axis><Position>10 0 0</Position><RefDirection>0 1 0</RefDirection></RepresentationItem>\
+        <RepresentationItem uid=\"to\" xsi:type=\"n0:AxisPlacement\"><Position>100 50 0</Position></RepresentationItem></Items></RepresentationContext>";
+    let path = written(&dir, "a.stpx", &step_xml("milli metre", &[("Top", "", &placed), ("Block", "block.stp", &[])], frames));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(shown_boxes(&s), boxes(&[[100.0, 50.0, -10.0, 120.0, 80.0, 0.0]]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What can't be read is told by file and part, and the rest comes in.
+#[test]
+fn a_step_xml_part_file_that_is_missing_or_elsewhere_is_told_and_the_rest_opens() {
+    let outer = temp_dir("stpx-missing");
+    let dir = outer.join("job");
+    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
+    // There to be read, were the reader to follow the path.
+    box_file(&outer, "secret.stp", [1.0, 1.0, 1.0]);
+    let absolute = outer.join("secret.stp").to_string_lossy().to_string();
+    let files = [
+        ("Block", "block.stp"),
+        ("Gone", "gone.stp"),
+        ("Up", "../secret.stp"),
+        ("Root", absolute.as_str()),
+        ("Net", "https://example.com/secret.stp"),
+        ("Device", "NUL.stp"),
+        ("Visual", "visual.jt"),
+        ("Nut", "nut.stpx"),
+        ("Junk", "junk.stp"),
+    ];
+    std::fs::write(dir.join("junk.stp"), "no STEP at all").unwrap();
+    let placed: Vec<(&str, &str, String)> = files.iter().map(|(part, _)| (*part, *part, cartesian(NO_TURN, "0 0 0"))).collect();
+    let mut parts: Vec<(&str, &str, &[(&str, &str, String)])> = vec![("Top", "", &placed)];
+    parts.extend(files.iter().map(|(part, file)| (*part, *file, &[][..])));
+    let properties = "<PropertyDefinition uid=\"x1\"/><PropertyDefinition uid=\"x2\"/>";
+    let path = written(&dir, "top.stpx", &step_xml("milli metre", &parts, properties));
+
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(shown_boxes(&s), boxes(&[[0.0, 0.0, 0.0, 10.0, 20.0, 30.0]]), "only the block, and nothing from outside the folder");
+    assert_eq!(components(&mut s).len(), 2 + files.len(), "a part without its file is a component without bodies");
+    let said = warnings(&r);
+    let one = |start: &str| said.iter().find(|w| w.starts_with(start)).unwrap_or_else(|| panic!("no `{start}` in {said:#?}"));
+    assert_eq!(one("1 part file was not found"), "1 part file was not found: `gone.stp` (part `Gone`)");
+    let outside = one("4 part files were not opened because their paths leave the folder of the STEP XML file");
+    for (file, part) in [("../secret.stp", "Up"), (&absolute, "Root"), ("https://example.com/secret.stp", "Net"), ("NUL.stp", "Device")] {
+        assert!(outside.contains(&format!("`{file}` (part `{part}`): ")), "{file} in {outside}");
+    }
+    assert_eq!(
+        one("1 part file is in a format"),
+        "1 part file is in a format that is not read from a STEP XML file yet: `visual.jt` (part `Visual`)"
+    );
+    assert!(one("1 part is described in a STEP XML file of its own").ends_with("`nut.stpx` (part `Nut`)"));
+    assert!(one("1 part file could not be read").contains("`junk.stp` (part `Junk`): "));
+    assert_eq!(one("not read"), "not read from the STEP XML file: 2 PropertyDefinition");
+    assert_eq!(said.len(), 6, "{said:#?}");
+    let _ = std::fs::remove_dir_all(&outer);
+}
+
+/// A link in the folder that leads out of it is as good as `..`.
+#[cfg(unix)]
+#[test]
+fn a_step_xml_part_file_that_links_out_of_the_folder_is_not_opened() {
+    let outer = temp_dir("stpx-link");
+    let dir = outer.join("job");
+    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
+    box_file(&outer, "secret.stp", [1.0, 1.0, 1.0]);
+    std::os::unix::fs::symlink(outer.join("secret.stp"), dir.join("linked.stp")).unwrap();
+    std::os::unix::fs::symlink(dir.join("block.stp"), dir.join("inside.stp")).unwrap();
+    let placed = [("Out", "o", cartesian(NO_TURN, "0 0 0")), ("In", "i", cartesian(NO_TURN, "0 0 0"))];
+    let path =
+        written(&dir, "top.stpx", &step_xml("milli metre", &[("Top", "", &placed), ("Out", "linked.stp", &[]), ("In", "inside.stp", &[])], ""));
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(shown_boxes(&s), boxes(&[[0.0, 0.0, 0.0, 10.0, 20.0, 30.0]]));
+    assert!(warnings(&r)[0].contains("`linked.stp` (part `Out`): a link to a file outside the folder"), "{r}");
+    let _ = std::fs::remove_dir_all(&outer);
+}
+
+/// With no part file there is nothing to show: an error that says so, and the design as it was.
+#[test]
+fn a_step_xml_file_without_its_part_files_is_refused() {
+    let dir = temp_dir("stpx-alone");
+    let placed = [("Block", "b", cartesian(NO_TURN, "0 0 0"))];
+    let path = written(&dir, "top.stpx", &step_xml("milli metre", &[("Top", "", &placed), ("Block", "block.stp", &[])], ""));
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    let before = s.doc.to_json();
+    for command in ["file.insert_step", "doc.open"] {
+        let e = s.execute(command, &json!({"path": path})).unwrap_err().to_string();
+        assert!(e.contains("holds no geometry of its own") && e.contains("1 part file was not found: `block.stp` (part `Block`)"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}");
+    }
+    let named = written(&dir, "none.stpx", &step_xml("milli metre", &[("Top", "", &placed), ("Block", "", &[])], ""));
+    let e = s.execute("doc.open", &json!({"path": named})).unwrap_err().to_string();
+    assert!(e.contains("this one names none"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bytes say what a file is, not its name; and a STEP XML file that is not read says why.
+#[test]
+fn step_xml_is_told_by_its_bytes_and_refused_by_name() {
+    let dir = temp_dir("stpx-bytes");
+    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
+    let expected = boxes(&[[0.0, 0.0, 0.0, 10.0, 20.0, 30.0]]);
+    let xml = step_xml("milli metre", &[("Block", "block.stp", &[])], "");
+    let named_step = written(&dir, "xml.step", &xml);
+    std::fs::copy(dir.join("block.stp"), dir.join("text.stpx")).unwrap();
+    let named_xml = dir.join("text.stpx").to_string_lossy().to_string();
+    for path in [&named_step, &named_xml] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        assert_eq!(shown_boxes(&s), expected, "{path}");
+    }
+
+    let mut s = Session::default();
+    let edition4 = xml.replace("http://standards.iso.org/iso/ts/10303/-4442/ed-3/", "https://standards.iso.org/iso/ts/10303/-4442/ed-5/");
+    for (text, why) in [
+        (edition4.as_str(), "written by AP242 Edition 4"),
+        ("<svg/>", "an XML file but not STEP XML"),
+        ("<iso_10303_28/>", "ISO 10303-28"),
+        (&xml[..xml.len() / 2], "cut off"),
+    ] {
+        let path = written(&dir, "other.stpx", text);
+        let e = s.execute("doc.open", &json!({"path": path})).unwrap_err().to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    let path = written(&dir, "block.stpx", &xml);
+    for (option, value) in [("flatten", json!(true)), ("pmi", json!(true)), ("body_index", json!(0))] {
+        let mut p = json!({"path": path});
+        p[option] = value;
+        let e = s.execute("file.insert_step", &p).unwrap_err().to_string();
+        assert!(e.contains(option), "{option}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #30858: the design contains Asm, Asm uses Mid twice and Mid holds Leaf. Import adds a
 /// component for the file. Exporting that component should skip exactly the new design root.
 #[test]
@@ -3137,328 +3461,4 @@ fn old_design_cut_at_ten_thousand_step_bodies_keeps_cut_warning_on_open_and_resa
     assert_eq!(reopened_again.world_state().unwrap().bodies.len(), 10_000);
     let warn2 = reopened_again.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must survive re-save");
     assert!(warn2.contains("cut at 10000 bodies") && warn2.contains("insert it again"), "{warn2}");
-}
-
-const NO_TURN: &str = "1 0 0 0 1 0 0 0 1";
-/// Where the x, y and z axes of a part point after a quarter turn about Z.
-const QUARTER: &str = "0 1 0 -1 0 0 0 0 1";
-
-fn cartesian(turn: &str, shift: &str) -> String {
-    format!(
-        "<CartesianTransformation uid=\"t{}\"><RotationMatrix>{turn}</RotationMatrix><TranslationVector>{shift}</TranslationVector></CartesianTransformation>",
-        shift.replace([' ', '.', '-'], "_")
-    )
-}
-
-/// A STEP XML file written by hand: each part by its name, with the file it is in (none: "") and
-/// the parts placed in it, each as (part, occurrence, what is in its `Placement`). `unit` is the
-/// name of the file's unit of length, `more` what else is in it.
-fn step_xml(unit: &str, parts: &[(&str, &str, &[(&str, &str, String)])], more: &str) -> String {
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <n0:Uos xmlns:n0=\"http://standards.iso.org/iso/ts/10303/-4442/ed-3/tech/xml-schema/domain_model\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\
-         <Header><Name>by hand</Name><OriginatingSystem>a test</OriginatingSystem></Header><DataContainer xsi:type=\"n0:AP242DataContainer\">\n",
-    );
-    let (prefix, name) = unit.split_once(' ').unwrap_or(("", unit));
-    let prefix = if prefix.is_empty() { String::new() } else { format!("<Prefix><ClassString>{prefix}</ClassString></Prefix>") };
-    out += &format!(
-        "<Unit uid=\"unit\"><Name><ClassString>{name}</ClassString></Name>{prefix}<Quantity><ClassString>length</ClassString></Quantity></Unit>\
-         <ExchangeContext uid=\"context\"><DefaultUnit uidRef=\"unit\"/></ExchangeContext>\n"
-    );
-    for (i, (part, file, placed)) in parts.iter().enumerate() {
-        out += &format!(
-            "<Part uid=\"p{i}\"><Id id=\"{part}-01\"/><Name><CharacterString>{part}</CharacterString></Name>\
-             <Versions><PartVersion uid=\"pv{i}\"><Id id=\"1\"/><Views><PartView uid=\"v{i}\" xsi:type=\"n0:AssemblyDefinition\">"
-        );
-        if !file.is_empty() {
-            out += &format!("<DefiningGeometry uidRef=\"m{i}\"/>");
-        }
-        for (_, occurrence, _) in parts.iter().flat_map(|(.., placed)| *placed).filter(|(of, ..)| of == part) {
-            out += &format!("<Occurrence uid=\"o-{occurrence}\" xsi:type=\"n0:SingleOccurrence\"><Id id=\"{occurrence}\"/></Occurrence>");
-        }
-        for (_, occurrence, placement) in *placed {
-            out += &format!(
-                "<ViewOccurrenceRelationship uid=\"u-{occurrence}\" xsi:type=\"n0:NextAssemblyOccurrenceUsage\"><Related uidRef=\"o-{occurrence}\"/>\
-                 <Placement>{placement}</Placement></ViewOccurrenceRelationship>"
-            );
-        }
-        out += "</PartView></Views></PartVersion></Versions></Part>\n";
-        if !file.is_empty() {
-            let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
-            let folder = if folder.is_empty() { String::new() } else { format!("<Source id=\"{folder}\"/>") };
-            out += &format!(
-                "<RepresentationContext uid=\"c{i}\"><Representations><Representation uid=\"m{i}\" xsi:type=\"n0:ExternalGeometricModel\"><ExternalFile uidRef=\"f{i}\"/>\
-                 </Representation></Representations></RepresentationContext>\
-                 <File uid=\"f{i}\" xsi:type=\"n0:DigitalFile\"><Locations><ExternalItem uid=\"e{i}\"><Id id=\"{name}\"/>{folder}</ExternalItem></Locations></File>\n"
-            );
-        }
-    }
-    out + more + "</DataContainer></n0:Uos>\n"
-}
-
-/// A box from the origin, as the STEP file `file` in `dir`.
-fn box_file(dir: &std::path::Path, file: &str, size: [f64; 3]) {
-    let body = box_solid(Vec3::ZERO, Vec3::new(size[0], size[1], size[2])).unwrap();
-    let name = std::path::Path::new(file).file_stem().unwrap().to_string_lossy().to_string();
-    let product = ExportProduct {
-        part_number: String::new(),
-        revision: String::new(),
-        name: name.clone(),
-        bodies: vec![ExportBody { name, body: &body, color: None }],
-        children: Vec::new(),
-    };
-    let path = dir.join(file);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, step_export_products(&[product], 0, &StepHeader::default()).unwrap()).unwrap();
-}
-
-fn written(dir: &std::path::Path, name: &str, text: &str) -> String {
-    let path = dir.join(name);
-    std::fs::write(&path, text).unwrap();
-    path.to_string_lossy().to_string()
-}
-
-/// Boxes in millimetres as [`shown_boxes`] gives them.
-fn boxes(mm: &[[f64; 6]]) -> Vec<[i64; 6]> {
-    let mut out: Vec<[i64; 6]> = mm.iter().map(|b| b.map(|v| (v * 1000.0).round() as i64)).collect();
-    out.sort();
-    out
-}
-
-fn shown_volume(s: &Session) -> f64 {
-    s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum()
-}
-
-fn warnings(reply: &Value) -> Vec<String> {
-    reply["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
-}
-
-/// A plate and a block twice, one block turned a quarter turn about Z. By hand, for a block of
-/// 10 × 20 × 30 moved by (50, 5, 7) after the turn: a point (x, y, z) of it goes to
-/// (50 - y, 5 + x, 7 + z), so the block spans x 30 to 50, y 5 to 15 and z 7 to 37.
-#[test]
-fn a_step_xml_assembly_brings_in_the_step_files_beside_it() {
-    let dir = temp_dir("stpx");
-    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
-    box_file(&dir, "parts/plate.step", [100.0, 60.0, 5.0]);
-    let placed = [
-        ("Plate", "plate.1", cartesian(NO_TURN, "0 0 0")),
-        ("Block", "block.1", cartesian(NO_TURN, "100 0 0")),
-        ("Block", "block.2", cartesian(QUARTER, "50 5 7")),
-    ];
-    let xml = step_xml("milli metre", &[("Cart", "", &placed), ("Plate", "parts/plate.step", &[]), ("Block", "block.stp", &[])], "");
-    let path = written(&dir, "cart.stpx", &xml);
-    let expected = boxes(&[[0.0, 0.0, 0.0, 100.0, 60.0, 5.0], [100.0, 0.0, 0.0, 110.0, 20.0, 30.0], [30.0, 5.0, 7.0, 50.0, 15.0, 37.0]]);
-
-    let mut s = Session::default();
-    let r = run(&mut s, "file.insert_step", json!({"path": path}));
-    assert_eq!(shown_boxes(&s), expected);
-    // 100 × 60 × 5 and twice 10 × 20 × 30.
-    assert!((shown_volume(&s) - 42_000.0).abs() < 1e-6, "{}", shown_volume(&s));
-    assert_eq!(warnings(&r), Vec::<String>::new());
-    let list = components(&mut s);
-    let id = |n: &str| component(&list, n)["id"].as_u64().unwrap();
-    assert_eq!((list.len(), &r["component"], &r["component_name"]), (4, &json!(id("cart")), &json!("cart")), "{list:?}");
-    for part in ["Plate", "Block"] {
-        assert_eq!(component(&list, part)["parent"], id("cart"));
-        assert_eq!(component(&list, part)["bodies"].as_array().unwrap().len(), 1, "{part}");
-    }
-    let mut names: Vec<&str> = s.doc.occurrences.iter().filter(|o| o.component == id("Block")).map(|o| o.name.as_str()).collect();
-    names.sort_unstable();
-    assert_eq!(names, ["block.1", "block.2"]);
-    // One Import feature for each part file, and one rigid group around the three placements.
-    assert_eq!((s.doc.features.len(), r["features_added"].as_array().map(Vec::len)), (2, Some(2)), "{r}");
-    assert_eq!((&r["subcomponents"], &r["rigid_members"], &r["system"]), (&json!(2), &json!(3), &json!("a test")), "{r}");
-    assert!(s.doc.links.is_empty(), "no link is kept to a STEP XML file");
-
-    // The design holds the parts: it opens again without the files.
-    let design = dir.join("cart.sc").to_string_lossy().to_string();
-    run(&mut s, "file.save_as", json!({"path": design}));
-    std::fs::remove_file(dir.join("block.stp")).unwrap();
-    let mut again = Session::default();
-    run(&mut again, "doc.open", json!({"path": design}));
-    assert_eq!(shown_boxes(&again), expected);
-
-    // The whole import is one step to undo, and one placement to move.
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.doc.features.is_empty() && s.doc.components.is_empty() && s.doc.occurrences.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Each column of the matrix in turn, a file in inches and a subassembly placed twice. The axes of
-/// the 1 × 2 × 3 inch pin go x to y, y to z, z to x, so it spans 3, 1 and 2 inches; the arm holding
-/// it is moved by 10 inches in x, and once more turned about Z: a point (x, y, z) goes to (-y, x, z).
-#[test]
-fn a_step_xml_subassembly_keeps_turns_and_the_files_unit() {
-    let dir = temp_dir("stpx-nested");
-    const INCH: f64 = 25.4;
-    box_file(&dir, "pin.stp", [INCH, 2.0 * INCH, 3.0 * INCH]);
-    let arm = [("Pin", "pin.1", cartesian("0 1 0 0 0 1 1 0 0", "0 5 0"))];
-    let top = [("Arm", "arm.1", cartesian(NO_TURN, "10 0 0")), ("Arm", "arm.2", cartesian(QUARTER, "0 0 0"))];
-    let xml = step_xml("inch", &[("Pin", "pin.stp", &[]), ("Arm", "", &arm), ("Top", "", &top)], "");
-    let path = written(&dir, "top.stpx", &xml);
-    let mut s = Session::default();
-    let r = run(&mut s, "doc.open", json!({"path": path}));
-    // In the arm: x 0 to 3, y 5 to 6, z 0 to 2 inches.
-    let expected = [[10.0, 5.0, 0.0, 13.0, 6.0, 2.0], [-6.0, 0.0, 0.0, -5.0, 3.0, 2.0]].map(|b: [f64; 6]| b.map(|v| v * INCH));
-    assert_eq!(shown_boxes(&s), boxes(&expected));
-    assert!((shown_volume(&s) - 2.0 * 6.0 * INCH * INCH * INCH).abs() < 1e-6 * shown_volume(&s));
-    assert_eq!((warnings(&r).len(), &r["subcomponents"], &r["import_reused"]), (0, &json!(2), &json!(false)), "{r}");
-    assert_eq!(s.model.state().bodies.len(), 1, "the pin is read once and placed twice");
-    let list = components(&mut s);
-    assert_eq!(component(&list, "Pin")["parent"], component(&list, "Arm")["id"]);
-
-    // `up: y` stands the whole assembly up: y becomes z, z becomes -y.
-    let mut up = Session::default();
-    run(&mut up, "doc.open", json!({"path": path, "up": "y"}));
-    let expected = [[10.0, -2.0, 5.0, 13.0, 0.0, 6.0], [-6.0, -2.0, 0.0, -5.0, 0.0, 3.0]].map(|b: [f64; 6]| b.map(|v| v * INCH));
-    assert_eq!(shown_boxes(&up), boxes(&expected));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A placement by two frames. The part's has its origin at (10, 0, 0), z along the part's x and x
-/// along its y, so its y is the part's z; the assembly's stands at (100, 50, 0), unturned. The point
-/// (x, y, z) of the block goes to (100 + y, 50 + z, x - 10): x 100 to 120, y 50 to 80, z -10 to 0.
-#[test]
-fn a_step_xml_part_placed_by_two_frames_goes_where_they_meet() {
-    let dir = temp_dir("stpx-frames");
-    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
-    let placed = [("Block", "block.1", "<RepresentationRelationship uidRef=\"r\"/>".to_string())];
-    let frames = "<RepresentationContext uid=\"space\"><Representations><Representation uid=\"m\" xsi:type=\"n0:ComposedGeometricModel\">\
-        <RepresentationRelationship uid=\"r\" xsi:type=\"n0:GeometricRepresentationRelationshipWithPlacementTransformation\"><Related uidRef=\"m1\"/>\
-        <Origin uidRef=\"from\"/><Target uidRef=\"to\"/></RepresentationRelationship></Representation></Representations><Items>\
-        <RepresentationItem uid=\"from\" xsi:type=\"n0:AxisPlacement\"><Axis>1 0 0</Axis><Position>10 0 0</Position><RefDirection>0 1 0</RefDirection></RepresentationItem>\
-        <RepresentationItem uid=\"to\" xsi:type=\"n0:AxisPlacement\"><Position>100 50 0</Position></RepresentationItem></Items></RepresentationContext>";
-    let path = written(&dir, "a.stpx", &step_xml("milli metre", &[("Top", "", &placed), ("Block", "block.stp", &[])], frames));
-    let mut s = Session::default();
-    run(&mut s, "file.insert_step", json!({"path": path}));
-    assert_eq!(shown_boxes(&s), boxes(&[[100.0, 50.0, -10.0, 120.0, 80.0, 0.0]]));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// What can't be read is told by file and part, and the rest comes in.
-#[test]
-fn a_step_xml_part_file_that_is_missing_or_elsewhere_is_told_and_the_rest_opens() {
-    let outer = temp_dir("stpx-missing");
-    let dir = outer.join("job");
-    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
-    // There to be read, were the reader to follow the path.
-    box_file(&outer, "secret.stp", [1.0, 1.0, 1.0]);
-    let absolute = outer.join("secret.stp").to_string_lossy().to_string();
-    let files = [
-        ("Block", "block.stp"),
-        ("Gone", "gone.stp"),
-        ("Up", "../secret.stp"),
-        ("Root", absolute.as_str()),
-        ("Net", "https://example.com/secret.stp"),
-        ("Device", "NUL.stp"),
-        ("Visual", "visual.jt"),
-        ("Nut", "nut.stpx"),
-        ("Junk", "junk.stp"),
-    ];
-    std::fs::write(dir.join("junk.stp"), "no STEP at all").unwrap();
-    let placed: Vec<(&str, &str, String)> = files.iter().map(|(part, _)| (*part, *part, cartesian(NO_TURN, "0 0 0"))).collect();
-    let mut parts: Vec<(&str, &str, &[(&str, &str, String)])> = vec![("Top", "", &placed)];
-    parts.extend(files.iter().map(|(part, file)| (*part, *file, &[][..])));
-    let properties = "<PropertyDefinition uid=\"x1\"/><PropertyDefinition uid=\"x2\"/>";
-    let path = written(&dir, "top.stpx", &step_xml("milli metre", &parts, properties));
-
-    let mut s = Session::default();
-    let r = run(&mut s, "file.insert_step", json!({"path": path}));
-    assert_eq!(shown_boxes(&s), boxes(&[[0.0, 0.0, 0.0, 10.0, 20.0, 30.0]]), "only the block, and nothing from outside the folder");
-    assert_eq!(components(&mut s).len(), 2 + files.len(), "a part without its file is a component without bodies");
-    let said = warnings(&r);
-    let one = |start: &str| said.iter().find(|w| w.starts_with(start)).unwrap_or_else(|| panic!("no `{start}` in {said:#?}"));
-    assert_eq!(one("1 part file was not found"), "1 part file was not found: `gone.stp` (part `Gone`)");
-    let outside = one("4 part files were not opened because their paths leave the folder of the STEP XML file");
-    for (file, part) in [("../secret.stp", "Up"), (&absolute, "Root"), ("https://example.com/secret.stp", "Net"), ("NUL.stp", "Device")] {
-        assert!(outside.contains(&format!("`{file}` (part `{part}`): ")), "{file} in {outside}");
-    }
-    assert_eq!(
-        one("1 part file is in a format"),
-        "1 part file is in a format that is not read from a STEP XML file yet: `visual.jt` (part `Visual`)"
-    );
-    assert!(one("1 part is described in a STEP XML file of its own").ends_with("`nut.stpx` (part `Nut`)"));
-    assert!(one("1 part file could not be read").contains("`junk.stp` (part `Junk`): "));
-    assert_eq!(one("not read"), "not read from the STEP XML file: 2 PropertyDefinition");
-    assert_eq!(said.len(), 6, "{said:#?}");
-    let _ = std::fs::remove_dir_all(&outer);
-}
-
-/// A link in the folder that leads out of it is as good as `..`.
-#[cfg(unix)]
-#[test]
-fn a_step_xml_part_file_that_links_out_of_the_folder_is_not_opened() {
-    let outer = temp_dir("stpx-link");
-    let dir = outer.join("job");
-    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
-    box_file(&outer, "secret.stp", [1.0, 1.0, 1.0]);
-    std::os::unix::fs::symlink(outer.join("secret.stp"), dir.join("linked.stp")).unwrap();
-    std::os::unix::fs::symlink(dir.join("block.stp"), dir.join("inside.stp")).unwrap();
-    let placed = [("Out", "o", cartesian(NO_TURN, "0 0 0")), ("In", "i", cartesian(NO_TURN, "0 0 0"))];
-    let path =
-        written(&dir, "top.stpx", &step_xml("milli metre", &[("Top", "", &placed), ("Out", "linked.stp", &[]), ("In", "inside.stp", &[])], ""));
-    let mut s = Session::default();
-    let r = run(&mut s, "file.insert_step", json!({"path": path}));
-    assert_eq!(shown_boxes(&s), boxes(&[[0.0, 0.0, 0.0, 10.0, 20.0, 30.0]]));
-    assert!(warnings(&r)[0].contains("`linked.stp` (part `Out`): a link to a file outside the folder"), "{r}");
-    let _ = std::fs::remove_dir_all(&outer);
-}
-
-/// With no part file there is nothing to show: an error that says so, and the design as it was.
-#[test]
-fn a_step_xml_file_without_its_part_files_is_refused() {
-    let dir = temp_dir("stpx-alone");
-    let placed = [("Block", "b", cartesian(NO_TURN, "0 0 0"))];
-    let path = written(&dir, "top.stpx", &step_xml("milli metre", &[("Top", "", &placed), ("Block", "block.stp", &[])], ""));
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
-    let before = s.doc.to_json();
-    for command in ["file.insert_step", "doc.open"] {
-        let e = s.execute(command, &json!({"path": path})).unwrap_err().to_string();
-        assert!(e.contains("holds no geometry of its own") && e.contains("1 part file was not found: `block.stp` (part `Block`)"), "{command}: {e}");
-        assert_eq!(s.doc.to_json(), before, "{command}");
-    }
-    let named = written(&dir, "none.stpx", &step_xml("milli metre", &[("Top", "", &placed), ("Block", "", &[])], ""));
-    let e = s.execute("doc.open", &json!({"path": named})).unwrap_err().to_string();
-    assert!(e.contains("this one names none"), "{e}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The bytes say what a file is, not its name; and a STEP XML file that is not read says why.
-#[test]
-fn step_xml_is_told_by_its_bytes_and_refused_by_name() {
-    let dir = temp_dir("stpx-bytes");
-    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
-    let expected = boxes(&[[0.0, 0.0, 0.0, 10.0, 20.0, 30.0]]);
-    let xml = step_xml("milli metre", &[("Block", "block.stp", &[])], "");
-    let named_step = written(&dir, "xml.step", &xml);
-    std::fs::copy(dir.join("block.stp"), dir.join("text.stpx")).unwrap();
-    let named_xml = dir.join("text.stpx").to_string_lossy().to_string();
-    for path in [&named_step, &named_xml] {
-        let mut s = Session::default();
-        run(&mut s, "file.insert_step", json!({"path": path}));
-        assert_eq!(shown_boxes(&s), expected, "{path}");
-    }
-
-    let mut s = Session::default();
-    let edition4 = xml.replace("http://standards.iso.org/iso/ts/10303/-4442/ed-3/", "https://standards.iso.org/iso/ts/10303/-4442/ed-5/");
-    for (text, why) in [
-        (edition4.as_str(), "written by AP242 Edition 4"),
-        ("<svg/>", "an XML file but not STEP XML"),
-        ("<iso_10303_28/>", "ISO 10303-28"),
-        (&xml[..xml.len() / 2], "cut off"),
-    ] {
-        let path = written(&dir, "other.stpx", text);
-        let e = s.execute("doc.open", &json!({"path": path})).unwrap_err().to_string();
-        assert!(e.contains(why), "{why}: {e}");
-    }
-    let path = written(&dir, "block.stpx", &xml);
-    for (option, value) in [("flatten", json!(true)), ("pmi", json!(true)), ("body_index", json!(0))] {
-        let mut p = json!({"path": path});
-        p[option] = value;
-        let e = s.execute("file.insert_step", &p).unwrap_err().to_string();
-        assert!(e.contains(option), "{option}: {e}");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }

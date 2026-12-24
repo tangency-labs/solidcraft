@@ -461,14 +461,14 @@ pub fn is_step_path(path: &str) -> bool {
     formats::target_of(path) == Some(formats::ImportTarget::Brep)
 }
 
-/// Is this a STEP XML path (`.stpx`, any case): an assembly whose parts are STEP files of their own?
-pub fn is_step_xml_path(path: &str) -> bool {
-    formats::import_for_path(path).is_some_and(|f| f.id == "step-xml")
-}
-
 /// Is this an IGES file name (`.igs` / `.iges`, any case)?
 pub fn is_iges_path(path: &str) -> bool {
     std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("igs") || e.eq_ignore_ascii_case("iges"))
+}
+
+/// Is this a STEP XML path (`.stpx`, any case): an assembly whose parts are STEP files of their own?
+pub fn is_step_xml_path(path: &str) -> bool {
+    formats::import_for_path(path).is_some_and(|f| f.id == "step-xml")
 }
 
 /// What the bodies of an imported STEP file are named after. Files from different CAD systems
