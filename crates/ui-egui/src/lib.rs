@@ -33,6 +33,7 @@ pub mod bench_support;
 pub use solidcraft_ui_kit::blur;
 pub mod bom_panel;
 mod boundary_curves;
+mod break_links;
 pub mod broken_view_preview;
 pub mod browser;
 pub mod browser_canvas;
@@ -1243,6 +1244,8 @@ pub struct SolveApp {
     /// Dimension values whose change computes off the window thread, their boxes waiting for the
     /// outcome ([`dim_view::Waiting`], #29138).
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
+    /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
+    pub(crate) breaking_links: Vec<break_links::BreakLinks>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
     /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
     pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
@@ -1787,6 +1790,7 @@ impl SolveApp {
             deferred: None,
             deferred_queue: Vec::new(),
             dim_waiting: Vec::new(),
+            breaking_links: Vec::new(),
             rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
@@ -3553,23 +3557,7 @@ impl SolveApp {
             self.set_status(tr!(self, "ui.break_link_select_first"), false);
             return;
         }
-        let mut broken: Vec<String> = Vec::new();
-        // A link broken with warnings leaves them on the status line, not the plain done (#34020).
-        let mut warned = false;
-        for component in components {
-            let name = self.session.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
-            match self.run("component.break_link", json!({ "component": component })) {
-                Ok(v) => warned |= v.get("warnings").and_then(Value::as_array).is_some_and(|w| !w.is_empty()),
-                Err(why) => {
-                    self.set_status(why, true);
-                    return;
-                }
-            }
-            broken.push(name);
-        }
-        if !warned {
-            self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
-        }
+        break_links::start(self, components, false);
     }
 
     /// Ground (or, when every one is already grounded, unground) the selected placements, the

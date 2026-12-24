@@ -351,7 +351,8 @@ pub struct ConeDraft {
     pub r0: f64,
     /// The slope of the radius along the pull.
     pub slope: f64,
-    turned: f64,
+    /// The slope of the radius along the pull after the draft.
+    pub turned: f64,
     sense: f64,
     /// Which way the drafted face leans: away from the axis (+1) or towards it (-1).
     pub lean: f64,

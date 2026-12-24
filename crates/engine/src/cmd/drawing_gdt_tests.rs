@@ -938,7 +938,7 @@ fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_i
     );
     let dims = run(&mut s, "annotation.list", json!({"kind": "dimension"}));
     let dim = &dims["items"][0];
-    assert_eq!((dim["text"].as_str(), dim["status"].as_str()), (Some("Ø12 ±0.05"), Some("ok")), "{dims}");
+    assert_eq!((dim["text"].as_str(), dim["status"].as_str()), (Some("⌀12 ±0.05"), Some("ok")), "{dims}");
     assert_eq!(dim["references"][0]["kind"], "edge", "{dims}");
     let constraint = dim["id"].as_str().unwrap().to_owned();
     let frame = run(
@@ -1635,6 +1635,6 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
         );
         run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["text"].as_str().map(str::to_string)
     };
-    assert_eq!(text("mm").as_deref(), Some("Ø12 ±0.05"));
-    assert_eq!(text("in").as_deref(), Some("Ø0.4724 ±0.05"));
+    assert_eq!(text("mm").as_deref(), Some("⌀12 ±0.05"));
+    assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }

@@ -10237,6 +10237,80 @@ fn an_outward_return_keeps_the_rules_gap_from_the_wall_beside() {
     assert_eq!(classes, ["outside", "outside", "outside", "inside"], "{got}");
 }
 
+/// A flange on top of a wall at a Corner Join keeps the join's gap from the wall beside, not the
+/// rule's (#34234). 100 x 80 base, default rule (2.5 mm sheet), walls 30 high turned in on y = 0
+/// and x = 100, the join between them, then a 15 high flange on a wall's top edge. The wall on
+/// x = 100 has its inner face at x = 97.5. By hand, each flange's bend along its 100 or 80 long
+/// edge:
+/// - lapped, on the covered wall (y = 0): it ends with that wall, the gap g off x = 97.5, at
+///   97.5 − g; it used to end at 95.732 whatever g;
+/// - mitred (butt): its wall keeps g/2 off the mitre, √2·g/2 off that face: 97.5 − g/√2;
+/// - lapped, on the covering wall (x = 100): turned in, over the covered wall, the gap off its
+///   inner face (y = 2.5), 77.5 − g; turned out, away from it, no gap: 77.5.
+#[test]
+fn a_flange_on_a_wall_at_a_corner_join_keeps_the_joins_gap() {
+    let build = |kind: &str, gap: f64, edge: [f64; 3], flip: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Sketch1"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2], [100, 40, 2]], "height": 30, "position": "inside"}));
+        run(
+            &mut s,
+            "sheet.corner_join",
+            json!({
+                "covering": "F3:bend.inner:F2:side:l2|F3:top:F2:side:l2",
+                "covered": "F3:bend.inner:F2:side:l1|F3:top:F2:side:l1",
+                "kind": kind,
+                "gap": gap.to_string(),
+            }),
+        );
+        run(&mut s, "sheet.flange", json!({"edges": [edge], "height": 15, "position": "inside", "flip": flip}));
+        assert!(no_errors_or_warnings(&s), "{kind} {gap} {edge:?} {flip}: {:?}", s.model.results);
+        let lengths = bend_lengths(&mut s);
+        assert_eq!(lengths.len(), 3, "{lengths:?}");
+        lengths[2]
+    };
+    let (covered, covering) = ([50.0, 0.0, 30.0], [100.0, 40.0, 30.0]);
+    for gap in [0.5, 3.0, 5.0] {
+        for (kind, edge, flip, want) in [
+            ("full_overlap", covered, false, 97.5 - gap),
+            ("butt", covered, false, 97.5 - gap * FRAC_1_SQRT_2),
+            ("full_overlap", covering, true, 77.5 - gap),
+            ("full_overlap", covering, false, 77.5),
+        ] {
+            let got = build(kind, gap, edge, flip);
+            assert!((got - want).abs() < 1e-6, "{kind} gap {gap} on {edge:?} flip {flip}: {got} vs {want}");
+        }
+    }
+}
+
+/// `sheet-stacked-flange-corner-join-0.66.0.sc`, saved by 0.66.0: the design of
+/// [`a_flange_on_a_wall_at_a_corner_join_keeps_the_joins_gap`], a full-overlap Corner Join of
+/// gap 3 and the flange on top of the covered wall, which 0.66.0 ended at 95.732. Opened as saved
+/// and with its results at this build's numbers (where only the salt rebuilds it; without it that
+/// copy kept 95.732 and said nothing), it shows the saved flange, and the rebuild once opened has
+/// its bend at 97.5 - 3, the join's gap, and says the body came out differently.
+#[test]
+fn a_flange_on_a_corner_join_saved_by_0_66_0_rebuilds_with_the_joins_gap() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-stacked-flange-corner-join-0.66.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let opened = bend_lengths(&mut s);
+        assert!(opened.len() == 3 && (opened[2] - 95.732_233).abs() < 1e-6, "{file:?}: as saved {opened:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Body1 came out differently"), "{file:?}: {said:?}");
+        run(&mut s, "timeline.use_rebuilt", json!({}));
+        let lengths = bend_lengths(&mut s);
+        assert!(no_errors_or_warnings(&s), "{file:?}: {:?}", s.model.results);
+        assert_eq!(lengths.len(), 3, "{file:?}: {lengths:?}");
+        assert!((lengths[2] - 94.5).abs() < 1e-6, "{file:?}: {lengths:?}");
+    }
+}
+
 /// An equilateral triangle tray, 120 on a side, made as [`tray_with_returns`] makes its tray (2 mm
 /// aluminium, R 1, K 0.5, gap 0.5, walls 20 high at 90° on its three edges in one feature) and,
 /// when `with_return`, a level return 12 high on the wall on y = 0 alone, picked on that wall's
@@ -16748,6 +16822,125 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{file:?} rebuilt as 1 shell");
         assert_eq!(loose_class(&mut s), "outside", "{file:?} rebuilt loose prism removed");
         assert!((rebuilt - (saved - loose_prism)).abs() < 0.01, "{file:?} rebuilt volume {rebuilt} vs expected {}", saved - loose_prism);
+    }
+}
+
+/// A box whose front wall laps a tab onto the inside of the right wall (the default rule, 2.5 mm
+/// steel), the tab's outer face `gap` off that wall's inner face at x = 102.5.
+fn lapped_box(gap: f64) -> Session {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 80.0);
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 2.5]], "height": 40, "position": "outside"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[100, 40, 2.5], [0, 40, 2.5]], "height": 40, "position": "outside", "start_setback": 2.5, "end_setback": 2.5}),
+    );
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[100, -2.5, 20]], "height": 15, "position": "inside", "offset": 2.5 - gap, "end_setback": 2.5}),
+    );
+    s
+}
+
+/// A tab whose face lies on a wall is joined to it: points in both read inside, a hole through the
+/// lap removes a cylinder of 3.3 mm across through both sheets and the gap, pi x 1.65^2 x (5 + gap)
+/// (42.765 mm3 at none), and a hole in that wall away from the lap removes one sheet of it,
+/// pi x 1.65^2 x 2.5 = 21.382 mm3. A tab 0.01 mm off the wall does as before.
+#[test]
+fn a_tab_lying_on_a_wall_is_joined_to_it() {
+    let bore = |depth: f64| PI * 1.65 * 1.65 * depth;
+    for gap in [0.0, 1e-6, 0.01] {
+        let mut s = lapped_box(gap);
+        let points = json!([[101.25 - gap, 6, 20], [101.25 - gap, 1, 20], [103.75, 6, 20]]);
+        let classes = |s: &mut Session| {
+            let read = run(s, "inspect.classify_points", json!({"body": "Body1", "points": points}));
+            read["results"].as_array().into_iter().flatten().map(|r| r["class"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(classes(&mut s), ["inside"; 3], "gap {gap}");
+        let whole = exact_volume(&s);
+        run(&mut s, "solid.hole", json!({"position": [105, 40, 20], "diameter": 3.3, "depth": 2.5}));
+        let far = whole - exact_volume(&s);
+        assert!((far - bore(2.5)).abs() < 1e-2, "gap {gap}: the far hole removed {far}");
+        assert_eq!(classes(&mut s), ["inside"; 3], "gap {gap}");
+        let before = exact_volume(&s);
+        run(&mut s, "solid.hole", json!({"position": [105, 6, 20], "diameter": 3.3, "depth": 5.0 + gap}));
+        let lap = before - exact_volume(&s);
+        assert!((lap - bore(5.0)).abs() < 1e-2, "gap {gap}: the lap hole removed {lap}");
+    }
+}
+
+/// A hem closed to a few millionths of a millimetre builds, though its leg lies on the plate and the
+/// two can't be joined there. The plate is 80 deep and 1.5 thick; the bend is half a ring from
+/// r = gap / 2 to r + 1.5; and the leg is what is left of the hem's 20: 15128.43 mm3 over its 100.
+/// The last one is 4 thick and 140 wide with a leg of 8, 50558.584 mm3: there the two are joined, but
+/// to a body whose volume can't be measured.
+#[test]
+fn a_hem_closed_almost_flat_builds() {
+    for (gap, t, bend, width, length, edge) in [
+        (1e-6, 1.5, 1.5, 100.0, 20.0, [50.0, 0.0, 1.5]),
+        (5e-6, 1.5, 1.5, 100.0, 20.0, [50.0, 0.0, 1.5]),
+        (1e-6, 4.0, 6.0, 140.0, 8.0, [70.0, 80.0, 0.0]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": t, "bend_radius": bend, "k_factor": 0.44, "active": true}));
+        base(&mut s, width, 80.0);
+        run(&mut s, "sheet.hem", json!({"edges": [edge], "length": length, "gap": gap}));
+        let r = gap / 2.0;
+        let want = width * (80.0 * t + PI / 2.0 * t * (t + 2.0 * r) + (length - r - t) * t);
+        let got = exact_volume(&s);
+        assert!((got - want).abs() < 1e-3, "gap {gap}, {t} thick: {got} vs {want}");
+    }
+}
+
+/// SolidCraft 0.69.0 saved `sheet-tab-on-a-wall-0.69.0.sc` from the box above with no gap and the
+/// hole away from the lap, which there also took the 7.5 x 32.5 x 2.5 mm of wall behind the tab
+/// (45990.335931458656 mm3). Opened, it is shown as saved, the rebuild says the body came out
+/// differently, and Undo shows it with the hole's one sheet of wall gone and no more.
+#[test]
+fn a_tab_lying_on_a_wall_saved_by_0_69_0_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tab-on-a-wall.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-tab-on-a-wall-0.69.0.sc")).unwrap();
+    let saved = 45990.335931458656;
+    let want = exact_volume(&lapped_box(0.0)) - PI * 1.65 * 1.65 * 2.5;
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut s) - saved).abs() < 0.01, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - want).abs() < 0.01, "rebuilt: {} vs {want}", volume(&mut s));
+}
+
+/// SolidCraft 0.70.0 saved both designs from the box above with no gap: one with a 10 mm flange on
+/// the top of the lapped wall, one with such a flange on the opposite wall too. Built again, each
+/// flange is still on its own wall: it reaches 7.5 mm out from it (x = 105 and x = -5), and adds its
+/// 75 mm bend, pi/2 x 2.5 x 3.75 x 75 mm3 (its leg is as long as the wall is cut back for it). The
+/// joined wall's top had lost its number, and its flange went to the opposite wall.
+#[test]
+fn a_flange_on_a_lapped_wall_saved_by_0_70_0_stays_on_that_wall() {
+    let bend = PI / 2.0 * 2.5 * 3.75 * 75.0;
+    let boxed = exact_volume(&lapped_box(0.0));
+    let one: &[u8] = include_bytes!("../tests/fixtures/sheet-lap-flange-one-0.70.0.sc");
+    let both: &[u8] = include_bytes!("../tests/fixtures/sheet-lap-flange-both-0.70.0.sc");
+    for (name, file, x, flanges) in [("one", one, [-5.0, 112.5], 1.0), ("both", both, [-12.5, 112.5], 2.0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lap.sc");
+        std::fs::write(&path, file).unwrap();
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        let mut rebuilt = Session::new((*opened.doc).clone());
+        for (how, s) in [("as saved", &mut opened), ("built again", &mut rebuilt)] {
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name} {how}: {:?}", s.model.results);
+            let read = run(s, "inspect.measure", json!({}));
+            let end = |side: &str| read["bodies"][0]["bbox"][side][0].as_f64().unwrap();
+            assert!((end("min") - x[0]).abs() < 1e-6 && (end("max") - x[1]).abs() < 1e-6, "{name} {how}: x from {} to {}", end("min"), end("max"));
+            let added = volume(s) - boxed;
+            assert!((added - flanges * bend).abs() < 0.01, "{name} {how}: the flanges add {added}");
+        }
     }
 }
 
