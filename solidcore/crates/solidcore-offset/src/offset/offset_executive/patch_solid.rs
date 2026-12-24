@@ -174,6 +174,7 @@ mod tests {
     use crate::surface::surface::Surface;
     use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
     use crate::topology::brep_cache::{arena_identity, CacheObject};
+    use crate::topology::topology_traverser::Marks;
 
     #[test]
     fn tagged_corners_survive_on_both_sides() -> Result<()> {
@@ -206,7 +207,7 @@ mod tests {
             &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
             &mut FaceBuildEnv {
                 env: &mut state.env(None),
-                marks: &mut Default::default(),
+                marks: &mut Marks::default(),
                 this_face: &|f| arena_identity(CacheObject::Face(f)),
             },
         )?;
