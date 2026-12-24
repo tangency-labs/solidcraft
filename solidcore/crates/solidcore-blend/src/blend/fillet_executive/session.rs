@@ -1926,7 +1926,7 @@ impl SplitCorners for SessionSplitCorners<'_> {
 /// A chamfer of one offset, and a wedge at which the setbacks have no offsets, are left as they are.
 ///
 /// # Errors
-/// Those of the topology queries, and of the offsets.
+/// Those of the topology queries, a cancellation, and those of the offsets.
 fn set_stations_at_corner(
     k: &Kernel,
     target: &mut Brep,
@@ -1958,8 +1958,10 @@ fn set_stations_at_corner(
         } else {
             ivl.max()
         };
-        let Ok(wedge) = two_offsets::wedge_at(k, target, edgeuse, other, t) else {
-            continue;
+        let wedge = match two_offsets::wedge_at(k, target, edgeuse, other, t) {
+            Ok(wedge) => wedge,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
         };
         let p = -crate::math::det::cos(wedge);
         let Ok(([r0, r1], _)) =
