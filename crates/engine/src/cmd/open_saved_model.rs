@@ -35,6 +35,7 @@
 //! a joint origin, a colour, the print face or a configured face names is not the same there.
 
 use cad_geom::det::DetMath;
+use cad_geom::facing::normals_agree;
 use cad_geom::narrow_bump::{Along, FlatSide};
 use solidcraft_doc::config::Column;
 use solidcraft_doc::display_quality::DisplayQuality;
@@ -180,7 +181,7 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
             points.first().is_none_or(|p| {
                 let p = solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
                 let normal = |q: &solidcraft_kernel::query::Query, f: usize| q.face_uv(f, p, reach).and_then(|uv| q.face_normal(f, uv));
-                normal(&fine_query, i).zip(normal(&rims.query, m)).is_none_or(|(a, b)| a.x * b.x + a.y * b.y + a.z * b.z >= 0.99)
+                normal(&fine_query, i).zip(normal(&rims.query, m)).is_none_or(|(a, b)| normals_agree(a, b, 0.99))
             })
         };
         let holds_all = |m: &usize| points.iter().zip(&known).all(|(p, on)| on.contains(m) || holds(*m, p)) && faces_as(*m);
