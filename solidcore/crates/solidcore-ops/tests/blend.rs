@@ -792,6 +792,206 @@ fn a_judge_of_the_size_named_leaves_the_refusal_as_it_was() {
     }
 }
 
+/// A block `size` with its corner at `at`, turned by `turn` radians about `axis` through that
+/// corner: its four upright edges are rounded at `upright`, then its top face's whole rim at
+/// `rim`. With `pocket` the same shape is sunk upside down in a block wider by 1.25 `upright`
+/// all round, so the uprights and the floor's rim are rounded. The body is written to its record
+/// and read back before each step, as a saved design is.
+struct RoundedBlock {
+    at: [f64; 3],
+    size: [f64; 3],
+    axis: [f64; 3],
+    turn: f64,
+    upright: f64,
+    rim: f64,
+    pocket: bool,
+}
+
+/// [`RoundedBlock`] built: refused, or checked in full against its face count and closed-form
+/// volume.
+///
+/// With `w = 1 - pi/4`, each upright round takes `w R^2 h` and each straight length of the rim's
+/// round `w r^2`. A quarter turn of the rim round about its corner's axis takes `(pi/2) m`, `m`
+/// the first moment about that axis of the section between the round and the two faces it
+/// touches: a square of side `r` from `d = R - r` out, less its quarter disc, so
+/// `m = r^2 (d + r/2) - (pi r^2 d / 4 + r^3 / 3)`.
+fn round_block(block: &RoundedBlock) -> Result<(), Error> {
+    let &RoundedBlock {
+        at,
+        size: [a, b, h],
+        axis,
+        turn,
+        upright,
+        rim,
+        pocket,
+    } = block;
+    let length = axis.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let [x, y, z] = axis.map(|c| c / length);
+    let (sin, cos) = (det::sin(turn), det::cos(turn));
+    let t = 1.0 - cos;
+    // Rodrigues' rotation, by rows
+    let m = [
+        [cos + x * x * t, x * y * t - z * sin, x * z * t + y * sin],
+        [y * x * t + z * sin, cos + y * y * t, y * z * t - x * sin],
+        [z * x * t - y * sin, z * y * t + x * sin, cos + z * z * t],
+    ];
+    let place = |p: [f64; 3]| -> [f64; 3] {
+        std::array::from_fn(|i| at[i] + m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2])
+    };
+    let reopened = |body: &Body| {
+        Body::from_record(&body.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let edges = |body: &Body, points: &[[f64; 2]], z: f64| {
+        let points: Vec<_> = points.iter().map(|&[x, y]| place([x, y, z])).collect();
+        solidcore_ops::pick::edges(body, &points, 1e-3 * upright)
+            .unwrap()
+            .unwrap()
+    };
+
+    let margin = if pocket { 1.25 * upright } else { 0.0 };
+    let body = if pocket {
+        let outer = make_box(
+            [-margin; 3],
+            [a + 2.0 * margin, b + 2.0 * margin, h + margin],
+        )
+        .unwrap();
+        let tool = make_box([0.0; 3], [a, b, h + margin]).unwrap();
+        solidcore_ops::boolean::boolean(outer, tool, solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    } else {
+        make_box([0.0; 3], [a, b, h]).unwrap()
+    };
+    // a point times this matrix: its translation is the last row
+    let mut map = [[0.0; 4]; 4];
+    for (i, row) in m.iter().enumerate() {
+        for (j, &value) in row.iter().enumerate() {
+            map[j][i] = value;
+        }
+        map[3][i] = at[i];
+    }
+    map[3][3] = 1.0;
+    body.transform(&map).unwrap();
+
+    let body = reopened(&body);
+    let uprights = edges(&body, &[[0.0, 0.0], [a, 0.0], [0.0, b], [a, b]], h / 2.0);
+    blend(
+        &body,
+        Blend::Round,
+        &uprights,
+        &[upright; 4],
+        &[],
+        Corners::Filled,
+    )?;
+
+    let body = reopened(&body);
+    // the middle of an upright round's quarter circle, from either wall
+    let g = upright * (1.0 - 0.5_f64.sqrt());
+    let around = [
+        [a / 2.0, 0.0],
+        [a / 2.0, b],
+        [0.0, b / 2.0],
+        [a, b / 2.0],
+        [g, g],
+        [g, b - g],
+        [a - g, g],
+        [a - g, b - g],
+    ];
+    let ring = edges(&body, &around, if pocket { 0.0 } else { h });
+    blend(&body, Blend::Round, &ring, &[rim; 8], &[], Corners::Filled)?;
+
+    let body = reopened(&body);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // six faces of the block, its four upright rounds and the rim's eight; the pocket's block
+    // has five more
+    let faces = body.own_order().faces.len();
+    assert_eq!(faces, if pocket { 23 } else { 18 });
+    let (w, d) = (1.0 - PI / 4.0, upright - rim);
+    let moment = rim * rim * (d + rim / 2.0) - (PI / 4.0 * rim * rim * d + rim.powi(3) / 3.0);
+    let rounded = a * b * h
+        - 4.0 * w * upright * upright * h
+        - w * rim * rim * (2.0 * (a + b) - 8.0 * upright)
+        - 2.0 * PI * moment;
+    let want = if pocket {
+        (a + 2.0 * margin) * (b + 2.0 * margin) * (h + margin) - rounded
+    } else {
+        rounded
+    };
+    let got = body.volume(1e-9).unwrap();
+    assert!(rel(got, want) < 1e-8, "{got} vs {want}");
+    Ok(())
+}
+
+/// tangency-labs/solidcraft#31451: rounding the top of a block at the radius of its upright rounds
+/// builds wherever the block lies and however it is turned. The corner between equal rounds is a
+/// ball whose pole is a point of the top face. Refused before, far from the origin, on turned
+/// blocks: an upright round read back from its record was taken for a cone (its two end radii
+/// differ by the coordinates' rounding), and the corner's surface took its axis from the pole's
+/// own rounding, which opened the pole into a circle 2e-5 across.
+#[test]
+fn equal_rounds_of_a_block_s_uprights_and_top_build_far_out_and_turned() {
+    all_fixes();
+    let size = [60.0, 40.0, 25.0];
+    let mut refused = Vec::new();
+    for (at, axis, turn) in [
+        ([1e5, -2e5, 5e4], [1.0, 2.0, 3.0], 0.7),
+        ([1e5, -2e5, 5e4], [-3.0, 1.0, 2.0], 2.1),
+        ([-1.5e5, 1.1e5, -6e4], [0.4, 0.1, -0.7], 2.8),
+        ([5.5e4, -4e4, -2.7e4], [-0.3, 1.0, -0.1], 2.9),
+        ([8e3, 1.3e4, -3.3e4], [0.8, 0.5, 0.2], 0.9),
+    ] {
+        for (upright, pocket) in [(5.0, false), (6.48, false), (5.0, true)] {
+            let block = RoundedBlock {
+                at,
+                size,
+                axis,
+                turn,
+                upright,
+                rim: upright,
+                pocket,
+            };
+            if let Err(error) = round_block(&block) {
+                refused.push(format!("{at:?} {axis:?} {upright} {pocket}: {error:?}"));
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// tangency-labs/solidcraft#31451, the sizes reported: a 60 x 40 x 25 block along the axes, its
+/// corner at `k (1e5, -2e5, 5e4)`, uprights rounded at 5 and then the top; the top's radius a
+/// little under 5; and pockets rounded at 4 and at 6.
+#[test]
+fn equal_rounds_of_a_block_s_uprights_and_top_build_far_out_along_the_axes() {
+    all_fixes();
+    let crowns = [0.0, 0.5, 0.9, 0.95, 1.0, 1.001, 1.01, 1.05, 1.1, 2.0]
+        .map(|k| (k, 5.0, 5.0, false))
+        .into_iter();
+    let nearly = [(1.05, 4.9999), (1.0, 4.999943)].map(|(k, rim)| (k, 5.0, rim, false));
+    let pockets = [4.0, 6.0]
+        .into_iter()
+        .flat_map(|r| [0.95, 1.0, 1.05].map(|k| (k, r, r, true)));
+    let mut refused = Vec::new();
+    for (k, upright, rim, pocket) in crowns.chain(nearly).chain(pockets) {
+        let block = RoundedBlock {
+            at: [1e5 * k, -2e5 * k, 5e4 * k],
+            size: [60.0, 40.0, 25.0],
+            axis: [0.0, 0.0, 1.0],
+            turn: 0.0,
+            upright,
+            rim,
+            pocket,
+        };
+        if let Err(error) = round_block(&block) {
+            refused.push(format!("{k} {upright} {rim} {pocket}: {error:?}"));
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
 #[test]
 fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
     use solidcore_ops::continuity::ContinuityTolerances;
