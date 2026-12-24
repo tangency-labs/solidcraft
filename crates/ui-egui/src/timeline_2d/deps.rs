@@ -1033,7 +1033,7 @@ mod tests {
     /// A plane through an edge needs the features of both faces the edge joins, not the first alone.
     #[test]
     fn a_plane_through_an_edge_depends_on_both_faces_makers() {
-        let curve = GeoRef::Edge { at: solidcraft_engine::geom::Vec3::ZERO, name: Some("F13:side:c1|F14:top".into()) };
+        let curve = GeoRef::Edge { at: cad_values::Vec3::ZERO, name: Some("F13:side:c1|F14:top".into()) };
         let mut prereqs = BTreeSet::new();
         collect_plane_prereqs(&PlaneRef::OnCurve { curve: Box::new(curve) }, &mut prereqs, &HashMap::new(), &HashMap::new());
         assert_eq!(prereqs, BTreeSet::from([13, 14]));

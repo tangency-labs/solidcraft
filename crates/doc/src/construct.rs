@@ -2289,6 +2289,28 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
     }
 }
 
+/// The centre of the ellipse or circle that `curve`, a spline of rational quadratic spans in `plane`,
+/// runs on, read from each span's own conic; `None` for any other curve, or spans of several ellipses.
+fn ellipse_centre(curve: &Curve, plane: &Plane) -> Option<Vec3> {
+    let Curve::RationalSpline { knots, homogeneous } = curve else { return None };
+    if knots.len().checked_sub(homogeneous.len())? != 3 {
+        return None;
+    }
+    let mut work = 10_000;
+    let spans = kernel::form_maths::bezier_pieces(2, knots, homogeneous, &mut work).ok()?;
+    let mut arcs = spans.iter().map(|span| {
+        let [a, apex, b] = span.controls[..] else { return None };
+        if [a, apex, b].iter().any(|c| c[3] <= 0.0) {
+            return None;
+        }
+        let flat = |c: [f64; 4]| plane.to_local(Vec3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3]));
+        kernel::curves::conic_ellipse_arc(flat(a), flat(apex), flat(b), apex[3] / (a[3] * b[3]).sqrt())
+    });
+    let first = arcs.next()??;
+    let same = arcs.all(|arc| arc.is_some_and(|arc| arc.center.dist(first.center) <= 1e-9 * first.major.len().max(1.0)));
+    same.then(|| plane.to_world(first.center))
+}
+
 /// The plane that holds the whole of a picked edge or sketch curve, proved on its exact curves
 /// ([`kernel::datum::plane_of_curves`]). Its origin is the centre of a circle, arc or ellipse; a
 /// curve drawn along its sketch's plane keeps that plane's directions, so it faces as the sketch does.
@@ -2353,7 +2375,12 @@ fn plane_on_curve(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     };
     // A round sketch curve comes in pieces, which share their centre.
     let shared = curves.first().and_then(centre).filter(|at| curves.iter().all(|c| centre(c) == Some(*at)));
-    Plane::new(oval.or(shared.map(Vec3::from)).unwrap_or(found.origin), facing.x, facing.y).ok_or_else(|| bad("degenerate plane"))
+    // The rim of an extruded ellipse is an edge of rational spans: their conics give the centre.
+    let of_spans = match curves.as_slice() {
+        [curve] => ellipse_centre(curve, &found),
+        _ => None,
+    };
+    Plane::new(oval.or(shared.map(Vec3::from)).or(of_spans).unwrap_or(found.origin), facing.x, facing.y).ok_or_else(|| bad("degenerate plane"))
 }
 
 /// The plane sketch `id` lies on as `st` has it, with its origin moved to the middle of its

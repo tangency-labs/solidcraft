@@ -1782,6 +1782,18 @@ fn plane_through_a_curve_holds_a_round_edge_and_an_ellipse_at_their_centres() {
     let p = plane(&s, "Oval");
     // The XZ sketch's own up is -Z.
     assert!(near(p.origin, Vec3::new(30.0, 0.0, -20.0)) && parallel(p.normal(), Vec3::Y), "{p:?}");
+    // So does the rim of an extruded ellipse, whole and with one side cut away.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [103, 102], "major": [110, 102], "minor_radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "new", "name": "Oval post"}));
+    run(&mut s, "construct.plane.on_curve", json!({"curve": {"edge": [96, 102, 20]}, "name": "Oval rim"}));
+    run(&mut s, "solid.box", json!({"corner": [103, 90, 10], "length": 20, "width": 30, "height": 20, "operation": "cut"}));
+    run(&mut s, "construct.plane.on_curve", json!({"curve": {"edge": [96, 102, 20]}, "name": "Half rim"}));
+    for (name, at) in [("Oval rim", Vec3::new(103.0, 102.0, 20.0)), ("Half rim", Vec3::new(103.0, 102.0, 20.0))] {
+        let p = plane(&s, name);
+        assert!(near(p.origin, at) && parallel(p.normal(), Vec3::Z), "{name}: {p:?}");
+    }
 }
 
 #[test]
