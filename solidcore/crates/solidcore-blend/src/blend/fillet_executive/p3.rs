@@ -3985,6 +3985,47 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         Ok(size)
     }
 
+    /// Not the fork's (SolidCraft #38487): whether the session's one blend, of `asked` (a round's
+    /// radius, a chord blend's chord), adds material and is larger than its faces allow: past
+    /// the largest size at which its rails stay on them
+    /// ([`BrepCreationAccess::creation_largest_size_on_its_faces`]) by more than the edge's
+    /// tolerance. That bound is the one [`Self::note_fit_on_its_faces`] names, less the fit
+    /// margin, where such a blend is refused for its overflow ([`NoRoomReason::ConcaveOverflow`]).
+    /// Read from the prepared solver and its faces: nothing is traced or built.
+    ///
+    /// `false` where that is not known: for several blends (each changes the others' faces), one
+    /// that takes material off (a cliff overflow builds past the bound), a radius law or two
+    /// offsets (no single size), or where no boundary bounds the rails.
+    ///
+    /// # Errors
+    /// Those of the sizing.
+    pub fn lone_fill_past_its_faces(
+        &self,
+        k: &mut Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+        asked: f64,
+    ) -> Result<bool> {
+        let [solver] = self.solvers.as_slice() else {
+            return Ok(false);
+        };
+        let solver = *solver;
+        if !access.geometry_blend_adds_material(k, solver)? {
+            return Ok(false);
+        }
+        let Some(bound) = access.creation_largest_size_on_its_faces(k, solver, None)? else {
+            return Ok(false);
+        };
+        let Some(fit) = access.creation_solver_fit(solver)? else {
+            return Ok(false);
+        };
+        // a factor on two offsets is no size of `asked`'s kind; a bound or a size that is not
+        // finite tells nothing
+        Ok(bound.kind != FitKind::Scale
+            && bound.size.is_finite()
+            && asked.is_finite()
+            && asked > bound.size + fit.tolerance)
+    }
+
     /// Not the fork's (#20359): two constant rounds that roll on one face and meet at a corner
     /// (the corner's blended edges hold both), where the corner, the ball touching that face
     /// and the other face of each, has its contact with the shared face past that face's

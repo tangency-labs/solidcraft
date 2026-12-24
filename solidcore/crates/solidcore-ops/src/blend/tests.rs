@@ -489,66 +489,79 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
 }
 
 /// (solidcraft#38487) A blend refused for its pieces missing each other is tried again, at the
-/// looser tolerance, only where two of its blends' ends met in the first try. Counted in tries,
-/// each with the tolerance state it ran in.
+/// looser tolerance, unless it is known to be too large for its faces, which is asked once, after
+/// the first refusal and of such a refusal only. Counted in tries, each with the state it ran in.
 #[test]
-fn a_refused_blend_is_tried_looser_only_where_two_blends_meet() {
-    let tries = |meet: bool, refusal: Error| {
+fn a_refused_blend_is_tried_looser_unless_it_is_known_not_to_fit() {
+    let tries = |past: bool, refusal: Error| {
         let ran = std::cell::RefCell::new(Vec::new());
-        let made: Result<()> = or_at_a_looser_tolerance(|| {
-            ran.borrow_mut().push(tolerance_try());
-            if meet {
-                note_blends_meet();
-            }
-            Err(refusal.clone())
-        });
+        let asked = std::cell::Cell::new(false);
+        let made: Result<()> = or_at_a_looser_tolerance(
+            || {
+                ran.borrow_mut().push(tolerance_try());
+                Err(refusal.clone())
+            },
+            || {
+                asked.set(true);
+                Ok(past)
+            },
+        );
         assert_eq!(made, Err(refusal.clone()), "the first refusal stands");
         assert_eq!(tolerance_try(), ToleranceTry::Outside, "put back");
-        ran.into_inner()
+        (ran.into_inner(), asked.get())
     };
-    let first = ToleranceTry::First(false);
-    assert_eq!(tries(false, Error::NotSolid), [first]);
-    assert_eq!(
-        tries(true, Error::NotSolid),
-        [first, ToleranceTry::Looser],
-        "two blends that meet may have missed each other"
-    );
-    assert_eq!(tries(true, Error::NoRoom), [first], "not a miss");
+    let (first, looser) = (ToleranceTry::First, ToleranceTry::Looser);
+    assert_eq!(tries(false, Error::NotSolid), (vec![first, looser], true));
+    assert_eq!(tries(true, Error::NotSolid), (vec![first], true));
+    assert_eq!(tries(true, Error::NoRoom), (vec![first], false), "no miss");
+    let stopped: Result<()> =
+        or_at_a_looser_tolerance(|| Err(Error::NotSolid), || Err(Error::Cancelled));
+    assert_eq!(stopped, Err(Error::Cancelled), "a stop is a stop");
 }
 
-/// (solidcraft#38487) What the sessions note for that: one straight edge of a box has no other
-/// blend at either end; two edges at one corner of it meet there, and so do the two ends of a
-/// cylinder's rim, one closed edge. Curvature-continuous rounds, which are always a session's.
+/// (solidcraft#38487) What is known not to fit. A floor 5 wide (y 0 to 5, at z 4) at the foot of a
+/// wall 8 tall: a ball touching both has its contacts its radius from the foot, so the floor's far
+/// edge bounds the radius at 5, and a chord blend's chord, `sqrt(2)` times that between square
+/// faces, at 7.071. A size under the bound is not known not to fit; nor is any size of a convex
+/// edge (it takes material off), of a closed one, of two edges, or of a chamfer.
 #[test]
-fn a_session_notes_where_two_blend_ends_meet() {
-    let noted = |b: &Body, edges: &[usize]| {
-        in_tolerance_try(ToleranceTry::First(false), || {
-            blend(b, Blend::Curvature, edges, &[1.0], &[], Corners::Filled)
-        })
-    };
-    let cube = || crate::make_box([0.0; 3], [10.0; 3]).unwrap();
-    let meeting = {
-        let b = cube();
-        let brep = b.lock();
-        let ends = |e: EdgeId| edge::start_end_vertices(&brep, e).unwrap();
-        let (a, z) = ends(brep.edge_list()[0]);
-        (1..brep.edge_list().len())
-            .find(|&i| {
-                let (s, t) = ends(brep.edge_list()[i]);
-                [s, t].iter().any(|v| [a, z].contains(v))
-            })
+fn a_lone_fill_is_past_its_faces_only_beyond_the_room_beside_its_edge() {
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
             .unwrap()
     };
-    let (made, left) = noted(&cube(), &[0]);
-    assert!(made.is_ok(), "{made:?}");
-    assert_eq!(left, ToleranceTry::First(false), "one open edge");
-    let (_, left) = noted(&cube(), &[0, meeting]);
-    assert_eq!(left, ToleranceTry::First(true), "two edges at a corner");
+    let at = |b: &Body, p: [f64; 3]| crate::pick::edges(b, &[p], 1e-6).unwrap().unwrap()[0];
+    let step = cut(
+        crate::make_box([0.0; 3], [20.0, 9.0, 12.0]).unwrap(),
+        crate::make_box([-1.0, -1.0, 4.0], [22.0, 6.0, 9.0]).unwrap(),
+    );
+    let foot = at(&step, [10.0, 5.0, 4.0]);
+    let past = |kind: Blend, edges: &[usize], size: f64| {
+        lone_fill_past_its_faces(&step, None, kind, edges, &vec![size; edges.len()]).unwrap()
+    };
+    for kind in [Blend::Round, Blend::Curvature] {
+        assert!(!past(kind, &[foot], 4.9), "{kind:?} in the room");
+        assert!(past(kind, &[foot], 5.1), "{kind:?} past it");
+    }
+    assert!(!past(Blend::Chord, &[foot], 7.0), "the chord in the room");
+    assert!(past(Blend::Chord, &[foot], 7.2), "the chord past it");
+    let top = at(&step, [10.0, 5.0, 12.0]);
+    assert!(!past(Blend::Curvature, &[top], 5.1), "convex");
+    assert!(!past(Blend::Curvature, &[foot, top], 5.1), "two edges");
+    assert!(!past(Blend::Chamfer, &[foot], 5.1), "a chamfer");
+    // through the body's order too
+    let order = step.own_order();
+    let ordered = lone_fill_past_its_faces(&step, Some(&order), Blend::Curvature, &[foot], &[5.1]);
+    assert_eq!(ordered, Ok(true));
 
-    let round = crate::make_cylinder([0.0; 3], 10.0, 10.0).unwrap();
-    let rim = crate::pick::edges(&round, &[[-10.0, 0.0, 10.0]], 1e-6)
-        .unwrap()
-        .unwrap()[0];
-    let (_, left) = noted(&round, &[rim]);
-    assert_eq!(left, ToleranceTry::First(true), "a closed edge");
+    // a hole of radius 6 sunk 8 into a block 12 tall, its floor's rim one closed concave edge: a
+    // round of 6.5 is past the floor's middle, but its two ends meet, so it is not answered here
+    let sunk = cut(
+        crate::make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 12.0]).unwrap(),
+        crate::make_cylinder([0.0, 0.0, 4.0], 6.0, 9.0).unwrap(),
+    );
+    let rim = at(&sunk, [-6.0, 0.0, 4.0]);
+    let closed = lone_fill_past_its_faces(&sunk, None, Blend::Curvature, &[rim], &[6.5]);
+    assert_eq!(closed, Ok(false));
 }

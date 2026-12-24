@@ -557,9 +557,6 @@ struct SessionObjects<'target> {
     /// Not upstream: the corners step came to a blend corner whose event is a Turn, the one
     /// kind of corner whose making reads the turn choice ([`FilletSession::met_a_turn`]).
     met_a_turn: bool,
-    /// Not upstream (tangency-labs/solidcraft#38487): the corners step came to a vertex where two
-    /// ends of the blends meet ([`FilletSession::blends_meet`]).
-    blends_meet: bool,
     /// The fork's `m_vSetBackVertices` (`AddSetBackVertex`; WR-697, 79d4763): the
     /// vertices the caller sets back, where no Ball is built.
     set_back_vertices: Vec<VertexId>,
@@ -2370,7 +2367,6 @@ impl<'target> FilletSession<'target> {
                 narrowing_walls_gap: None,
                 auto_turn_asked: false,
                 met_a_turn: false,
-                blends_meet: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),
@@ -3143,7 +3139,6 @@ impl<'target> FilletSession<'target> {
             narrowing_walls_gap,
             auto_turn_asked,
             met_a_turn,
-            blends_meet,
             ..
         } = &mut self.objects;
         let turns = *turns;
@@ -3179,18 +3174,6 @@ impl<'target> FilletSession<'target> {
                         _ => Err(invalid("corner edge use is not in the target")),
                     })
                     .collect::<Result<Vec<_>>>()?;
-                // two blended edges end here, or one closed edge's both ends (listed once); an
-                // edge that cannot be read is taken as closed, and refuses nothing here
-                *blends_meet |= match edgeuses.as_slice() {
-                    [] => false,
-                    [one] => match crate::topology::edgeuse::p1::edge(target, *one) {
-                        Ok(Some(edge)) => {
-                            crate::topology::edge::is_closed(target, edge).unwrap_or(true)
-                        }
-                        Ok(None) | Err(_) => true,
-                    },
-                    _ => true,
-                };
                 // the faces an earlier pass of this blend made (the fork's 9822462)
                 let earlier_pass_faces: Vec<FaceId> = executive
                     .earlier_pass_faces
@@ -4233,15 +4216,6 @@ impl<'target> FilletSession<'target> {
         self.objects.met_a_turn
     }
 
-    /// Not upstream (tangency-labs/solidcraft#38487): whether the corners step came to a vertex
-    /// where two ends of the blends meet: of two blended edges, or of one closed edge. Each
-    /// blend is approximated on its own, so only there can two of them miss each other
-    /// ([`Self::set_tolerance_factor`]).
-    #[must_use]
-    pub fn blends_meet(&self) -> bool {
-        self.objects.blends_meet
-    }
-
     /// Not upstream (#10876): the Roll-over corners noted by the corners step
     /// ([`Self::set_roll_over_classify`]), in vertex order. Empty if collection stopped
     /// before every vertex was checked or a corner had no classification, so a partial list
@@ -4584,6 +4558,32 @@ impl<'target> FilletSession<'target> {
             edge,
             kind: fit.kind,
         })
+    }
+
+    /// Not upstream (SolidCraft #38487): whether the one blend prepared here, of the size `asked`
+    /// (a round's radius, a chord blend's chord), adds material along an open edge and is
+    /// larger than the faces beside it allow, by the size a refusal of it names
+    /// ([`FilletExecutive::lone_fill_past_its_faces`]). Asked of a prepared session, before its
+    /// corners: nothing is built. `false` where that is not known, and for a closed edge, whose
+    /// blend also meets itself where the edge closes.
+    ///
+    /// # Errors
+    /// Those of the sizing and the topology lookups.
+    pub fn lone_fill_past_its_faces(&mut self, k: &mut Kernel, asked: f64) -> Result<bool> {
+        for solver in self.objects.solvers.iter().flatten() {
+            let Some(edgeuse) = solver.base().edgeuse(0)? else {
+                return Ok(false);
+            };
+            let Some(edge) = crate::topology::edgeuse::p1::edge(self.objects.target, edgeuse)?
+            else {
+                return Ok(false);
+            };
+            if crate::topology::edge::is_closed(self.objects.target, edge)? {
+                return Ok(false);
+            }
+        }
+        self.executive
+            .lone_fill_past_its_faces(k, &mut self.objects, asked)
     }
 
     /// The chamfer's first distance (its setback along its first face) at which a chamfer
