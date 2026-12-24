@@ -765,3 +765,22 @@ fn routed_curve_sweeps_are_solidcore_ops() {
     }
     assert!(swept >= 24, "{swept} sweeps compared");
 }
+
+/// #37262: an extrusion within the kernel's tolerance (1e-5 mm) says so whichever call makes it:
+/// straight, drafted, or swept along a line.
+#[test]
+fn an_extrusion_within_the_tolerance_names_its_distance_whichever_call_makes_it() {
+    let short = 2e-6;
+    let disc = [circle([0.0; 3], Z, [1.0, 0.0, 0.0], 4.0)];
+    let side = square(0.0, 0.0, 10.0, 0.0);
+    let path = [line([0.0; 3], [0.0, 0.0, short])];
+    let refused = [
+        ("straight", extrude(&side, Z, short, 0.0, DraftCorner::Tangent, true).err()),
+        ("drafted", extrude(&disc, Z, short, 0.1, DraftCorner::Tangent, true).err()),
+        ("swept", sweep_placed(&side, &path, SweepFrame::Follow, true).err()),
+    ];
+    for (what, e) in refused {
+        let said = e.map(|e| e.to_string()).unwrap_or_default();
+        assert!(said.contains("the distance 0.000002 mm is too small: it must be more than 0.00001 mm"), "{what}: {said:?}");
+    }
+}

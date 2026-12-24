@@ -5581,6 +5581,89 @@ fn a_taper_on_two_sides_keeps_the_straight_cap_names() {
     }
 }
 
+/// #37262: a drafted side within the kernel's tolerance (1e-5 mm) beside a longer one is left out:
+/// a circle of radius 4 drafted `t` over 10 mm is the frustum pi h / 3 (R^2 + R r + r^2) with
+/// r = 4 + 10 tan t, three faces, whichever of the two sides is the short one, and its caps keep
+/// the names a longer second side gives them. Cut from a block it takes that frustum out. A
+/// square is the pyramid's frustum with its four walls.
+#[test]
+fn a_drafted_side_within_the_tolerance_beside_a_longer_one_is_left_out() {
+    let circle = json!({"center":[0,0],"radius":4});
+    let cone = |deg: f64| {
+        let (r0, r1) = (4.0, 4.0 + 10.0 * deg.to_radians().det_tan());
+        std::f64::consts::PI * 10.0 / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1)
+    };
+    let drafted = |p: &serde_json::Value| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.circle.center", circle.clone());
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", p.clone());
+        s
+    };
+    let ends = |s: &Session, z: [f64; 2]| solidcraft_doc::naming::face_names_at(&s.model.state(), &z.map(|z| cad_values::Vec3::new(0.0, 0.0, z)));
+    for (p, deg, z, long_z) in [
+        (json!({"distance":10,"distance2":0.000002,"taper":"5 deg"}), 5.0, [0.0, 10.0], [-1.0, 10.0]),
+        (json!({"distance":10,"distance2":0.000009,"taper":"-5 deg"}), -5.0, [0.0, 10.0], [-1.0, 10.0]),
+        (json!({"distance":10,"distance2":0.0000015,"taper":"20 deg"}), 20.0, [0.0, 10.0], [-1.0, 10.0]),
+        (json!({"distance":0.000002,"distance2":10,"taper":"0 deg","taper2":"5 deg"}), 5.0, [-10.0, 0.0], [-10.0, 1.0]),
+        (json!({"distance":10,"distance2":0.000002,"taper":"5 deg","direction":"negative"}), 5.0, [-10.0, 0.0], [-10.0, 1.0]),
+    ] {
+        let mut s = drafted(&p);
+        let v = volume(&mut s);
+        assert!(rel(v, cone(deg)) < 1e-6, "{p}: {v} mm3 for {}", cone(deg));
+        assert_eq!(s.model.state().bodies[0].body.face_count(), 3, "{p}");
+        assert!(s.model.state().bodies[0].body.validity().is_empty(), "{p}");
+        let mut long = p.clone();
+        let short = if p["distance"] == 10 { "distance2" } else { "distance" };
+        long[short] = json!(1);
+        assert_eq!(ends(&s, z), ends(&drafted(&long), long_z), "{p}: the caps' names");
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[-10,-10,0],"body_name":"Block"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.circle.center", circle.clone());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":10,"distance2":0.000002,"taper":"5 deg","operation":"cut","targets":["Block"]}));
+    let v = volume(&mut s);
+    assert!(rel(v, 8000.0 - cone(5.0)) < 1e-6, "cut: {v}");
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[30,20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":12,"distance2":0.000002,"taper":"6 deg","body_name":"B"}));
+    let (v, _) = drafted_solid(&mut s, (30.0, 20.0), (0.0, 12.0), 4);
+    let want = drafted_volume(30.0, 20.0, 0.0, 12.0, 6f64.to_radians().det_tan());
+    assert!(rel(v, want) < 1e-9, "square: {v} mm3 for {want}");
+}
+
+/// #37262: a drafted extrusion or a sweep along a line within the kernel's tolerance says which
+/// distance is too small, as a straight extrusion does.
+#[test]
+fn an_extrusion_or_sweep_within_the_tolerance_says_its_distance_is_too_small() {
+    let small = "the distance 0.000002 mm is too small: it must be more than 0.00001 mm";
+    let profile = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane":"XY","name":"Profile"}));
+        run(s, "sketch.circle.center", json!({"center":[0,0],"radius":4}));
+        run(s, "sketch.finish", json!({}));
+    };
+    for p in [json!({"distance":0.000002}), json!({"distance":0.000002,"taper":"5 deg"})] {
+        let mut s = Session::default();
+        profile(&mut s);
+        let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
+        assert!(e.contains(small), "{p}: {e}");
+    }
+    let mut s = Session::default();
+    profile(&mut s);
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Path"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[0,0.000002]],"closed":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s.execute("solid.sweep", &json!({"sketch":"Profile","path_sketch":"Path","path":["l1"],"operation":"new"})).unwrap_err().to_string();
+    assert!(e.contains(small), "sweep: {e}");
+}
+
 /// `taper2` is the second side's: without `distance2` the command refuses it, by name.
 #[test]
 fn a_second_taper_needs_a_second_side() {

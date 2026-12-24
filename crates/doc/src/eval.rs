@@ -24262,13 +24262,17 @@ fn feature_tools_with_constructor(
                     }
                 } else {
                     // Each side drafted on its own from the start plane, and the two joined per
-                    // profile: one tool per profile, as on one side.
-                    let side = |reach: f64, other: f64, taper: f64, notes: &mut Vec<String>| -> Result<Vec<Traced>> {
+                    // profile: one tool per profile, as on one side. A side within the kernel's
+                    // tolerance is no solid of its own: beside a longer one it is left out (#37262).
+                    let tolerance = kernel::profiles::zone_tolerance().map_err(|e| DocError::Invalid(e.0))?;
+                    let [near_a, near_b] = cad_geom::extrude::drafted_reaches([(a, taper2), (b, taper)], tolerance);
+                    // `end` is where the other side was asked to end, which names the start cap
+                    let side = |reach: f64, other: f64, end: f64, taper: f64, notes: &mut Vec<String>| -> Result<Vec<Traced>> {
                         if reach == 0.0 {
                             return Ok(Vec::new());
                         }
                         // The start cap is a cap only when the other side is empty.
-                        let start = if other == 0.0 { at(base) } else { (None, Vec::new()) };
+                        let start = if other == 0.0 { at(base + end) } else { (None, Vec::new()) };
                         let far = at(base + reach);
                         let mut out = Vec::new();
                         for r in &regions {
@@ -24296,7 +24300,7 @@ fn feature_tools_with_constructor(
                         }
                         Ok(out)
                     };
-                    let mut first = side(b, a, taper, &mut notes)?;
+                    let mut first = side(near_b, near_a, a, taper, &mut notes)?;
                     if let Some(((tb, (_, fi)), p)) = target
                         && !first.is_empty()
                     {
@@ -24316,7 +24320,7 @@ fn feature_tools_with_constructor(
                         )?;
                         cut_stops_short(*operation, at_body, &tb.name, warning);
                     }
-                    let second = side(a, b, taper2, &mut notes)?;
+                    let second = side(near_a, near_b, b, taper2, &mut notes)?;
                     // Two caps named alike (both ends on one side of the sketch plane) are pieces
                     // of one face, numbered by where they lie as the straight extrude's are; the
                     // union numbers pieces from different operands in operand order, so the

@@ -17,6 +17,7 @@
 
 use solidcore::SolidError;
 use solidcore::blend::fillet_corner::p3::MIXED_CORNER_RAILS_CROSS;
+use solidcore::error::primitive::PrimitiveFailure;
 
 use super::Body;
 use crate::{Blend, ChamferSecond, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
@@ -33,6 +34,10 @@ tangent, so that their contact lines cross before the corner (https://github.com
 pub(super) fn status(e: SolidError) -> Error {
     if let Some(failed) = solidcore_ops::blend::failure(&e) {
         return Error::Refused(failed);
+    }
+    // an extrusion too short to have sides says so, as solidcore-ops words it (#37262)
+    if let Some(&PrimitiveFailure::SweepDistanceTooSmall { distance, tolerance }) = e.primitive_failure() {
+        return Error::Solidcore(solidcore_ops::Error::SweepDistanceTooSmall { distance, tolerance }.to_string());
     }
     if let Some(code) = solidcore_ops::error::passed_status(&e) {
         return Error::Status(code);

@@ -350,3 +350,42 @@ fn a_tapered_thin_extrude_refused_by_0_69_0_builds_when_opened() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     assert!(rel(volume(&mut opened), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut opened));
 }
+
+/// `drafted-two-sides-one-tiny-0.69.0.sc`, saved by SolidCraft 0.69.0 (#37262): a circle of radius
+/// 4 extruded 10 one way and 0.000002 the other, both sides drafted 5 deg. The short side is
+/// within the kernel's tolerance, and the solid is the frustum of the long one, three faces and
+/// `pi h / 3 (R^2 + R r + r^2)` with `r = 4 + 10 tan 5°`. It opens, and is rebuilt, as it was
+/// saved, without a word.
+#[test]
+fn a_drafted_extrude_with_one_tiny_side_saved_by_0_69_0_opens_the_same() {
+    let r = 4.0 + 10.0 * 5f64.to_radians().det_tan();
+    let frustum = PI * 10.0 / 3.0 * (16.0 + 4.0 * r + r * r);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/drafted-two-sides-one-tiny-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let holds = |s: &mut Session, when: &str| {
+        let v = volume(s);
+        assert!(rel(v, frustum) < 1e-6, "{when}: {v} against {frustum}");
+        assert_eq!(s.model.state().body("Stump").unwrap().body.face_count(), 3, "{when}");
+    };
+    holds(&mut opened, "shown as saved");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "the same shape: {said:?}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    holds(&mut opened, "rebuilt");
+}
+
+/// `extrude-within-the-tolerance-0.69.0.sc`, saved by SolidCraft 0.69.0 (#37262): a 10 x 10 square
+/// (Sheet) extruded 0.000002, within the kernel's tolerance, which 0.69.0 built as its two caps
+/// with no sides. The rebuild refuses the extrude and says which distance is too small.
+#[test]
+fn an_extrude_within_the_tolerance_saved_by_0_69_0_says_why_it_fails() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-within-the-tolerance-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.model.state().body("Sheet").unwrap().body.face_count(), 2, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    let error = opened.model.results.iter().find(|r| r.name == "Thin").unwrap().error.clone().unwrap_or_default();
+    let small = "the distance 0.000002 mm is too small: it must be more than 0.00001 mm";
+    assert!(error.contains(small), "Thin: {error:?}, the note: {said:?}, bodies {:?}", opened.model.state().bodies.len());
+}

@@ -1,5 +1,6 @@
 //! The extents of an extrusion along its direction.
 
+use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
 use crate::vec_geom::Vec2Geom;
 use cad_values::{Plane, Vec2, Vec3};
@@ -55,9 +56,41 @@ pub fn symmetric_offset_intervals(gap: f64, half: f64) -> [(f64, f64); 2] {
     [(gap, gap + half), (-gap - half, -gap)]
 }
 
+/// The two reaches of an extrusion whose sides are each drafted on their own from the start
+/// plane, `(reach, taper)` a side: a side whose walls are no longer than `tolerance`, which has
+/// no walls a kernel can tell from its caps, reaches 0 where the other side's are longer. Two
+/// such sides stay as they are.
+#[must_use]
+pub fn drafted_reaches(sides: [(f64, f64); 2], tolerance: f64) -> [f64; 2] {
+    let [first, second] = sides.map(|(reach, taper)| {
+        let walls = reach.det_hypot(reach * taper.det_tan());
+        (reach, walls <= tolerance)
+    });
+    match (first, second) {
+        ((_, true), (b, false)) => [0.0, b],
+        ((a, false), (_, true)) => [a, 0.0],
+        ((a, _), (b, _)) => [a, b],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drafted_side_within_the_tolerance_reaches_nowhere_beside_a_longer_one() {
+        let taper = 0.1;
+        let reaches = |a: f64, b: f64| drafted_reaches([(a, taper), (b, -taper)], 1e-5);
+        assert_eq!(reaches(10.0, -2e-6), [10.0, 0.0]);
+        assert_eq!(reaches(-2e-6, 10.0), [0.0, 10.0]);
+        assert_eq!(reaches(10.0, -2e-5), [10.0, -2e-5]);
+        assert_eq!(reaches(3e-6, -2e-6), [3e-6, -2e-6]);
+        // its walls lean out far enough to be longer than the tolerance
+        assert_eq!(
+            drafted_reaches([(10.0, 0.0), (9e-6, 1.4)], 1e-5),
+            [10.0, 9e-6]
+        );
+    }
 
     #[test]
     fn wall_draft_changes_the_pull_without_moving_the_neutral_point() {
