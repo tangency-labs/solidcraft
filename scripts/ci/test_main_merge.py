@@ -108,10 +108,19 @@ class MergeOfMain(unittest.TestCase):
         head = self.r.git("rev-parse", "HEAD")
         self.assertIsNone(main_merge.merge_of_main(base, head))
 
-    def test_main_change_next_to_the_change_is_not_carried(self):
-        # Main edits a context line of the pull request's hunk: the change's patch differs.
+    def test_main_change_next_to_the_change_is_carried_when_git_merged_it(self):
+        # Main edits a context line of the pull request's hunk: the patch differs, the merge is git's own.
         base = self.main_commit(**{"a.txt": LINES.replace("line 7\n", "line seven\n")})
         head = self.merge_main()
+        self.assertEqual(main_merge.merge_of_main(base, head), self.change)
+
+    def test_edit_added_to_such_a_merge_is_not_carried(self):
+        base = self.main_commit(**{"a.txt": LINES.replace("line 7\n", "line seven\n")})
+        self.r.git("merge", "-q", "--no-commit", "main")
+        self.r.write("b.txt", LINES + "added in the merge\n")
+        self.r.git("add", "-A")
+        self.r.git("commit", "-q", "--no-edit")
+        head = self.r.git("rev-parse", "HEAD")
         self.assertIsNone(main_merge.merge_of_main(base, head))
 
     def test_whitespace_change_in_the_change_is_not_carried(self):
@@ -188,6 +197,14 @@ class Reuse(unittest.TestCase):
                    "runs?head_sha=abc": {"workflow_runs": [run]}})
         self.assertEqual(main_merge.passing_run("o/r", "abc", "t", 7, "o/r", "b"), "u5")
         self.assertEqual(main_merge.passing_run("o/r", "abc", "t", 8, "o/r", "b"), "")
+
+    def test_a_run_with_clippy_alone_is_linted_but_not_carried(self):
+        run = {"id": 5, "pull_requests": [{"number": 7}], "html_url": "u5"}
+        self.fake({"/jobs": {"jobs": [{"name": "Native Linux Clippy", "conclusion": "success"},
+                                      {"name": "Native Linux tests", "conclusion": "skipped"}]},
+                   "runs?head_sha=abc": {"workflow_runs": [run]}})
+        self.assertEqual(main_merge.passing_run("o/r", "abc", "t", 7, "o/r", "b", main_merge.LINT_PREFIX), "u5")
+        self.assertEqual(main_merge.passing_run("o/r", "abc", "t", 7, "o/r", "b"), "")
 
 if __name__ == "__main__":
     unittest.main()
