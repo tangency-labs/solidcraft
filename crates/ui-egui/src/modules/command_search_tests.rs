@@ -54,9 +54,12 @@ fn drawing_annotations_are_searchable_by_pmi_and_tolerancing_terms() {
     h.call("ui.workspace", json!({"workspace": "drawing"}));
     h.app.run("drawing.create", json!({})).unwrap();
     h.frames(3);
-    // In German too, where the tools have other names.
+    // In German too, where the tools have other names. The search reads this thread's language.
     for language in ["en", "de"] {
         h.app.preferences.language = language.into();
+        let _language = solidcraft_ui_text::scope(language);
+        let named = search(&h.app, "PMI").iter().any(|row| row.0 == "drawing.datum" && row.1 == "Datum Feature");
+        assert_eq!(named, language == "en", "{language}: the tool has its {language} name");
         found_by_pmi_and_tolerancing_terms(&h.app, ["drawing.gdt", "drawing.datum"]);
     }
 }
