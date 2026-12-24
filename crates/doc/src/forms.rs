@@ -1303,7 +1303,7 @@ mod tests {
         let mut state = crate::ModelState::default();
         state.sketches.push(std::sync::Arc::new(profile));
         state.sketches.push(std::sync::Arc::new(path));
-        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         // Four rings of the square's corners, 10 mm apart up Z, and a quad at each end; a
         // generator has no pipe segments.
         assert_eq!((built.cage.points.len(), built.cage.faces.len()), (4 * 4, 3 * 4 + 2));
@@ -1317,7 +1317,7 @@ mod tests {
         let longer = std::sync::Arc::make_mut(&mut state.sketches[1]);
         let solidcraft_sketch::CurveKind::Line { b, .. } = longer.sketch.curves[0].kind else { panic!("line") };
         longer.sketch.points[b].pos.y = -40.0;
-        let model = SourceModel::new(&doc, 0, &state);
+        let model = SourceModel::new(&doc, 0, &state, &state);
         let along = pipe.recompute(&built.cage, &model).unwrap();
         assert!(along.points.iter().enumerate().all(|(index, point)| (point.z - 40.0 / 3.0 * (index / 4) as f64).abs() < 1e-9));
         let mut frozen = pipe.clone();
@@ -1326,7 +1326,7 @@ mod tests {
         // Without the sketch of its path there is no sweep, and the refusal says which is missing.
         let mut alone = state.clone();
         alone.sketches.truncate(1);
-        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone)).err().unwrap().to_string();
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone, &alone)).err().unwrap().to_string();
         assert!(error.contains("the path's sketch is missing"), "{error}");
         // A path of three lines from one point branches there.
         let mut branched = state.clone();
@@ -1337,7 +1337,7 @@ mod tests {
             ..pipe.clone()
         };
         branched.sketches[1] = std::sync::Arc::new(forked);
-        let error = on_fork.rebuild(&SourceModel::new(&doc, 0, &branched)).err().unwrap().to_string();
+        let error = on_fork.rebuild(&SourceModel::new(&doc, 0, &branched, &branched)).err().unwrap().to_string();
         assert!(
             error.contains("a Form Sweep path is one chain of curves without branches, and 3 ends of these curves meet in one point: select the curves of one path"),
             "{error}"
@@ -1472,7 +1472,7 @@ mod tests {
         let mut state = crate::ModelState::default();
         state.sketches.push(std::sync::Arc::new(low));
         state.sketches.push(std::sync::Arc::new(high));
-        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         // Seventeen rings of 16 and two caps of 4 by 4 quads with 3 by 3 controls inside; a
         // generator has no pipe segments.
         assert_eq!((built.cage.points.len(), built.cage.faces.len()), (17 * 16 + 2 * 9, 16 * 16 + 2 * 16));
@@ -1490,7 +1490,7 @@ mod tests {
         let solved = std::sync::Arc::make_mut(&mut state.sketches[1]);
         let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
         *r = 20.0;
-        let model = SourceModel::new(&doc, 0, &state);
+        let model = SourceModel::new(&doc, 0, &state, &state);
         let wider = pipe.recompute(&built.cage, &model).unwrap();
         let [_, high_x] = reach(&wider, |p| p.x);
         assert!((high_x - 20.5207).abs() < 1e-3, "{high_x}");
@@ -1500,7 +1500,7 @@ mod tests {
         // Without the second sketch there is no loft, and the refusal names the section.
         let mut alone = state.clone();
         alone.sketches.truncate(1);
-        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone)).err().unwrap().to_string();
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone, &alone)).err().unwrap().to_string();
         assert!(error.contains("section 2: the section's sketch is missing"), "{error}");
         // The same sources are every section in order, whatever the settings.
         fn loft_of(pipe: &mut Pipe) -> &mut Loft {
