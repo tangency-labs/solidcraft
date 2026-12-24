@@ -167,9 +167,8 @@ struct Gaps {
 
 /// The warning for `points` points of body `name` the kernel could not measure, none for none.
 fn unmeasured_warning(name: &str, points: usize) -> Option<String> {
-    (points > 0).then(|| {
-        format!("`{name}`: the distance to the other body could not be measured at {points} point(s) of its surface, which are left out")
-    })
+    (points > 0)
+        .then(|| format!("`{name}`: the distance to the other body could not be measured at {points} point(s) of its surface, which are left out"))
 }
 
 /// The warning for `points` deviating points in no region, none for none.
