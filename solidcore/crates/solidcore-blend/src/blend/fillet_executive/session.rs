@@ -11845,6 +11845,9 @@ impl SessionObjects<'_> {
         if let Some(corner) = self.corners.get_mut(id.0 as usize) {
             if let Some(event) = corner.chamfer_corner.as_ref() {
                 corner.bevel = event.definition.is_mitre();
+            } else if corner.pinch {
+                // #37786: chamfers that all shrink to the vertex meet there in no mitre
+                corner.bevel = false;
             }
         }
         let edgeuses = self
