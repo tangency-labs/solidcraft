@@ -114,6 +114,22 @@ fn a_solid_test_of_an_operand_moves_no_random_draw() {
     assert!(unmoved.unwrap());
 }
 
+/// A boolean that fails part way leaves its kernel's context saying that one is under way. The
+/// next call on that kernel starts without it: with it left on, a slide's union came out with
+/// another trim point in some runs, by which kernel it was handed.
+#[test]
+fn a_boolean_that_failed_is_not_under_way_in_the_next_call() {
+    all_fixes();
+    for _ in 0..20 {
+        let failed: Result<()> = run("fails", |k| {
+            k.context.set_doing_boolean(true);
+            Err(SolidError::invalid_input("test", "failed part way"))
+        });
+        assert!(failed.is_err());
+        assert!(run("next", |k| Ok(!k.context.doing_boolean())).unwrap());
+    }
+}
+
 /// A call that fails with a kernel error leaves the kernel's own words for the thread to
 /// take, once: the typed error keeps only the kernel's kind. A call that ends well leaves none.
 #[test]
