@@ -45,7 +45,12 @@ fn all(body: &Body, joint: Joint) -> BTreeMap<usize, Joint> {
 #[test]
 fn a_rip_parts_panels_of_any_shape_and_a_bend_holds_them() {
     let balls = two_balls();
-    assert_eq!((balls.face_count(), shared(&balls).len()), (2, 1), "two panels, and the circle they share once");
+    // The balls meet in one circle, 35 mm from each middle; it is in pieces where a ball's own seam crosses it.
+    let edges = balls.edges(1e-3).unwrap();
+    let circle: f64 = shared(&balls).into_keys().map(|e| edges[e].length).sum();
+    assert_eq!(balls.face_count(), 2, "two panels");
+    let want = std::f64::consts::TAU * (60.0f64.powi(2) - 35.0f64.powi(2)).sqrt();
+    assert!((circle - want).abs() < 1e-2, "the circle they share, once: {circle}, not {want}");
     let made = |joint| Masters::new(balls.clone(), 2.0, names(&balls), &all(&balls, joint)).unwrap();
     assert_eq!(made(Joint::Rip { gap: 1.0 }).pieces(), [vec![0], vec![1]]);
     assert_eq!(made(Joint::Bend { radius: 3.0 }).pieces(), [vec![0, 1]]);
