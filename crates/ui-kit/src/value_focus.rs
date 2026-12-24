@@ -250,6 +250,23 @@ pub fn canvas_value_fields(ctx: &egui::Context) -> Vec<(egui::Id, usize)> {
         .unwrap_or_default()
 }
 
+fn field_in_use_id() -> egui::Id {
+    egui::Id::unique("sc_field_in_use")
+}
+
+/// Note, once the form is drawn, its value field in use while no field of the form has the
+/// keyboard: the value is typed in its box in the view, or the keyboard is still on its way there.
+/// A message that takes the form's room keeps it in view ([`crate::Panel::feature_with_notice`]).
+pub fn note_field_in_use(ctx: &egui::Context, field: egui::Id) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.insert_temp(field_in_use_id(), (pass, field)));
+}
+
+/// The field [`note_field_in_use`] named this pass.
+pub(super) fn field_in_use(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.data(|data| data.get_temp::<(u64, egui::Id)>(field_in_use_id())).filter(|(pass, _)| *pass == ctx.cumulative_pass_nr()).map(|(_, field)| field)
+}
+
 fn value_focus_id() -> egui::Id {
     egui::Id::unique("sc_value_focus")
 }

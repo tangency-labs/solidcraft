@@ -7032,6 +7032,36 @@ fn missing_edge_label(s: &Session, p: Vec3) -> String {
     tr!("ui.fillet_missing_edge", point = &at)
 }
 
+/// The value field that gets the keyboard back after a pick or a click in the view: the one that
+/// had it, else the first. With the length of its text.
+fn value_field_in_use(d: &Dialog, fields: &[(egui::Id, usize)]) -> Option<(egui::Id, usize)> {
+    fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| fields.first()).copied()
+}
+
+fn refusal_shown_id() -> egui::Id {
+    egui::Id::unique("sc_dialog_refusal_shown")
+}
+
+/// What helps with the refusal `error` where it sits by a field of the form, and how the form
+/// scrolls to it. An unknown name's is by its editor; Edit Joint says what to pick again beside its
+/// picks, above or below (#32614).
+fn remedy_in_form(d: &Dialog, error: &str) -> Option<(egui::Rect, Option<egui::Align>)> {
+    if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
+        return Some((offer, Some(egui::Align::Center)));
+    }
+    let line = crate::dialogs_assembly::names_lost_pick(d, error).then(|| crate::scenario::rect_of("dialog:joint_error_0")).flatten()?;
+    Some((line, None))
+}
+
+/// Whether a message under the form leaves its value field in view while the value is typed in its
+/// box in the view. Not while a pick is asked for, which comes before any value, nor once the form
+/// has scrolled to a remedy of its own ([`note_rows`]).
+fn keeps_value_in_view(app: &SolveApp, d: &Dialog, ui: &egui::Ui) -> bool {
+    let shown = |error: &str| ui.data(|m| m.get_temp::<String>(refusal_shown_id())).as_deref() == Some(error);
+    let elsewhere = |error: &str| missing_pick(error) || (shown(error) && remedy_in_form(d, error).is_some());
+    !d.awaiting_pick && !d.awaits_required_pick() && !d.error.as_deref().or(app.preview.error.as_deref()).is_some_and(elsewhere)
+}
+
 /// The notes that end a dialog's form. The refusal itself is drawn under the form
 /// ([`refusal_rows`]), where it stays in view.
 pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
@@ -7051,7 +7081,7 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     {
         d.refuse(app, error);
     }
-    let shown_id = egui::Id::unique("sc_dialog_refusal_shown");
+    let shown_id = refusal_shown_id();
     if d.error.is_none() && app.preview.error.is_none() {
         ui.data_mut(|m| m.remove::<String>(shown_id));
     }
@@ -7075,15 +7105,11 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() else { return };
     // Where the remedy sits by a field, the form scrolls to it once: on OK at once, for a
     // preview's error once no field is being typed in (so the field never moves away while it is
-    // typed in). An unknown name's is by its editor; Edit Joint says what to pick again beside its
-    // picks, above or below (#32614).
+    // typed in).
     let typing = ui.ctx().memory(|m| m.focused().is_some());
     if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
-        let lost_pick = crate::dialogs_assembly::names_lost_pick(d, &error).then(|| crate::scenario::rect_of("dialog:joint_error_0")).flatten();
-        if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
-            ui.scroll_to_rect(offer, Some(egui::Align::Center));
-        } else if let Some(line) = lost_pick {
-            ui.scroll_to_rect(line, None);
+        if let Some((remedy, align)) = remedy_in_form(d, &error) {
+            ui.scroll_to_rect(remedy, align);
         }
         ui.data_mut(|m| m.insert_temp(shown_id, error));
     }
@@ -8759,6 +8785,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 };
                 let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
+                if let Some((field, _)) = value_field_in_use(d, &fields).filter(|_| keeps_value_in_view(app, d, ui)) {
+                    crate::ui_kit::note_field_in_use(ctx, field);
+                }
                 value_fields = fields;
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
@@ -8902,8 +8931,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
     if d.restore_value_focus && !pointer_busy {
         d.restore_value_focus = false;
-        let target = value_fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| value_fields.first());
-        if let Some(&(id, length)) = target {
+        if let Some((id, length)) = value_field_in_use(&d, &value_fields) {
             d.focus = false;
             ctx.memory_mut(|memory| memory.request_focus(id));
             if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {

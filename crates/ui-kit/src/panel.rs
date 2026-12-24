@@ -383,11 +383,15 @@ pub struct StackSlot {
     pub folded: bool,
 }
 
-/// Scroll the form just enough to show the field being typed in, when a message under the form
-/// has taken the room it was in.
-fn keep_focus_in_view(ui: &Ui) {
-    let focused = ui.ctx().memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id));
-    if let Some(field) = focused.filter(|field| field.layer_id == ui.layer_id() && ui.min_rect().contains_rect(field.rect)) {
+/// Scroll the form just enough to show the field in use, when a message under the form has taken
+/// the room it was in: the field being typed in, else the one the host names
+/// ([`crate::note_field_in_use`]) if it shows in `whole`, the form's room without the message. One
+/// the user scrolled away from stays away.
+fn keep_field_in_view(ui: &Ui, whole: egui::Rect) {
+    let in_form = |id| ui.ctx().read_response(id).filter(|field| field.layer_id == ui.layer_id() && ui.min_rect().contains_rect(field.rect));
+    let typed_in = ui.ctx().memory(|m| m.focused()).and_then(in_form);
+    let field = typed_in.or_else(|| crate::value_focus::field_in_use(ui.ctx()).and_then(in_form).filter(|field| whole.intersects(field.rect)));
+    if let Some(field) = field {
         ui.scroll_to_rect(field.rect.expand(Tokens::get().space_4), None);
     }
 }
@@ -1210,12 +1214,13 @@ impl<'a> Panel<'a> {
             let notice_grew = notice_height > fitted + 0.5;
             ui.ctx().data_mut(|d| d.insert_temp(fitted_key, notice_height));
             let notice_gap = if notice_height > 0.0 { ui.spacing().item_spacing.y } else { 0.0 };
-            let fields_height = (room - notice_height - notice_gap).max(0.0);
-            let fields_height = match self.body_height {
-                Some(height) => fields_height.min(height),
-                None => self.body_rows.map_or(fields_height, |rows| fields_height.min(rows * t.control_height + t.space_12 * 2.0)),
+            let held = |height: f32| match self.body_height {
+                Some(limit) => height.min(limit),
+                None => self.body_rows.map_or(height, |rows| height.min(rows * t.control_height + t.space_12 * 2.0)),
             };
+            let fields_height = held((room - notice_height - notice_gap).max(0.0));
             let fields_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), fields_height));
+            let whole = egui::Rect::from_min_size(fields_rect.min, vec2(fields_rect.width(), held(room)));
             let state = if collapsed.as_deref().copied().unwrap_or(false) {
                 solidcraft_ui_registry::publish_count("dialog:body:content_height", 0.0);
                 ui.ctx().data_mut(|d| d.insert_temp(self.id.with("body_wants"), 0.0_f32));
@@ -1245,7 +1250,7 @@ impl<'a> Panel<'a> {
                                 .show(ui, |ui| {
                                     let state = body(ui);
                                     if notice_grew {
-                                        keep_focus_in_view(ui);
+                                        keep_field_in_view(ui, whole);
                                     }
                                     state
                                 })

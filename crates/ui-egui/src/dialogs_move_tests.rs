@@ -505,6 +505,34 @@ fn sketch_move_box_follows_the_dragged_arrow_and_tab() {
     assert!((p.x - 10.0).abs() < 1e-6 && (p.y - 12.0).abs() < 1e-6, "moved along Y: {p:?}");
 }
 
+/// #39149: the picked geometry brings up "Type a distance or an angle to move by" while the
+/// distance is typed in the box in the view. In a low window the message takes the room X Distance
+/// was in, and the form scrolls just enough to show it. Without a message it stays at its top.
+#[test]
+fn a_refusal_keeps_the_distance_typed_in_the_view_in_view() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Flat"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    let point = h.app.run("sketch.point", json!({"point": [10, 5]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.run("sketch.point", json!({"point": [-30, -20]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.step(&json!({"start": "sketch.move"})).unwrap();
+    h.frames(30);
+    let rect = |name: &str| crate::scenario::rect_of(name);
+    assert!(rect("dialog:notice").is_none(), "nothing picked yet: no message");
+    assert_eq!(crate::scenario::count_of("dialog:body:scroll_y"), Some(0.0), "and no scrolling");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchPoint { id: format!("{sketch}:{point}") }];
+    h.frames(30);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box in the view has the keyboard");
+    assert!(rect("dialog:notice").is_some(), "the message shows");
+    let (body, field) = (rect("dialog:body:viewport").expect("the form"), rect("dialog:widget:X Distance").expect("X Distance"));
+    assert!(body.contains_rect(field), "{field:?} in {body:?}");
+}
+
 /// Dragging a sketch move's ring shows its Angle in the box, the field Tab then steps from.
 #[test]
 fn sketch_move_ring_drag_shows_the_angle() {

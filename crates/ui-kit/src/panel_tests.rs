@@ -2632,3 +2632,69 @@ fn another_feature_notice_starts_at_its_top() {
     }
     assert_eq!(states(), kept, "no scroll state is left behind for each message");
 }
+
+/// A value typed in its box in the view leaves the form without the keyboard. A message then keeps
+/// the field the host names in view, if the message is what covers it (#39149): a field below the
+/// form's room, or none named, scrolls nothing.
+#[test]
+fn a_feature_notice_keeps_the_field_typed_elsewhere_in_view() {
+    const ROW: f32 = 28.0;
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
+    for (named, scrolls) in [(Some(8), true), (Some(15), false), (None, false)] {
+        let ctx = crate::test_support::context();
+        let draw = |message: f32| {
+            let field = std::cell::Cell::new(egui::Rect::NOTHING);
+            for frame in 0..30 {
+                registry::clear_handles();
+                let input = egui::RawInput { screen_rect: Some(vp), time: Some(f64::from(frame) * 0.1), ..Default::default() };
+                let _ = crate::test_support::raw_frame(&ctx, input, |_| {
+                    DialogButtons::Bottom.publish(&ctx);
+                    let side = crate::frame::Side::Right;
+                    let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                    let panel = Panel::new(
+                        "Hole",
+                        egui::Id::unique("named"),
+                        anchor,
+                        vp,
+                        side,
+                        Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side),
+                    );
+                    panel.window(&ctx).show(&ctx, |ui| {
+                        let heading = FeatureOptions {
+                            icon: "fillet",
+                            title: "Hole",
+                            drag_key: "",
+                            moved: egui::Vec2::ZERO,
+                            docked: anchor,
+                            apply_label: None,
+                        };
+                        let form = |ui: &mut egui::Ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for row in 0..20 {
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(100.0, ROW), egui::Sense::hover());
+                                if named == Some(row) {
+                                    let response = ui.interact(rect, egui::Id::unique("named_field"), egui::Sense::click());
+                                    note_field_in_use(ui.ctx(), response.id);
+                                    field.set(rect);
+                                }
+                            }
+                            ComputeStatus { text: None, busy: false, applying: false }
+                        };
+                        let notice = |ui: &mut egui::Ui, _new: bool| {
+                            if message > 0.0 {
+                                ui.allocate_exact_size(egui::vec2(ui.available_width(), message), egui::Sense::hover());
+                            }
+                        };
+                        let keyed = (egui::IdSalt::new("test"), notice);
+                        panel.feature_with_notice(ui, heading, (false, true), None, form, keyed, None::<(f32, fn(&mut egui::Ui))>);
+                    });
+                });
+            }
+            (registry::rect_of("dialog:body:viewport").unwrap(), field.get(), registry::count_of("dialog:body:scroll_y").unwrap())
+        };
+        let (form, field, offset) = draw(0.0);
+        assert_eq!((form.contains_rect(field), offset), (scrolls, 0.0), "row {named:?} without a message: {field:?} in {form:?}");
+        let (form, field, offset) = draw(100.0);
+        assert_eq!((form.contains_rect(field), offset > 0.0), (scrolls, scrolls), "row {named:?} with one: {field:?} in {form:?}");
+    }
+}
