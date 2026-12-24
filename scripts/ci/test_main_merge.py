@@ -3,6 +3,8 @@
 
 Builds small throwaway git repositories; needs only git.
 """
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -205,6 +207,40 @@ class Reuse(unittest.TestCase):
                    "runs?head_sha=abc": {"workflow_runs": [run]}})
         self.assertEqual(main_merge.passing_run("o/r", "abc", "t", 7, "o/r", "b", main_merge.LINT_PREFIX), "u5")
         self.assertEqual(main_merge.passing_run("o/r", "abc", "t", 7, "o/r", "b"), "")
+
+    def carried(self, *flags):
+        """What main() prints for head `new`, whose files are those of `old`."""
+        real = main_merge.git, main_merge.merge_chain, sys.argv, os.environ.get("GH_TOKEN")
+        main_merge.git = lambda *a: "tree\n"
+        main_merge.merge_chain = lambda base, head: self.chain
+        sys.argv = ["main_merge.py", "--base", "b", "--head", "new", "--repo", "o/r", "--pr", "7", "--head-repo", "o/r", "--head-ref", "x", *flags]
+        os.environ["GH_TOKEN"] = "t"
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                main_merge.main()
+        finally:
+            main_merge.git, main_merge.merge_chain, sys.argv = real[:3]
+            os.environ.pop("GH_TOKEN") if real[3] is None else os.environ.update(GH_TOKEN=real[3])
+        return out.getvalue().strip()
+
+    def test_full_ci_carries_the_same_commit_and_a_clean_merge_but_not_another_commit_with_the_same_files(self):
+        run = {"id": 5, "pull_requests": [{"number": 7}], "html_url": "u5", "head_sha": "old"}
+        jobs = {"jobs": [{"name": "Native Linux tests", "conclusion": "success"}]}
+        self.chain = []
+        # this very commit passed
+        self.fake({"/jobs": jobs, "runs?head_sha=new": {"workflow_runs": [run]}})
+        self.assertEqual(self.carried("--not-by-tree"), "carried=u5")
+        # it merges main into a commit that passed
+        self.chain = ["old"]
+        self.fake({"/jobs": jobs, "runs?head_sha=old": {"workflow_runs": [run]}})
+        self.assertEqual(self.carried("--not-by-tree"), "carried=u5")
+        # another commit with the same files passed: a push carries it, full-ci does not
+        self.chain = []
+        self.fake({"/jobs": jobs, "runs?head_sha=old": {"workflow_runs": [run]}, "runs?branch=x": {"workflow_runs": [run]}})
+        self.assertEqual(self.carried(), "carried=u5")
+        self.assertEqual(self.carried("--not-by-tree"), "carried=")
+
 
 if __name__ == "__main__":
     unittest.main()
