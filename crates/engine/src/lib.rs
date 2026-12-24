@@ -5341,6 +5341,15 @@ impl Session {
         self.model.refingerprint_shared(&self.doc, keep);
     }
 
+    /// Give the names an older build gave the caps of two-sided extrudes, and that could not be
+    /// settled as the design opened, as today once a command makes them clear ([`cmd::cap_names`]).
+    fn settle_cap_names(&mut self) {
+        let left = self.doc.features.iter().any(|f| !f.old_cap_names.is_empty());
+        if left && self.active_sketch.is_none() && !self.model.is_stale() && !self.rechecking() {
+            cmd::cap_names::settle(self);
+        }
+    }
+
     /// Hidden construction geometry stays hidden when the design renames it, or undo or redo
     /// gives it another name (#4353): the hidden list keeps it by name. A name another
     /// construction still has (one in another component) stays listed beside the new one. A
@@ -6549,6 +6558,7 @@ impl Session {
                         }
                         self.pin_body_names();
                         self.pin_dropped_link_names();
+                        self.settle_cap_names();
                     }
                     // Checkpoint restoration restores matching provenance with history;
                     // its rollback delta must not re-mark the reverted owners.

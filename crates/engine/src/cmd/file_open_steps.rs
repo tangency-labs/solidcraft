@@ -243,7 +243,7 @@ impl OpenSteps {
         // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
         let mut opened = opened;
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
-        if !rebuild && opened.doc.pieces_named_before {
+        if !rebuild && opened.doc.has_names_to_settle() {
             let saved = self.stale.as_ref().or(self.taken.as_ref()).or(self.names.as_ref());
             self.linked.extend(super::super::piece_names::settle(&mut opened, saved));
         }
