@@ -1307,7 +1307,7 @@ fn curved_pair_gap_uses_the_solid_boundaries_at_the_cutoff() {
     let gap = 5.0;
     let margin = 1e-5;
     let mut work = GapWork::new(usize::MAX);
-    let measured = geometry.gaps(&s, f64::INFINITY, &mut work).unwrap();
+    let measured = geometry.gaps_within(&s, f64::INFINITY, &mut work).unwrap();
     assert_eq!(work.accuracy.method(), "brep");
     assert_eq!(measured.len(), 1);
     assert!((measured[0].mm - gap).abs() <= margin, "distance {}", measured[0].mm);
@@ -1320,17 +1320,18 @@ fn curved_pair_gap_uses_the_solid_boundaries_at_the_cutoff() {
     assert!((a.dist(b) - gap).abs() <= margin);
     assert!((a.len() - 10.0).abs() <= 1e-8, "point on A: {a:?}");
     assert!((b.dist(Vec3::new(15.0, 20.0, 0.0)) - 10.0).abs() <= 1e-8, "point on B: {b:?}");
-    let below = geometry.gaps(&s, gap - margin, &mut work).unwrap();
+    let below = geometry.gaps_within(&s, gap - margin, &mut work).unwrap();
     assert!(below.is_empty(), "the gap is outside the lower cutoff");
-    let above = geometry.gaps(&s, gap + margin, &mut work).unwrap();
+    let above = geometry.gaps_within(&s, gap + margin, &mut work).unwrap();
     assert_eq!(above.len(), 1, "the gap is inside the upper cutoff");
 
     let mut work = GapWork { solid_polls: 0, ..GapWork::new(usize::MAX) };
-    let fallback = geometry.gaps(&s, f64::INFINITY, &mut work).unwrap();
+    let fallback = geometry.gaps_within(&s, gap + 1.0, &mut work).unwrap();
     assert_eq!(fallback.len(), 1);
     assert_eq!(work.accuracy.method(), "mesh");
     let error = (fallback[0].mm - gap).abs();
     assert!(error > margin && error <= work.accuracy.error, "{error} vs {}", work.accuracy.error);
+    assert!(geometry.gaps_within(&s, gap - 1.0, &mut work).unwrap().is_empty());
 }
 
 #[test]
@@ -1351,7 +1352,7 @@ fn gaps_on_driven_boxes_respect_the_cutoff_and_work_limit() {
             (["Slider:1", "Stop:1"], slider_to(70.0, 80.0)),
         ];
         for cutoff in [0.001, 2.0, f64::INFINITY] {
-            let gaps = geometry.gaps(&s, cutoff, &mut GapWork::new(usize::MAX)).unwrap();
+            let gaps = geometry.gaps_within(&s, cutoff, &mut GapWork::new(usize::MAX)).unwrap();
             assert_eq!(gaps.len(), expected.iter().filter(|(_, mm)| *mm <= cutoff).count(), "{travel}, cutoff {cutoff}");
             assert!(gaps.windows(2).all(|pair| pair[0].mm <= pair[1].mm));
             let mut seen = std::collections::BTreeSet::new();
@@ -1365,7 +1366,7 @@ fn gaps_on_driven_boxes_respect_the_cutoff_and_work_limit() {
         }
     }
 
-    match geometry.gaps(&s, f64::INFINITY, &mut GapWork::new(0)) {
+    match geometry.gaps_within(&s, f64::INFINITY, &mut GapWork::new(0)) {
         Err(e) => assert_eq!(super::ran_out(&e), Some("work")),
         Ok(_) => panic!("a gap search needs kernel work"),
     }
@@ -1376,10 +1377,10 @@ fn a_proved_contact_survives_an_undecided_later_pair() {
     let (s, geometry) = rig();
     let cutoff = 100.0;
     let mut first = GapWork { solid_polls: 0, ..GapWork::new(usize::MAX) };
-    assert_eq!(geometry.only(0).gaps(&s, cutoff, &mut first).unwrap().len(), 1);
+    assert_eq!(geometry.only(0).gaps_within(&s, cutoff, &mut first).unwrap().len(), 1);
     assert!(first.spent > 0);
     let limited = || GapWork { solid_polls: 0, ..GapWork::new(first.spent) };
-    let error = geometry.gaps(&s, cutoff, &mut limited()).err().unwrap();
+    let error = geometry.gaps_within(&s, cutoff, &mut limited()).err().unwrap();
     assert_eq!(super::ran_out(&error), Some("work"));
     assert!(geometry.contact_gap(&s, cutoff, &mut limited()).unwrap().is_some());
 }
@@ -1392,14 +1393,14 @@ fn gaps_and_depth_use_only_solids_after_contact_setup() {
         cached.mesh = std::sync::Arc::new(Mesh::default());
     }
     let mut work = GapWork::new(0);
-    assert!(geometry.gaps(&s, 1e-3, &mut work).unwrap().is_empty());
+    assert!(geometry.gaps_within(&s, 1e-3, &mut work).unwrap().is_empty());
     assert_eq!(work.spent, 0, "apart: no mesh distance work");
     let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
     assert!(hits.is_empty() && complete);
     let depths = geometry.depths(&s, &mut 0, usize::MAX, None).unwrap();
     assert_eq!(depths.len(), 1);
     assert!(depths.iter().all(|d| d.upper <= d.tolerance));
-    assert_eq!(geometry.gaps(&s, f64::INFINITY, &mut GapWork::new(usize::MAX)).unwrap().len(), 1);
+    assert_eq!(geometry.gaps_within(&s, f64::INFINITY, &mut GapWork::new(usize::MAX)).unwrap().len(), 1);
 }
 
 #[test]
@@ -1411,7 +1412,7 @@ fn a_body_inside_another_has_zero_solid_gap() {
     let geometry = ContactGeometry::new(&s).unwrap();
     // The boundaries are 3 mm apart, but the smaller solid is entirely in the
     // larger one. Their material distance is zero, even at a cutoff of zero.
-    let gaps = geometry.gaps(&s, 0.0, &mut GapWork::new(usize::MAX)).unwrap();
+    let gaps = geometry.gaps_within(&s, 0.0, &mut GapWork::new(usize::MAX)).unwrap();
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0].mm, 0.0);
     assert_eq!(gaps[0].at.0, gaps[0].at.1);

@@ -1015,11 +1015,13 @@ fn check_nested_clearance(s: &mut Session, end: f64, step: f64, gap: impl Fn(f64
     let r = run(s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": end, "step": step, "report_gaps": true}));
     assert!(r["stopped_by"].is_null() && r["budget_ran_out"].is_null(), "{r}");
     let samples = r["samples"].as_array().unwrap();
-    assert_eq!(num(&samples.last().unwrap()["value"]), end, "{r}");
+    assert_eq!(samples.len(), (end / step).round() as usize + 1, "{r}");
     let error = num(&r["gap_tolerance_mm"]);
     assert!((0.0..0.2).contains(&error), "{r}");
-    for sample in samples {
-        let expected = gap(num(&sample["value"]));
+    for (index, sample) in samples.iter().enumerate() {
+        let value = step * index as f64;
+        assert!((num(&sample["value"]) - value).abs() < 1e-10, "{r}");
+        let expected = gap(value);
         let measured = num(&sample["min_gap_mm"]);
         assert!((measured - expected).abs() <= error + 1e-10, "{sample}: gap {expected}, reported error {error}");
     }
@@ -1027,13 +1029,14 @@ fn check_nested_clearance(s: &mut Session, end: f64, step: f64, gap: impl Fn(f64
     check_nested_lower_limit(s, lower_limit, if lower_limit == -1.0 { 0.16 } else { 0.03 });
 }
 
-fn check_nested_lower_limit(s: &mut Session, lower_limit: f64, tolerance: f64) {
+fn check_nested_lower_limit(s: &mut Session, lower_limit: f64, tolerance: f64) -> Value {
     let r = run(s, "joint.find_limits", json!({"joint": "Clearance"}));
     let v = &r["values"][0];
     assert!(by_parts(&v["min_by"], "Fixed:1", "Moving:1"), "{r}");
     let min = num(&v["min"]);
     assert!((min - lower_limit).abs() < tolerance, "expected a stop near {lower_limit}, got {r}");
     assert!(v["max"].is_null() && v["max_by"] == "range", "{r}");
+    v["min_by"]["at"].clone()
 }
 
 #[test]
@@ -1094,7 +1097,9 @@ fn nested_clearance_limits_of_four_pins_modelled_far_from_the_origin() {
         "joint.as_built",
         json!({"type": "slider", "a": 0, "b": "Moving", "at": {"occurrence": 0, "point": translation, "z": z}, "name": "Clearance"}),
     );
-    check_nested_lower_limit(&mut s, -2.0, 0.03);
+    let hit = check_nested_lower_limit(&mut s, -2.0, 0.03);
+    let height: f64 = (0..3).map(|i| (num(&hit[i]) - translation[i]) * z[i]).sum();
+    assert!((height - 10.0).abs() < 0.02, "the shoulder reaches the fixed plate at z = 10: {hit}");
 }
 
 #[test]

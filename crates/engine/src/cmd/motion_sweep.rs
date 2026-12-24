@@ -477,7 +477,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // A work cap stops the sweep with what it found (#5963): `ran` names the one that ran out.
     let mut ran: Option<&'static str> = None;
     let place = |g: &ContactGeometry, i: usize| part_place(&s.doc, g.body_path(i));
-    let Some(start) = within(geometry.gaps(&t, touch, &mut work), &mut ran)? else {
+    let Some(start) = within(geometry.gaps_within(&t, touch, &mut work), &mut ran)? else {
         return Ok(unchecked(from, ran, &geometry, work.accuracy, t.doc.clone()));
     };
     let touching: BTreeSet<(MemberKey, MemberKey)> = start.iter().map(|g| member_pair(&g.a.0, &g.b.0)).collect();
@@ -648,7 +648,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         let Some((i, (a, b))) = deeper.and_then(|i| resting.members(i).map(|m| (i, m))) else { return Ok(None) };
         // The penetration has already proved contact. Look for its position
         // with the remaining work and retain the stop when that work runs out.
-        let at = match resting.only(i).gaps(t, touch, work) {
+        let at = match resting.only(i).gaps_within(t, touch, work) {
             Ok(gaps) => gaps.into_iter().next().map_or((Vec3::ZERO, Vec3::ZERO), |g| g.at),
             Err(error) if ran_out(&error).is_some() => (Vec3::ZERO, Vec3::ZERO),
             Err(error) => return Err(error),
@@ -991,7 +991,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
 /// Locate an already proved contact independently of the sweep's work count.
 fn onset_gap(geometry: &ContactGeometry, i: usize, s: &Session, accuracy: &mut GapAccuracy, budget: usize) -> Option<Gap> {
     let mut work = GapWork::new(budget);
-    let gaps = geometry.only(i).gaps(s, f64::INFINITY, &mut work);
+    let gaps = geometry.only(i).gaps_within(s, f64::INFINITY, &mut work);
     accuracy.include(work.accuracy);
     gaps.ok()?.into_iter().next()
 }

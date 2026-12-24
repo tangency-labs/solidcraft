@@ -1428,21 +1428,21 @@ impl GapWork {
 impl ContactGeometry {
     /// The gap between the nearest bodies of each pair of set members in `s`, up to
     /// `cutoff`, nearest first. The mesh traversal charges its work to the sweep budget.
-    pub(super) fn gaps(&self, s: &Session, cutoff: f64, work: &mut GapWork) -> Result<Vec<Gap>> {
-        self.gaps_at_precision(s, cutoff, self.gap_precision(), false, work)
+    pub(super) fn gaps_within(&self, s: &Session, cutoff: f64, work: &mut GapWork) -> Result<Vec<Gap>> {
+        self.gaps(s, cutoff, self.gap_precision(), false, work)
     }
 
     /// Find a contact for a stop. A single proved contact is sufficient.
     pub(super) fn contact_gap(&self, s: &Session, cutoff: f64, work: &mut GapWork) -> Result<Option<Gap>> {
-        Ok(self.gaps_at_precision(s, cutoff, self.gap_precision(), true, work)?.into_iter().next())
+        Ok(self.gaps(s, cutoff, self.gap_precision(), true, work)?.into_iter().next())
     }
 
     /// Report clearances with a target width of 10 µm per metre of body size.
     pub(super) fn reported_gaps(&self, s: &Session, work: &mut GapWork) -> Result<Vec<Gap>> {
-        self.gaps_at_precision(s, f64::INFINITY, self.scale() * 1e-5, false, work)
+        self.gaps(s, f64::INFINITY, self.scale() * 1e-5, false, work)
     }
 
-    fn gaps_at_precision(&self, s: &Session, cutoff: f64, precision: f64, any_contact: bool, work: &mut GapWork) -> Result<Vec<Gap>> {
+    fn gaps(&self, s: &Session, cutoff: f64, precision: f64, any_contact: bool, work: &mut GapWork) -> Result<Vec<Gap>> {
         let frames = self.frames(s)?;
         let fallback = OnceCell::new();
         let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
