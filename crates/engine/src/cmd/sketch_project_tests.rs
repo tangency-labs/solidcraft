@@ -604,6 +604,15 @@ fn a_face_whose_holes_touch_at_a_corner_point_projects_with_a_current_link() {
         run(&mut s, "parameters.change", json!({"name": "h", "expression": "6 mm"}));
         let sk = evaluated(&s, sketch);
         assert!(!sk.link(&link).unwrap().lost, "turned {turn}: {:?}", sk.link(&link));
+        // The border moved up with the face, from z 4 to 6.
+        let state = s.model.state();
+        let ss = state.sketch(sketch).unwrap();
+        let points = ss.sketch.link_points(&link);
+        assert!(!points.is_empty(), "turned {turn}");
+        for p in points {
+            let at = ss.plane.to_world(ss.sketch.points[p].pos);
+            assert!((at.z - 6.0).abs() < 1e-9, "turned {turn}: {at:?}");
+        }
     }
 }
 
