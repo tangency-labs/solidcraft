@@ -154,6 +154,7 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
     soft_selection::show(app, ui);
     controls::transform_frame(app, ui);
     translation_snap::show(app, ui);
+    point_snap::show(app, ui);
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.fit"), crate::ui_kit::Button::Normal).clicked() {
             fit(app);
