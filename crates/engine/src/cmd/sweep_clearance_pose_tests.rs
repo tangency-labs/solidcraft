@@ -22,30 +22,36 @@ fn joint(s: &Session, name: &str) -> u64 {
 }
 
 /// #39282: when the measurements run out before the least gap is settled, the reply gives the range
-/// it lies in and is not certain, and nothing is said to be clear. A 10 mm cube slid 100 mm along
-/// x past a post of radius 5 about (53, 18) comes within 3 mm of it. The six positions of a step of
-/// 20 mm leave six of the twelve measurements for the stretches between them.
+/// it lies in and is not certain, and nothing is said to be clear. A 10 mm cube is slid along
+/// (1, 1, 0) past a post of radius 5 about (53, 32). Its corner that starts at (10, 0) keeps
+/// (53 - 10 - 32) / √2 = 7.778 mm to the side of the post's axis, so it comes within 2.778 mm of the
+/// post, at (53 - 10 + 32) / √2 = 53.03. No box is square to that way, so boxes do not tell. The six
+/// positions of a step of 20 mm leave six of the twelve measurements for the stretches between them.
 #[test]
 fn measurements_that_run_out_leave_a_range() {
     let mut s = Session::default();
     block(&mut s, "Carriage", "Block", 0.0);
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "component.create", json!({"name": "Column"}));
-    run(&mut s, "solid.cylinder", json!({"base": [53, 18, 0], "radius": 5, "height": 10, "body_name": "Post"}));
+    run(&mut s, "solid.cylinder", json!({"base": [53, 32, 0], "radius": 5, "height": 10, "body_name": "Post"}));
     let o = occurrence(&s, "Carriage");
-    let p = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 20, "clearance": 4, "gap_tolerance": 1e-4});
+    let p = json!({"occurrence": o, "direction": [1, 1, 0], "from": 0, "to": 100, "step": 20, "clearance": 4, "gap_tolerance": 0.01});
+    let want = 11.0 / 2.0_f64.sqrt() - 5.0;
+    let range = |r: &Value| (r["pairs"][0]["min_clearance_at_least"].as_f64().unwrap(), r["pairs"][0]["min_clearance"].as_f64().unwrap());
     let limit = pose_counts::MeasurementLimitGuard::set(12);
     let r = run(&mut s, SWEEP, p.clone());
+    let (floor, least) = range(&r);
     let pair = &r["pairs"][0];
-    let (least, floor) = (pair["min_clearance"].as_f64().unwrap(), pair["min_clearance_at_least"].as_f64().unwrap());
     assert_eq!((&r["certain"], &pair["certain"]), (&json!(false), &json!(false)), "{r}");
-    assert!(floor <= 3.0 && 3.0 <= least + 1e-6 && least - floor > 1e-4, "{r}");
+    assert!(floor <= want && want <= least + 1e-6 && least - floor > 0.01, "{r}");
     assert!(pair["uncertain"].as_str().unwrap().contains("ran out"), "{r}");
     assert!(r["sampling"].as_str().unwrap().contains("not every pair is settled"), "{r}");
-    assert!(r["measurements"].as_u64().unwrap() <= 13, "{r}");
+    assert!(r["measurements"].as_u64().unwrap() <= 12, "{r}");
     drop(limit);
     let r = run(&mut s, SWEEP, p);
+    let (floor, least) = range(&r);
     assert_eq!((&r["certain"], &r["pairs"][0]["certain"]), (&json!(true), &json!(true)), "with enough of them: {r}");
+    assert!(floor <= want + 1e-6 && want <= least + 1e-6 && least - floor <= 0.01 + 1e-5, "{r}");
 }
 
 /// Stopped at any point, a sweep followed between its positions is refused whole and leaves the
@@ -56,7 +62,7 @@ fn a_cancelled_search_between_the_positions_changes_nothing() {
     struct After(AtomicUsize);
     impl solidcraft_kernel::watch::Watch for After {
         fn cancelled(&self) -> bool {
-            self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
+            self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
         }
         fn progress(&self, _: &'static str, _: usize, _: usize) {}
     }
