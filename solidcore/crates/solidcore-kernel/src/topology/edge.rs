@@ -72,8 +72,9 @@
 //!   degrees of each other there, the answer is upstream's.
 //! - **A reading that crossed back comes last** (not upstream). Where the faces part by less than
 //!   the tolerance beside the edge and cross again, the stepped reading is the side beyond that
-//!   crossing (`query::edge::radial_sector_classify_stepped`). It is the answer only where no
-//!   other of the ten points puts the face inside a sector without such a crossing. Where a
+//!   crossing (`query::edge::radial_sector_classify_stepped`). It is the answer unless another of
+//!   the ten points shows the faces more than the tolerance apart on the side they leave the edge
+//!   on, which faces that only touch never are. Where a
 //!   cylinder of radius 4.5 leaves a plane at 0.0061 degrees along its axis, the middle of their
 //!   crossing line can lie 0.013 mm from its other branch, the two within 2e-5 between them: read
 //!   there, the cylinder's outside wall was taken for the inside one, and an Intersect kept the
@@ -161,7 +162,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::edge::{
     lamina_side_classify_at_edge, radial_sector_classify_at_edge, radial_sector_of_curve_classify,
-    CurveSectorClass, RadialSectorClass,
+    CurveSectorClass, RadialSectorClass, SideRead,
 };
 use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::Surface;
@@ -883,17 +884,17 @@ pub fn find_radial_sector_between(
         return Ok(out);
     }
 
-    // for 10 points along the edge until one classifies uniquely, (not upstream) by a reading
-    // that has not crossed back; `beyond` is the first answer read past such a crossing
+    // for 10 points along the edge until one classifies uniquely; (not upstream) an answer read
+    // past a crossing back is kept in `beyond`, and gives way only to one read where the faces
+    // have parted on the side they leave the edge on
     let mut beyond = None;
     for ii in 0u32..10 {
         let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
-        let mut crossed_back = false;
 
         // for every candidate edgeuse
         for &eu in &cands {
             // classify given edgeuse against current candidate edgeuse
-            let (class, back) = match crate::query::edge::radial_sector_classify_stepped(
+            let (class, side) = match crate::query::edge::radial_sector_classify_stepped(
                 k,
                 b,
                 e,
@@ -912,14 +913,13 @@ pub fn find_radial_sector_between(
                         .into_error());
                 }
             };
-            crossed_back |= back;
 
             let Some(sector) = sector_of_class(b, e, eu, class)? else {
                 continue;
             };
-            if crossed_back {
-                beyond.get_or_insert(sector);
-            } else if beyond.is_none() || class == RadialSectorClass::Inside {
+            if beyond.is_none() && side == SideRead::CrossedBack {
+                beyond = Some(sector);
+            } else if beyond.is_none() || side == SideRead::Parted {
                 return Ok(sector);
             }
             break;

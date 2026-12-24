@@ -202,11 +202,13 @@ from their directions (`side_by_points`). The two edges may lie up to the tolera
 offset is no side. A ball of radius 40 dipped 2e-5 into a cone's base was put on the wrong side of
 it at some positions, by rounding, and the cut refused. Where two faces part by less than the
 tolerance before they cross again, the steps run on past that second crossing and read the other
-side. The side at the edge shows it (`crossed_back`), and the edge's other points are asked before
-such a reading is used. A cylinder's wall that leaves a plane at 0.0061° along the cylinder's axis
-crosses it in a hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's other
-branch, the walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region
-gives the class: `region_keep` reads its void flag.
+side. The side at the edge shows it (`side_read`), and such a reading gives way to one at another of
+the edge's points where the two are more than the tolerance apart on the side they leave the edge
+on. Faces that only touch never are, so a coil cut out of the rod it touches keeps the first
+reading. A cylinder's wall that leaves a plane at 0.0061° along the cylinder's axis crosses it in a
+hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's other branch, the
+walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
+class: `region_keep` reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 
