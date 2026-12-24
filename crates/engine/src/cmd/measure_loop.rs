@@ -49,7 +49,7 @@ fn inside(body: &ModelBody, edges: &[usize]) -> Result<f64, &'static str> {
     let mut segs: Vec<Seg2> = Vec::new();
     for (at, forward) in ring {
         let pieces: &[PlanarPiece] = read.get(at).and_then(Option::as_deref).ok_or(NOT_READ)?;
-        let along: Option<Vec<Vec<Seg2>>> = pieces.iter().map(|piece| crate::drawing_view::edge_piece_segs(piece)).collect();
+        let along: Option<Vec<Vec<Seg2>>> = pieces.iter().map(crate::drawing_view::edge_piece_segs).collect();
         let along = along.ok_or(NOT_READ)?.concat();
         if forward {
             segs.extend(along);
