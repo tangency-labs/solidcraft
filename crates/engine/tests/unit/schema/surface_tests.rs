@@ -924,8 +924,8 @@ fn surface_patch_names_a_missed_edge_point_as_parameters_write_it() {
 /// CLI: a curved half-cylinder (`R = 10, z = 0..10`) sewn along its top rim `z = 10` to two
 /// quarter-cylinders (splitting its far rim into two edges), then extended `5 mm` along its free
 /// bottom rim (`z = 0`), saved at `785.3981633974483 mm²` with 3 faces and 10 edges (#34349).
-/// Opened now with `offset-extend-preserve-side-splits.txt` active, the recheck keeps the exact
-/// same area, face count, and 10 split edges without reporting that the body came out differently.
+/// Opened now, the recheck keeps the exact same area, face count, and 10 split edges without
+/// reporting that the body came out differently.
 #[test]
 fn a_curved_surface_extend_with_split_far_rim_saved_by_0_69_0_open_and_rechecks_as_saved() {
     let saved_area = 785.3981633974483;

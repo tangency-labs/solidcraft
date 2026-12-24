@@ -434,6 +434,35 @@ pub fn extend_sheet_measured(
     how: Continuation,
     measure: Measure,
 ) -> Result<(Body, Option<ExtendNote>)> {
+    extend_sheet_with_splits(sheet, order, edge, distance, how, measure, false)
+}
+
+/// [`extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
+/// whole-box face (`preserve_side_splits`), for a caller growing one face taken from a
+/// multi-face sheet whose edge count or neighbour sewing relies on those splits (#34349).
+///
+/// # Errors
+/// Those of [`extend_sheet_measured`].
+pub fn extend_sheet_keeping_splits(
+    sheet: &Body,
+    order: &Order,
+    edge: usize,
+    distance: f64,
+    how: Continuation,
+    measure: Measure,
+) -> Result<(Body, Option<ExtendNote>)> {
+    extend_sheet_with_splits(sheet, order, edge, distance, how, measure, true)
+}
+
+fn extend_sheet_with_splits(
+    sheet: &Body,
+    order: &Order,
+    edge: usize,
+    distance: f64,
+    how: Continuation,
+    measure: Measure,
+    keep_side_splits: bool,
+) -> Result<(Body, Option<ExtendNote>)> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(Error::Argument);
     }
@@ -449,7 +478,9 @@ pub fn extend_sheet_measured(
         let faces = brep_p1::faces(b, None)?;
         match faces.as_slice() {
             [] => return Ok(Err(Error::Unsupported("a sheet with no faces"))),
-            [f] => return one_face(k, b, *f, picked, how, distance, measure),
+            [f] => {
+                return one_face(k, b, *f, picked, how, distance, measure, keep_side_splits);
+            }
             _ => {}
         }
         if let Some(pieces) = one_surface(k, b)? {
@@ -474,6 +505,7 @@ fn plain(b: Brep) -> (Brep, Option<ExtendNote>) {
 }
 
 /// [`extend_sheet`] on a sheet of one face `f`, the distance met where `measure` says.
+#[allow(clippy::too_many_arguments)]
 fn one_face(
     k: &mut Kernel,
     b: &Brep,
@@ -482,6 +514,7 @@ fn one_face(
     how: Continuity,
     distance: f64,
     measure: Measure,
+    keep_side_splits: bool,
 ) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
     let Some(surf) = face_p2::surface(b, f)?.cloned() else {
         return Ok(Err(Error::Unsupported("a face with no surface")));
@@ -506,11 +539,32 @@ fn one_face(
             Err(e) => return Ok(Err(e)),
         };
         if measure == Measure::AtMiddle || surf.distance_is_uniform(k, grow, how)? {
-            return Ok(
-                surface_grown(k, b, f, &surf, &dom, grow, picked, how, distance)?.map(plain),
-            );
+            return Ok(surface_grown(
+                k,
+                b,
+                f,
+                &surf,
+                &dom,
+                grow,
+                picked,
+                how,
+                distance,
+                keep_side_splits,
+            )?
+            .map(plain));
         }
-        return all_along(k, b, f, &surf, &dom, grow, picked, how, distance);
+        return all_along(
+            k,
+            b,
+            f,
+            &surf,
+            &dom,
+            grow,
+            picked,
+            how,
+            distance,
+            keep_side_splits,
+        );
     }
     // a face on a surface that goes on past its trims (a plane) grows the surface as any face
     // does when it is the surface's whole box (the plane widened); otherwise, or where that is
@@ -519,9 +573,18 @@ fn one_face(
     if let Ok(grow) = whole_box_side(k, b, f, &surf, &dom, holed, picked)? {
         // a distance below the side's resolution is the answer whatever the route: there is no
         // extension that short (the trim's route would only refuse it otherwise)
-        if let r @ (Ok(_) | Err(Error::NoEffect)) =
-            surface_grown(k, b, f, &surf, &dom, grow, picked, how, distance)?
-        {
+        if let r @ (Ok(_) | Err(Error::NoEffect)) = surface_grown(
+            k,
+            b,
+            f,
+            &surf,
+            &dom,
+            grow,
+            picked,
+            how,
+            distance,
+            keep_side_splits,
+        )? {
             return Ok(r.map(plain));
         }
     }
@@ -551,6 +614,7 @@ fn all_along(
     picked: EdgeId,
     how: Continuity,
     distance: f64,
+    keep_side_splits: bool,
 ) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
     // The offset route is tried first and the box route kept where it does not build: a case
     // that built on main (measured at the middle) must still build. Which route builds is not
@@ -567,7 +631,19 @@ fn all_along(
         _ => None,
     };
     let note = Some(ExtendNote::MiddleOnly { uniform_up_to, why });
-    Ok(surface_grown(k, b, f, surf, dom, grow, picked, how, distance)?.map(|r| (r, note)))
+    Ok(surface_grown(
+        k,
+        b,
+        f,
+        surf,
+        dom,
+        grow,
+        picked,
+        how,
+        distance,
+        keep_side_splits,
+    )?
+    .map(|r| (r, note)))
 }
 
 /// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
@@ -681,6 +757,7 @@ fn surface_grown(
     picked: EdgeId,
     how: Continuity,
     distance: f64,
+    keep_side_splits: bool,
 ) -> solidcore::Result<Result<Brep>> {
     let edges = face_p4::edges(b, f, None, false, None)?;
     let on = near(b);
@@ -704,12 +781,16 @@ fn surface_grown(
         on,
     };
     carry_sides(k, &was, &mut r, (&grown_eval, &grown_dom, &made), mapped)?;
-    let grown_to = BoxSide::ALL
-        .into_iter()
-        .zip(mapped)
-        .find_map(|(from, to)| (from == grow).then_some(to))
-        .unwrap_or(grow);
-    let (mut r, nf) = apply_side_splits_or_keep(k, b, f, picked, r, nf, grown_to)?;
+    let (mut r, nf) = if keep_side_splits {
+        let grown_to = BoxSide::ALL
+            .into_iter()
+            .zip(mapped)
+            .find_map(|(from, to)| (from == grow).then_some(to))
+            .unwrap_or(grow);
+        apply_side_splits_or_keep(k, b, f, picked, r, nf, grown_to)?
+    } else {
+        (r, nf)
+    };
     // the new face faces the way the old one did
     if let (Some(was), Some(now)) = (upward(b, f)?, upward(&r, nf)?) {
         if was != now {
@@ -860,7 +941,16 @@ fn merged_extended(
         Some(&(_, Some(now))) => now,
     };
     // a plane: one route whatever the measure
-    one_face(k, &merged.brep, *f, edge, how, distance, Measure::AllAlong)
+    one_face(
+        k,
+        &merged.brep,
+        *f,
+        edge,
+        how,
+        distance,
+        Measure::AllAlong,
+        false,
+    )
 }
 
 /// [`extend_sheet`] on any other sheet of `faces`: one side across a curved face and the plane

@@ -1,1 +1,0 @@
-offset: Surface Extend preserves interior split vertices on ungrown sides when rebuilding a whole-box sheet (#34349)
