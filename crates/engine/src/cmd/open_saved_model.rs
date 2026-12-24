@@ -1594,9 +1594,14 @@ impl Session {
             }
         }
         let mut doc = (*self.doc).clone();
+        let settled = doc.pieces_named_before && !from.pieces_named_before;
+        doc.pieces_named_before &= from.pieces_named_before;
         if super::piece_names::take(&mut doc, from) {
             self.set_doc(doc);
             self.commit_design_token();
+        } else if settled {
+            // Nothing to store: a rebuild after an edit has nothing more to say.
+            self.set_doc(doc);
         }
     }
 

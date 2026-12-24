@@ -1780,6 +1780,31 @@ fn a_rebuild_with_no_saved_model_still_settles_the_piece_names() {
     assert_eq!(kept_record(&s, "Spokes").map(|k| k.len()), Some(1), "the piece that has the name keeps it");
 }
 
+/// #38485: an edit before the rebuild ends starts a second one, which must not ask again.
+#[test]
+fn an_edit_during_the_rebuild_of_a_good_saved_model_asks_for_no_check() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-31-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    run(&mut opened, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Aside"}));
+    let said = opened.settle_recheck(true);
+    assert!(!said.join(" ").contains("is still on the piece"), "{said:#?}");
+}
+
+#[test]
+fn an_edit_during_the_rebuild_with_no_saved_model_asks_once() {
+    let mut s = Session::default();
+    spoked_wheel(&mut s, 12);
+    for f in &mut s.doc_mut().features {
+        f.name_kept_by = None;
+    }
+    s.doc_mut().pieces_named_before = true;
+    s.recheck = crate::cmd::open_saved_model::Recheck::start(s.doc.clone(), None, s.model.state(), s.validation());
+    run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Aside"}));
+    let said = s.settle_recheck(true);
+    assert_eq!(said.iter().filter(|l| l.contains("is still on the piece")).count(), 1, "{said:#?}");
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
