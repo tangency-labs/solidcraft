@@ -1755,7 +1755,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
 /// [`cad_geom::sheet_walls::thickened_sheet`] works it out (#38581: where a crease leans against
 /// the rims, SMLib leaves the two rim walls open there). `None` for any other sheet, and where the
-/// faces don't sew into one solid. The result carries no history.
+/// faces don't sew into one solid. Its history is over `[body]`, as [`wall_history`] has it.
 fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
     use cad_geom::sheet_walls::{SheetFace, thickened_sheet};
     use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
@@ -1782,14 +1782,79 @@ fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
     }
     let points: Vec<[f64; 3]> = sheet.vertices.iter().map(|v| v.point).collect();
     let mut sides = Vec::new();
-    for polygon in thickened_sheet(&points, &faces, thickness, symmetric)? {
-        let loops: Vec<ProfileCurve> =
-            polygon.iter().zip(polygon.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+    let walls = thickened_sheet(&points, &faces, thickness, symmetric)?;
+    for wall in &walls {
+        let loops: Vec<ProfileCurve> = wall
+            .corners
+            .iter()
+            .zip(wall.corners.iter().cycle().skip(1))
+            .map(|(start, end)| ProfileCurve::Line { start: *start, end: *end })
+            .collect();
         sides.push(crate::backend::Solidcore.planar_faces(&loops).ok()?);
     }
     let made = stitch(&sides.iter().collect::<Vec<_>>(), 0.0).ok()?;
     let solid = !made.is_surface() && made.shell_count() == 1 && made.material_region_count() == 1;
-    solid.then(|| made.with_checked_history(None, &record::counts(&[body])))
+    if !solid {
+        return None;
+    }
+    let history = wall_history(sheet, &made, &walls, symmetric);
+    Some(made.with_checked_history(history, &record::counts(&[body])))
+}
+
+/// The history over the sheet of `made`, sewn by [`stitch`] from `walls` one body each: each skin
+/// its face (on the sheet: kept, or moved half way where the wall is symmetric) or that face's
+/// offset, each rim wall made from its rim edge, and a closing triangle new, from nothing. On one
+/// side only, the skin on the sheet keeps the sheet's edges. `None` where the sewing does not say
+/// which wall each face is.
+fn wall_history(sheet: &Brep, made: &Body, walls: &[cad_geom::sheet_walls::SheetWall], symmetric: bool) -> Option<History> {
+    use cad_geom::sheet_walls::{WallFrom, same_ends};
+
+    // The sheet's edge between two of its points.
+    let edge_between = |face: usize, [a, b]: [usize; 2]| -> Option<usize> {
+        let [b::Loop::Edges { edges }] = sheet.faces.get(face)?.loops.as_slice() else { return None };
+        edges.iter().map(|u| u.edge as usize).find(|&e| {
+            sheet.edges.get(e).is_some_and(|edge| {
+                let [x, y] = edge.vertices.map(|v| v as usize);
+                [x, y] == [a, b] || [x, y] == [b, a]
+            })
+        })
+    };
+    let sewn = made.history()?;
+    if sewn.faces.len() != walls.len() {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let faces = sewn
+        .faces
+        .iter()
+        .map(|f| {
+            let [FaceOrigin::Face { operand, .. }] = f.origins[..] else { return None };
+            if !seen.insert(operand) {
+                return None;
+            }
+            Some(match walls.get(operand)?.from {
+                WallFrom::Skin { face, far: true } => record::generated(vec![FaceOrigin::Offset { operand: 0, face }]),
+                WallFrom::Skin { face, far: false } => record::from_face(0, face, if symmetric { Change::Modified } else { Change::Kept }),
+                WallFrom::Rim { face, ends } => record::generated(vec![FaceOrigin::Edge { operand: 0, edge: edge_between(face, ends)? }]),
+                WallFrom::Closing => record::generated(Vec::new()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let ends = |r: &Brep, e: &b::Edge| -> Option<[[f64; 3]; 2]> {
+        let [a, z] = e.vertices;
+        Some([r.vertices.get(a as usize)?.point, r.vertices.get(z as usize)?.point])
+    };
+    let result = made.kernel_record();
+    let edges: Vec<Vec<EdgeOrigin>> = result
+        .edges
+        .iter()
+        .map(|e| {
+            let on = (!symmetric).then(|| ends(result, e)).flatten();
+            let kept = on.and_then(|on| sheet.edges.iter().position(|s| ends(sheet, s).is_some_and(|s| same_ends(s, on))));
+            kept.map(|edge| EdgeOrigin::Edge { operand: 0, edge }).into_iter().collect()
+        })
+        .collect();
+    Some(record::of_faces(result, 1, faces, &edges))
 }
 
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
@@ -5155,6 +5220,33 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
+
+    /// The walls built face by face say what each came from (#38581): the two walls of a tapered
+    /// loft, y = 0 and x = 40 + 0.8 z, thickened 0.6 one way give each face kept and offset
+    /// once, a wall on each of the six rim edges, and a new triangle at each end of the crease.
+    #[test]
+    fn walls_built_face_by_face_keep_their_history() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let a = face([[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [56.0, 0.0, 20.0], [0.0, 0.0, 20.0]]);
+        let b = face([[40.0, 0.0, 0.0], [40.0, 30.0, 0.0], [56.0, 42.0, 20.0], [56.0, 0.0, 20.0]]);
+        let sheet = stitch(&[&a, &b], 0.0).unwrap();
+        let wall = flat_walls(&sheet, 0.6, false).unwrap();
+        let history = wall.history().unwrap();
+        let count = |wanted: fn(&[FaceOrigin]) -> bool| history.faces.iter().filter(|f| wanted(&f.origins)).count();
+        assert_eq!(history.faces.len(), 12);
+        assert_eq!(count(|o| matches!(o, [FaceOrigin::Face { operand: 0, .. }])), 2);
+        assert_eq!(count(|o| matches!(o, [FaceOrigin::Offset { operand: 0, .. }])), 2);
+        assert_eq!(count(|o| matches!(o, [FaceOrigin::Edge { operand: 0, .. }])), 6);
+        assert_eq!(count(<[FaceOrigin]>::is_empty), 2);
+        let kept = history.edges.iter().filter(|e| matches!(e.origins.as_slice(), [EdgeOrigin::Edge { operand: 0, .. }])).count();
+        assert_eq!(kept, sheet.edge_count());
+    }
 
     /// The nearest parameter is the same, bit for bit, as the search that measured each sample
     /// again at every comparison gave, which measured twice the curve points (T-7072): a spline of

@@ -15,6 +15,55 @@ pub struct SheetFace {
     pub normal: [f64; 3],
 }
 
+/// What a polygon of the thickened wall comes from in the sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallFrom {
+    /// A copy of face `face`: the one at the thickness (`far`), or the one on the sheet itself
+    /// (half the thickness behind it where the wall is symmetric).
+    Skin {
+        /// The face, as an index into the sheet's faces.
+        face: usize,
+        /// Whether it is the copy along the normal, or at the whole thickness.
+        far: bool,
+    },
+    /// The wall across face `face`'s rim edge between the points `ends`.
+    Rim {
+        /// The face, as an index into the sheet's faces.
+        face: usize,
+        /// The edge's ends, as indices into the sheet's points.
+        ends: [usize; 2],
+    },
+    /// A triangle closing a crease's end, on no one face or edge of the sheet.
+    Closing,
+}
+
+/// One flat polygon of the thickened wall.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetWall {
+    /// Its corners in order.
+    pub corners: Vec<[f64; 3]>,
+    /// What it comes from.
+    pub from: WallFrom,
+}
+
+/// Whether the segments `a` and `b` have the same ends, either way round.
+#[must_use]
+pub fn same_ends([a, b]: [[f64; 3]; 2], [c, d]: [[f64; 3]; 2]) -> bool {
+    let at = |p, q| length(sub(p, q)) <= SAME;
+    at(a, c) && at(b, d) || at(a, d) && at(b, c)
+}
+
+/// What lies across an edge of a face.
+#[derive(Clone, Copy)]
+enum Across {
+    /// The one other face, running the edge the other way.
+    Face(usize),
+    /// Nothing: a rim edge.
+    Rim,
+    /// An edge of three faces, or of two that disagree.
+    Unproven,
+}
+
 /// Lengths below this are the same place.
 const SAME: f64 = 1e-6;
 
@@ -51,50 +100,65 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
     (l > SAME).then(|| along([0.0; 3], a, 1.0 / l))
 }
 
+/// The unit vector along `a`, of any finite length but zero: scaled by its largest part first,
+/// so that squaring neither overflows nor vanishes.
+fn direction(a: [f64; 3]) -> Option<[f64; 3]> {
+    if !a.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let most = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if most == 0.0 {
+        return None;
+    }
+    let scaled = a.map(|x| x / most);
+    Some(along([0.0; 3], scaled, 1.0 / length(scaled)))
+}
+
 /// The corner `step` places on from place `i` of a loop.
 fn at(corners: &[usize], i: usize, step: usize) -> Option<usize> {
     corners.get((i + step) % corners.len().max(1)).copied()
 }
 
-/// The face other than `face` that has the edge between the points `a` and `b`, run from `b` to
-/// `a` (faces turned to one side run a shared edge opposite ways): `Some(None)` for a rim edge,
-/// `None` for an edge of three faces or of two that disagree.
-fn neighbour(loops: &[Vec<usize>], face: usize, a: usize, b: usize) -> Option<Option<usize>> {
-    let mut found = None;
+/// What lies across the edge of face `face` from the point `a` to the point `b` (faces turned to
+/// one side run a shared edge opposite ways).
+fn neighbour(loops: &[Vec<usize>], face: usize, a: usize, b: usize) -> Across {
+    let mut found = Across::Rim;
     for (g, corners) in loops.iter().enumerate() {
         if g == face {
             continue;
         }
-        for i in 0..corners.len() {
-            let (from, to) = (at(corners, i, 0)?, at(corners, i, 1)?);
-            if (from, to) == (b, a) {
-                if found.is_some() {
-                    return None;
+        for (i, &from) in corners.iter().enumerate() {
+            let to = at(corners, i, 1);
+            if from == b && to == Some(a) {
+                if matches!(found, Across::Face(_)) {
+                    return Across::Unproven;
                 }
-                found = Some(g);
-            } else if (from, to) == (a, b) {
-                return None;
+                found = Across::Face(g);
+            } else if from == a && to == Some(b) {
+                return Across::Unproven;
             }
         }
     }
-    Some(found)
+    found
 }
 
 /// The faces of the solid that thickening the sheet `faces` by `thickness` makes (negative:
 /// against the normals), or half of it each way when `symmetric`: flat polygons that close up,
-/// each as its corners in order (their winding is for the sewing to settle).
+/// each with its corners in order (their winding is for the sewing to settle) and what it comes
+/// from.
 ///
 /// `None` for a sheet this does not prove: a face that is not convex, an edge of three faces, a
 /// corner of three faces, faces turned to opposite sides, a crease folded nearly back on itself
-/// or running along a rim, a thickness that turns an edge round or uses up a crease, or faces
-/// that share no edge coming within each other's boxes.
+/// or running along a rim, a thickness that turns an edge round or uses up a crease, a thickness
+/// too small for a closing triangle the crease needs, or faces that share no edge coming within
+/// each other's boxes.
 #[must_use]
 pub fn thickened_sheet(
     points: &[[f64; 3]],
     faces: &[SheetFace],
     thickness: f64,
     symmetric: bool,
-) -> Option<Vec<Vec<[f64; 3]>>> {
+) -> Option<Vec<SheetWall>> {
     if !thickness.is_finite() || thickness.abs() <= SAME {
         return None;
     }
@@ -108,7 +172,7 @@ pub fn thickened_sheet(
         .map(|face| {
             Some(SheetFace {
                 corners: face.corners.clone(),
-                normal: unit(face.normal)?,
+                normal: direction(face.normal)?,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -153,17 +217,17 @@ pub fn thickened_sheet(
         for i in 0..n {
             let v = at(corners, i, 0)?;
             let (before, after) = (at(corners, i, n - 1)?, at(corners, i, 1)?);
-            let back = neighbour(&loops, f, before, v)?;
-            let ahead = neighbour(&loops, f, v, after)?;
+            let back = neighbour(&loops, f, before, v);
+            let ahead = neighbour(&loops, f, v, after);
             let others = loops
                 .iter()
                 .enumerate()
                 .filter(|(g, c)| *g != f && c.contains(&v))
                 .count();
             let step = match (back, ahead) {
-                (None, None) if others == 0 => face.normal,
-                (Some(g), None) | (None, Some(g)) if others == 1 => {
-                    let (crease_end, rim_end) = if back.is_some() {
+                (Across::Rim, Across::Rim) if others == 0 => face.normal,
+                (Across::Face(g), Across::Rim) | (Across::Rim, Across::Face(g)) if others == 1 => {
+                    let (crease_end, rim_end) = if matches!(back, Across::Face(_)) {
                         (before, after)
                     } else {
                         (after, before)
@@ -223,7 +287,7 @@ pub fn thickened_sheet(
     };
     let mut made = Vec::new();
     // The two skins.
-    for offset in [low, high] {
+    for (far, offset) in [(false, low), (true, high)] {
         for (f, corners) in loops.iter().enumerate() {
             let mut skin = Vec::new();
             for i in 0..corners.len() {
@@ -234,7 +298,12 @@ pub fn thickened_sheet(
                     return None;
                 }
                 skin.push(from);
-                if let Some(g) = neighbour(&loops, f, a, b)? {
+                let across = match neighbour(&loops, f, a, b) {
+                    Across::Face(g) => Some(g),
+                    Across::Rim => None,
+                    Across::Unproven => return None,
+                };
+                if let Some(g) = across {
                     // The neighbour's corners that fall inside this face's edge along the mitre.
                     let (p, q) = (moved(g, a, offset)?, moved(g, b, offset)?);
                     let start = point(a)?;
@@ -251,15 +320,20 @@ pub fn thickened_sheet(
                     }
                 }
             }
-            made.push(skin);
+            made.push(SheetWall {
+                corners: skin,
+                from: WallFrom::Skin { face: f, far },
+            });
         }
     }
     // The rim walls.
     for (f, corners) in loops.iter().enumerate() {
         for i in 0..corners.len() {
             let (a, b) = (at(corners, i, 0)?, at(corners, i, 1)?);
-            if neighbour(&loops, f, a, b)?.is_some() {
-                continue;
+            match neighbour(&loops, f, a, b) {
+                Across::Rim => {}
+                Across::Face(_) => continue,
+                Across::Unproven => return None,
             }
             // Each way, a wall passes through the sheet's own corner where a triangle stops.
             let through = |v: usize| symmetric && stepped.iter().any(|s| s.0 == v);
@@ -272,13 +346,25 @@ pub fn thickened_sheet(
             if through(a) {
                 wall.push(point(a)?);
             }
-            made.push(wall);
+            made.push(SheetWall {
+                corners: wall,
+                from: WallFrom::Rim {
+                    face: f,
+                    ends: [a, b],
+                },
+            });
         }
     }
     for &(v, f, g) in &stepped {
         for offset in [low, high] {
             if offset.abs() > SAME {
-                made.push(vec![point(v)?, moved(f, v, offset)?, moved(g, v, offset)?]);
+                made.push(SheetWall {
+                    corners: vec![point(v)?, moved(f, v, offset)?, moved(g, v, offset)?],
+                    from: WallFrom::Closing,
+                });
+            } else if offset != 0.0 {
+                // The crease needs this triangle: without it the walls stay open.
+                return None;
             }
         }
     }
@@ -351,6 +437,10 @@ mod tests {
             (0.6, true, 0.6 * (960.0 + 36.0 * l)),
         ] {
             let made = thickened_sheet(&points, &faces, thickness, symmetric).unwrap_or_default();
+            let count = |from: fn(&WallFrom) -> bool| made.iter().filter(|w| from(&w.from)).count();
+            assert_eq!(count(|f| matches!(f, WallFrom::Skin { .. })), 4);
+            assert_eq!(count(|f| matches!(f, WallFrom::Rim { .. })), 6);
+            let made: Vec<Vec<[f64; 3]>> = made.into_iter().map(|w| w.corners).collect();
             // Two skins of two faces, six rim walls, a triangle at each end of the crease on
             // each side that moves.
             assert_eq!(made.len(), if symmetric { 14 } else { 12 });
@@ -376,6 +466,64 @@ mod tests {
                 enclosed(&made)
             );
         }
+    }
+
+    /// A face's normal only says which way: one whose square overflows or is far below the
+    /// positional tolerance thickens a 2 x 2 square by 0.5 into 2 mm³ as a unit one does.
+    #[test]
+    fn a_normal_of_any_length_gives_the_same_wall() {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let square = |z: f64| {
+            let face = SheetFace {
+                corners: vec![0, 1, 2, 3],
+                normal: [0.0, 0.0, z],
+            };
+            thickened_sheet(&points, &[face], 0.5, false)
+        };
+        for z in [1.0, 1e200, 1e-7, 1e-200] {
+            let made: Vec<Vec<[f64; 3]>> = square(z)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|w| w.corners)
+                .collect();
+            assert!((enclosed(&made) - 2.0).abs() < 1e-9, "{z}");
+        }
+        for z in [0.0, f64::NAN, f64::INFINITY] {
+            assert!(square(z).is_none(), "{z}");
+        }
+    }
+
+    /// A crease leaning 2 along x for each 1 up, between the walls y = 0 and x = 40 + 2 z: the
+    /// two walls' points at its end are (√5, -1, 0) and (1/√5, -1, -2/√5) per unit of offset, 2
+    /// apart. At 1.5e-6 symmetric each side moves 0.75e-6, so they are 1.5e-6 apart and need a
+    /// closing triangle that is too small to make: nothing is better than walls left open.
+    #[test]
+    fn a_closing_triangle_too_small_to_make_refuses_the_wall() {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [80.0, 0.0, 20.0],
+            [0.0, 0.0, 20.0],
+            [40.0, 30.0, 0.0],
+            [80.0, 42.0, 20.0],
+        ];
+        let faces = [
+            SheetFace {
+                corners: vec![0, 1, 2, 3],
+                normal: [0.0, -1.0, 0.0],
+            },
+            SheetFace {
+                corners: vec![1, 4, 5, 2],
+                normal: [1.0, 0.0, -2.0],
+            },
+        ];
+        assert!(thickened_sheet(&points, &faces, 1.5e-6, true).is_none());
+        assert!(thickened_sheet(&points, &faces, 0.5, true).is_some());
     }
 
     /// The volume the closed polygons hold, each first turned to run its shared edges against
