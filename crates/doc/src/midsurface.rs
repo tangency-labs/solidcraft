@@ -33,7 +33,6 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
-use solidcraft_kernel::history::FaceOrigin;
 pub use solidcraft_kernel::midsurface::WallsMeet;
 use solidcraft_kernel::midsurface::{
     self as ms, Along, CylinderFace, DraftedPlanes, EdgeMove, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder,
@@ -43,7 +42,7 @@ use solidcraft_kernel::midsurface::{
 };
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_ranked,
+    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -4986,15 +4985,10 @@ fn sheet_patches(sheet: &Sheet, corners: &[[f64; 3]]) -> Result<Vec<Body>> {
 /// place of its first face. `None` where they do not sew, or the sewing keeps no history.
 fn sewn_places(patches: &[(usize, Body)], sheets: usize) -> Option<Vec<usize>> {
     let refs: Vec<&Body> = patches.iter().map(|(_, b)| b).collect();
-    let sewn = stitch(&refs, 0.0).ok()?;
     let mut places = vec![usize::MAX; sheets];
-    for (at, face) in sewn.history()?.faces.iter().enumerate() {
-        for origin in &face.origins {
-            if let FaceOrigin::Face { operand, .. } = origin
-                && let Some(place) = patches.get(*operand).and_then(|(sheet, _)| places.get_mut(*sheet))
-            {
-                *place = (*place).min(at);
-            }
+    for (at, patch) in stitch_order(&refs, 0.0).ok()??.into_iter().enumerate() {
+        if let Some(place) = patches.get(patch).and_then(|(sheet, _)| places.get_mut(*sheet)) {
+            *place = (*place).min(at);
         }
     }
     Some(places)

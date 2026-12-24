@@ -1725,7 +1725,24 @@ pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body>
     stitch_using(bodies, tol, false, Some(rank))
 }
 
-fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, rank: Option<&[usize]>) -> Result<Body> {
+/// The body each face of `bodies` sewn as [`stitch`] sews them comes from, in the sewn body's
+/// face order, whether or not the check would take that body; `None` where the sewing keeps no
+/// history. For numbering another body's faces like it ([`stitch_ranked`]).
+pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
+    let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
+    let (_, h) = imp::stitched_unchecked(&c, tol)?;
+    let body_of = |f: &FaceProv| {
+        f.origins.iter().find_map(|o| match o {
+            FaceOrigin::Face { face, .. } => c.faces.get(*face).and_then(|p| owner(&offsets, *p, 0)).map(|(k, _)| k),
+            _ => None,
+        })
+    };
+    Ok(h.and_then(|h| h.faces.iter().map(body_of).collect()))
+}
+
+/// The faces of `bodies` as one record to sew, and the tolerance to sew it at (`tol`, or the
+/// bodies' working tolerance when not positive).
+fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, f64)> {
     crate::checks::stitch(bodies.len())?;
     for b in bodies {
         b.require_brep("stitch")?;
@@ -1736,6 +1753,11 @@ fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, rank: Option<&[usiz
     let (parts, offsets) = Parts::joined(&records)?;
     let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
     let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
+    Ok((c, offsets, tol))
+}
+
+fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, rank: Option<&[usize]>) -> Result<Body> {
+    let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
     // Each face of the joined record by its body's rank.
     let rank: Option<Vec<usize>> = rank.map(|rank| {
         let of = |part: &usize| owner(&offsets, *part, 0).and_then(|(k, _)| rank.get(k).copied()).unwrap_or(usize::MAX);
@@ -4567,14 +4589,15 @@ mod imp {
         body
     }
 
+    /// [`stitched`], the result not checked.
+    pub(super) fn stitched_unchecked(c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
+        stitched_with(&c.brep, &c.unchecked, tol, true, false, None, |_, _, _| Ok(()))
+    }
+
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() {
-            stitched_with(&c.brep, &c.unchecked, tol, true, false, None, |_, _, _| Ok(()))
-        } else {
-            stitched(&c.brep, &c.unchecked, tol, false, None)
-        }
+        if crate::validation::skipped() { stitched_unchecked(c, tol) } else { stitched(&c.brep, &c.unchecked, tol, false, None) }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the

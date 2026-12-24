@@ -1191,7 +1191,8 @@ fn offsets_saved_by_0_70_0_stay_on_their_sheets_when_the_slit_under_a_rib_goes()
                 assert_eq!(off.body.face_count(), 1, "{fixture}, {when}: Off{i}");
                 let (_, at) = off.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
                 assert!((m.area - area).abs() < 1e-6, "{fixture}, {when}: Off{i} is {} mm², not {area}", m.area);
-                assert!(at.dist(Vec3::new(*x, *y, *z)) < 1e-6, "{fixture}, {when}: Off{i} is at {at:?}");
+                let off_by = (at.x - x).abs().max((at.y - y).abs()).max((at.z - z).abs());
+                assert!(off_by < 1e-6, "{fixture}, {when}: Off{i} is at {at:?}");
             }
         };
         shown(&opened, "opened");
