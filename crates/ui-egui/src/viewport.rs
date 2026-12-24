@@ -7038,7 +7038,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         }
         c.point_size.to_bits().hash(&mut h);
         // The trim box as drawn: a drag moves what can be picked.
-        crate::cloud_trim::live(c.id).or(c.trim).map(|t| [t.min, t.max].map(|p| p.map(f64::to_bits))).hash(&mut h);
+        crate::cloud_trim::live(app.session.uid, c.id).or(c.trim).map(|t| [t.min, t.max].map(|p| p.map(f64::to_bits))).hash(&mut h);
         c.filters.len().hash(&mut h);
         for (k, f) in c.filters.iter().enumerate() {
             f.property.hash(&mut h);
@@ -8032,7 +8032,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_cloud.id, k));
         let placed = crate::point_clouds::previewed(app, raw_cloud);
-        let cloud = crate::point_clouds::as_drawn(&placed, playing);
+        let cloud = crate::point_clouds::as_drawn(&placed, app.session.uid, playing);
         let px = ((cloud.point_size as f32) * 0.5 + 2.0).max(6.0);
         let (a, b) = crate::pick_index::reach(proj, pos, px);
         if let Some((hit, dd)) =

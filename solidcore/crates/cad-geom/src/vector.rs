@@ -522,21 +522,30 @@ pub fn box_rows(
     from: [f64; 3],
     relative_room: f64,
 ) -> Option<[[f64; 4]; 3]> {
-    let start: [f64; 3] = std::array::from_fn(|k| dot(axes[k], sub(from, origin)));
-    let reach: [f64; 3] =
-        std::array::from_fn(|k| (min[k] - start[k]).abs().max((max[k] - start[k]).abs()));
+    let offset = sub(from, origin);
+    let start = axes.map(|a| dot(a, offset));
+    let (below, above) = (sub(min, start), sub(max, start));
+    let reach = [
+        below[0].abs().max(above[0].abs()),
+        below[1].abs().max(above[1].abs()),
+        below[2].abs().max(above[2].abs()),
+    ];
     let room = relative_room * length(reach);
-    let rows: [[f64; 4]; 3] = std::array::from_fn(|k| {
-        let middle = (min[k] + max[k]) * 0.5;
-        let half = ((max[k] - min[k]) * 0.5 + room).max(1e-6);
-        let a = axes[k];
+    let row = |a: [f64; 3], min: f64, max: f64, start: f64| {
+        let middle = (min + max) * 0.5;
+        let half = ((max - min) * 0.5 + room).max(1e-6);
         [
             a[0] / half,
             a[1] / half,
             a[2] / half,
-            (start[k] - middle) / half,
+            (start - middle) / half,
         ]
-    });
+    };
+    let rows = [
+        row(axes[0], min[0], max[0], start[0]),
+        row(axes[1], min[1], max[1], start[1]),
+        row(axes[2], min[2], max[2], start[2]),
+    ];
     rows.iter().flatten().all(|v| v.is_finite()).then_some(rows)
 }
 

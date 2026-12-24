@@ -292,7 +292,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     // The cloud as the view draws it now, a playing filter where it is: the filters the tracks
     // apply, how their bars are coloured, as the cloud is, and the values they snap to, where a
     // label changes.
-    let live = crate::point_clouds::as_drawn(&c, |k| m.playing(c.id, k)).into_owned();
+    let live = crate::point_clouds::as_drawn(&c, app.session.uid, |k| m.playing(c.id, k)).into_owned();
     let drawn: Vec<Filter> = live.filters.iter().take(DRAWN_FILTERS).cloned().collect();
     let paint = match (c.colored_property(), crate::point_clouds::color_range(ctx, &live)) {
         (Some(n), _) if c.complex.integer(n) => Paint::Palette { property: n.to_string() },
