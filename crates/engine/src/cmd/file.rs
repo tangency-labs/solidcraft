@@ -12,6 +12,9 @@ pub(crate) mod open_steps;
 #[path = "file_split_step.rs"]
 pub(crate) mod split_step;
 
+#[path = "file_step_xml.rs"]
+mod step_xml;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "file_send.rs"]
 mod send;
@@ -813,7 +816,7 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
     let warning = memory_warning(path);
     let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let reply = add_step_bytes(s, path, name, options, &bytes, profiled)?;
-    if keep_link {
+    if keep_link && !solidcraft_io::step_xml::is_xml(&bytes) {
         let (Some(component), Some(feature)) = (reply["component"].as_u64(), reply["feature"].as_u64()) else {
             return Err(EngineError::Other(format!("{path}: the import has no component to link")));
         };
@@ -840,7 +843,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
 }
 
 /// Add a STEP, IGES or native CAD file's `bytes`. A FreeCAD file's sketches and features come in
-/// when they can all be rebuilt and build what the file holds; else its solids, saying why.
+/// when they can all be rebuilt and build what the file holds; else its solids, saying why. XML is
+/// told by its bytes, whatever the file is called.
 fn add_step_bytes(
     s: &mut Session,
     path: &str,
@@ -849,6 +853,9 @@ fn add_step_bytes(
     bytes: &[u8],
     profiled: Option<solidcraft_profile::Mark>,
 ) -> Result<Value> {
+    if solidcraft_io::step_xml::is_xml(bytes) {
+        return step_xml::add(s, path, name, options, bytes, profiled);
+    }
     let mut not_rebuilt = None;
     if options.history && solidcraft_io::is_freecad_path(path) {
         match solidcraft_io::native_cad_design(bytes, path) {
@@ -1088,6 +1095,8 @@ fn open_step(
     let cache = cache.filter(|_| reuse && !solidcraft_io::is_native_cad_path(path) && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none());
     let warning = memory_warning(path);
     let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // STEP XML is its part files too, which the cache does not know of.
+    let cache = cache.filter(|_| !solidcraft_io::step_xml::is_xml(&bytes));
     // Every `doc.open` option that changes the imported design is in the key: a reused import is
     // the one this open asks for. The tolerance heal preference too, named only when it is off
     // (the default on keeps the keys written before it).
@@ -1606,7 +1615,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             return super::component_link::insert_design(s, &Value::Object(mapped));
         }
         let design = solidcraft_io::is_design_path(path);
-        let message = "only STEP, IGES, FreeCAD, Rhino and Creo files (.step, .stp, .igs, .iges, .fcstd, .3dm, .prt, .asm) can be inserted";
+        let message = "only STEP, IGES, FreeCAD, Rhino and Creo files (.step, .stp, .stpx, .igs, .iges, .fcstd, .3dm, .prt, .asm) can be inserted";
         return Err(bad(
             cmd,
             if design {

@@ -29,7 +29,7 @@ pub use schema::Schema;
 use tree::Tree;
 
 /// Deepest nesting of assemblies.
-pub const MAX_LEVELS: usize = 40;
+pub const MAX_LEVELS: usize = 30;
 /// Most parts placed, each repetition of a subassembly counted with all that is in it.
 pub const MAX_PLACEMENTS: usize = 100_000;
 /// Longest name kept, in characters.
@@ -305,15 +305,7 @@ impl<'a> Reading<'a> {
                 by_uid.entry(uid).or_insert(node);
             }
         }
-        Self {
-            tree,
-            by_uid,
-            default_unit: None,
-            unitless: 0,
-            no_direction: 0,
-            skipped: tree.passed.clone(),
-            warnings: Vec::new(),
-        }
+        Self { tree, by_uid, default_unit: None, unitless: 0, no_direction: 0, skipped: tree.passed.clone(), warnings: Vec::new() }
     }
 
     fn run(mut self) -> Result<Read> {
@@ -634,17 +626,12 @@ impl<'a> Reading<'a> {
     fn shapes(&mut self, views: &[View]) -> Vec<Shape> {
         let tree = self.tree;
         // A relationship that places a part in an assembly is no part of the assembly's own shape.
-        let placing: HashSet<usize> = tree
-            .all()
-            .filter(|n| tree.name(*n) == "Placement")
-            .flat_map(|p| tree.children(p))
-            .filter_map(|r| self.referred(r))
-            .collect();
+        let placing: HashSet<usize> =
+            tree.all().filter(|n| tree.name(*n) == "Placement").flat_map(|p| tree.children(p)).filter_map(|r| self.referred(r)).collect();
         let mut out = Vec::with_capacity(views.len());
         for view in views {
             let defining: Vec<usize> = tree.each(view.node, "DefiningGeometry").collect();
-            let auxiliary: Vec<usize> =
-                tree.each(view.node, "AuxiliaryGeometry").flat_map(|a| tree.each(a, "GeometricModel")).collect();
+            let auxiliary: Vec<usize> = tree.each(view.node, "AuxiliaryGeometry").flat_map(|a| tree.each(a, "GeometricModel")).collect();
             let defining = self.files_of(&defining, &placing);
             let auxiliary = self.files_of(&auxiliary, &placing);
             let documents = self.documents(view);
@@ -673,10 +660,8 @@ impl<'a> Reading<'a> {
             }
             files.extend(tree.child(model, "ExternalFile").and_then(|f| self.object(f)).filter(|f| tree.name(*f) == "File"));
             let parts = tree.each(model, "RepresentationRelationship").filter(|r| {
-                matches!(
-                    self.kind(*r),
-                    "GeometricRepresentationRelationshipWithSameCoordinateSpace" | "GeneralGeometricRepresentationRelationship"
-                ) && !placing.contains(r)
+                matches!(self.kind(*r), "GeometricRepresentationRelationshipWithSameCoordinateSpace" | "GeneralGeometricRepresentationRelationship")
+                    && !placing.contains(r)
                     && !self.classified(*r, "mirroring")
             });
             let related: Vec<usize> = parts.filter_map(|r| tree.child(r, "Related").and_then(|m| self.referred(m))).collect();

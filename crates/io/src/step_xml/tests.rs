@@ -189,15 +189,21 @@ fn files_by_every_way_the_practice_names_them() {
         let xml = [part("a", r#"<DefiningGeometry uidRef="m"/>"#).as_str(), r#"<RepresentationContext uid="c"><Representations><Representation uid="m" xsi:type="n0:ExternalGeometricModel"><ExternalFile uidRef="f"/></Representation></Representations></RepresentationContext>"#, file].concat();
         read_ok(&super::tests::file(&xml)).structure.files.remove(0)
     };
-    let item = |source: &str| path(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><Id id="other.stp"/><Locations><ExternalItem uid="i"><Id id="a b.stp"/><Source><IdentifierString>{source}</IdentifierString></Source></ExternalItem></Locations></File>"#)).path;
+    let item = |source: &str| {
+        path(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><Id id="other.stp"/><Locations><ExternalItem uid="i"><Id id="a b.stp"/><Source><IdentifierString>{source}</IdentifierString></Source></ExternalItem></Locations></File>"#)).path
+    };
     assert_eq!(item("parts/left"), "parts/left/a b.stp");
     assert_eq!(item(r"parts\left\"), r"parts\left/a b.stp");
     assert_eq!(item("parts/a b.stp"), "parts/a b.stp", "a source that is the whole path");
     assert_eq!((item("."), item("/NULL")), ("a b.stp".to_string(), "a b.stp".to_string()));
     assert_eq!(item("../secret"), "../secret/a b.stp", "judged by who opens it, not here");
-    let by_id = path(r#"<File uid="f" xsi:type="n0:DigitalFile"><FileFormat uidRef="ff"/><Id><Identifier uid="x" id="a.jt"/></Id></File><FormatProperty uid="ff"><DataFormat><ClassString>ISO 14306 JT</ClassString></DataFormat></FormatProperty>"#);
+    let by_id = path(
+        r#"<File uid="f" xsi:type="n0:DigitalFile"><FileFormat uidRef="ff"/><Id><Identifier uid="x" id="a.jt"/></Id></File><FormatProperty uid="ff"><DataFormat><ClassString>ISO 14306 JT</ClassString></DataFormat></FormatProperty>"#,
+    );
     assert_eq!(by_id, File { path: "a.jt".into(), format: Some("ISO 14306 JT".into()) });
-    let by_location = |external: &str| path(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><FileLocations><FileLocationIdentification uid="l">{external}<SourceId>sub</SourceId><SourceType>URL</SourceType></FileLocationIdentification></FileLocations></File>"#)).path;
+    let by_location = |external: &str| {
+        path(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><FileLocations><FileLocationIdentification uid="l">{external}<SourceId>sub</SourceId><SourceType>URL</SourceType></FileLocationIdentification></FileLocations></File>"#)).path
+    };
     assert_eq!(by_location("<ExternalId>a.stp</ExternalId>"), "sub/a.stp");
     assert_eq!(by_location(""), "sub");
 }
@@ -207,7 +213,9 @@ fn files_by_every_way_the_practice_names_them() {
 #[test]
 fn files_named_as_documents() {
     let assigned = |to: &str, role: &str| {
-        format!(r#"<DocumentAssignment uid="da-{to}"><AssignedDocument uidRef="{to}"/><Role><ClassString>{role}</ClassString></Role></DocumentAssignment>"#)
+        format!(
+            r#"<DocumentAssignment uid="da-{to}"><AssignedDocument uidRef="{to}"/><Role><ClassString>{role}</ClassString></Role></DocumentAssignment>"#
+        )
     };
     let view = assigned("f1", "mandatory") + &assigned("dv", "mandatory") + &assigned("f4", "mandatory") + &assigned("f3", "informative");
     let files = r#"<Document uid="d"><Versions><DocumentVersion uid="dv"><Views><DocumentDefinition uid="dd" xsi:type="n0:DigitalDocumentDefinition"><Files><DigitalFile uidRef="f2"/></Files></DocumentDefinition></Views></DocumentVersion></Versions></Document>
@@ -242,21 +250,22 @@ fn what_is_not_used_is_counted() {
     let read = read_ok(&xml);
     let skipped: Vec<_> = read.skipped.iter().map(|(k, n)| (k.as_str(), *n)).collect();
     assert_eq!(skipped, [("NextAssemblyViewUsage", 1), ("PropertyValueAssignment", 2)]);
-    assert_eq!(
-        read.warnings,
-        ["2 occurrences are placed in no assembly: left out", "1 part has no geometry and no place in an assembly: left out"]
-    );
+    assert_eq!(read.warnings, ["2 occurrences are placed in no assembly: left out", "1 part has no geometry and no place in an assembly: left out"]);
 }
 
 /// An alternative part is not placed beside the one it may replace (7.5.3), and a position given to
 /// a part deep in a subassembly (7.2) is told.
 #[test]
 fn alternatives_and_positions_of_one_use_are_not_placed() {
-    let alternative = usage("b.1", &matrix(NO_TURN, "0 0 0"))
-        .replace("<Related", r#"<ClassifiedAs><Classification uidRef="alt"/></ClassifiedAs><Related"#);
+    let alternative =
+        usage("b.1", &matrix(NO_TURN, "0 0 0")).replace("<Related", r#"<ClassifiedAs><Classification uidRef="alt"/></ClassifiedAs><Related"#);
     let deep = usage("deep", &matrix(NO_TURN, "0 0 0"));
     let top = part("top", &(usage("a.1", &matrix(NO_TURN, "0 0 0")) + &alternative + &deep));
-    let a = part("a", &(shape("a.stp") + r#"<Occurrence uid="occ-a.1" xsi:type="n0:SingleOccurrence"><Id id="a.1"/><Occurrence uid="occ-deep" xsi:type="n0:SpecifiedOccurrence"><Id id="deep"/><UpperUsage uidRef="use-a.1"/></Occurrence></Occurrence>"#));
+    let a = part(
+        "a",
+        &(shape("a.stp")
+            + r#"<Occurrence uid="occ-a.1" xsi:type="n0:SingleOccurrence"><Id id="a.1"/><Occurrence uid="occ-deep" xsi:type="n0:SpecifiedOccurrence"><Id id="deep"/><UpperUsage uidRef="use-a.1"/></Occurrence></Occurrence>"#),
+    );
     let b = part("b", &(shape("a.stp") + &occurrence("b.1")));
     let class = r#"<Classification uid="alt"><Class><ClassString>alternative</ClassString></Class><Role>alternative</Role></Classification>"#;
     let read = read_ok(&file(&[MM, class, &top, &a, &b, &stored("a.stp")].concat()));
@@ -267,7 +276,8 @@ fn alternatives_and_positions_of_one_use_are_not_placed() {
 
 #[test]
 fn an_identifier_for_exchange_goes_before_others() {
-    let classes = r#"<Class uid="c1"><Id id="identification information"/></Class><Class uid="c2"><Id id="exchange identification information"/></Class>"#;
+    let classes =
+        r#"<Class uid="c1"><Id id="identification information"/></Class><Class uid="c2"><Id id="exchange identification information"/></Class>"#;
     let several = part("a", &shape("a.stp")).replace(
         r#"<Identifier uid="pid-a" id="a-01" idContextRef="o1"/>"#,
         r#"<Identifier uid="i0" id="/NULL"/><Identifier uid="i1" id="internal" idRoleRef="c1"/><Identifier uid="i2" id="AB &amp; &#67;" idRoleRef="c2"/>"#,
@@ -278,7 +288,8 @@ fn an_identifier_for_exchange_goes_before_others() {
 
 #[test]
 fn of_several_versions_the_newest_and_of_its_views_the_mechanical_one() {
-    let view = |uid: &str, context: &str, file: &str| format!(r#"<PartView uid="{uid}"><InitialContext uidRef="{context}"/>{}</PartView>"#, shape(file));
+    let view =
+        |uid: &str, context: &str, file: &str| format!(r#"<PartView uid="{uid}"><InitialContext uidRef="{context}"/>{}</PartView>"#, shape(file));
     let contexts = r#"<ViewContext uid="e"><ApplicationDomain><ProxyString>electrical design</ProxyString></ApplicationDomain></ViewContext><ViewContext uid="m"><ApplicationDomain><ProxyString>mechanical design</ProxyString></ApplicationDomain></ViewContext>"#;
     let versions = format!(
         r#"<Part uid="p"><Id id="p"/><Versions><PartVersion uid="1"><Id id="1"/><Views>{}</Views></PartVersion><PartVersion uid="2"><Id id="2"/><Views>{}{}</Views></PartVersion></Versions></Part>"#,
@@ -314,7 +325,8 @@ fn repeated_subassemblies_do_not_multiply_without_end() {
     };
     let xml = (0..7).map(|i| level(i, (i < 6).then_some(i + 1))).collect::<String>();
     assert_eq!(read(file(&(MM.to_string() + &xml)).as_bytes()), Err(Error::TooManyPlacements));
-    let deep = (0..=MAX_LEVELS + 1).map(|i| level(i, None).replace("</PartView>", &(usage(&format!("{}-0", i + 1), &matrix(NO_TURN, "0 0 0")) + "</PartView>")));
+    let deep = (0..=MAX_LEVELS + 1)
+        .map(|i| level(i, None).replace("</PartView>", &(usage(&format!("{}-0", i + 1), &matrix(NO_TURN, "0 0 0")) + "</PartView>")));
     assert_eq!(read(file(&(MM.to_string() + &deep.collect::<String>())).as_bytes()), Err(Error::TooManyLevels));
 }
 

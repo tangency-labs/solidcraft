@@ -19,32 +19,34 @@ use crate::cmd::materials::{NAME_BYTES, cut_name};
 use crate::{EngineError, Result, Session};
 
 /// Most components one import makes below its own (the rest of the file stays in the parent).
-const MAX_COMPONENTS: usize = 5_000;
+pub(super) const MAX_COMPONENTS: usize = 5_000;
 /// Deepest nesting followed (below the document's placement depth limit).
 const MAX_DEPTH: usize = 32;
 
 /// A component the import makes below its own.
-struct Slot {
-    name: String,
+#[derive(Default)]
+pub(super) struct Slot {
+    pub name: String,
     /// The product metadata the file gives this slot's product.
-    metadata: StepMetadata,
+    pub metadata: StepMetadata,
 }
 
 /// A placement of a slot in another.
-struct Place {
-    slot: usize,
-    parent: Option<usize>,
-    transform: Mat,
+pub(super) struct Place {
+    pub slot: usize,
+    pub parent: Option<usize>,
+    pub transform: Mat,
     /// The occurrence's own name, from the file (a STEP usage's name or id, a glTF node's name;
     /// `None`: the component's name and a number).
-    name: Option<String>,
+    pub name: Option<String>,
 }
 
 /// How a STEP file's tree becomes components.
 #[derive(Default)]
-struct Plan {
-    slots: Vec<Slot>,
-    places: Vec<Place>,
+pub(super) struct Plan {
+    /// In the order `places` first places them, each after the slots that hold it.
+    pub slots: Vec<Slot>,
+    pub places: Vec<Place>,
     /// Body index → the slot it goes to, and the transform from that slot's frame to the import
     /// component's (where the Import feature builds it).
     bodies: Vec<(usize, usize, Mat)>,
@@ -688,33 +690,12 @@ pub(crate) fn add_in_component(
     add_into_component(s, top, top_occ, kind, feature_name, body_names, hidden, layers, materials, tree, seed_metadata)
 }
 
-/// [`add_in_component`] into the component `top` that already exists (placed by `top_occ`), empty
-/// of the file's contents: a linked board read again fills the component it had.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn add_into_component(
-    s: &mut Session,
-    top: u64,
-    top_occ: Option<u64>,
-    mut kind: FeatureKind,
-    feature_name: &str,
-    mut body_names: Vec<String>,
-    hidden: &[bool],
-    layers: &[Option<String>],
-    materials: &[Option<solidcraft_kernel::FileMaterial>],
-    tree: Tree<'_>,
-    seed_metadata: bool,
-) -> Result<(u64, Placed)> {
-    let (plan, imp, prepared) = match tree {
-        Tree::Flat(prepared) => (Plan::default(), None, prepared),
-        Tree::Step(imp) => (Plan::of(imp, matches!(kind, FeatureKind::Import { body_index: Some(_), .. })), Some(imp), None),
-        // The Import feature builds every body where the file places it, in the import's frame:
-        // with nothing to move and nothing skipped, that is the flat import.
-        Tree::StepFlat(imp) => (Plan::default(), Some(imp), None),
-        Tree::Mesh(m) => (Plan::of_mesh(m).ok_or_else(|| EngineError::Other("import: the file's node tree can't be placed".into()))?, None, None),
-    };
+/// Make the components of `plan` in the component `top`, with their placements. Returns the
+/// components in the order of the plan's slots, and the occurrences made: what the import's rigid
+/// group holds.
+fn make_components(s: &mut Session, top: u64, plan: &Plan, seed_metadata: bool) -> Result<(Vec<u64>, Vec<u64>)> {
     // The components, each made at its first placement; the others are further occurrences.
     let mut comps: Vec<u64> = Vec::with_capacity(plan.slots.len());
-    // The occurrences made: what the import's rigid group holds.
     let mut made: Vec<u64> = Vec::with_capacity(plan.places.len());
     let mut names = PlacementNames::new(&s.doc.occurrences);
     let mut batch = solidcraft_doc::OccurrenceBatch::new(&s.doc);
@@ -751,6 +732,44 @@ pub(crate) fn add_into_component(
         }
         made.push(occ);
     }
+    Ok((comps, made))
+}
+
+/// Make a new component named `name` with the components of `plan` in it, held together by a rigid
+/// group: an assembly whose parts are files of their own, to be put in with [`add_into_component`].
+pub(super) fn add_components(s: &mut Session, name: &str, plan: &Plan) -> Result<Placed> {
+    let (top, occurrence) = new_component(s, name)?;
+    let (slot_components, made) = make_components(s, top, plan, false)?;
+    let rigid_group = if made.is_empty() { None } else { Some(add_rigid_group(s, top, made)?) };
+    let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
+    Ok(Placed { component: top, occurrence, name, components: slot_components.len(), slot_components, rigid_group })
+}
+
+/// [`add_in_component`] into the component `top` that already exists (placed by `top_occ`), empty
+/// of the file's contents: a linked board read again fills the component it had.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_into_component(
+    s: &mut Session,
+    top: u64,
+    top_occ: Option<u64>,
+    mut kind: FeatureKind,
+    feature_name: &str,
+    mut body_names: Vec<String>,
+    hidden: &[bool],
+    layers: &[Option<String>],
+    materials: &[Option<solidcraft_kernel::FileMaterial>],
+    tree: Tree<'_>,
+    seed_metadata: bool,
+) -> Result<(u64, Placed)> {
+    let (plan, imp, prepared) = match tree {
+        Tree::Flat(prepared) => (Plan::default(), None, prepared),
+        Tree::Step(imp) => (Plan::of(imp, matches!(kind, FeatureKind::Import { body_index: Some(_), .. })), Some(imp), None),
+        // The Import feature builds every body where the file places it, in the import's frame:
+        // with nothing to move and nothing skipped, that is the flat import.
+        Tree::StepFlat(imp) => (Plan::default(), Some(imp), None),
+        Tree::Mesh(m) => (Plan::of_mesh(m).ok_or_else(|| EngineError::Other("import: the file's node tree can't be placed".into()))?, None, None),
+    };
+    let (comps, made) = make_components(s, top, &plan, seed_metadata)?;
     if let FeatureKind::Import { skip, .. } = &mut kind {
         // Bodies the reader already leaves out (a FreeCAD body's hidden intermediate shapes),
         // and later instances of a part placed more than once.

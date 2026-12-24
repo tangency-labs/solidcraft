@@ -1,0 +1,444 @@
+//! STEP XML (`.stpx`): the assembly the file describes becomes components, and the solids of each
+//! part come from the STEP file the XML names for it, read by the STEP import. The XML itself is
+//! read by [`solidcraft_io::step_xml`]; what is chosen here is which files are opened, what the
+//! user is told of those that are not, and where everything goes in the design.
+//!
+//! The file is untrusted, and so are the names in it: only files in its own folder or below it are
+//! opened, and every file is read before the design is changed.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::Path;
+
+use serde_json::Value;
+use solidcraft_doc::{IDENTITY, Mat};
+use solidcraft_io::step_xml::{self, File, Frame, Placement, Structure};
+use solidcraft_io::{StepFeature, vfs};
+
+use super::import::{self, Place, Plan, Slot, Tree};
+use super::{DesignSnapshot, StepOptions, bad};
+use crate::schema::insert_step::StepInserted;
+use crate::{EngineError, Result, Session};
+
+/// The most a written rotation may be from an exact one, as [`solidcraft_doc::rotation_deviation`]
+/// measures it: numbers cut to a few digits. It is put right; more is a scale or a shear.
+const WRITTEN_TURN: f64 = 1e-3;
+/// Most files, parts or types a message lists by name.
+const LISTED: usize = 20;
+
+/// Why a file the XML names is not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Why {
+    Missing,
+    Outside,
+    Format,
+    Nested,
+    Broken,
+}
+
+impl Why {
+    /// What to say of `n` files.
+    fn say(self, n: usize) -> &'static str {
+        match (self, n) {
+            (Self::Missing, 1) => "1 part file was not found",
+            (Self::Missing, _) => "part files were not found",
+            (Self::Outside, 1) => "1 part file was not opened because its path leaves the folder of the STEP XML file",
+            (Self::Outside, _) => "part files were not opened because their paths leave the folder of the STEP XML file",
+            (Self::Format, 1) => "1 part file is in a format that is not read from a STEP XML file yet",
+            (Self::Format, _) => "part files are in formats that are not read from a STEP XML file yet",
+            (Self::Nested, 1) => "1 part is described in a STEP XML file of its own, which is not followed yet",
+            (Self::Nested, _) => "parts are described in STEP XML files of their own, which are not followed yet",
+            (Self::Broken, 1) => "1 part file could not be read",
+            (Self::Broken, _) => "part files could not be read",
+        }
+    }
+}
+
+/// A file that is not read: why, its path as the XML has it, and what there is to say of it alone.
+type Unread = (Why, String, Option<String>);
+
+/// The part files of an assembly.
+struct PartFiles<'a> {
+    /// The STEP XML file, and its folder.
+    xml: &'a str,
+    folder: &'a Path,
+    options: &'a StepOptions,
+    /// Each file by its path below the folder, read once however many parts name it.
+    read: HashMap<String, std::result::Result<StepFeature, (Why, Option<String>)>>,
+    /// The files not read, with the parts that name them.
+    unread: BTreeMap<Unread, Vec<String>>,
+    /// Parts read from another file than the one named first.
+    replaced: Vec<String>,
+}
+
+impl PartFiles<'_> {
+    /// Read `file`, once. Its key in [`Self::read`] when it could be read.
+    fn open(&mut self, file: &File) -> std::result::Result<String, Unread> {
+        let unread = |(why, detail): (Why, Option<String>)| (why, file.path.clone(), detail);
+        let below = below_folder(&file.path).map_err(|why| unread((Why::Outside, Some(why.into()))))?;
+        let extension = Path::new(&below).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        match extension.as_str() {
+            "stp" | "step" => {}
+            "stpx" => return Err(unread((Why::Nested, None))),
+            _ => return Err(unread((Why::Format, file.format.clone()))),
+        }
+        if !self.read.contains_key(&below) {
+            let read = self.read_file(&below);
+            self.read.insert(below.clone(), read);
+        }
+        match self.read.get(&below) {
+            Some(Err(why)) => Err(unread(why.clone())),
+            _ => Ok(below),
+        }
+    }
+
+    fn read_file(&self, below: &str) -> std::result::Result<StepFeature, (Why, Option<String>)> {
+        let path = self.folder.join(below);
+        let text = path.to_string_lossy();
+        let failed = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::NotFound => (Why::Missing, None),
+            _ => (Why::Broken, Some(e.to_string())),
+        };
+        // As any other path a file names, and what an agent may not read stays refused.
+        vfs::check_design_path(&text, Some(self.xml)).map_err(failed)?;
+        // A link in the folder can lead out of it.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let folder = vfs::canonicalize(&self.folder.to_string_lossy()).map_err(failed)?;
+            if !vfs::canonicalize(&text).map_err(failed)?.starts_with(folder) {
+                return Err((Why::Outside, Some("a link to a file outside the folder".into())));
+            }
+        }
+        let bytes = solidcraft_io::limits::read(&text, solidcraft_io::limits::Kind::Step).map_err(failed)?;
+        if step_xml::is_xml(&bytes) {
+            return Err((Why::Nested, None));
+        }
+        solidcraft_io::step_import_feature_selection(&bytes, &text, self.options.names, self.options.reader, None)
+            .map_err(|e| (Why::Broken, Some(e.to_string())))
+    }
+
+    /// The files that hold the shape of `part`, read. Where none of its own can be, one that holds
+    /// the same shape another way.
+    fn of_part(&mut self, structure: &Structure, part: &step_xml::Part) -> Vec<String> {
+        let file = |i: &usize| structure.files.get(*i);
+        let (mut keys, mut unread) = (Vec::new(), Vec::new());
+        for file in part.geometry.iter().filter_map(file) {
+            match self.open(file) {
+                Ok(key) => keys.push(key),
+                Err(why) => unread.push(why),
+            }
+        }
+        if keys.is_empty() {
+            for file in part.alternatives.iter().filter_map(file) {
+                match self.open(file) {
+                    Ok(key) => {
+                        if let Some((_, named, _)) = unread.first() {
+                            self.replaced.push(format!("`{}`: `{}` was read in place of `{named}`", part.label(), file.path));
+                        }
+                        unread.clear();
+                        keys.push(key);
+                        break;
+                    }
+                    // What the part's own file is has been said.
+                    Err(why) if unread.is_empty() => unread.push(why),
+                    Err(_) => {}
+                }
+            }
+        }
+        for why in unread {
+            self.unread.entry(why).or_default().push(part.label().to_string());
+        }
+        // One part can name a file twice.
+        let mut seen = std::collections::HashSet::new();
+        keys.retain(|key| seen.insert(key.clone()));
+        keys
+    }
+
+    /// What to say of the files that were not read: a sentence for each reason, with how many.
+    fn unread(&self) -> Vec<String> {
+        let mut by_why: BTreeMap<Why, Vec<String>> = BTreeMap::new();
+        for ((why, path, detail), parts) in &self.unread {
+            let named = listed(parts.iter().map(|p| format!("`{p}`")).collect(), 5);
+            let parts = if parts.len() == 1 { format!("part {named}") } else { format!("parts {named}") };
+            let detail = detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default();
+            by_why.entry(*why).or_default().push(format!("`{path}` ({parts}){detail}"));
+        }
+        by_why
+            .into_iter()
+            .map(|(why, files)| {
+                let n = files.len();
+                let count = if n == 1 { String::new() } else { format!("{n} ") };
+                format!("{count}{}: {}", why.say(n), listed(files, LISTED))
+            })
+            .collect()
+    }
+}
+
+/// `items` with commas between them, the first `most` by name.
+fn listed(items: Vec<String>, most: usize) -> String {
+    let more = items.len().saturating_sub(most);
+    let named = items.into_iter().take(most).collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{named} and {more} more") } else { named }
+}
+
+/// The path of a part file below the folder of its STEP XML file, with `/` between folders; an
+/// error, with what is wrong, for a path that leads anywhere else.
+fn below_folder(path: &str) -> std::result::Result<String, &'static str> {
+    if path.contains("://") {
+        return Err("an address, not a file name");
+    }
+    let path = path.replace('\\', "/");
+    // `./parts/a.stp` and `parts/./a.stp` are `parts/a.stp`. What else is odd is for the check.
+    let steps: Vec<&str> = path.split('/').filter(|step| *step != ".").collect();
+    solidcraft_io::safe_zip::checked_path(&steps.join("/"))
+}
+
+/// Where a placement puts a part in its assembly. `None` when it is not a rigid one.
+fn transform(placement: &Placement) -> Option<Mat> {
+    let written = match placement {
+        Placement::Same => return Some(IDENTITY),
+        Placement::Axes { axes, origin, unit } => matrix(*axes, *origin, unit.mm),
+        // The part's frame lies on the assembly's: into the one, then out of the other.
+        Placement::Frames { from, to } => solidcraft_doc::mat_mul(&frame(to)?, &solidcraft_doc::mat_inverse(&frame(from)?)?),
+    };
+    if solidcraft_doc::rotation_deviation(&written) > WRITTEN_TURN {
+        return None;
+    }
+    solidcraft_doc::exact_placement(&written)
+}
+
+/// The transform whose x, y and z axes and origin are these, the origin in units of `mm`.
+fn matrix(axes: [[f64; 3]; 3], origin: [f64; 3], mm: f64) -> Mat {
+    let column = |[x, y, z]: [f64; 3], w: f64| [x, y, z, w];
+    let [x, y, z] = axes;
+    [column(x, 0.0), column(y, 0.0), column(z, 0.0), column(origin.map(|c| c * mm), 1.0)]
+}
+
+/// The transform from an axis placement's own coordinates to those it is written in. Its x axis is
+/// the reference direction made square to z; with none given, x, or y where z is along x (as ISO
+/// 10303-42 has it).
+fn frame(f: &Frame) -> Option<Mat> {
+    let (_, z) = cad_geom::vector::length_and_unit(f.axis.unwrap_or([0.0, 0.0, 1.0]))?;
+    let [back, x] = match f.ref_direction {
+        Some(given) => cad_geom::affine::frame_axes(z, given)?,
+        None => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].iter().find_map(|v| cad_geom::affine::frame_axes(z, *v))?,
+    };
+    // `frame_axes` gives x × z, which is y the other way round.
+    Some(matrix([x, back.map(|c| -c), z], f.position, f.unit.mm))
+}
+
+/// How a structure goes into a design: the components below the import's own, and the slot of each
+/// part (`None`: the import's own component). A part that can't be placed is not in it.
+struct Layout {
+    plan: Plan,
+    parts: Vec<(usize, Option<usize>)>,
+    warnings: Vec<String>,
+}
+
+fn layout(structure: &Structure) -> Layout {
+    let label = |i: usize| structure.parts.get(i).map_or("", |p| p.label());
+    let mut out = Layout { plan: Plan::default(), parts: Vec::new(), warnings: Vec::new() };
+    let mut slot_of: HashMap<usize, usize> = HashMap::new();
+    let mut open: VecDeque<(usize, Option<usize>)> = VecDeque::new();
+    let slot = |part: usize, plan: &mut Plan| {
+        plan.slots.push(Slot { name: label(part).to_string(), ..Default::default() });
+        plan.slots.len() - 1
+    };
+    if let [only] = structure.tops.as_slice() {
+        // One top is the import's own component, as a STEP file's one product is.
+        open.push_back((*only, None));
+    } else {
+        for top in &structure.tops {
+            let slot = slot(*top, &mut out.plan);
+            out.plan.places.push(Place { slot, parent: None, transform: IDENTITY, name: None });
+            open.push_back((*top, Some(slot)));
+        }
+    }
+    while let Some((part, parent)) = open.pop_front() {
+        out.parts.push((part, parent));
+        for usage in structure.parts.get(part).into_iter().flat_map(|p| &p.children) {
+            let Some(transform) = transform(&usage.placement) else {
+                let name = usage.name.as_deref().unwrap_or(label(usage.part));
+                out.warnings.push(format!("`{name}` was left out of `{}`: its position is scaled, sheared, mirrored or too far away", label(part)));
+                continue;
+            };
+            let slot = *slot_of.entry(usage.part).or_insert_with(|| {
+                let slot = slot(usage.part, &mut out.plan);
+                open.push_back((usage.part, Some(slot)));
+                slot
+            });
+            out.plan.places.push(Place { slot, parent, transform, name: usage.name.clone() });
+        }
+    }
+    out
+}
+
+/// Add the assembly of the STEP XML file at `path`, read as `bytes`, in a new component named after
+/// the file. The design stays as it was when that fails.
+pub(super) fn add(
+    s: &mut Session,
+    path: &str,
+    name: Option<&str>,
+    options: &StepOptions,
+    bytes: &[u8],
+    profiled: Option<solidcraft_profile::Mark>,
+) -> Result<Value> {
+    let cmd = "file.insert_step";
+    for (asked, option) in [(options.flatten, "flatten"), (options.body_index.is_some(), "body_index"), (options.pmi, "pmi")] {
+        if asked {
+            return Err(bad(cmd, format!("`{option}` does not apply to a STEP XML file: insert its part files for that")));
+        }
+    }
+    let failed = |e: String| EngineError::Other(format!("{path}: {e}"));
+    let step_xml::Read { structure, skipped, warnings } = step_xml::read(bytes).map_err(|e| failed(e.to_string()))?;
+    let layout = layout(&structure);
+    if layout.plan.slots.len() > import::MAX_COMPONENTS {
+        return Err(failed(format!("the assembly has more than {} different parts", import::MAX_COMPONENTS)));
+    }
+    let folder = Path::new(path).parent().filter(|f| !f.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut files = PartFiles { xml: path, folder, options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Vec::new() };
+    let stop = s.stop_token();
+    let mut contents: Vec<(Option<usize>, Vec<String>)> = Vec::new();
+    for (part, slot) in &layout.parts {
+        if stop.is_stopped() || solidcraft_doc::progress::cancelled() {
+            return Err(failed("the import was cancelled".into()));
+        }
+        if let Some(part) = structure.parts.get(*part) {
+            contents.push((*slot, files.of_part(&structure, part)));
+        }
+    }
+    let unread = files.unread();
+    if contents.iter().all(|(_, keys)| keys.is_empty()) {
+        return Err(failed(nothing_read(&unread)));
+    }
+    let mut said = warnings;
+    said.extend(layout.warnings);
+    said.extend(unread);
+    said.append(&mut files.replaced);
+    if !skipped.is_empty() {
+        let kinds = skipped.iter().map(|(kind, n)| format!("{n} {kind}")).collect();
+        said.push(format!("not read from the STEP XML file: {}", listed(kinds, LISTED)));
+    }
+
+    let before = DesignSnapshot::of(s);
+    let built = Build { path, name, options, structure: &structure, plan: &layout.plan, contents, read: files.read, said };
+    built.add_to(s, bytes, profiled).inspect_err(|_| before.restore(s))
+}
+
+/// Why a file none of whose part files could be read is not opened.
+fn nothing_read(unread: &[String]) -> String {
+    let own = "a STEP XML file holds no geometry of its own, only the names of the files its parts are in";
+    if unread.is_empty() {
+        return format!("{own}, and this one names none");
+    }
+    let unread = unread.join("; ");
+    if cfg!(target_arch = "wasm32") {
+        return format!("{own}, and the browser gives SolidCraft only the file you pick: open it in the desktop app instead ({unread})");
+    }
+    format!("{own}, and none of them could be read: {unread}. Put them where the STEP XML file names them, in its folder or below it")
+}
+
+/// An assembly whose files are read, about to go into a design.
+struct Build<'a> {
+    path: &'a str,
+    name: Option<&'a str>,
+    options: &'a StepOptions,
+    structure: &'a Structure,
+    plan: &'a Plan,
+    /// The files of each part, with its slot in `plan`.
+    contents: Vec<(Option<usize>, Vec<String>)>,
+    read: HashMap<String, std::result::Result<StepFeature, (Why, Option<String>)>>,
+    /// The warnings so far.
+    said: Vec<String>,
+}
+
+impl Build<'_> {
+    fn add_to(self, s: &mut Session, bytes: &[u8], profiled: Option<solidcraft_profile::Mark>) -> Result<Value> {
+        let Self { path, name, options, structure, plan, contents, read, mut said } = self;
+        let mut placed = import::add_components(s, &import::component_name(path, name), plan)?;
+        let (mut features, mut surface_bodies) = (Vec::new(), Vec::new());
+        for (slot, keys) in &contents {
+            let component = match slot {
+                None => placed.component,
+                Some(slot) => *placed.slot_components.get(*slot).ok_or_else(|| EngineError::Other("import: component plan".into()))?,
+            };
+            let occurrence = s.doc.occurrence_of(component).map(|o| o.id);
+            for key in keys {
+                let Some(Ok(sf)) = read.get(key) else { continue };
+                let bodies = &sf.import.bodies;
+                let layers: Vec<_> = bodies.iter().map(|b| b.layer.clone()).collect();
+                let materials: Vec<_> = bodies.iter().map(|b| b.material.clone()).collect();
+                surface_bodies.extend(super::surfaced_bodies(&sf.import, &sf.body_names));
+                let (id, below) = import::add_into_component(
+                    s,
+                    component,
+                    occurrence,
+                    sf.kind.clone(),
+                    &sf.name,
+                    sf.body_names.clone(),
+                    &sf.invisible,
+                    &layers,
+                    &materials,
+                    Tree::Step(&sf.import),
+                    false,
+                )
+                .map_err(|e| EngineError::Other(format!("{key}: {e}")))?;
+                placed.components += below.components;
+                features.push(id);
+            }
+        }
+        // What the import of each file says, once however often the file is used.
+        let mut by_file: Vec<(&String, &StepFeature)> = read.iter().filter_map(|(key, sf)| Some((key, sf.as_ref().ok()?))).collect();
+        by_file.sort_unstable_by_key(|(key, _)| *key);
+        said.extend(by_file.iter().flat_map(|(key, sf)| sf.warnings.iter().map(move |w| format!("{key}: {w}"))));
+
+        let first = *features.first().ok_or_else(|| EngineError::Other(format!("{path}: the import made no feature")))?;
+        let stand_up = if options.y_up { super::turn_up(s, &placed)? } else { None };
+        let group = match placed.rigid_group {
+            Some(_) if options.folder => {
+                let name = super::next_group_name(&s.doc);
+                let parent = s.doc.timeline_groups.iter().find(|folder| folder.features.contains(&first)).map(|folder| folder.id);
+                Some(super::super::edit::new_folder(s, &name, features.clone(), Vec::new(), parent, "file.insert_step")?)
+            }
+            _ => None,
+        };
+        let created: Vec<String> = s.model.state().bodies.iter().filter(|b| features.contains(&b.feature)).map(|b| b.name.clone()).collect();
+        let reply = StepInserted {
+            path: path.to_string(),
+            feature: first,
+            name: s.doc.feature(first).map(|f| f.name.clone()).unwrap_or_default(),
+            bodies: created.clone(),
+            created_bodies: created,
+            warnings: said,
+            history: None,
+            features_added: (features.len() > 1).then_some(features),
+            system: structure.header.originating_system.clone().unwrap_or_default(),
+            content_sha256: {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(bytes))
+            },
+            exporter: None,
+            exporter_up: None,
+            component: placed.component,
+            component_name: placed.name.clone(),
+            occurrence: placed.occurrence,
+            subcomponents: (placed.components > 0).then_some(placed.components),
+            rigid_members: placed.rigid_group.map(|(_, members)| members),
+            stand_up,
+            group,
+            transform: None,
+            envelope: None,
+            profile: profiled.map(|mark| crate::schema::diagnostics::ProfileReport::new(&mark.report(), 20)),
+            param_warnings: Vec::new(),
+            split_root: None,
+            split_files: None,
+            surface_bodies,
+            step_import: None,
+            pmi: None,
+        };
+        serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    }
+}
+
+#[cfg(test)]
+#[path = "file_step_xml_tests.rs"]
+mod tests;
