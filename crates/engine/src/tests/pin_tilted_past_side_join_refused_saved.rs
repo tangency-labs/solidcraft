@@ -136,3 +136,32 @@ fn a_block_a_hair_in_a_rounded_slab_joins_past_both_rounds() {
         assert!((-1e-4..5e-4).contains(&shared), "{target}: {shared} shared");
     }
 }
+
+/// solidcore#3747, review: `tower-on-two-rounds-0.70.0.sc`, saved by SolidCraft 0.70.0, is a slab `L`
+/// = 100 long, 80 x 20, with a curvature-continuous round of 5 along one side of its top and a round of
+/// 2 over the end beside it, and a 40 x 40 x 15 tower joined to its top and split off again at its foot.
+/// 0.70.0 left a face 0.009 long and 0.00005 wide on the slab where the two rounds meet its top: 11
+/// faces. The slab built now has 10 and the same volume.
+///
+/// The leftover is no change of shape: the design opens without a message, and the slab follows `L`. At
+/// 110 it holds 10 times its end's area more, 1594.634954566 mm² (measured by 0.70.0: 80 x 20 less the
+/// corner outside the round).
+#[test]
+fn a_slab_saved_with_a_leftover_face_still_follows_its_length() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tower-on-two-rounds-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let slab = 159_380.092_048_157_8;
+    holds(&mut s, "shown as saved", &[("A", 24_000.0, 6), ("A (1)", slab, 11)]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "110 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    let longer = bodies.iter().find(|b| b["volume_mm3"].as_f64().unwrap() > 1e5).unwrap();
+    let (end, v) = (longer["bbox"]["max"][0].as_f64().unwrap(), longer["volume_mm3"].as_f64().unwrap());
+    assert!((end - 110.0).abs() < 1e-6, "the slab ends at {end}");
+    assert!(rel(v, slab + 10.0 * 1_594.634_954_566) < 1e-9, "{v}");
+}

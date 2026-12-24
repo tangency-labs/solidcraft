@@ -83,13 +83,13 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
             split.0.extend(of_a);
             split.1.extend(of_b);
         } else {
-        let mut parts = Vec::new();
-        for (what, x, y) in [("faces", ca.0, cb.0), ("edges", ca.1, cb.1), ("vertices", ca.2, cb.2), ("shells", ca.3, cb.3)] {
-            if x != y {
-                parts.push(format!("{x} {what} saved, {y} rebuilt"));
+            let mut parts = Vec::new();
+            for (what, x, y) in [("faces", ca.0, cb.0), ("edges", ca.1, cb.1), ("vertices", ca.2, cb.2), ("shells", ca.3, cb.3)] {
+                if x != y {
+                    parts.push(format!("{x} {what} saved, {y} rebuilt"));
+                }
             }
-        }
-        return Some(with_volume(parts.join(", "), saved, rebuilt));
+            return Some(with_volume(parts.join(", "), saved, rebuilt));
         }
     }
     if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1]) {
@@ -123,7 +123,12 @@ fn changed_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> O
 /// such a face, or cut an edge in short pieces, where another build does not. That the edges and the
 /// faces lie on each other is looked at after this, as for any two bodies. `None` where they differ
 /// by more, or cannot be measured.
-fn only_leftovers(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, ca: (usize, usize), cb: (usize, usize)) -> Option<(Vec<usize>, Vec<usize>)> {
+fn only_leftovers(
+    a: &solidcraft_kernel::Body,
+    b: &solidcraft_kernel::Body,
+    ca: (usize, usize),
+    cb: (usize, usize),
+) -> Option<(Vec<usize>, Vec<usize>)> {
     if ca.1 != cb.1 || changed_volume(a, b).is_some() {
         return None;
     }
@@ -138,7 +143,8 @@ fn only_leftovers(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, ca: 
     let corners = |x: &solidcraft_kernel::Body| (0..x.vertex_count()).map(|v| x.vertex_point(v).map(|p| [p.x, p.y, p.z])).collect::<Option<Vec<_>>>();
     let (pa, pb) = (corners(a)?, corners(b)?);
     let missing = |mine: &[[f64; 3]], theirs: &[[f64; 3]], other: &solidcraft_kernel::Body| -> Option<Vec<usize>> {
-        let of_mine: Vec<usize> = (0..mine.len()).filter(|v| mine.get(*v).is_some_and(|p| !theirs.iter().any(|q| dist(*p, *q) <= tol + BASE_TOL))).collect();
+        let of_mine: Vec<usize> =
+            (0..mine.len()).filter(|v| mine.get(*v).is_some_and(|p| !theirs.iter().any(|q| dist(*p, *q) <= tol + BASE_TOL))).collect();
         let on = Target::edges(other);
         of_mine.iter().all(|v| mine.get(*v).is_some_and(|p| on.holds(*p, tol))).then_some(of_mine)
     };
@@ -154,7 +160,8 @@ fn leftover(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>]
     if area > tol * around {
         return false;
     }
-    let beside: Vec<usize> = (0..edges_of.len()).filter(|f| *f != face && edges_of.get(*f).is_some_and(|es| es.iter().any(|e| rim.contains(e)))).collect();
+    let beside: Vec<usize> =
+        (0..edges_of.len()).filter(|f| *f != face && edges_of.get(*f).is_some_and(|es| es.iter().any(|e| rim.contains(e)))).collect();
     let close = |p: [f64; 3]| body.closest_to_point(&beside, &[], p).ok().flatten().is_some_and(|c| c.distance <= tol + BASE_TOL);
     !beside.is_empty() && face_points(body, face, edges_of, tol).into_iter().all(close)
 }
