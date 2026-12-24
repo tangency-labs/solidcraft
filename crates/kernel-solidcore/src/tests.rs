@@ -549,6 +549,61 @@ fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
     assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
 }
 
+/// Two upright edges of a 40 x 30 x 20 block that share no face, their rounds each running past
+/// both its faces. The round of (40, 0) touches the face y = 0 along x = 40 − R, and the round of
+/// (0, 30), its axis at (R, 30 − R), removes that point once (2R − 40)² + (30 − R)² > R², that is
+/// 4R² − 220R + 2500 > 0: R > (55 + √525) / 2 = 38.956. Past that the two cylinders cross inside
+/// the block (and from R = 35 + √600 = 59.495 they leave nothing of it), which SMLib does not
+/// build: at R58 and R100 it gave bodies of 1576.71 and 21600.45 mm³. Below it each round takes
+/// 20 ∫₀³⁰ (R − √(R² − (R − y)²)) dy on its own.
+#[test]
+fn rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits() {
+    let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
+    let edges = [Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+    let limit = (55.0 + 525f64.sqrt()) / 2.0;
+    for r in [39.0, 56.0, 58.0, 59.49, 60.0, 70.0, 100.0] {
+        let e = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap_err();
+        assert!(matches!(e, KernelError::TooLarge(_)), "R{r}: {e}");
+        let e = fillet(&b, &edges, r).unwrap_err();
+        assert!(matches!(e, KernelError::TooLarge(_)), "R{r}: {e}");
+    }
+    // R35 runs past the 30 mm faces and the rounds stay apart: the area each takes off the
+    // corner is 30R − ∫ from R − 30 to R of √(R² − t²) dt.
+    let under = |t: f64, r: f64| (t * (r * r - t * t).sqrt() + r * r * cad_geom::det::asin(t / r)) / 2.0;
+    let want = |r: f64| 24000.0 - 2.0 * 20.0 * (30.0 * r - (under(r, r) - under(r - 30.0, r)));
+    for r in [35.0, 38.9] {
+        let (fits, gone) = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty(), "{gone:?}");
+        assert!(rel(measure(&fits).unwrap().volume, want(r)) < 1e-6, "R{r}: {} vs {}", measure(&fits).unwrap().volume, want(r));
+    }
+    let (largest, _) = fillet_max(&b, &edges, 58.0, FilletTurn::Mitre).unwrap().unwrap();
+    assert!(largest <= limit + 1e-3 && largest > limit - 0.01, "{largest} vs {limit}");
+}
+
+/// [`rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits`]
+/// on a 60 x 20 x 20 block, whose limit is where 4R² − 280R + 4000 = 0, R = 50: there the two
+/// rounds just meet on the faces y = 0 and y = 20, and they still build. On a 30 x 30 block the
+/// limit is R = 30, where the rounds leave the lens two quarter discs share, 30²(π/2 − 1) along
+/// 20.
+#[test]
+fn rounds_of_opposite_edges_that_just_meet_are_built() {
+    for (length, width, limit) in [(60.0, 20.0, 50.0), (30.0, 30.0, 30.0)] {
+        let b = extrude(&Plane::XY, &[rect(length, width)], 0.0, 20.0).unwrap().pop().unwrap();
+        let edges = [Vec3::new(length, 0.0, 10.0), Vec3::new(0.0, width, 10.0)];
+        let (fits, _) = fillet_removing(&b, &edges, limit, FilletTurn::Mitre).unwrap();
+        let area = length * width
+            - 2.0 * {
+                let under = |t: f64| (t * (limit * limit - t * t).sqrt() + limit * limit * cad_geom::det::asin(t / limit)) / 2.0;
+                width * limit - (under(limit) - under(limit - width))
+            };
+        assert!(rel(measure(&fits).unwrap().volume, area * 20.0) < 1e-6, "{length} x {width}: {}", measure(&fits).unwrap().volume);
+        for r in [limit + 0.1, limit * 1.4] {
+            let e = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap_err();
+            assert!(matches!(e, KernelError::TooLarge(_)), "{length} x {width} R{r}: {e}");
+        }
+    }
+}
+
 /// Whether a blend is turned inside out is decided by a cheap volume where that is clear, and by a
 /// measure only where it isn't. #33882's block again: with R25 the cheap test passes, so the
 /// result comes back unmeasured; SMLib's own result with R50 (volume below zero) never passes it.
