@@ -36341,6 +36341,558 @@ mod round_into_wall {
         }
     }
 
+    /// The bore's radius and the ledge's level of [`lune_ledge`].
+    const HOLE: f64 = 10.0;
+    const LEDGE: f64 = 3.0;
+
+    /// (tangency-labs/solidcraft#18424) A plate of radius 20 from z = 0 to 8, bored from
+    /// below: a countersink at 45 degrees from radius 13 at z = 0 to [`HOLE`] at z =
+    /// [`LEDGE`], a bore of radius [`HOLE`] on up to z = 5, and beside the bore a pocket of
+    /// the same radius from z = [`LEDGE`] to 5, its axis `off` along -x from the bore's. The
+    /// pocket's floor is the ledge: the lune at z = [`LEDGE`] between the bore's circle and
+    /// the pocket's, which closes to a point at each crossing of the two,
+    /// `(-off / 2, +-sqrt(HOLE^2 - off^2 / 4))`, where they cross `2 asin(off / (2 HOLE))`
+    /// off tangent (5.7 degrees at `off` = 1, within the blends' tangency tolerance). The
+    /// countersink's top rim is one circle of radius [`HOLE`]: on the pocket's side the
+    /// ledge's edge (45 degrees of material between the ledge and the cone), on the other
+    /// the bore's (135 degrees between the bore's wall and the cone). The pocket's wall
+    /// stands on the ledge along an arc that ends on the rim at both crossings.
+    fn lune_ledge(off: f64) -> Body {
+        let mut b = make_cylinder([0.0, 0.0, 0.0], 20.0, 8.0).unwrap();
+        for tool in [
+            make_cone([0.0, 0.0, 0.0], HOLE + LEDGE, HOLE, LEDGE).unwrap(),
+            make_cylinder([0.0, 0.0, 1.0], HOLE, 4.0).unwrap(),
+            make_cylinder([-off, 0.0, LEDGE], HOLE, 2.0).unwrap(),
+        ] {
+            b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        b
+    }
+
+    /// The edges of [`lune_ledge`]'s rim, by index: the ledge's, and the bore's (parted by
+    /// the bore's seam).
+    fn ledge_rim(b: &Body, off: f64) -> (Vec<usize>, Vec<usize>) {
+        let (k, brep) = kernel_copy(b);
+        let (mut ledge, mut bore) = (Vec::new(), Vec::new());
+        for (i, &e) in brep.edge_list().iter().enumerate() {
+            let ivl = brep.edge(e).unwrap().interval;
+            let c = edge::curve(&brep, e).unwrap().unwrap();
+            let m = c.evaluate_point(&k, ivl.evaluate(0.5)).unwrap();
+            if (m.z - LEDGE).abs() < 1e-9 && (m.x.hypot(m.y) - HOLE).abs() < 1e-9 {
+                if m.x < -off / 2.0 {
+                    ledge.push(i);
+                } else {
+                    bore.push(i);
+                }
+            }
+        }
+        (ledge, bore)
+    }
+
+    /// The angle of the circle of radius `rho` about the plate's axis that lies within the
+    /// pocket's cylinder: `rho^2 + 2 off rho cos(phi) + off^2 < HOLE^2`, exactly.
+    fn within_pocket(off: f64, rho: f64) -> f64 {
+        let c = (rho * rho + off * off - HOLE * HOLE) / (2.0 * off * rho);
+        if c >= 1.0 {
+            0.0
+        } else if c <= -1.0 {
+            std::f64::consts::TAU
+        } else {
+            2.0 * c.acos()
+        }
+    }
+
+    /// A section of a blend of the rim, as pieces: each gives, for `t` in [0, 1],
+    /// `(s, d s / d t, height)`, `height` of the blend's section taken at the distance `s`
+    /// out from the rim's cylinder.
+    type RimSection = Vec<Box<dyn Fn(f64) -> (f64, f64, f64)>>;
+
+    /// What a blend with `section` takes over the angles `angle(rho)` about the plate's
+    /// axis: the midpoint rule on 400000 points a piece (each piece is smooth in its `t`).
+    fn ledge_taken(angle: impl Fn(f64) -> f64, section: &RimSection) -> f64 {
+        let n = 400_000_u32;
+        let mut sum = 0.0;
+        for piece in section {
+            for i in 0..n {
+                let (s, ds, height) = piece((f64::from(i) + 0.5) / f64::from(n));
+                sum += (HOLE + s) * angle(HOLE + s) * height * ds.abs();
+            }
+        }
+        sum / f64::from(n)
+    }
+
+    /// The round of the ledge's edge, in the section through the axis (`s` out from the rim,
+    /// `y` down from the ledge; the cone is `y = s`): the ball of radius `r` about
+    /// `(k, r)`, `k = r (1 + sqrt 2)`, touches the ledge at `(k, 0)` and the cone at
+    /// `(k, k) / sqrt 2`, and the round takes the corner outside it. Out to `k - r` that is
+    /// all between the ledge and the cone; past it, what lies above the ball's arc, through
+    /// the ball's angle `theta` from the ledge's touch (`s = k - r sin theta`, down to
+    /// `r (1 - cos theta)`), and, for `theta` past a quarter turn, what lies between the arc
+    /// and the cone.
+    fn ledge_round_section(r: f64) -> RimSection {
+        let k = r * (1.0 + std::f64::consts::SQRT_2);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        vec![
+            Box::new(move |t: f64| ((k - r) * t, k - r, (k - r) * t)),
+            Box::new(move |t: f64| {
+                let theta = t * quarter;
+                (
+                    k - r * theta.sin(),
+                    r * theta.cos() * quarter,
+                    r * (1.0 - theta.cos()),
+                )
+            }),
+            Box::new(move |t: f64| {
+                let theta = quarter + t * quarter / 2.0;
+                let s = k - r * theta.sin();
+                (
+                    s,
+                    r * theta.cos() * quarter / 2.0,
+                    s - r * (1.0 - theta.cos()),
+                )
+            }),
+        ]
+    }
+
+    /// The round of the bore's edge, in the same section (the bore's wall is `s = 0`, up):
+    /// the ball about `(r, -r (sqrt 2 - 1))` touches the wall and the cone, and through its
+    /// angle `psi` from the wall's touch (`s = r (1 - cos psi)`, up to an eighth turn) the
+    /// round takes what lies between the arc, at `y = r sin psi - r (sqrt 2 - 1)`, and the
+    /// cone.
+    fn bore_round_section(r: f64) -> RimSection {
+        let eighth = std::f64::consts::FRAC_PI_4;
+        vec![Box::new(move |t: f64| {
+            let psi = t * eighth;
+            let s = r * (1.0 - psi.cos());
+            (
+                s,
+                r * psi.sin() * eighth,
+                s + r * (std::f64::consts::SQRT_2 - 1.0) - r * psi.sin(),
+            )
+        })]
+    }
+
+    /// The equal chamfer `d` of the ledge's edge: the triangle between the corner, `(d, 0)`
+    /// on the ledge and `(d, d) / sqrt 2` on the cone.
+    fn ledge_chamfer_section(d: f64) -> RimSection {
+        let h = d * std::f64::consts::FRAC_1_SQRT_2;
+        vec![
+            Box::new(move |t: f64| (h * t, h, h * t)),
+            Box::new(move |t: f64| {
+                let s = h + (d - h) * t;
+                (s, d - h, (d - s) * (1.0 + std::f64::consts::SQRT_2))
+            }),
+        ]
+    }
+
+    /// The equal chamfer `d` of the bore's edge: the triangle between the corner, `(0, -d)`
+    /// on the wall and `(d, d) / sqrt 2` on the cone.
+    fn bore_chamfer_section(d: f64) -> RimSection {
+        let h = d * std::f64::consts::FRAC_1_SQRT_2;
+        vec![Box::new(move |t: f64| {
+            (h * t, h, d - std::f64::consts::SQRT_2 * h * t)
+        })]
+    }
+
+    /// How the bore's blend ends at each crossing, where its edge runs on, 8 degrees off
+    /// tangent, into the edge the pocket's wall carried on down cut in the cone.
+    #[derive(Clone, Copy)]
+    enum BoreEnd {
+        /// Cut square to the rim at the crossing (the End at a smooth vertex): the blend
+        /// over the bore's own arc of the rim.
+        Square,
+        /// Run on past the crossing until it runs out on the pocket's wall: the blend
+        /// wherever it lies outside the pocket's cylinder.
+        RunsOut,
+    }
+
+    /// What the step takes: the ledge's blend within the pocket's cylinder (stopped on the
+    /// pocket's wall carried on down), and, with `bore`, the bore's blend ending as said.
+    fn step_takes(off: f64, ledge: &RimSection, bore: Option<(&RimSection, BoreEnd)>) -> f64 {
+        let tau = std::f64::consts::TAU;
+        ledge_taken(|rho| within_pocket(off, rho), ledge)
+            + bore.map_or(0.0, |(bore, end)| match end {
+                BoreEnd::Square => ledge_taken(|_| tau - within_pocket(off, HOLE), bore),
+                BoreEnd::RunsOut => ledge_taken(|rho| tau - within_pocket(off, rho), bore),
+            })
+    }
+
+    /// The blend of [`lune_ledge`]'s rim at `off` (the whole rim, or the ledge's edge alone):
+    /// built, valid, one solid, and what it takes off within 1e-7 relative of `expect`.
+    fn ledge_blend_takes(off: f64, kind: Blend, size: f64, whole_rim: bool, expect: f64) {
+        let at = format!("off {off} {kind:?} {size} whole rim {whole_rim}");
+        let b = lune_ledge(off);
+        let before = volume(&b);
+        let (mut picks, bore) = ledge_rim(&b, off);
+        assert_eq!(picks.len(), 1, "{at}");
+        if whole_rim {
+            picks.extend(bore);
+        }
+        let sizes = vec![size; picks.len()];
+        blend(&b, kind, &picks, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+        let got = before - volume(&b);
+        assert!(
+            rel(got, expect) < 1e-7,
+            "{at}: took {got}, the step at the pocket's wall {expect}"
+        );
+    }
+
+    /// (tangency-labs/solidcraft#18424) The rim rounded where the pocket's wall closes the
+    /// ledge to a point on it, refused before as a face no blend of any size fits. The
+    /// ledge's round keeps its radius, stops on the pocket's wall carried on down and dies
+    /// out at each crossing. The bore's round ends there as a round of the bore's edge ends
+    /// alone on that body, by the End's own reading of the vertex: the edge the wall cut in
+    /// the cone leaves 8 degrees off the rim, within the tangency tolerance, with the rim's
+    /// own second order but for 1.1e-3 and a third order of 5.1e-4. Over that edge's chord
+    /// (17 radii: it ends on the ledge's round) the third order outweighs the second from a
+    /// chord of 2.2 on, a radius of 0.13: at 0.3 the End reads the edge as turning towards
+    /// the round, which runs on past the crossing and out on the pocket's wall; at 0.05 it
+    /// reads a smooth vertex and cuts the round square there (3.5e-5 less taken).
+    #[test]
+    fn a_rim_round_across_a_pocket_wall_closing_its_ledge_steps_at_the_wall() {
+        all_fixes();
+        for (r, end) in [(0.3, BoreEnd::RunsOut), (0.05, BoreEnd::Square)] {
+            let bore = bore_round_section(r);
+            let expect = step_takes(1.0, &ledge_round_section(r), Some((&bore, end)));
+            ledge_blend_takes(1.0, Blend::Round, r, true, expect);
+        }
+    }
+
+    /// The same for an equal chamfer, whose cut edge in the cone is 7 distances long: run
+    /// out at 0.6, cut square at 0.1.
+    #[test]
+    fn a_rim_chamfer_across_a_pocket_wall_closing_its_ledge_steps_at_the_wall() {
+        all_fixes();
+        for (d, end) in [(0.6, BoreEnd::RunsOut), (0.1, BoreEnd::Square)] {
+            let bore = bore_chamfer_section(d);
+            let expect = step_takes(1.0, &ledge_chamfer_section(d), Some((&bore, end)));
+            ledge_blend_takes(1.0, Blend::Chamfer, d, true, expect);
+        }
+    }
+
+    /// The ledge's edge picked alone (refused before as having no room): its round alone,
+    /// stopped on the pocket's wall and dying out at each crossing, the bore's edge sharp.
+    #[test]
+    fn a_closing_ledge_s_edge_rounded_alone_dies_out_at_the_wall_s_ends() {
+        all_fixes();
+        let r = 0.3;
+        let expect = step_takes(1.0, &ledge_round_section(r), None);
+        ledge_blend_takes(1.0, Blend::Round, r, false, expect);
+    }
+
+    /// A round whose ball stands clear of the whole ledge: its face begins `r sqrt 2` out
+    /// from the rim, past the ledge's width (1 at `off` = 1) from a radius of 0.708 on, so
+    /// the pocket's wall carried on leaves none of it. Refused as too large, running into
+    /// the material, no size named, the body untouched; not as a face no size fits.
+    #[test]
+    fn a_rim_round_wholly_behind_the_closing_ledge_s_wall_is_refused_as_too_large() {
+        use solidcore_ops::RoomReason;
+        all_fixes();
+        let b = lune_ledge(1.0);
+        let before = volume(&b);
+        let (mut picks, bore) = ledge_rim(&b, 1.0);
+        picks.extend(bore);
+        let sizes = vec![1.0; picks.len()];
+        let refused = blend(&b, Blend::Round, &picks, &sizes, &[], Corners::Filled).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::TooLarge {
+                    size,
+                    why: Some(RoomReason::RunsIntoMaterial),
+                    builds: false,
+                    below: None,
+                    ..
+                } if size == 0.0
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(volume(&b), before);
+        // and a size under it builds, as a search for the largest that fits would find
+        let bore = bore_round_section(0.6);
+        let expect = step_takes(
+            1.0,
+            &ledge_round_section(0.6),
+            Some((&bore, BoreEnd::RunsOut)),
+        );
+        ledge_blend_takes(1.0, Blend::Round, 0.6, true, expect);
+    }
+
+    /// [`lune_ledge`] at `off` = 1 with the countersink 1 deep: the plate's underside at
+    /// z = 2, the countersink from radius 11 there.
+    fn shallow_lune_ledge() -> Body {
+        let mut b = make_cylinder([0.0, 0.0, LEDGE - 1.0], 20.0, 9.0 - LEDGE).unwrap();
+        for tool in [
+            make_cone([0.0, 0.0, LEDGE - 1.0], HOLE + 1.0, HOLE, 1.0).unwrap(),
+            make_cylinder([0.0, 0.0, LEDGE - 0.5], HOLE, 2.5).unwrap(),
+            make_cylinder([-1.0, 0.0, LEDGE], HOLE, 2.0).unwrap(),
+        ] {
+            b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        b
+    }
+
+    /// The rim's round too large for the countersink's face: with the countersink 1 deep
+    /// (the plate's underside at z = 2) the round's contact line runs off the cone's lower
+    /// edge from a radius of 0.586 on (`sqrt 2 tan 22.5`), and the ledge's round is not
+    /// built on the part without the pocket's wall (the kernel fails it there in its
+    /// executive, status 1001, naming no size). Refused as too large, no size named, the
+    /// body untouched, not as a face no size fits, so a search for the largest size that
+    /// fits runs; a round that stays on the cone builds there as it does on the deeper one.
+    #[test]
+    fn a_rim_round_too_large_beside_the_closing_ledge_is_refused_as_too_large() {
+        all_fixes();
+        let round = |r: f64| {
+            let b = shallow_lune_ledge();
+            let before = volume(&b);
+            let (mut picks, bore) = ledge_rim(&b, 1.0);
+            picks.extend(bore);
+            let sizes = vec![r; picks.len()];
+            let made = blend(&b, Blend::Round, &picks, &sizes, &[], Corners::Filled);
+            (made.map(|_| ()), b, before)
+        };
+        let (refused, b, before) = round(0.65);
+        let refused = refused.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::TooLarge {
+                    size,
+                    why: None,
+                    builds: false,
+                    below: None,
+                    ..
+                } if size == 0.0
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(volume(&b), before);
+        let (built, b, before) = round(0.3);
+        built.unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let bore = bore_round_section(0.3);
+        let expect = step_takes(
+            1.0,
+            &ledge_round_section(0.3),
+            Some((&bore, BoreEnd::RunsOut)),
+        );
+        let got = before - volume(&b);
+        assert!(rel(got, expect) < 1e-7, "took {got}, the step {expect}");
+    }
+
+    /// The edges of `b` whose middle is on the circle of radius `radius` about the plate's
+    /// axis at the height `z`, by index.
+    fn rim_at(b: &Body, radius: f64, z: f64) -> Vec<usize> {
+        let (k, brep) = kernel_copy(b);
+        let mut found = Vec::new();
+        for (i, &e) in brep.edge_list().iter().enumerate() {
+            let ivl = brep.edge(e).unwrap().interval;
+            let c = edge::curve(&brep, e).unwrap().unwrap();
+            let m = c.evaluate_point(&k, ivl.evaluate(0.5)).unwrap();
+            if (m.z - z).abs() < 1e-9 && (m.x.hypot(m.y) - radius).abs() < 1e-9 {
+                found.push(i);
+            }
+        }
+        found
+    }
+
+    /// What a round `r` takes off a square rim of radius `radius` of the plate (its wall
+    /// meeting a flat end at a right angle, the material within): by Pappus, the corner
+    /// outside the quarter disc, of area `r^2 (1 - pi / 4)`, its centroid
+    /// `r (10 - 3 pi) / (3 (4 - pi))` in from the rim, turned about the axis.
+    fn square_rim_round_takes(radius: f64, r: f64) -> f64 {
+        let area = r * r * (1.0 - PI / 4.0);
+        let centroid = r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
+        2.0 * PI * (radius - centroid) * area
+    }
+
+    /// The round `r` of [`lune_ledge`]'s whole rim with the edges `more` of `b`, a body with
+    /// that rim: built, valid, one solid, and what it takes within 1e-7 relative of `expect`.
+    fn rim_round_with_takes(b: &Body, more: &[usize], r: f64, expect: f64, at: &str) {
+        let before = volume(b);
+        let (mut picks, bore) = ledge_rim(b, 1.0);
+        picks.extend(bore);
+        picks.extend_from_slice(more);
+        let sizes = vec![r; picks.len()];
+        blend(b, Blend::Round, &picks, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+        let got = before - volume(b);
+        assert!(
+            rel(got, expect) < 1e-7,
+            "{at}: took {got}, expected {expect}"
+        );
+    }
+
+    /// [`lune_ledge`] at `off` = 1 with the plate's underside at z = -4 and a counterbore of
+    /// the countersink's wide radius up to z = 0: the plate's bottom rim, of radius 20 at
+    /// z = -4, lies 7 below the ledge, clear of the column the pocket's wall is carried on in
+    /// (3 sizes below the ledge) for a size up to 2.
+    fn deep_lune_ledge() -> Body {
+        let mut b = make_cylinder([0.0, 0.0, -4.0], 20.0, 12.0).unwrap();
+        for tool in [
+            make_cylinder([0.0, 0.0, -5.0], HOLE + LEDGE, 5.0).unwrap(),
+            make_cone([0.0, 0.0, 0.0], HOLE + LEDGE, HOLE, LEDGE).unwrap(),
+            make_cylinder([0.0, 0.0, 1.0], HOLE, 4.0).unwrap(),
+            make_cylinder([-1.0, 0.0, LEDGE], HOLE, 2.0).unwrap(),
+        ] {
+            b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        b
+    }
+
+    /// The ledge's round wholly behind the pocket's wall is refused whatever else is rounded
+    /// with it. With the plate's bottom rim picked too (its round builds alone at any size
+    /// here, clear of everything), a rim round of 1 was reported built: the bottom rim's round
+    /// was a face the blend without the walls made and the walls given back left, so the
+    /// step passed as built, the ledge's edge left as a notch with no round on it (34.6267
+    /// taken for the ledge's edge and the bottom rim, 35.3544 with the bore's edge: the
+    /// ledge's wedge within the pocket's cylinder, 7.9603, or the step, 8.6879, with the
+    /// bottom rim's round, 26.6665). Each blend built without the walls must leave a face of
+    /// its own: refused as too large, running into the material, the body untouched, as the
+    /// rim alone is. At 0.3 both build, the bottom rim's round what it is alone.
+    #[test]
+    fn a_closing_ledge_s_round_behind_the_wall_is_refused_whatever_else_is_rounded() {
+        use solidcore_ops::RoomReason;
+        all_fixes();
+        for whole_rim in [false, true] {
+            let b = deep_lune_ledge();
+            let before = volume(&b);
+            let (mut picks, bore) = ledge_rim(&b, 1.0);
+            if whole_rim {
+                picks.extend(bore);
+            }
+            let bottom = rim_at(&b, 20.0, -4.0);
+            assert_eq!(bottom.len(), 1);
+            picks.extend(bottom);
+            let sizes = vec![1.0; picks.len()];
+            let refused =
+                blend(&b, Blend::Round, &picks, &sizes, &[], Corners::Filled).unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    Error::TooLarge {
+                        size,
+                        at: Some([x, _, z]),
+                        why: Some(RoomReason::RunsIntoMaterial),
+                        builds: false,
+                        below: None,
+                        ..
+                    } if size == 0.0 && (x + HOLE).abs() < 1e-9 && (z - LEDGE).abs() < 1e-9
+                ),
+                "whole rim {whole_rim}: {refused:?}"
+            );
+            assert_eq!(volume(&b), before, "whole rim {whole_rim}");
+        }
+        let b = deep_lune_ledge();
+        let bottom = rim_at(&b, 20.0, -4.0);
+        let bore = bore_round_section(0.3);
+        let expect = step_takes(
+            1.0,
+            &ledge_round_section(0.3),
+            Some((&bore, BoreEnd::RunsOut)),
+        ) + square_rim_round_takes(20.0, 0.3);
+        rim_round_with_takes(
+            &b,
+            &bottom,
+            0.3,
+            expect,
+            "the bottom rim, 7 below the ledge",
+        );
+    }
+
+    /// A picked edge that meets no edge of the closing ledge is rounded after the walls are
+    /// given back, as it is alone. The pocket's wall is carried on as the plate's material
+    /// outside its cylinder, all round, from 3 sizes below the ledge up, and the part without
+    /// the walls is the plate below the ledge's level. So, rounded with the rim at 0.3:
+    ///
+    /// - the plate's top rim (z = 8) is no edge of the part without the walls, and the rim
+    ///   round was refused as too large with no reason, at every size;
+    /// - the bottom rim of a plate whose underside is 1 below the ledge has its round (0.3
+    ///   tall) reach into the column (from 0.9 below the ledge up), which gave part of it
+    ///   back: 4.619429 taken, a valid body, where the step and the round take 5.222140.
+    ///
+    /// Each takes the step and the square rim's round, to 1e-7.
+    #[test]
+    fn edges_clear_of_the_closing_ledge_are_rounded_once_the_walls_are_back() {
+        all_fixes();
+        let r = 0.3;
+        let bore = bore_round_section(r);
+        let step = step_takes(
+            1.0,
+            &ledge_round_section(r),
+            Some((&bore, BoreEnd::RunsOut)),
+        );
+        let expect = step + square_rim_round_takes(20.0, r);
+        let b = lune_ledge(1.0);
+        let top = rim_at(&b, 20.0, 8.0);
+        assert_eq!(top.len(), 1);
+        rim_round_with_takes(&b, &top, r, expect, "the top rim, above the ledge");
+        let b = shallow_lune_ledge();
+        let under = rim_at(&b, 20.0, LEDGE - 1.0);
+        assert_eq!(under.len(), 1);
+        rim_round_with_takes(&b, &under, r, expect, "the bottom rim, 1 below the ledge");
+    }
+
+    /// The round past the foot's ends too large keeps the kernel's reason. With the bore
+    /// only 0.1 tall above the rim (a ceiling over it beside the pocket), the bore's round
+    /// runs off the bore's wall into the ceiling from a radius of 0.2414 on (`0.1 / tan
+    /// 22.5`): at 0.3 the ledge's round builds and the bore's, blended next, is refused as
+    /// running into the material. The step's refusal says so, at the bore's edge; it said
+    /// too large with no reason, at the ledge's. No size is named, and 0.2 builds.
+    #[test]
+    fn a_round_past_the_closing_ledge_too_large_keeps_its_reason() {
+        use solidcore_ops::RoomReason;
+        all_fixes();
+        let low_bore = || {
+            let mut b = make_cylinder([0.0, 0.0, 0.0], 20.0, 8.0).unwrap();
+            for tool in [
+                make_cone([0.0, 0.0, 0.0], HOLE + LEDGE, HOLE, LEDGE).unwrap(),
+                make_cylinder([0.0, 0.0, 1.0], HOLE, LEDGE - 0.9).unwrap(),
+                make_cylinder([-1.0, 0.0, LEDGE], HOLE, 2.0).unwrap(),
+            ] {
+                b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+            }
+            b
+        };
+        let b = low_bore();
+        let before = volume(&b);
+        let (mut picks, bore) = ledge_rim(&b, 1.0);
+        picks.extend(bore);
+        let sizes = vec![0.3; picks.len()];
+        let refused = blend(&b, Blend::Round, &picks, &sizes, &[], Corners::Filled).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::TooLarge {
+                    size,
+                    at: Some([x, y, z]),
+                    why: Some(RoomReason::RunsIntoMaterial),
+                    builds: false,
+                    below: None,
+                    ..
+                } if size == 0.0
+                    // on the bore's part of the rim
+                    && x > -0.5
+                    && (x.hypot(y) - HOLE).abs() < 1e-9
+                    && (z - LEDGE).abs() < 1e-9
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(volume(&b), before);
+        let bore = bore_round_section(0.2);
+        let expect = step_takes(
+            1.0,
+            &ledge_round_section(0.2),
+            Some((&bore, BoreEnd::RunsOut)),
+        );
+        rim_round_with_takes(&b, &[], 0.2, expect, "the bore 0.1 tall, 0.2");
+    }
+
     /// The ball of [`legged_ball`]: its radius about the origin, and the height of its flat.
     const BALL: f64 = 17.4;
     const FLAT: f64 = 7.0;
