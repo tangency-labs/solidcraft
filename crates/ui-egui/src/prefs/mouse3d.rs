@@ -255,6 +255,16 @@ fn axes(app: &mut SolveApp, ui: &mut egui::Ui) {
         let driven_by = tr!(app, "ui.3d_mouse_driven_by").to_owned();
         let off_tip = tr!(app, "ui.3d_mouse_view_off_tip").to_owned();
         let motions: Vec<String> = crate::space_mouse::MOTIONS.iter().map(|motion| app.tr_by_id(motion).to_owned()).collect();
+        // Rows the driver turns off say only "Off": name their motions and where to turn them on (#38987).
+        let off: Vec<&str> = std::iter::zip(&rows, app.preferences.space_mouse_axis_source)
+            .filter(|((_, off), _)| *off)
+            .filter_map(|(_, motion)| motions.get(motion).map(String::as_str))
+            .collect();
+        if !off.is_empty() && !ui_kit::settings_search::suppress_chrome(ui) {
+            let note = tr!("ui.3d_mouse_axes_off_note", motions = &off.join(", "));
+            let response = ui_kit::text(ui, &note, ui_kit::Text::Note("space_mouse_axes_off"));
+            crate::scenario::publish_rect("prefs:space_mouse_axes_off", response.rect);
+        }
         // The axes are a table of their own: each row is a live meter of the motion that drives that
         // view axis, then its Invert, Speed and the motion choice.
         let enabled = app.preferences.space_mouse_enabled;
