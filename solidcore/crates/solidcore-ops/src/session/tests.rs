@@ -1270,3 +1270,41 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     assert_eq!(run(500.0, &[1, 2]), 2);
     assert_eq!(run(50.0, &[1, 2]), 1);
 }
+
+/// An operation refused after planes of far faces were left out runs once more with them counted.
+/// The second answer is taken only where it stands, and nothing runs twice where the first stands,
+/// where no such planes were met, or inside an operation that counts them already.
+#[test]
+fn a_refusal_with_far_planes_left_out_is_tried_again_counting_them() {
+    let run = |meets: bool, answers: [i32; 2]| {
+        let mut counted = Vec::new();
+        let answer = settling_far_planes(
+            || {
+                // (readings made anew for an attempt keep what is counted)
+                settling_contacts(
+                    || {
+                        CONTACTS.with(|c| {
+                            let c = c.borrow();
+                            let planes = c.far_planes();
+                            if meets && !planes.counted() {
+                                planes.note_left_out();
+                            }
+                            counted.push(planes.counted());
+                            answers[usize::from(planes.counted())]
+                        })
+                    },
+                    |_| true,
+                )
+            },
+            |r| *r > 0,
+        );
+        (answer, counted)
+    };
+    assert_eq!(run(true, [-1, 2]), (2, vec![false, true]));
+    assert_eq!(run(true, [-1, -2]), (-1, vec![false, true]));
+    assert_eq!(run(true, [1, 2]), (1, vec![false]));
+    assert_eq!(run(false, [-1, 2]), (-1, vec![false]));
+    let counting = ContactReadings::default().with_far_planes(&FarPlanes::counting());
+    let inside = reading_contacts(counting, || run(true, [-1, -2]));
+    assert_eq!(inside, (-2, vec![true]));
+}

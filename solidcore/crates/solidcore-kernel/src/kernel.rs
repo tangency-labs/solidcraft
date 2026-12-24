@@ -177,6 +177,46 @@ pub struct ContactReadings {
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
     crossings: AddedCrossings,
+    far_planes: FarPlanes,
+}
+
+/// Whether two parallel planes a hair apart, of faces that are far from each other, count as a
+/// feature a boolean's tolerance is to resolve (`boolean::operand_tolerances`, not upstream), and
+/// whether some such pair was left out. They bound no thin piece, so they are left out at first; an
+/// operation refused then is done again with them counted, at the finer tolerance that gives. A
+/// clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct FarPlanes {
+    counted: bool,
+    left_out: Arc<AtomicBool>,
+}
+
+impl FarPlanes {
+    /// Such planes count.
+    #[must_use]
+    pub fn counting() -> Self {
+        Self {
+            counted: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether such planes count.
+    #[must_use]
+    pub const fn counted(&self) -> bool {
+        self.counted
+    }
+
+    /// Notes that some such pair was left out.
+    pub fn note_left_out(&self) {
+        self.left_out.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some such pair was left out.
+    #[must_use]
+    pub fn any_left_out(&self) -> bool {
+        self.left_out.load(Ordering::Relaxed)
+    }
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -273,6 +313,21 @@ impl ContactReadings {
             crossings: crossings.clone(),
             ..self
         }
+    }
+
+    /// These readings, counting far planes as `far_planes` says and noting those left out there.
+    #[must_use]
+    pub fn with_far_planes(self, far_planes: &FarPlanes) -> Self {
+        Self {
+            far_planes: far_planes.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with parallel planes a hair apart of faces far from each other.
+    #[must_use]
+    pub const fn far_planes(&self) -> &FarPlanes {
+        &self.far_planes
     }
 
     /// What these do with the crossings a curve's solve left out.

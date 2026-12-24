@@ -209,9 +209,12 @@ impl<'a> FaceBoxes<'a> {
 /// planes has a point of each face at its two ends (their boundaries included), so faces
 /// farther apart than the features the operands already resolve make none that needs a finer
 /// tolerance. Counted all the same, such rods were joined at a third of their tolerance, and
-/// rods whose axes miss by the tolerance they were made to then did not join (#39015).
+/// rods whose axes miss by the tolerance they were made to then did not join (#39015). Other rods
+/// join only at that finer tolerance, so a pair left out here is noted, and an operation that is
+/// refused is done again with them counted ([`crate::kernel::FarPlanes`]).
 fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
+    let far_planes = k.contact_readings().far_planes();
     // a clearance this long leaves both tolerances as they are (`tighten_for_clearance`)
     let resolved = 2.0 * a.tolerance().max(b.tolerance()) / FEATURE_MARGIN;
     let (mut a_boxes, mut b_boxes) = (FaceBoxes::new(a), FaceBoxes::new(b));
@@ -259,7 +262,9 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
                 (a_boxes.of(k, fa)?, b_boxes.of(k, fb)?),
                 (Some(x), Some(y)) if x.are_disjoint(&y, resolved) || y.are_disjoint(&x, resolved)
             );
-            if !apart {
+            if apart && !far_planes.counted() {
+                far_planes.note_left_out();
+            } else {
                 smallest = separation;
             }
         }
@@ -886,6 +891,7 @@ impl CarriedTolerance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::{ContactReadings, FarPlanes};
 
     /// A result keeps a tolerance wider than any an operand brought, for the check to refuse; one
     /// an operand brought is covered, by a thousandth of it. An operand whose own tolerance does
@@ -986,6 +992,15 @@ mod tests {
                 assert!(found.iter().all(|s| s.is_infinite()));
                 assert_eq!(after, before);
             }
+            assert_eq!(k.contact_readings().far_planes().any_left_out(), !near);
+            // counted, they are resolved as the step is
+            k.set_contact_readings(
+                ContactReadings::default().with_far_planes(&FarPlanes::counting()),
+            );
+            matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+            assert!(a.tolerance() < before.0 && b.tolerance() < before.1);
+            assert!(!k.contact_readings().far_planes().any_left_out());
+            k.set_contact_readings(ContactReadings::default());
         }
     }
 

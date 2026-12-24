@@ -12920,3 +12920,28 @@ fn twenty_four_crossing_rods_a_hair_out_of_line_join_into_one_body() {
     let expected = 24.0 * 2248.0 / 3.0 * std::f64::consts::PI - 20.0 * three - 6.0 * 16.0 * r3 / 3.0;
     assert!((joined.volume - expected).abs() < 0.05, "{} mm3, expected {expected}", joined.volume);
 }
+
+/// Beside [`twenty_four_crossing_rods_a_hair_out_of_line_join_into_one_body`]: three rods of one
+/// radius, turned out of line by up to 0.000057 degrees, which join only at the finer tolerance
+/// their far-apart end discs give. Two of them cross the third, and each crossing holds
+/// 16 r^3 / 3 twice.
+#[test]
+fn three_crossing_rods_a_hair_out_of_line_that_need_the_finer_tolerance_join() {
+    let mut s = Session::default();
+    let (r, length) = (3.607_f64, 43.39_f64);
+    for (name, base, axis, about, turn, origin) in [
+        ("X0", [-7.214, 0.0, 0.0], [1, 0, 0], [0, 1, 1], "-0.0000100 deg", [21.695, 0.0, 0.0]),
+        ("Y0", [0.0, -7.214, 0.0], [0, 1, 0], [1, 0, 1], "-0.0000570 deg", [0.0, 21.695, 0.0]),
+        ("Y1", [14.48, -7.214, 0.0], [0, 1, 0], [1, 0, 1], "-0.0000570 deg", [14.48, 21.695, 0.0]),
+    ] {
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": length, "base": base, "axis": axis, "operation": "new", "body_name": name}));
+        run(&mut s, "solid.move", json!({"bodies": [name], "axis": about, "angle": turn, "origin": origin}));
+    }
+    run(&mut s, "solid.combine", json!({"target": "X0", "tools": ["Y0", "Y1"], "operation": "join"}));
+    let m = measure(&mut s);
+    assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+    let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let expected = 3.0 * std::f64::consts::PI * r * r * length - 2.0 * 16.0 * r * r * r / 3.0;
+    assert!((volume - expected).abs() < 0.01, "{volume} mm3, expected {expected}");
+}
