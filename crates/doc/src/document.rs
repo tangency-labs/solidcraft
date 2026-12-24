@@ -11390,7 +11390,10 @@ impl Document {
     /// refreshed, so this comes before that. What was typed as such is left as it is.
     pub fn apply_text_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use crate::eval::val;
+        let grouped: std::collections::HashSet<String> =
+            sk.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.texts.iter().map(|t| t.link.clone())).collect();
         for link in &mut sk.links {
+            let held_pose = grouped.contains(link.id.as_str());
             let solidcraft_sketch::LinkSource::Text { text, at, height, angle, style, exprs, .. } = &mut link.source else { continue };
             let number = |e: &Option<String>, kind: Kind, what: &str| -> Result<Option<f64>> {
                 match e {
@@ -11398,30 +11401,32 @@ impl Document {
                     Some(e) => val(vals, e, kind).map(Some).map_err(|error| DocError::Expr(format!("{what}: {error}"))),
                 }
             };
-            if let Some(v) = number(&exprs.x, Kind::Length, "text X")? {
-                at.x = v;
-            }
-            if let Some(v) = number(&exprs.y, Kind::Length, "text Y")? {
-                at.y = v;
-            }
-            if let Some(v) = number(&exprs.height, Kind::Length, "text height")? {
-                *height = v;
-            }
-            if let Some(v) = number(&exprs.angle, Kind::Angle, "text angle")? {
-                *angle = v;
-            }
-            if exprs.height.is_some() && !(*height > 1e-6 && *height < 1e5) {
-                let why = if *height >= 1e5 { "a text's height must be less than 100000 mm" } else { "a text's height must be positive" };
-                return Err(DocError::Invalid(why.into()));
-            }
-            if let Some(v) = number(&exprs.letter_spacing, Kind::Length, "text letter spacing")? {
-                style.letter_spacing = v;
+            if !held_pose {
+                if let Some(v) = number(&exprs.x, Kind::Length, "text X")? {
+                    at.x = v;
+                }
+                if let Some(v) = number(&exprs.y, Kind::Length, "text Y")? {
+                    at.y = v;
+                }
+                if let Some(v) = number(&exprs.height, Kind::Length, "text height")? {
+                    *height = v;
+                }
+                if let Some(v) = number(&exprs.angle, Kind::Angle, "text angle")? {
+                    *angle = v;
+                }
+                if exprs.height.is_some() && !(*height > 1e-6 && *height < 1e5) {
+                    let why = if *height >= 1e5 { "a text's height must be less than 100000 mm" } else { "a text's height must be positive" };
+                    return Err(DocError::Invalid(why.into()));
+                }
+                if let Some(v) = number(&exprs.letter_spacing, Kind::Length, "text letter spacing")? {
+                    style.letter_spacing = v;
+                }
+                if exprs.letter_spacing.is_some() && !style.letter_spacing.is_finite() {
+                    return Err(DocError::Invalid("a text's letter spacing must be a finite length".into()));
+                }
             }
             if let Some(v) = number(&exprs.line_spacing, Kind::Unitless, "text line spacing")? {
                 style.line_spacing = v;
-            }
-            if exprs.letter_spacing.is_some() && !style.letter_spacing.is_finite() {
-                return Err(DocError::Invalid("a text's letter spacing must be a finite length".into()));
             }
             if exprs.line_spacing.is_some() && !(style.line_spacing.is_finite() && style.line_spacing > 0.0) {
                 return Err(DocError::Invalid("a text's line spacing must be a positive factor".into()));

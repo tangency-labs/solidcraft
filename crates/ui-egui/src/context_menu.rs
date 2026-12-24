@@ -2792,6 +2792,35 @@ fn alignment_items(selection: &[Sel]) -> Vec<Item> {
     ]
 }
 
+/// Selected letters can span several text links in one group. A crossing line
+/// splits a letter into profiles but never determines which group owns it.
+fn selected_letter_group<'a>(app: &SolveApp, ss: &'a solidcraft_engine::doc::SolvedSketch) -> Option<&'a str> {
+    let mut group = None;
+    let mut letters = std::collections::HashSet::new();
+    for selection in &app.session.selection {
+        let Sel::Profile { sketch, index } = selection else { return None };
+        if *sketch != ss.feature {
+            return None;
+        }
+        if letters.contains(index) {
+            continue;
+        }
+        let owner = ss
+            .profiles
+            .get(*index)?
+            .curve_ids()
+            .iter()
+            .filter(|id| ss.sketch.curve_index(id).is_some_and(|ci| ss.sketch.is_text_curve(ci)))
+            .find_map(|id| ss.sketch.group_of(id))?;
+        if group.is_some_and(|id| id != owner.id.as_str()) {
+            return None;
+        }
+        group = Some(owner.id.as_str());
+        letters.extend(crate::sketch_text::text_profiles(&app.session, *sketch, *index)?);
+    }
+    group
+}
+
 /// Sketch entity items: construction, fix, delete, dimension and the constraints the selection
 /// can take.
 fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
@@ -2886,9 +2915,18 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.delete", "Delete", "delete").key("Del"));
             v.push(Item::sep());
         }
-        if crate::sketch_text::selected_entity(app).is_some() {
-            v.push(cmd(app, "sketch.edit_text", "Edit Text"));
-            v.extend(explode_text(app));
+        if let Some(group) = selected_letter_group(app, ss) {
+            v.extend(group_items(app, sid, group, true));
+        }
+        if let Some(entity) = crate::sketch_text::selected_entity(app) {
+            let in_group = ss.sketch.group_of(&entity);
+            if !in_group.is_some_and(|g| !g.is_open()) {
+                v.push(cmd(app, "sketch.edit_text", "Edit Text"));
+                v.extend(explode_text(app));
+            }
+            if in_group.is_none() {
+                v.push(cmd(app, "sketch.group.make", "Make Group"));
+            }
         }
         v.push(cmd(app, "sketch.line", "Line"));
         v.push(cmd(app, "sketch.rectangle.two_point", "Rectangle"));
@@ -2911,12 +2949,13 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", "sketch_circ_pattern").with(json!({"pattern":pattern.id})));
         }
     }
-    // The group of the first selected member or axis line.
-    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c));
+    // The group of the first selected member, axis line, or selected text entity (including text points).
+    let text_entity = crate::sketch_text::selected_entity(app);
+    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c)).or_else(|| text_entity.as_deref().and_then(|e| ss.sketch.group_of(e)));
     if let Some(group) = in_group {
         v.extend(group_items(app, sid, &group.id, true));
     }
-    if crate::sketch_text::selected_entity(app).is_some() {
+    if !in_group.is_some_and(|g| !g.is_open()) && text_entity.is_some() {
         v.push(cmd(app, "sketch.edit_text", "Edit Text"));
         v.extend(explode_text(app));
     }
@@ -2968,8 +3007,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
         v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
     }
-    // Curves in no group can make one: Make Group as the ribbon starts it, with the selection.
-    if in_group.is_none() && curves.len() >= 2 {
+    // Curves in no group (or any curve of a text) can make one: Make Group as the ribbon starts
+    // it, with the selection.
+    if in_group.is_none() && (curves.len() >= 2 || curves.iter().any(|c| ss.sketch.curve_index(c).is_some_and(|i| ss.sketch.is_text_curve(i)))) {
         v.push(cmd(app, "sketch.group.make", "Make Group"));
     }
     // #20317: lines joined end to end on one straight line become one. The whole selection goes,
@@ -3825,6 +3865,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             matches!(sel, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. })
                 || app.menu.ink_sketch.is_some()
                 || crate::sketch_text::entity_for_selection(app, &sel).is_some()
+                || matches!(sel, Sel::Profile { sketch, index } if Some(sketch) == app.session.active_sketch && crate::sketch_text::is_letter(&app.session, sketch, index))
         };
         if takes {
             select_under(app, at, before, sel);

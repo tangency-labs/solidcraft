@@ -1972,6 +1972,22 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
         if links.is_empty() {
             return Err(bad(cmd, "give `link` or `entities`"));
         }
+        for l in &links {
+            let link_curves = sk.link_curves(l);
+            if let Some(why) = link_curves.iter().filter_map(|&ci| sk.curves.get(ci)).find_map(|c| sk.group_refusal(&c.id)) {
+                return Err(bad(cmd, why));
+            }
+            if let Some(open) = sk.open_group_now()
+                && let Some((_, inside)) = sk.open_contents()
+                && let Some(cid) =
+                    link_curves.iter().find(|&&ci| !inside.get(ci).copied().unwrap_or(false)).and_then(|&ci| sk.curves.get(ci)).map(|c| c.id.clone())
+            {
+                return Err(bad(
+                    cmd,
+                    format!("`{cid}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                ));
+            }
+        }
         refresh(s, doc, id, sk);
         for l in &links {
             sk.break_link(l)?;
