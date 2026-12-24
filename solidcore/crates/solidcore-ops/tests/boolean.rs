@@ -17418,6 +17418,7 @@ fn balls_a_hair_apart_never_give_an_operand_back() {
 /// way: the first moments (volume times centroid) of the union and the common part add up to
 /// those of the balls about their own centres, and the difference's and the common part's to
 /// the first ball's, so a body moved off its place shows.
+#[allow(clippy::panic)] // a test helper: the failure names its case
 fn balls_apart_are_exact([r, s]: [f64; 2], n: [f64; 3], d: f64) {
     let ball = |r: f64| 4.0 / 3.0 * PI * r * r * r;
     let cap = |r: f64, t: f64| PI * t * t * (3.0 * r - t) / 3.0;
