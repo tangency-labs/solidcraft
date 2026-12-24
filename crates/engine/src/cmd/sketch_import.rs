@@ -40,13 +40,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("sketch_dxf")
         .contract(&INSERT_DXF_CONTRACT)
         .output(output_schema_for::<DrawingInserted>)
-        .params(concat!("path | text: DXF, ASCII or (by `path`) binary (blocks expanded); at?: [x,y] offset, scale? | width? | height?: mm, the size of the drawn geometry's bounds before rotation, aspect kept (win over scale); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center), its axis along `angle` and about the drawing's size; text stays outside the group; the reply's `group` gives its id, axis and origin); fixed?: bool (a Fix constraint on every point the drawing adds, as sketch.constraint.fix puts one; a circle's or ellipse's radius stays free; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed; default false); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
+        .params(concat!("path | text: DXF, ASCII or (by `path`) binary (blocks expanded); at?: [x,y] offset, scale? | width? | height?: mm, the size of the drawn geometry's bounds before rotation, aspect kept (win over scale); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center), its axis along `angle` and about the drawing's size; imported text joins the group; the reply's `group` gives its id, axis and origin); fixed?: bool (a Fix constraint on every point the drawing adds, as sketch.constraint.fix puts one; a circle's or ellipse's radius stays free; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed; default false); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
     CommandSpec::new("sketch.insert_svg", "Insert SVG", crate::checked!("sketch.insert_svg", insert_svg))
         .at("SKETCH", "INSERT")
         .icon("svg")
         .contract(&INSERT_SVG_CONTRACT)
         .output(output_schema_for::<DrawingInserted>)
-        .params(concat!("path | text: SVG; at?: [x,y] offset, scale? | width? | height?: mm, the drawing's size before rotation, aspect kept (win over scale); dpi?: the dots per inch the file's pixels are read at, 1 to 10000 (default 96; a file drawn at 72 dpi comes in at its drawn size with 72; lengths with a unit such as mm keep it); size_from?: \"geometry\" (default: width and height are the bounds of the drawn geometry) | \"viewbox\" (the SVG sheet: its viewBox, else its width and height; a drawing smaller than its sheet then comes out smaller than width or height say); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's (or sheet's) middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center, the sheet's middle with size_from viewbox too), its axis along `angle` and about the drawing's size; text stays outside the group; the reply's `group` gives its id, axis and origin); fixed?: bool (every point it adds gets a Fix constraint, so the drawing stays where it is put; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
+        .params(concat!("path | text: SVG; at?: [x,y] offset, scale? | width? | height?: mm, the drawing's size before rotation, aspect kept (win over scale); dpi?: the dots per inch the file's pixels are read at, 1 to 10000 (default 96; a file drawn at 72 dpi comes in at its drawn size with 72; lengths with a unit such as mm keep it); size_from?: \"geometry\" (default: width and height are the bounds of the drawn geometry) | \"viewbox\" (the SVG sheet: its viewBox, else its width and height; a drawing smaller than its sheet then comes out smaller than width or height say); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's (or sheet's) middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center, the sheet's middle with size_from viewbox too), its axis along `angle` and about the drawing's size; imported text joins the group; the reply's `group` gives its id, axis and origin); fixed?: bool (every point it adds gets a Fix constraint, so the drawing stays where it is put; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
     CommandSpec::new("sketch.insert_airfoil", "Insert Airfoil", crate::checked!("sketch.insert_airfoil", insert_airfoil))
         .at("SKETCH", "INSERT")
         .icon("airfoil")
@@ -75,13 +75,10 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// The sketch import command for a drawing file name, regardless of extension case.
 pub fn drawing_import_command(path: &str) -> Option<&'static str> {
-    let ext = std::path::Path::new(path).extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("dxf") {
-        Some("sketch.insert_dxf")
-    } else if ext.eq_ignore_ascii_case("svg") {
-        Some("sketch.insert_svg")
-    } else {
-        None
+    match solidcraft_io::formats::import_for_path(path)?.id {
+        "dxf-sketch" => Some("sketch.insert_dxf"),
+        "svg-sketch" => Some("sketch.insert_svg"),
+        _ => None,
     }
 }
 
@@ -756,11 +753,41 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
             let first = sk.points.len();
             let (cs, texts) = add_geometry(sk, geom, &f, k, tol)?;
-            let added = first..sk.points.len();
             let ids = ids_of(sk, &cs);
-            // As a group: the curves keep their shape about an origin where the placement puts the
-            // file's origin (or the drawing's middle), its axis along the insert angle.
-            if group && !ids.is_empty() {
+            let mut group_ids = ids.clone();
+            let (remaining_texts, n_text_in_group) = if group {
+                let mut n = 0usize;
+                for t in texts {
+                    let Geom2::Text { text, at, height, angle: own } = t else { continue };
+                    let mark = sk.added_mark();
+                    let source = LinkSource::Text {
+                        text,
+                        at,
+                        height,
+                        angle: own + angle,
+                        font: None,
+                        color: None,
+                        style: Default::default(),
+                        exprs: Default::default(),
+                    };
+                    if let Ok(text_geom) = sk.text_source_geometry(&source)
+                        && !text_geom.is_empty()
+                        && let Ok(link) = sk.add_link(LinkKind::Text, source, &text_geom)
+                    {
+                        group_ids.extend(ids_of(sk, &sk.link_curves(&link)));
+                        n += 1;
+                    } else {
+                        sk.drop_added(mark);
+                    }
+                }
+                (Vec::new(), n)
+            } else {
+                (texts, 0)
+            };
+            let added = first..sk.points.len();
+            // As a group: the curves (and text) keep their shape about an origin where the placement
+            // puts the file's origin (or the drawing's middle), its axis along the insert angle.
+            if group && !group_ids.is_empty() {
                 let (points, curves) = (solidcraft_sketch::limits::max_points(), solidcraft_sketch::limits::max_curves());
                 if sk.points.len() + 2 > points || sk.curves.len() + 1 > curves {
                     return Err(EngineError::Other(format!(
@@ -768,8 +795,8 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     )));
                 }
             }
-            let made = if group && !ids.is_empty() {
-                Some(sk.make_group_at(&ids, GroupScale::Fixed, off, angle, None).map_err(|e| bad(cmd, e.to_string()))?)
+            let made = if group && !group_ids.is_empty() {
+                Some(sk.make_group_at(&group_ids, GroupScale::Fixed, off, angle, None).map_err(|e| bad(cmd, e.to_string()))?)
             } else {
                 None
             };
@@ -801,10 +828,10 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
                 }
             }
-            Ok(((ids, texts, to_fix.len(), made), Left::Unsolved))
+            Ok(((ids, remaining_texts, n_text_in_group, to_fix.len(), made), Left::Unsolved))
         })
     };
-    let ((curves, texts, n_fixed, made), report) = match place(s, &geom) {
+    let ((curves, texts, n_text_in_group, n_fixed, made), report) = match place(s, &geom) {
         // The drawing could not be added with its long splines kept whole (#10875), whatever the reason:
         // too many points or curves for the sketch, no room left for a group's axis. Nothing the drawing
         // imported before may be refused, so it is read as it was before, each SPLINE past the point cap
@@ -832,10 +859,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
-    let n_text = add_texts(s, id, texts, angle)?;
-    if made.is_some() && n_text > 0 {
-        warnings.push(format!("the drawing's text ({n_text}) is not part of the group: groups of text are not supported yet"));
-    }
+    let n_text = if group { n_text_in_group } else { add_texts(s, id, texts, angle)? };
     reply(
         cmd,
         DrawingInserted {
@@ -919,17 +943,59 @@ fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<
     Ok(n)
 }
 
+fn binary_airfoil_error(p: &Value) -> EngineError {
+    airfoil_error(p, "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data.".into())
+}
+
+/// Keep binary controls out of line errors, which quote the offending token. Older
+/// files can have a name and comments in a local encoding above the coordinates.
+fn binary_airfoil(bytes: &[u8], prefix: bool) -> bool {
+    if bytes.iter().any(|&b| b.is_ascii_control() && !char::from(b).is_whitespace()) {
+        return true;
+    }
+    // A prefix can end in the middle of a UTF-8 character.
+    let undecodable = |line: &[u8]| std::str::from_utf8(line).is_err_and(|e| !prefix || e.error_len().is_some());
+    if !undecodable(bytes) {
+        return false;
+    }
+    if !bytes.contains(&b'\n') {
+        // The prefix may be just the start of a long name in a local encoding.
+        return !prefix;
+    }
+    bytes.split(|&b| b == b'\n').map(<[u8]>::trim_ascii).filter(|line| !line.is_empty() && !line.starts_with(b"#")).skip(1).any(undecodable)
+}
+
+/// An oversized image needs the same hint as a small one. Inspect only the first 4 KiB.
+fn binary_airfoil_prefix(path: &str) -> bool {
+    solidcraft_io::vfs::with_reader(path, |file| {
+        let mut head = [0; 4096];
+        file.read_exact(&mut head).is_ok() && binary_airfoil(&head, true)
+    })
+    .unwrap_or(false)
+}
+
 /// The airfoil file's text, from `text` or the file at `path`.
 fn airfoil_text(p: &Value, cmd: &str) -> Result<String> {
     if let Some(t) = str_(p, "text") {
         if t.len() > MAX_AIRFOIL_BYTES {
             return Err(bad(cmd, "the airfoil file is too large"));
         }
+        if binary_airfoil(t.as_bytes(), false) {
+            return Err(binary_airfoil_error(p));
+        }
         return Ok(t.to_string());
     }
     let path = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(cmd, "give `path` or `text`"))?;
-    let bytes = solidcraft_io::vfs::read(path, MAX_AIRFOIL_BYTES).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    Ok(String::from_utf8_lossy(&bytes).to_string())
+    let bytes = solidcraft_io::vfs::read(path, MAX_AIRFOIL_BYTES).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData && binary_airfoil_prefix(path) {
+            return binary_airfoil_error(p);
+        }
+        EngineError::Other(format!("{path}: {e}"))
+    })?;
+    if binary_airfoil(&bytes, false) {
+        return Err(binary_airfoil_error(p));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A problem with the airfoil file's contents, named after the file (or "airfoil" for text).
@@ -1115,8 +1181,10 @@ fn drawn_profiles(profiles: &[Profile]) -> Vec<(&Profile, bool)> {
     drawn
 }
 
-/// The parts of the profiles' lines and arcs that no drawn outline covers: an end that runs on
-/// past the loop it helps to close. An outline holds only the pieces that bound its region.
+/// The parts of the profiles' open curves (lines, arcs, splines and conics) that no drawn outline
+/// covers: an end that runs on past the loop it helps to close. An outline holds only the pieces
+/// that bound its region. A closed curve (a circle, an ellipse, a periodic spline) bounds a region
+/// itself, so it has no such end.
 fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&str>) -> Vec<Seg2> {
     // Closer than this is the same place: outline ends are joined across smaller gaps.
     const TOL: f64 = 1e-3;
@@ -1128,10 +1196,19 @@ fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&
         .collect();
     let mut past = Vec::new();
     for (i, c) in sk.curves.iter().enumerate() {
-        if c.construction || !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }) || !in_profile.contains(c.id.as_str()) {
+        let open =
+            matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. });
+        if c.construction || !open || !in_profile.contains(c.id.as_str()) {
             continue;
         }
-        for seg in sk.segs(i) {
+        // The pieces the outlines are cut from: exact, as a spline's or a conic's loop pieces are.
+        let pieces = sk.exact_pieces(i);
+        // A curve that ends where it starts (a spline whose last control point is its first) bounds a
+        // region itself, as a periodic one does: it is the outline, with no end running past.
+        if pieces.first().zip(pieces.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= TOL) {
+            continue;
+        }
+        for seg in pieces {
             // Only the outline segments whose boxes meet this one's can run along it.
             let bounds = seg.bounds();
             let near: Vec<Seg2> = outlines.iter().filter(|(b, _)| b.overlaps(&bounds)).map(|(_, o)| *o).collect();
@@ -1141,11 +1218,27 @@ fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&
     past
 }
 
+/// Why a flat export finds no built sketch `id`, and what builds it again (#35227): the sketch is
+/// suppressed, or it is after the history marker. Any other cause keeps the plain refusal.
+fn not_built(s: &Session, id: u64) -> EngineError {
+    let Some((at, f)) = s.doc.features.iter().enumerate().find(|(_, f)| f.id == id) else {
+        return EngineError::Other("that sketch is not evaluated".into());
+    };
+    let why = if f.suppressed {
+        format!("`{}` is suppressed, so it is not built: unsuppress it to export it", f.name)
+    } else if s.doc.marker.is_some_and(|marker| at >= marker) {
+        format!("`{}` is after the history marker, so it is not built: move the marker past it to export it", f.name)
+    } else {
+        "that sketch is not evaluated".to_string()
+    };
+    EngineError::Other(why)
+}
+
 fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.export_dxf";
     let id = sketch_store::target(s, p, cmd)?;
     let st = s.model.state();
-    let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
+    let ss = st.sketch(id).ok_or_else(|| not_built(s, id))?;
     let sk = &ss.sketch;
 
     let units_val = p.get("units").filter(|v| !v.is_null());
@@ -1370,7 +1463,12 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let in_profile = outline_ids.union(&cut_ids).copied().collect();
         for seg in past_outlines(sk, &drawn, &in_profile) {
-            let shapes = solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&[seg]), style.unwrap_or(solidcraft_io::DxfPathStyle::Exact))
+            let path = [seg];
+            let write = |style| solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&path), style);
+            // With no style asked for, an end the exact writer refuses goes as a polyline, as the
+            // loose open curves do, rather than failing the whole export.
+            let shapes = write(style.unwrap_or(solidcraft_io::DxfPathStyle::Exact))
+                .or_else(|e| if style.is_none() { write(solidcraft_io::DxfPathStyle::Polyline) } else { Err(e) })
                 .map_err(|e| EngineError::Other(format!("{cmd}: {e}")))?;
             entities.extend(shapes.into_iter().map(|shape| DxfEntity { layer: base_layer.into(), shape: shape.scaled(scale) }));
         }
@@ -1480,7 +1578,7 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.export_svg";
     let id = sketch_store::target(s, p, cmd)?;
     let st = s.model.state();
-    let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
+    let ss = st.sketch(id).ok_or_else(|| not_built(s, id))?;
     let sk = &ss.sketch;
 
     if let Some(v) = p.get("units").filter(|v| !v.is_null())
@@ -3135,25 +3233,33 @@ EOF
         assert_eq!(r["info"]["dof"], json!(3), "{r}");
     }
 
-    /// The drawing's text is not part of its group (groups of text are not supported yet): it
-    /// comes in beside it, and the reply says so.
+    /// The drawing's text joins its group alongside the outline curves, and a text-only drawing
+    /// inserted with `group: true` makes a text group on its own (#34470).
     #[test]
-    fn an_inserted_groups_text_stays_outside_it() {
+    fn an_inserted_groups_text_joins_it() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M0 0 H40 V40 H0 Z"/><text x="5" y="20" font-size="10">Hi</text></svg>"#;
         let mut s = Session::default();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         let r = s.execute("sketch.insert_svg", &json!({"text": svg, "group": true})).unwrap();
         assert_eq!((r["curves"].as_u64(), r["texts"].as_u64()), (Some(4), Some(1)), "{r}");
-        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("text")), "{r}");
+        assert!(r["group"]["id"].is_string(), "{r}");
+        let warnings = r.get("warnings").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("not supported yet"))), "{r}");
         let sk = solved_sketch(&s);
-        assert_eq!(sk.groups[0].curves.len(), 4, "the outline only");
-        assert!(sk.groups[0].curves.iter().all(|c| !sk.is_text_curve(sk.curve_index(c).unwrap())));
-        // Only text: nothing to make a group of, and the reply says so.
+        assert_eq!(sk.groups.len(), 1);
+        assert_eq!(sk.groups[0].texts.len(), 1, "drawing text is tracked in the group");
+        assert!(sk.groups[0].curves.len() > 4, "outline and text curves join together");
+        assert!(sk.curves.iter().filter(|c| sk.is_text_curve(sk.curve_index(&c.id).unwrap())).all(|c| sk.groups[0].curves.contains(&c.id)));
+        assert_eq!(r["info"]["dof"], json!(3), "{r}");
+        // Text-only SVG inserted with `group: true` forms a group on its own.
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         let only = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><text x="5" y="20" font-size="10">Hi</text></svg>"#;
         let r = s.execute("sketch.insert_svg", &json!({"text": only, "group": true})).unwrap();
-        assert!(r.get("group").is_none(), "{r}");
-        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("no curves to make a group")), "{r}");
+        assert!(r["group"]["id"].is_string(), "text-only drawing makes a group: {r}");
+        let sk = solved_sketch(&s);
+        assert_eq!(sk.groups.len(), 1);
+        assert_eq!(sk.groups[0].texts.len(), 1);
+        assert_eq!(r["info"]["dof"], json!(3), "{r}");
     }
 
     /// What an SVG holds that is not outlines is named in the reply, with a count, instead of
@@ -3493,6 +3599,56 @@ EOF
         assert!((widest.x - 16.0).abs() < 0.005 && (widest.y - 9.66).abs() < 0.05, "{widest:?}");
     }
 
+    #[test]
+    fn airfoil_rejects_binary_files_before_reporting_size_or_printing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        let max = solidcraft_io::MAX_AIRFOIL_BYTES;
+        let hint = "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data.";
+        let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0\n\x01BIN\0\xfe 0\n";
+        for (name, size, data) in [("small.jpeg", 3072, jpeg.as_slice()), ("renamed.dat", 65536, b"\xff\xfe"), ("large.jpeg", max + 1, jpeg)] {
+            let path = dir.path().join(name);
+            let mut bytes = data.to_vec();
+            bytes.resize(size, 0xff);
+            std::fs::write(&path, bytes).unwrap();
+            let e = s.execute("sketch.insert_airfoil", &json!({"path": path, "chord": 100})).unwrap_err().to_string();
+            assert_eq!(e, format!("{name}: {hint}"));
+        }
+        let e = s.execute("sketch.insert_airfoil", &json!({"text": "Wing\n0 \0BIN", "chord": 100})).unwrap_err().to_string();
+        assert_eq!(e, format!("airfoil: {hint}"));
+        assert!(s.active_sketch.is_none());
+    }
+
+    #[test]
+    fn airfoil_still_recognizes_coordinate_text_by_content_and_limits_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wing.jpeg");
+        let params = json!({"path": path, "chord": 100});
+        let mut s = Session::default();
+        // The 4 KiB prefix ends between the two bytes of é.
+        let mut large = "#".repeat(4095);
+        large.push('é');
+        large.push_str(&" ".repeat(solidcraft_io::MAX_AIRFOIL_BYTES));
+        std::fs::write(&path, large).unwrap();
+        let e = s.execute("sketch.insert_airfoil", &params).unwrap_err().to_string();
+        assert!(e.contains("file too large"), "{e}");
+        let mut long_name = b"Fl\xfcgel".to_vec();
+        long_name.resize(solidcraft_io::MAX_AIRFOIL_BYTES, b' ');
+        long_name.extend_from_slice(b"\n1 0\n");
+        std::fs::write(&path, long_name).unwrap();
+        let e = s.execute("sketch.insert_airfoil", &params).unwrap_err().to_string();
+        assert!(e.contains("file too large"), "{e}");
+        std::fs::write(&path, b"Fl\xfcgel\n1 0\n0.5 ......\n").unwrap();
+        let e = s.execute("sketch.insert_airfoil", &params).unwrap_err().to_string();
+        assert_eq!(e, "wing.jpeg: line 3: not a number: `......`");
+        for name in ["\u{feff}Flügel".as_bytes(), b"Fl\xfcgel"] {
+            std::fs::write(&path, [name, b"\r\n1\t0\r\n0.5\x0b0.05\r\n0 0\r\n0.5 -0.05\r\n1 0\r\n"].concat()).unwrap();
+            let r = Session::default().execute("sketch.insert_airfoil", &params).unwrap();
+            assert_eq!(r["format"], "selig");
+            assert_eq!(r["points"], 5);
+        }
+    }
+
     /// #14202: errors name the file and the line, a placeholder is never read as 0, more points
     /// than a spline takes is said with both numbers, and a refused insert leaves no sketch.
     #[test]
@@ -3615,6 +3771,37 @@ EOF
         }
         // Asked for the text, the count already says there is nothing in it.
         assert_eq!(s.execute("sketch.export_dxf", &json!({})).unwrap()["entities"], 0);
+    }
+
+    /// A sketch that is not built has no curves to export (#35227). With the history marker
+    /// before the sketch, or the sketch suppressed, Save As DXF and Save As SVG say which, and
+    /// what builds it again; once it is built again, both export it.
+    #[test]
+    fn a_flat_export_of_a_sketch_not_built_says_why_and_what_builds_it() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Plate"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "Plate", "distance": 5})).unwrap();
+        let exports = [("sketch.export_dxf", "entities"), ("sketch.export_svg", "elements")];
+        let plate = json!({"sketch": "Plate"});
+        s.execute("timeline.roll_to_start", &json!({})).unwrap();
+        for (cmd, _) in exports {
+            let err = s.execute(cmd, &plate).unwrap_err().to_string();
+            assert!(err.contains("`Plate` is after the history marker, so it is not built: move the marker past it"), "{cmd}: {err}");
+        }
+        s.execute("timeline.roll_to_end", &json!({})).unwrap();
+        s.execute("timeline.suppress", &json!({"feature": "Plate", "suppressed": true})).unwrap();
+        for (cmd, _) in exports {
+            let err = s.execute(cmd, &plate).unwrap_err().to_string();
+            assert!(err.contains("`Plate` is suppressed, so it is not built: unsuppress it"), "{cmd}: {err}");
+            assert!(!err.contains("history marker"), "{cmd}: {err}");
+        }
+        s.execute("timeline.suppress", &json!({"feature": "Plate", "suppressed": false})).unwrap();
+        for (cmd, count) in exports {
+            let out = s.execute(cmd, &plate).unwrap();
+            assert!(out[count].as_u64().is_some_and(|n| n > 0), "{cmd}: {out}");
+        }
     }
 
     /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
@@ -3945,6 +4132,80 @@ EOF
                 assert!((length - outlines - past).abs() < 0.01, "{format} {params}: {length} for {outlines} and {past} past them");
             }
         }
+    }
+
+    /// A spline or a conic that runs on past the outline it helps to close keeps that end, as a line
+    /// or an arc does; a curve from side to side has none.
+    #[test]
+    fn export_keeps_the_ends_of_splines_and_conics_that_run_past_an_outline() {
+        use super::{drawn_profiles, past_outlines};
+        use cad_values::Seg2;
+        use solidcraft_geom::Seg2Geom;
+        use std::collections::HashSet;
+        let (width, height) = (40.0, 20.0);
+        let cases = [
+            ("sketch.spline.fit_point", json!({"points": [[10, -10], [15, 10], [30, 30]]})),
+            ("sketch.spline.control_point", json!({"points": [[10, -10], [12, 12], [28, 8], [30, 30]]})),
+            ("sketch.conic", json!({"start": [10, -10], "end": [30, 30], "apex": [30, -10], "rho": 0.5, "connect": false})),
+            // From side to side: nothing runs past.
+            ("sketch.spline.fit_point", json!({"points": [[0, 5], [20, 12], [40, 5]]})),
+        ];
+        for (cmd, params) in cases {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [width, height]})).unwrap();
+            s.execute(cmd, &params).unwrap();
+            let state = s.model.state();
+            let ss = &state.sketches[0];
+            // The curve's own length outside the rectangle, from the chords it is sampled in.
+            let poly = ss.sketch.polyline(4);
+            let outside = |p: Vec2| p.x < -1e-9 || p.x > width + 1e-9 || p.y < -1e-9 || p.y > height + 1e-9;
+            let expected: f64 = poly.windows(2).filter(|w| outside((w[0] + w[1]) * 0.5)).map(|w| w[0].dist(w[1])).sum();
+            let drawn = drawn_profiles(&ss.profiles);
+            let mut in_profile = HashSet::new();
+            for prof in &ss.profiles {
+                in_profile.extend(prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()).map(String::as_str));
+            }
+            let past = past_outlines(&ss.sketch, &drawn, &in_profile);
+            let length: f64 = past.iter().map(|seg| seg.length()).sum();
+            // The chords it is sampled in straddle each crossing, so they are off by up to a chord there.
+            assert!((length - expected).abs() < 2.5, "{cmd} {params}: {length} past the outlines, {expected} outside them");
+            // The pieces reach both writers: the ends outside are in the DXF, and the SVG draws them.
+            let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+            assert_eq!(svg["elements"].as_u64(), Some((drawn.len() + past.len()) as u64), "{cmd} {params}");
+            let dxf = s.execute("sketch.export_dxf", &json!({"join": true})).unwrap();
+            let mut read = Session::default();
+            let r = read.execute("sketch.insert_dxf", &json!({"text": dxf["dxf"]})).unwrap();
+            let state = read.model.state();
+            let sk = &state.sketch(r["sketch"].as_u64().unwrap()).unwrap().sketch;
+            let written: Vec<Seg2> = (0..sk.curves.len()).flat_map(|i| sk.segs(i)).collect();
+            for end in [poly.first(), poly.last()].into_iter().flatten().filter(|p| outside(**p)) {
+                let near = written.iter().map(|seg| seg.distance_to(*end)).fold(f64::INFINITY, f64::min);
+                assert!(near < 0.05, "{cmd} {params}: the end {end:?} is {near} from the file");
+            }
+        }
+    }
+
+    /// A spline that ends where it starts, though not periodic, is its own outline: the export does
+    /// not draw it a second time as an end running past one.
+    #[test]
+    fn export_draws_a_closed_spline_once() {
+        use super::{drawn_profiles, past_outlines};
+        use std::collections::HashSet;
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.control_point", &json!({"points": [[0, 0], [30, 30], [-30, 30], [0, 0]]})).unwrap();
+        let state = s.model.state();
+        let ss = &state.sketches[0];
+        assert!(!ss.profiles.is_empty(), "the closed spline bounds a region");
+        let drawn = drawn_profiles(&ss.profiles);
+        let mut in_profile = HashSet::new();
+        for prof in &ss.profiles {
+            in_profile.extend(prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()).map(String::as_str));
+        }
+        assert!(past_outlines(&ss.sketch, &drawn, &in_profile).is_empty());
+        let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+        assert_eq!(svg["elements"].as_u64(), Some(drawn.len() as u64), "{svg}");
     }
 
     /// Outlines nested two deep and more, and crossing circles in a hole, all reach the file.
