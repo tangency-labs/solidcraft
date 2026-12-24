@@ -517,7 +517,7 @@ pub(crate) fn comb_options() -> CombOptions {
 /// The combs shown, each as its teeth (foot, tip).
 #[cfg(test)]
 pub(crate) fn shown_combs(app: &SolveApp) -> Vec<Vec<[Vec3; 2]>> {
-    app.session.comb.as_ref().map(|v| v.teeth.clone()).unwrap_or_default()
+    app.session.comb().map(|v| v.teeth.clone()).unwrap_or_default()
 }
 
 /// Comb `picks` (the comb command's parameters for curves or edges; none: draw those shown
@@ -603,11 +603,19 @@ pub(crate) fn set_surface_along_curves(along: bool) {
 }
 
 /// Curvature combs (`Session::comb`): teeth and the envelope through their tips.
-fn combs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let Some(shown) = &app.session.comb else { return };
+fn combs(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj) {
+    if app.session.comb.is_none() {
+        return;
+    }
     // The teeth are the design's: not while a value is typed and the sketch is drawn at it.
     if crate::dim_view::preview_world(app).is_some() {
         return;
+    }
+    let Some(shown) = app.session.comb() else { return };
+    if let Some(issues) = shown.take_notice() {
+        let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+        let message = issues.iter().map(|issue| issue.message(locale)).collect::<Vec<_>>().join(" ");
+        app.set_localized_status(message, true);
     }
     let tk = solidcraft_theme::Tokens::get();
     for comb in &shown.teeth {

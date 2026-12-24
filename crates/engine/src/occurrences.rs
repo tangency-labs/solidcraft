@@ -592,7 +592,7 @@ impl Session {
     }
 
     /// Simultaneous batch variant for `rename_import_bodies_batch`: updates hidden/isolated bodies,
-    /// opacity, selection, locked bodies, and control-net faces by placed world name in a single
+    /// opacity, selection, locked bodies, and inspection picks by placed world name in a single
     /// pass so chains and cycles never clobber or swap entries.
     pub(crate) fn follow_body_renames_batch(
         &mut self,
@@ -606,21 +606,49 @@ impl Session {
         self.remap_hidden_bodies_map(previous, state, renames);
     }
 
-    pub(crate) fn remap_control_nets(
+    pub(crate) fn remap_inspection_bodies(
         &mut self,
         previous: &solidcraft_doc::Document,
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
     ) {
-        if self.control_nets.is_empty() {
+        let wanted: std::collections::BTreeSet<&str> = self.inspection_bodies().collect();
+        if wanted.is_empty() {
             return;
         }
-        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
         let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
+        self.rename_inspection_bodies(&names);
+    }
+
+    fn inspection_bodies(&self) -> impl Iterator<Item = &str> {
+        self.control_nets
+            .iter()
+            .map(|k| k.body.as_str())
+            .chain(self.comb.iter().flat_map(|v| &v.picks).filter_map(|p| p.body_target()).map(|target| target.body.as_str()))
+    }
+
+    fn rename_inspection_bodies(&mut self, names: &std::collections::BTreeMap<String, String>) {
         for k in &mut self.control_nets {
             if let Some(new) = names.get(k.body.as_str()) {
                 k.body.clone_from(new);
             }
+        }
+        if let Some(view) = &self.comb
+            && view.picks.iter().filter_map(|p| p.body_target()).any(|target| names.get(&target.body).is_some_and(|new| *new != target.body))
+        {
+            let mut picks = view.picks.clone();
+            for target in picks.iter_mut().filter_map(|p| p.body_target_mut()) {
+                if let Some(new) = names.get(&target.body) {
+                    target.body.clone_from(new);
+                }
+            }
+            self.comb = Some(std::sync::Arc::new(crate::CombView {
+                picks,
+                density: view.density,
+                length: view.length,
+                fixed_scale: view.fixed_scale,
+                sampled: Default::default(),
+            }));
         }
     }
 
@@ -696,8 +724,8 @@ impl Session {
             .chain(self.visibility.opacity.bodies().keys())
             .chain(self.opacity_base.bodies().keys())
             .chain(self.visibility.locked_bodies.iter())
-            .chain(self.control_nets.iter().map(|k| &k.body))
             .map(String::as_str)
+            .chain(self.inspection_bodies())
             .collect();
         wanted.extend(selected);
         if wanted.is_empty() {
@@ -742,11 +770,7 @@ impl Session {
                 name.clone_from(new);
             }
         }
-        for k in &mut self.control_nets {
-            if let Some(new) = names.get(k.body.as_str()) {
-                k.body.clone_from(new);
-            }
-        }
+        self.rename_inspection_bodies(&names);
     }
 
     /// Every body's name in the placed design, by the body and the placement that shows it.
