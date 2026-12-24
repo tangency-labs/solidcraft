@@ -173,6 +173,7 @@ fn restamps_stale_cache_without_touching_authoritative_content() {
     let before_doc = read_zip_entry(&std::fs::read(&leaf).unwrap(), "document.json");
 
     let mut top = Session::default();
+    top.path = Some(dir.path().join("top.sc").to_string_lossy().into_owned());
     run(&mut top, "component.insert_design", json!({"path": &leaf, "name": "Leaf"}));
     let res = run(&mut top, "component.warm_caches", json!({"include_active": false, "preview": true}));
     assert_eq!(res["cached_count"], 1, "{res}");
@@ -219,6 +220,7 @@ fn skips_signed_and_readonly_containers_cleanly() {
     save_box_part(&ok_path, 35, false);
 
     let mut top = Session::default();
+    top.path = Some(dir.path().join("top.sc").to_string_lossy().into_owned());
     run(&mut top, "component.insert_design", json!({"path": &signed_path, "name": "Signed"}));
     run(&mut top, "component.insert_design", json!({"path": &ro_path, "name": "ReadOnly", "translate": [20, 0, 0]}));
     run(&mut top, "component.insert_design", json!({"path": &ok_path, "name": "Writable", "translate": [40, 0, 0]}));
@@ -263,6 +265,7 @@ fn handles_dependency_cycles_without_infinite_loop() {
     std::fs::copy(&node_a, &placeholder).unwrap();
 
     let mut top = Session::default();
+    top.path = Some(dir.path().join("top.sc").to_string_lossy().into_owned());
     run(&mut top, "component.insert_design", json!({"path": &node_a, "name": "EntryA"}));
     let res = run(&mut top, "component.warm_caches", json!({"include_active": false}));
     assert_eq!(res["error_count"], 0, "{res}");
@@ -466,24 +469,22 @@ fn warms_linked_design_with_embedded_step_import_after_settling_import_checks() 
 }
 
 #[test]
-fn skips_network_missing_excluded_and_honors_silent_cancellation() {
-    use std::collections::HashSet;
+fn skips_network_missing_and_honors_cancellation() {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     let dir = tempfile::tempdir().unwrap();
     let ok_leaf = dir.path().join("ok_leaf.sc");
-    let excluded_leaf = dir.path().join("excluded_leaf.sc");
+    let second_leaf = dir.path().join("second_leaf.sc");
     let gone_leaf = dir.path().join("gone_leaf.sc");
     let top = dir.path().join("top_mixed.sc");
 
     save_box_part(&ok_leaf, 12, false);
-    save_box_part(&excluded_leaf, 18, false);
+    save_box_part(&second_leaf, 18, false);
     save_box_part(&gone_leaf, 24, false);
 
     let mut top_s = Session::default();
     run(&mut top_s, "component.insert_design", json!({"path": &ok_leaf, "name": "OkLeaf"}));
-    run(&mut top_s, "component.insert_design", json!({"path": &excluded_leaf, "name": "ExcludedLeaf", "translate": [20, 0, 0]}));
+    run(&mut top_s, "component.insert_design", json!({"path": &second_leaf, "name": "SecondLeaf", "translate": [20, 0, 0]}));
     run(&mut top_s, "component.insert_design", json!({"path": &gone_leaf, "name": "GoneLeaf", "translate": [40, 0, 0]}));
     run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
     strip_all_caches(&top);
@@ -499,40 +500,31 @@ fn skips_network_missing_excluded_and_honors_silent_cancellation() {
     // Delete `gone_leaf` so discovery encounters a missing linked file alongside valid and network links.
     std::fs::remove_file(&gone_leaf).unwrap();
 
-    // Pre-cancelled silent warm must exit immediately without writing any caches.
+    // Pre-cancelled warm must exit immediately without writing any caches.
     let mut cancelled_s = Session::default();
     run(&mut cancelled_s, "doc.open", json!({"path": &top}));
     inject_network_link(&mut cancelled_s);
     let progress = Arc::new(solidcraft_doc::progress::Progress::default());
     progress.cancel();
-    let include_active = AtomicBool::new(true);
-    let empty_exclude = HashSet::new();
-    let cancelled_written =
-        solidcraft_doc::progress::watch(progress, || crate::warm_linked_caches_silently(&mut cancelled_s, &include_active, &empty_exclude));
-    assert!(cancelled_written.is_empty(), "pre-cancelled warm must write nothing: {cancelled_written:?}");
+    let cancel_res = solidcraft_doc::progress::watch(progress, || run(&mut cancelled_s, "component.warm_caches", json!({})));
+    assert_eq!(cancel_res["cached_count"], 0, "pre-cancelled warm must write nothing: {cancel_res}");
+    assert!(cancel_res["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("cancelled")), "{cancel_res}");
     assert_eq!(cache_standing_of(&ok_leaf), None);
-    assert_eq!(cache_standing_of(&excluded_leaf), None);
+    assert_eq!(cache_standing_of(&second_leaf), None);
     assert_eq!(cache_standing_of(&top), None);
 
-    // Silent warm with `excluded_leaf` excluded and `include_active = false` warms only `ok_leaf`
-    // while skipping network, missing, excluded, and active files cleanly.
+    // Explicit command warms valid leaves, reports the network link as skipped and the missing
+    // link as an error, and leaves `top` untouched when `include_active: false`.
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": &top}));
     inject_network_link(&mut opened);
-    let mut exclude = HashSet::new();
-    exclude.insert(std::fs::canonicalize(&excluded_leaf).unwrap());
-    let skip_active = AtomicBool::new(false);
-    let written = crate::warm_linked_caches_silently(&mut opened, &skip_active, &exclude);
-    assert_eq!(written.len(), 1, "expected only ok_leaf warmed: {written:?}");
-    assert_eq!(cache_standing_of(&ok_leaf), Some(CacheStanding::Current));
-    assert_eq!(cache_standing_of(&excluded_leaf), None, "excluded dirty tab file must not be touched");
-    assert_eq!(cache_standing_of(&top), None, "active file must not be touched when include_active is false");
-
-    // Explicit command reports the network link as skipped (not an error) and still finishes cleanly.
     let res = run(&mut opened, "component.warm_caches", json!({"include_active": false}));
     let skipped = res["skipped"].as_array().unwrap();
     assert!(skipped.iter().any(|s| s["reason"].as_str() == Some("network path")), "{skipped:?}");
-    assert_eq!(cache_standing_of(&excluded_leaf), Some(CacheStanding::Current));
+    assert_eq!(res["cached_count"], 2, "{res}");
+    assert_eq!(cache_standing_of(&ok_leaf), Some(CacheStanding::Current));
+    assert_eq!(cache_standing_of(&second_leaf), Some(CacheStanding::Current));
+    assert_eq!(cache_standing_of(&top), None, "active file must not be touched when include_active is false");
 
     // With a clean open session and `include_active = true`, the active assembly file is cached too.
     let mut opened_clean = Session::default();
@@ -542,7 +534,7 @@ fn skips_network_missing_excluded_and_honors_silent_cancellation() {
 }
 
 /// Synthetic 3-level nested assembly A+B benchmark measuring reopen and link-update times BEFORE
-/// vs AFTER silent `warm_caches`, with SolidCraft's existing reused-imports cache (`ImportCache`)
+/// vs AFTER `component.warm_caches`, with SolidCraft's existing reused-imports cache (`ImportCache`)
 /// and STEP import store already warm.
 ///
 /// Run in release mode:
@@ -551,8 +543,6 @@ fn skips_network_missing_excluded_and_honors_silent_cancellation() {
 #[test]
 #[ignore]
 fn bench_warm_caches_three_level_assembly_reopen() {
-    use std::collections::HashSet;
-    use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
     crate::use_step_import_store();
@@ -703,14 +693,13 @@ fn bench_warm_caches_three_level_assembly_reopen() {
     let (sub_before_ms, sub_recomp_before) = time_open(&sub_paths[0], RUNS);
     let update_before_ms = time_update_links(&top_standard, RUNS);
 
-    // Run silent background cache warming once on `top_standard.sc` (populates all 6 leaves, 3 subs, and top).
+    // Run `component.warm_caches` once on `top_standard.sc` (populates all 6 leaves, 3 subs, and top).
     let warm_t0 = Instant::now();
     let mut opener = Session::default();
     run(&mut opener, "doc.open", json!({"path": &top_standard}));
-    let include_active = AtomicBool::new(true);
-    let written = crate::warm_linked_caches_silently(&mut opener, &include_active, &HashSet::new());
+    let warm_res = run(&mut opener, "component.warm_caches", json!({}));
     let warm_ms = warm_t0.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(written.len(), 10, "expected 6 leaves + 3 subs + top warmed: {written:?}");
+    assert_eq!(warm_res["cached_count"], 10, "expected 6 leaves + 3 subs + top warmed: {warm_res}");
 
     let (std_after_ms, std_recomp_after) = time_open(&top_standard, RUNS);
     let (lite_after_ms, _) = time_open(&top_lightweight, RUNS);
@@ -718,7 +707,7 @@ fn bench_warm_caches_three_level_assembly_reopen() {
     let update_after_ms = time_update_links(&top_standard, RUNS);
 
     println!("\n=== Warm Link Caches A+B Benchmark (3-level synthetic assembly: 6 leaves -> 3 subs -> top, reused-imports primed) ===");
-    println!("Silent warm_caches wall time (10 files, 3 waves): {warm_ms:.1} ms");
+    println!("component.warm_caches wall time (10 files, 3 waves): {warm_ms:.1} ms");
     println!(
         "1) Standard top assembly doc.open:     before={std_before_ms:.1} ms (recomputed={std_recomp_before}) -> after={std_after_ms:.1} ms (recomputed={std_recomp_after}) | speedup={:.2}x",
         std_before_ms / std_after_ms.max(0.001)
@@ -817,4 +806,108 @@ fn preview_true_builds_missing_preview_on_already_current_cache() {
         "BUG-25481-PREVIEW: preview=true must warm missing preview even when model cache is Current: {with_prev}"
     );
     assert!(has_preview_of(&child), "BUG-25481-PREVIEW: preview=true must write preview entries onto already-Current design");
+}
+
+/// Without-fix repro: removing `folder_refusal` from `collect_discovered_designs` and
+/// `discover_design` in `component_warm_caches.rs` lets `component.warm_caches` read and
+/// rewrite `part_l1` and `part_l2` without folder authorization.
+#[test]
+fn warm_caches_refuses_unallowed_outside_links_at_all_levels_until_allowed() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    let outside_l1_dir = dir.path().join("outside_l1");
+    let outside_l2_dir = dir.path().join("outside_l2");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&outside_l1_dir).unwrap();
+    std::fs::create_dir_all(&outside_l2_dir).unwrap();
+
+    let inside_leaf = project_dir.join("inside_leaf.sc");
+    let part_l1 = outside_l1_dir.join("part_l1.sc");
+    let part_l2 = outside_l2_dir.join("part_l2.sc");
+    let sub = project_dir.join("sub_in_project.sc");
+    let top = project_dir.join("top.sc");
+
+    save_box_part(&inside_leaf, 10, false);
+    save_box_part(&part_l1, 15, false);
+    save_box_part(&part_l2, 20, false);
+
+    // 2nd-level chain: project/top.sc -> project/sub_in_project.sc -> outside_l2/part_l2.sc
+    let mut sub_s = Session::default();
+    run(&mut sub_s, "component.insert_design", json!({"path": &inside_leaf, "name": "InsideLeaf"}));
+    run(&mut sub_s, "component.insert_design", json!({"path": &part_l2, "name": "OutsideL2", "translate": [20, 0, 0]}));
+    run(&mut sub_s, "file.save", json!({"path": &sub, "cache": false}));
+    strip_all_caches(&sub);
+
+    // 1st-level link outside project: project/top.sc -> outside_l1/part_l1.sc
+    let mut top_s = Session::default();
+    run(&mut top_s, "component.insert_design", json!({"path": &sub, "name": "SubInProject", "structure": true}));
+    run(&mut top_s, "component.insert_design", json!({"path": &part_l1, "name": "OutsideL1", "translate": [50, 0, 0]}));
+    run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
+    strip_all_caches(&top);
+
+    let backdate = |p: &Path| {
+        let old = SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+        std::fs::metadata(p).unwrap().modified().unwrap()
+    };
+    let before_l1_bytes = std::fs::read(&part_l1).unwrap();
+    let before_l2_bytes = std::fs::read(&part_l2).unwrap();
+    let before_l1_mtime = backdate(&part_l1);
+    let before_l2_mtime = backdate(&part_l2);
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &top}));
+    let _ = super::warm_caches::take_file_reads_under(dir.path());
+
+    let inspected = crate::inspect_linked_caches(&opened);
+    assert_eq!(inspected.total_linked, 2, "only inside_leaf + sub_in_project are authorized");
+    let reads = super::warm_caches::take_file_reads_under(dir.path());
+    assert!(!reads.iter().any(|p| p.ends_with("part_l1.sc") || p.ends_with("part_l2.sc")), "inspect read outside files: {reads:?}");
+
+    let res = run(&mut opened, "component.warm_caches", json!({}));
+    assert_eq!(res["cached_count"], 3, "inside_leaf + sub_in_project + top should warm: {res}");
+    assert_eq!(res["error_count"], 2, "level-1 and level-2 outside links must both be reported: {res}");
+
+    let errors = res["errors"].as_array().unwrap();
+    assert!(
+        errors.iter().any(|e| e["path"].as_str().is_some_and(|p| p.ends_with("part_l1.sc"))
+            && e["error"].as_str().is_some_and(|m| m.contains("outside the design's folder"))),
+        "level-1 unauthorized file must be named in errors: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e["path"].as_str().is_some_and(|p| p.ends_with("part_l2.sc"))
+            && e["error"].as_str().is_some_and(|m| m.contains("outside the design's folder"))),
+        "level-2 unauthorized file must be named in errors: {errors:?}"
+    );
+
+    let reads = super::warm_caches::take_file_reads_under(dir.path());
+    assert!(
+        !reads.iter().any(|p| p.ends_with("part_l1.sc") || p.ends_with("part_l2.sc")),
+        "unauthorized files at level 1 and level 2 must never be read: {reads:?}"
+    );
+    assert_eq!(std::fs::read(&part_l1).unwrap(), before_l1_bytes);
+    assert_eq!(std::fs::read(&part_l2).unwrap(), before_l2_bytes);
+    assert_eq!(std::fs::metadata(&part_l1).unwrap().modified().unwrap(), before_l1_mtime);
+    assert_eq!(std::fs::metadata(&part_l2).unwrap().modified().unwrap(), before_l2_mtime);
+    assert_eq!(cache_standing_of(&part_l1), None);
+    assert_eq!(cache_standing_of(&part_l2), None);
+
+    // Allowing only level-2 folder warms part_l2 while keeping part_l1 unread and unchanged.
+    opened.plugin_state.link_folders.push(outside_l2_dir);
+    let _ = super::warm_caches::take_file_reads_under(dir.path());
+    let l2_res = run(&mut opened, "component.warm_caches", json!({}));
+    assert_eq!(l2_res["cached_count"], 1, "{l2_res}");
+    assert_eq!(l2_res["error_count"], 1, "{l2_res}");
+    assert_eq!(cache_standing_of(&part_l2), Some(CacheStanding::Current));
+    assert_eq!(std::fs::read(&part_l1).unwrap(), before_l1_bytes);
+    assert_eq!(std::fs::metadata(&part_l1).unwrap().modified().unwrap(), before_l1_mtime);
+
+    // Allowing level-1 folder as well warms part_l1 cleanly with zero errors.
+    opened.plugin_state.link_folders.push(outside_l1_dir);
+    let l1_res = run(&mut opened, "component.warm_caches", json!({}));
+    assert_eq!(l1_res["cached_count"], 1, "{l1_res}");
+    assert_eq!(l1_res["error_count"], 0, "{l1_res}");
+    assert_eq!(cache_standing_of(&part_l1), Some(CacheStanding::Current));
 }

@@ -1,6 +1,6 @@
 //! Bottom-up model and display cache warming for linked design hierarchies (`component.warm_caches`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use solidcraft_doc::{DesignLink, Document};
 use solidcraft_io::{CacheStanding, DesignCacheStatus, DesignContainerReader};
 
 use super::{forget_file_digests, link_refused};
-use crate::cmd::design_link::{MAX_LINK_EDGES, MAX_LINK_SCAN_BYTES, absolute, located, real_file, resolve};
+use crate::cmd::design_link::{MAX_LINK_EDGES, MAX_LINK_SCAN_BYTES, absolute, inside_design_folder, link_target, located, real_file, resolve};
 use crate::cmd::file::saved_preview;
 use crate::params::bad;
 use crate::schema::component_link::{WarmCacheError, WarmCacheSkipped, WarmCachesParams, WarmCachesResult};
@@ -34,7 +34,14 @@ struct DiscoveredDesign {
     depth: usize,
 }
 
+struct LinkAccess<'a> {
+    own: Option<&'a str>,
+    link_folders: &'a [PathBuf],
+    linked_files: &'a BTreeSet<PathBuf>,
+}
+
 struct DiscoveryGraph<'a> {
+    access: &'a LinkAccess<'a>,
     active_key: Option<&'a PathBuf>,
     visiting: HashSet<PathBuf>,
     visited: HashSet<PathBuf>,
@@ -47,8 +54,9 @@ struct DiscoveryGraph<'a> {
 }
 
 impl<'a> DiscoveryGraph<'a> {
-    fn new(active_key: Option<&'a PathBuf>) -> Self {
+    fn new(access: &'a LinkAccess<'a>, active_key: Option<&'a PathBuf>) -> Self {
         Self {
+            access,
             active_key,
             visiting: HashSet::new(),
             visited: HashSet::new(),
@@ -60,6 +68,90 @@ impl<'a> DiscoveryGraph<'a> {
             post_order: Vec::new(),
         }
     }
+}
+
+#[cfg(test)]
+static WARM_FILE_READS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn note_file_read(path: &Path) {
+    #[cfg(test)]
+    WARM_FILE_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_path_buf());
+    #[cfg(not(test))]
+    let _ = path;
+}
+
+#[cfg(test)]
+pub(super) fn take_file_reads_under(root: &Path) -> Vec<PathBuf> {
+    let root = absolute(root);
+    let mut guard = WARM_FILE_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut ours = Vec::new();
+    guard.retain(|p| {
+        if absolute(p).starts_with(&root) {
+            ours.push(p.clone());
+            false
+        } else {
+            true
+        }
+    });
+    ours
+}
+
+fn folder_allows(path: &Path, folder: &Path) -> bool {
+    let candidate = real_file(folder).unwrap_or_else(|| absolute(folder));
+    if path.starts_with(&candidate) || path.starts_with(absolute(folder)) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let strip = |p: &Path| {
+            let s = p.to_string_lossy();
+            match s.strip_prefix(r"\\?\") {
+                Some(rest) if matches!(rest.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()) => PathBuf::from(rest),
+                _ => p.to_path_buf(),
+            }
+        };
+        let p_norm = strip(&absolute(path));
+        let f_norm = strip(&absolute(folder));
+        if !f_norm.as_os_str().is_empty() && f_norm.is_absolute() {
+            let mut pi = p_norm.components();
+            let mut fi = f_norm.components();
+            loop {
+                match (pi.next(), fi.next()) {
+                    (_, None) => return true,
+                    (Some(a), Some(b)) if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) => {}
+                    _ => break,
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Folder authorization matching `linked_source::update_changed` and command-level folder checks:
+/// only links inside the open design's folder or an explicitly allowed folder (or file selected in
+/// this session) may be read or rewritten at any link level.
+fn folder_refusal(access: &LinkAccess<'_>, file: &Path) -> Option<String> {
+    let target = link_target(file);
+    if access.linked_files.contains(&target) {
+        return None;
+    }
+    let consented = |p: &Path| inside_design_folder(access.own, p) || access.link_folders.iter().any(|folder| folder_allows(p, folder));
+    if !consented(&target) {
+        return Some(format!(
+            "{}: this file is outside the design's folder and its folder is not allowed yet (Preferences, General)",
+            file.display()
+        ));
+    }
+    if let Some(real) = real_file(file)
+        && real != target
+        && !consented(&real)
+    {
+        return Some(format!(
+            "{}: this file is outside the design's folder and its folder is not allowed yet (Preferences, General)",
+            file.display()
+        ));
+    }
+    None
 }
 
 fn is_cancelled() -> bool {
@@ -139,6 +231,7 @@ fn discover_design(from: Option<&str>, shown: String, abs: PathBuf, state: &mut 
     graph.edges += 1;
     graph.visiting.insert(key.clone());
 
+    note_file_read(&abs);
     let links = match solidcraft_io::read_design_link_paths_file(&shown, from, &mut graph.scan_left) {
         Ok(Some(links)) => links,
         Ok(None) => {
@@ -177,6 +270,10 @@ fn discover_design(from: Option<&str>, shown: String, abs: PathBuf, state: &mut 
         let child_abs = absolute(&resolved);
         let child_shown = child_abs.to_string_lossy().into_owned();
         if !solidcraft_io::is_design_path(&child_shown) {
+            continue;
+        }
+        if let Some(reason) = folder_refusal(graph.access, &resolved) {
+            record_refused_link(&child_shown, &EngineError::Other(reason), state, graph);
             continue;
         }
         if let Some(child_depth) = discover_design(Some(&shown), child_shown, child_abs, state, graph) {
@@ -351,6 +448,7 @@ fn warm_dependency_one(
     if let Err(e) = solidcraft_io::vfs::check(&shown) {
         return WarmOutcome::Error(WarmCacheError { path: shown, error: e.to_string() });
     }
+    note_file_read(&entry.abs);
     let bytes = match solidcraft_io::limits::read(&shown, solidcraft_io::limits::Kind::Design) {
         Ok(bytes) => bytes,
         Err(e) => return WarmOutcome::Error(WarmCacheError { path: shown, error: e.to_string() }),
@@ -430,6 +528,7 @@ fn warm_active_design(
         state.errors.push(WarmCacheError { path: shown, error: e.to_string() });
         return;
     }
+    note_file_read(&entry.abs);
     let bytes = match solidcraft_io::limits::read(&shown, solidcraft_io::limits::Kind::Design) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -548,9 +647,9 @@ pub struct LinkedCacheSummary {
     pub already_current: usize,
 }
 
-fn collect_discovered_designs(design_path: Option<&str>, links: &BTreeMap<u64, DesignLink>, state: &mut WarmState) -> Vec<DiscoveredDesign> {
-    let active_key = design_path.filter(|p| solidcraft_io::vfs::remote(p).is_none()).map(|p| canonical_key(&absolute(Path::new(p))));
-    let mut graph = DiscoveryGraph::new(active_key.as_ref());
+fn collect_discovered_designs(access: &LinkAccess<'_>, links: &BTreeMap<u64, DesignLink>, state: &mut WarmState) -> Vec<DiscoveredDesign> {
+    let active_key = access.own.filter(|p| solidcraft_io::vfs::remote(p).is_none()).map(|p| canonical_key(&absolute(Path::new(p))));
+    let mut graph = DiscoveryGraph::new(access, active_key.as_ref());
 
     for link in links.values() {
         if link.path.is_empty() || link.importer.is_some() || link.step_names.is_some() {
@@ -560,13 +659,13 @@ fn collect_discovered_designs(design_path: Option<&str>, links: &BTreeMap<u64, D
             record_network_skip(link.path.clone(), state, &mut graph);
             continue;
         }
-        let resolved = resolve(design_path, &link.path);
+        let resolved = resolve(access.own, &link.path);
         let resolved_str = resolved.to_string_lossy();
         if solidcraft_io::vfs::remote(&resolved_str).is_some() {
             record_network_skip(resolved_str.into_owned(), state, &mut graph);
             continue;
         }
-        if let Err(err) = link_refused(design_path, &link.path) {
+        if let Err(err) = link_refused(access.own, &link.path) {
             record_refused_link(&link.path, &err, state, &mut graph);
             continue;
         }
@@ -575,18 +674,21 @@ fn collect_discovered_designs(design_path: Option<&str>, links: &BTreeMap<u64, D
         if !solidcraft_io::is_design_path(&shown) {
             continue;
         }
-        discover_design(design_path, shown, abs, state, &mut graph);
+        if let Some(reason) = folder_refusal(access, &resolved) {
+            record_refused_link(&shown, &EngineError::Other(reason), state, &mut graph);
+            continue;
+        }
+        discover_design(access.own, shown, abs, state, &mut graph);
     }
 
     graph.post_order
 }
 
-/// Fast read-only recursive inspection of linked `.sc` dependencies from a design's path and link
-/// table. Runs metadata/header checks only without B-rep decoding or evaluation, and is safe to call
-/// on a background thread without borrowing `Session`.
-pub fn inspect_linked_caches_from_links(design_path: Option<&str>, links: &BTreeMap<u64, DesignLink>) -> LinkedCacheSummary {
+/// Fast read-only recursive inspection of the active session's linked `.sc` dependencies.
+pub fn inspect_linked_caches(s: &Session) -> LinkedCacheSummary {
+    let access = LinkAccess { own: s.path.as_deref(), link_folders: &s.plugin_state.link_folders, linked_files: &s.plugin_state.linked_files };
     let mut state = WarmState::default();
-    let discovered = collect_discovered_designs(design_path, links, &mut state);
+    let discovered = collect_discovered_designs(&access, &s.doc.links, &mut state);
     let mut summary = LinkedCacheSummary::default();
 
     for entry in discovered {
@@ -594,6 +696,7 @@ pub fn inspect_linked_caches_from_links(design_path: Option<&str>, links: &BTree
             break;
         }
         summary.total_linked += 1;
+        note_file_read(&entry.abs);
         match solidcraft_io::inspect_design_cache_status(&entry.shown) {
             Ok(DesignCacheStatus::Current) => summary.already_current += 1,
             Ok(DesignCacheStatus::NeedsWarm) => {
@@ -606,11 +709,6 @@ pub fn inspect_linked_caches_from_links(design_path: Option<&str>, links: &BTree
     }
 
     summary
-}
-
-/// Fast read-only recursive inspection of the active session's linked `.sc` dependencies.
-pub fn inspect_linked_caches(s: &Session) -> LinkedCacheSummary {
-    inspect_linked_caches_from_links(s.path.as_deref(), &s.doc.links)
 }
 
 fn wave_workers(depth: usize, wave_len: usize) -> usize {
@@ -631,22 +729,12 @@ fn warm_waves(
     validation: solidcraft_kernel::Validation,
     generate_preview: bool,
     complete_preview: bool,
-    exclude: &HashSet<PathBuf>,
     state: &mut WarmState,
 ) -> bool {
-    let mut eligible = Vec::with_capacity(discovered.len());
-    for entry in discovered {
-        if !exclude.is_empty() && exclude.contains(&canonical_key(&entry.abs)) {
-            state.skipped.push(WarmCacheSkipped { path: entry.shown, reason: "open with unsaved changes".into() });
-            continue;
-        }
-        eligible.push(entry);
-    }
-
-    let total_deps = eligible.len();
-    let max_depth = eligible.iter().map(|entry| entry.depth).max().unwrap_or(0);
+    let total_deps = discovered.len();
+    let max_depth = discovered.iter().map(|entry| entry.depth).max().unwrap_or(0);
     let mut waves: Vec<Vec<DiscoveredDesign>> = (0..=max_depth).map(|_| Vec::new()).collect();
-    for entry in eligible {
+    for entry in discovered {
         waves[entry.depth].push(entry);
     }
 
@@ -721,62 +809,6 @@ fn warm_waves(
     cancelled_any.load(Ordering::Relaxed)
 }
 
-/// Silently warm missing or stale container caches for `s`'s reachable linked `.sc` dependencies
-/// (bottom-up by topological wave) and optionally `s` itself when `include_active` remains true.
-///
-/// Runs a fast metadata-only check first so already-warm assemblies return immediately without
-/// evaluating geometry. Paths in `exclude` (canonicalized) are skipped, as are read-only, signed,
-/// network, missing, or out-of-scope files. Returns the list of file paths written on disk.
-pub fn warm_linked_caches_silently(s: &mut Session, include_active: &AtomicBool, exclude: &HashSet<PathBuf>) -> Vec<String> {
-    if is_cancelled() {
-        return Vec::new();
-    }
-    let mut state = WarmState::default();
-    let discovered = collect_discovered_designs(s.path.as_deref(), &s.doc.links, &mut state);
-    if is_cancelled() {
-        return Vec::new();
-    }
-
-    let mut any_dep_needs = false;
-    for entry in &discovered {
-        if is_cancelled() {
-            return Vec::new();
-        }
-        if !exclude.is_empty() && exclude.contains(&canonical_key(&entry.abs)) {
-            continue;
-        }
-        if matches!(solidcraft_io::inspect_design_cache_status(&entry.shown), Ok(DesignCacheStatus::NeedsWarm))
-            && check_writable_target(&entry.shown, &entry.abs).is_ok()
-        {
-            any_dep_needs = true;
-            break;
-        }
-    }
-
-    let active_needs = include_active.load(Ordering::Relaxed)
-        && !s.is_dirty()
-        && !s.read_only
-        && s.path.as_deref().is_some_and(|raw| {
-            solidcraft_io::is_design_path(raw) && solidcraft_io::vfs::remote(raw).is_none() && {
-                let abs = absolute(Path::new(raw));
-                let shown = abs.to_string_lossy();
-                matches!(solidcraft_io::inspect_design_cache_status(&shown), Ok(DesignCacheStatus::NeedsWarm))
-                    && check_writable_target(&shown, &abs).is_ok()
-            }
-        });
-
-    if !any_dep_needs && !active_needs {
-        return Vec::new();
-    }
-
-    let validation = s.validation();
-    let cancelled = any_dep_needs && warm_waves(discovered, validation, true, false, exclude, &mut state);
-    if !cancelled && !is_cancelled() && include_active.load(Ordering::Relaxed) && active_needs {
-        warm_active_design(s, validation, true, false, &mut state);
-    }
-    state.cached
-}
-
 /// Recursively discover linked `.sc` dependencies bottom-up and populate missing or stale
 /// model/preview caches without altering authoritative document content or session dirty state.
 pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
@@ -785,10 +817,10 @@ pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
     let generate_preview = params.preview.unwrap_or(true);
     let validation = s.validation();
 
+    let access = LinkAccess { own: s.path.as_deref(), link_folders: &s.plugin_state.link_folders, linked_files: &s.plugin_state.linked_files };
     let mut state = WarmState::default();
-    let discovered = collect_discovered_designs(s.path.as_deref(), &s.doc.links, &mut state);
-    let empty_exclude = HashSet::new();
-    let cancelled = warm_waves(discovered, validation, generate_preview, generate_preview, &empty_exclude, &mut state);
+    let discovered = collect_discovered_designs(&access, &s.doc.links, &mut state);
+    let cancelled = warm_waves(discovered, validation, generate_preview, generate_preview, &mut state);
     if cancelled {
         state.warnings.push("cache warming cancelled".into());
     }

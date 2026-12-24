@@ -54,7 +54,7 @@ mod tree;
 #[path = "component_warm_caches.rs"]
 mod warm_caches;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};
-pub use warm_caches::{LinkedCacheSummary, inspect_linked_caches, inspect_linked_caches_from_links, warm_linked_caches_silently};
+pub use warm_caches::{LinkedCacheSummary, inspect_linked_caches};
 
 #[path = "robot_links.rs"]
 pub(super) mod robot_links;
@@ -242,8 +242,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "include_active?: bool (default true: also warm the active saved .sc file's own cache when clean, writable, and unsigned); \
          preview?: bool (default true: also populate display preview caches `cache/preview.json` and `cache/preview.bin`) — recursively \
-         discovers linked .sc designs bottom-up (leaves before subassemblies) and populates missing or stale container caches without \
-         modifying authoritative document content, signatures, or session dirty state \
+         discovers linked .sc designs bottom-up (leaves before subassemblies) and rewrites linked files' container caches on disk \
+         (changing their modification date) without modifying authoritative document content, signatures, or session dirty state; \
+         links outside the design's folder stay unread and untouched until their folder is allowed (Preferences, General) \
          → cached, already_current, skipped ({path, reason}), errors ({path, error}), warnings, cached_count, already_current_count, skipped_count, error_count, total_count",
     ),
 ];
