@@ -3482,6 +3482,115 @@ mod tests {
         (k, b, v, e, before)
     }
 
+    /// A source point on a seam of the other object does not move a vertex the object
+    /// already had (`PointClassification::set_src_on_seam`): only a vertex the merge makes by
+    /// splitting an edge is kept at the source point. The chain's middle vertex v1 at
+    /// (1, 0, 0), tolerance `ZONE_TOL_3D`, is merged with a source point half that tolerance
+    /// beside it whose own zone is a quarter of it. The vertex's ball holds the source's
+    /// (1 >= 1/4 + 1/2), so the merge's rule keeps the vertex at its point with its
+    /// tolerance: it still ends both edges where they end.
+    #[test]
+    fn a_source_point_on_a_seam_leaves_an_existing_vertex_whose_zone_holds_it() {
+        use crate::intersect::point_class::{BrepMerge, PointClassType, PointClassification};
+        let mut k = Kernel::default();
+        let (mut b, v, _) = chain(true, Vec3::X, Vec3::Y);
+        let at = b.vertex(v[1]).unwrap().point;
+        let src = at + Vec3::new(0.0, 0.0, ZONE_TOL_3D / 2.0);
+        let mut pc = PointClassification::new(ZONE_TOL_3D / 4.0);
+        pc.set_class_object(PointClassType::Vertex, Some(Ent(EntityRef::Vertex(v[1]))));
+        pc.set_src_on_seam(true);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = crate::topology::edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        pc.merge_into_brep(
+            &mut k,
+            src,
+            BrepMerge {
+                brep: &mut b,
+                target: EntityRef::Vertex(v[1]),
+                handle: &Ent,
+                notifications: &mut env,
+                curve_ref: &|x, kind| ObjectRef {
+                    key: ObjectKey(((kind as u64) << 32) | u64::from(x.index())),
+                    type_code: kind,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(b.vertex(v[1]).unwrap().point, at);
+        assert_eq!(tolerance(&b, v[1]).unwrap(), ZONE_TOL_3D);
+    }
+
+    /// The chain's first edge, the line from the origin to `(2 x, 0, 0)`, split at its middle
+    /// by a merge of the source point `gap` beside the middle, across the edge, with
+    /// `on_seam` as `PointClassification::set_src_on_seam`: the new vertex's point and
+    /// tolerance.
+    fn split_beside(x: f64, gap: f64, on_seam: bool) -> (Point3, f64) {
+        use crate::intersect::point_class::{BrepMerge, PointClassType, PointClassification};
+        let mut k = Kernel::default();
+        let (mut b, _, e) = chain(true, Vec3::new(2.0 * x, 0.0, 0.0), Vec3::Y);
+        b.set_editing_enabled(true); // a closed body's edge is not split
+        let mut pc = PointClassification::new(ZONE_TOL_3D);
+        pc.set_class_object(PointClassType::Edge, Some(Ent(EntityRef::Edge(e[0]))));
+        pc.set_t_param(0.5, false);
+        pc.set_src_on_seam(on_seam);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = crate::topology::edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        pc.merge_into_brep(
+            &mut k,
+            Vec3::new(x, 0.0, gap),
+            BrepMerge {
+                brep: &mut b,
+                target: EntityRef::Edge(e[0]),
+                handle: &Ent,
+                notifications: &mut env,
+                curve_ref: &|x, kind| ObjectRef {
+                    key: ObjectKey(((kind as u64) << 32) | u64::from(x.index())),
+                    type_code: kind,
+                },
+            },
+        )
+        .unwrap();
+        let Some(Ent(EntityRef::Vertex(v))) = pc.object() else {
+            panic!("the split made no vertex: {:?}", pc.object());
+        };
+        (b.vertex(v).unwrap().point, tolerance(&b, v).unwrap())
+    }
+
+    /// solidcraft#38173: a source point on a seam of the other object holds the vertex an edge
+    /// split makes only where the two are two points. The scaled zero at `(x, 0, 0)` is
+    /// `1e-12 (1 + x)`, and the seam test takes a vertex to be on the seam under 1e-9:
+    /// - `x = 46`, gap 1.6e-14, two roundings of a coordinate there (one is 7.1e-15), under
+    ///   4.7e-11: one point, so the vertex stays on the edge, as it does without the seam;
+    /// - `x = 46`, gap 1e-8, a spline edge beside its sphere (#36678): on the seam point;
+    /// - `x = 2000`, gap 1.5e-9, under the scaled zero there, 2.001e-9, but past 1e-9: on the
+    ///   seam point, since the seam test would refuse the vertex beside it.
+    #[test]
+    fn a_split_vertex_moves_onto_a_seam_only_from_another_point() {
+        let (at, tol) = split_beside(46.0, 1.6e-14, true);
+        let (plain, plain_tol) = split_beside(46.0, 1.6e-14, false);
+        assert_eq!(at, plain);
+        assert_eq!(at.z.to_bits(), 0.0_f64.to_bits(), "on the edge: {at:?}");
+        assert_eq!(tol.to_bits(), plain_tol.to_bits());
+        for (x, gap) in [(46.0, 1e-8), (2000.0, 1.5e-9)] {
+            let (at, _) = split_beside(x, gap, true);
+            assert_eq!(at, Vec3::new(x, 0.0, gap));
+        }
+        let (beside, _) = split_beside(2000.0, 1.5e-9, false);
+        assert_eq!(beside.z.to_bits(), 0.0_f64.to_bits(), "{beside:?}");
+    }
+
     #[test]
     fn issue_21511_sss_point_carries_its_edge_ends() {
         // the issue's moves (0.36 to 24.5 off the edges' ends), each onto a line pair, a
