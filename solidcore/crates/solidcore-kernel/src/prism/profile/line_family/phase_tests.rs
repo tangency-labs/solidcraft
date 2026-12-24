@@ -500,3 +500,35 @@ fn failed_numeric_operations_still_consume_the_shared_work_budget() {
         Err(Invalid("geometry work budget exhausted"))
     );
 }
+
+#[test]
+fn a_parameters_terms_add_up_to_it_exactly() {
+    let big = i128::MAX;
+    for coefficient in [
+        1,
+        3,
+        (1 << 53) + 1,
+        5 << 60 | 1,
+        105 << 100 | 7,
+        big,
+        big - 2,
+    ] {
+        for (sign, exponent) in [(1, 0), (-1, 0), (1, -1022), (-1, 800)] {
+            let value = dyadic(sign * coefficient, exponent);
+            let terms = value.param(&mut Budget::default()).unwrap().terms();
+            let mut left = value;
+            for term in terms.unwrap() {
+                let term = Dyadic::from_f64(term, &mut Budget::default()).unwrap();
+                left = left.sub(term, &mut Budget::default()).unwrap();
+            }
+            assert_eq!(left, Dyadic::ZERO, "{coefficient} * 2^{exponent}");
+        }
+    }
+    assert_eq!(
+        Dyadic::ZERO.param(&mut Budget::default()).unwrap().terms(),
+        Some([0.0; 3])
+    );
+    // 2^-1074 is below the normal doubles.
+    let least = dyadic(1, -1074).param(&mut Budget::default()).unwrap();
+    assert_eq!(least.terms(), None);
+}
