@@ -1180,9 +1180,25 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
         json!({"control": "label", "id": "a", "text": {"bind": "relative"}}),
         json!({"control": "label", "id": "a", "Text": "x"}),
         json!({"control": "label", "id": "a", "text": ["no", "lists"]}),
+        json!({"control": "label", "id": "a", "text": "x", "role": null}),
+        json!({"control": "label", "id": "a", "text": "x", "style": {"error": "x"}}),
         json!("not a node"),
     ] {
         assert!(parse(&root(refused.clone())).is_err(), "{refused}");
+    }
+    // A control this app doesn't know installs, as before: only its panel says so.
+    assert!(parse(&root(json!({"control": "color-wheel", "id": "a"}))).is_ok());
+    // Version 3's kit calls take any JSON and snake_case names; version 2 has neither.
+    for (tree, version_3) in [
+        (json!({"control": "text_area", "id": "a"}), true),
+        (json!({"control": "text", "id": "a", "style": {"report": ["x", null]}}), true),
+        (json!({"control": "text", "id": "a", "style": {"report": ["no\u{7}bells"]}}), false),
+        (json!({"control": "text", "id": "a", "text": {"bind": "relative"}}), false),
+    ] {
+        let mut value = root(tree);
+        assert!(parse(&value).is_err(), "{value}");
+        value["runtime"]["ui"]["ui_version"] = json!(3);
+        assert_eq!(parse(&value).is_ok(), version_3, "{value}");
     }
     let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
     for level in 0..ui::CONTROLS_MAX_DEPTH {

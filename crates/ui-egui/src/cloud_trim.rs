@@ -181,11 +181,12 @@ pub(crate) fn drag_end(app: &mut SolveApp, window: egui::ViewportId) {
     if d.live == d.start {
         return;
     }
-    let Some(depth) = app.tree.cloud_panel.as_ref().filter(|m| m.cloud == d.cloud).map(|m| m.depth) else { return };
-    if app.run("pointcloud.edit", json!({"cloud": d.cloud, "trim": [d.live.min, d.live.max]})).is_ok() && app.session.undo.len() > depth + 1 {
-        let keep = app.session.undo.get(depth).cloned();
-        app.session.undo.truncate(depth);
-        app.session.undo.extend(keep);
+    let Some(m) = app.tree.cloud_panel.as_mut().filter(|m| m.cloud == d.cloud) else { return };
+    m.start.follow_undo(&app.session.undo);
+    let start = m.start.clone();
+    if app.run("pointcloud.edit", json!({"cloud": d.cloud, "trim": [d.live.min, d.live.max]})).is_ok() {
+        // One undo step for everything done while the card is open.
+        start.fold(&mut app.session.undo);
     }
 }
 
@@ -315,6 +316,54 @@ mod tests {
         // Turning the box on and dragging it were one opening of the card: one undo takes both back.
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.point_clouds[0].trim, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two drags while the card is open are one undo step, also once the undo history is full and
+    /// no longer grows (#37132).
+    #[test]
+    fn two_trim_drags_are_one_undo_step_with_a_full_history() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-cloud-trim-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("box.xyz");
+        std::fs::write(&path, "0 0 0\n20 0 0\n0 20 0\n0 0 20\n20 20 20\n").unwrap();
+        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        h.app.run("pointcloud.edit", json!({"cloud": id, "trim": true})).unwrap();
+        h.fill_undo_history();
+        h.app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(&h.app, ObjectId::numbered(id)));
+        h.frames(3);
+        let trim = |h: &crate::scenario::Harness| h.app.session.doc.point_clouds[0].trim.expect("the cloud is trimmed");
+        let whole = TrimBox { min: [0.0; 3], max: [20.0; 3] };
+        assert_eq!(trim(&h), whole);
+        let last = h.app.session.undo.last().unwrap().id;
+        // The greatest face of axis `k`, dragged along it by `by` of the box's side.
+        let drag = |h: &mut crate::scenario::Harness, k: usize, by: f64| {
+            let at = h.at(&json!({"handle": format!("cloud_trim_{k}_1")})).expect("the greatest face's handle is drawn");
+            let back = h.at(&json!({"handle": format!("cloud_trim_{k}_-1")})).expect("the least face's handle is drawn");
+            let pos = |t: f64| egui::pos2((at[0] + (at[0] - back[0]) * t) as f32, (at[1] + (at[1] - back[1]) * t) as f32);
+            let button = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            h.frame_with(vec![egui::Event::PointerMoved(pos(0.0))]);
+            h.frame_with(vec![button(pos(0.0), true)]);
+            h.frame_with(vec![egui::Event::PointerMoved(pos(by * 0.5))]);
+            h.frame_with(vec![egui::Event::PointerMoved(pos(by))]);
+            h.frame_with(vec![button(pos(by), false)]);
+            h.frames(2);
+        };
+        drag(&mut h, 0, 0.5);
+        let first = trim(&h);
+        assert!(first.max[0] > 22.0, "the first drag moved the +X face out: {first:?}");
+        drag(&mut h, 1, -0.2);
+        let second = trim(&h);
+        assert!(second.max[0] == first.max[0] && second.max[1] < 18.0, "the second drag moved the +Y face in: {second:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(trim(&h), whole, "one undo takes back both drags");
+        assert_eq!(h.app.session.undo.last().unwrap().id, last, "the step under the drags is the one made before them");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
