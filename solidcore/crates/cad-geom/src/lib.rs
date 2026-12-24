@@ -8,7 +8,8 @@
 //! and in the same order, so its results are bit-identical; solidcore's tests pin that.
 //!
 //! It also thins a triangle mesh for drawing ([`simplify`], display levels of detail), which an
-//! application with no kernel needs as much as one with a kernel.
+//! application with no kernel needs as much as one with a kernel, and finds the box, cylinder or
+//! sphere that best stands in for a closed mesh ([`simple_shape`], a robot export's collisions).
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
@@ -90,6 +91,7 @@ pub mod rolling_circle;
 pub mod run;
 pub mod sheet_crossing;
 pub mod simple_region;
+pub mod simple_shape;
 pub mod simplify;
 pub mod sketch;
 pub mod space_section;

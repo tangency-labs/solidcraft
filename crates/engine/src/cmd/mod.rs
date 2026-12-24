@@ -361,6 +361,7 @@ pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
 pub(crate) use mesh::nearest_facet;
+pub(crate) mod cap_names;
 mod metadata;
 pub mod mode;
 mod model_select;
@@ -379,6 +380,7 @@ mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
 pub(crate) mod piece_names;
+pub use piece_names::{KEPT_AS_ONE, STEPS_TO_CHECK};
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;
