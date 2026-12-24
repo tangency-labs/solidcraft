@@ -932,6 +932,16 @@ fn curved_clearance_sweep_between_parallel_cylinders() {
 }
 
 #[test]
+fn curved_clearance_sweep_between_perpendicular_cylinders() {
+    let mut s = Session::default();
+    let axis = [0.0, 1.0, 0.0];
+    round_part(&mut s, "Fixed", [-30.0, 50.0, 0.0], [1.0, 0.0, 0.0], 10.0, 60.0);
+    round_part(&mut s, "Moving", [0.0, 0.0, 30.0], axis, 10.0, 70.0);
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 10.0);
+}
+
+#[test]
 fn curved_clearance_sweep_along_a_plate() {
     let mut s = Session::default();
     block(&mut s, "Plate", [-20.0, -20.0, 0.0], [20.0, 40.0, 70.0]);
