@@ -14072,6 +14072,25 @@ fn parts_of_an_older_design_are_taken_from_the_queue() {
     });
 }
 
+/// Temporary: fails on purpose to print the digest that `DIGESTS` in `step_export_bytes.rs` needs for
+/// `box_top_face_above_its_edges.step`. It goes again with the next commit.
+#[test]
+fn probe_38516_the_export_digest() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/box_top_face_above_its_edges.step")).unwrap();
+    let bodies: Vec<crate::ExportBody> =
+        imp.bodies.iter().map(|b| crate::ExportBody { name: b.name.clone(), body: &b.body, color: b.color }).collect();
+    let header = crate::StepHeader { file_name: "box_top_face_above_its_edges.step".into(), ..Default::default() };
+    let out = crate::step_export_bodies(&bodies, &header).unwrap();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in out.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let back = step_import(&out).unwrap();
+    let volume = |made: &StepImport| made.bodies.iter().map(|b| measure(&b.body).unwrap().volume).collect::<Vec<_>>();
+    panic!("PROBE digest {h:016x}, volumes {:?}, read back {:?}", volume(&imp), volume(&back));
+}
+
 /// #38418, `box_top_face_above_its_edges.step`: a 20 x 20 x 10 mm box whose top plane stands
 /// 0.0055 mm above the four edges round it, in a file stating 0.00002 mm. A 5 x 5 x 20 box in its
 /// corner is joined to it.
