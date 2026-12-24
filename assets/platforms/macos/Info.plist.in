@@ -137,6 +137,7 @@
       <key>LSHandlerRank</key>
       <string>Alternate</string>
     </dict>
+@PLUGIN_DOCUMENT_TYPES@
   </array>
   <!-- The design type: .sc, and the older .solidcraft (docs/compatibility.md). A Part and an
        Assembly are designs too (they conform to it), so the Quick Look extensions show them; a

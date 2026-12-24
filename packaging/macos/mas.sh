@@ -118,6 +118,8 @@ done
 copy_docs "$APP/Contents/Resources/Licenses"
 PLIST="$APP/Contents/Info.plist"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" "$ROOT/assets/platforms/macos/Info.plist.in" >"$PLIST"
+# The same Alternate document declarations as the direct download (package.sh).
+python3 "$SCRIPT_DIR/document-types.py" "$SCRIPT_DIR/plugin-importer-extensions.txt" "$PLIST"
 # Every upload needs a higher build number than the last one for this version.
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$PLIST"
 # HTTPS and signatures only: exempt from export compliance, so App Store Connect doesn't ask.
