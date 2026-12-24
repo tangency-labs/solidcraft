@@ -1,9 +1,8 @@
 use super::*;
 
 /// A bar 16 wide along x, its top flat to y = 0.79 and bent up from there, its +x end cut off
-/// `lean` from square, the end's top edge rounded 2, and its straight top edge at y = -8 chamfered
-/// 0.4 on round the end; shelled to a wall of `wall`, open at the bottom.
-fn shelled(lean: f64, wall: f64) -> std::result::Result<f64, String> {
+/// `lean` from square and the end's top edge rounded `round`.
+fn leaning_bar(lean: f64, round: f64) -> Session {
     let mut s = Session::default();
     let side = json!({"origin": [-20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
     run(&mut s, "sketch.create", json!({"plane": side, "name": "S0"}));
@@ -18,7 +17,14 @@ fn shelled(lean: f64, wall: f64) -> std::result::Result<f64, String> {
     run(&mut s, "sketch.line", json!({"points": past}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "E", "distance": 40, "operation": "cut"}));
-    run(&mut s, "solid.fillet", json!({"edges": [[-3.644875 * t, -3.644875, 8]], "radius": 2}));
+    run(&mut s, "solid.fillet", json!({"edges": [[-3.644875 * t, -3.644875, 8]], "radius": round}));
+    s
+}
+
+/// [`leaning_bar`] rounded 2, its straight top edge at y = -8 chamfered 0.4 on round the end;
+/// shelled to a wall of `wall`, open at the bottom.
+fn shelled(lean: f64, wall: f64) -> std::result::Result<f64, String> {
+    let mut s = leaning_bar(lean, 2.0);
     run(&mut s, "solid.chamfer", json!({"edges": [[-12, -8, 8]], "distance": 0.4, "tangent_chain": true}));
     match s.execute("solid.shell", &json!({"faces": [[-10, 0, 0]], "thickness": wall})) {
         Ok(_) => Ok(volume(&mut s)),
@@ -51,4 +57,31 @@ fn a_shell_beside_a_slight_turn_builds_at_every_wall() {
     let (wall, want) = (0.1, shelled(2.5, 0.1).unwrap() + shelled(3.5, 0.1).unwrap());
     let got = shelled(3.0, wall).unwrap_or_else(|e| panic!("at 3 degrees: {e}"));
     assert!(rel(got, 0.5 * want) < 3e-5, "at 3 degrees: {got}, not {}", 0.5 * want);
+}
+
+/// #38322: a wall so thick that the insets of the top and the side meet before they reach the
+/// chamfer's, all along it: on the straight edge, round the bend and down the leaning end. The
+/// chamfer was refused as narrower than the wall wherever a face beside it is curved. The hollow is
+/// the one the bar has without the chamfer, so the shell weighs what the plain bar's does, less
+/// what the chamfer took. The last is a chamfer that has closed on one part of its edge and not on
+/// the next: it built before, and still does.
+#[test]
+fn a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow() {
+    let wall = |thickness: f64| json!({"faces": [[-20, 0, 4]], "thickness": thickness});
+    for (lean, round, distance, angle, thickness) in [(-2.0, 1.5, 0.2, 45, 0.5), (3.0, 3.0, 0.3, 45, 1.0), (1.0, 3.0, 0.2, 30, 0.5)] {
+        let what = format!("{distance} at {angle} degrees, the end {lean} off square, a wall of {thickness}");
+        let mut plain = leaning_bar(lean, round);
+        let before = volume(&mut plain);
+        run(&mut plain, "solid.shell", wall(thickness));
+        let mut s = leaning_bar(lean, round);
+        run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": distance, "angle": format!("{angle} deg")}));
+        let taken = before - volume(&mut s);
+        assert!(taken > 0.05, "{what}: the chamfer takes {taken}");
+        s.execute("solid.shell", &wall(thickness)).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let (got, want) = (volume(&mut s), volume(&mut plain) - taken);
+        assert!((got - want).abs() < 3e-4, "{what}: {got}, not {want}");
+    }
+    let mut s = leaning_bar(3.0, 1.5);
+    run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.2, "angle": "60 deg", "flip": true}));
+    run(&mut s, "solid.shell", wall(0.5));
 }

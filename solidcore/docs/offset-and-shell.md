@@ -477,6 +477,18 @@ the meridian lines (`closed_section`) and it is mated and its ends squeezed out 
 the corner's radius on the cylinder has no inset either: the sector is left out with it, the two
 sides meet in a sharp corner and the bottom's arc is squeezed into it.
 
+A chamfer beside curved faces that are not turned about one axis (round a slanted corner, along a
+curved top) closes by the same event, but not everywhere at one distance. It is decided along its
+edge (`curved_strip::closes`): across the chamfer the depth below N1 grows from one rail to the
+other and the depth below N2 falls, so at the inset P' the lesser of the two is greatest where
+they are equal, and no point of P' is left there where that depth is d or less. Each station's
+place of equal depth is found by halving on the faces' own surfaces. 17 stations from end to end
+are asked, which is a sampled check, not a certificate. All must have closed. Then the strip is
+mated as above and the cavity is the unchamfered body's
+(`a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow`, the engine's tests).
+Of a chain of chamfers one can have closed and the next not yet. The two do not close up then, and
+the shell is made again with these strips left in (`Kernel::short_walls`), as before.
+
 The last shape is a convex face of a ball between four planes, such as what a ball about a
 block's middle leaves of its upright edges (`eliminated_strip::spherical_strip_rails`). Two
 opposite planes N1 and N2 are its rails and the other two cap its ends. Inset by d, the ball has
