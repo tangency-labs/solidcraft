@@ -832,7 +832,7 @@ fn spline_side_stl(points: &[[f64; 2]], height: f64) -> Vec<[[f64; 3]; 3]> {
             [n.next().unwrap(), n.next().unwrap(), n.next().unwrap()]
         })
         .collect();
-    corners.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect()
+    corners.as_chunks::<3>().0.to_vec()
 }
 
 /// The volume a closed mesh encloses; panics if a side has no neighbour running it back.
