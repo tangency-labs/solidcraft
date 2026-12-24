@@ -677,30 +677,29 @@ fn a_refused_stack_names_the_row_and_the_reason() {
     let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "30 deg"}));
     for (row, why) in [
-        (json!({"name": "Pin", "parameter": "pin_od"}), "(`Pin`): parameter `pin_od` not found in design; restore it or relink this contributor"),
-        (json!({"name": "Pin", "parameter": "tilt"}), "(`Pin`): parameter `tilt` must be a length: expression: expected a length, got an angle"),
-        (json!({"name": "Pin", "parameter": " "}), "(`Pin`): `parameter` must not be empty"),
-        (json!({"name": "Pin"}), "(`Pin`): give exactly one of `nominal`, `parameter` or `drawing_dimension`"),
-        (json!({"name": "Pin", "nominal": 1, "parameter": "tilt"}), "(`Pin`): give exactly one of `nominal`, `parameter` or `drawing_dimension`"),
+        (json!({"name": "Pin", "parameter": "pin_od"}), " (`Pin`): parameter `pin_od` not found in design; restore it or relink this contributor"),
+        (json!({"name": "Pin", "parameter": "tilt"}), " (`Pin`): parameter `tilt` must be a length: expression: expected a length, got an angle"),
+        (json!({"name": "Pin", "parameter": " "}), " (`Pin`): `parameter` must not be empty"),
+        (json!({"name": "Pin"}), " (`Pin`): give exactly one of `nominal`, `parameter` or `drawing_dimension`"),
+        (json!({"name": "Pin", "nominal": 1, "parameter": "tilt"}), " (`Pin`): give exactly one of `nominal`, `parameter` or `drawing_dimension`"),
         (json!({"name": " ", "nominal": 1}), ": `name` must not be empty"),
         // A row without a name goes by its place, counted from 1.
-        (json!({"nominal": 1, "tolerance": -0.1}), "(`item_2`): `tolerance` must be finite and >= 0"),
-        (json!({"nominal": 1, "tolerance": 0.1, "plus": 0.1}), "(`item_2`): give `tolerance` or `plus`/`minus`, not both"),
-        (json!({"nominal": 1, "plus": -0.05, "minus": 0.05}), "(`item_2`): `minus` (0.05) must be <= `plus` (-0.05)"),
-        (json!({"nominal": 1, "sign": 0}), "(`item_2`): `sign` must be finite and non-zero"),
-        (json!({"nominal": 1, "coating_thickness": -0.01}), "(`item_2`): `coating_thickness` must be finite and >= 0"),
-        (json!({"nominal": 1, "coating_thickness": 0.01, "coating_tolerance": -0.01}), "(`item_2`): `coating_tolerance` must be finite and >= 0"),
+        (json!({"nominal": 1, "tolerance": -0.1}), " (`item_2`): `tolerance` must be finite and >= 0"),
+        (json!({"nominal": 1, "tolerance": 0.1, "plus": 0.1}), " (`item_2`): give `tolerance` or `plus`/`minus`, not both"),
+        (json!({"nominal": 1, "plus": -0.05, "minus": 0.05}), " (`item_2`): `minus` (0.05) must be <= `plus` (-0.05)"),
+        (json!({"nominal": 1, "sign": 0}), " (`item_2`): `sign` must be finite and non-zero"),
+        (json!({"nominal": 1, "coating_thickness": -0.01}), " (`item_2`): `coating_thickness` must be finite and >= 0"),
+        (json!({"nominal": 1, "coating_thickness": 0.01, "coating_tolerance": -0.01}), " (`item_2`): `coating_tolerance` must be finite and >= 0"),
         (
             json!({"nominal": 1, "coating_thickness": 0.01, "coating_tolerance": 0.02}),
-            "(`item_2`): `coating_tolerance` (0.02) cannot exceed `coating_thickness` (0.01)",
+            " (`item_2`): `coating_tolerance` (0.02) cannot exceed `coating_thickness` (0.01)",
         ),
-        (json!({"nominal": 1, "coating_surfaces": 17}), "(`item_2`): `coating_surfaces` must be <= 16"),
-        (json!({"nominal": 1, "sigma_level": 12.5}), "(`item_2`): `sigma_level` must be in (0, 12]"),
+        (json!({"nominal": 1, "coating_surfaces": 17}), " (`item_2`): `coating_surfaces` must be <= 16"),
+        (json!({"nominal": 1, "sigma_level": 12.5}), " (`item_2`): `sigma_level` must be in (0, 12]"),
     ] {
         let request = json!({"contributors": [{"nominal": 2}, row], "trials": 1});
         let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
-        let at = if why.starts_with(':') { "contributors[1]" } else { "contributors[1] " };
-        assert_eq!(error, format!("invalid parameters for `inspect.tolerance_stack`: {at}{why}"), "{request}");
+        assert_eq!(error, format!("invalid parameters for `inspect.tolerance_stack`: contributors[1]{why}"), "{request}");
     }
 }
 
