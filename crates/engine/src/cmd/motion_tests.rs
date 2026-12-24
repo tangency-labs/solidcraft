@@ -3656,11 +3656,11 @@ fn associative_trace_follows_parametric_study_and_warns_when_broken() {
     assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
 }
 
-/// What a kept trace reads is gathered along the joints from its part, a pass for each link of a
-/// chain: whether a joint's end is grounded is looked up, not searched for through the design on
-/// every pass. A trace at the end of a chain of 3,000 hinges took 19 s for each refresh.
-/// The time is the thread's CPU time: beside 80 busy processes the gathering's wall-clock time
-/// passed the bound in 3 runs of 3, with the work unchanged.
+/// What a kept trace reads is gathered along the joints from its part, each joint and part once:
+/// a trace at the end of a chain of 3,000 hinges took 19 s for each refresh when every link
+/// searched the design for what is grounded, and still 1.5 to 2 s (a debug build) when every link
+/// went through all the joints again. The work is counted, so the bound is the same on a busy
+/// machine; the time (the thread's CPU time) bounds what the count can't see.
 #[test]
 fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_second() {
     let mut s = Session::default();
@@ -3689,7 +3689,7 @@ fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_seco
     let hinge = s.doc.assembly.joints[0].clone();
     let lid = s.doc.occurrences.iter().find(|o| o.id == hinge.b.occurrence).unwrap().clone();
     // 3,000 more lids, each hinged to the one before; the joints are listed from the base out, so
-    // gathering from the far end takes one link a pass.
+    // going through the joints in their order from the far end finds one link at a time.
     let d = s.doc_mut();
     let mut next = d.next_id;
     let mut prev = lid.id;
@@ -3716,11 +3716,14 @@ fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_seco
         seeds: Vec::new(),
     };
     let started = solidcraft_testkit::CpuClock::start();
-    let (occurrences, joints) = super::associative::graph(&s, &trace);
+    let (occurrences, joints, looked) = super::associative::gather(&s, &trace);
     let took = started.elapsed();
     // Every lid, the base the first hinge holds it to, and every hinge.
     assert_eq!(occurrences, s.doc.occurrences.iter().map(|o| o.id).collect::<std::collections::BTreeSet<u64>>());
     assert_eq!(joints, s.doc.assembly.joints.iter().map(|j| j.id).collect::<std::collections::BTreeSet<u64>>());
+    // A few looks for each lid and hinge; going through all the hinges for each link is 9 million.
+    let reached = occurrences.len() + joints.len();
+    assert!(looked <= 5 * reached, "{looked} looks to gather {reached} parts and joints");
     assert!(took < std::time::Duration::from_secs(2), "gathering the chain took {took:?}");
 }
 
