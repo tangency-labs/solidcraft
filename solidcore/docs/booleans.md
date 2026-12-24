@@ -426,7 +426,13 @@ are open. An interval of a straight intersection curve whose
 ends lie on one straight face edge is classified on that edge when both ends lie within the
 intersection tolerance of its line (`CurveClassification::classify_edge_interval`). Such a certified
 run is coincident, not "maybe": upstream's `AreCoincidentMaybe` would remove it as mislabelled when
-it is short beside its edge, and the two edges were then never made one.
+it is short beside its edge, and the two edges were then never made one. A curved run proved within
+the intersection tolerance of its edge by enclosure, from where it crosses the edge to the edge's
+vertex and inside the other face, is kept the same way, but only while the curve's next point on
+either side of that vertex lies farther from it than the radius within which the imprint combines
+two vertex definitions (`run_vertex_is_crowded`, `intersect/curve_class/p7.rs`): closer, the vertex
+is not held apart from them and the run is removed. A run within the intersection tolerance is a
+speck, which collapses onto its vertex.
 
 **A face on the surface of the other body's face.** A tool face T that lies on the surface of
 a face B of the other body (a hole recut coaxially at the bore's own radius) meets B in a
@@ -943,7 +949,15 @@ other side is the face itself. Such a run, proved within the intersection tolera
 (`are_coincident_maybe`, `intersect/curve_class/p7.rs`), and its end is where it leaves the seam,
 known to its tolerance, not a crossing of the seam (`runs_along_seam`,
 `proto_topology/p3.rs`): a drill whose wall passed within the tolerance of a cut ball's rim
-vertex on the seam was left open there (tangency-labs/solidcore#3339). The merged edge keeps the
+vertex on the seam was left open there (tangency-labs/solidcore#3339). A sheet's boundary edge has
+the same face on all its uses too, and two sheets on one plane run a copy of each one's edges
+against the other. The piece of such a run outside the other sheet ends where the two sheets' edges
+cross, at the same point as the piece inside. Where the other edge's crossing there is proved to a
+reach short of the capture distance, that alone fixes the point (`Along::Outside`): counted as a
+crossing of its own edge too, the piece made that point one with a corner 3.6e-4 along the edge, and
+the shell of a block with a slot turned 3.4° was refused (tangency-labs/solidcraft#38217). Where no
+such reach is proved, the copy reaches the capture distance as before; the edge's own curve still
+has the chords ("One point or two"). The merged edge keeps the
 intersection's curve, which can lie on the far side of the seam from the face, so its trim there is
 put back on the face's side (`trim_back_on_seam`, `boolean/merge/p2.rs`). The run was proved within
 the sum of the two edges' tolerances, so the moved trim is held to that sum, and the edge takes the

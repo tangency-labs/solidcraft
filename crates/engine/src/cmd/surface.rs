@@ -1806,6 +1806,95 @@ mod tests {
         }
     }
 
+    /// #37398: a closed spline's tube, 58.9626 high, picked where its seam meets a rim. Its walls
+    /// are straight along z, so in every mode each rim moves straight on and the area grows as the
+    /// height: by (h + d) / h. The seam carried on sideways gives d·h more instead (4 % here, not
+    /// 12 %).
+    #[test]
+    fn extend_takes_the_rim_when_the_point_is_where_a_spline_tubes_seam_meets_it() {
+        let (h, d) = (58.9626, 7.13725);
+        let tube = || {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+            let points = json!([[30.273, 0], [0, 21.1911], [-30.273, 0], [0, -21.1911]]);
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": h, "body_name": "Tube"}));
+            s
+        };
+        for mode in ["natural", "tangent", "curvature"] {
+            for (edges, rims) in [
+                (json!([[30.273, 0, h]]), 1.0),
+                (json!([[30.273, 0, 0]]), 1.0),
+                (json!([[-30.273, 0, h]]), 1.0),
+                (json!([[30.273, 0, h], [30.273, 0, 0]]), 2.0),
+            ] {
+                let mut s = tube();
+                let want = area(&s, "Tube") * (h + rims * d) / h;
+                run(&mut s, "surface.extend", json!({"body": "Tube", "edges": edges, "distance": d, "mode": mode}));
+                let got = area(&s, "Tube");
+                assert!((got / want - 1.0).abs() < 1e-6, "{mode} {edges}: {got} != {want}");
+            }
+            // The rim's height rounded, down or up: just off the corner the pick may still be
+            // refused as one on the seam, but the seam is never carried on instead of the rim.
+            for z in [58.96, 58.963] {
+                let mut s = tube();
+                let want = area(&s, "Tube") * (h + d) / h;
+                match s.execute("surface.extend", &json!({"body": "Tube", "edges": [[30.273, 0, z]], "distance": d, "mode": mode})) {
+                    Ok(_) => assert!((area(&s, "Tube") / want - 1.0).abs() < 1e-6, "{mode} {z}: {} != {want}", area(&s, "Tube")),
+                    Err(e) => assert!(e.to_string().contains("between two faces"), "{mode} {z}: {e}"),
+                }
+            }
+        }
+    }
+
+    /// The same on a cone (#37398): the line (10, 0) to (20, 24), 26 long, turned about y, picked
+    /// at the wide rim, where the line ends. Carried on by 13, half its length, its rim's radius
+    /// is 25 and its slant 39: π·(10 + 25)·39 = 1365π.
+    #[test]
+    fn extend_takes_the_rim_when_the_point_is_where_a_cones_seam_meets_it() {
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 24]], "ids": ["slant"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["slant"], "axis": "y", "body_name": "Cone"}));
+            run(&mut s, "surface.extend", json!({"body": "Cone", "edges": [[20, 24, 0]], "distance": 13, "mode": mode}));
+            let (got, want) = (area(&s, "Cone"), 1365.0 * std::f64::consts::PI);
+            assert!((got / want - 1.0).abs() < 1e-6, "{mode}: {got} != {want}");
+        }
+    }
+
+    /// #37398: `extend-seam-instead-of-rim-0.70.0.sc`, a closed spline's tube 58.9626 high extended by
+    /// 7.13725 where its seam meets the top rim, was saved by 0.70.0 with the seam carried on sideways
+    /// (7.13725 × 58.9626 more). It opens as it was saved, says that it came out differently, and Undo
+    /// shows it rebuilt: the rim moves up, and the area of its straight walls grows as their height.
+    #[test]
+    fn an_extend_saved_by_0_70_0_that_took_the_seam_says_it_came_out_differently() {
+        let (h, d) = (58.9626, 7.13725);
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        let points = json!([[30.273, 0], [0, 21.1911], [-30.273, 0], [0, -21.1911]]);
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": h, "body_name": "Tube"}));
+        let wall = area(&s, "Tube");
+        let (saved, right) = (wall + d * h, wall * (h + d) / h);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-seam-instead-of-rim-0.70.0.sc");
+        let is = |s: &Session, want: f64, when: &str| {
+            let got = area(s, "Tube");
+            assert!((got - want).abs() < 1e-6 * want, "{when}: {got}, not {want}");
+        };
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        is(&opened, saved, "shown as it was saved at first");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Tube came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        is(&opened, saved, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        is(&opened, right, "rebuilt");
+    }
+
     #[test]
     fn offset_recovers_numbered_sides_of_an_unchanged_cylinder() {
         let mut s = Session::default();
@@ -4236,6 +4325,29 @@ mod tests {
     /// Walls extruded to a parameter's height and their top rim patched (#33103). The patch kept
     /// only the four points picked on the rim, so a taller wall left them on no edge ("no edge at
     /// [5, 0, 3]"). It keeps the edges' names now and finds them where they are.
+    #[test]
+    fn an_extension_follows_its_edge_through_a_parameter_change() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "z0", "expression": "0 mm"}));
+        for (name, offset) in [("S1", "z0"), ("S2", "z0+20"), ("S3", "z0+40")] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [50, 8], [100, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections = json!([{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}, {"sketch": "S3", "curves": ["s1"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[50, 8, 40]], "distance": "10 mm"}));
+        // At 40 mm the bottom edge lies where the top edge was picked.
+        for (z0, z) in [("20 mm", 20.0), ("40 mm", 40.0), ("0 mm", 0.0)] {
+            let r = run(&mut s, "parameters.change", json!({"name": "z0", "expression": z0}));
+            assert_eq!(r["errors"], json!([]), "z0 = {z0}: {r}");
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let bbox = &m["bodies"][0]["bbox"];
+            let (low, high) = (bbox["min"][2].as_f64().unwrap(), bbox["max"][2].as_f64().unwrap());
+            assert!((low - z).abs() < 1e-6 && (high - z - 50.0).abs() < 1e-6, "z0 = {z0}: {low} to {high}");
+        }
+    }
+
     #[test]
     fn a_patch_on_picked_edges_follows_them_through_a_parameter_change() {
         let mut s = Session::default();
