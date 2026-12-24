@@ -1102,9 +1102,10 @@ fn a_pockets_floor_with_a_post_moved_past_its_corner_is_refused_naming_the_reach
 
 /// tangency-labs/solidcraft#38686: the cone of [`cut_cone`] with a notch past x = 4 and y = 3,
 /// whose corner leaves the cone at 25 - 0.3 z = 5, 16.67 above the top, and with a slot past
-/// x = 4 from y = -3 to 3, whose two corners do so there too. Each top moves from 50 to 68: above
-/// that place the whole disc. The notch is the disc less itself behind either flat; the slot is
-/// what two such notches, at y = 3 and at y = -3, do not share.
+/// x = 4 from y = -3 to 3, whose two corners do so there too. Each top moves from 50 to 68, where
+/// the radius is 4.6. Above that place the notch takes nothing more; the slot is wider than the
+/// cone is past its end wall, so it takes all past x = 4. The notch is the disc less itself behind
+/// either flat; the slot is what is past x = 4 less two such notches, at y = 3 and at y = -3.
 #[test]
 fn a_cones_top_moved_past_a_notch_or_a_slot_closes_over_it() {
     let whole = |r: f64| PI * r * r;
@@ -1112,6 +1113,7 @@ fn a_cones_top_moved_past_a_notch_or_a_slot_closes_over_it() {
     let notch =
         |r: f64| whole(r) - disc_behind(r, 4.0) - disc_behind(r, 3.0) + disc_in_corner(r, 4.0, 3.0);
     let slot = |r: f64| whole(r) - disc_behind(r, 4.0) - 2.0 * notch(r);
+    let past_end = |r: f64| whole(r) - disc_behind(r, 4.0);
     let out = 20.0 / 0.3;
     let cone = swept_area(0.0, 68.0, |z| whole(25.0 - 0.3 * z));
     for (what, cut, gone) in [
@@ -1123,7 +1125,8 @@ fn a_cones_top_moved_past_a_notch_or_a_slot_closes_over_it() {
         (
             "a slot",
             [4.0, -3.0, -5.0, 80.0, 6.0, 80.0],
-            swept_area(0.0, out, |z| slot(25.0 - 0.3 * z)),
+            swept_area(0.0, out, |z| slot(25.0 - 0.3 * z))
+                + swept_area(out, 68.0, |z| past_end(25.0 - 0.3 * z)),
         ),
     ] {
         let mut k = Kernel::default();
