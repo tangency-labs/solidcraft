@@ -314,19 +314,29 @@ fn point_field(h: &mut Harness, cmd: &str, label: &str) -> usize {
 }
 
 /// The pick `hit` gives the active field, after the pointer went over `over`, which wakes the
-/// snap points of that edge as it does in the view.
+/// snap points of that edge as it does in the view: there only what the field takes is the hover,
+/// and a point of the edge that didn't wake is not there to be picked.
 fn point_pick(h: &mut Harness, over: Option<&Sel>, hit: &Hit) -> Option<Sel> {
+    let takes = |h: &Harness, hit: &Hit| h.app.dialog.as_ref().unwrap().candidate(&h.app.session, hit);
     if let Some(edge) = over {
-        h.app.viewport.hover = Some(self::hit(edge));
-        crate::snap_wake::update(&mut h.app, &[], false, None);
+        let edge = self::hit(edge);
+        h.app.viewport.woken = Default::default();
+        h.app.viewport.hover = takes(h, &edge).map(|_| edge.clone());
+        crate::snap_wake::update(&mut h.app, &[edge], false, None);
+        if let Hit::Vertex { point, .. } = hit
+            && !h.app.viewport.woken.points.iter().any(|p| p.at.dist(*point) < 1e-6)
+        {
+            return None;
+        }
     }
-    h.app.dialog.as_ref().unwrap().candidate(&h.app.session, hit)
+    takes(h, hit)
 }
 
 /// #39319: a vertex, a sketch point, a construction point, the centre of a circle, the middle of
 /// an edge and the origin are each offered to every field for one point of the model. A plane
-/// keeps what was picked and goes through it; Cell Grid and Living Hinge keep the place alone, so
-/// Living Hinge takes no sketch point and no construction point.
+/// keeps what was picked and goes through it. Cell Grid and Living Hinge keep the place alone, so
+/// they take only what they took before: neither the middle of an edge, and Living Hinge no
+/// sketch point and no construction point.
 #[test]
 fn every_point_field_takes_every_kind_of_model_point() {
     let mut h = shaft();
@@ -382,7 +392,9 @@ fn every_point_field_takes_every_kind_of_model_point() {
             assert!((on - plane.origin).dot(plane.normal()).abs() < 1e-6, "{cmd}, {label}, {kind}: {plane:?} misses {on:?}");
         }
     }
-    for (cmd, refused) in [("solid.cell_grid", &[][..]), ("solid.living_hinge", &["sketch point", "construction point"][..])] {
+    for (cmd, refused) in
+        [("solid.cell_grid", &["edge middle"][..]), ("solid.living_hinge", &["sketch point", "construction point", "edge middle"][..])]
+    {
         for (kind, over, hit, at, _) in &kinds {
             point_field(&mut h, cmd, "Anchor");
             let sel = point_pick(&mut h, *over, hit);
@@ -403,14 +415,20 @@ fn plane_at_angle_keeps_its_pivot_in_the_middle_of_an_edge() {
     let mut h = Harness::new();
     h.app.run("parameters.add", json!({"name": "l", "expression": "40 mm"})).unwrap();
     h.app.run("solid.box", json!({"length": "l", "width": 30, "height": 20, "body_name": "Box"})).unwrap();
-    h.frames(2);
-    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(10.0, 0.0, 0.0)).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.frames(40);
     let pivot = point_field(&mut h, "construct.plane.at_angle", "Pivot");
-    let sel = point_pick(&mut h, Some(&edge), &Hit::Vertex { body: "Box".into(), point: Vec3::new(20.0, 0.0, 0.0) }).unwrap();
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
     d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
-    d.inputs[pivot].items = vec![sel];
+    // The pointer over the top front edge wakes its middle; the click there takes it.
+    h.step(&json!({"move": {"world": [10, 0, 20]}})).unwrap();
+    h.step(&json!({"click": {"world": [20, 0, 20]}})).unwrap();
+    let picked = &h.app.dialog.as_ref().unwrap().inputs[pivot].items;
+    assert!(
+        matches!(picked.as_slice(), [Sel::Vertex { body, point }] if body == "Box" && point.dist(Vec3::new(20.0, 0.0, 20.0)) < 1e-6),
+        "{picked:?}"
+    );
     let (command, params) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().into_iter().next().unwrap();
     h.app.dialog = None;
     let id = h.app.run(&command, params).unwrap()["feature"].as_u64().unwrap();
