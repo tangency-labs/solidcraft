@@ -1392,6 +1392,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
                 c.crossings().note();
                 c.crossings().note_dips(&[Dip {
                     at: [0.0; 3],
+                    middle: [0.0; 3],
                     tolerances: 5000.0,
                 }]);
             }
