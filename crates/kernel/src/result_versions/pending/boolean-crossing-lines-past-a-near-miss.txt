@@ -1,0 +1,1 @@
+boolean: a cylinder cut by a crossing one a hair thinner that reaches a hair past its wall keeps both ends (#38848)

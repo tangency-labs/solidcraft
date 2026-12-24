@@ -2137,7 +2137,7 @@ const ONE_CURVE_RATIO: f64 = 0.071_796_769_724_490_8;
 /// `k2` of opposite sign, so they meet in the two halves of a hyperbola, `sqrt(2 |g| / |k|)`
 /// from the point (`k` the one whose sign is not `g`'s). A gap far inside the tolerance leaves
 /// them far apart: two cylinders of radius 7 that miss touching by 3e-6 cross in curves
-/// 0.013 apart. A trace that takes the point for one of its curve goes straight on to the
+/// 0.013 apart. A trace that takes the point for one of its own goes straight on to the
 /// other curve, and which traces do depends on where they start.
 ///
 /// `false` where the two directions lie within 30 degrees of one line: the surfaces then run
@@ -2972,5 +2972,50 @@ mod tests {
         // (the bounding planes of a plane go through `SmPlane::CreateIsoParametricCurve`,
         // surface.plane_p1, ported): no pair of boundary planes has opposite normals
         assert_eq!(r.unwrap(), BoundaryPlaneTestResult::Unknown);
+    }
+
+    /// `z = (a x^2 + b y^2) / 2 + gap` against the plane `z = 0`, at the origin.
+    fn parallel_point(a: f64, b: f64, gap: f64) -> TsectPnt {
+        let mut p = TsectPnt::zeroed();
+        p.point_type = IntersectionPointType::Singularity;
+        for (s, a, b, z) in [
+            (SrfIndex::First, a, b, gap),
+            (SrfIndex::Second, 0.0, 0.0, 0.0),
+        ] {
+            // a parameter that runs three times as fast, and one that leans
+            let m = p.srf_eval_matrix_mut(s);
+            m[0][0] = Vec3::new(0.0, 0.0, z);
+            m[1][0] = Vec3::new(3.0, 0.0, 0.0);
+            m[0][1] = Vec3::new(1.0, 1.0, 0.0);
+            m[2][0] = Vec3::new(0.0, 0.0, 9.0 * a);
+            m[1][1] = Vec3::new(0.0, 0.0, 3.0 * a);
+            m[0][2] = Vec3::new(0.0, 0.0, a + b);
+            m[2][2] = Vec3::new(0.0, 0.0, 1.0);
+        }
+        p
+    }
+
+    /// #38848: the hyperbola `a x^2 + b y^2 = -2 gap` passes the origin at `sqrt(2 |gap| / |k|)`,
+    /// `k` the curvature whose sign is not the gap's: for 1 and -4 and a gap of 1e-10,
+    /// 7.07e-6 one way and 1.41e-5 the other.
+    #[test]
+    fn curves_pass_beside_a_near_miss_by_the_hyperbolas_half_width() {
+        for (gap, half) in [
+            (1e-10_f64, (1e-10_f64 / 2.0).sqrt()),
+            (-1e-10, 2e-10_f64.sqrt()),
+        ] {
+            let p = parallel_point(1.0, -4.0, gap);
+            assert!(curves_pass_beside(&p, 0.999 * half), "{gap}");
+            assert!(!curves_pass_beside(&p, 1.001 * half), "{gap}");
+        }
+        // the surfaces meet there: the two curves cross
+        assert!(!curves_pass_beside(&parallel_point(1.0, -4.0, 0.0), 1e-9));
+        // one side of the other everywhere, and running along one line
+        assert!(!curves_pass_beside(&parallel_point(1.0, 4.0, 1e-3), 1e-9));
+        assert!(!curves_pass_beside(&parallel_point(1.0, -0.05, 1e-3), 1e-9));
+        // not where the trace found no crossing of curves
+        let mut p = parallel_point(1.0, -4.0, 1e-3);
+        p.point_type = IntersectionPointType::TangentCurve;
+        assert!(!curves_pass_beside(&p, 1e-9));
     }
 }
