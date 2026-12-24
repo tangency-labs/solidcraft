@@ -4487,6 +4487,35 @@ fn edge_flanges_on_either_side_of_a_notch_span_the_side_they_were_picked_on() {
     assert!(e.contains("no free edge of the sheet lies at (100.000, 0.000, 2.000)"), "{e}");
 }
 
+/// Two walls that close a corner leave no room to bend the end of either, and the refusal says so and
+/// what to do (#24682), with the sheet's body named or not. With the second wall set back from the corner
+/// by its bend's setback, 5 mm, the first wall's end takes the flange.
+#[test]
+fn a_flange_on_a_wall_that_closes_a_corner_says_why_it_is_refused() {
+    let walls = |set_back: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 40}));
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 40, 2.5]], "height": 40, "start_setback": set_back}));
+        s
+    };
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    let mut s = walls(0.0);
+    let before = volume(&mut s);
+    let body = s.model.state().surface_sheets[0].body.to_string();
+    for ask in [json!({"edges": [[96, 0, 22.5]], "height": 12}), json!({"edges": [[96, 0, 22.5]], "height": 12, "body": body})] {
+        let e = s.execute("sheet.flange", &ask).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(why), "{ask}: {e}");
+    }
+    assert_eq!(volume(&mut s), before);
+    let mut s = walls(5.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 0, 22.5]], "height": 12}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+}
+
 /// A hole cut in the flat that only just crosses the line a bend starts at folds with the sheet. Its edge in
 /// the bend starts and ends on that line, and rounding took it for one before the bend: about half the holes
 /// 0.02 to 0.3 mm past the line were refused ("no exact pcurve"). At K 0.5 the hole takes its area times the
