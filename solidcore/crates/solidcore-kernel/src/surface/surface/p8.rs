@@ -6210,6 +6210,93 @@ mod tests {
         }
     }
 
+    /// #37600: the circle of radius R = 12.5 about the origin (a torus's outer equator, its
+    /// seam at (12.5, 0, 0)) and the upright cylinder of radius r = 4 about x = d = 8.5 + e, whose
+    /// wall is e past the circle at that seam. They cross at two points, one on each side of it,
+    /// wherever the cylinder's own seam is; the circle's leaf on one side gave the seam point
+    /// itself (its gap, e, is under the tolerance), which is refused, and no crossing.
+    ///
+    /// By hand: both circles pass (x, y) where x^2 + y^2 = R^2 and (x - d)^2 + y^2 = r^2, so
+    /// R - x = (r^2 - (R - d)^2) / 2d, with R - d = 4 - e: R - x = e (8 - e) / 2d, and
+    /// y^2 = (R - x) (2R - (R - x)). For e = 1e-7: R - x = 4.70588e-8 and y = +-1.084652e-3.
+    /// The gap grows by |y| (1/r - 1/R) = 1.8e-4 per unit along the circle there, so a gap at
+    /// rounding (1.4e-10) puts y within 1e-6.
+    #[test]
+    fn a_closed_curve_a_hair_inside_a_cylinder_at_its_seam_crosses_it_twice() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent1d::from_min_max(0.0, 360.0),
+                12.5,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        for past in [1e-7, 1e-6, 4e-6] {
+            let d = 8.5 + past;
+            let short = past * (8.0 - past) / (2.0 * d);
+            let y = (short * (25.0 - short)).sqrt();
+            // the contact inside a cylinder patch, on either half of it, and on a patch's edge
+            for turn in [0.6131, -0.6131, std::f64::consts::PI] {
+                let (sin, cos) = det::sin_cos(turn);
+                let cylinder = Surface::from(Cone::new_cylinder_bounded(
+                    Vec3::new(d, 0.0, -1.0),
+                    Vec3::new(cos, sin, 0.0),
+                    Vec3::new(-sin, cos, 0.0),
+                    4.0,
+                    0.0,
+                    360.0,
+                    11.0,
+                    false,
+                    false,
+                    false,
+                ));
+                // the modes the surface intersector solves its boundary curves in
+                let sols = cylinder
+                    .global_curve_intersect_from(
+                        &k,
+                        [Some(Opaque::Curve), Some(Opaque::Surface)],
+                        None,
+                        None,
+                        Some(SolveModes {
+                            point_test_enabled: false,
+                            process_boundary_curves: true,
+                        }),
+                        &cylinder.natural_uv_domain_with_nurb(&k).unwrap(),
+                        &circle,
+                        &circle.natural_interval(),
+                        5e-6,
+                    )
+                    .unwrap();
+                let at: Vec<Vec3> = sols
+                    .as_slice()
+                    .iter()
+                    .map(|s| {
+                        assert_eq!(s.solution_type, SolutionType::SingleValue);
+                        circle
+                            .evaluate_point(&k, s.start.param(0).unwrap())
+                            .unwrap()
+                    })
+                    .collect();
+                // in the order of the circle's parameter, which starts at the seam
+                assert_eq!(at.len(), 2, "{past} {turn}: {at:?}");
+                for (p, want) in at.iter().zip([y, -y]) {
+                    assert!(
+                        (p.y - want).abs() < 1e-6 && p.x > 12.0,
+                        "{past} {turn}: {p:?}, by hand y = {want}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Two non-coincident bilinear patches with overlapping bounding boxes so
     /// `base_coincidence_check(..., false)` reaches `boundary_curves` and populates
     /// both surfaces' boundary memos (exact coincident B-spline pairs return earlier

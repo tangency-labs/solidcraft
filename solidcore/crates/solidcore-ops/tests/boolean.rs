@@ -4503,8 +4503,8 @@ fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
             + integral(-kink, kink, &held)
             + integral(kink, PI / 2.0, &held);
         let (torus, cylinder) = (TAU * PI * 10.0 * 2.5 * 2.5, PI * 16.0 * 11.0);
-        // the cylinder's own seam turned away from the contact
-        for turn in [0.6131, PI] {
+        // the cylinder's own seam turned away from the contact, to either side and opposite
+        for turn in [0.6131, -0.6131, PI] {
             for (op, want) in [
                 (BooleanOp::Union, torus + cylinder - shared),
                 (BooleanOp::Subtract, torus - shared),
