@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -988,7 +989,7 @@ fn pmi_written(s: &mut Session, params: Value) -> (Value, Vec<(String, Vec<Strin
         usages.map(|(_, u)| item(u.params()[4].as_ref_id().unwrap())).collect()
     };
     let mut written = Vec::new();
-    for (_, e) in &file.entities {
+    for e in file.entities.values() {
         match e.name() {
             "DIMENSIONAL_SIZE" => written.push((e.params()[1].as_str().unwrap().to_owned(), on(e.params()[0].as_ref_id()))),
             "DIMENSIONAL_LOCATION" | "ANGULAR_LOCATION" => {
@@ -1158,7 +1159,7 @@ fn a_sketch_dimension_that_cant_be_placed_says_why_in_the_list_and_the_step_repo
 fn an_angle_of_a_sketch_is_written_between_the_faces_its_lines_made() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"}));
-    let points = json!([[0, 0], [60, 0], [60, 60.0 * 30f64.to_radians().tan()]]);
+    let points = json!([[0, 0], [60, 0], [60, 60.0 * 30f64.to_radians().det_tan()]]);
     let lines = run(&mut s, "sketch.line", json!({"points": points, "closed": true}))["created"]["curves"].clone();
     run(
         &mut s,
@@ -1304,6 +1305,44 @@ fn a_sketch_dimension_to_a_side_that_was_pushed_is_not_on_the_cap_the_push_left(
         let (_, _, status, why, faces) = pmi_listed(&mut s).remove(0);
         assert!(status == "lost" && why.contains(&format!("`{line}`")) && faces.is_empty(), "{line}: {status}: {why}");
     }
+}
+
+/// Curves of two sketches can have the same ids: the sketch of a sweep's path has a rectangle with the
+/// ids and the x of the profile's sides, but the sweep's walls are the profile's alone. A loft's side
+/// is made by a curve of each section, whichever it is named after.
+#[test]
+fn a_sketch_dimension_is_on_the_faces_of_its_own_sketchs_curves_only() {
+    let rectangle = |s: &mut Session, y: [f64; 2], ids: [&str; 4]| {
+        let points = json!([[0, y[0]], [80, y[0]], [80, y[1]], [0, y[1]]]);
+        run(s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
+        run(s, "sketch.dimension", json!({"entities": [ids[0]], "type": "length", "value": 80, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    };
+    let on = |s: &mut Session| pmi_listed(s).into_iter().map(|(_, _, status, why, faces)| (status, why, faces.len())).collect::<Vec<_>>();
+    let sides = ["bottom", "right", "top", "left"];
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    rectangle(&mut s, [0.0, 50.0], sides);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 30]], "infer": false, "ids": ["way"]}));
+    rectangle(&mut s, [-20.0, -5.0], sides);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": "Profile", "path_sketch": "Path", "path": ["way"], "operation": "new"}));
+    let listed = on(&mut s);
+    assert_eq!((listed.len(), listed[0].0.as_str(), listed[0].2), (2, "ok", 2), "{listed:?}");
+    assert!(listed[1].0 == "unmeasurable" && listed[1].1.contains("a sweep's path") && listed[1].2 == 0, "{listed:?}");
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}));
+    rectangle(&mut s, [0.0, 50.0], sides);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Upper"}));
+    rectangle(&mut s, [0.0, 50.0], ["front", "east", "back", "west"]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Lower"}, {"sketch": "Upper"}], "operation": "new"}));
+    let listed = on(&mut s);
+    assert!(listed.len() == 2 && listed.iter().all(|(status, _, faces)| status == "ok" && *faces == 2), "{listed:?}");
 }
 
 /// A sketch dimension isn't put on the faces of a body a Move or an Align took away from its sketch
@@ -1472,7 +1511,7 @@ fn a_sketch_dimension_its_sketch_isnt_solved_to_is_reported_and_not_written() {
 #[test]
 fn a_sketch_dimension_is_on_no_wall_that_leans_a_little_over_a_long_part() {
     let turned = |x: f64, y: f64| {
-        let (sin, cos) = 30f64.to_radians().sin_cos();
+        let (sin, cos) = 30f64.to_radians().det_sin_cos();
         [100_000.0 + x * cos - y * sin, 50_000.0 + x * sin + y * cos]
     };
     let plate = [[0.0, 0.0], [80.0, 0.0], [80.0, 50.0], [0.0, 50.0]];

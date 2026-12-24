@@ -10,6 +10,8 @@
 //! that isn't found, whose body a Move or an Align took away from its sketch, that several bodies fit,
 //! or that its sketch isn't solved to, says why instead; it is never put on the nearest face.
 
+use std::collections::BTreeMap;
+
 use cad_geom::vec_geom::polyline_distance;
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::UnitVec3;
@@ -156,19 +158,21 @@ struct Made<'a> {
     model: &'a Model,
     state: &'a ModelState,
     solved: &'a SolvedSketch,
-    /// The features built from the sketch.
+    /// The features that name faces after the sketch's curves ([`profile_sketches`]).
     users: Vec<&'a Feature>,
     walls: Vec<Wall>,
 }
 
 impl<'a> Made<'a> {
     fn of(doc: &'a Document, model: &'a Model, state: &'a ModelState, solved: &'a SolvedSketch) -> Made<'a> {
-        let users: Vec<&Feature> = doc.features.iter().filter(|f| f.kind.input_sketches().contains(&solved.feature)).collect();
+        let profiles: BTreeMap<u64, Vec<u64>> =
+            doc.features.iter().map(|f| (f.id, profile_sketches(&f.kind))).filter(|(_, of)| of.contains(&solved.feature)).collect();
+        let users: Vec<&Feature> = doc.features.iter().filter(|f| profiles.contains_key(&f.id)).collect();
         let mut walls = Vec::new();
         for (body, b) in state.bodies.iter().enumerate().filter(|(_, b)| !users.is_empty() && !b.body.is_mesh()) {
             let names = naming::names(b);
             for face in 0..names.faces.len() {
-                if let Some((maker, curves)) = curves_of(&names, face, &users) {
+                if let Some((maker, curves)) = curves_of(&names, face, &profiles, solved.feature) {
                     walls.push(Wall { body, face, curves, maker, surface: face_surface(&b.body, face) });
                 }
             }
@@ -179,7 +183,12 @@ impl<'a> Made<'a> {
     /// What of the part dimension `c` of the sketch measures, or why that can't be told.
     fn on(&self, c: &Constraint) -> std::result::Result<On, Status> {
         if self.users.is_empty() {
-            return Err(Status::Unmeasurable("no feature is made from its sketch yet, so it measures no face of the part".into()));
+            let used = self.doc.features.iter().any(|f| f.kind.input_sketches().contains(&self.solved.feature));
+            return Err(Status::Unmeasurable(if used {
+                "no face of the part is known to be made from its sketch's curves: a sweep's path or a guide rail makes none".into()
+            } else {
+                "no feature is made from its sketch yet, so it measures no face of the part".into()
+            }));
         }
         self.solved_to(c)?;
         let direction = match dim_frame(&self.solved.sketch, &c.kind) {
@@ -517,23 +526,47 @@ fn moves(kind: &FeatureKind, body: &ModelBody) -> bool {
     }
 }
 
-/// The sketch curves that made face `face` of `names`, after the one of `users` that made it from
-/// them: the curve the face is named after, then those the same feature named it after besides, from
-/// the same profile (a side drawn in collinear lines). Its other names don't say that a curve of the
-/// sketch made it: the cap a push left has those of the face that was pushed, a loft's side has the
-/// curves of its other sections, and an alias is the name of a face joined into this one.
-fn curves_of(names: &Names, face: usize, users: &[&Feature]) -> Option<(u64, Vec<String>)> {
-    let (maker, profile, curve) = side_of(names.faces.get(face)?)?;
-    if !users.iter().any(|f| f.id == maker.0) {
-        return None;
+/// The sketches whose curves the sides of a feature `kind` are named after, by the number of the
+/// profile in such a name ([`Role::Side`]): the sections of a loft, one sketch for any other. The
+/// sketch of a path or a rail isn't among them, though its curves can have the same ids. Empty for a
+/// feature of several sketches that isn't known to name its sides after one of them.
+fn profile_sketches(kind: &FeatureKind) -> Vec<u64> {
+    match kind {
+        // One that closes to a point names its sides after its other section.
+        FeatureKind::Loft { sections, .. } => sections.iter().filter(|s| s.point.is_none()).map(|s| s.sketch.0).collect(),
+        FeatureKind::SurfaceLoft { sections, .. } => sections.iter().map(|s| s.sketch.0).collect(),
+        FeatureKind::SurfaceSweep { sketch, .. } => vec![sketch.0],
+        _ => match kind.constructor_profile_sketch() {
+            Some(sketch) => vec![sketch],
+            None => {
+                let mut all = kind.input_sketches();
+                all.sort_unstable();
+                all.dedup();
+                if all.len() == 1 { all } else { Vec::new() }
+            }
+        },
     }
-    let mut curves = vec![curve];
-    for (by, of, curve) in names.info.get(face).into_iter().flat_map(|info| &info.synonyms).filter_map(|name| side_of(name)) {
-        if (by, of) == (maker, profile) && !curves.contains(&curve) {
+}
+
+/// The curves of sketch `sketch` that made face `face` of `names`, after the feature that made it
+/// from them: one of `profiles`, each with its [`profile_sketches`]. They are the curves that feature
+/// named the face after, one for a plain side, several for one drawn in collinear lines or run between
+/// a loft's sections. Its other names don't say that a curve of the sketch made it: the cap a push
+/// left has those of the face that was pushed, and an alias is the name of a face joined into this one.
+fn curves_of(names: &Names, face: usize, profiles: &BTreeMap<u64, Vec<u64>>, sketch: u64) -> Option<(u64, Vec<String>)> {
+    let name = names.faces.get(face)?;
+    let (maker, ..) = side_of(name)?;
+    let of = profiles.get(&maker.0)?;
+    let mut curves = Vec::new();
+    for (by, profile, curve) in
+        std::iter::once(name).chain(names.info.get(face).into_iter().flat_map(|info| &info.synonyms)).filter_map(|n| side_of(n))
+    {
+        let drawn_in = usize::try_from(profile.unwrap_or(0)).ok().and_then(|k| of.get(k));
+        if by == maker && drawn_in == Some(&sketch) && !curves.contains(&curve) {
             curves.push(curve);
         }
     }
-    Some((maker.0, curves))
+    (!curves.is_empty()).then_some((maker.0, curves))
 }
 
 /// The feature, its profile and the curve of it that made the face named `name`: a piece of such a
