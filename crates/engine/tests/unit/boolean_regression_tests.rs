@@ -8207,6 +8207,43 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
 
+/// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
+/// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
+/// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it
+/// opens with the shape it was saved with, rebuilds to it, and the same Combine builds in a new
+/// design with nothing measured.
+#[test]
+fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The prism's base (a parallelogram, given by two sides) by the 9.187 mm the box reaches up it.
+    let expected = (4.177784_f64 * 1.69846 + 19.558786 * 7.951541) * 9.187;
+    let path = crates.join("src/tests/fixtures/combine-imported-part-0.69.0.sc");
+    let (_, saved) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the bodies 0.69.0 made");
+    let volumes: Vec<f64> = saved.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+    assert!(volumes.iter().any(|v| (v - expected).abs() < 1e-5 * expected), "the saved Combine: {volumes:?}");
+    let mut opened = crate::session();
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.rechecking(), "the saved bodies are compared with a rebuild: {reply}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!opened.rechecking() && !said.contains("differently"), "{said}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let mut new = crate::session();
+    let part = crates.join("../kernel-solidcore/tests/fixtures/edges-off-their-faces.step");
+    new.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    new.execute(
+        "solid.box",
+        &json!({"corner": [-13.952, -6.0, -8.0], "length": 24.129, "width": 33.257, "height": 17.187, "operation": "new", "body_name": "Tool"}),
+    )
+    .unwrap();
+    new.execute("solid.combine", &json!({"target": "Tool", "tools": ["Part"], "operation": "intersect"})).unwrap();
+    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+        let made = volume(s, "Tool");
+        assert!((made - expected).abs() < 1e-5 * expected, "{what}: {made} for {expected}");
+    }
+}
+
 /// #20537: a notch of radius 0.06 in a half torus 500 / 0.5, 1e-5 from the seam on the -Y side.
 /// The kernel's first way builds a body whose trim crosses the seam, which the app's check of a
 /// feature's result refuses. The half torus has pi² · 500 · 0.5² = 1233.700550 mm³. At radius
