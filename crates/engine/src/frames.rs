@@ -272,6 +272,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
         // A Thicken makes its slab in the active component's frame: a varying thickness's places go there.
         "surface.thicken" => &[("thickness", ThickenThickness)],
+        // Each of the two faces is kept on its own body, so it stays on it when a part moves (#37978).
+        "surface.fillet" | "surface.chamfer" => &[("a", Picks), ("b", Picks)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
         // edges go there, and what it runs up to is read from there (`K::UpTo`).
         "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
@@ -356,8 +358,6 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
             | "surface.untrim"
             | "surface.blend"
             | "surface.patch"
-            | "surface.fillet"
-            | "surface.chamfer"
             | "surface.unstitch"
             | "surface.reverse_normal"
             | "solid.pipe"

@@ -173,6 +173,7 @@ pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
 pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
+pub use drawing_dimension::ends_to_measure as drawing_ends_to_measure;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
@@ -371,6 +372,7 @@ pub(crate) mod open_saved_model;
 mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
+pub(crate) mod piece_names;
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;

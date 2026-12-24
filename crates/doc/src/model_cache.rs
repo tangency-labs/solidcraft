@@ -1283,6 +1283,10 @@ impl SavedModel {
             let body = bodies.get(index(r.get("body"), bodies.len())?).cloned().ok_or_else(|| bad("saved model: body"))?;
             let mut b =
                 ModelBody::new(text(r.get("name"))?, body, r.get("feature").and_then(Json::as_u64).ok_or_else(|| bad("saved model: feature"))?);
+            // A state at rest, as `detach_state_for_cache` leaves one: a feature that takes a body from it (a
+            // pattern of a Combine takes the Combine's tools from the state before it) takes a body the model
+            // had. Left as not known, the copies had no history, nor had what they were joined to (#37253).
+            b.made = crate::lineage::Made::Before;
             b.component = r.get("component").and_then(Json::as_u64).ok_or_else(|| bad("saved model: component"))?;
             b.key = unhex(r.get("key").unwrap_or(&Json::Null))?;
             let depth =
@@ -1770,6 +1774,17 @@ impl SavedModel {
         self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
     }
 
+    /// The features this model built when it was saved: neither skipped nor failed.
+    pub fn built_features(&self) -> std::collections::BTreeSet<u64> {
+        let features = self.records.get("features").and_then(Json::as_array);
+        features
+            .into_iter()
+            .flatten()
+            .filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true))
+            .filter_map(|f| f.get("id").and_then(Json::as_u64))
+            .collect()
+    }
+
     /// The model's final state (what a picture of it shows), without checking that it is a
     /// document's evaluation.
     pub fn final_state(&self) -> Result<Arc<ModelState>> {
@@ -1788,6 +1803,16 @@ impl SavedModel {
                 .ok_or_else(|| bad("saved model: state")),
             None => Ok(Arc::new(ModelState::default())),
         }
+    }
+
+    /// The state after each feature, by its place in the timeline: `None` for one the file has no
+    /// state of (left out for room, skipped or failed).
+    pub fn states_after(&self) -> Result<Vec<Option<Arc<ModelState>>>> {
+        let states = self.states()?;
+        let features = self.records.get("features").and_then(Json::as_array).ok_or_else(|| bad("saved model: features"))?;
+        let ran = |f: &Json| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true);
+        let state = |f: &Json| f.get("state").and_then(Json::as_u64).and_then(|i| states.get(usize::try_from(i).ok()?)).cloned();
+        Ok(features.iter().map(|f| state(f).filter(|_| ran(f))).collect())
     }
 
     /// The features of `doc` that this model has built and that fail in `model`, the same design
