@@ -298,8 +298,8 @@ pub struct RunOn {
     /// There too, near the mouth and half-way.
     pub up: [Point3; 2],
     /// The same three on the hole's side of the wall: open wherever the hole comes out of the blend
-    /// along its own axis.
-    pub inside: [Point3; 3],
+    /// along its own axis. `None` on a wall that faces away from the rim's middle: a boss's side.
+    pub inside: Option<[Point3; 3]>,
 }
 
 /// How far from its far face an island's probe lies: a twentieth of the far face's depth
@@ -447,6 +447,7 @@ fn below(
             }
             let aside = ((p - island.at).length() * AROUND_STEP).max(2.0 * zone);
             let within = void.value * (2.0 * aside);
+            let faces_in = (island.at - p).dot(void.value) > 0.0;
             let p = p - void.value * aside;
             let far = (on_other - p).dot(normal) / fall;
             if far <= 8.0 * zone {
@@ -458,7 +459,7 @@ fn below(
             points.push(RunOn {
                 foot,
                 up,
-                inside: [up[0] + within, up[1] + within, foot + within],
+                inside: faces_in.then(|| [up[0] + within, up[1] + within, foot + within]),
             });
         }
     }

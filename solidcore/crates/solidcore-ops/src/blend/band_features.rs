@@ -346,10 +346,12 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
         .iter()
         .flat_map(|i| {
             let pockets = i.pockets.iter().flat_map(|(inner, mouth)| [inner, mouth]);
-            let below = i
-                .below
-                .iter()
-                .flat_map(|run| [&run.foot].into_iter().chain(&run.up).chain(&run.inside));
+            let below = i.below.iter().flat_map(|run| {
+                [&run.foot]
+                    .into_iter()
+                    .chain(&run.up)
+                    .chain(run.inside.iter().flatten())
+            });
             std::iter::once(&i.probe)
                 .chain(&i.around)
                 .chain(pockets)
@@ -372,6 +374,8 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                 pockets.push((inner, mouth));
             }
         }
+        // (the walls of what stands out are a boss's, with the fill beside them)
+        let bare = island.over.is_empty() && island.below.iter().any(|run| run.inside.is_some());
         let mut top: Vec<_> = island
             .over
             .into_iter()
@@ -388,7 +392,8 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                 }
                 _ => standing = false,
             }
-            for (points, clear) in [(&run.up[..], &mut above), (&run.inside[..], &mut runs)] {
+            let inside = run.inside.as_ref().map_or(&[][..], |points| &points[..]);
+            for (points, clear) in [(&run.up[..], &mut above), (inside, &mut runs)] {
                 for &p in points {
                     if read.next().flatten() == Some(PointClass::Outside) {
                         clear.push(p);
@@ -396,7 +401,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                 }
             }
         }
-        if first == Some(PointClass::Outside) {
+        if first == Some(PointClass::Outside) && (standing || bare) {
             top.extend(above);
             // (no tube there: the hole's run ends on the bare face)
             if !standing {
@@ -427,7 +432,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
             });
         }
         for probe in runs {
-            if chamfer && fills && matches!(kind, BandFeatureKind::Hole) {
+            if chamfer && fills && bare && matches!(kind, BandFeatureKind::Hole) {
                 probes.push(Watched {
                     kind,
                     at,
