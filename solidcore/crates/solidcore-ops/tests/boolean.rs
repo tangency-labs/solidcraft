@@ -4650,6 +4650,89 @@ fn two_solids_touching_along_an_edge_survive_a_round_trip_and_booleans() {
     }
 }
 
+/// #38620: a 10 x 4 x 3 block with a V notch whose tip runs along the middle of its bottom face
+/// and ends inside it, at y = 2, so the block touches itself along the tip with its bottom face
+/// on both sides of the line. The notch is `left` and `right` wide on its sides of the tip per
+/// unit of height, so it takes `4.5 (left + right)` per unit of length off the 30 of the
+/// section. Every boolean below gives its closed form, for the block as the cut leaves it and
+/// after a record round trip, which writes the tip as two edges. They were not glued back
+/// into one, so half of the block could not be cut away ("the result of two solids keeps faces
+/// that bound no material"), and shortened to y < 1 it stayed one solid instead of the two the
+/// notch parts it into; taking one of those away then failed or took the other with it.
+#[test]
+fn a_notch_whose_tip_ends_inside_the_bottom_face_cuts_on_as_a_block_touching_itself() {
+    all_fixes();
+    let sized = |corner: [f64; 3], size: [f64; 3]| make_box(corner, size).unwrap();
+    for (left, right) in [(0.4, 0.4), (0.0, 0.4), (0.1, 0.7)] {
+        let (l, r) = (15.0 - 4.5 * left, 15.0 - 4.5 * right);
+        let corners = [
+            [0.0, -1.0, 0.0],
+            [5.0 * right, -1.0, 5.0],
+            [-5.0 * left, -1.0, 5.0],
+        ];
+        let outline = [(0, 1), (1, 2), (2, 0)].map(|(a, b)| Curve::Line {
+            start: corners[a],
+            end: corners[b],
+        });
+        let vee = extrude(
+            &outline,
+            [0.0, 1.0, 0.0],
+            3.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let block = sized([-5.0, 0.0, 0.0], [10.0, 4.0, 3.0]);
+        let notched = boolean(block, vee, BooleanOp::Subtract).unwrap().unwrap();
+        let grade = |what: &str, b: &Body, solids: usize, want: f64| {
+            let what = format!("notch {left}/{right}, {what}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}:\n{}", report.text);
+            assert_eq!(b.solid_count().unwrap(), solids, "{what}");
+            assert!(near(volume(b), want), "{what}: {} vs {want}", volume(b));
+        };
+        grade("as cut", &notched, 1, 60.0 + 2.0 * (l + r));
+        let left_half = || sized([-6.0, -1.0, -1.0], [6.0, 6.0, 6.0]);
+        let right_half = || sized([0.0, -1.0, -1.0], [6.0, 6.0, 6.0]);
+        for operand in [notched.copy().unwrap(), round_tripped(&notched)] {
+            let less = |b: &Body, tool: Body| {
+                boolean(b.copy().unwrap(), tool, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap()
+            };
+            grade(
+                "left half off",
+                &less(&operand, left_half()),
+                1,
+                30.0 + 2.0 * r,
+            );
+            grade(
+                "right half off",
+                &less(&operand, right_half()),
+                1,
+                30.0 + 2.0 * l,
+            );
+            // y < 1 off: the notch still ends inside the bottom face
+            let rest = less(&operand, sized([-6.0, -5.0, -1.0], [12.0, 6.0, 6.0]));
+            grade("front off", &rest, 1, 60.0 + l + r);
+            let rest = round_tripped(&rest);
+            grade("front, left off", &less(&rest, left_half()), 1, 30.0 + r);
+            grade("front, right off", &less(&rest, right_half()), 1, 30.0 + l);
+            // y > 1 off: the notch runs through and parts the block in two along its tip
+            let two = less(&operand, sized([-6.0, 1.0, -1.0], [12.0, 6.0, 6.0]));
+            grade("shortened", &two, 2, l + r);
+            let two = round_tripped(&two);
+            grade("one of two", &less(&two, left_half()), 1, r);
+            grade("other of two", &less(&two, right_half()), 1, l);
+            // a slab under the tip joins them again
+            let slab = sized([-1.0, 0.0, -1.0], [2.0, 1.0, 1.0]);
+            let joined = boolean(two, slab, BooleanOp::Union).unwrap().unwrap();
+            grade("joined", &joined, 1, l + r + 2.0);
+        }
+    }
+}
+
 /// An 80 x 75 x 48 block (x from 0, y from -75, z from 0) less a stadium through it along y:
 /// two half circles of radius 16 centred at x = 21 and 59, joined by flat sides 32 apart, its
 /// bottom side at z = `bottom`. The stadium's flat bottom meets each half circle at a vertex

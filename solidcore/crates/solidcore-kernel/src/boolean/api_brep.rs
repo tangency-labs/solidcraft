@@ -206,33 +206,26 @@ enum MergeMethod {
 }
 
 /// One edge of a boolean operand, as [`glue_self_touching_edges`] compares them: its
-/// vertices (the lower index first), its shell, its faces, whether a face lies on both sides
-/// of it, and its curve's kind (the shell, faces, crack flag and kind only for an edge that
-/// shares its vertices with another).
+/// vertices (the lower index first), its shell, its faces, and its curve's kind (the shell,
+/// faces and kind only for an edge that shares its vertices with another).
 struct TouchingEdge {
     edge: EdgeId,
     start: crate::topology::VertexId,
     ends: (u32, u32),
     shell: Option<crate::topology::ShellId>,
     faces: Vec<crate::topology::FaceId>,
-    /// A face on both sides of the edge (more than two of its edge uses on one face: the
-    /// kernel's crack edge, which its check refuses glued to another edge).
-    crack: bool,
     kind: Option<core::mem::Discriminant<crate::curve::curve::p2::CurveKind>>,
 }
 
 impl TouchingEdge {
     /// Whether `other` may be a second copy of this edge, before its geometry is compared:
-    /// the same vertices and curve kind, both on faces (not wires), and neither a crack edge
-    /// (a face on both sides of it). The faces against those already glued are checked by
+    /// the same vertices and curve kind, both on faces (not wires). The faces against those already glued are checked by
     /// [`copy_pairs`]. The shells may differ: the record round trip leaves a solid touching
     /// itself in two shells joined along the line, and the kernel shares one edge between
     /// shells that touch.
     fn may_copy(&self, other: &Self) -> bool {
         self.shell.is_some()
             && other.shell.is_some()
-            && !self.crack
-            && !other.crack
             && self.ends == other.ends
             && self.kind.is_some()
             && self.kind == other.kind
@@ -242,9 +235,9 @@ impl TouchingEdge {
 /// The edges to glue, `(surviving, to_delete, orientation)`: in each bucket of edges that
 /// share their vertices (indices into `touches`), each edge not yet glued away keeps every
 /// later edge that [`TouchingEdge::may_copy`] it, shares no face with it **or with any copy
-/// already glued into it**, and whose curve `coincide` proves within the tolerance. So no
-/// face ever ends up on both sides of the glued edge (the crack-glued form the kernel's check
-/// refuses), however many copies a bucket holds.
+/// already glued into it**, and whose curve `coincide` proves within the tolerance. So a
+/// face lies on both sides of the glued edge only where it does on one of the copies, however
+/// many copies a bucket holds.
 ///
 /// # Errors
 ///
@@ -453,10 +446,18 @@ fn about_circle(
 /// ([`coincidence_bound`]: a bound over the whole edge, never samples; a pair with no bound,
 /// or a NaN, is not glued), is glued into its first edge (`GlueEdgesGeneral`, no gap, with
 /// region nesting), whether the copies lie in one shell or in two shells that touch along the
-/// line (the round trip leaves a self-touching solid in two). Edges whose faces repeat (a
-/// face on both sides of the line: the kernel's crack edges, which its check refuses glued)
-/// are left alone, and a copy sharing a face with the edge or with a copy already glued into
-/// it is not glued ([`copy_pairs`]). Returns the number of edges glued away.
+/// line (the round trip leaves a self-touching solid in two). A copy sharing a face with the
+/// edge or with a copy already glued into it is not glued ([`copy_pairs`]). Returns the number
+/// of edges glued away.
+///
+/// A copy with one face on both of its sides (a crack edge) is glued like any other (#38620). A
+/// notch whose tip runs along the bottom face of a block and ends inside it leaves the solid
+/// touching itself along the tip, with the bottom face on both sides of the line: the record
+/// writes one copy used twice by the bottom face and one between the notch's walls. Such copies
+/// were left apart, and a cut that took the notch's end off, and with it the only material
+/// joining the two sides, kept them one solid: the walls hung together by one copy and the two
+/// halves of the bottom face by the other. The next cut that took one side away opened the
+/// solid's region to the outside and lost the other side in it.
 ///
 /// The edges are bucketed by their vertex pair; only a bucket of two or more edges has its
 /// pairs compared, so a body without self-touch costs one pass over its edges.
@@ -603,8 +604,8 @@ struct SplitEndJoins {
 /// Two vertices coincide when their distance, every rounding included ([`norm_up`]), is
 /// within the tolerance of each; the glue grows the kept vertex's tolerance to cover the
 /// glued one's (`GlueVertices`), which is no change for the bit-identical copies a round trip
-/// writes. Only vertices that two copies need are glued: two edges on faces, neither a crack
-/// edge, of one curve kind, sharing no face, whose ends coincide pairwise (or are one vertex)
+/// writes. Only vertices that two copies need are glued: two edges on faces,
+/// of one curve kind, sharing no face, whose ends coincide pairwise (or are one vertex)
 /// with at least one pair two vertices, and whose curves [`coincidence_bound`] proves within the
 /// B-rep tolerance, as [`TouchingEdge::may_copy`] and [`copy_pairs`] compare a bucket's edges.
 /// The vertices a glue joins are a class (copies share ends with copies); every two vertices of a
@@ -933,8 +934,7 @@ fn join_root(
     v
 }
 
-/// The shell of an edge's first face use, its faces (each once) and whether it is a crack
-/// edge (a face on both sides of it: more than two of its uses on one face), as
+/// The shell of an edge's first face use and its faces (each once), as
 /// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy.
 fn edge_faces(
     b: &Brep,
@@ -942,7 +942,6 @@ fn edge_faces(
 ) -> Result<(
     Option<crate::topology::ShellId>,
     Vec<crate::topology::FaceId>,
-    bool,
 )> {
     use crate::topology::edgeuse::p1 as eu1;
 
@@ -959,16 +958,13 @@ fn edge_faces(
             shell = eu1::faceuse_shell(b, fu)?;
         }
     }
-    // each face of a manifold edge holds two of its uses (an edge use and its mate)
-    let uses = faces.len();
     faces.sort_unstable();
     faces.dedup();
-    let crack = uses > 2 * faces.len();
-    Ok((shell, faces, crack))
+    Ok((shell, faces))
 }
 
 /// An edge as [`split_end_joins`] compares it with another: its faces and curve kind, `None`
-/// for a wire edge, an edge without a curve, or a crack edge, as [`TouchingEdge::may_copy`]
+/// for a wire edge or an edge without a curve, as [`TouchingEdge::may_copy`]
 /// refuses them.
 fn copy_of(b: &Brep, e: EdgeId) -> Result<Option<TouchingEdge>> {
     let Some(curve) = b.edge(e)?.curve.as_ref() else {
@@ -978,14 +974,13 @@ fn copy_of(b: &Brep, e: EdgeId) -> Result<Option<TouchingEdge>> {
     let Some(start) = crate::topology::edge::start_vertex(b, e)? else {
         return Ok(None);
     };
-    let (shell, faces, crack) = edge_faces(b, e)?;
-    Ok((shell.is_some() && !crack).then_some(TouchingEdge {
+    let (shell, faces) = edge_faces(b, e)?;
+    Ok(shell.is_some().then_some(TouchingEdge {
         edge: e,
         start,
         ends: (0, 0),
         shell,
         faces,
-        crack,
         kind,
     }))
 }
@@ -1025,7 +1020,6 @@ fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId,
             ends,
             shell: None,
             faces: Vec::new(),
-            crack: false,
             kind: None,
         });
     }
@@ -1040,7 +1034,7 @@ fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId,
             continue;
         };
         touch.kind = Some(core::mem::discriminant(curve.kind()));
-        (touch.shell, touch.faces, touch.crack) = edge_faces(b, touch.edge)?;
+        (touch.shell, touch.faces) = edge_faces(b, touch.edge)?;
     }
     // Whether the two edges' curves are proved within `tol` of each other.
     let coincide = |b: &Brep, x: EdgeId, y: EdgeId| -> Result<bool> {
@@ -2970,7 +2964,7 @@ mod tests {
 
     /// A [`TouchingEdge`] for [`copy_pairs`]: edge `e` between vertices 1 and 2 on `faces`
     /// in shell 0, a line.
-    fn touching(e: u32, faces: &[u32], crack: bool) -> TouchingEdge {
+    fn touching(e: u32, faces: &[u32]) -> TouchingEdge {
         use crate::topology::{FaceId, ShellId, VertexId};
         let line = segment([0.0; 3], [1.0, 0.0, 0.0]);
         TouchingEdge {
@@ -2979,7 +2973,6 @@ mod tests {
             ends: (1, 2),
             shell: Some(ShellId::from_index(0)),
             faces: faces.iter().map(|&f| FaceId::from_index(f)).collect(),
-            crack,
             kind: Some(core::mem::discriminant(line.kind())),
         }
     }
@@ -3077,34 +3070,38 @@ mod tests {
     }
 
     /// Three coincident edges in one bucket: the copies are checked against every face
-    /// already glued, not only the first edge's, so no face ends up on both sides of the
-    /// glued edge. Crack edges (a face on both sides) are never glued; true copies on distinct
-    /// faces all glue into the first; unproved geometry glues nothing.
+    /// already glued, not only the first edge's, so no two copies of one face are glued into one
+    /// edge. True copies on distinct faces all glue into the first, one with a face on both of
+    /// its sides too (#38620); unproved geometry glues nothing.
     #[test]
     fn copies_are_checked_against_every_face_already_glued() {
         // two copies on face 5 and a first edge on faces 1, 2: only one copy on face 5 joins
         let t = [
-            touching(0, &[1, 2], false),
-            touching(1, &[5, 6], false),
-            touching(2, &[5, 7], false),
+            touching(0, &[1, 2]),
+            touching(1, &[5, 6]),
+            touching(2, &[5, 7]),
         ];
         assert_eq!(glued(&t, true), vec![(0, 1)]);
         // three copies on distinct faces all glue into the first
         let t = [
-            touching(0, &[1, 2], false),
-            touching(1, &[3, 4], false),
-            touching(2, &[5, 6], false),
+            touching(0, &[1, 2]),
+            touching(1, &[3, 4]),
+            touching(2, &[5, 6]),
         ];
         assert_eq!(glued(&t, true), vec![(0, 1), (0, 2)]);
-        // a crack edge (face 5 on both sides) is not glued, as first or as copy
-        let t = [touching(0, &[5], true), touching(1, &[3, 4], false)];
-        assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
-        let t = [touching(0, &[3, 4], false), touching(1, &[5], true)];
+        // a copy with face 5 on both of its sides glues to one on two others, as first or as
+        // copy: the tip of a notch in the bottom face and the notch's two walls
+        let t = [touching(0, &[5]), touching(1, &[3, 4])];
+        assert_eq!(glued(&t, true), vec![(0, 1)]);
+        let t = [touching(0, &[3, 4]), touching(1, &[5])];
+        assert_eq!(glued(&t, true), vec![(0, 1)]);
+        // but not to a copy that has face 5 as well
+        let t = [touching(0, &[5]), touching(1, &[5, 3])];
         assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
         // a shared face with the first edge, or no coincidence proof: nothing
-        let t = [touching(0, &[1, 2], false), touching(1, &[2, 3], false)];
+        let t = [touching(0, &[1, 2]), touching(1, &[2, 3])];
         assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
-        let t = [touching(0, &[1, 2], false), touching(1, &[3, 4], false)];
+        let t = [touching(0, &[1, 2]), touching(1, &[3, 4])];
         assert_eq!(glued(&t, false), Vec::<(u32, u32)>::new());
     }
 
