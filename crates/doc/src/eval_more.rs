@@ -3534,6 +3534,13 @@ pub(super) fn surface_prism_cut(
                 {
                     return Ok(Vec::new());
                 }
+                // What an overlap at a corner runs on past the panel's outline is metal the outline
+                // doesn't hold: the body's cut keeps what is taken of it as a cut of the sheet's.
+                let material: Vec<Region2> = panels.iter().filter(|(k, ..)| *k == p).map(|(_, _, own)| own.clone()).collect();
+                let outline = Region2 { outer: mapped.outer.clone(), holes: Vec::new() };
+                if crate::sheet_surface_cuts::cuts_overlap(sk, p, &material, &outline, tol).unwrap_or(true) {
+                    return Ok(Vec::new());
+                }
                 if !clear {
                     // Through the panel's outline: the panel less the footprint, by the planar
                     // boolean, keeps the panel's curves and the tool's as drawn, where the body's cut
