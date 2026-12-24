@@ -1,0 +1,1 @@
+blend: a chamfer round the foot of a loft from a circle is as wide as asked whichever of its edges comes first (#39098)

@@ -229,3 +229,28 @@ fn a_chamfer_beside_a_notch_near_the_highest_point_has_its_size() {
     let removed = before - volume(&mut s);
     assert!((removed - 1.159_63).abs() < 0.001, "removed {removed}");
 }
+
+/// #39098: a loft 10 high from a circle of radius 10 to a 10 x 10 square with its middle at (6, 0),
+/// and a chamfer of 1 round its whole foot, picked by one of its four edges. It is 1 wide on both
+/// faces all round, and nothing is said of its width; it was 0.33 wide where the walls lean least.
+///
+/// The triangle it takes has sides 1 and 1 at the angle `w = atan2(10, u)` between the wall and
+/// the flat, `u = 10 - Q . n` for the foot's normal `n` and the square's point `Q` the wall runs to.
+/// Its area `sin(w) / 2` along its centroid's way round, `(1 + cos w) / 3` inside the foot, is 26.44.
+/// The walls bend a little across the foot, which is 1% of it.
+#[test]
+fn a_chamfer_round_a_leaning_lofts_foot_is_as_wide_as_asked() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[1, -5], [11, -5], [11, 5], [1, 5], [1, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "new", "body_name": "P"}));
+    let whole = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges": [[9.21060994002885, 3.894183423086505, 0]], "distance": 1, "tangent_chain": true}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+    let removed = whole - volume(&mut s);
+    assert!((removed - 26.44).abs() < 0.3, "{removed}");
+}
