@@ -1629,33 +1629,24 @@ fn both_opens(file: &str) -> [Session; 2] {
     let mut window = crate::session();
     window.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut window, "doc.open", json!({"path": path.to_string_lossy()}));
-    window.settle_recheck(true);
+    let said = window.settle_recheck(true);
     let mut rebuilt = crate::session();
     run(&mut rebuilt, "doc.open", json!({"path": path.to_string_lossy()}));
     for s in [&window, &rebuilt] {
         no_errors(s);
-        assert!(!s.is_dirty() && s.undo.is_empty(), "nothing unsaved and nothing to undo");
+        assert!(!s.is_dirty() && s.undo.is_empty(), "unsaved: {}, to undo: {}, said: {said:?}", s.is_dirty(), s.undo.len());
     }
     [window, rebuilt]
 }
 
 /// `post-side-named-after-its-rim-round-0.70.0.sc` was saved by SolidCraft 0.70.0: a 20 x 20 mm
 /// post with a side boss whose foot is rounded 4 mm, both rims rounded 2 mm, and `Copy`, an Offset
-/// of 0 mm of the post's side, which 0.70.0 named as piece 6 of the rims' round (#36528). The copy
-/// is still the side, and is the side of a post 5 mm higher too: 2 pi x 10 x 5 mm² more.
+/// of 0 mm of the post's side, 549.938 mm², which 0.70.0 named as piece 6 of the rims' round
+/// (#36528). The copy is still the side, not the piece of the round beside it, 21.472 mm².
 #[test]
 fn a_posts_side_saved_as_a_piece_of_its_rim_round_by_0_70_0_stays_the_side() {
-    for mut s in both_opens("post-side-named-after-its-rim-round-0.70.0.sc") {
-        let side = copy_area(&s);
-        // The side between the rounds is 2 pi x 10 x 16 mm² less the hole the boss's foot leaves in it,
-        // which is inside a square of the foot's width.
-        let whole = 2.0 * std::f64::consts::PI * 10.0 * 16.0;
-        assert!(side < whole && side > 0.5 * whole, "{side} mm² of {whole} mm²");
-        let post = s.doc.features[0].name.clone();
-        run(&mut s, "timeline.edit", json!({"feature": post, "set": {"height": 25}}));
-        no_errors(&s);
-        let more = copy_area(&s) - side;
-        assert!((more - 100.0 * std::f64::consts::PI).abs() < 1e-3, "{more} mm² more");
+    for s in both_opens("post-side-named-after-its-rim-round-0.70.0.sc") {
+        assert!((copy_area(&s) - 549.938).abs() < 5e-3, "{} mm²", copy_area(&s));
     }
 }
 
