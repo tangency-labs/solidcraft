@@ -80,6 +80,27 @@ pub enum ChamferSide {
     Angle(f64),
 }
 
+/// Which of an edge's two faces an unequal chamfer's first size is along: the one whose outward
+/// normal, at the middle of the edge, leans most along a direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FirstFace {
+    /// The direction, in the body's coordinates. `None`: their +Z, and where the two faces lean
+    /// alike but for rounding, rounding says which. One that is given was carried there from
+    /// another frame, so leans that differ by rounding alone count as alike, and on a body sewn
+    /// from two surfaces the one sewn first takes the size (the one the rest of the seam has, on a
+    /// seam across several faces), however the two were drawn.
+    pub along: Option<Vec3>,
+    /// The other face instead, also where the two lean alike.
+    pub flip: bool,
+}
+
+impl From<bool> for FirstFace {
+    /// The face that looks most along the body's +Z, the other with `flip`.
+    fn from(flip: bool) -> Self {
+        FirstFace { along: None, flip }
+    }
+}
+
 /// The chamfer of a thread's end, as the thread knows it: the cone through the circle
 /// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
 /// circle `depth` down the crest's wall. Millimetres.
@@ -626,7 +647,7 @@ pub trait Modelling: Backend {
         edges: &[Vec3],
         d1: f64,
         side: ChamferSide,
-        flip: bool,
+        first: impl Into<FirstFace>,
     ) -> Result<Self::Form, Self::Error>;
     /// The body hollowed to `thickness`, open at the faces nearest `open`.
     fn shell(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<Self::Form, Self::Error>;
