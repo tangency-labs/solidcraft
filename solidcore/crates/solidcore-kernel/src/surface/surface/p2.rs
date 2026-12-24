@@ -4989,6 +4989,51 @@ impl Surface {
         context: Option<SurfaceIntersectContext<'_, O>>,
         out: &mut SurfaceIntersection,
     ) -> Result<()> {
+        self.global_surface_intersect_as_solved(
+            k,
+            uv_domain,
+            other,
+            other_uv_domain,
+            use_surface_edges,
+            approx_tol_3d,
+            ang_tol_rad,
+            context,
+            out,
+        )?;
+        // (not upstream, #37415) a flat face along a swept wall read back from a record: the
+        // lines at the profile's crossings, where the solve left one out
+        let (pair, flat_domain) = match (self.kind(), other.kind()) {
+            (SurfaceKind::BSpline(_), SurfaceKind::Plane(_)) => ((self, other), other_uv_domain),
+            (SurfaceKind::Plane(_), SurfaceKind::BSpline(_)) => ((other, self), uv_domain),
+            _ => return Ok(()),
+        };
+        if let Some(lines) = crate::surface::surf_of_extrusion::p2::missed_wall_lines(
+            k,
+            pair,
+            flat_domain,
+            approx_tol_3d,
+            out,
+        )? {
+            // (no UV curves, so both orders are the same)
+            *out = SurfaceIntersection::from(lines);
+        }
+        Ok(())
+    }
+
+    /// [`Surface::global_surface_intersect_into`], as the kinds' own intersections give it.
+    #[allow(clippy::too_many_arguments)]
+    fn global_surface_intersect_as_solved<O: SolutionObject + Copy + PartialEq>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        other: &Self,
+        other_uv_domain: &Extent2d,
+        use_surface_edges: [bool; 2],
+        approx_tol_3d: Option<f64>,
+        ang_tol_rad: Option<f64>,
+        context: Option<SurfaceIntersectContext<'_, O>>,
+        out: &mut SurfaceIntersection,
+    ) -> Result<()> {
         // A two-row spline loft can have a plane section at a single parameter.
         // Test the control net in either order. If constructing the section fails,
         // the general intersector still needs to classify the surface pair.

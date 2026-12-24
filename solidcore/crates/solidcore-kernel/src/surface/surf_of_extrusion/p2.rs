@@ -2067,6 +2067,120 @@ pub(crate) fn tangent_ruling(
     Ok(Some(out))
 }
 
+/// The intersection of `wall`, a B-spline surface that is an extrusion, with `flat`, a plane
+/// along its sweep, where `found`, the general intersection of the two, misses a line at which the
+/// wall's profile goes through the plane (not upstream, #37415). A body read back from its record
+/// holds its swept walls this way. `None` where nothing is missing, for any other pair, and where
+/// the operation takes no such crossings ([`crate::kernel::AddedCrossings::further`]).
+///
+/// The general intersection takes one answer where the profile starts flush with the plane and
+/// goes through it further on in the same span: a dip or rise of hundredths of a millimetre was
+/// lost, and the wall never split.
+///
+/// # Errors
+///
+/// That of a cancelled operation; any other failure is `None`.
+pub(crate) fn missed_wall_lines(
+    k: &Kernel,
+    (wall, flat): (&Surface, &Surface),
+    flat_domain: &Extent2d,
+    approx_tol_3d: Option<f64>,
+    found: &SurfaceIntersection,
+) -> Result<Option<ExtrusionIntersection>> {
+    match wall_lines(k, wall, flat, flat_domain, approx_tol_3d, found) {
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        Ok(lines) => Ok(lines),
+    }
+}
+
+/// The body of [`missed_wall_lines`], with every failure.
+fn wall_lines(
+    k: &Kernel,
+    wall: &Surface,
+    flat: &Surface,
+    flat_domain: &Extent2d,
+    approx_tol_3d: Option<f64>,
+    found: &SurfaceIntersection,
+) -> Result<Option<ExtrusionIntersection>> {
+    let readings = k.contact_readings();
+    let (true, SurfaceKind::BSpline(net), SurfaceKind::Plane(plane)) =
+        (readings.adds_further(), wall.kind(), flat.kind())
+    else {
+        return Ok(None);
+    };
+    let Some(swept) = SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, net, 1.0)? else {
+        return Ok(None);
+    };
+    let normal = plane.position().z_axis();
+    if !swept
+        .extrusion_vec
+        .is_perpendicular_to(normal, EFF_ZERO_SQRT)
+    {
+        return Ok(None);
+    }
+    let domain = swept.base.natural_uv_domain();
+    let this = Surface::from(swept.clone());
+    let owner = PlaneOwner::of(flat)?;
+    let lines = swept.intersect_with_plane_on(
+        k,
+        &this,
+        &domain,
+        plane,
+        owner,
+        flat_domain,
+        approx_tol_3d,
+    )?;
+    if lines.needs_more_intersections {
+        return Ok(None);
+    }
+    let near = 10.0 * approx_tol_3d.map_or(EFF_ZERO_SQRT, |t| approx_tol3d(k, t));
+    let along = swept.extrusion_vec.unitize()?;
+    // the points of a curve that say whether it is a line along the sweep, and where
+    let points = |curve: &Curve| -> Result<[Point3; 3]> {
+        let ivl = curve.natural_interval();
+        Ok([
+            curve.evaluate_point(k, ivl.min())?,
+            curve.evaluate_point(k, ivl.mid())?,
+            curve.evaluate_point(k, ivl.max())?,
+        ])
+    };
+    let known = found
+        .curves_3d
+        .iter()
+        .map(points)
+        .collect::<Result<Vec<_>>>()?;
+    let mut missed = false;
+    for (line, kind) in lines.curves_3d.iter().zip(&lines.curve_types) {
+        if *kind != TsectCurveType::Crossing {
+            continue;
+        }
+        let [_, at, _] = points(line)?;
+        let beside = |p: &Point3| {
+            let off = *p - at;
+            (off - along * off.dot(along)).length() <= near
+        };
+        missed |= !known.iter().any(|curve| curve.iter().all(beside));
+    }
+    if !missed {
+        return Ok(None);
+    }
+    readings.crossings().note_further();
+    let gen = swept.gen_or_null(OP_PLANE)?;
+    if let CurveKind::BSpline(b) = gen.kind() {
+        if let Some(nurb) = b.gw_nurb() {
+            // (every dip of the profile, for the body made to be held against)
+            let at = (plane.position().origin(), normal);
+            let natural = gen.natural_interval();
+            let tol = 0.1 * near;
+            let (_, dips) =
+                crossings_left_out(k, gen, nurb, &natural, at, tol, |_| false, |_| false)?;
+            readings.crossings().note_dips(&dips);
+        }
+    }
+    Ok(Some(lines))
+}
+
 /// The `SmCurveOrientType` of a stored code.
 fn orientation_from_code(code: u64) -> Result<CurveOrientType> {
     Ok(match code {
