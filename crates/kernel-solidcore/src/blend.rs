@@ -1343,7 +1343,7 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
         };
-        chamfer_sides_carrying_face(body, edges, d1 * scale, side, first)
+        chamfer_sides_in_full(body, edges, d1 * scale, side, first)
     };
     let out = match side {
         ChamferSide::Distance(_) => largest_that_fits(1.0, None, build),
@@ -1361,7 +1361,7 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
 pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f64, first: impl Into<FirstFace>) -> bool {
     use solidcore_ops::session::{chamfers_held_stationwise, trying_sizes};
     let first = first.into();
-    let builds = |d: f64| chamfer_sides_carrying_face(body, edges, d, ChamferSide::Angle(angle), first).is_ok();
+    let builds = |d: f64| chamfer_sides_in_full(body, edges, d, ChamferSide::Angle(angle), first).is_ok();
     let held = chamfers_held_stationwise();
     if !trying_sizes(|| builds(distance)) {
         return false;
@@ -1945,12 +1945,35 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
 /// ([`first_face_normal`]), and the angle is from that face: the body with the face carried on
 /// is another body, whose edge may list its two faces the other way round, so there the chamfer
 /// is asked along that face's normal, which only that face leans along.
+///
+/// By an angle the size is sampled first: a little past the largest that fits, the proof of one
+/// held station by station ran for a minute before it failed (28 s a try, two tries), and
+/// sampling refuses it as too large in 0.2 s. That refusal is the answer. One the sampling
+/// builds, or refuses otherwise, is built and proved.
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
+    use solidcore_ops::session::{chamfers_held_stationwise, tries_sizes, trying_sizes};
+    let first = first.into();
+    if matches!(side, ChamferSide::Angle(_)) && !tries_sizes() {
+        let held = chamfers_held_stationwise();
+        let tried = trying_sizes(|| chamfer_sides_in_full(body, edges, d1, side, first));
+        // any other chamfer is built in full either way
+        if chamfers_held_stationwise() == held || matches!(tried, Err(KernelError::TooLarge(_))) {
+            return tried;
+        }
+        if crate::watch::cancelled() {
+            return Err(crate::watch::cancelled_error("chamfer"));
+        }
+    }
+    chamfer_sides_in_full(body, edges, d1, side, first)
+}
+
+/// [`chamfer_sides_carrying_face`] without the sampling first.
+fn chamfer_sides_in_full(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: FirstFace) -> Result<Body> {
     let mut op = attempts::begin("app.chamfer_sides");
     op.note("picks", &edges.len());
     op.note("d1", &d1);
     op.note("side", &format_args!("{side:?}"));
-    let out = chamfer_sides_carrying_face_tried(body, edges, d1, side, first.into());
+    let out = chamfer_sides_carrying_face_tried(body, edges, d1, side, first);
     op.end(&out);
     out
 }
@@ -4792,6 +4815,45 @@ mod tests {
         assert_eq!(run(0.3, 0.0), (None, false, vec![285.0, 270.0, 240.0, 150.0]));
         assert_eq!(run(0.003, 0.0), (None, false, vec![]));
         assert_eq!(run(0.0, 0.0), (None, true, vec![]), "none builds even sampled: the smallest tried is given");
+    }
+
+    /// A rounded rectangle's prism (19.01 x 12.47, corners 0.5) leaning 2 degrees, cut square at
+    /// the heights 0 and 10; the edge of its long wall at the top chamfered by a distance and 30
+    /// degrees from the top. 0.8 is a little past the largest that fits: the proof of it ran 28 s
+    /// on two cores before it failed, twice. It is refused by the sampling alone, for no more than
+    /// the work the sampling takes; 0.7, which fits, is proved.
+    #[test]
+    fn a_distance_angle_chamfer_a_little_too_large_is_refused_without_the_proof() {
+        use solidcore_ops::{fuel, session::trying_sizes};
+        let (x, y, r) = (9.505645770165177, 6.233228692674415, 0.5);
+        let corner = |cx: f64, cy: f64, start: f64| Seg2::Arc { center: Vec2::new(cx, cy), radius: r, start, sweep: PI / 2.0 };
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let outer = Loop2 {
+            segs: vec![
+                line([x, r - y], [x, y - r]),
+                corner(x - r, y - r, 0.0),
+                line([x - r, y], [r - x, y]),
+                corner(r - x, y - r, PI / 2.0),
+                line([-x, y - r], [-x, r - y]),
+                corner(r - x, r - y, PI),
+                line([r - x, -y], [x - r, -y]),
+                corner(x - r, r - y, 1.5 * PI),
+            ],
+        };
+        let (sin, cos) = (0.03489949670250097, 0.9993908270190958);
+        let plane = Plane { origin: Vec3::new(-40.0 * sin, 0.0, -40.0 * cos), x: Vec3::new(cos, 0.0, -sin), y: Vec3::Y };
+        let prism = crate::build::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, 120.0).unwrap().pop().unwrap();
+        let slab = crate::box_solid(Vec3::new(-60.0, -60.0, 0.0), Vec3::new(60.0, 60.0, 10.0)).unwrap();
+        let post = crate::boolean(&prism, &slab, crate::BoolOp::Intersect).unwrap().unwrap();
+        let edge = [Vec3::new(10.0 * sin / cos, y, 10.0)];
+        let chamfer = |d: f64| chamfer_sides_carrying_face(&post, &edge, d, ChamferSide::Angle(PI / 6.0), true);
+        let (sampled, sampling) = fuel::counting(|| trying_sizes(|| chamfer(0.8)));
+        let (refused, work) = fuel::counting(|| chamfer(0.8));
+        assert!(matches!(sampled, Err(KernelError::TooLarge(_))), "{:?}", sampled.map(|_| ()));
+        assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{:?}", refused.map(|_| ()));
+        assert!(work <= sampling + sampling / 10, "{work} against the sampling's {sampling}");
+        let built = chamfer(0.7).unwrap();
+        assert!(crate::measure(&built).unwrap().volume < crate::measure(&post).unwrap().volume);
     }
 
     #[test]
