@@ -3977,6 +3977,32 @@ fn a_mirror_onto_a_rounded_corner_saved_by_0_69_0_says_so_when_built_again() {
     assert!(why.contains("Fillet2 has no edge at (12.000, -4.000, 10.000) to round"), "{why}");
 }
 
+/// #37045: `mirrored-round-on-a-shorter-edge-0.69.0.sc`, saved by the 0.69.0 release, is the stepped
+/// box of `a_blend_mirrored_to_a_shorter_edge_takes_that_edge` (7400 mm³) with its round of 1
+/// mirrored to the edge 4 high. The copy's point is 1 past that edge's end, as near to the two level
+/// edges that end there, and 0.69.0 rounded the level one along x, 5 long, up to the step's wall. A
+/// round takes 1 - π / 4 off the section, so that release's part has lost 10 + 5 of it. The upright
+/// edge makes it 10 + 4. The design opens as saved, says that Block came out differently, and Undo
+/// shows the round on the upright edge.
+#[test]
+fn a_round_mirrored_to_a_shorter_edge_saved_by_0_69_0_says_it_came_out_differently() {
+    let section = 1.0 - PI / 4.0;
+    let (saved, rebuilt) = (7400.0 - 15.0 * section, 7400.0 - 14.0 * section);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-round-on-a-shorter-edge-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let v = volume(&mut s);
+    assert!((v - saved).abs() < 1e-6, "shown as saved: {v} against {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    let v = volume(&mut s);
+    assert!((v - saved).abs() < 1e-6, "kept as saved: {v} against {saved}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let v = volume(&mut s);
+    assert!((v - rebuilt).abs() < 1e-6, "rebuilt: {v} against {rebuilt}");
+}
+
 /// Feature patterns and mirrors reference features by id (#1134): a rename leaves the
 /// references alone, and they keep pointing at the same feature (#401).
 #[test]
