@@ -256,8 +256,10 @@ fn seam_projection_offset(axis: box3::Box3, centre: Point3, point: Point3, error
 
 /// `sdTolFactor` of `CanCombineVertexDefinitions`: the distance allowed between two
 /// combinable vertex definitions, in units of their summed tolerances. Upstream's, kept
-/// for definitions an inexact solve placed (`exactly_placed`).
-const VD_TOL_FACTOR: f64 = 5.0;
+/// for definitions an inexact solve placed (`exactly_placed`). The curve classification reads
+/// it too, to tell whether a short run's vertex would be combined with the points beside it
+/// (`CurveClassification::run_vertex_is_crowded`).
+pub(crate) const VD_TOL_FACTOR: f64 = 5.0;
 
 /// Not upstream: the distance allowed between two combinable definitions (vertex or edge)
 /// that are both exactly placed (`exactly_placed`), in units of their summed tolerances.
@@ -1064,7 +1066,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// B-rep at that position too, when that B-rep is on no seam of its own there
     /// (`VertexDefinition::kept_on_seam_in`, `PointClassification::set_src_on_seam`). The
     /// merge there would put the vertex between the position and the split point, beside
-    /// the seam, and the two B-reps' vertices become one vertex of the result. A definition
+    /// the seam, and the two B-reps' vertices become one vertex of the result. Where the
+    /// split point is the position but for rounding, the vertex stays on the edge. A definition
     /// that was not resolved, or with a seam on both sides, is imprinted as upstream.
     ///
     /// # Errors
