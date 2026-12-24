@@ -358,11 +358,11 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigat
     // This tile's boxes replace what it drew before; the other tiles keep theirs.
     let tile = painter.clip_rect();
     DRAWN.with(|d| d.borrow_mut().retain(|(other, ..)| !other.intersects(tile)));
+    let hidden = hidden_ends(app, painter.ctx(), proj, &placed(app), navigating);
     // The one the GD&T tool edits gives way to the tool's own preview.
     let editing = crate::model_gdt::editing(app);
     let scale = view_pixels_per_mm(app, proj);
     let grow = scale / BASE_PIXELS_PER_MM;
-    let hidden = hidden_ends(app, painter.ctx(), proj, &placed(app), navigating);
     for p in placed(app).iter().filter(|p| shown_kind(app, p) && Some(p.id) != editing) {
         let fade = edge_on_fade(proj, &p.plane);
         if fade <= 0.0 {
