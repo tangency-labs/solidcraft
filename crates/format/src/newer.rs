@@ -584,6 +584,29 @@ struct Restore {
     lists: Lists,
 }
 
+/// Whether all `kept` holds, a section of the file, can go into `written`, the one this build
+/// writes, without changing anything there: what both have is the same, or a default in the file.
+/// Two records of different kinds differ in what they both say, so they are never mixed.
+fn goes_with(kept: &Value, written: &Value) -> bool {
+    match (kept, written) {
+        (Value::Object(kept), Value::Object(written)) => kept.iter().all(|(key, v)| written.get(key).is_none_or(|w| goes_with(v, w))),
+        _ => kept == written || looks_default(kept),
+    }
+}
+
+/// Put what `kept` has and `written` hasn't into `written`, at any depth.
+fn put_beside(kept: &Value, written: &mut Value) {
+    let (Value::Object(kept), Value::Object(written)) = (kept, written) else { return };
+    for (key, v) in kept {
+        match written.get_mut(key) {
+            Some(w) => put_beside(v, w),
+            None => {
+                written.insert(key.clone(), v.clone());
+            }
+        }
+    }
+}
+
 /// Put the kept fields back. An element that is gone was deleted here, its fields with it. One
 /// whose place can't be told any more, and a field whose record is gone, are named by `put`.
 fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
@@ -599,6 +622,15 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
                 match (sub, object.get_mut(key)) {
                     (Kept::Field(v), None) => {
                         object.insert(key.clone(), v.clone());
+                    }
+                    // Left out when the file was read, and written here since: the two go together,
+                    // or the file's is named.
+                    (Kept::Field(v @ (Value::Object(_) | Value::Array(_))), Some(written)) => {
+                        if goes_with(v, written) {
+                            put_beside(v, written);
+                        } else {
+                            put.named.add(format_args!("field `{inner}`"));
+                        }
                     }
                     (Kept::Field(_), Some(_)) => {}
                     (sub, Some(inner_value)) => apply(sub, inner_value, &inner, put),
