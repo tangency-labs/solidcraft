@@ -2544,6 +2544,8 @@ pub enum CombPick {
 pub struct InspectState {
     // Retaining the snapshot makes document mutation change its copy-on-write identity.
     source: Arc<Document>,
+    // The moves on show when the attached cuts were placed: they change without the document.
+    moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub colored_components: Option<()>,
     pub surface_types: bool,
     pub section: SectionState,
@@ -2559,6 +2561,7 @@ impl Session {
     pub fn inspect(&self) -> InspectState {
         InspectState {
             source: self.doc.clone(),
+            moves: self.pending_moves.clone(),
             colored_components: self.colored_components,
             surface_types: self.surface_types,
             section: self.section_state(),
@@ -2580,7 +2583,7 @@ impl Session {
         let SectionState { planes, hidden, hatch, folder, slices, sources } = state.section;
         self.section_sources = sources;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) = (planes, hidden, hatch, folder, slices);
-        if !current {
+        if !current || state.moves != self.pending_moves {
             self.sync_section_sources();
         }
         self.analysis = state.analysis;
@@ -6429,9 +6432,6 @@ impl Session {
         } else {
             None
         };
-        if r.is_ok() && self.pending_moves != before.pending_moves && Arc::ptr_eq(&self.doc, &before.doc) {
-            self.refresh_section_attachments();
-        }
         let changed = !Arc::ptr_eq(&self.doc, &before.doc);
         // Hiding or showing (`browser.visibility`) leaves the document alone, so it needs its own
         // test: it is saved with the design and has an undo step of its own.
@@ -6440,6 +6440,11 @@ impl Session {
         let sectioned = self.section_state() != section_before;
         if sectioned {
             before.section = Some(section_before);
+        }
+        // Only what is shown moved (an exploded view, a move not captured yet): the attached cuts
+        // on show follow their supports. That changes neither the design nor its undo steps.
+        if r.is_ok() && !changed && self.pending_moves != before.pending_moves {
+            self.sync_section_sources();
         }
         let result = match r {
             Ok((v, live_edit)) => {

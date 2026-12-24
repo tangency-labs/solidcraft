@@ -10844,6 +10844,7 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
     }
     if let Some(&(saved, id)) = app.session.section_sources.get(&plane.id)
         && let Some(p) = app.session.saved_section_plane(saved, id)
+        && let Some(p) = app.session.shown_section_planes(vec![p.clone()]).first()
     {
         section::follow::restore(d, saved, p);
     } else {
@@ -11119,7 +11120,8 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
         }
         return;
     }
-    let Some(saved) = app.session.doc.saved_sections.iter().find(|x| x.name == name).cloned() else { return };
+    let Some(mut saved) = app.session.doc.saved_sections.iter().find(|x| x.name == name).cloned() else { return };
+    saved.planes = app.session.shown_section_planes(saved.planes);
     let Some(p) = saved.planes.iter().find(|p| !p.hidden).or(saved.planes.first()) else { return };
     app.start_section_edit();
     let Some(mut d) = app.dialog.take() else { return };

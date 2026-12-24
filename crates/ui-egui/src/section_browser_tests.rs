@@ -1905,6 +1905,33 @@ fn section_reattach_previews_local_settings_cancels_and_can_keep_world_position(
     assert!(h.app.session.doc.saved_sections[0].planes[0].attachment.is_none());
 }
 
+/// An exploded view shows the part, and the cut that follows it, elsewhere. Edit works on the cut
+/// as shown, on show already or not, and the design keeps it where it places the part.
+#[test]
+fn section_edited_in_an_exploded_view_is_kept_where_the_design_places_it() {
+    let mut h = harness();
+    let part = h.app.run("component.create", json!({"name":"Housing","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","name":"Bore","offset":10})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"Bore","follow":true,"save":"Inside"})).unwrap();
+    h.app.run("explode.create", json!({"name":"Apart","moves":[{"occurrence":part["occurrence"],"translate":[0,0,50]}]})).unwrap();
+    h.app.run("explode.show", json!({"view":"Apart"})).unwrap();
+    for (on_show, distance) in [(true, 2.), (false, 3.)] {
+        if !on_show {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Inside");
+        h.frames(3);
+        set_offset(&mut h, &format!("{distance} mm"));
+        ok(&mut h);
+        assert!((only_cut(&h).0.z - (60. - distance)).abs() < 1e-8, "{:?}", only_cut(&h));
+        let kept = &h.app.session.doc.saved_sections[0].planes[0];
+        assert!((kept.origin.z - (10. - distance)).abs() < 1e-8, "{:?}", kept.origin);
+        assert!(!kept.attachment.as_ref().unwrap().stale);
+    }
+}
+
 #[test]
 fn section_follow_binds_a_multi_reference_cut_to_the_picked_occurrence() {
     use crate::dialogs;

@@ -5574,6 +5574,112 @@ fn attached_section_tracks_only_the_selected_occurrence_and_hidden_slot() {
     assert!(s.doc.saved_sections[0].planes[0].resolved_cut().is_none());
 }
 
+/// A housing, a cut kept as "Inside" on its plane at z 10, and the exploded view "Apart" that
+/// shows the housing 50 mm higher. Returns the housing's occurrence.
+fn followed_housing() -> (Session, u64) {
+    let mut s = Session::default();
+    let housing = run(&mut s, "component.create", json!({"name":"Housing","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Block"}));
+    run(&mut s, "construct.plane.offset", json!({"name":"Bore","base":"XY","offset":"10 mm"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.create", json!({"name":"Cover","grounded":false}));
+    run(&mut s, "solid.box", json!({"corner":[30,0,0],"length":20,"width":20,"height":20,"body_name":"Lid"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "inspect.section", json!({"plane":"Bore","follow":true,"save":"Inside"}));
+    run(&mut s, "explode.create", json!({"name":"Apart","moves":[{"occurrence":housing,"translate":[0,0,50]}]}));
+    (s, housing)
+}
+
+/// Checks the height the design keeps the first saved section at, and the height the cut is shown at.
+#[track_caller]
+fn assert_section_heights(s: &Session, kept: f64, shown: f64) {
+    let at = (s.doc.saved_sections[0].planes[0].origin.z, s.section[0].origin.z);
+    assert!((at.0 - kept).abs() < 1e-9 && (at.1 - shown).abs() < 1e-9, "kept and shown at {at:?}, not {:?}", (kept, shown));
+}
+
+/// An exploded view only shows parts elsewhere. The cut on show goes with the part it follows;
+/// the saved section stays where the assembled design has it, so the design stays saved and a
+/// file written meanwhile holds the assembled place.
+#[test]
+fn an_exploded_view_moves_the_cut_on_show_and_not_the_saved_section() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-exploded-section-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (assembled, exploded) = (dir.join("assembled.sc"), dir.join("exploded.sc"));
+    let (mut s, _) = followed_housing();
+    run(&mut s, "file.save_as", json!({"path": assembled.to_string_lossy()}));
+    assert_eq!(run(&mut s, "doc.info", json!({}))["unsaved"], false);
+    let (design, saved, steps) = (s.doc.clone(), s.doc.saved_sections.clone(), s.undo.len());
+    let assembled_view = s.inspect();
+
+    run(&mut s, "explode.show", json!({"view":"Apart"}));
+    assert_section_heights(&s, 10., 60.);
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design), "showing the view leaves the design alone");
+    assert_eq!(run(&mut s, "doc.info", json!({}))["unsaved"], false);
+    assert_eq!(s.undo.len(), steps);
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Inside");
+    // Another view of the design, last shown assembled, takes its cut along as well.
+    s.set_inspect(assembled_view);
+    assert_section_heights(&s, 10., 60.);
+    // A saved section brought on show meanwhile cuts the part where it is shown.
+    run(&mut s, "inspect.section", json!({"clear":true}));
+    run(&mut s, "inspect.section.show", json!({"section":"Inside"}));
+    assert_section_heights(&s, 10., 60.);
+
+    run(&mut s, "file.save_as", json!({"path": exploded.to_string_lossy()}));
+    // The file itself: opening it in a session would place the section again.
+    let file = solidcraft_io::read_design(&std::fs::read(&exploded).unwrap()).unwrap();
+    assert_eq!(file.saved_sections, saved);
+    let mut reopened = Session::new(file);
+    run(&mut reopened, "inspect.section.show", json!({"section":"Inside"}));
+    assert_section_heights(&reopened, 10., 10.);
+
+    run(&mut s, "explode.show", json!({}));
+    assert_section_heights(&s, 10., 10.);
+    assert_eq!(s.doc.saved_sections, saved);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A section kept while an exploded view is shown is placed on the part as shown, and the design
+/// keeps it by its own placements.
+#[test]
+fn a_section_saved_in_an_exploded_view_is_kept_where_the_design_places_it() {
+    let (mut s, _) = followed_housing();
+    run(&mut s, "explode.show", json!({"view":"Apart"}));
+    run(&mut s, "inspect.section", json!({"plane":"Bore","follow":true,"offset":"2 mm","save":"Inside"}));
+    assert_section_heights(&s, 8., 58.);
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Inside");
+    run(&mut s, "inspect.section.save", json!({"name":"Copy"}));
+    let [inside, copy] = &s.doc.saved_sections[..] else { panic!("{:?}", s.doc.saved_sections) };
+    assert_eq!(inside.planes, copy.planes);
+    run(&mut s, "explode.show", json!({}));
+    assert_section_heights(&s, 8., 8.);
+}
+
+/// A move not captured yet is shown only, as an exploded view is. Captured, or made in the design
+/// at once, it takes the saved section with it.
+#[test]
+fn a_saved_section_follows_a_move_once_the_design_has_it() {
+    let (mut s, housing) = followed_housing();
+    let steps = s.undo.len();
+    let lift = |s: &mut Session, by: f64, capture: bool| {
+        run(s, "occurrence.move", json!({"occurrence":housing,"translate":[0,0,by],"capture":capture}));
+    };
+    lift(&mut s, 7., false);
+    assert_section_heights(&s, 10., 17.);
+    assert_eq!(s.undo.len(), steps, "the cut that follows is no undo step of its own");
+    run(&mut s, "component.revert_position", json!({}));
+    assert_section_heights(&s, 10., 10.);
+    lift(&mut s, 7., false);
+    run(&mut s, "component.capture_position", json!({}));
+    assert_section_heights(&s, 17., 17.);
+    lift(&mut s, 5., true);
+    assert_section_heights(&s, 22., 22.);
+    run(&mut s, "edit.undo", json!({}));
+    assert_section_heights(&s, 17., 17.);
+    run(&mut s, "explode.show", json!({"view":"Apart"}));
+    assert_section_heights(&s, 17., 67.);
+}
+
 #[test]
 fn attached_section_resolves_named_faces_bore_axes_and_edges_without_nearest_fallback() {
     use solidcraft_doc::naming;

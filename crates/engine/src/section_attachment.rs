@@ -4,7 +4,7 @@ use crate::Session;
 use crate::schema::section::SectionReference;
 use cad_values::Plane;
 use solidcraft_doc::saved_sections::{SavedSectionPlane, SectionGeometry as Geometry, SectionSupport};
-use solidcraft_doc::{Mat, ModelBody, construct, expr::Kind, joints, map_plane, naming};
+use solidcraft_doc::{Document, Mat, ModelBody, construct, expr::Kind, joints, map_plane, naming};
 use solidcraft_geom::prelude::*;
 
 fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
@@ -83,12 +83,13 @@ impl Session {
                 SectionSupport { feature: b.feature, component, path, output: Some(own), geometry, label: body.clone() }
             }
         };
-        let frame = self.section_support_frame(&support)?;
+        let frame = self.section_support_frame(&self.placed_document(), &support)?;
         Some((support, frame))
     }
 
-    fn section_support_frame(&self, support: &SectionSupport) -> Option<Mat> {
-        let doc = self.placed_document();
+    /// The support's frame with the parts placed as `doc` has them: the design itself, or the
+    /// design as it is shown ([`Session::placed_document`]).
+    fn section_support_frame(&self, doc: &Document, support: &SectionSupport) -> Option<Mat> {
         let placement = doc.path_transform(support.component, &support.path)?;
         let st = self.model.state();
         let base = match &support.geometry {
@@ -133,10 +134,10 @@ impl Session {
         label
     }
 
-    fn update_section_plane(&self, plane: &mut SavedSectionPlane) -> Option<()> {
+    fn update_section_plane(&self, doc: &Document, plane: &mut SavedSectionPlane) -> Option<()> {
         let a = plane.attachment.as_mut()?;
         a.stale = true;
-        let frame = self.section_support_frame(&a.support)?;
+        let frame = self.section_support_frame(doc, &a.support)?;
         let (base, _) = a.placed(&frame)?;
         let depth = self.doc.eval(&a.offset, Kind::Length).ok()?;
         let cut = base.offset(-depth);
@@ -150,12 +151,43 @@ impl Session {
         Some(())
     }
 
+    /// Whether parts can be shown elsewhere than the design places them: a move not captured
+    /// yet, an exploded view or a previewed motion.
+    fn shows_moved_parts(&self) -> bool {
+        !self.pending_moves.is_empty() || self.pending_poses.is_some()
+    }
+
+    /// Saved planes where the view shows them. The design keeps an attached plane by its own
+    /// placements; the view carries it with a support shown elsewhere, whose frame is then
+    /// `last_support`.
+    pub fn shown_section_planes(&self, mut planes: Vec<SavedSectionPlane>) -> Vec<SavedSectionPlane> {
+        if self.shows_moved_parts() && planes.iter().any(|p| p.attachment.is_some()) {
+            let shown = self.placed_document();
+            for p in &mut planes {
+                self.update_section_plane(&shown, p);
+            }
+        }
+        planes
+    }
+
+    /// The other way round: planes placed where the view shows them, as the design keeps them.
+    pub(crate) fn kept_section_planes(&self, mut planes: Vec<SavedSectionPlane>) -> Vec<SavedSectionPlane> {
+        if self.shows_moved_parts() {
+            for p in &mut planes {
+                self.update_section_plane(&self.doc, p);
+            }
+        }
+        planes
+    }
+
+    /// Saved planes follow the design's own placements, never what only the view shows: showing
+    /// an exploded view must not change the design. The cuts on show follow the view.
     pub(crate) fn refresh_section_attachments(&mut self) {
         let mut changes = Vec::new();
         for (i, saved) in self.doc.saved_sections.iter().enumerate() {
             for (j, p) in saved.planes.iter().enumerate().filter(|(_, p)| p.attachment.is_some()) {
                 let mut next = p.clone();
-                self.update_section_plane(&mut next);
+                self.update_section_plane(&self.doc, &mut next);
                 if next != *p {
                     changes.push((i, j, next));
                 }
@@ -169,12 +201,14 @@ impl Session {
         self.sync_section_sources();
     }
 
+    /// Put the attached cuts on show where the view shows their supports.
     pub(crate) fn sync_section_sources(&mut self) {
-        for (&slot, &(saved, plane)) in &self.section_sources {
-            let Some((origin, normal)) = self.saved_section_plane(saved, plane).map(|p| (p.origin, p.normal)) else { continue };
+        let (slots, planes): (Vec<u64>, Vec<SavedSectionPlane>) =
+            self.section_sources.iter().filter_map(|(&slot, &(saved, plane))| Some((slot, self.saved_section_plane(saved, plane)?.clone()))).unzip();
+        for (slot, p) in slots.into_iter().zip(self.shown_section_planes(planes)) {
             if let Some(c) = self.section.iter_mut().chain(&mut self.section_hidden).find(|c| c.id == slot) {
-                c.origin = origin;
-                c.normal = normal;
+                c.origin = p.origin;
+                c.normal = p.normal;
             }
         }
     }

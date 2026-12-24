@@ -480,6 +480,13 @@ fn saved_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     s.doc.saved_sections.iter().position(|x| x.name == name).ok_or_else(|| bad(cmd, format!("no saved section `{name}`")))
 }
 
+/// A saved section with its attached planes where the view shows their supports.
+fn shown_section(s: &Session, saved: &SavedSection) -> SavedSection {
+    let mut shown = saved.clone();
+    shown.planes = s.shown_section_planes(shown.planes);
+    shown
+}
+
 /// What a saved section shows, or why it can't be shown (a design file can hold anything).
 fn state_of(saved: &SavedSection) -> std::result::Result<crate::SectionState, String> {
     if saved.planes.len() > MAX_SECTION_PLANES {
@@ -564,8 +571,10 @@ fn room_for(s: &Session, name: &str, cmd: &str) -> Result<()> {
 }
 
 /// Keep `planes` as the saved section `name` (checked by [`room_for`]), with the section's hatch,
-/// replacing one of that name.
+/// replacing one of that name. They come as the view shows them, and the design keeps an attached
+/// one by its own placements.
 fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) -> Result<()> {
+    let planes = s.kept_section_planes(planes);
     let id = match s.doc.saved_sections.iter().find(|x| x.name == name).map(|x| x.id) {
         Some(id) if id != 0 => id,
         _ => s.doc_mut().allocate_id()?,
@@ -587,6 +596,7 @@ fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) -> Result
         }
         None => d.saved_sections.push(saved),
     }
+    s.sync_section_sources();
     Ok(())
 }
 
@@ -594,7 +604,7 @@ fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) -> Result
 fn show(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section.show";
     let i = saved_index(s, p, cmd)?;
-    let saved = s.doc.saved_sections.get(i).cloned().ok_or_else(|| bad(cmd, "no such saved section"))?;
+    let saved = shown_section(s, s.doc.saved_sections.get(i).ok_or_else(|| bad(cmd, "no such saved section"))?);
     let state = state_of(&saved).map_err(|m| bad(cmd, m))?;
     if flag(p, "add", cmd)?.unwrap_or(false) {
         add_planes(s, &state, cmd)?;
@@ -703,7 +713,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
             .saved_sections
             .iter()
             .find(|x| {
-                state_of(x).is_ok_and(|st| {
+                state_of(&shown_section(s, x)).is_ok_and(|st| {
                     st.sources == on.sources
                         && st.hatch == on.hatch
                         && same_planes(&st.planes, &on.planes)
