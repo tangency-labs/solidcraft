@@ -1,0 +1,1 @@
+blend: coupled boolean coincident faces kept once (#38338)
