@@ -214,6 +214,9 @@ pub struct ViewState {
     /// The records its lines count toward the sheet's [`MAX_RECORDS`], when it has lines: whether
     /// they are on the sheet or were refused at that limit.
     pub records: Option<usize>,
+    /// What a drawn view leaves out, and why: the holes of a flat pattern view's perforations, when they
+    /// don't fit on its sheet ([`crate::drawing_view::holes_fit`]).
+    pub left_out: Option<String>,
 }
 
 /// One body's hatching in a section view (#13046).
@@ -1473,9 +1476,33 @@ struct Drawn {
     chord_mm: Option<f64>,
     /// The fonts its group's text uses: a flat pattern view's bend notes'.
     fonts: Vec<Font>,
+    /// The holes of a flat pattern view's perforations.
+    holes: Holes,
+}
+
+/// A flat pattern view's perforation holes: how many its flat has, and whether they are the last items of
+/// its group, one each. The view leaves them all out where they alone don't fit, and so does its sheet
+/// where they don't fit beside its other views ([`crate::drawing_view::holes_fit`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Holes {
+    count: usize,
+    drawn: bool,
 }
 
 impl Drawn {
+    /// The records its lines take, with its perforations' holes or without.
+    fn records(&self, holes: bool) -> usize {
+        let all = self.group.as_ref().map_or(0, |group| group.records());
+        let left_out = if self.holes.drawn && !holes { self.holes.count.saturating_mul(crate::drawing_view::HOLE_RECORDS) } else { 0 };
+        all.saturating_sub(left_out)
+    }
+
+    /// `group`, its own, without its perforations' holes.
+    fn without_holes(&self, group: &Group) -> Group {
+        let kept = group.items.len().saturating_sub(self.holes.count);
+        Group { object: group.object, kind: group.kind, items: group.items.iter().take(kept).cloned().collect() }
+    }
+
     /// The optional original strokes kept for another break edit: capacity times element size,
     /// as the prepared stores count their buffers. `cut_to_breaks` admits solid strokes only.
     fn break_source_bytes(&self) -> usize {
@@ -1742,6 +1769,7 @@ fn draw(
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     let styles = Styles::from(&view.view);
     let lines_only = |style: VisualStyle| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
@@ -1909,6 +1937,7 @@ fn draw(
                 hatches,
                 chord_mm: Some(request.chord_mm),
                 fonts: Vec::new(),
+                holes: Holes::default(),
             }
         }
         Err(e) => none(Status::Failed(reason(e))),
@@ -2239,6 +2268,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     if let Some(why) = crate::drawing_view::not_drawable_flat(view) {
         return none(Status::Failed(why.into()));
@@ -2263,6 +2293,15 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
     if group.records() > MAX_RECORDS {
         return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
     }
+    // Its perforations' holes (#38911), after everything else it draws.
+    let holes = match crate::cmd::flat_perforation(s, Some(&of.body), CMD) {
+        Ok(holes) => holes,
+        Err(e) => return none(Status::Failed(reason(e))),
+    };
+    let drawn = crate::drawing_view::holes_fit(group.records(), holes.len());
+    if drawn {
+        group.items.extend(crate::drawing_view::hole_items(&holes, of, view.rotation, &frame, view.line_group.value));
+    }
     Drawn {
         group: Some(Arc::new(group)),
         status: Status::Drawn,
@@ -2276,6 +2315,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         hatches: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts,
+        holes: Holes { count: holes.len(), drawn },
     }
 }
 
@@ -3434,8 +3474,14 @@ fn assemble<D: Borrow<Drawn>>(
     // Only when the sheet's views would exceed `MAX_RECORDS` do we decimate over-sampled polyline
     // runs (such as 720-segment torus silhouettes or collinear spline chords) to each view's paper
     // chord tolerance. Sheets that already fit within `MAX_RECORDS` stay byte-for-byte identical.
-    let total_records =
-        views.iter().filter_map(|(_, _, d)| d.borrow().group.as_ref().map(|g| g.records())).fold(assembly.records, usize::saturating_add);
+    let total = |holes: bool| {
+        let of_view = |drawn: &Drawn| drawn.records(holes);
+        views.iter().map(|(_, _, d)| of_view(d.borrow())).fold(assembly.records, usize::saturating_add)
+    };
+    // The holes of a flat pattern view's perforations give way first, all of them, so they never cost
+    // the sheet another view or change its lines (#38911).
+    let with_holes = crate::drawing_view::holes_fit(total(true), 0);
+    let total_records = total(with_holes);
     let compact_sheet = total_records > MAX_RECORDS;
     let (first_group, first_object) = (assembly.groups.len(), assembly.objects.len());
     let mut joined: Vec<ViewRun> = Vec::with_capacity(views.len());
@@ -3445,13 +3491,20 @@ fn assemble<D: Borrow<Drawn>>(
         let mut status = drawn.status.clone();
         let (mut lines, mut records) = (None, None);
         if let Some(group) = &drawn.group {
+            let bare;
+            let group = if drawn.holes.drawn && !with_holes {
+                bare = drawn.without_holes(group);
+                &bare
+            } else {
+                group.as_ref()
+            };
             let compacted;
             let group = match drawn.chord_mm.filter(|_| compact_sheet) {
                 Some(chord_mm) => {
                     compacted = simplify_view_group(group, chord_mm);
                     &compacted
                 }
-                None => group.as_ref(),
+                None => group,
             };
             records = Some(group.records());
             match assembly.add(group, &drawn.fonts, centre, DrawnFor::View) {
@@ -3473,6 +3526,8 @@ fn assemble<D: Borrow<Drawn>>(
                 Err(LeftOut::Invalid(e)) => status = Status::Failed(refused_line(drawn, centre).unwrap_or(e)),
             }
         }
+        let left_out = status == Status::Drawn && drawn.holes.count > 0 && !(drawn.holes.drawn && with_holes);
+        let left_out = left_out.then(|| crate::drawing_view::holes_left_out(drawn.holes.count));
         let boundary_mm = drawn.boundary.map(|b| Aabb2 { min: b.min + centre, max: b.max + centre });
         assembly
             .objects
@@ -3486,6 +3541,7 @@ fn assemble<D: Borrow<Drawn>>(
             label: None,
             hatches: drawn.hatches.clone(),
             records,
+            left_out,
         });
         // What tells two views at one centre apart without their ids: what they drew.
         let bounds = lines.map_or([0.0; 4], |b| [b.min.y, b.min.x, b.max.y, b.max.x]);

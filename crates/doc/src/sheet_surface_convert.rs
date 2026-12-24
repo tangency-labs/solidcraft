@@ -5105,6 +5105,13 @@ impl SurfaceSheet {
         crate::sheet::perforation_grid(&self.regions, &zones, p)
     }
 
+    /// Every hole of the sheet's perforation fields in the flat, field by field, as its centre and
+    /// radius: what the flat pattern's DXF and a drawing's flat pattern view draw of a sheet as it is
+    /// read ([`Self::shown`]), whether its fields are cut into the solid or not.
+    pub fn perforation_circles(&self) -> Vec<(Vec2, f64)> {
+        self.perforations.iter().flat_map(|p| self.perforation_holes(p).into_iter().map(|c| (c, p.diameter / 2.0))).collect()
+    }
+
     /// Whether the flat describes the body: refused while a feature the sheet can't hold changed
     /// it (see `altered_by`).
     pub fn flat_matches_body(&self) -> Result<()> {

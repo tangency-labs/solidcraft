@@ -441,6 +441,7 @@ pub(crate) use sheet::flange_edge_list;
 pub(crate) use sheet::flange_position;
 pub(crate) use sheet::flange_type;
 pub(crate) use sheet::flat_hardware;
+pub(crate) use sheet::flat_perforation;
 pub(crate) use sheet::flat_reply;
 #[cfg(test)]
 pub(crate) use sheet::flats_worked_out;
