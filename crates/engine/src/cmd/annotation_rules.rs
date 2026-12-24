@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg, on_body_tolerance};
+use cad_geom::axis_geom::direction_in_plane;
 use cad_geom::loop_lines::{foot, parallel};
 use cad_geom::vector::direction_between;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
@@ -517,7 +518,8 @@ fn round_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &S
 
 /// The axis, in the design's frame, of the round face or edge that point `p` of `plane`'s sketch is
 /// projected from, where line `l` there shows that axis: what a diameter from `p` about `l` is round
-/// about. `None` where the line lies elsewhere, or nothing round is at the point.
+/// about. An axis that leans out of the plane is shown by its shadow there, and one square to the plane
+/// by no line. `None` where the line lies elsewhere, or nothing round is at the point.
 fn centre_line_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &Sketch, frame: &Plane, p: usize, l: usize) -> Option<Vec3> {
     let (a, b) = super::sketch::line_pts(sketch, l)?;
     let link = sketch.link(sketch.points.get(p)?.link.as_deref()?)?;
@@ -529,7 +531,9 @@ fn centre_line_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sket
     let drawn = |(at, axis): &(Vec3, Vec3)| {
         let at = frame.to_local(solidcraft_doc::apply_point(&seen, solidcraft_doc::apply_point(&own, *at)));
         let axis = solidcraft_doc::apply_vector(&seen, solidcraft_doc::apply_vector(&own, *axis));
-        directions_parallel(axis.into(), along, PARALLEL_ANGLE) && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
+        let shadow = direction_in_plane(frame, axis).map(|way| frame.dir_to_world(way));
+        shadow.is_some_and(|way| directions_parallel(way.into(), along, PARALLEL_ANGLE))
+            && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
     };
     let of_face = model_face(s, link, body).and_then(|face| s.doc.exact_axis(&s.model, Reference::Face(&face)));
     let of_edge = |curve: usize| s.doc.exact_axis(&s.model, Reference::Edge(&model_edge(s, sketch, link, body, curve)?));
