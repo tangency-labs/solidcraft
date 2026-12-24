@@ -78,6 +78,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("browser.find", "searches browser item names in document records, bounded with no geometry computed"),
     ("component.list", "lists records"),
     ("contact.list", "lists records"),
+    ("design_notes.list", "lists records"),
     ("document.list", "lists the open designs, which a copy has not"),
     ("document.revision", "reads a counter"),
     ("engine.commands", "lists the commands"),

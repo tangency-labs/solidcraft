@@ -121,6 +121,7 @@ fn draw(s: &Session, drawing: &Drawing, annotation: &WeldAnnotation, &(frame, at
         why: (!pending).then_some(why),
         fonts: Vec::new(),
         pending,
+        rim: None,
     };
     if crate::drawing_view::centre_on_another_design(drawing, annotation.view) {
         return failed("weld annotations on a view of another design are not supported yet".to_owned(), false);
@@ -162,5 +163,5 @@ fn draw(s: &Session, drawing: &Drawing, annotation: &WeldAnnotation, &(frame, at
             items.extend(leader);
         }
     }
-    Mark { object, view: annotation.view, kind, group: Some(Group { object, kind, items }), why: None, fonts: used, pending: false }
+    Mark { object, view: annotation.view, kind, group: Some(Group { object, kind, items }), why: None, fonts: used, pending: false, rim: None }
 }

@@ -166,8 +166,8 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
 
 fn mark(object: u64, view: u64, kind: ObjectKind, result: std::result::Result<Vec<Item>, String>) -> Mark {
     match result {
-        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None, fonts: Vec::new(), pending: false },
-        Err(why) => Mark { object, view, kind, group: None, why: Some(why), fonts: Vec::new(), pending: false },
+        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None, fonts: Vec::new(), pending: false, rim: None },
+        Err(why) => Mark { object, view, kind, group: None, why: Some(why), fonts: Vec::new(), pending: false, rim: None },
     }
 }
 
