@@ -625,3 +625,36 @@ fn the_nearest_point_of_a_triangle_holds_for_a_point_far_away() {
         }
     }
 }
+
+/// A pick on a face must be at distance 0 from it, or another face through the same point can win
+/// by a rounding error. The faces are level, so each point is exactly on its triangle: inside, on
+/// the diagonal two triangles share, on a side and at a corner.
+#[test]
+fn a_point_on_a_level_face_is_given_back_exactly() {
+    let v = Vec3::new;
+    let [a, b, c, d] =
+        [(0.1, 0.2), (30.1, 0.2), (30.1, 20.3), (0.1, 20.3)].map(|(x, y)| v(x, y, 10.7));
+    for p in [
+        v(7.3, 4.1, 10.7),
+        v(21.9, 13.7, 10.7),
+        v(11.3, 0.2, 10.7),
+        v(30.1, 7.7, 10.7),
+        a,
+        b,
+        c,
+    ] {
+        let given_back = |t: [Vec3; 3]| {
+            (0..3).all(|k| closest_on_triangle(p, t[k], t[(k + 1) % 3], t[(k + 2) % 3]) == p)
+        };
+        assert!(given_back([a, b, c]) || given_back([a, c, d]), "{p:?}");
+    }
+    let (p, wall) = (
+        v(7.3, 4.1, 10.7),
+        [v(4.3, 4.1, 10.7), v(17.9, 4.1, 10.7), v(17.9, 4.1, 19.1)],
+    );
+    let to = |t: [Vec3; 3]| closest_on_triangle(p, t[0], t[1], t[2]).dist(p);
+    assert!(
+        to([a, b, c]) <= to(wall),
+        "a wall standing on the face does not take the pick"
+    );
+}

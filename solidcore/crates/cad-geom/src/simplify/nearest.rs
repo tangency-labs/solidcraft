@@ -258,6 +258,10 @@ fn finite(b: &Aabb3) -> bool {
 /// are nearly parallel, and their cross product cancels. Where the triangle is so thin that its
 /// normal is itself rounding, no area can be trusted, so the nearest point of the edges is
 /// measured too: every candidate lies on the triangle, and the closest is the answer.
+///
+/// A `p` on the triangle is its own nearest point, bit for bit wherever its height over the plane
+/// comes out as 0: a pick on a face has distance 0 to it, and rounding does not hand the pick to
+/// another face that passes through the same point.
 pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let (ab, ac, bc) = (b - a, c - a, c - b);
     let ap = p - a;
@@ -272,6 +276,17 @@ pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     }
     let n = ab.cross(ac);
     let vc = n.dot(ab.cross(ap));
+    let (height, n2) = (n.dot(ap), n.len2());
+    // Within a millionth of the triangle's size of its plane, dropping `p` onto the plane moves it
+    // least. Not where the triangle is so thin that `n` is only rounding.
+    if height * height <= 1e-12 * n2 * ab.len2().max(ac.len2())
+        && n2 > 1e-18 * ab.len2() * ac.len2()
+        && vc >= 0.0
+        && n.dot(ap.cross(ac)) >= 0.0
+        && n.dot(bc.cross(bp)) >= 0.0
+    {
+        return p - n * (height / n2);
+    }
     // `d1 - d3` is the squared length of `ab`: where a and b are one point, edge `ac` answers.
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 > d3 {
         return a + ab * (d1 / (d1 - d3));
