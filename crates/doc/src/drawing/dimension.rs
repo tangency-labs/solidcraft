@@ -1023,8 +1023,65 @@ impl Document {
     /// part of its length from its start: where a balloon's arrow or a note's leader picked on it
     /// ends (#22195). `None` when the edge isn't found as one edge, or has no length.
     pub fn along_edge(&self, model: &Model, edge: &ModelEdge, at: Vec3) -> Option<f64> {
-        let found = Lookup::new(self, model).edges(edge).ok().filter(|found| found.whole)?;
-        found.pieces.first().and_then(|(_, line)| cad_geom::polyline::polyline_fraction_at(line, at))
+        let mut lookup = Lookup::new(self, model);
+        let found = lookup.edges(edge).ok().filter(|found| found.whole)?;
+        let (index, _) = found.pieces.first()?;
+        let body = lookup.state.bodies.get(found.body)?;
+        let local = apply_point(&mat_inverse(&found.frame)?, at);
+        let exact = body.body.edge_exact(*index)?;
+        let curve = &exact.curve;
+        let [start, end] = solidcraft_kernel::curves::curve_interval(curve, exact.form.as_ref(), exact.interval)?;
+        let tolerance = pick_tolerance(body);
+        if matches!(curve, Curve::Line { .. }) {
+            let end = |f| solidcraft_kernel::datum::point_along_edge(&body.body, *index, f).ok().map(|pair| pair.0);
+            return cad_geom::polyline::polyline_fraction_at(&[end(0.0)?, end(1.0)?], local);
+        }
+        let nearest = solidcraft_kernel::curves::closest_point(curve, local.into(), tolerance).ok()??;
+        let mut t = nearest.parameter;
+        if matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. }) && !(start..=end).contains(&t) {
+            t = start + (t - start).rem_euclid(std::f64::consts::TAU);
+        }
+        if !start.is_finite() || !end.is_finite() || start >= end {
+            return None;
+        }
+        let t = t.clamp(start, end);
+        let total = solidcraft_kernel::curves::arc_length(curve, Some([start, end])).ok()?;
+        let length = if t == start { 0.0 } else { solidcraft_kernel::curves::arc_length(curve, Some([start, t])).ok()? };
+        let fraction = length / total;
+        if !(0.0..=1.0).contains(&fraction) {
+            return None;
+        }
+        let (point, _) = solidcraft_kernel::datum::point_along_edge(&body.body, *index, fraction).ok()?;
+        (point.dist(local) <= tolerance).then_some(fraction)
+    }
+
+    /// Convert a visible source interval into directed fractions of trimmed edge length.
+    /// HLR uses a unit interval for a trimmed line and native parameters for conics.
+    pub fn edge_span_fractions(&self, model: &Model, pick: &EdgePick, path: &[u64], interval: [f64; 2]) -> Option<[f64; 2]> {
+        let mut picker = Picker::new(self, model, path);
+        let (i, index) = picker.edge(pick).ok()?;
+        let exact = picker.state.bodies.get(i)?.body.edge_exact(index)?;
+        if matches!(exact.curve, Curve::Line { .. }) {
+            return interval.iter().all(|x| (0.0..=1.0).contains(x)).then_some(interval);
+        }
+        let curve = &exact.curve;
+        let [start, end] = solidcraft_kernel::curves::curve_interval(curve, exact.form.as_ref(), exact.interval)?;
+        let total = solidcraft_kernel::curves::arc_length(curve, Some([start, end])).ok()?;
+        let fraction = |t: f64| {
+            if t == start {
+                return Some(0.0);
+            }
+            if t == end {
+                return Some(1.0);
+            }
+            if !(start..end).contains(&t) || total <= 0.0 {
+                return None;
+            }
+            let f = solidcraft_kernel::curves::arc_length(curve, Some([start, t])).ok()? / total;
+            (0.0..=1.0).contains(&f).then_some(f)
+        };
+        let [a, b] = interval;
+        Some([fraction(a)?, fraction(b)?])
     }
 
     /// The face `pick` names, by its persistent name, as [`Document::edge_reference`] names an edge:
@@ -2680,7 +2737,11 @@ impl<'a> Lookup<'a> {
         match self.edges(edge) {
             Ok(found) if !found.whole => (Status::Ambiguous(edge_candidates(&edge.body, &found)), None, false),
             Ok(found) => {
-                let point = found.pieces.first().and_then(|(_, line)| cad_geom::polyline::polyline_point_at(line, along.unwrap_or(0.5)));
+                let point = found.pieces.first().and_then(|(index, _)| {
+                    let body = self.state.bodies.get(found.body)?;
+                    let (point, _) = solidcraft_kernel::datum::point_along_edge(&body.body, *index, along.unwrap_or(0.5)).ok()?;
+                    Some(apply_point(&found.frame, point))
+                });
                 let status = if point.is_some() { Status::Ok } else { Status::lost(format!("edge `{}` has no length", edge.name)) };
                 (status, point, found.exact)
             }

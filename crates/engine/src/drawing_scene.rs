@@ -106,7 +106,7 @@ use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid, PixelGridError};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, ArcMap};
 use solidcraft_kernel::api::Plane;
-use solidcraft_kernel::hlr::Source;
+use solidcraft_kernel::hlr::{Source, Visibility};
 use solidcraft_render::job::MAX_PICTURE_PIXEL_TESTS;
 use solidcraft_render::transmission::Transmission;
 use solidcraft_render::{FaceAppearance, ProductScene, VisualStyle};
@@ -118,7 +118,7 @@ use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
     CHORD_MM, Choice, DrawnView, KeptKind, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles,
-    Unmeasured, ViewSessions, copy_for, drawn_view, paper_lines,
+    Unmeasured, ViewSessions, copy_for, drawn_view, paper_strokes,
 };
 use crate::occurrences::DesignHidden;
 use crate::params::bad;
@@ -718,7 +718,7 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
         None
     };
     let Some((at, distance_mm)) = hidden.or_else(|| nearest_indexed_stroke(pickable(), point, band_mm)) else { return Ok(None) };
-    let Some((shown, source)) = owners.items.get(at).copied().flatten() else { return Ok(None) };
+    let Some(Owner { shown, source, .. }) = owners.items.get(at).copied().flatten() else { return Ok(None) };
     let Some(Item::Stroke { path, .. }) = group.items.get(at) else { return Ok(None) };
     let (shown, source, distance_mm, path) = if prefer_hidden
         && hidden.is_none()
@@ -794,6 +794,98 @@ pub fn flat_line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, d
     let found = near.filter(|(distance, ..)| *distance <= band_mm).min_by(|x, y| x.0.total_cmp(&y.0));
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
     Ok(found.map(|(distance_mm, place, path)| FlatHit { view, body, place, distance_mm, path: vec![path], turn }))
+}
+
+/// One edge of a part that a view draws, and the visible strokes the sheet shows of it ([`view_edges`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewEdge {
+    pub body: Shown,
+    /// Its index among the body's edges.
+    pub edge: usize,
+    /// Its visible strokes, on paper in millimetres from the view's centre, in paint order.
+    pub visible: Vec<Vec<Seg2>>,
+    /// One original interval per visible stroke, checked again after view clipping.
+    pub intervals: Vec<[f64; 2]>,
+}
+
+/// A view's edges as its sheet draws them ([`view_edges`]), the frame and boundary they are in, and
+/// the view as they were drawn.
+#[derive(Clone, Debug)]
+pub struct ViewEdges {
+    /// The view as its lines were drawn. Its edges are found on the session they were drawn from,
+    /// [`ViewSessions::of`] this view, so their middles land where its strokes are.
+    pub view: DrawnView,
+    /// The frame its lines were drawn through: where a model point is on paper, from the view's centre.
+    pub frame: ViewFrame,
+    /// Its boundary, centred on the view as its lines are.
+    pub boundary: Aabb2,
+    pub edges: Vec<ViewEdge>,
+}
+
+/// The edges that view `view` of the drawing open draws with at least one visible stroke, of the
+/// parts it places through an occurrence (no reference part, no body of the design itself), in
+/// order of body and edge: the lines the sheet shows, read as [`line_at`] reads them. Refused as
+/// `cmd` for a view that isn't drawn, and for one a deferred drawing holds out of date: its lines are
+/// of an older model, where an edge's index may be another edge's now. A view of another
+/// configuration evaluates a copy of the design, as the page does; the design is unchanged.
+pub fn view_edges(s: &mut Session, view: u64, cmd: &str) -> Result<ViewEdges> {
+    let d = s.drawing(cmd)?.clone();
+    let sheet = d.view(view).map(|v| v.sheet).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(view))))?;
+    let answer = settled(s, &d, sheet)?;
+    if answer.stale.contains(&view) {
+        return Err(bad(cmd, format!("view {} shows an older model: update the drawing first", ids::encode(view))));
+    }
+    let not_drawn = |why: String| bad(cmd, format!("view {} isn't drawn: {why}", ids::encode(view)));
+    let DrawnLines { view: drawn_as, group, owners, frame, boundary } = drawn_lines(s, &answer, view).map_err(not_drawn)?;
+    let (Some(frame), Some(boundary)) = (frame, boundary) else { return Err(not_drawn("it has no frame".into())) };
+    let mut edges = BTreeMap::<(usize, usize), ViewEdge>::new();
+    for (item, owner) in group.items.iter().zip(&owners.items) {
+        let (Item::Stroke { path, .. }, Some(Owner { shown, source: Source::Edge { edge, .. }, visibility: Visibility::Visible, interval })) =
+            (item, owner)
+        else {
+            continue;
+        };
+        let Some(body) = owners.bodies.get(*shown).filter(|b| !b.reference && !b.path.is_empty()) else { continue };
+        let entry =
+            edges.entry((*shown, *edge)).or_insert_with(|| ViewEdge { body: body.clone(), edge: *edge, visible: Vec::new(), intervals: Vec::new() });
+        if let Some(t) = interval {
+            entry.visible.push(path.clone());
+            entry.intervals.push(*t);
+        }
+    }
+    Ok(ViewEdges { view: drawn_as.clone(), frame, boundary, edges: edges.into_values().collect() })
+}
+
+/// Sheet `sheet` of `d`, the drawing open, as the page shows it: what is out of date drawn first
+/// ([`settle`]).
+fn settled(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetView> {
+    extract(s, sheet)?;
+    settle(s, d);
+    extract(s, sheet)
+}
+
+/// A drawn view's lines, what drew each, and the view, frame and boundary they were drawn in.
+struct DrawnLines<'s> {
+    view: &'s DrawnView,
+    group: &'s Group,
+    owners: &'s Owners,
+    frame: Option<ViewFrame>,
+    boundary: Option<Aabb2>,
+}
+
+/// View `view`'s lines and what drew each, when `shown` (its sheet as last extracted) has it drawn;
+/// else why not.
+fn drawn_lines<'s>(s: &'s Session, shown: &SheetView, view: u64) -> std::result::Result<DrawnLines<'s>, String> {
+    let status = shown.views.iter().find(|v| v.view == view).map(|v| &v.status).ok_or("its sheet doesn't show it")?;
+    if let Some(why) = status.reason() {
+        return Err(why);
+    }
+    match s.drawing_scenes.views.get(&view) {
+        Some(Entry { view, drawn: Drawn { group: Some(group), owners: Some(owners), frame, boundary, .. }, .. }) => {
+            Ok(DrawnLines { view, group, owners, frame: *frame, boundary: *boundary })
+        }
+        _ => Err("it has no lines".into()),
+    }
 }
 
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the
@@ -1332,9 +1424,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
         record_built(s, d, built.recorded);
         return Ok(built.scene);
     }
-    extract(s, sheet)?;
-    settle(s, d);
-    let shown = extract(s, sheet)?;
+    let shown = settled(s, d, sheet)?;
     // A held view's dimensions, notes and balloons are out of date with it: listed after the views,
     // never read again here against its old lines. `stale_dimensions`, `stale_notes` and
     // `stale_balloons` hold those of the views up to date, each list one kind, as do the sheet's
@@ -1541,13 +1631,22 @@ impl Drawn {
     }
 }
 
-/// What drew each item of a view's group: for a stroke, the body (its index among `bodies`) and what
-/// of it; nothing for a picture.
+/// What drew each item of a view's group: for a stroke, its [`Owner`]; nothing for a picture.
 #[derive(Debug)]
 struct Owners {
     bodies: Vec<Shown>,
-    items: Vec<Option<(usize, Source)>>,
+    items: Vec<Option<Owner>>,
     covered_edges: Vec<(usize, Source, Seg2)>,
+}
+
+/// What drew one stroke of a view: the body (its index among [`Owners::bodies`]), what of it, and
+/// whether the stroke is a visible or a hidden piece of it.
+#[derive(Clone, Copy, Debug)]
+struct Owner {
+    shown: usize,
+    source: Source,
+    visibility: Visibility,
+    interval: Option<[f64; 2]>,
 }
 
 impl Owners {
@@ -1841,7 +1940,7 @@ fn draw(
     });
     match lines {
         Ok((lines, rect, hatched, phantom, outlines)) => {
-            let (mut group, mut drew) = paper_lines(&lines, id, view.line_group.value);
+            let (mut group, mut drew) = paper_strokes(&lines, id, view.line_group.value);
             // These edges bound the hatched material but have no surviving model edge to pick.
             drew.extend(std::iter::repeat_n(None, outlines.len()));
             group.items.extend(outlines);
@@ -1895,8 +1994,13 @@ fn draw(
                 }
                 Err(why) => return none(Status::Failed(why)),
             };
-            // Each stroke names what it draws of the part, which a section's cut body numbers afresh.
-            let owner = |at: usize| lines.lines.get(at).and_then(|line| Some((line.shown, set.part_source(line.shown, line.source)?)));
+            // Section bodies number their edges afresh. Keep the original part's identity
+            // with the visibility and interval of the stroke that was actually drawn.
+            let owner = |(at, visibility, interval): (usize, Visibility, Option<[f64; 2]>)| {
+                let line = lines.lines.get(at)?;
+                let source = set.part_source(line.shown, line.source)?;
+                Some(Owner { shown: line.shown, source, visibility, interval })
+            };
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
             group.items.splice(0..0, under);
             // A body the hatcher refused is drawn unhatched, and the view says so.
@@ -2101,7 +2205,7 @@ fn wall_outlines(
 
 /// `group`'s items cut to `window`, one at a time ([`solidcraft_geom::paper::clip::clipped`]), and
 /// for each part the line of `drew` its item drew.
-fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::result::Result<(Group, Vec<Option<usize>>), String> {
+fn cut_to_window<T: Copy>(group: &Group, drew: &[Option<T>], window: &Shape) -> std::result::Result<(Group, Vec<Option<T>>), String> {
     let clip = detail_window::to_clip(*window);
     let mut items = Vec::with_capacity(group.items.len());
     let mut owners = Vec::with_capacity(drew.len());
@@ -2119,14 +2223,14 @@ fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::
 /// as chords within `chord_mm` on paper ([`solidcraft_feature_drawing::view_break::stroke`]). Each
 /// retained run stays one stroke, so a dashed line keeps its dashes. The break marks span the solid
 /// outline only.
-fn cut_to_breaks(
+fn cut_to_breaks<T: Copy>(
     group: &Group,
-    drew: &[Option<usize>],
+    drew: &[Option<T>],
     frame: &ViewFrame,
     map: &solidcraft_geom::drawing_break::BreakMap,
     line_group: LineGroup,
     chord_mm: f64,
-) -> std::result::Result<(Group, Vec<Option<usize>>), String> {
+) -> std::result::Result<(Group, Vec<Option<T>>), String> {
     use solidcraft_feature_drawing::view_break;
     let mut items = Vec::new();
     let mut owners = Vec::new();
@@ -2194,7 +2298,7 @@ pub fn validate_broken_view(s: &Session, candidate: &Drawing, id: u64) -> Result
             && let (Some(original), Some(frame)) = (original, entry.drawn.frame.as_ref())
         {
             let chord_mm = entry.drawn.chord_mm.unwrap_or(CHORD_MM);
-            let (cut, _) = cut_to_breaks(original, &[], frame, &map, view.line_group.value, chord_mm).map_err(|why| bad(COMMAND, why))?;
+            let (cut, _) = cut_to_breaks::<usize>(original, &[], frame, &map, view.line_group.value, chord_mm).map_err(|why| bad(COMMAND, why))?;
             // What `draw` refuses after the cut is refused here too, so a saved break never draws as failed.
             let cut = if cut.records() > MAX_RECORDS { simplify_view_group(&cut, chord_mm) } else { cut };
             if cut.records() > MAX_RECORDS {
@@ -3665,7 +3769,7 @@ fn refused_line(drawn: &Drawn, centre: Vec2) -> Option<String> {
         let (path, closed) = moved_path(path, *closed, centre)?;
         check_path(&path, closed).err().map(|why| (at, why))
     })?;
-    let (shown, source) = owners.items.get(at).copied().flatten()?;
+    let Owner { shown, source, .. } = owners.items.get(at).copied().flatten()?;
     let body = owners.bodies.get(shown).map_or("a body", |b| b.body.as_str());
     let line = match source {
         Source::Edge { edge, .. } => format!("{body}'s edge {edge}"),

@@ -1297,3 +1297,49 @@ fn balloon_edit_moves_tip_and_along_and_resets_to_edge() {
     run(&mut s, "edit.undo", json!({}));
     assert!(read(&mut s, &balloon_str)["record"].get("tip").is_none());
 }
+
+/// The pick is one quarter along an 80 mm edge. Translating its occurrence by 30 mm
+/// takes the tip to x = 50, even after the design is reopened.
+#[test]
+fn picked_balloon_follows_its_occurrence_through_reopen() {
+    let (mut s, view, [_, bracket]) = placed();
+    let drawing = s.drawing("test").unwrap().id;
+    let edge = json!({"point": [20, 0, 0], "path": [bracket]});
+    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "edge": edge, "at": [60, 40], "at_edge": "picked"}));
+    ends_at(&added, [20.0, 0.0, 0.0]);
+    let id = added["balloon"].as_str().unwrap();
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence": bracket, "space": "world", "move_grounded": true, "translate": [30, 0, 0]}));
+    ends_at(&read(&mut s, id), [50.0, 0.0, 0.0]);
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "picked-balloon.solidcraft");
+    let again = read(&mut opened, id);
+    assert_eq!(again["record"], added["record"]);
+    assert_eq!(again["occurrence"], json!([bracket]));
+    ends_at(&again, [50.0, 0.0, 0.0]);
+}
+
+#[test]
+fn picked_balloon_keeps_one_quarter_of_a_resized_edge() {
+    let (mut s, view, [_, bracket]) = placed();
+    let edge = json!({"point": [20, 0, 0], "path": [bracket]});
+    let first = run(&mut s, ADD, json!({"view": ids::encode(view), "edge": edge, "at": [60, 40], "at_edge": "picked"}));
+    let id = first["balloon"].as_str().unwrap();
+    let feature = s.doc.features[0].id.to_string();
+    in_the_model(&mut s, "timeline.edit", json!({"feature": feature, "set": {"length": 120}}));
+    ends_at(&read(&mut s, id), [30.0, 0.0, 0.0]);
+    in_the_model(&mut s, "edit.undo", json!({}));
+    ends_at(&read(&mut s, id), [20.0, 0.0, 0.0]);
+}
+
+#[test]
+fn a_balloon_follows_a_circular_edge_away_from_its_cardinal_points() {
+    let (mut s, [_, screw, ..]) = assembly_sheet();
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1","view":"top","scale":"1:1","position_mm":[150,150]}))["view"].clone();
+    // The screw head's radius is 3 mm about (5, 5). The 3-4-5 triangle places the pick off the axes.
+    let point = [6.8, 7.4, 30.0];
+    let made = run(&mut s, ADD, json!({"view": view,"edge":{"point":point,"path":[screw]},"at":[-75,45],"at_edge":"picked"}));
+    ends_at(&made, point);
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "round.solidcraft");
+    ends_at(&read(&mut opened, made["balloon"].as_str().unwrap()), point);
+}

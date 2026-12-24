@@ -221,6 +221,18 @@ pub struct Resolved {
 }
 
 impl Document {
+    /// Resolve candidate tips together so all candidates share the same naming lookup.
+    pub fn balloon_tips(&self, model: &Model, edges: &[(&ModelEdge, Option<f64>)]) -> Vec<Resolved> {
+        let mut lookup = Lookup::new(self, model);
+        edges
+            .iter()
+            .map(|(edge, along)| {
+                let (status, point, exact) = lookup.along(edge, *along);
+                Resolved { status, point, exact }
+            })
+            .collect()
+    }
+
     /// The balloons `wanted` of `drawing` (one of this design's drawings) as `model` (this
     /// design's) has them now: each one's edge found again by name, and the middle of it. A body is
     /// looked up and its edge names worked out once for the call, however many balloons name it.

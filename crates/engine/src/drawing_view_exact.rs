@@ -660,7 +660,7 @@ impl Calls<'_> {
                 };
                 for (run, chorded) in runs {
                     let (path, accuracy) = on_paper(&run, piece.accuracy, self.frame, self.request.chord_mm, chorded);
-                    pieces.push(Piece { visibility, path, accuracy });
+                    pieces.push(Piece { interval: super::lines::exposed(piece), visibility, path, accuracy });
                 }
             }
             if !pieces.is_empty() {

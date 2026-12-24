@@ -77,6 +77,19 @@ fn flatten_paper_arc_depth(seg: Seg2, chord: f64, depth: u32, path: &mut Vec<Seg
     flatten_paper_arc_depth(second, chord, depth + 1, path) && one
 }
 
+/// A source-curve interval is available only from a positively visible kernel run.
+/// The display also paints uncertain runs, which cannot establish attachment.
+pub(super) fn exposed(piece: &hlr::Piece) -> Option<[f64; 2]> {
+    let [a, b] = piece.t;
+    (!piece.covered
+        && piece.visibility == Visibility::Visible
+        && a.is_finite()
+        && b.is_finite()
+        && a != b
+        && piece.geometry.iter().any(|seg| seg.length() > 0.0))
+    .then_some(piece.t)
+}
+
 /// One source's lines in a view: a placed body's edge or silhouette.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewLine {
@@ -91,6 +104,8 @@ pub struct ViewLine {
 /// A run of a line at one visibility, on paper.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Piece {
+    /// Original parameter interval before clipping, only for certified visible geometry.
+    pub interval: Option<[f64; 2]>,
     pub visibility: Visibility,
     /// Paper millimetres, end to end.
     pub path: Vec<Seg2>,
@@ -363,8 +378,11 @@ fn meshed(
                 .map(|(part, whole)| (frame.seg_to_paper(&part), whole))
                 .filter(|(seg, _)| paper_arc_fits(seg))
             {
-                Some((seg, whole)) => Piece { visibility, path: vec![seg], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } },
+                Some((seg, whole)) => {
+                    Piece { interval: None, visibility, path: vec![seg], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } }
+                }
                 None => Piece {
+                    interval: None,
                     visibility,
                     path: points.windows(2).filter_map(|w| Some(frame.seg_to_paper(&Seg2::Line { a: *w.first()?, b: *w.get(1)? }))).collect(),
                     accuracy: sampled,
@@ -414,6 +432,14 @@ pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
 /// parts' visible ones as thin lines, then the model's as visible lines; each with its threads after
 /// it: root lines thin, limit lines as the part's edges.
 pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
+    let (group, sources) = paper_strokes(lines, object, group);
+    (group, sources.into_iter().map(|source| source.map(|(index, _, _)| index)).collect())
+}
+
+type StrokeSource = (usize, Visibility, Option<[f64; 2]>);
+
+/// Keep visibility alongside the owner through clipping, breaks and overlays.
+pub(crate) fn paper_strokes(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<StrokeSource>>) {
     let drawn = |piece: &Piece, width_mm: f64| {
         let hidden = piece.visibility == Visibility::Hidden;
         stroke(piece, width_mm, hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| d.to_vec()))
@@ -448,7 +474,7 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
                 } else {
                     phase.reset();
                 }
-                Some((item, Some(at)))
+                Some((item, Some((at, visibility, piece.interval))))
             })
         })
     };
@@ -458,7 +484,7 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
         let pieces = lines.threads.iter().filter(move |t| t.reference == reference).flat_map(|t| &t.pieces);
         pieces.filter(move |p| p.visibility == visibility).filter_map(move |p| {
             let width_mm = if p.stroke == ThreadStroke::Limit { width_mm } else { thin_mm.min(width_mm) };
-            Some((drawn(&Piece { visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
+            Some((drawn(&Piece { interval: None, visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
         })
     };
     let painted = |reference: bool, visibility: Visibility, width_mm: f64| {
@@ -798,13 +824,42 @@ mod tests {
         assert_eq!(refused(invalid), invalid.to_string());
     }
 
+    #[test]
+    fn balloon_spans_keep_exposed_ends_and_a_fourth_edge() {
+        let run = |t, visibility, covered| hlr::Piece {
+            t,
+            visibility,
+            covered,
+            geometry: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }],
+            accuracy: CurveAccuracy::Analytic,
+        };
+        let line = |edge, pieces| hlr::Line { placement: 7, source: Source::Edge { edge, tangent: false }, pieces };
+        let visible = |t| run(t, Visibility::Visible, false);
+        let lines = [
+            line(0, vec![visible([0.0, 0.2]), run([0.2, 0.8], Visibility::Hidden, false), visible([0.8, 1.0])]),
+            line(1, vec![run([0.0, 1.0], Visibility::Uncertain, false)]),
+            line(2, vec![run([0.0, 1.0], Visibility::Visible, true)]),
+            line(3, vec![visible([4.0, 2.0]), visible([2.0, 2.0]), visible([f64::NAN, 2.0])]),
+            hlr::Line { placement: 7, source: Source::Silhouette { face: 3 }, pieces: vec![visible([0.0, 1.0])] },
+        ];
+        let spans = lines
+            .iter()
+            .filter_map(|line| match line.source {
+                Source::Edge { edge, .. } => Some((edge, &line.pieces)),
+                _ => None,
+            })
+            .flat_map(|(edge, pieces)| pieces.iter().filter_map(exposed).map(move |t| (edge, t)))
+            .collect::<Vec<_>>();
+        assert_eq!(spans, [(0, [0.0, 0.2]), (0, [0.8, 1.0]), (3, [4.0, 2.0])]);
+    }
+
     fn lines_of(pieces: Vec<Piece>) -> Lines {
         let line = ViewLine { shown: 0, reference: false, source: Source::Edge { edge: 0, tangent: false }, pieces };
         Lines { lines: vec![line], threads: Vec::new(), covered: 0, model_chord_mm: 0.01, stats: Stats::default(), made: Made::default() }
     }
 
     fn piece(visibility: Visibility, path: Vec<Seg2>) -> Piece {
-        Piece { visibility, path, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 } }
+        Piece { interval: None, visibility, path, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 } }
     }
 
     /// Each visible piece is one stroke of the view's kind, 0.5 mm wide; a whole circle and a run
