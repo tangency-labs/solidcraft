@@ -689,7 +689,13 @@ fn what_the_reader_has_no_kind_for_is_listed() {
         .replace("#312=DRAUGHTING_CALLOUT('Note',(#313));", "")
         .replace("#313=TESSELLATED_ANNOTATION_OCCURRENCE('Note',(),$);", "")
         .replace("#319,#312)", "#319,#315)");
-    for records in [on_annotations, combined, shared] {
+    // A callout can be written as the kind of callout it is, alone or beside its supertype.
+    let subtype = records.replace("#315=DRAUGHTING_CALLOUT(", "#315=GEOMETRICAL_TOLERANCE_CALLOUT(");
+    let subtypes = records.replace(
+        "#315=DRAUGHTING_CALLOUT('F1',(#316));",
+        "#315=(DRAUGHTING_CALLOUT((#316))GEOMETRICAL_TOLERANCE_CALLOUT()REPRESENTATION_ITEM('F1'));",
+    );
+    for records in [on_annotations, combined, shared, subtype, subtypes] {
         assert_eq!(edited(&[(END, &records)]), read, "{records}");
     }
     assert_eq!(
@@ -706,6 +712,23 @@ fn what_the_reader_has_no_kind_for_is_listed() {
             "1 callout: only drawn, with no datum, tolerance or dimension to read",
         ]
     );
+}
+
+/// A feature that thousands of tolerances share and thousands of relationships start from is looked
+/// through once, not once for each tolerance (Codex on #38945).
+#[test]
+fn many_tolerances_on_one_feature_with_many_links_each_read_on_its_face() {
+    let mut records = String::from("#1000=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);\n#1001=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#1000,#211,#208);\n");
+    for i in 0..5_000 {
+        records += &format!("#{}=SHAPE_ASPECT_RELATIONSHIP('','',#1000,#216);\n", 2_000 + i);
+        records += &format!("#{}=FLATNESS_TOLERANCE('N{i}','',#224,#1000);\n", 10_000 + i);
+    }
+    let read = edited(&[(END, &format!("{records}{END}"))]);
+    assert_eq!(read.not_read, edited(&[]).not_read);
+    let names = tolerance_names(&read);
+    assert_eq!(names.iter().filter(|n| n.starts_with('N')).count(), 5_000);
+    let first = &read.pmi.datums[0].items;
+    assert!(read.pmi.tolerances.iter().filter(|t| t.name.starts_with('N')).all(|t| t.items == *first), "each on the face of datum A");
 }
 
 /// #38934: a file whose PMI is only drawn says how much there is, whether callouts hold the

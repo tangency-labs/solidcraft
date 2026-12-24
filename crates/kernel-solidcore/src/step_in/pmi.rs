@@ -516,6 +516,31 @@ fn is_group(entity: &str) -> bool {
     )
 }
 
+/// Whether this is a drawn callout: `DRAUGHTING_CALLOUT` or one of its subtypes, which all hold
+/// their annotations in the same attribute.
+fn is_callout(entity: &str) -> bool {
+    matches!(
+        entity,
+        "DRAUGHTING_CALLOUT"
+            | "ANGULAR_DIMENSION"
+            | "CURVE_DIMENSION"
+            | "DATUM_FEATURE_CALLOUT"
+            | "DATUM_TARGET_CALLOUT"
+            | "DIAMETER_DIMENSION"
+            | "DIMENSION_CURVE_DIRECTED_CALLOUT"
+            | "DRAUGHTING_ELEMENTS"
+            | "GEOMETRICAL_TOLERANCE_CALLOUT"
+            | "LEADER_DIRECTED_CALLOUT"
+            | "LEADER_DIRECTED_DIMENSION"
+            | "LINEAR_DIMENSION"
+            | "ORDINATE_DIMENSION"
+            | "PROJECTION_DIRECTED_CALLOUT"
+            | "RADIUS_DIMENSION"
+            | "STRUCTURED_DIMENSION_CALLOUT"
+            | "SURFACE_CONDITION_CALLOUT"
+    )
+}
+
 fn is_datum_target(e: &Entity) -> bool {
     e.has("DATUM_TARGET") || e.has("PLACED_DATUM_TARGET_FEATURE")
 }
@@ -577,7 +602,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                         }
                     }
                 }
-                "DRAUGHTING_CALLOUT" => {
+                kind if is_callout(kind) => {
                     let parts = r.params.iter().filter_map(Param::as_list).flatten().filter_map(Param::as_ref_id);
                     contents.entry(*id).or_default().extend(parts);
                     drawings.push(*id);
