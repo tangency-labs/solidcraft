@@ -55,7 +55,9 @@
 //! **How it is built.** The inset is made with `P` taken out ([`mitred`]) and `C0'`, `C1'` mated
 //! across it, the mitre running on to `F'`. `F'` only touches the two cylinders, along lines that
 //! end where they cross, `T` under `K`: no offset cuts the mitre or the lines there, so that point is
-//! given to the trims. [`restored`] then puts the piece of the tube below the
+//! given to the trims. With no face left open the executive takes off faces nearer the body than
+//! the wall; it leaves the mitre's, which is nearer only until its lower part is cut off here.
+//! [`restored`] then puts the piece of the tube below the
 //! apex back into the result ([`corners::cornered`]). Only a caller that does so may take the
 //! patch out ([`solidcore_kernel::kernel::FootCorners`]). The result is measured before it is
 //! given ([`crate::offset::wall_room::wall_kept`]): no point tested nearer than `t` to the body's

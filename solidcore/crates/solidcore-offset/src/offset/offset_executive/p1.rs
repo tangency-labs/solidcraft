@@ -1816,6 +1816,34 @@ impl OffsetExecutive {
         forget_firsts(&mut self.blend_to_faces, gone)
     }
 
+    /// Not upstream (solidcraft#33240): whether an end of `edge` of `result` is one of
+    /// [`Self::known_ends`], where the mitre across a foot corner's patch ends on the floor's
+    /// inset. The mitre stands in for the patch's tube, which the caller puts back, so it is no
+    /// excess though it runs nearer the input than the wall: for uprights rounded by 3, a foot by
+    /// 2 and a wall of 3.5 its middle is `(s, s, 5.5 sin 45)` from the centre of the patch's
+    /// torus, `s = 5 - 5.5 cos 45 = 1.111`, so `5 - 1.571 = 3.429` across from the torus's
+    /// centre circle and 3.889 down: `5.185 - 2 = 3.185` from the patch, below 0.95 of 3.5. The
+    /// caller measures the wall of what it gives. `false` for every edge of an offset without
+    /// such a corner, which has no known ends.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn ends_at_a_known_end(&self, original: &Brep, result: &Brep, edge: EdgeId) -> Result<bool> {
+        if self.known_ends.is_empty() {
+            return Ok(false);
+        }
+        let tol = 10.0 * result.tolerance().max(original.tolerance());
+        let (start, end) = edge::start_end_vertices(result, edge)?;
+        for v in [start, end].into_iter().flatten() {
+            let at = vertex::point(result, v)?;
+            if self.known_ends.values().any(|p| p.distance(at) <= tol) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn excess_faces(
         &self,
         kernel: &Kernel,
@@ -1830,6 +1858,9 @@ impl OffsetExecutive {
         let mut original_cache = None;
         // SmBrep::GetEdges (unit topology.brep_p1): the m_pEdgeListHead list order
         for id in crate::topology::brep::p1::edges(result, None)? {
+            if self.ends_at_a_known_end(original, result, id)? {
+                continue;
+            }
             let primary = present(eu::primary_edgeuse(result, id)?, EDGE_NO_EDGEUSE)?;
             // NormalizedEvaluate(0.5, FALSE, sPnt): 3d. Upstream ignores the evaluation
             // status and keeps the initialized point; it is passed on here (WR-658).
