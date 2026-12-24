@@ -451,6 +451,7 @@ impl MovePreview {
             members: Vec::new(),
             replaced,
             outlines: Vec::new(),
+            originals: Vec::new(),
             error: None,
             refused: None,
             warning: None,

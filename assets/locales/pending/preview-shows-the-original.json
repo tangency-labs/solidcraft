@@ -1,0 +1,20 @@
+{
+  "ar": {
+    "prefs.cut_preview_tint_tool_help": "ترسم المعاينة أداة القطع كطيف أحمر شبه شفاف. عند الإيقاف يكون الطيف شفافًا تمامًا ولا يُرسم سوى محيطه."
+  },
+  "en": {
+    "prefs.cut_preview_tint_tool_help": "A preview draws the tool of a cut as a red see-through shape. When off, only the tool's outline is drawn."
+  },
+  "he": {
+    "prefs.cut_preview_tint_tool_help": "תצוגה מקדימה מציירת את כלי החיתוך כרוח אדומה שקופה. כשהאפשרות כבויה הרוח שקופה לחלוטין, ומצויר רק קו המתאר שלה."
+  },
+  "ja": {
+    "prefs.cut_preview_tint_tool_help": "プレビューでは、カットのツールを赤い透過ゴーストで描画します。オフにすると、ゴーストは完全に透明になり、輪郭のみが描画されます。"
+  },
+  "vi": {
+    "prefs.cut_preview_tint_tool_help": "Bản xem trước vẽ công cụ của phép cắt thành bóng mờ đỏ trong suốt. Khi tắt, bóng mờ hoàn toàn trong suốt, chỉ vẽ đường viền của nó."
+  },
+  "zh": {
+    "prefs.cut_preview_tint_tool_help": "预览会将切除工具绘制为红色半透明虚影。关闭时，虚影完全透明，只绘制其轮廓。"
+  }
+}

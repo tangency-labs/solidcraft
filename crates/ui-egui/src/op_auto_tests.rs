@@ -342,10 +342,12 @@ fn a_check_for_inputs_since_changed_is_stopped() {
 /// Extruding from a face, the body the sketch is on (the Join's target) is not lit: drawn whole in
 /// the selected colour it hid the sketch being extruded (owner, 0.67). The view leaves it as it
 /// is, and the joined body that stands in for it keeps the body's own colour, with only the
-/// material the extrude adds tinted, on every frame while a distance is typed or dragged.
+/// material the extrude adds tinted (where Graphics tints new surface at all), on every frame
+/// while a distance is typed or dragged.
 #[test]
 fn a_join_shown_in_the_preview_tints_only_what_it_adds() {
     let mut h = cube();
+    h.app.preferences.preview_tint_new_faces = true;
     h.app.run("sketch.create", json!({"plane": {"face": [5, 5, 10]}})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
