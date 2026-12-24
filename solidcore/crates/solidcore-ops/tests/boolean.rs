@@ -20300,3 +20300,108 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
         assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
     }
 }
+
+/// Stacked B-spline extrusions sharing the same generator domain must merge across their seam
+/// even when an end control leg is short enough that the 2% cover-domain pad would push the
+/// polynomial continuation past a fold (`cover_coincident_surface_deferring_trims`).
+#[test]
+fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continuation_fold() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+    // tan(1.5°) without trig in ops tests (docs/layers.md §4).
+    let slope = 0.026_185_921_565_859_996_f64;
+    let b_coeff = (30.0 - 40.0 * slope) / 1600.0;
+    let mut knots = vec![0.0; 4];
+    for i in 1..=8_i32 {
+        knots.push(f64::from(i) / 18.0);
+    }
+    knots.extend([0.5, 0.5, 0.5]);
+    for i in 10..=17_i32 {
+        knots.push(f64::from(i) / 18.0);
+    }
+    knots.extend([1.0; 4]);
+    assert_eq!(knots.len(), 27);
+
+    let profile = |z: f64, leg: f64| -> Vec<Curve> {
+        let mut left: Vec<[f64; 4]> = (0..23_i32)
+            .map(|i| {
+                let x = -40.0 + 40.0 * f64::from(i) / 22.0;
+                let y = 30.0 + slope * x - b_coeff * x * x;
+                [x, y, z, 1.0]
+            })
+            .collect();
+        left[11] = [
+            0.5 * (left[10][0] + left[12][0]),
+            0.5 * (left[10][1] + left[12][1]),
+            z,
+            1.0,
+        ];
+        left[21] = [
+            left[22][0] + leg * (left[21][0] - left[22][0]),
+            left[22][1] + leg * (left[21][1] - left[22][1]),
+            z,
+            1.0,
+        ];
+        let right: Vec<[f64; 4]> = left.iter().rev().map(|p| [-p[0], p[1], z, 1.0]).collect();
+        vec![
+            Curve::Nurbs {
+                degree: 3,
+                points: left,
+                knots: knots.clone(),
+            },
+            Curve::Nurbs {
+                degree: 3,
+                points: right,
+                knots: knots.clone(),
+            },
+            Curve::Line {
+                start: [40.0, 0.0, z],
+                end: [-40.0, 0.0, z],
+            },
+        ]
+    };
+
+    for leg in [1.0, 0.3, 0.1, 0.01] {
+        let lower = extrude(
+            &profile(0.0, leg),
+            [0.0, 0.0, 1.0],
+            21.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let upper = extrude(
+            &profile(21.0, leg),
+            [0.0, 0.0, 1.0],
+            40.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let want_vol = lower.volume(1e-9).unwrap() + upper.volume(1e-9).unwrap();
+        let joined = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+        {
+            let mut k = solidcore::Kernel::default();
+            let mut b = joined.lock();
+            let edges = b.edge_list().to_vec();
+            let verts: Vec<_> = b.vertices().ids().collect();
+            solidcore::topology::brep::p5::remove_topological_joins(&mut k, &mut b, &edges, &verts)
+                .unwrap();
+        }
+        let faces = joined.lock().face_list().len();
+        assert_eq!(
+            faces, 5,
+            "leg={leg}: expected 5 merged faces after remove_topological_joins, got {faces}"
+        );
+        let got_vol = joined.volume(1e-9).unwrap();
+        assert!(
+            (got_vol - want_vol).abs() <= 1e-7 * want_vol,
+            "leg={leg}: volume {got_vol} vs {want_vol}"
+        );
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "leg={leg}: {}", report.text);
+    }
+}

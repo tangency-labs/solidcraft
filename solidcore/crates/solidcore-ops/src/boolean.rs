@@ -49,7 +49,7 @@ use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
-use crate::session::{read_locked, run_on, run_taking};
+use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, Order, PointLocation, Result};
 
 /// Which boolean.
@@ -170,14 +170,17 @@ fn take(b: &Body) -> (Brep, Proof) {
     b.take_held()
 }
 
-/// Sets how the spheres of `b`'s faces take a point's latitude
-/// ([`Sphere::set_latitude_from_axis`](solidcore::surface::sphere::Sphere::set_latitude_from_axis)).
-fn latitudes_from_axis(b: &mut Brep, on: bool) -> KernelResult<()> {
+/// Sets how the operation reads the spheres of `b`'s faces: how it takes a point's latitude
+/// ([`Sphere::set_latitude_from_axis`](solidcore::surface::sphere::Sphere::set_latitude_from_axis))
+/// and whether a face may grow up to a pole
+/// ([`Sphere::set_poles_in`](solidcore::surface::sphere::Sphere::set_poles_in)).
+fn read_balls(b: &mut Brep, reading: BallReading) -> KernelResult<()> {
     for f in b.face_list().to_vec() {
         if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
             if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
                 if let SurfaceKind::Sphere(sphere) = surface.kind_mut() {
-                    sphere.set_latitude_from_axis(on);
+                    sphere.set_latitude_from_axis(reading.from_axis);
+                    sphere.set_poles_in(reading.poles_in);
                 }
             }
         }
@@ -185,10 +188,10 @@ fn latitudes_from_axis(b: &mut Brep, on: bool) -> KernelResult<()> {
     Ok(())
 }
 
-/// `done` with its body's spheres taking a point's latitude as every other body's do.
-fn latitudes_put_back(mut done: Done) -> KernelResult<Done> {
+/// `done` with its body's spheres read as every other body's are.
+fn balls_put_back(mut done: Done) -> KernelResult<Done> {
     if let Done::Body(b, _) = &mut done {
-        latitudes_from_axis(b, false)?;
+        read_balls(b, BallReading::USUAL)?;
     }
     Ok(done)
 }
@@ -288,15 +291,15 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
     // imprinted: refused here by that reason. Only here: inside a fillet or an offset the same
     // kernel failure stays the generic one their fallbacks act on.
     let not_imprinted = std::cell::Cell::new(None);
-    let from_axis = crate::session::latitude_from_axis();
+    let balls = crate::session::ball_reading();
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
         let expect = expect_of(k, &mut operands, contract)?;
         let [(mut ca, _), (mut cb, _)] = operands;
-        if from_axis {
-            latitudes_from_axis(&mut ca, true)?;
-            latitudes_from_axis(&mut cb, true)?;
+        if balls != BallReading::USUAL {
+            read_balls(&mut ca, balls)?;
+            read_balls(&mut cb, balls)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
@@ -335,8 +338,8 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
                 not_imprinted.set(Some(e.operation()));
             }
         }
-        if from_axis {
-            return latitudes_put_back(done?);
+        if balls != BallReading::USUAL {
+            return balls_put_back(done?);
         }
         done
     });
@@ -1100,14 +1103,14 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         return Err(Error::Argument);
     }
     usable("union_all", &bodies)?;
-    let from_axis = crate::session::latitude_from_axis();
+    let balls = crate::session::ball_reading();
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
         let mut breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
-        if from_axis {
+        if balls != BallReading::USUAL {
             for b in &mut breps {
-                latitudes_from_axis(b, true)?;
+                read_balls(b, balls)?;
             }
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
@@ -1139,8 +1142,8 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
             }
             None => Ok(Done::Empty),
         }?;
-        if from_axis {
-            return latitudes_put_back(done);
+        if balls != BallReading::USUAL {
+            return balls_put_back(done);
         }
         Ok(done)
     })?;

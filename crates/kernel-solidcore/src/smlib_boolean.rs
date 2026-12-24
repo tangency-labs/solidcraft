@@ -25,7 +25,7 @@ mod smlib {
 
     #[cfg(test)]
     thread_local! {
-        /// For tests: how often this thread ran a boolean of two bodies, second tries counted.
+        /// For tests: how often this thread ran a boolean of two bodies, further tries counted.
         static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -52,7 +52,7 @@ mod smlib {
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
-    /// a spherical face still fails, once more with the latitudes on it found the other way
+    /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
     /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
@@ -142,9 +142,10 @@ mod smlib {
         }
     }
 
-    /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
-    /// `operands` has a spherical face and the first answer fails `passes`
-    /// ([`solidcore_ops::session::settling_latitudes`], #37283).
+    /// `attempt`, tried again with the spheres read the other ways where one of `operands` has a
+    /// spherical face and the first answer fails `passes`: every latitude taken from the distance
+    /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
+    /// ([`solidcore_ops::session::settling_latitudes`]).
     fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
         let mut attempt = attempt;
         if operands.iter().any(|b| has_ball_face(b)) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
