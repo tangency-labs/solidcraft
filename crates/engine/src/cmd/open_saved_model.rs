@@ -2871,6 +2871,7 @@ mod tests {
             opened: opened.doc.clone(),
             rebuilt: opened.model.state(),
             bodies: Vec::new(),
+            now_built: super::NowBuilt::default(),
             refused: refused.then_some(combine).into_iter().collect(),
             new: Vec::new(),
         }
@@ -2887,7 +2888,7 @@ mod tests {
         let early = rebuilt_beside(&combined(20.0, true), true);
         let mut s = combined(20.0, true);
         s.execute("solid.box", &json!({"body_name": "C", "length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "operation": "new"})).unwrap();
-        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        let said = super::keep_edited(&mut s, &early, &super::NowBuilt::default()).said.join(" ");
         assert_eq!(shown(&s), ["A", "C"], "{said}");
         assert!(said.contains("B is left out"), "{said}");
     }
@@ -2898,7 +2899,7 @@ mod tests {
     fn a_refused_combines_tool_edited_meanwhile_stays() {
         let early = rebuilt_beside(&combined(20.0, true), true);
         let mut s = combined(21.0, true);
-        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        let said = super::keep_edited(&mut s, &early, &super::NowBuilt::default()).said.join(" ");
         assert_eq!(shown(&s), ["A", "B"], "{said}");
         assert!(said.contains("no longer builds") && !said.contains("left out"), "{said}");
     }
@@ -2909,7 +2910,7 @@ mod tests {
     fn a_combine_only_the_edit_broke_is_not_called_refused() {
         let early = rebuilt_beside(&combined(20.0, false), false);
         let mut s = combined(20.0, true);
-        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        let said = super::keep_edited(&mut s, &early, &super::NowBuilt::default()).said.join(" ");
         assert_eq!(shown(&s), ["A", "B"], "{said}");
         assert!(said.is_empty(), "{said}");
     }
@@ -2921,7 +2922,7 @@ mod tests {
         let early = rebuilt_beside(&combined(20.0, true), true);
         let mut s = combined(20.0, true);
         s.execute("solid.fillet", &json!({"edges": [[20, 20, 10]], "radius": 2})).unwrap();
-        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        let said = super::keep_edited(&mut s, &early, &super::NowBuilt::default()).said.join(" ");
         assert_eq!(shown(&s), ["A", "B"], "{said}");
         assert!(s.model.results.last().unwrap().error.is_none() && !said.contains("left out"), "{said}");
     }
