@@ -2810,8 +2810,14 @@ impl ModelState {
         }
         // A join of an older design has no record: which piece has the name of each body it splits is
         // told now, while the faces' history is here (a cached result has none), for the session to
-        // store when the design first shows the join (#38721).
-        if f.name_kept_by.is_none() && self.split_off.contains_key(&f.id) && records_kept_piece(f) && !names_pieces_by_size(f) {
+        // store when the design first shows the join (#38721). Built on a cached result, the pieces
+        // may be in another order than their history gives: nothing is told then.
+        if f.name_kept_by.is_none()
+            && self.split_off.contains_key(&f.id)
+            && records_kept_piece(f)
+            && !names_pieces_by_size(f)
+            && before.has_face_history()
+        {
             let named = kernel::guard(&f.name, || Ok(self.first_pieces(f.id))).unwrap_or_default();
             if !named.is_empty() {
                 self.name_kept_by.insert(f.id, named);

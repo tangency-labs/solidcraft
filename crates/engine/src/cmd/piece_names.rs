@@ -44,8 +44,9 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             }
             let Some(after) = state_after(s, *id).filter(|state| !state.split_off(*id).is_empty()) else { continue };
             let mut bodies = after.bodies_split_by_join(*id);
-            if bodies.is_empty() && !fresh {
-                // Results taken from a saved model don't say what their faces came from.
+            if !fresh && (bodies.is_empty() || !after.has_face_history()) {
+                // Results taken from a saved model don't say what their faces came from, and what was made
+                // from them may have its pieces in another order.
                 fresh = true;
                 evaluate_afresh(s);
                 bodies = state_after(s, *id).map(|state| state.bodies_split_by_join(*id)).unwrap_or_default();
@@ -118,7 +119,7 @@ pub(crate) fn may_split_first(doc: &Document) -> bool {
 }
 
 /// A result says which piece has the name of the body a join split ([`ModelState::name_kept_by`])
-/// where it was evaluated with the history of its faces. Where a join without a record splits a body
+/// where that and all it was built on were evaluated with the history of their faces. Where a join without a record splits a body
 /// that it did not split in `was`, the state before the command, and its result doesn't say it, the
 /// design is evaluated here, once, for the names to be stored.
 pub(crate) fn evaluate_first_splits(s: &mut Session, was: &ModelState) {
@@ -133,11 +134,17 @@ pub(crate) fn evaluate_first_splits(s: &mut Session, was: &ModelState) {
     }
 }
 
-/// Evaluate the design with no result taken from a saved model.
+/// Evaluate the design with no result taken from a saved model. Cancelled part way, it keeps the
+/// model it has, which is whole.
 fn evaluate_afresh(s: &mut Session) {
     let mut model = solidcraft_doc::Model::new();
     model.set_validation(s.validation());
+    // A linked file that can't be read now keeps the shape it has.
+    model.take_last_imports(&s.model);
     model.evaluate_shared(&s.doc);
+    if solidcraft_doc::progress::cancelled() {
+        return;
+    }
     s.model = model;
     s.refresh();
 }
