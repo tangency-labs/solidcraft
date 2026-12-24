@@ -4291,6 +4291,23 @@ impl<'target> FilletSession<'target> {
         self.executive.concave_overflow_trim = on;
     }
 
+    /// Not upstream (#16948): whether a concave round whose rail leaves its face partway across
+    /// a sharp convex edge and comes back across it rides that edge between the two crossings
+    /// (`fillet_solver/p5/edge_ride.rs`), instead of being refused as running off its face. Off
+    /// by default: a caller turns it on to build again a round that was refused
+    /// ([`Self::left_an_edge_ride`]), so every round that builds without it keeps its result.
+    /// Set it before [`Self::do_filleting`].
+    pub fn set_ride_edges(&mut self, on: bool) {
+        self.executive.ride_edges = on;
+    }
+
+    /// Whether a rail of this session could ride a sharp edge partway ([`Self::set_ride_edges`])
+    /// and was judged as running off its face, the ride being off.
+    #[must_use]
+    pub fn left_an_edge_ride(&self) -> bool {
+        self.executive.left_edge_ride
+    }
+
     /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
     /// (`true`: the ball touches the edge and stays tangent to the other face,
     /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed
@@ -4341,11 +4358,13 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
-    /// (a rail's run off its face handed to the walls beyond it), whatever the session's
-    /// outcome.
+    /// (a rail's run off its face handed to the walls beyond it), or rode a sharp edge partway
+    /// where that is on ([`Self::set_ride_edges`], #16948), whatever the session's
+    /// outcome: a blend that took either and failed is built again with the trim off, and gets
+    /// main's refusal.
     #[must_use]
     pub fn took_concave_overflow_trim(&self) -> bool {
-        self.executive.took_concave_overflow_trim
+        self.executive.took_concave_overflow_trim || self.executive.took_edge_ride
     }
 
     /// Whether a rail of this session's blends crosses a gap in its face that the blend ends at,
@@ -7871,6 +7890,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
     }
     fn trims_concave_overflow(&self) -> bool {
         self.executive.concave_overflow_trim
+    }
+    fn rides_edges(&self) -> bool {
+        self.executive.ride_edges
     }
     fn runs_on_past_gaps(&self) -> bool {
         self.executive.options.run_on_past_gaps

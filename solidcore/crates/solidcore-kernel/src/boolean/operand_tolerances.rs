@@ -796,6 +796,13 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
 pub struct CoarserTolerance(f64);
 
 impl CoarserTolerance {
+    /// How far past what the coarser operand's tolerance allows an entity may have come, as a
+    /// share of it. An edge's trims, made in the boolean where the operand had none, raise its
+    /// tolerance by what their proved distance is above the edge's gap: about 1.5e-5 of it.
+    /// Without this a result was refused or made by whether the operand had been measured before,
+    /// which makes its trims (tangency-labs/solidcraft#38238).
+    const HAIR: f64 = 1e-3;
+
     /// That of `operands` as they go into the boolean, after [`matched_tolerances`].
     #[must_use]
     pub fn of(operands: [&Brep; 2]) -> Self {
@@ -804,15 +811,17 @@ impl CoarserTolerance {
     }
 
     /// Raises the tolerance of the result `r` just enough to cover its widest entity's
-    /// ([`cover_widest_tolerance`]), where the coarser operand's allows that one: the check then
-    /// says the same whichever operand came first. A wider one is left for it to refuse, and a
-    /// result the check takes as it is ([`tolerance_too_wide`]) keeps its tolerance.
+    /// ([`cover_widest_tolerance`]), where the coarser operand's allows that one, but for a hair
+    /// ([`Self::HAIR`]): the check then says the same whichever operand came first. A wider one is
+    /// left for it to refuse, and a result the check takes as it is ([`tolerance_too_wide`]) keeps
+    /// its tolerance.
     ///
     /// # Errors
     /// Those of [`cover_widest_tolerance`] and [`tolerance_too_wide`].
     pub fn cover(self, k: &Kernel, r: &mut Brep) -> Result<()> {
-        if self.0 > r.tolerance()
-            && widest_tolerance(r)? < LARGE_SMALL_SIZE_RATIO * self.0
+        let widest = widest_tolerance(r)?;
+        if widest >= LARGE_SMALL_SIZE_RATIO * r.tolerance()
+            && widest < LARGE_SMALL_SIZE_RATIO * self.0 * (1.0 + Self::HAIR)
             && tolerance_too_wide(k, r)?
         {
             cover_widest_tolerance(k, r)?;
@@ -862,6 +871,20 @@ mod tests {
                 r.tolerance()
             );
         }
+        // An edge that came in just under its own body's limit, and is a hair past it once its
+        // trims are made: covered, though neither operand is coarser than the result.
+        let mut raised = brep_copy(&mut k, &wide).unwrap();
+        CoarserTolerance(4e-5 / (1.0 + 2e-5))
+            .cover(&k, &mut raised)
+            .unwrap();
+        assert!(raised.tolerance() > 4e-5, "{}", raised.tolerance());
+        let mut own = brep_copy(&mut k, &plain).unwrap();
+        let limit = LARGE_SMALL_SIZE_RATIO * own.tolerance();
+        edge::set_tolerance(&mut own, e, limit * (1.0 + 2e-5), true, true).unwrap();
+        CoarserTolerance::of([&plain, &plain])
+            .cover(&k, &mut own)
+            .unwrap();
+        assert!(own.tolerance() > before, "{}", own.tolerance());
     }
 
     /// Parallel supports inside the native coincidence reach must not shrink
