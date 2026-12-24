@@ -1048,8 +1048,11 @@ pub struct DocumentParam {
     pub expression: String,
     /// `mm`, `deg` or empty (no unit).
     pub unit: String,
-    /// What the expression comes to; `null` when it doesn't evaluate.
+    /// What the expression comes to, in mm for a length and degrees for an angle; `null` when
+    /// it doesn't evaluate.
     pub value: Option<f64>,
+    /// Its value in its own unit, as the Parameters window shows it; `null` when it doesn't evaluate.
+    pub display_value: Option<f64>,
     /// Whether a dimension or feature made it, not the user.
     pub model: bool,
     pub comment: String,

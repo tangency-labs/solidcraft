@@ -2414,7 +2414,8 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     // What drew it (gpu, gpu-software or cpu), and the warning a CPU render carries.
     let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "warning": capture::warning(png.renderer)});
     if let Some(path) = q.path {
-        if let Err(e) = vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
+        // Through vfs like a screenshot: the web app stores it or hands it out (#34697).
+        if let Err(e) = vfs::write(&path, &png.bytes) {
             return err(e);
         }
         reply["path"] = json!(path);
@@ -2684,6 +2685,9 @@ pub(crate) fn handle_background_slot(
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
+    // Links an app-only model brings into a background tab are read again later within its folders.
+    let brought_in =
+        req.app_only.then(|| request_scope_for_control(session, req).ok().flatten().map(|scope| (session.doc.links.clone(), scope))).flatten();
     let reply = if req.chat_turn.is_some() {
         let chat = shared_chat.unwrap_or(agent_chat);
         let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
@@ -2694,6 +2698,9 @@ pub(crate) fn handle_background_slot(
     } else {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
     };
+    if let Some((before, scope)) = brought_in {
+        crate::linked_source::remember_links_brought_in(&before, &session.doc.links, &scope);
+    }
     session.set_background_checks(background);
     reply
 }
@@ -2843,7 +2850,6 @@ fn background_only_refusal(id: &str) -> Option<String> {
                 | "file.revert_saved"
                 | "file.save_all"
                 | "file.send_to_slicer"
-                | "component.insert_design"
                 | "doc.recover"
                 | "view.pick"
                 | "timeline.play"
@@ -6921,6 +6927,38 @@ pub(crate) mod tests {
         let v = vfs::scoped(Some(vfs::PathScope::new([root.clone()])), || save_screenshot(&image, Some(&outside)));
         assert!(v["ok"] == false && v["error"].as_str().is_some_and(|e| e.contains("outside the folders this agent may use")), "{v}");
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing written outside");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A model render is written through `vfs` too, so the web app stores it or hands it out as a
+    /// download instead of failing in `std::fs` (#34697). A folder the scope may only read takes
+    /// no render, which shows the write goes through `vfs::write`, not a read check and std.
+    #[test]
+    fn model_renders_are_written_through_vfs() {
+        if !crate::gpu::test_picture_renderer() {
+            return;
+        }
+        let base = vfs::temp_dir().join(format!("solidcraft-render-vfs-{}", std::process::id()));
+        let (root, read_only) = (base.join("root"), base.join("read-only"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&read_only).unwrap();
+        let scope = || Some(vfs::PathScope::new([root.clone(), read_only.clone()]).with_read_only([read_only.clone()]));
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        let mut call = |path: &std::path::Path| {
+            let (req, _rx) = ControlRequest::new("ui.render", json!({"path": path.to_string_lossy(), "width": 32, "height": 32}));
+            vfs::scoped(scope(), || match handle(&mut app, &crate::fonts::test_context(), &req) {
+                Outcome::Done(v) => v,
+                Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
+            })
+        };
+        let inside = root.join("render.png");
+        assert_eq!(call(&inside)["ok"], true);
+        assert!(image::load_from_memory_with_format(&std::fs::read(&inside).unwrap(), image::ImageFormat::Png).is_ok());
+        let v = call(&read_only.join("render.png"));
+        assert_eq!(v["ok"], false, "a folder the scope may only read takes no render: {v}");
+        assert_eq!(std::fs::read_dir(&read_only).unwrap().count(), 0, "nothing written in the read-only folder");
         let _ = std::fs::remove_dir_all(&base);
     }
 

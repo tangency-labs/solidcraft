@@ -136,7 +136,11 @@ refused with the errors named.
 
 A Creo file is always read with cadmpeg straight into B-rep. cadmpeg reads Creo's planes, many
 cylinders, cones, tori and spheres, and B-spline surfaces; a face it cannot read yet is left out
-and the import says what was not brought over. An assembly (`.asm`) holds only where its
+and the import says what was not brought over. Many real parts come in incomplete this way: such
+a part is an open surface, not a solid, and the import says so first. Export it as STEP from Creo
+to get all of it. Sizes follow the file's own unit (inches, millimetres or centimetres); when
+the unit is not one of these the import takes millimetres and says so, naming the file when it
+is one of an assembly. An assembly (`.asm`) holds only where its
 components go: each part and subassembly is read from the file of that name in the assembly's
 folder (the latest version when several are saved, `bracket.prt.3` over `bracket.prt.2`), and a
 component whose file is not there is left out with a warning naming the file. Placing a part
@@ -259,9 +263,11 @@ it. The Send to Slicer window shows the print face of each body being sent in it
 face** row. A face you pick there in the viewport becomes the print face of its body, in place
 of the one it had; take a face out of the row to clear its body's. Each send then turns a
 copy of the body so the print face points down at Z = 0, with its centre of mass over the
-origin; the design itself does not move. The face is tinted and outlined in the viewport, and a
-copy made with Move/Copy or Mirror keeps it. A print face that is gone or no longer flat is
-reported, and the body is sent as it lies. Curved faces and mesh bodies can't be print faces.
+origin; the design itself does not move. This goes for STEP too, and in a 3MF or a STEP the
+bodies of one placed component are turned together. The face is tinted and outlined in the
+viewport, and a copy made with Move/Copy or Mirror keeps it. A print face that is gone or no
+longer flat is reported, and the body is sent as it lies. Curved faces and mesh bodies can't be
+print faces.
 Scripts and agents can write the same laid-down copies to an STL or 3MF file without a slicer:
 `file.export_stl`, `file.export_3mf`, `file.export` and `file.save_mesh` take
 `lay_on_print_faces: true`, and the reply names the bodies that were laid on their print face.
