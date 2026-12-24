@@ -4727,6 +4727,78 @@ fn two_solids_touching_along_an_edge_survive_a_round_trip_and_booleans() {
     }
 }
 
+/// #39222: a 10 x 4 x 4 block with a notch along y whose tip runs along the middle of its bottom
+/// face for 1 < y < 3, then the slice of one end of the notch (2 < y < 3, or 1 < y < 2) below
+/// z = `top` cut off. The slice's end wall lies in the plane of the notch's end wall, and the
+/// notch's outline there touches the block's bottom edge at the end of the tip. The merge made
+/// one face of the two walls and left that point behind as a loop of its own, on the outline of
+/// the same face: "Face has Coincident Vertices", "Face Loops must not share a Vertex".
+///
+/// The notch's section is `area(z)` below z, so the notch takes `2 area(4)` off the block's 160
+/// and the slice `10 top - area(top)`.
+#[test]
+fn a_cut_ending_where_a_notch_ends_leaves_one_outline_on_their_common_wall() {
+    all_fixes();
+    let sized = |corner: [f64; 3], size: [f64; 3]| make_box(corner, size).unwrap();
+    // z/2 to each side up to z = 2, then back to the middle at z = 4: the tip on the bottom and
+    // the top point on the top face
+    let diamond = [[0.0, 0.0], [1.0, 2.0], [0.0, 4.0], [-1.0, 2.0]];
+    let diamond_area = |z: f64| {
+        if z <= 2.0 {
+            z * z / 2.0
+        } else {
+            4.0 - (4.0 - z) * (4.0 - z) / 2.0
+        }
+    };
+    // 0.6 z to the right and 0.2 z to the left, open at the top
+    let vee = [[0.0, 0.0], [3.0, 5.0], [-1.0, 5.0]];
+    let vee_area = |z: f64| 0.4 * z * z;
+    for (name, corners, tops) in [
+        ("diamond", &diamond[..], [1.0, 2.5, 3.0]),
+        ("vee", &vee[..], [1.0, 3.0, 5.0]),
+    ] {
+        let area = |z: f64| {
+            if name == "vee" {
+                vee_area(z)
+            } else {
+                diamond_area(z)
+            }
+        };
+        let at = |i: usize| {
+            let [x, z] = corners[i % corners.len()];
+            [x, 1.0, z]
+        };
+        let outline: Vec<_> = (0..corners.len())
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect();
+        let along = [0.0, 1.0, 0.0];
+        let notch = extrude(&outline, along, 2.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let block = sized([-5.0, 0.0, 0.0], [10.0, 4.0, 4.0]);
+        let notched = boolean(block, notch, BooleanOp::Subtract).unwrap().unwrap();
+        for top in tops {
+            for from in [1.0, 2.0] {
+                for operand in [notched.copy().unwrap(), round_tripped(&notched)] {
+                    let what = format!("{name}, slice below {top} from y = {from}");
+                    let slice = sized([-6.0, from, -1.0], [12.0, 1.0, top + 1.0]);
+                    let cut = boolean(operand, slice, BooleanOp::Subtract)
+                        .unwrap()
+                        .unwrap();
+                    let height = top.min(4.0);
+                    let want = 160.0 - 2.0 * area(4.0) - (10.0 * height - area(height));
+                    for b in [&cut, &round_tripped(&cut)] {
+                        let report = b.check(CheckLevel::All).unwrap();
+                        assert!(report.is_valid(), "{what}:\n{}", report.text);
+                        assert!(near(volume(b), want), "{what}: {} vs {want}", volume(b));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// An 80 x 75 x 48 block (x from 0, y from -75, z from 0) less a stadium through it along y:
 /// two half circles of radius 16 centred at x = 21 and 59, joined by flat sides 32 apart, its
 /// bottom side at z = `bottom`. The stadium's flat bottom meets each half circle at a vertex
