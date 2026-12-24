@@ -11914,6 +11914,12 @@ mod drafts {
         assert_eq!(c.to_smb(false).unwrap(), before);
     }
 
+    /// The angle whose tangent is `t`: a test's own draft angle, no geometry of ops.
+    #[allow(clippy::disallowed_methods)]
+    fn atan(t: f64) -> f64 {
+        det::atan(t)
+    }
+
     /// solidcraft#38627: a cylinder drafted until its top is a point is a cone, whatever the
     /// typed angle's rounding leaves there: the exact angle, a radius of a rounding, and one up to
     /// twice the tolerance either side of 0. At the origin and far out (the issue's parts). Its
@@ -11936,7 +11942,7 @@ mod drafts {
             ] {
                 let c = make_cylinder(at, r, h).unwrap();
                 let o = order(&c);
-                let angle = det::atan((r - top) / h);
+                let angle = atan((r - top) / h);
                 let made = draft(&c, &o, &[curved(&c, &o)], at, Z, Z, angle);
                 let faces = c.counts().unwrap()[0];
                 let failures = c.check(crate::CheckLevel::All).unwrap().failures;
@@ -11947,6 +11953,22 @@ mod drafts {
                         "R {r} H {h} at {at:?}, top {top}: {made:?}, {faces} faces, {off}"
                     ));
                 }
+            }
+        }
+        // and a small top that is an edge stays one, far out too
+        for (r, h, at, top) in [
+            (0.3, 0.5, far, 1e-4),
+            (1.2372, 0.8818, [44_547.775, 50_000.0, 34_274.0], 3e-5),
+        ] {
+            let c = make_cylinder(at, r, h).unwrap();
+            let o = order(&c);
+            let made = draft(&c, &o, &[curved(&c, &o)], at, Z, Z, atan((r - top) / h));
+            let faces = c.counts().unwrap()[0];
+            let off = rel(volume(&c), PI * h * (r * r + r * top + top * top) / 3.0);
+            if made.is_err() || faces != 3 || off > 1e-8 {
+                wrong.push(format!(
+                    "R {r} H {h} at {at:?}, top {top}: {made:?}, {faces} faces, {off}"
+                ));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -11971,7 +11993,7 @@ mod drafts {
             [0.0, 0.0, 20.0],
             Z,
             Z,
-            det::atan(3.0 / 12.0),
+            atan(3.0 / 12.0),
         )
         .unwrap();
         assert_eq!(block.counts().unwrap()[0], 7);
@@ -11986,7 +12008,7 @@ mod drafts {
             [0.0, 0.0, 12.0],
             Z,
             Z,
-            -det::atan(3.0 / 12.0),
+            -atan(3.0 / 12.0),
         )
         .unwrap();
         assert_eq!(pin.counts().unwrap()[0], 2);
@@ -11995,7 +12017,7 @@ mod drafts {
         // r 10 at the base, 8 at the top, 20 tall: the generators turn from 1 in 10 to 1 in 2
         let cone = make_cone([0.0; 3], 10.0, 8.0, 20.0).unwrap();
         let o = order(&cone);
-        let turn = det::atan(0.5) - det::atan(0.1);
+        let turn = atan(0.5) - atan(0.1);
         draft(&cone, &o, &[curved(&cone, &o)], [0.0; 3], Z, Z, turn).unwrap();
         assert_eq!(cone.counts().unwrap()[0], 2);
         assert!(rel(volume(&cone), PI * 100.0 * 20.0 / 3.0) < 1e-9);

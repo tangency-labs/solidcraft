@@ -897,6 +897,17 @@ changes no faster than the point moves). Beside a drafted surface of another kin
 kind of blend, every such feature comes off. A feature that fails to come off or go back on
 leaves the draft as it was without it (the body rolled back), never a new refusal.
 
+**A cylinder or cone drafted to a point** (`offset/draft/tip.rs`, solidcraft#38627). The angle
+typed for that is a rounded number, so with R0 the radius on the neutral plane and h the end's
+height above it, the end's radius R0 + h tan(atan t − s θ) is not 0 but some rounding of it, either
+side. A rim that small is no edge the body can hold, and below 0 there is no cone. An end within
+twice the body's tolerance of 0 (two points of such a rim are within reach of each other at their
+tolerances) is closed to a point, by the draft whose slope is exactly −R0 / h
+(`Cone::drafted_on_its_net`); between the hinge and the end no point of the face moves by more than
+that end's radius. Only where the draft as typed has no cone, or the operation refuses it
+(`closed_to_tips`); that failing too, the first refusal stands. A cone that closes farther below the
+end than that is refused as before (`DraftRefusal::ConeCloses`).
+
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one
 material region and no cavity), the draft removes the set W = { r_new(z) ≤ ρ ≤ r_old(z) } over
