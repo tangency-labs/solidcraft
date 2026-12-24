@@ -3824,6 +3824,39 @@ fn a_coil_of_120_turns_is_cut_from_a_cylinder() {
     assert!(rel(cut, 19611.3710) < 1e-5, "{cut}");
 }
 
+/// The edge of a square spring's inner wall takes a round after Offset Face moved that wall
+/// (#38101). The round ends beside a corner of the moved wall's extended surface, where the
+/// following of its middle stepped past the corner and stopped, and the round was refused.
+///
+/// The volume cut is known without building anything: (1 - pi/4) r^2 of the square corner, for
+/// the walls meet at a right angle all along the edge, times the edge's length, a helix of
+/// radius 4 and pitch 2, of 12.6060 mm in half a turn: 0.1082 mm3. The round's section lies a little
+/// further out than the edge, under r of 4, so the exact volume is under 5% more.
+#[test]
+fn a_springs_moved_wall_takes_a_round_on_its_edge() {
+    use std::f64::consts::{PI, TAU};
+    for (turns, edge) in [(0.5, [1.588592, 3.671019, 0.87]), (1.0, [-3.236068, 2.351141, 1.3])] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.coil",
+            json!({"diameter": 10, "pitch": 2, "revolutions": turns, "section": "square", "section_size": 1, "body_name": "Spring"}),
+        );
+        let middle = PI * turns;
+        run(
+            &mut s,
+            "solid.offset_face",
+            json!({"faces": [[4.5 * middle.det_cos(), 4.5 * middle.det_sin(), turns]], "body": "Spring", "distance": 0.5}),
+        );
+        let whole = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 0.2}));
+        let cut = whole - volume(&mut s);
+        let edge = turns * ((TAU * 4.0) * (TAU * 4.0) + 4.0).sqrt();
+        let want = (1.0 - PI / 4.0) * 0.2 * 0.2 * edge;
+        assert!(rel(cut, want) < 0.05, "{turns} turns: {cut} for {want}");
+    }
+}
+
 #[test]
 fn coil_and_loft_to_a_point() {
     use std::f64::consts::{PI, TAU};
