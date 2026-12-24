@@ -1429,6 +1429,37 @@ fn section_point(x: f64, y: f64, z: f64) -> solidcraft_engine::Sel {
 }
 
 #[test]
+fn section_first_click_takes_each_origin_plane() {
+    for name in ["XY", "XZ", "YZ"] {
+        let mut h = harness();
+        // Keep the box away from the three squares. A coincident face is a valid support too.
+        h.app.run("solid.box", json!({"corner":[25,25,25],"length":20,"width":20,"height":10})).unwrap();
+        h.app.start("inspect.section");
+        h.frames(3);
+        h.step(&json!({"click":{"plane":name}})).unwrap();
+        let picks = section_dialog(&h).2;
+        assert!(matches!(&picks[..], [solidcraft_engine::Sel::Plane { name: picked, feature: None }] if picked == name), "{name}: {picks:?}");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{name}");
+        only_cut(&h);
+    }
+}
+
+#[test]
+fn section_first_click_prefers_a_flat_face_to_an_origin_axis() {
+    use crate::viewport::{Hit, candidate, candidates};
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let face = crate::dialogs::face_sel(&h.app.session, cad_values::Vec3::new(60., 18., 15.)).unwrap();
+    let Sel::Face { body, index, point } = face else { panic!() };
+    h.app.start("inspect.section");
+    let hits = [Hit::Axis { name: "Y".into(), feature: None }, Hit::Face { body, index, point }];
+    assert!(matches!(candidate(&h.app, &hits), Some((_, Sel::Face { .. }))));
+    assert!(candidates(&h.app, &hits).iter().any(|(_, sel)| matches!(sel, Sel::Axis { .. })));
+    assert!(matches!(candidate(&h.app, &hits[..1]), Some((_, Sel::Axis { .. }))));
+}
+
+#[test]
 fn section_keeps_a_single_planar_face_in_the_plane_field() {
     use crate::dialogs;
     use cad_values::Vec3;
@@ -1441,7 +1472,7 @@ fn section_keeps_a_single_planar_face_in_the_plane_field() {
     let d = h.app.dialog.as_ref().unwrap();
     let input = &d.inputs[0];
     assert!(!input.multi && d.listed.is_none());
-    assert_eq!(input.items, [face.clone()]);
+    assert_eq!(input.items, std::slice::from_ref(&face));
     assert_eq!(dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, input, &face), format!("{body} · face {index}"));
     let again = dialogs::face_sel(&h.app.session, Vec3::new(60., 18., 22.)).unwrap();
     assert!(crate::selection::same_item(&face, &again));
@@ -1484,7 +1515,7 @@ fn section_through_bores_previews_without_features_and_replaces_one_reference() 
     h.app.start("inspect.section");
     let mut d = h.app.dialog.take().unwrap();
     let s = &h.app.session;
-    assert_eq!(d.inputs[0].items, [a.clone()]);
+    assert_eq!(d.inputs[0].items, std::slice::from_ref(&a));
     assert!(d.listed.is_none());
     assert!(dialogs::apply_commands(&h.app, &d).is_err());
     let Sel::Edge { body, index, point } = b.clone() else { panic!() };
@@ -1511,7 +1542,7 @@ fn section_through_bores_previews_without_features_and_replaces_one_reference() 
     d.remove_listed(s, 0, 1, &b);
     d.pick(s, section_point(60., 10., 10.));
     assert!(d.error.as_deref().is_some_and(|e| e.contains("on the axis")), "{:?}", d.error);
-    assert_eq!(d.inputs[0].items, [a.clone()]);
+    assert_eq!(d.inputs[0].items, std::slice::from_ref(&a));
     assert!(dialogs::apply_commands(&h.app, &d).is_err());
     let preview = crate::viewport::section_preview(&h.app, &d);
     assert_eq!(preview.len(), 1);

@@ -9963,6 +9963,20 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
                 .map(|s| (h.clone(), crate::dialogs_assembly::woken_pick(app, snaps, crate::dialogs_move::component_pick(app, h, s))))
         };
         let first = hits.iter().filter(|h| snap_allowed(app, snaps, h)).find_map(take);
+        // The origin axes have a wider hit area than their strokes. A first
+        // section click can already define a cut on a plane under that area.
+        // Select Other keeps all candidates, including the axis.
+        if matches!(&first, Some((Hit::Axis { feature: None, name }, _)) if matches!(name.as_str(), "X" | "Y" | "Z"))
+            && matches!(&d.kind, crate::dialogs::Kind::Section { placement, .. } if placement.target == 0)
+            && d.inputs.first().is_some_and(|input| input.items.is_empty())
+            && !d.extra.contains_key("plane")
+            && let Some(support) =
+                hits.iter().filter(|h| matches!(h, Hit::Plane { .. } | Hit::Face { .. }) && snap_allowed(app, snaps, h)).filter_map(take).find(
+                    |(_, sel)| matches!(crate::dialogs::section::reference(&app.session, sel), Some(crate::dialogs::section::Reference::Support(_))),
+                )
+        {
+            return (Some(support), false);
+        }
         // A profile a body's face hides is still the profiles input's pick (`Dialog::profile_behind`),
         // when its fill is shown: a profile with Show Profile off is not taken through the face.
         let shown_profile = |h: &Hit| matches!(h, Hit::Profile { sketch, .. } if profile_fill_shown(app, *sketch));

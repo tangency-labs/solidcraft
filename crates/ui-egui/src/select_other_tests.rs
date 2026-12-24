@@ -1633,7 +1633,7 @@ fn grouped_section_rows_keep_rim_numbers_and_point_coordinates() {
         }
         labels.push(label);
     }
-    for kind in ["Axis", "Centre", "Point on edge"] {
+    for kind in ["Axis", "Center", "Point on edge"] {
         assert!(labels.iter().any(|label| label.starts_with(kind)), "{labels:?}");
     }
 }
