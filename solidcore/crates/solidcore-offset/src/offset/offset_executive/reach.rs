@@ -296,7 +296,8 @@ const TUBE_SHARE: f64 = 0.49;
 /// along its end tangent (#36429). So does a torus held as a revolution or a B-spline
 /// ([`as_torus`]), which is what an earlier move leaves it as. Its two ends share the turn its
 /// tube leaves open ([`TUBE_SHARE`]): an end that ran past the other would lap it, and the face
-/// moved to it would be cut twice. Not for a shell's walls, whose rounds end straight (#32441),
+/// moved to it would be cut twice; the ends of a part turn round the axis share what that leaves
+/// open the same way ([`turn_share`]). Not for a shell's walls, whose rounds end straight (#32441),
 /// and not a wall that `round` leaves out, as one a moved face runs on into smoothly
 /// ([`carries_round`]): then as [`extended_by_margin`]. An arc turned about an axis that is not
 /// proved a torus to its last bits, or whose centre is past the axis (a barrel's wall), carries on
@@ -327,17 +328,21 @@ pub(super) fn carried_on_by_margin(
         }
         None => margin,
     };
-    if margin <= share {
+    let turn = match arc_of(k, &torus, 0.0)? {
+        Some(arc) => turn_share(k, &torus, &arc)?,
+        None => f64::INFINITY,
+    };
+    if margin <= share.min(turn) {
         return carried_round(k, &torus, &BoxSide::ALL, margin);
     }
     // the tube's ends as far as they may go, then the sides round the axis, if it is not a
-    // full turn, by the whole margin
+    // full turn, as far as those may
     let (axis, tube): (Vec<BoxSide>, Vec<BoxSide>) = BoxSide::ALL.iter().partition(|&&side| {
         torus_of(&torus).is_some_and(|(carrier, _)| round_the_axis(carrier, side) == Some(true))
     });
-    let grown = carried_round(k, &torus, &tube, share)?;
+    let grown = carried_round(k, &torus, &tube, margin.min(share))?;
     match as_torus(k, &grown)? {
-        Some(grown) => carried_round(k, &grown, &axis, margin),
+        Some(grown) => carried_round(k, &grown, &axis, margin.min(turn)),
         None => Ok(grown),
     }
 }
@@ -477,6 +482,44 @@ fn arc_share(k: &Kernel, base: &Surface, arc: &Implicit, side: BoxSide) -> Resul
     Ok(Some(share * out.signum()))
 }
 
+/// How far each end of `base`, the revolved `arc`, round its axis may carry on (a length at the
+/// middle of that end, the shorter of the two): its share of the turn left open ([`TUBE_SHARE`]).
+/// Two ends that ran past each other would lap, and a face moved to the wall would be cut twice
+/// (#38709). No limit for a full turn, which has no such ends.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn turn_share(k: &Kernel, base: &Surface, arc: &Implicit) -> Result<f64> {
+    use core::f64::consts::TAU;
+    let &Implicit::Torus { centre, axis, .. } = arc else {
+        return Ok(f64::INFINITY);
+    };
+    let mut carrier = base;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    let domain = carrier.natural_uv_domain_with_nurb(k)?;
+    // the direction from the axis, and how far from it
+    let away = |u: f64, v: f64| -> Result<(Vec3, f64)> {
+        let d = carrier.evaluate_point(k, domain.evaluate(u, v))? - centre;
+        let d = d - axis * d.dot(axis);
+        Ok((d, d.length()))
+    };
+    let (middle, _) = away(0.5, 0.5)?;
+    let turned = |d: Vec3| det::atan2(axis.dot(middle.cross(d)).abs(), middle.dot(d));
+    let mut share = f64::INFINITY;
+    for [one, other] in [[(0.0, 0.5), (1.0, 0.5)], [(0.5, 0.0), (0.5, 1.0)]] {
+        let ((d1, r1), (d2, r2)) = (away(one.0, one.1)?, away(other.0, other.1)?);
+        // (either half of the wall is at most half a turn)
+        let open = TAU - turned(d1) - turned(d2);
+        if open < TAU - 1e-9 && open > 1e-9 {
+            share = share.min(TUBE_SHARE * open * r1.min(r2));
+        }
+    }
+    Ok(share)
+}
+
 /// How many margins an arc is carried on by at most, each half the last ([`arc_carried_on`]).
 const ARC_TRIES: usize = 12;
 
@@ -510,10 +553,11 @@ fn arc_carried_by(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Re
     let &Implicit::Torus { minor, .. } = arc else {
         return Ok(base.clone());
     };
+    let turn = turn_share(k, base, arc)?;
     let mut grown = base.clone();
     for side in BoxSide::ALL {
         let Some(share) = arc_share(k, base, arc, side)? else {
-            grown = carried_round(k, &grown, &[side], margin)?;
+            grown = carried_round(k, &grown, &[side], margin.min(turn))?;
             continue;
         };
         // one step goes less than half a turn round (its weights), so on in steps
