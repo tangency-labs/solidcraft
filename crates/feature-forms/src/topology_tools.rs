@@ -106,23 +106,6 @@ pub(super) fn bridge_turn(count: usize, offset: i64) -> Result<usize> {
     usize::try_from(turn).map_err(|_| bad("invalid bridge offset"))
 }
 
-/// After how many points of the first of two rings of `first` and `second` points the cells of
-/// [`bridge_cells`] repeat. Turning the first ring by fewer lays the cells of three corners
-/// elsewhere; rings of equal length have none, so there every turn of the first ring gives the
-/// same faces as a turn of the second.
-pub(super) fn bridge_period(first: usize, second: usize) -> usize {
-    let mut common = (first, second);
-    while common.1 != 0 {
-        common = (common.1, common.0 % common.1);
-    }
-    if common.0 == 0 {
-        return 1;
-    }
-    let (first, second) = (first / common.0, second / common.0);
-    // The steps along both rings repeat after `first + second`, and a cell takes two of them.
-    if (first + second) % 2 == 0 { first } else { 2 * first }
-}
-
 /// The faces of a bridge of `segments` rows from ring `a` to ring `b`, both running the same way
 /// round, and the strands its rings lie along, as the two points each strand joins. The rows of
 /// points are the two rings and between them `segments - 1` rings of new points, which have as
@@ -507,10 +490,7 @@ impl Cage {
     /// numbers; the rings of [`BridgeOptions::segments`] are new points after them.
     pub fn bridge_with(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<Self> {
         let (a, mut b) = self.bridge_loops(vertices, options)?;
-        let nearest = self.bridge_shifts(&a, &b)?.first().copied().ok_or_else(|| bad("empty bridge boundary"))?;
-        // The nearest pairing, turned by the offset: a whole turn is no turn.
-        let turned = (nearest + bridge_turn(b.len(), options.offset)?) % b.len();
-        b.rotate_left(turned);
+        self.bridge_paired(&a, &mut b, options.offset)?;
         let (strands, faces) = bridge_rows(&a, &b, options.segments, self.points.len())?;
         self.with_bridge(self.bridge_rings(&strands, options)?, faces)
     }
@@ -541,18 +521,24 @@ impl Cage {
         b.reverse();
         Ok((a, b))
     }
-    /// How far to turn `b` against `a`, the shortest bridge first; of equally short ones the least turn.
-    pub(super) fn bridge_shifts(&self, a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
-        let mut scored = Vec::with_capacity(b.len());
+    /// Turns `b` to its nearest pairing with `a`, of equally near ones the least turn, and on by
+    /// `offset` points.
+    pub(super) fn bridge_paired(&self, a: &[usize], b: &mut [usize], offset: i64) -> Result<()> {
+        let mut best = None;
         for shift in 0..b.len() {
             let mut score = 0.0;
             for (i, &v) in a.iter().enumerate() {
                 score += self.point(v)?.dist(self.point(b[(i * b.len() / a.len() + shift) % b.len()])?);
             }
-            scored.push((shift, score));
+            if best.is_none_or(|(_, old)| score < old) {
+                best = Some((shift, score));
+            }
         }
-        scored.sort_by(|(_, x), (_, y)| x.total_cmp(y));
-        Ok(scored.into_iter().map(|(shift, _)| shift).collect())
+        let nearest = best.ok_or_else(|| bad("empty bridge boundary"))?.0;
+        // The nearest pairing, turned by the offset: a whole turn is no turn.
+        let turned = (nearest + bridge_turn(b.len(), offset)?) % b.len();
+        b.rotate_left(turned);
+        Ok(())
     }
     /// Where the points of a bridge's rings lie, ring by ring and in each ring strand by strand
     /// (the kernel's `form_cage::bridge`). One row of faces has no strands and no rings.

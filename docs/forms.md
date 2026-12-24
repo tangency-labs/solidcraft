@@ -493,12 +493,12 @@ picked along, in the same Undo step, or say why they cannot:
   is refused with the twists that keep the symmetry: between two openings
   across the mirror plane that is no twist and, where half a turn is a whole
   number of points, half a turn; around an axis every twist. Where two such
-  openings differ in point count, both are
-  turned until the faces that take two edges of the larger one lie where
-  their copies lie, and of those bridges the one with the shortest edges
-  between the openings is made. Ring points that would lie in one place,
-  as those of two rows twisted by half a turn that cross in the middle, are
-  refused, since partners are found by position.
+  openings differ in point count, both are turned until the faces that take
+  two edges of the larger one lie where their copies lie, and of those
+  bridges the one with the shortest edges between the openings is made. Ring
+  points that would lie in one place, as those of two rows twisted by half a
+  turn that cross in the middle, are refused, since partners are found by
+  position.
 - **Collapse points** on an unrefined Form welds the copies of the selected
   points too, each group at the mirrored or turned place. Points that meet their
   own copies (a point and its partner, or a point on the plane or the axis with

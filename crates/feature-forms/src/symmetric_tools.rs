@@ -2,7 +2,7 @@
 //! the cage has the symmetry afterwards too; where the picks and their copies meet, the edit is one
 //! that is its own copy.
 use super::symmetry::{PARTNER_TOLERANCE, Symmetry, canonical_cycle};
-use super::topology_tools::{BridgeOptions, bridge_cells, bridge_period, bridge_rows, bridge_turn};
+use super::topology_tools::{BridgeOptions, bridge_cells, bridge_rows, bridge_turn};
 use super::{Cage, Result, bad};
 use cad_geom::symmetry::SymmetryMap;
 use cad_values::Vec3;
@@ -48,6 +48,17 @@ fn one_side(cage: &Cage, points: impl IntoIterator<Item = usize>, map: &Symmetry
 
 fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// After how many points of the first of two rings of `first` and `second` points the cells of
+/// [`bridge_cells`] repeat. Turning the first ring by fewer lays the cells of three corners
+/// elsewhere; rings of equal length have none, so there every turn of the first ring gives the
+/// same faces as a turn of the second.
+fn bridge_period(first: usize, second: usize) -> usize {
+    let common = gcd(first, second).max(1);
+    let (first, second) = (first / common, second / common);
+    // The steps along both rings repeat after `first + second`, and a cell takes two of them.
+    if (first + second) % 2 == 0 { first } else { 2 * first }
 }
 
 /// `symmetry` with partners for the points of a bridge's rings too. The bridge has `rings` rings
@@ -161,9 +172,7 @@ impl Cage {
                 "with circular symmetry, Bridge takes two boundaries of one sector (their copies are bridged too) or two boundaries around the axis"
             }));
         }
-        let nearest = self.bridge_shifts(&a, &b)?.first().copied().ok_or_else(|| bad("empty bridge boundary"))?;
-        let turned = (nearest + bridge_turn(b.len(), options.offset)?) % b.len();
-        b.rotate_left(turned);
+        self.bridge_paired(&a, &mut b, options.offset)?;
         let (strands, mut faces) = bridge_rows(&a, &b, options.segments, self.points.len())?;
         let partners = with_rings(symmetry, &strands, options.segments - 1, self.points.len())?;
         let mut copy = faces.clone();
@@ -171,7 +180,7 @@ impl Cage {
             copy = images(&copy, &partners)?;
             faces.extend(copy.iter().cloned());
         }
-        self.with_symmetric_bridge(&strands, faces, options, symmetry, &partners)
+        self.with_symmetric_bridge(&strands, faces, options, &partners)
     }
 
     /// The bridge between two boundaries that are their own copies, or each other's: the shortest
@@ -249,7 +258,7 @@ impl Cage {
                 twists.join(", ")
             )));
         };
-        self.with_symmetric_bridge(&strands, faces, options, symmetry, &partners)
+        self.with_symmetric_bridge(&strands, faces, options, &partners)
     }
 
     /// This cage with the `faces` of a bridge and of its copies, whose rings lie along `strands`
@@ -257,15 +266,8 @@ impl Cage {
     /// kernel places the rings along `strands`. Each ring point and its copies then lie exactly
     /// where the symmetry puts the first of them, and one that is its own copy on the plane or
     /// the axis.
-    fn with_symmetric_bridge(
-        &self,
-        strands: &[[usize; 2]],
-        faces: Vec<Vec<usize>>,
-        options: BridgeOptions,
-        symmetry: &Symmetry,
-        partners: &Symmetry,
-    ) -> Result<Self> {
-        let map = symmetry.map()?;
+    fn with_symmetric_bridge(&self, strands: &[[usize; 2]], faces: Vec<Vec<usize>>, options: BridgeOptions, partners: &Symmetry) -> Result<Self> {
+        let map = partners.map()?;
         let first_new = self.points.len();
         let missing = || bad("invalid symmetry partner");
         let mut points = self.bridge_rings(strands, options)?;
@@ -285,7 +287,7 @@ impl Cage {
         let rings = !points.is_empty();
         let bridged = self.with_bridge(points, faces)?;
         // The partners are found again by position, which two points in one place do not allow.
-        if rings && !symmetry.rederive(&bridged).is_ok_and(|found| found.partners == partners.partners) {
+        if rings && !partners.rederive(&bridged).is_ok_and(|found| found.partners == partners.partners) {
             return Err(bad("with symmetry on, a new point of the bridge cannot lie where another point of the Form lies; change Segments, Twist \
                             or Blend"));
         }
@@ -660,6 +662,17 @@ mod tests {
         assert_eq!((thirds.points.len(), thirds.faces.len()), (16, 14));
         assert!(thirds.points[8].dist(Vec3::new(-third, -third, third)) < 1e-12 && thirds.points[12].dist(Vec3::new(third, third, -third)) < 1e-12);
         assert_eq!(symmetric(&thirds, &symmetry).partners[8..], [9, 8, 11, 10, 13, 12, 15, 14]);
+    }
+
+    /// The steps along both rings repeat after the two counts in lowest terms, and a cell takes
+    /// two steps. 6 and 10 points are 3 and 5: eight steps are four whole cells, so the cells
+    /// repeat after 3 points of the first ring, and after 5 where the ring of 10 is the first. 4
+    /// and 6 are 2 and 3: five steps are no whole number of cells, so the cells repeat only after
+    /// ten steps, a whole turn of the 4 points. 3 and 5 share no divisor: a whole turn. Equal
+    /// rings have one cell for each point.
+    #[test]
+    fn the_cells_of_a_bridge_repeat_after_its_period() {
+        assert_eq!([(6, 10), (10, 6), (4, 6), (3, 5), (5, 5)].map(|(a, b)| bridge_period(a, b)), [3, 5, 4, 3, 1]);
     }
 
     /// The plate at x = 10 and its image at x = -10, joined point to partner: 0 with 7, 1 with 6,
