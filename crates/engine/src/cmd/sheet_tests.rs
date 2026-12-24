@@ -4892,6 +4892,36 @@ fn bend_notes(s: &mut Session) -> Vec<String> {
         .collect()
 }
 
+/// With `markings: false` no note of a bend or a formed bead is written, and the bead's own lines
+/// stay. A 2 mm deep, 10 mm wide bead (`BEAD UP D2 W10`) beside one bend.
+#[test]
+fn markings_off_leaves_out_the_notes_of_bends_and_beads() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "bend_radius": "1 mm", "active": true}));
+    base(&mut s, 60.0, 40.0);
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[60, 20, 0]], "height": "15 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 20, 1]}, "name": "Bead", "project_edges": false}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 20], [45, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.bead", json!({"sketch": "Bead", "curves": ["l1"], "width": 10, "depth": 2}));
+    let mut on_layers = |markings: bool| {
+        let r = run(&mut s, "sheet.export_dxf", json!({"bend_notes": true, "markings": markings}));
+        let file = solidcraft_io::read_dxf_file(r["dxf"].as_str().unwrap()).unwrap();
+        let (mut notes, mut formed) = (0, 0);
+        for entity in file.entities() {
+            match file.layer(entity.layer()).unwrap().name() {
+                "BEND_NOTES" => notes += 1,
+                "FORM_UP" | "FORM_DOWN" => formed += 1,
+                _ => {}
+            }
+        }
+        (notes, formed)
+    };
+    // The bead's lines: its centreline and the four sides of its footprint.
+    assert_eq!(on_layers(true), (2, 5), "a note for the bend and one for the bead");
+    assert_eq!(on_layers(false), (0, 5), "no note, the bead still drawn");
+}
+
 #[test]
 fn a_bend_folds_its_note_onto_the_middle_of_the_bend() {
     // A 90° flange on the base's 100 mm edge along y = 0: its one bend runs from x = 0 to 100, so

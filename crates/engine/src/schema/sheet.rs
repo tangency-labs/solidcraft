@@ -1587,8 +1587,9 @@ pub struct ExportDxfParams {
     /// a cutter that would cut them.
     #[serde(default)]
     pub bend_lines: Option<bool>,
-    /// The markings: the letters' contours on TEXT/ETCH and the bend notes. Default: true; false
-    /// leaves them out, for a cutter that would etch them.
+    /// The markings: the letters' contours on TEXT/ETCH and the notes of bends and formed beads.
+    /// Default: true; false leaves them out, for a cutter that would etch them. The notes beside
+    /// hardware holes are asked for on their own (`hardware_notes`).
     #[serde(default)]
     pub markings: Option<bool>,
     /// roles: the layer for each role (and, with `hardware_notes`, layer HARDWARE).

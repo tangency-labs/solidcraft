@@ -647,8 +647,9 @@ drawing is the same part, only its units are different; the bend table's CSV sta
 ```
 
 `"bend_lines"` (default `true`) and `"markings"` (default `true`) keep or leave out the bend
-centre lines and the letters' contours with the bend notes — for a cutter that would cut or etch
-them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
+centre lines and the letters' contours with the notes of bends and formed beads — for a cutter that
+would cut or etch them. The notes beside hardware holes don't follow `"markings"`: they are written
+only when `"hardware_notes": true` asks for them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
 or the Sheet Metal ribbon. The choices apply to that export only.
 
 | Layer | Colour | Line | Holds |

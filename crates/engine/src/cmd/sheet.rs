@@ -299,7 +299,7 @@ pub static COMMANDS: &[CommandSpec] = &[
               when the body's rule has angle_display: included), note_height?: mm (default 3), \
              hardware_notes?: bool (default false: the file is the sheet and its mounting holes, with no mention of the press-in hardware; true: a note beside each press-in hardware hole on layer HARDWARE, `M3 nut`, as high as note_height, with layers: roles), \
              bend_lines?: bool (default true; false leaves BEND_UP and BEND_DOWN out, for a cutter that would cut them), \
-             markings?: bool (default true; false leaves the letter contours on TEXT/ETCH and the bend notes out, for a cutter that would etch them), \
+             markings?: bool (default true; false leaves the letter contours on TEXT/ETCH and the notes of bends and formed beads out, for a cutter that would etch them; hardware_notes has its own switch), \
              layers?: roles|single (default roles, the layers below; single: every entity on layer 0), \
              profile?: a DXF profile file's path, or the profile as an object (which layer, colour and linetype each role is written with, and the roles left out; docs/formats/dxf-profiles.md; default: the layers below; not with layers: single), \
              per_body?: bool (a file for every sheet body, `<path>-<body>.dxf`, or their DXF texts without a path → files: [{body, path | dxf, bends}]; not with `body`) \
@@ -2439,8 +2439,8 @@ pub struct DxfOptions {
     pub bend_notes: Option<f64>,
     /// Leave the bend lines out (BEND_UP, BEND_DOWN), for a cutter that would cut them (#4314).
     pub no_bend_lines: bool,
-    /// Leave the markings out (the letters on TEXT/ETCH and the bend notes), for a cutter that
-    /// would etch them.
+    /// Leave the markings out (the letters on TEXT/ETCH and the notes of bends and formed beads),
+    /// for a cutter that would etch them.
     pub no_markings: bool,
     /// Everything on layer 0 instead of a layer for each role (#4314).
     pub one_layer: bool,
@@ -2742,7 +2742,9 @@ impl FlatDrawing {
                 let next = b.footprint.get((i + 1) % 4).copied().unwrap_or(*corner);
                 push(&mut file, layer, DxfShape::Line(*corner, next))?;
             }
-            if let (Some(height), Some((at, angle))) = (o.bend_notes, b.note) {
+            if let (Some(height), Some((at, angle))) = (o.bend_notes, b.note)
+                && !o.no_markings
+            {
                 // Depth and width in the file's units, as a bend note's radius.
                 let digits = match o.units {
                     DxfUnits::Millimetres => 3,
