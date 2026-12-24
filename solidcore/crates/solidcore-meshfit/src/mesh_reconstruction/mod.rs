@@ -162,10 +162,47 @@ pub fn reconstruct_with_diagnostics(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> std::result::Result<MeshReconstruction, ReconstructionError> {
+    convert(k, positions, triangles, tolerance, Strips::Close)
+}
+
+/// [`reconstruct_with_diagnostics`] of a mesh a repair changed: a side that a strip of zero-area
+/// triangles leaves open stays open, so the mesh is refused for it. A repair can cut a notch
+/// where both sides of a strip share a split point, and the strip's triangles still join the
+/// notch's sides: closed along them, the notch would become part of the solid without a word
+/// (#38555).
+///
+/// # Errors
+/// As [`reconstruct`].
+pub fn reconstruct_leaving_strips_open(
+    k: &mut Kernel,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
+    convert(k, positions, triangles, tolerance, Strips::LeaveOpen)
+}
+
+/// What becomes of the sides that strips of zero-area triangles leave open ([`close_strips`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strips {
+    /// They are split at the strip's corners, so both sides of the strip share them.
+    Close,
+    /// They stay open, and the mesh is refused for them.
+    LeaveOpen,
+}
+
+/// The conversion of [`reconstruct_with_diagnostics`] and [`reconstruct_leaving_strips_open`].
+fn convert(
+    k: &mut Kernel,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    strips: Strips,
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
     if !tolerance.is_finite() || !(1e-6..=1.).contains(&tolerance) {
         return Err(invalid("tolerance must be between 0.000001 and 1 mm").into());
     }
-    let mesh = weld(positions, triangles, tolerance)?;
+    let mesh = weld(positions, triangles, tolerance, strips)?;
     let mut edges: BTreeMap<(u32, u32), (usize, i32)> = BTreeMap::new();
     let mut axes: BTreeMap<(i64, i64, i64), (Vec3, f64)> = BTreeMap::new();
     for &[a, b, c] in &mesh.triangles {
@@ -282,6 +319,7 @@ fn weld(
     source_positions: &[Vec3],
     source_triangles: &[[u32; 3]],
     tolerance: f64,
+    strips: Strips,
 ) -> Result<TriMesh> {
     check_budget(source_positions, source_triangles)?;
     let size = mesh_size(source_positions);
@@ -384,7 +422,9 @@ fn weld(
     }
     remove_fins(&mut kept);
     resolve_slivers(&mut kept, &slivers)?;
-    close_strips(&mut kept, &slivers, &positions, epsilon)?;
+    if strips == Strips::Close {
+        close_strips(&mut kept, &slivers, &positions, epsilon)?;
+    }
     let mut used: Vec<Option<u32>> = vec![None; positions.len()];
     let mut kept_positions = Vec::new();
     let mut triangles = Vec::new();

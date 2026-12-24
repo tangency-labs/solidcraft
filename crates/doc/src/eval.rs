@@ -36012,6 +36012,37 @@ fn reconstruct_mesh(
     Ok((converted_body(result.body)?, result.kind))
 }
 
+/// A mesh's corners and its triangles over them.
+type MeshRef<'a> = (&'a [Vec3], &'a [[u32; 3]]);
+
+/// [`reconstruct_mesh`] for the Repair option: the mesh `repaired` made of `given`, converted, or
+/// `given` where the repaired one is refused for its open edges. Gives the mesh the solid is made
+/// of, which its faces are named after.
+#[cfg(feature = "mesh-convert")]
+fn reconstruct_repaired_mesh<'a>(
+    repaired: MeshRef<'a>,
+    given: MeshRef<'a>,
+    tolerance: f64,
+) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, MeshRef<'a>)> {
+    use solidcraft_feature_mesh_fit::ops::mesh::{ConvertedMesh, reconstruct_repaired_mesh};
+    let (result, converted) = reconstruct_repaired_mesh(repaired, given, tolerance).map_err(|error| DocError::Invalid(error.to_string()))?;
+    let source = match converted {
+        ConvertedMesh::Repaired => repaired,
+        ConvertedMesh::Given => given,
+    };
+    Ok((converted_body(result.body)?, result.kind, source))
+}
+
+/// A build without `mesh-convert` (the kernel stub build) has no Standard method.
+#[cfg(not(feature = "mesh-convert"))]
+fn reconstruct_repaired_mesh<'a>(
+    repaired: MeshRef<'a>,
+    _: MeshRef<'a>,
+    tolerance: f64,
+) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, MeshRef<'a>)> {
+    reconstruct_mesh(repaired.0, repaired.1, tolerance).map(|(body, kind)| (body, kind, repaired))
+}
+
 /// The body of the record Convert Mesh built: checked as the kernel checks a record it built,
 /// without the item cap of a record read from a file. A mesh of 200 000 triangles makes a record
 /// past that cap, and it was refused as "portable B-rep: item budget".
@@ -38832,7 +38863,9 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("activate the mesh body's component before converting it".into()));
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
-            // Repair first, when asked, then convert the repaired mesh by either method.
+            // Repair first, when asked, then convert the repaired mesh by either method. The mesh as
+            // given is only borrowed, for the Standard method to fall back on.
+            let given = (positions, triangles);
             let repaired = if *repair { Some(repaired_mesh(positions, triangles)?) } else { None };
             let (positions, triangles) = match &repaired {
                 Some((positions, triangles)) => (positions.as_slice(), triangles.as_slice()),
@@ -38864,7 +38897,12 @@ fn eval_feature_kind(
             };
             let converted = match method {
                 crate::MeshConvertMethod::Standard => {
-                    let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
+                    let (converted, kind, (positions, triangles)) = if *repair {
+                        reconstruct_repaired_mesh((positions, triangles), given, tolerance)?
+                    } else {
+                        let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
+                        (converted, kind, given)
+                    };
                     let converted = converted.with_color(source.body.color());
                     crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
                 }

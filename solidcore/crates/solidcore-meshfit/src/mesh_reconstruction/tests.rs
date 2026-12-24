@@ -9,6 +9,11 @@ use solidcore_kernel::topology::face;
 
 use super::*;
 
+/// The mesh welded as [`reconstruct`] welds it, strips closed.
+fn weld(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<TriMesh> {
+    super::weld(positions, triangles, tolerance, Strips::Close)
+}
+
 fn convert(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Brep> {
     reconstruct(k, &mesh.positions, &mesh.triangles, tolerance).map(|result| result.body)
 }
@@ -956,6 +961,68 @@ fn a_strip_split_at_different_points_on_each_side_closes() {
         assert_eq!(result.body.face_list().len(), 6, "{top:?} {front:?}");
         assert_volume(&mut k, &mut { result.body }, 6000., 1e-6);
     }
+}
+
+/// A strip joins sides, it fills nothing: the box split at 10 and 20 with the top's facet over 10
+/// to 30 missing stays open, though the strip runs along the gap. Open are that facet's sides to
+/// corner 6, from 10 and from 30, and the front's stretches 10 to 20 and 20 to 30, which no other
+/// facet with area runs: four edges.
+#[test]
+fn a_strip_beside_a_missing_facet_does_not_close_the_gap() {
+    let strip = [[0., 20., 10.], [10., 20., 30.]];
+    let (positions, mut triangles) = box_with_split_edge(&[10.], &[20.], &strip);
+    let corner = |x: f64| {
+        let p = Vec3::new(x, 0., 10.);
+        u32::try_from(positions.iter().position(|q| *q == p).unwrap()).unwrap()
+    };
+    let missing = [6, corner(10.), corner(30.)];
+    let before = triangles.len();
+    triangles.retain(|t| *t != missing);
+    assert_eq!(triangles.len(), before - 1);
+    let mut k = Kernel::default();
+    let error = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SolidError::MeshTopology {
+                open: 4,
+                nonmanifold: 0,
+                inconsistent: 0,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// A repaired mesh's strips are left as they are: the box whose strip closes above is refused for
+/// its open edges, and one without a strip still converts.
+#[test]
+fn strips_left_open_refuse_the_mesh_for_its_open_edges() {
+    let strip = [
+        [0., 18., 6.],
+        [6., 18., 24.],
+        [6., 24., 12.],
+        [12., 24., 30.],
+    ];
+    let (positions, triangles) = box_with_split_edge(&[6., 12.], &[18., 24.], &strip);
+    let mut k = Kernel::default();
+    let refused = reconstruct_leaving_strips_open(&mut k, &positions, &triangles, 0.05);
+    assert!(
+        matches!(
+            refused,
+            Err(ReconstructionError::Kernel(SolidError::MeshTopology {
+                open: 1..,
+                nonmanifold: 0,
+                ..
+            }))
+        ),
+        "{refused:?}"
+    );
+    let (positions, triangles) = box_with_split_edge(&[], &[], &[]);
+    let made = reconstruct_leaving_strips_open(&mut k, &positions, &triangles, 0.05).unwrap();
+    assert_eq!(made.body.face_list().len(), 6);
+    assert_volume(&mut k, &mut { made.body }, 6000., 1e-6);
 }
 
 /// The same box with its corner at `x = 12` raised 1 mm: the triangles there have area, so they
