@@ -7583,17 +7583,22 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
 fn planar_face_joint_preference_defaults_off_and_persists() {
     let old: crate::prefs::Prefs = serde_json::from_value(json!({})).unwrap();
     assert!(!old.planar_face_joints);
+    assert!(!old.animate_joint_placement);
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
     h.call("ui.prefs", json!({"open": "Design"}));
     crate::prefs::reveal_preference(&mut h, "prefs:planar_face_joints");
     h.step(&json!({"click": {"handle": "prefs:planar_face_joints"}})).unwrap();
+    crate::prefs::reveal_preference(&mut h, "prefs:animate_joint_placement");
+    h.step(&json!({"click": {"handle": "prefs:animate_joint_placement"}})).unwrap();
     h.call("ui.prefs", json!({"button": "apply"}));
     let mut restored = SolveApp::new(Session::default(), Default::default());
     restored.load_prefs(&h.app.prefs());
     assert!(restored.preferences.planar_face_joints);
+    assert!(restored.preferences.animate_joint_placement);
     h.call("ui.prefs", json!({"button": "defaults"}));
     assert!(!h.app.preferences.planar_face_joints);
+    assert!(!h.app.preferences.animate_joint_placement);
 }
 
 /// The Joint preference changes only a pair of planar face picks. The first component moves,
@@ -7699,4 +7704,167 @@ fn planar_face_joint_refuses_to_move_the_second_pick() {
     let before = app.session.doc.clone();
     assert!(app.run(&commands[0].0, commands[0].1.clone()).is_err());
     assert_eq!(app.session.doc, before);
+}
+
+/// Matching a pair of hole cylinders must preserve its axial travel and rotation. A planar
+/// joint between the same plates fixes the travel, even when the two round ends are 6 mm apart.
+/// Repeating the round match at the other ends leaves the same one degree of freedom.
+#[test]
+fn planar_face_joint_round_matches_keep_rotation_through_repeated_constraints() {
+    for grounded in [false, true] {
+        for round_first in [false, true] {
+            let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+            for (name, x) in [("A", 0), ("B", 40)] {
+                app.run("component.activate", json!({"component":"root"})).unwrap();
+                app.run("component.create", json!({"name":name, "grounded":false})).unwrap();
+                app.run("solid.box", json!({"length":20, "width":20, "height":6, "corner":[x,0,0]})).unwrap();
+                app.run("solid.hole", json!({"position":[x+10,10,6], "diameter":6})).unwrap();
+            }
+            app.run("component.activate", json!({"component":"root"})).unwrap();
+            let a = occ(&app, "A");
+            let b = occ(&app, "B");
+            if grounded {
+                app.run("occurrence.ground", json!({"occurrence":a, "grounded":true})).unwrap();
+            }
+            app.preferences.planar_face_joints = true;
+            let world = |app: &SolveApp, id| solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, id);
+            let fixed = world(&app, a);
+            let check_ground = |app: &SolveApp| {
+                assert_eq!(app.session.doc.occurrences.iter().find(|o| o.id == a).unwrap().grounded, grounded);
+                assert!(!app.session.doc.occurrences.iter().find(|o| o.id == b).unwrap().grounded);
+            };
+            let pick_pair = |app: &mut SolveApp, planar: bool, upper: bool, reverse: bool| {
+                let (pa, pb) = if planar {
+                    (Vec3::new(2.0, 2.0, 6.0), Vec3::new(42.0, 2.0, 0.0))
+                } else {
+                    let z = if upper { 5.0 } else { 1.0 };
+                    (Vec3::new(13.0, 10.0, z), Vec3::new(53.0, 10.0, z))
+                };
+                let pick = |name, id, point| {
+                    let point = solidcraft_engine::doc::apply_point(&world(app, id), point);
+                    crate::dialogs::face_sel_shown_on(&app.session, name, point).unwrap()
+                };
+                let (pa, pb) = (pick("Body1", a, pa), pick("Body2", b, pb));
+                app.start("joint.create");
+                let mut d = app.dialog.take().unwrap();
+                d.pick(&app.session, pb);
+                d.pick(&app.session, pa);
+                let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+                // The opted-in mode supersedes the regular Rigid or Revolute default.
+                f.kind = if reverse { 1 } else { 0 };
+                f.flip = reverse;
+                let commands = apply_commands(app, &d).unwrap();
+                let p = &commands[0].1;
+                assert_eq!(p["a"]["occurrence"], a);
+                assert_eq!(p["b"]["occurrence"], b);
+                if planar {
+                    assert_eq!(p["type"], "planar");
+                    assert_eq!(p["match_planar_faces"], true);
+                } else {
+                    assert_eq!(p["type"], "cylindrical");
+                    assert_eq!(p["match_round_faces"], true);
+                }
+                commands
+            };
+            for (planar, expected_dof) in if round_first { [(false, 2), (true, 1)] } else { [(true, 3), (false, 1)] } {
+                let commands = pick_pair(&mut app, planar, true, false);
+                let reply = app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+                assert_eq!(reply["conflicts"], json!([]), "{reply}");
+                assert_eq!(reply["errors"], json!([]), "{reply}");
+                let dof = reply["dof"].as_array().unwrap().iter().find(|d| d["occurrence"] == b).unwrap();
+                assert_eq!(dof["dof"], expected_dof);
+                check_ground(&app);
+                if !planar {
+                    use solidcraft_engine::doc::{
+                        construct::GeoRef,
+                        joints::{AxisRef, AxisTarget, Snap},
+                    };
+                    let j = app.session.doc.assembly.joints.last().unwrap();
+                    for side in [&j.a, &j.b] {
+                        assert!(
+                            matches!(&side.snap, Snap::Axis { axis, .. } if matches!(axis.as_ref(), AxisRef::Target(AxisTarget::Geo { geo: GeoRef::Face { name: Some(_), .. } }))),
+                            "{side:?}"
+                        );
+                        assert_eq!(side.snap.face_names().len(), 1, "only the round wall is referenced");
+                    }
+                    if round_first {
+                        let id = j.id;
+                        let distance = j.values[1];
+                        let before = world(&app, b);
+                        let drive = app.run("joint.drive", json!({"joint":id, "values":[15, distance + 3.0]})).unwrap();
+                        assert_eq!(drive["moved"], true, "{drive}");
+                        assert_eq!(drive["conflicts"], json!([]), "{drive}");
+                        let after = world(&app, b);
+                        assert!(((after[3][2] - before[3][2]).abs() - 3.0).abs() < 1e-6);
+                        assert_ne!(after[0], before[0]);
+                        assert_eq!(world(&app, a), fixed);
+                        check_ground(&app);
+                    }
+                }
+            }
+            // Refuse an incompatible flipped axis without leaving a broken joint behind.
+            let bad = pick_pair(&mut app, false, false, true);
+            let before = app.session.doc.clone();
+            assert!(app.run(&bad[0].0, bad[0].1.clone()).is_err());
+            assert_eq!(app.session.doc, before);
+            // Retrying the same two round ends with their current facing is a redundant constraint.
+            let commands = pick_pair(&mut app, false, false, false);
+            let reply = app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+            assert_eq!(reply["conflicts"], json!([]), "{reply}");
+            let dof = reply["dof"].as_array().unwrap().iter().find(|d| d["occurrence"] == b).unwrap();
+            assert_eq!(dof["dof"], 1);
+            check_ground(&app);
+            let cylinder = app.session.doc.assembly.joints.iter().find(|j| j.kind == JointKind::Cylindrical).unwrap().id;
+            let moving_before = world(&app, b);
+            let result = app.run("joint.drive", json!({"joint":cylinder, "value":35})).unwrap();
+            assert_eq!(result["moved"], true, "{result}");
+            assert_eq!(result["conflicts"], json!([]), "{result}");
+            assert_ne!(world(&app, b), moving_before);
+            assert_eq!(world(&app, a), fixed);
+            check_ground(&app);
+            let st = app.session.model.state();
+            let j = app.session.doc.assembly.joints.iter().find(|j| j.kind == JointKind::Planar).unwrap();
+            let fa = app.session.doc.origin_world(&st, &j.a).unwrap();
+            let fb = app.session.doc.origin_world(&st, &j.b).unwrap();
+            assert!((fa[3][2] - fb[3][2]).abs() < 1e-6);
+        }
+    }
+}
+
+/// The opt-in animation shows a new joint moving, then hands off the exact solved preview.
+#[test]
+fn planar_face_joint_placement_animation_is_optional_and_settles() {
+    for enabled in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        h.app = Box::new(two_boxes());
+        h.app.home.open = false;
+        h.app.preferences.planar_face_joints = true;
+        h.app.preferences.animate_joint_placement = enabled;
+        h.app.start("joint.create");
+        let mut d = h.app.dialog.take().unwrap();
+        for point in [Vec3::new(40.0, 10.0, 0.0), Vec3::new(10.0, 10.0, 10.0)] {
+            d.pick(&h.app.session, face_sel(&h.app.session, point).unwrap());
+        }
+        let commands = apply_commands(&h.app, &d).unwrap();
+        let expected = h.app.session.preview_visible_world(&commands).unwrap();
+        let original = h.app.session.doc.clone();
+        let b = occ(&h.app, "B");
+        h.app.dialog = Some(d);
+        let mut eased = false;
+        for _ in 0..200 {
+            h.frames(1);
+            let (easing, _) = h.app.preview.align_ease();
+            eased |= easing;
+            if !easing && h.app.preview.interaction.is_some() && !h.app.preview.busy {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(eased, enabled);
+        assert!(!h.app.preview.align_ease().0);
+        let shown = &h.app.preview.interaction.as_ref().expect("settled preview").document;
+        let world = solidcraft_engine::doc::joints::occurrence_world;
+        assert_eq!(world(shown, b), world(&expected.doc, b));
+        assert_eq!(h.app.session.doc, original, "only the preview moved");
+    }
 }

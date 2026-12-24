@@ -486,6 +486,11 @@ impl Snap {
         if let Snap::CircleCenter { end: Some(end), .. } = self {
             out.push(end);
         }
+        if let Snap::Axis { axis, .. } = self
+            && let AxisRef::Target(AxisTarget::Geo { geo: crate::construct::GeoRef::Face { name, .. } }) = axis.as_ref()
+        {
+            out.extend(name.iter());
+        }
         if let Snap::Edge { edge, face, corner, .. } = self {
             out.extend(edge.iter().chain(face.iter()).chain(corner.iter()));
         }
@@ -521,7 +526,13 @@ impl Snap {
                     out.extend(inner.face_names_mut());
                 }
             }
-            Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } => {
+            Snap::Axis { axis, x, .. } => {
+                if let AxisRef::Target(AxisTarget::Geo { geo: crate::construct::GeoRef::Face { name, .. } }) = axis.as_mut() {
+                    out.extend(name.iter_mut());
+                }
+                out.extend(x.as_mut().into_iter().flat_map(XRef::geometry_names_mut));
+            }
+            Snap::Plane { x, .. } | Snap::SketchPoint { x, .. } => {
                 out.extend(x.as_mut().into_iter().flat_map(XRef::geometry_names_mut));
             }
             _ => {}
@@ -4478,6 +4489,15 @@ fn snap_names(doc: &Document, snap: &Snap, out: &mut Vec<String>) {
             out.extend(f.as_deref().map(face));
             out.extend(corner.as_deref().map(edge));
         }
+        Snap::Axis { axis, .. } => {
+            if let AxisRef::Target(AxisTarget::Geo { geo }) = axis.as_ref() {
+                match geo {
+                    crate::construct::GeoRef::Face { name, .. } => out.extend(name.as_deref().map(face)),
+                    crate::construct::GeoRef::Edge { name, .. } => out.extend(name.as_deref().map(edge)),
+                    _ => {}
+                }
+            }
+        }
         Snap::BetweenFaces { a, b, snap } => {
             out.push(face(&a.face));
             out.push(face(&b.face));
@@ -5517,7 +5537,7 @@ pub use reach::ball_values_from_rotation_vector;
 mod face;
 pub use face::{
     between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_round, face_name_at, face_names_holding, named_face_spot, pin_end,
-    round_edge_axis_at, round_end_at, round_ends_at, round_face_end_near, single_rim_end,
+    round_edge_axis_at, round_end_at, round_ends_at, round_face_axis, round_face_end_near, single_rim_end,
 };
 #[path = "joints_relations.rs"]
 mod relations;

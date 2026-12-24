@@ -509,18 +509,26 @@ impl JointForm {
         TYPES.get(self.kind).and_then(|t| JointKind::parse(t)).unwrap_or(JointKind::Rigid)
     }
 
-    fn matches_planar_faces(&self, app: &SolveApp, inputs: &[SelInput]) -> bool {
-        self.planar_face_joints
-            && self.editing.is_none()
-            && !self.as_built
-            && self.between_faces == [false; 2]
-            && inputs.iter().skip(self.alignment_base()).all(|input| input.items.is_empty())
-            && (0..2).all(|row| {
-                inputs
-                    .get(row)
-                    .and_then(|input| snap_in(app, input, input.items.first()?))
-                    .is_some_and(|snap| snap.kind == SnapKind::FaceCenter && snap.param.get("face").is_some())
-            })
+    fn matched_face_kind(&self, app: &SolveApp, inputs: &[SelInput]) -> Option<JointKind> {
+        if !self.planar_face_joints
+            || self.editing.is_some()
+            || self.as_built
+            || self.between_faces != [false; 2]
+            || inputs.iter().skip(self.alignment_base()).any(|input| !input.items.is_empty())
+        {
+            return None;
+        }
+        let kind = |row| {
+            let input: &SelInput = inputs.get(row)?;
+            let snap = snap_in(app, input, input.items.first()?)?;
+            match snap.kind {
+                SnapKind::FaceCenter if snap.param.get("face").is_some() => Some(JointKind::Planar),
+                SnapKind::CircleCenter if snap.param.get("circle").is_some() => Some(JointKind::Cylindrical),
+                _ => None,
+            }
+        };
+        let first = kind(0)?;
+        (Some(first) == kind(1)).then_some(first)
     }
 
     fn side_start(&self, row: usize) -> usize {
@@ -984,7 +992,18 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
             };
             return Some(Sel::Plane { name, feature: None });
         }
-        Snap::Axis { axis, .. } => {
+        Snap::Axis { axis, pick, .. } => {
+            if let solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Geo { geo }) = axis.as_ref() {
+                match geo {
+                    solidcraft_engine::doc::construct::GeoRef::Face { at, name, .. } => {
+                        return placed_geometry_pick(s, o, pick.unwrap_or(*at), name.as_deref(), None);
+                    }
+                    solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
+                        return placed_geometry_pick(s, o, pick.unwrap_or(*at), None, name.as_deref());
+                    }
+                    _ => {}
+                }
+            }
             let name = match axis.as_ref() {
                 solidcraft_engine::doc::joints::AxisRef::Name(name) => Some(name.clone()),
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Origin { axis }) => Some(axis.clone()),
@@ -2249,26 +2268,28 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 let target = format!("dialog:joint_error_{i}");
                 host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
-            let face_match = f.matches_planar_faces(app, inputs);
-            if face_match {
+            let face_match = f.matched_face_kind(app, inputs);
+            if let Some(kind) = face_match {
                 f.before_face_match.get_or_insert(f.kind);
-                if let Some(planar) = TYPES.iter().position(|kind| *kind == "planar") {
-                    f.select_kind(planar, &app.session.doc);
+                if let Some(index) = TYPES.iter().position(|name| JointKind::parse(name) == Some(kind)) {
+                    f.select_kind(index, &app.session.doc);
                 }
             } else if let Some(previous) = f.before_face_match.take() {
                 f.select_kind(previous, &app.session.doc);
             }
             let mut selected = f.kind;
-            host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS).enabled(!face_match)]);
-            if !face_match {
+            host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS).enabled(face_match.is_none())]);
+            if face_match.is_none() {
                 kind_icons(host, &mut selected);
                 f.select_kind(selected, &app.session.doc);
             }
             let hint = f.unnamed(&app.session.doc);
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
-            if face_match {
-                enter |= host.show([Field::expr("joint_offset_z", "ui.offset", &mut f.offset[2], "")]);
+            if let Some(kind) = face_match {
+                if kind == JointKind::Planar {
+                    enter |= host.show([Field::expr("joint_offset_z", "ui.offset", &mut f.offset[2], "")]);
+                }
                 host.show([
                     Field::toggle("flip", "Flip", &mut f.flip),
                     Field::toggle("capture_position", "joint.capture_position", &mut f.capture_position),
@@ -4155,15 +4176,20 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             out
         }
         Asm::Joint(f) => {
-            if f.matches_planar_faces(app, inputs) {
+            if let Some(kind) = f.matched_face_kind(app, inputs) {
                 let a = snap(1, "component 2's joint origin")?;
                 let b = snap(0, "component 1's joint origin")?;
-                let mut p = json!({ "type": "planar", "a": a.param, "b": b.param, "match_planar_faces": true,
-                    "flip": f.flip, "offset": f.offset[2], "capture": f.capture_position });
+                let mut p = json!({ "type": kind, "a": a.param, "b": b.param, "flip": f.flip, "capture": f.capture_position });
+                if kind == JointKind::Planar {
+                    p["match_planar_faces"] = json!(true);
+                    p["offset"] = json!(f.offset[2]);
+                } else {
+                    p["match_round_faces"] = json!(true);
+                }
                 if !f.name.trim().is_empty() {
                     p["name"] = json!(f.name.trim());
                 }
-                if f.joint_kind() == JointKind::Planar {
+                if f.joint_kind() == kind {
                     p["limits"] = json!(f.limits.iter().map(|(on, lo, hi)| if *on { json!([lo, hi]) } else { Value::Null }).collect::<Vec<_>>());
                 }
                 return Ok(cmd("joint.create", p));
@@ -4507,6 +4533,21 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
                 {
                     to_document.insert(name, mapping);
                 }
+            }
+            // A new Joint may move an entire rigid group. Ease only when the same
+            // rigid motion places every replaced body; the solved preview remains exact.
+            if cmds.iter().any(|(id, _)| id == "joint.create") {
+                let common_motion =
+                    built.replaced.first().and_then(|name| to_document.get(name)).and_then(|m| solidcraft_kernel::affine::inverse(m).ok());
+                built.align_motion = common_motion.filter(|motion| {
+                    !crate::dialogs_align::near_pose(motion, &solidcraft_engine::doc::IDENTITY)
+                        && built.replaced.iter().all(|name| {
+                            to_document
+                                .get(name)
+                                .and_then(|m| solidcraft_kernel::affine::inverse(m).ok())
+                                .is_some_and(|m| crate::dialogs_align::near_pose(&m, motion))
+                        })
+                });
             }
             let fixed_occurrences = cmds
                 .iter()

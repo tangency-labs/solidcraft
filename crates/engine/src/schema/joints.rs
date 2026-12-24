@@ -789,6 +789,11 @@ pub struct CreateJointParams {
     /// where b lies. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_planar_faces: Option<bool>,
+    /// Match two circular or cylindrical references with a cylindrical joint. Keep a in place,
+    /// align the axes with the least turn of b, and leave sliding and turning along the axis.
+    /// Flip reverses the nearest facing. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_round_faces: Option<bool>,
     /// The distance from a's frame to b's along z, in mm or an expression. Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
@@ -857,6 +862,7 @@ impl<'de> Deserialize<'de> for CreateJointParams {
             limits,
             flip: flag(&m, "flip")?,
             match_planar_faces: flag(&m, "match_planar_faces")?,
+            match_round_faces: flag(&m, "match_round_faces")?,
             offset,
             offset_x,
             offset_y,

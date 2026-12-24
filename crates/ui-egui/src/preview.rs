@@ -374,7 +374,8 @@ const ALIGN_EASE_MS: f64 = 200.0;
 pub struct PreviewState {
     #[cfg(target_arch = "wasm32")]
     browser_gear: browser_gear::State,
-    /// Align's eased move in progress, and the move its bodies are shown at now.
+    /// Align or Joint's eased move in progress, and the move its bodies are shown at now.
+    ease_placement: bool,
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
     pub interaction: Option<JointInteraction>,
@@ -827,8 +828,9 @@ impl PreviewState {
         if job.is_ok() {
             self.shown_frame_picks = self.frame_picks.clone();
         }
-        // An Align's result is eased to from where its bodies are shown (`step_align`).
-        if let Ok(b) = &job
+        // An enabled placement preview eases from where its bodies are shown (`step_align`).
+        if self.ease_placement
+            && let Ok(b) = &job
             && b.error.is_none()
             && let Some(to) = b.align_motion
             && let Ok(built) = job
@@ -1284,6 +1286,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
         return;
     }
+    app.preview.ease_placement = app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, crate::dialogs::Kind::Align { .. })
+            || (app.preferences.animate_joint_placement
+                && matches!(&d.kind, crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) if f.editing.is_none() && !f.as_built))
+    });
     step_align(app, ctx);
     #[cfg(target_arch = "wasm32")]
     if browser_gear::update(app, ctx) {
@@ -1492,7 +1499,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
 /// feature puts them. A move too small to see is shown at once. Without an Align open, nothing is
 /// kept.
 fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
-    if !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. })) {
+    if !app.preview.ease_placement {
         app.preview.align_ease = None;
         app.preview.align_pose = None;
         return;
