@@ -525,26 +525,9 @@ impl ExactSketchCurves<'_> {
     /// were drawn over (four squares drawn edge to edge), or one a profile merged from collinear
     /// curves (the outline of several adjacent profiles extruded together), is drawn on all of
     /// them: the set is exact and fixed by the sketch, so its face is named by it (the first its
-    /// name, the others aliases) rather than not at all. Empty when it lies on none.
-    pub(crate) fn find_all_along(&self, generated: &Seg2) -> Vec<String> {
-        self.find_all_along_or_chord(generated).0
-    }
-
-    /// [`find_all_along`](Self::find_all_along)'s curves, and whether they were found only as
-    /// lines merged into a chord that lies on none of them exactly (#35622): 0.70.0 and before
-    /// found no curve for such a segment and guessed its face's name.
-    pub(crate) fn find_all_along_or_chord(&self, generated: &Seg2) -> (Vec<String>, bool) {
-        let exact = self.find_all_within(generated, false);
-        if !exact.is_empty() {
-            // The chord's other lines name it too.
-            return (self.find_all_within(generated, true), false);
-        }
-        let merged = self.find_all_within(generated, true);
-        let chord = !merged.is_empty();
-        (merged, chord)
-    }
-
-    fn find_all_within(&self, generated: &Seg2, chords: bool) -> Vec<String> {
+    /// name, the others aliases) rather than not at all. With `chords`, a line merged into the
+    /// segment that lies a hair off it is one of them (#35622). Empty when it lies on none.
+    pub(crate) fn find_all_along(&self, generated: &Seg2, chords: bool) -> Vec<String> {
         if let Some(id) = self.find_along(generated) {
             return vec![id];
         }
@@ -574,6 +557,15 @@ impl ExactSketchCurves<'_> {
         };
         let drawn = pick(false);
         if drawn.is_empty() { pick(true) } else { drawn }
+    }
+
+    /// [`find_all_along`](Self::find_all_along)'s curves with chords, and whether they were found
+    /// only as lines merged into a chord that lies on none of them exactly (#35622): 0.70.0 and
+    /// before found no curve for such a segment and guessed its face's name.
+    pub(crate) fn find_all_along_or_chord(&self, generated: &Seg2) -> (Vec<String>, bool) {
+        let all = self.find_all_along(generated, true);
+        let chord = !all.is_empty() && self.find_all_along(generated, false).is_empty();
+        (all, chord)
     }
 }
 

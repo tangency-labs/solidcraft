@@ -555,7 +555,7 @@ impl<'a> ProfileRoles<'a> {
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
         let curve = |segment: usize| -> Vec<String> {
             let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(segment)) else { return Vec::new() };
-            let mut drawn: Vec<String> = curves.find_all_along(segment).into_iter().map(|id| format!("side:{id}")).collect();
+            let mut drawn: Vec<String> = curves.find_all_along(segment, true).into_iter().map(|id| format!("side:{id}")).collect();
             if drawn.is_empty() {
                 drawn.extend(curves.find_free_form(segment).map(|id| format!("side:{id}")));
             }
