@@ -880,6 +880,10 @@ fn a_refusal_keeps_its_whole_list_of_accepted_names() {
             assert!(e.len() < 2000, "{level:?} {command}: {} bytes", e.len());
         }
     }
+    // A refusal that lists no names of the parser's is cut as one, whatever the caller wrote in it.
+    let issues = super::issues("pointcloud.insert", &json!({"path": "a.xyz", "units": format!("m, expected {long}")}));
+    let e = issues.first().map(|i| i.message.as_str()).unwrap_or_default();
+    assert!(e.starts_with("`units` must be one of") && e.ends_with('…') && e.len() < 400, "{} bytes", e.len());
 }
 
 /// The pick types accept what the pick readers accept. (Comparing a type with the helper it
