@@ -1271,11 +1271,17 @@ impl OffsetExecutive {
                     if self.operation() != OffsetOperation::LocalOperation {
                         let off = farthest_quarter(kernel, &ext, &ext_domain, &chord, tol)?;
                         if let Some(off) = off.filter(|off| *off > tol) {
-                            let across = eu::radial(b, u)?.map(|r| eu::face(b, r));
-                            let beside = across.transpose()?.flatten().filter(|g| *g != f);
+                            let face = self.original_face(original, f);
+                            // the face across the edge that stops at the gap, else across the
+                            // other edge there (diagnostic: one not found names nothing)
+                            let across = |u: EdgeuseId| {
+                                let e = self.original_edge(original, b, u).ok().flatten()?;
+                                let faces = edge::faces(original, e, None).ok()?;
+                                faces.into_iter().find(|g| Some(*g) != face)
+                            };
                             let why = OffsetFailure::LoopGapOpen {
-                                face: self.original_face(original, f),
-                                beside: beside.and_then(|g| self.original_face(original, g)),
+                                face,
+                                beside: across(u).or_else(|| across(other)),
                                 off,
                                 tolerance: tol,
                             };
