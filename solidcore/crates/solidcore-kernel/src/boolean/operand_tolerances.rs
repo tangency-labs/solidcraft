@@ -253,10 +253,11 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
             if !(separation > coincidence && separation < smallest.min(resolved)) {
                 continue;
             }
-            // (a face with no proved box is taken as near)
+            // (a face with no proved box is taken as near; asked both ways round, as each rounds
+            // for itself and the operands' order must not decide)
             let apart = matches!(
                 (a_boxes.of(k, fa)?, b_boxes.of(k, fb)?),
-                (Some(x), Some(y)) if x.are_disjoint(&y, resolved)
+                (Some(x), Some(y)) if x.are_disjoint(&y, resolved) || y.are_disjoint(&x, resolved)
             );
             if !apart {
                 smallest = separation;
