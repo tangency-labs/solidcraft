@@ -5508,6 +5508,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             // body-copying sources (#32727) rebuild once.
             "nested-body-copy-undo-32727".hash(&mut h);
         }
+        if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
+            && replayed_sources(doc, features).iter().any(|g| !hole_references(g).is_empty())
+        {
+            // Saved Mirrors and Patterns of a cylinder, cone or hole placed by reference edges
+            // whose copies missed a Move along a single edge (#38753) rebuild once.
+            "referenced-copy-as-drawn-38753".hash(&mut h);
+        }
     }
     if matches!(f.kind, FeatureKind::Move { rotate_about: Some(_), .. }) {
         // Saved turns about an edge of a moved component, made with another component active,
@@ -21353,14 +21360,19 @@ fn hole_spots_before_moves<'a>(
 ) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
     let (mut spots, mut dir) = hole_spots_raw(doc, vals, st, f, None)?;
     if !hole_references(f).is_empty()
-        && let Some(back) = moves_since(doc, st, f, own, copier).and_then(|c| crate::mat_inverse(&c))
+        && let FeatureKind::Hole { position, at, direction, points, .. } = &f.kind
     {
-        for spot in &mut spots {
-            spot.at = crate::apply_point(&back, spot.at);
+        let (at, drawn_dir) = (single_hole_position(doc, vals, st, position, at, points)?, self::direction(vals, direction, "direction")?);
+        if let Some((_, drawn)) = referenced_spots(doc, vals, st, f, own, copier, at, drawn_dir, false) {
+            for spot in &mut spots {
+                spot.at = drawn;
+            }
         }
         // the drill direction is found on the model now only where it follows the face
         // outward; else it is the drawn direction, which no Move turned (#32379 review)
-        if hole_mirrors_outward(f) {
+        if hole_mirrors_outward(f)
+            && let Some(back) = moves_since(doc, st, f, own, copier).and_then(|c| crate::mat_inverse(&c))
+        {
             dir = crate::apply_vector(&back, dir);
         }
     }
@@ -21369,31 +21381,93 @@ fn hole_spots_before_moves<'a>(
 
 /// The carry of `src`'s copies (`carried`, from [`moves_since`]), moving them once: a Cylinder
 /// or Cone placed by reference edges is rebuilt where its edges are now, so its base is first
-/// taken back to where the Moves found it ([`referenced_base_back`]). Replay and the pattern
-/// seed take it alike (#32379 review).
-fn carried_once(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature, carried: Option<Mat>) -> Option<Mat> {
-    let c = carried?;
-    Some(referenced_base_back(vals, st, src, &c).map_or(c, |back| crate::mat_mul(&c, &back)))
+/// taken back to where it was drawn ([`referenced_base_back`]). Replay and the pattern seed take
+/// it alike (#32379 review). `copier` ends the Moves the rebuilt base has seen: those of the
+/// outermost pattern or mirror, also for a source an inner one copied before them (#38753).
+fn carried_once(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    src: &Feature,
+    own: u64,
+    carried: Option<Mat>,
+    copier: Option<usize>,
+) -> Option<Mat> {
+    match (carried, referenced_base_back(doc, vals, st, src, own, carried.is_some(), copier)) {
+        (Some(c), Some(back)) => Some(crate::mat_mul(&c, &back)),
+        (c, back) => c.or(back),
+    }
 }
 
-/// A Cylinder or Cone placed by reference edges is rebuilt where its edges are now, so the Moves
-/// of `carried` already took its base there: the shift that takes the rebuilt base back to where
-/// they found it, so that the carry moves it once, and turns its drawn axis as it turns any other
-/// copy (#32379 review). `None` for any other source, and where its edges are not found now: its
-/// copy is then built from the model before it ran, where its edges are as drawn.
-fn referenced_base_back(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature, carried: &Mat) -> Option<Mat> {
-    let (FeatureKind::Cylinder { base, axis, references, .. } | FeatureKind::Cone { base, axis, references, .. }) = &src.kind else {
+/// A Cylinder or Cone placed by reference edges is rebuilt where its edges are now: the shift, in
+/// `own`'s frame, that takes the rebuilt base back to where it was drawn ([`referenced_spots`]),
+/// so that the carry moves it once, and turns its drawn axis as it turns any other copy (#32379
+/// review). `None` for any other source, where no Move moved its edges, and where they are not
+/// found now: its copy is then built from the model before it ran, where its edges are as drawn.
+/// Also `None` where the Moves moved only some of its bodies, unless its copies are `carried`: no
+/// one place is the source's then, and its copy stays beside its edges.
+fn referenced_base_back(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    src: &Feature,
+    own: u64,
+    carried: bool,
+    copier: Option<usize>,
+) -> Option<Mat> {
+    let (FeatureKind::Cylinder { base, axis, .. } | FeatureKind::Cone { base, axis, .. }) = &src.kind else {
         return None;
     };
-    if references.is_empty() {
+    if hole_references(src).is_empty() || !(carried || moves_since(doc, st, src, own, copier).is_some() || made_bodies_stayed(doc, st, src, copier)) {
         return None;
     }
-    let undo = crate::mat_inverse(carried)?;
-    let now = cylinder_base(vals, st, src, base, direction(vals, axis, "axis").ok()?).ok()?;
-    let shift = crate::apply_point(&undo, now) - now;
-    let mut back = crate::IDENTITY;
-    back[3] = [shift.x, shift.y, shift.z, 1.0];
-    Some(back)
+    let (at, axis) = (point(vals, base).ok()?, direction(vals, axis, "axis").ok()?);
+    let (now, drawn) = referenced_spots(doc, vals, st, src, own, copier, at, -axis, true)?;
+    let back = translation(drawn - now);
+    // The base is in the frame the tools are made in, which replay takes the copies into.
+    match tools_component(doc, src).and_then(|c| component_in(doc, own, c)) {
+        Some(frame) => moved_in(&back, &crate::mat_inverse(&frame)?).ok(),
+        None => Some(back),
+    }
+}
+
+/// Where `f`, placed by reference edges from its stored spot `at` along `dir`, is placed on the
+/// model now, and where it was drawn, before the Moves after it (up to `copier`): placed the same
+/// way on the body its edges lie on, taken back to where those Moves found it. Undoing the Moves
+/// on the spot found now is not the same: along a single edge that spot is the stored one, which
+/// no Move carried, and a copy of a cylinder missed the Move (#38753). `None` where no Move moved
+/// that body, so the spot now is as drawn, and where the edges are not found now.
+#[allow(clippy::too_many_arguments)]
+fn referenced_spots(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    own: u64,
+    copier: Option<usize>,
+    at: Vec3,
+    dir: Vec3,
+    on_face: bool,
+) -> Option<(Vec3, Vec3)> {
+    let (now, on) = with_references_on(vals, st, f, at, dir, on_face).ok()?;
+    let on = [on?];
+    // The edges' body has no Move of its own to tell where a body that was moved is gone since
+    // (joined into it), nor where a body transfer of it lies between: it moved as the source did.
+    let gone = |r: &MoveRecord| r.bodies.iter().any(|n| st.bodies.iter().all(|b| b.name != *n));
+    if !moved_between(doc, st, f, copier, &on) && !moves_between(doc, st, f, copier).any(gone) {
+        return None;
+    }
+    let motion = motion_as_kept(doc, st, f, own, doc.feature_index(f.id)?, copier, &on)
+        .map(|(_, motion)| motion)
+        .or_else(|| moves_since(doc, st, f, own, copier))?;
+    let back = crate::mat_inverse(&motion)?;
+    let drawn = st
+        .bodies
+        .iter()
+        .find(|b| on.contains(&b.name))
+        .and_then(|b| st.body_in_frame(b, &back).ok())
+        .and_then(|b| with_references(vals, &st.with_bodies(vec![b]), f, at, dir, false).ok());
+    Some((now, drawn.unwrap_or_else(|| crate::apply_point(&back, now))))
 }
 
 fn hole_references(f: &Feature) -> &[crate::HoleReference] {
@@ -21435,9 +21509,21 @@ fn cylinder_base(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, b
 /// `on_face` the centre must lie on that face; a pattern or mirror replaying a hole that is
 /// already drilled finds its centre in the opening and doesn't ask (#8055).
 fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Vec3, dir: Vec3, on_face: bool) -> Result<Vec3> {
+    Ok(with_references_on(vals, st, f, at, dir, on_face)?.0)
+}
+
+/// [`with_references`], with the name of the body the reference edges lie on.
+fn with_references_on(
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    at: Vec3,
+    dir: Vec3,
+    on_face: bool,
+) -> Result<(Vec3, Option<String>)> {
     let references = hole_references(f);
     if references.is_empty() {
-        return Ok(at);
+        return Ok((at, None));
     }
     // A reference circle (#18047): the centre is its centre, moved by the offset.
     if let [r] = references
@@ -21445,7 +21531,8 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
     {
         let offset = [Document::eval_in(vals, &o.x, Kind::Length)?, Document::eval_in(vals, &o.y, Kind::Length)?];
         let name = f.edge_names.first().map(String::as_str);
-        return crate::hole_reference::circle_frame(st, at, dir, (r.edge.0, name), false)?.place(offset);
+        let frame = crate::hole_reference::circle_frame(st, at, dir, (r.edge.0, name), false)?;
+        return Ok((frame.place(offset)?, Some(frame.body)));
     }
     if references.iter().any(|r| r.circle.is_some()) {
         return Err(DocError::Invalid("a reference circle is the only reference".into()));
@@ -21460,7 +21547,7 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
     if on_face && !crate::hole_reference::on_reference_face(st, &frame, centre) {
         return Err(DocError::Invalid("the reference distances put the hole's centre off its face".into()));
     }
-    Ok(centre)
+    Ok((centre, Some(frame.body)))
 }
 
 /// Where a hole placed by position is drilled: its `at` expressions evaluated, so it follows the
@@ -27768,7 +27855,7 @@ fn pattern_seed_center(
             }
             // Where the Moves after it carried it, as its copies are (#32379 review): a seed
             // drawn at X = 20 and moved by -50 is measured from X = -30.
-            let carry = carried_once(vals, st, src, moves_since(doc, st, src, component, copier));
+            let carry = carried_once(doc, vals, st, src, component, moves_since(doc, st, src, component, copier), copier);
             let mut seed = solidcraft_geom::Aabb3::EMPTY;
             if matches!(src.kind, FeatureKind::Hole { .. }) {
                 // each spot where the Moves took it: the image of their box under a rotation
@@ -30165,7 +30252,7 @@ fn copy_plan<'a>(
             } else {
                 (moves_since(doc, st, src, own, within), None)
             };
-            let carried = carried_once(vals, st, src, carried);
+            let carried = carried_once(doc, vals, st, src, own, carried, top);
             let carry = |m: Mat| carried.map_or(m, |c| crate::mat_mul(&m, &c));
             let Some((inner, inner_mats, excluded)) = copied_features(doc, vals, st, src)? else {
                 if let Some(left) = remaining {
@@ -31659,13 +31746,27 @@ fn moves_since(doc: &Document, st: &ModelState, src: &Feature, own: u64, within:
 /// Whether a Move between hole `src` and timeline index `within` moved one of the bodies it
 /// drills (its participants; every body where it names none, or `"*"`).
 fn hole_body_moved_between(doc: &Document, st: &ModelState, src: &Feature, within: Option<usize>) -> bool {
-    let (Some(from), to) = (doc.feature_index(src.id), within.unwrap_or(doc.features.len())) else {
-        return false;
-    };
-    let scope = hole_drill_scope(src);
-    st.moved
-        .iter()
-        .any(|(id, r)| doc.feature_index(*id).is_some_and(|i| i > from && i < to) && (scope.is_empty() || r.bodies.iter().any(|b| scope.contains(b))))
+    moved_between(doc, st, src, within, hole_drill_scope(src))
+}
+
+/// Whether a Move between `src` and timeline index `within` moved one of the bodies `scope`
+/// names (any body where it names none).
+fn moved_between(doc: &Document, st: &ModelState, src: &Feature, within: Option<usize>, scope: &[String]) -> bool {
+    moves_between(doc, st, src, within).any(|r| scope.is_empty() || r.bodies.iter().any(|b| scope.contains(b)))
+}
+
+/// The records of the in-place Moves between `src` and timeline index `within`.
+fn moves_between<'a>(doc: &'a Document, st: &'a ModelState, src: &Feature, within: Option<usize>) -> impl Iterator<Item = &'a MoveRecord> {
+    let (from, to) = (doc.feature_index(src.id), within.unwrap_or(doc.features.len()));
+    let between = move |id: u64| from.zip(doc.feature_index(id)).is_some_and(|(from, i)| i > from && i < to);
+    st.moved.iter().filter(move |(id, _)| between(**id)).map(|(_, r)| r)
+}
+
+/// Whether `src` made bodies of its own that are still there and that no Move before timeline
+/// index `within` moved: they stand where they were drawn, whatever moved beside them.
+fn made_bodies_stayed(doc: &Document, st: &ModelState, src: &Feature, within: Option<usize>) -> bool {
+    let made: Vec<String> = st.bodies.iter().filter(|b| !b.envelope && b.feature == src.id).map(|b| b.name.clone()).collect();
+    feature_op(src).0 == Operation::NewBody && !made.is_empty() && !moved_between(doc, st, src, within, &made)
 }
 
 /// A moved copy, a frame member, a body Pattern or Mirror: a source whose copies are made of its
@@ -31810,6 +31911,22 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
 /// `scope` names, in `own`'s frame; `"*"` or none is every body of `src`'s default scope made
 /// by then. `None` where they moved differently, or not at all, as [`motion_after`] says.
 fn motion_of(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: usize, within: Option<usize>, scope: &[String]) -> Option<Mat> {
+    match motion_as_kept(doc, st, src, own, from, within, scope)? {
+        (None, motion) => Some(motion),
+        (Some(at), motion) => moved_in(&motion, &crate::mat_inverse(&at)?).ok(),
+    }
+}
+
+/// [`motion_of`] in the frame the bodies are kept in, with that frame in `own`'s (`None`: the same).
+fn motion_as_kept(
+    doc: &Document,
+    st: &ModelState,
+    src: &Feature,
+    own: u64,
+    from: usize,
+    within: Option<usize>,
+    scope: &[String],
+) -> Option<(Option<Mat>, Mat)> {
     let to = within.unwrap_or(doc.features.len());
     let after = |i: usize| i > from && i < to;
     let mut moves: Vec<(usize, &MoveRecord)> =
@@ -31860,11 +31977,7 @@ fn motion_of(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: usi
             motion = Some(motion.map_or(r.motion, |m| crate::mat_mul(&r.motion, &m)));
         }
     }
-    let motion = motion?;
-    match frame {
-        None => Some(motion),
-        Some(at) => moved_in(&motion, &crate::mat_inverse(&at)?).ok(),
-    }
+    Some((frame, motion?))
 }
 
 /// A body's outer copy offset and, for new-body sources, its reserved number within that copy.
