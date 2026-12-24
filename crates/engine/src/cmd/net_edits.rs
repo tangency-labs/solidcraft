@@ -136,6 +136,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => return Err(bad(cmd, TOLERANCE)),
         given => expr(p, "tolerance").ok_or_else(|| bad(cmd, format!("`tolerance` {}", expr_problem(given))))?,
     };
+    super::features::typed(&tolerance).map_err(|e| bad(cmd, format!("tolerance: {e}")))?;
     // The faces, all on one body. The body is the shown one nearest where the point was picked,
     // so a hidden body never takes the pick, and the point is read in that body's frame: `frames`
     // took it into the frame of the body under it, which can be a hidden one in another frame. A
