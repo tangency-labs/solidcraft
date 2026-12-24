@@ -31,9 +31,10 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{
-    closest_to_points, face_classify_uv, face_normal_at_uv, face_parameters_at_point,
+    closest_to_members, closest_to_points, face_classify_uv, face_normal_at_uv,
+    face_parameters_at_point, Probe,
 };
-use crate::query::brep::BrepClassifier;
+use crate::query::brep::{evaluate_surface_normal, BrepClassifier};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
@@ -276,6 +277,10 @@ pub(super) fn solid_where_hollow(
         wall + margin,
         margin,
     )?;
+    // copies the second look at a point runs on, as the classifiers hold these
+    let mut asked = body.clone_standing_for_self()?;
+    let rims = open_rims(&body, &walls, open)?;
+    let mut apart_from_cavity: Option<Brep> = None;
     let mut in_body = BrepClassifier::of_brep(&body);
     let mut in_cavity = BrepClassifier::of_brep(cavity);
     let body_zone = brep_zone_tol_3d(kernel, &body, SmallTopoType::NormalSize);
@@ -285,10 +290,238 @@ pub(super) fn solid_where_hollow(
         if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(false)
             && material_at(kernel, &mut in_body, body_zone, p)? == Some(true)
         {
-            return Ok(Some(p));
+            let copy = match apart_from_cavity.as_mut() {
+                Some(copy) => copy,
+                None => apart_from_cavity.insert(cavity.clone_standing_for_self()?),
+            };
+            let explained = beside_nearest(kernel, copy, p, margin)? == Some(true)
+                || in_sharp_corner(kernel, &mut asked, &walls, &rims, &pairs, p, wall, margin)?;
+            if !explained {
+                return Ok(Some(p));
+            }
         }
     }
     Ok(None)
+}
+
+/// (not upstream, solidcraft#37404) Whether `p` lies on the material side of the face of `b`
+/// nearest to it: `None` where its nearest point is on an edge or cannot be read, or where the
+/// nearest faces disagree.
+///
+/// It is asked beside the classification, whose rays run along the axes: one that grazes a long
+/// curved wall can come out on the wrong side of it.
+fn beside_nearest(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    p: Point3,
+    within: f64,
+) -> Result<Option<bool>> {
+    let mut near = Vec::new();
+    for f in bp1::faces(b, None)? {
+        kernel.check_cancelled(OP_SOLID)?;
+        near.extend(nearest(kernel, b, f, p)?.map(|(distance, foot)| (f, distance, foot)));
+    }
+    let least = near.iter().map(|n| n.1).fold(f64::INFINITY, f64::min);
+    let mut inside = None;
+    for (f, distance, foot) in near.into_iter().filter(|n| n.1 <= least + within) {
+        let Some((uv, normal)) = normal_at(kernel, b, f, foot, within)? else {
+            return Ok(None);
+        };
+        if ignored(face_classify_uv(kernel, b, f, uv))? != Some(PointClassType::Face) {
+            return Ok(None);
+        }
+        let depth = (foot - p).dot(normal);
+        // the nearest point of a face away from its edges lies along its normal
+        if depth.abs() < 0.5 * distance {
+            return Ok(None);
+        }
+        let here = depth > 0.0;
+        if inside.is_some_and(|there| there != here) {
+            return Ok(None);
+        }
+        inside = Some(here);
+    }
+    Ok(inside)
+}
+
+/// The distance from `p` to face `f` of `b` as it is trimmed, and its nearest point there; `None`
+/// where the solve fails.
+fn nearest(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    p: Point3,
+) -> Result<Option<(f64, Point3)>> {
+    let id = BrepId::from_index(0);
+    let found = ignored(closest_to_points(kernel, b, id, &[f], &[p]))?.unwrap_or_default();
+    for one in found {
+        if let Some(near) = ignored(one)? {
+            return Ok(Some((near.distance, near.on_members)));
+        }
+    }
+    Ok(None)
+}
+
+/// The parameters of `foot`, a point of face `f` of `b` to `within`, and the normal out of the
+/// body there; `None` where either cannot be read.
+///
+/// The normal is the surface's as it evaluates, not the enclosed one of [`face_normal_at_uv`]:
+/// that has none on the knot lines of an offset surface, and the walls of a cavity in a curved
+/// body are such surfaces.
+fn normal_at(
+    kernel: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    foot: Point3,
+    within: f64,
+) -> Result<Option<(Point2, Vec3)>> {
+    let Some(uv) = ignored(face_parameters_at_point(kernel, b, f, foot, within))?.flatten() else {
+        return Ok(None);
+    };
+    let Some(out) = face::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let sign = match b.faceuse(out)?.orientation {
+        OrientType::Same => 1.0,
+        OrientType::Opposite => -1.0,
+        OrientType::Unknown => return Ok(None),
+    };
+    let found = ignored(evaluate_surface_normal(
+        kernel,
+        b.face(f)?.surface.as_ref(),
+        uv,
+    ))?;
+    let Some(normal) = found.map(Vec3::unitize).transpose().ok().flatten() else {
+        return Ok(None);
+    };
+    Ok(Some((uv, normal * sign)))
+}
+
+/// The edges the walls share with the faces `open`, each with its wall and that wall's use of it
+/// on the outer side of `body`.
+fn open_rims(
+    body: &Brep,
+    walls: &[FaceId],
+    open: &[FaceId],
+) -> Result<Vec<(FaceId, EdgeId, EdgeuseId)>> {
+    let mut rims = Vec::new();
+    for e in bp1::edges(body, None)? {
+        let mut opens = false;
+        let mut uses = Vec::new();
+        for u in edge::edgeuses(body, e, None, None)? {
+            let (Some(f), on) = (eu::face(body, u)?, eu::faceuse(body, u)?) else {
+                continue;
+            };
+            opens |= open.contains(&f);
+            if walls.contains(&f) && on.is_some() && on == face::outer_faceuse(body, f)? {
+                uses.push((f, e, u));
+            }
+        }
+        if opens {
+            rims.extend(uses);
+        }
+    }
+    Ok(rims)
+}
+
+/// Whether `p` lies past the edge `e` of a wall, which uses it as `u`: `foot`, the wall's nearest
+/// point to `p`, is on the edge, and at an end of the edge `p` lies on the side of it the wall is
+/// not on.
+fn past_edge(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    (e, u): (EdgeId, EdgeuseId),
+    foot: Point3,
+    p: Point3,
+    within: f64,
+) -> Result<bool> {
+    let id = BrepId::from_index(0);
+    let probe = Probe::Point(foot);
+    let on = ignored(closest_to_members(kernel, body, id, &[], &[e], probe))?;
+    if on.is_none_or(|on| on.distance > within) {
+        return Ok(false);
+    }
+    let span = edge::interval(body, e)?;
+    for part in [0.0, 1.0] {
+        let t = span.evaluate(part);
+        let options = BinormalOptions::default();
+        let Some(end) = ignored(evaluate_binormal(kernel, body, u, t, false, &options))? else {
+            continue;
+        };
+        if end.point.distance(foot) <= within {
+            return Ok((p - foot).dot(end.binormal) < 0.0);
+        }
+    }
+    Ok(true)
+}
+
+/// (not upstream, solidcraft#37404) Whether a correct shell of `body` can leave `p` solid though
+/// it lies farther than `wall` from every one of `walls`. The offset of a wall runs on past the
+/// wall's edges, so there are two such places:
+///
+/// - where two walls of `pairs` meet at a concave edge, all that lies less than `wall` behind
+///   both of them. Where they cross at a small angle this corner reaches many walls past the edge,
+///   and the edge can end before it does: then only one of the two nearest points is on both;
+/// - past the edge of a wall with an open face, one of `rims`, all that lies less than `wall`
+///   behind the wall, up to the open face.
+///
+/// How far `p` lies behind a wall is read along the normal at the wall's nearest point. A curved
+/// wall bends away from that plane, so there what the depth lacks of the distance must fit in
+/// once more. A wall whose normal cannot be read counts as one `p` is not deep behind, and where a
+/// nearest point cannot be solved, nothing is said against the shell.
+#[allow(clippy::too_many_arguments)]
+fn in_sharp_corner(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    walls: &[FaceId],
+    rims: &[(FaceId, EdgeId, EdgeuseId)],
+    pairs: &[(FaceId, FaceId)],
+    p: Point3,
+    wall: f64,
+    margin: f64,
+) -> Result<bool> {
+    let clear = wall + margin;
+    // the walls `p` is not a full wall behind, their nearest points, and whether `p` lies in
+    // front of their plane
+    let mut shallow: Vec<(FaceId, Point3, bool)> = Vec::new();
+    for &f in walls {
+        kernel.check_cancelled(OP_SOLID)?;
+        let Some((distance, foot)) = nearest(kernel, body, f, p)? else {
+            return Ok(true);
+        };
+        let flat = plane_normal(kernel, body, f)?;
+        let normal = match flat {
+            Some(normal) => Some(normal),
+            None => normal_at(kernel, body, f, foot, margin)?.map(|(_, normal)| normal),
+        };
+        let depth = normal.map(|n| (foot - p).dot(n));
+        let deep = depth.is_some_and(|depth| {
+            depth >= clear && (flat.is_some() || 2.0 * depth >= clear + distance)
+        });
+        if deep {
+            continue;
+        }
+        let in_front = flat.is_some() && depth.is_some_and(|depth| depth <= 0.0);
+        if !in_front {
+            for &(_, e, u) in rims.iter().filter(|rim| rim.0 == f) {
+                if past_edge(kernel, body, (e, u), foot, p, margin)? {
+                    return Ok(true);
+                }
+            }
+        }
+        for &(g, other, before) in &shallow {
+            if !pairs.contains(&(f, g)) || in_front && before {
+                continue;
+            }
+            for (on, point) in [(g, foot), (f, other)] {
+                if nearest(kernel, body, on, point)?.is_some_and(|(gap, _)| gap <= margin) {
+                    return Ok(true);
+                }
+            }
+        }
+        shallow.push((f, foot, in_front));
+    }
+    Ok(false)
 }
 
 /// The largest of `b`'s tolerance and its faces', edges' and vertices'.
