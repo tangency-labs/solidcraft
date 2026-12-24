@@ -1,1 +1,0 @@
-offset: a second Offset Face on a face whose mitred rounds were taken off and put back joins its extended walls where it was refused, a slot whose top rim is rounded R3 moved twice (tangency-labs/solidcore#3752)

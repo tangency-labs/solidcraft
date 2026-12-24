@@ -205,6 +205,10 @@ impl NameCell {
     pub(crate) fn saved_at(&mut self, depth: usize) {
         self.saved_depth = Some(depth);
     }
+    /// What the body's faces came from, where the feature that made it said so.
+    pub(crate) fn lineage(&self) -> Option<&Arc<Lineage>> {
+        self.lineage.as_ref()
+    }
     /// Identity of the names: clones of a cell share them.
     pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.names) as usize
@@ -1397,7 +1401,9 @@ fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usi
         FeatureKind::Sweep { .. } | FeatureKind::Loft { .. } => {
             let sk = match &f.kind {
                 FeatureKind::Sweep { sketch, .. } => Some(*sketch),
-                FeatureKind::Loft { sections, .. } => sections.first().map(|x| x.sketch),
+                // A first section on a flat 3D sketch loop is not in its sketch's plane: its faces
+                // are not found from that plane (#32026).
+                FeatureKind::Loft { sections, .. } => sections.first().filter(|x| x.loop_3d.is_empty()).map(|x| x.sketch),
                 _ => None,
             };
             let Some(ss) = sk.and_then(|k| before.sketch(k.0)) else { return format!("F{fid}:face:{fi}") };

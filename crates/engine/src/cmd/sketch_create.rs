@@ -775,7 +775,7 @@ fn end_of(sk: &Sketch, pi: usize) -> Option<(usize, Vec2)> {
 
 /// The continuity a blend asks for: the number of derivatives of each reference curve it
 /// matches at both joints (g1 is the tangent construction the tool has always made).
-fn blend_order(p: &Value, cmd: &str) -> Result<usize> {
+pub(super) fn blend_order(p: &Value, cmd: &str) -> Result<usize> {
     match p.get("continuity") {
         None | Some(Value::Null) => Ok(1),
         Some(Value::String(v)) if v.trim().is_empty() => Ok(1),
