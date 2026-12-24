@@ -9506,6 +9506,8 @@ pub struct Raised {
     pub feet: Vec<solidcore_record::Region2>,
     /// The bores' outlines there.
     pub bores: Vec<solidcore_record::Region2>,
+    /// The outlines of the bores that open on the face itself and run square into it.
+    pub open: Vec<solidcore_record::Region2>,
 }
 
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
@@ -9555,6 +9557,11 @@ pub fn raised_ordered(
                     .collect(),
                 bores: raised
                     .bores
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+                open: raised
+                    .open
                     .iter()
                     .map(solidcore_convert::record_region2)
                     .collect(),
