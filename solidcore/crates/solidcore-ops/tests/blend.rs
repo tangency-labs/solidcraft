@@ -29374,6 +29374,263 @@ fn spline_prism_rim_rounded_along(direction: [f64; 3], r: f64) -> Body {
     body
 }
 
+/// A plate 60 long and 10 thick whose two long sides are the same wave, `24` apart: a cubic
+/// spline (C2) through the control points `(x, 8 sin(2 pi x / 30))` at the Greville abscissae
+/// of 24 even spans, so its crests at the top bend to a radius of about 3.
+fn wave_plate() -> Body {
+    const SPANS: u32 = 24;
+    let knots: Vec<f64> = [0.0; 3]
+        .into_iter()
+        .chain((0..=SPANS).map(f64::from))
+        .chain([f64::from(SPANS); 3])
+        .collect();
+    let row = |y: f64| -> Vec<[f64; 4]> {
+        (0..SPANS as usize + 3)
+            .map(|i| {
+                let x =
+                    60.0 * (knots[i + 1] + knots[i + 2] + knots[i + 3]) / (3.0 * f64::from(SPANS));
+                let wave = 8.0 * (2.0 * PI * x / 30.0).sin();
+                [x, y + wave, 0.0, 1.0]
+            })
+            .collect()
+    };
+    let wave = |points: Vec<[f64; 4]>| Curve::Nurbs {
+        degree: 3,
+        points,
+        knots: knots.clone(),
+    };
+    let mut back = row(12.0);
+    back.reverse();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Nurbs {
+        degree: 1,
+        points: vec![[a[0], a[1], 0.0, 1.0], [b[0], b[1], 0.0, 1.0]],
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+    };
+    let profile = [
+        wave(row(-12.0)),
+        line([60.0, -12.0], [60.0, 12.0]),
+        wave(back),
+        line([0.0, 12.0], [0.0, -12.0]),
+    ];
+    extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// The wave plate's top edges on its front (`y < 0` at both ends) and back sides.
+fn wave_rims(record: &solidcore_record::brep::Brep) -> [usize; 2] {
+    let on = |side: f64| {
+        let found: Vec<usize> = (0..record.edges.len())
+            .filter(|&i| {
+                record.edges[i].vertices.iter().all(|&v| {
+                    let p = record.vertices[v as usize].point;
+                    p[2] > 9.0 && p[1] * side > 0.0
+                })
+            })
+            .collect();
+        assert_eq!(found.len(), 1);
+        found[0]
+    };
+    [on(-1.0), on(1.0)]
+}
+
+/// tangency-labs/solidcraft#37583: a wave's rim rounded wider than the wave's crests bend. No
+/// ball rolls round such a crest, and the round was refused. It is built up to the ball that
+/// touches both sides of the crest, with a patch over the crest: each of the wave's two crests
+/// that turn away from the material gives a flank more and a patch, five faces a side. From
+/// just past the crests' radius (2.92) to just under the plate's thickness of 10; from 9 the
+/// plate's end cuts the last crest's patch. On one side alone, and on both while both have
+/// room. Every edge between the round's faces, the top and the wave is tangent (the angle
+/// across it under a thousandth of a degree), and more is taken away the wider the round.
+#[test]
+fn a_wave_s_rim_is_rounded_wider_than_its_crests() {
+    all_fixes();
+    let whole = wave_plate().volume(1e-10).unwrap();
+    let one: &[f64] = &[2.0, 2.92, 3.0, 5.0, 8.5, 9.5, 9.9];
+    for (sides, radii) in [(1, one), (2, &[2.0, 3.0, 5.8])] {
+        let mut left = whole;
+        for &r in radii {
+            let body = wave_plate();
+            let (record, order) = body.to_record().unwrap();
+            let made = blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &wave_rims(&record)[..sides],
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("r {r}, {sides} sides: {e}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "r {r}, {sides} sides: {}", report.text);
+            assert!(body.is_manifold_solid().unwrap(), "r {r}, {sides} sides");
+            let faces = if r < 2.9 { 1 } else { 5 };
+            assert_eq!(made.made.len(), faces * sides, "r {r}, {sides} sides");
+
+            // each round is kept with its definition, the ball between the two faces, and its
+            // net proves against it; a tip's patch is its net
+            let (rounds, nets) = solidcore_ops::session::with_body("definitions", &body, |k, b| {
+                let (mut rounds, mut nets) = (0, 0);
+                for &i in &made.made {
+                    let face = b.face_list()[i];
+                    match b
+                        .face(face)?
+                        .surface
+                        .as_ref()
+                        .map(solidcore::surface::surface::Surface::kind)
+                    {
+                        Some(SurfaceKind::ProceduralBlend(blend)) => {
+                            assert!(blend.recertify(k)? <= blend.bound(), "r {r}");
+                            rounds += 1;
+                        }
+                        Some(SurfaceKind::BSpline(_)) => nets += 1,
+                        other => panic!("r {r}: {other:?}"),
+                    }
+                }
+                Ok(Some((rounds, nets)))
+            })
+            .unwrap()
+            .unwrap();
+            let tips = if r < 2.9 { 0 } else { 2 };
+            assert_eq!(
+                (rounds, nets),
+                ((faces - tips) * sides, tips * sides),
+                "r {r}"
+            );
+
+            let v = body.volume(1e-10).unwrap();
+            assert!(v < left, "r {r}, {sides} sides: {v} not under {left}");
+            left = v;
+            // the round that fits is the sessions' own
+            if r < 2.9 {
+                continue;
+            }
+            // each edge's largest angle between its two faces, at 33 places along it
+            let angles = solidcore_ops::session::with_body("seams", &body, |k, b| {
+                let mut angles = Vec::new();
+                for e in b.edge_list().to_vec() {
+                    let uses = edge::faces(b, e, None)?
+                        .into_iter()
+                        .map(|f| Ok(solidcore::topology::face::p2::faceuses(b, f)?.0.unwrap()))
+                        .collect::<solidcore::Result<Vec<_>>>()?;
+                    let sides = uses[..].try_into().unwrap();
+                    let found = solidcore::query::continuity::continuity_along(k, b, e, sides, 33)?;
+                    // (a patch's corner, a whole row of its net, has no normal to say)
+                    assert!(found.len() >= 32, "{} of 33 places", found.len());
+                    let turn = |t: f64| t.min(PI - t);
+                    let turns = found.iter().map(|s| turn(s.measure.normal_angle));
+                    angles.push(turns.fold(0.0, f64::max));
+                }
+                Ok(Some(angles))
+            })
+            .unwrap()
+            .unwrap();
+            // the plate's own edges and the round's on its ends are creases of over 10 degrees
+            let mut tangent = 0;
+            for (edge, angle) in angles.into_iter().enumerate() {
+                let worst = angle.to_degrees();
+                assert!(
+                    !(1e-3..=10.0).contains(&worst),
+                    "r {r}, {sides} sides: edge {edge} turns {worst} degrees"
+                );
+                tangent += usize::from(worst < 1e-3);
+            }
+            // a flank's contacts on the top and the wave, a patch's on the wave and its two
+            // sides; from 9 the last flank no longer reaches the wave
+            let smooth = if r < 9.0 { 12 } else { 11 };
+            assert_eq!(tangent, smooth * sides, "r {r}, {sides} sides");
+        }
+    }
+}
+
+/// The top and the bottom rim of one wave rounded together: past its crests while the two balls'
+/// reach leaves some of the 10 mm wall between them, and refused where it would not.
+#[test]
+fn a_wave_s_top_and_bottom_rims_share_its_wall() {
+    all_fixes();
+    let both = |r: f64| {
+        let body = wave_plate();
+        let (record, order) = body.to_record().unwrap();
+        let rims: Vec<usize> = (0..record.edges.len())
+            .filter(|&i| {
+                let ends = record.edges[i].vertices;
+                let [p, q] = ends.map(|v| record.vertices[v as usize].point);
+                p[2] == q[2] && p[1] < 0.0 && q[1] < 0.0
+            })
+            .collect();
+        assert_eq!(rims.len(), 2);
+        let made = blend_ordered(
+            &body,
+            &order,
+            Blend::Round,
+            &rims,
+            &[r],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        );
+        made.map(|made| (body, made.made.len()))
+    };
+    for r in [3.0, 4.9] {
+        let (body, faces) = both(r).unwrap_or_else(|e| panic!("r {r}: {e}"));
+        assert_eq!(faces, 10, "r {r}");
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert!(body.is_manifold_solid().unwrap(), "r {r}");
+    }
+    let Err(Error::TooLarge { size, builds, .. }) = both(6.0) else {
+        panic!("r 6 is not refused as too large");
+    };
+    assert!(builds && size > 4.9 && size < 5.0, "{size}");
+}
+
+/// A wave's round refused as too large names the largest that fits by the geometry, not the ball
+/// its crests bend tighter than (2.9 mm): one side's ends where the plate is 10 mm thick, both
+/// sides' where they meet on its top, however large the round asked.
+#[test]
+fn a_wave_s_rim_refused_names_the_limit_past_its_crests() {
+    all_fixes();
+    for (sides, asked, from, to) in [
+        (1, 10.5, 9.98, 10.0),
+        (1, 40.0, 9.9, 10.0),
+        (2, 9.0, 5.8, 7.2),
+    ] {
+        let body = wave_plate();
+        let (record, order) = body.to_record().unwrap();
+        let round = |r: f64| {
+            blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &wave_rims(&record)[..sides],
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+        };
+        let Err(Error::TooLarge { size, builds, .. }) = round(asked) else {
+            panic!("r {asked}, {sides} sides: not refused as too large");
+        };
+        assert!(builds, "r {asked}, {sides} sides: {size}");
+        assert!(
+            from < size && size < to,
+            "r {asked}, {sides} sides: {size} not in {from}..{to}"
+        );
+        // the size named builds, and the next one the search would take does not
+        let next = size + solidcore_ops::fit_step(asked);
+        assert!(round(next).is_err(), "r {next}, {sides} sides builds");
+        round(size).unwrap_or_else(|e| panic!("r {size}, {sides} sides: {e}"));
+    }
+}
+
 /// A check takes the gap samples of a body's rounds' edges side by side before it
 /// (`Body::check`), and each is the sample the check would take itself: on a spline prism with
 /// its top rim rounded there is one sample to take per edge and round, but for the rails, whose

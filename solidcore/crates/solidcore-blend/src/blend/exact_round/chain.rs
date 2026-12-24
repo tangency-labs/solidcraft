@@ -729,6 +729,122 @@ pub fn clear_of_the_rest(
     reach: &[(usize, f64)],
     tol: f64,
 ) -> bool {
+    clear_within(edges, faces, reach, tol, 0.25, false, &|| true)
+}
+
+/// [`clear_of_the_rest`] with less slack: curves followed at a sixty-fourth of the least reach
+/// instead of a quarter, a face on a plane held by its plane where that is clear, and another
+/// rounded edge kept from each by that one's reach alone: whether two rounds meet is asked of
+/// what they cut to ([`contacts_apart`]), not of the edges, one of which may run on out of the body.
+/// False once `go_on` is: a stop the caller tells from an answer.
+#[must_use]
+pub fn clear_of_the_rest_closely(
+    edges: &[EdgeShape<'_>],
+    faces: &[FaceShape<'_>],
+    reach: &[(usize, f64)],
+    tol: f64,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
+    clear_within(edges, faces, reach, tol, 1.0 / 64.0, true, go_on)
+}
+
+/// Whether `edge` stays farther than `need` from the plane `surface`, on one side of it, by the
+/// points whose hull holds it; false for another surface.
+fn plane_clear(surface: &Surface, edge: &EdgeShape<'_>, need: f64) -> bool {
+    let (Some((n, o)), Some(hull)) = (
+        plane_of(surface),
+        super::curve_points(edge.curve, edge.form, edge.interval),
+    ) else {
+        return false;
+    };
+    let far = |side: f64| {
+        hull.iter()
+            .all(|&p| exceeds(side * dot(sub(p, o), n), need))
+    };
+    !hull.is_empty() && (far(1.0) || far(-1.0))
+}
+
+/// Whether a spline of the control points `points` runs straight from its first to its last:
+/// each on that segment, no nearer the start than the one before.
+#[must_use]
+pub fn runs_straight(points: &[V3]) -> bool {
+    let (Some(&a), Some(&b)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let d = sub(b, a);
+    let l2 = dot(d, d);
+    let mut before = 0.0;
+    l2 > 0.0
+        && points.iter().all(|&p| {
+            let v = sub(p, a);
+            let s = dot(v, d) / l2;
+            let off = sub(v, scale(d, s));
+            let on = dot(off, off) <= 1e-18 * l2 && s >= before && s <= 1.0 + 1e-12;
+            before = s;
+            on
+        })
+}
+
+/// Whether two rounds of `radius` on one cap keep apart, by the curves they meet it on.
+/// False once `go_on` is.
+#[must_use]
+pub fn contacts_apart(
+    a: &[EdgeShape<'_>],
+    b: &[EdgeShape<'_>],
+    radius: f64,
+    tol: f64,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
+    apart(a, b, 0.0, radius / FOLLOW_SHARE, tol, go_on)
+}
+
+/// Whether two rounds of `radius` on different caps keep apart, by their rims: farther than
+/// both balls reach. False once `go_on` is.
+#[must_use]
+pub fn rims_apart(
+    a: &[EdgeShape<'_>],
+    b: &[EdgeShape<'_>],
+    radius: f64,
+    tol: f64,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
+    apart(a, b, 2.0 * radius, radius / FOLLOW_SHARE, tol, go_on)
+}
+
+/// The share of the radius curves are followed at to tell two rounds apart, which is the room
+/// asked for besides.
+const FOLLOW_SHARE: f64 = 256.0;
+
+/// Whether the curves `a` keep farther than `need` from the curves `b`, each followed at `step`.
+fn apart(
+    a: &[EdgeShape<'_>],
+    b: &[EdgeShape<'_>],
+    need: f64,
+    step: f64,
+    tol: f64,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
+    let paths = |list: &[EdgeShape<'_>]| -> Option<Vec<Path>> {
+        list.iter().map(|e| edge_path(e, step)).collect()
+    };
+    let (Some(a), Some(b)) = (paths(a), paths(b)) else {
+        return false;
+    };
+    a.iter().all(|p| {
+        b.iter()
+            .all(|q| exceeds(path_gap(p, q, go_on), need + 10.0 * tol))
+    })
+}
+
+fn clear_within(
+    edges: &[EdgeShape<'_>],
+    faces: &[FaceShape<'_>],
+    reach: &[(usize, f64)],
+    tol: f64,
+    share: f64,
+    closely: bool,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
     let tol = tol.max(1e-7);
     let Some(least) = reach.iter().map(|&(_, w)| w).reduce(f64::min) else {
         return false;
@@ -736,7 +852,8 @@ pub fn clear_of_the_rest(
     if !exceeds(least, 0.0) {
         return false;
     }
-    let step = (least / 4.0).max(10.0 * tol);
+    let step = (least * share).max(10.0 * tol);
+    let most = if closely { 512 } else { 128 };
     let mut at: Vec<u32> = Vec::new();
     let mut links = Vec::new();
     for &(e, w) in reach {
@@ -769,7 +886,8 @@ pub fn clear_of_the_rest(
                     continue;
                 }
             }
-            let need = w + own.unwrap_or(0.0) + 10.0 * tol;
+            let both = if closely { 0.0 } else { own.unwrap_or(0.0) };
+            let need = w + both + 10.0 * tol;
             if box_gap(link_bounds, &bounds) > need {
                 continue;
             }
@@ -779,7 +897,7 @@ pub fn clear_of_the_rest(
             let Some(other) = &path else {
                 return false;
             };
-            if !exceeds(path_gap(link, other), need) {
+            if !exceeds(path_gap(link, other, go_on), need) {
                 return false;
             }
         }
@@ -788,8 +906,16 @@ pub fn clear_of_the_rest(
         if face.vertices.iter().any(|v| at.contains(v)) {
             continue;
         }
-        for (_, w, _, link) in &links {
-            if !face_clear(face, link, w + 10.0 * tol, step) {
+        for (e, w, _, link) in &links {
+            if closely
+                && face.net.is_none()
+                && edges
+                    .get(*e)
+                    .is_some_and(|edge| plane_clear(face.surface, edge, w + 10.0 * tol))
+            {
+                continue;
+            }
+            if !face_clear(face, link, w + 10.0 * tol, step, most, go_on) {
                 return false;
             }
         }
@@ -798,15 +924,25 @@ pub fn clear_of_the_rest(
 }
 
 /// Whether `face` keeps farther than `need` from `link`: its surface over its (u, v) box at a
-/// grid made finer (from 8 by 8 to at most 128 by 128) until the least distance less the
+/// grid made finer (from 8 by 8 to at most `most` by `most`) until the least distance less the
 /// grid's widest step clears `need`; `false` once the grid is a `step` fine and does not.
-fn face_clear(face: &FaceShape<'_>, link: &Path, need: f64, step: f64) -> bool {
+fn face_clear(
+    face: &FaceShape<'_>,
+    link: &Path,
+    need: f64,
+    step: f64,
+    most: u32,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
     let Ok(eval) = SurfaceEval::new(face.net.unwrap_or(face.surface)) else {
         return false;
     };
     let [[u0, u1], [v0, v1]] = face.domain;
     let mut n = 8u32;
     loop {
+        if !go_on() {
+            return false;
+        }
         let at = |i: u32, j: u32| {
             let (u, v) = (
                 u0 + (u1 - u0) * f64::from(i) / f64::from(n),
@@ -846,11 +982,11 @@ fn face_clear(face: &FaceShape<'_>, link: &Path, need: f64, step: f64) -> bool {
                 }
             }
         }
-        let gap = path_gap(link, &Path::Points(grid, widest));
+        let gap = path_gap(link, &Path::Points(grid, widest), go_on);
         if exceeds(gap, need) {
             return true;
         }
-        if at_most(widest, step) || n >= 128 {
+        if at_most(widest, step) || n >= most {
             return false;
         }
         n *= 2;
@@ -1001,8 +1137,12 @@ fn box_gap(a: &[V3; 2], b: &[V3; 2]) -> f64 {
     norm(g)
 }
 
-/// A distance no greater than the least between the two curves.
-fn path_gap(a: &Path, b: &Path) -> f64 {
+/// How many distances between two paths are taken from one look for a stop to the next.
+const GAPS_A_LOOK: usize = 1 << 20;
+
+/// A distance no greater than the least between the two curves; none is known (`-inf`) once
+/// `go_on` is false.
+fn path_gap(a: &Path, b: &Path, go_on: &dyn Fn() -> bool) -> f64 {
     match (a, b) {
         (Path::Segment(p, q), Path::Segment(r, s)) => segment_gap(*p, *q, *r, *s),
         (Path::Segment(p, q), Path::Points(pts, slack))
@@ -1014,9 +1154,14 @@ fn path_gap(a: &Path, b: &Path) -> f64 {
         }
         (Path::Points(a, sa), Path::Points(b, sb)) => {
             let mut least = f64::INFINITY;
-            for &x in a {
-                for &y in b {
-                    least = least.min(norm(sub(x, y)));
+            for some in a.chunks((GAPS_A_LOOK / b.len().max(1)).max(1)) {
+                if !go_on() {
+                    return f64::NEG_INFINITY;
+                }
+                for &x in some {
+                    for &y in b {
+                        least = least.min(norm(sub(x, y)));
+                    }
                 }
             }
             least - sa - sb

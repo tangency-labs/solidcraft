@@ -109,3 +109,30 @@ fn an_offset_face_whose_round_just_reaches_a_hole_refused_by_0_70_0_builds_when_
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }
+
+/// solidcraft#37583: `wave-rim-round-refused-0.71.0.sc`, saved by SolidCraft 0.71.0: a plate 10
+/// thick over `0 <= x <= 60`, one side straight at `y = -24`, the other a spline through the
+/// points `(x, 8 sin(2 pi x / 30))` every 2.5, its top edge rounded by the parameter `R`, made at
+/// 2 and edited to 8.5. The spline's crests bend tighter than that, so 0.71.0 refused it and saved
+/// the plate without the round.
+///
+/// The spline is as much above `y = 0` as below: the plate is `60 x 24 x 10`. What the round takes is
+/// integrated apart from the kernel: at the depth `8.5 (1 - cos a)` the side stands in from the
+/// profile P by `1 - sin a` of the way to the ball's contact on the top, which over a crest is the
+/// one point of the ball that touches both its sides.
+#[test]
+fn a_round_past_a_wave_s_crests_refused_by_0_71_0_builds_when_opened() {
+    let (saved, taken) = (14400.0, 1436.866);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/wave-rim-round-refused-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    assert_eq!(s.model.results.iter().filter(|r| r.error.is_some()).count(), 1, "0.71.0 refused the round: {:?}", s.model.results);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let got = saved - volume(&mut s);
+    assert!((got - taken).abs() < 0.01, "the round takes {got}, not {taken}");
+}

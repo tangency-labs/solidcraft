@@ -41,6 +41,7 @@ use solidcore_convert::brep::{
 };
 use solidcore_record::brep::Brep as Record;
 
+use crate::blend::exact_round::wall_tips::TipRoom;
 use crate::error::status;
 use crate::session::{measure_body, read_body, read_held, run, with_body, with_body_proof};
 use crate::split::copies_of;
@@ -69,6 +70,9 @@ pub(crate) struct Held {
     /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
     /// it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
+    /// The room a refused round was last found to have past its wall's tips, and the count of
+    /// `edits` it was found at: read only while that is still the count.
+    tip_room: Option<Box<(u64, TipRoom)>>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
     /// builds its result on a copy reads it with the copy and installs the result only while it
@@ -87,7 +91,8 @@ pub(crate) struct Held {
 /// again.
 #[derive(Debug)]
 pub(crate) struct RayCache {
-    settings: Settings,
+    /// Boxed as `faces` is: a body is moved by value.
+    settings: Box<Settings>,
     state: RayState,
     cache: BrepCache,
     /// The face surface caches (each face's trimmed cache and its tree) the solves of the
@@ -208,7 +213,7 @@ impl RayCache {
         b: &Brep,
         keys: &dyn Fn(CacheObject) -> ObjectRef,
     ) -> solidcore::Result<(&'c BrepCache, &'c KeptFaceCaches)> {
-        let settings = Settings::of(k);
+        let settings = Box::new(Settings::of(k));
         let state = RayState::of(b);
         let kept = match slot.take() {
             Some(kept) if kept.settings == settings && kept.state == state => kept,
@@ -248,14 +253,31 @@ impl RayCache {
 pub(crate) struct Proof {
     outward: Option<Outward>,
     primitive: Option<Template>,
+    /// The call only read the body ([`Proof::of_a_read`]).
+    read_only: bool,
 }
 
 impl Proof {
+    /// What a call that only reads the body leaves it: this proof, and the body's count of
+    /// changes ([`Held::edits`]) as it was, though the read may have made UV trims it lacked.
+    pub(crate) fn of_a_read(self) -> Proof {
+        Proof {
+            read_only: true,
+            ..self
+        }
+    }
+
+    /// Whether the call that leaves this only read the body.
+    pub(crate) fn is_of_a_read(&self) -> bool {
+        self.read_only
+    }
+
     /// The proof `outward` alone (a result's, [`finish_proved`]'s), if any.
     pub(crate) fn proved(outward: Option<Outward>) -> Proof {
         Proof {
             outward,
             primitive: None,
+            read_only: false,
         }
     }
 }
@@ -432,6 +454,23 @@ impl Body {
     pub(crate) fn edits_now(&self) -> u64 {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).edits
     }
+
+    /// The room last kept for the body as it was when it had been open to change `seen` times.
+    pub(crate) fn tip_room(&self, seen: u64) -> Option<TipRoom> {
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.tip_room
+            .as_ref()
+            .filter(|kept| kept.0 == seen && held.edits == seen)
+            .map(|kept| kept.1.clone())
+    }
+
+    /// Keeps `room`, found on the body as it was at `seen`, for the next refusal.
+    pub(crate) fn keep_tip_room(&self, seen: u64, room: TipRoom) {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.edits == seen {
+            held.tip_room = Some(Box::new((seen, room)));
+        }
+    }
 }
 
 impl BodyGuard<'_> {
@@ -456,6 +495,7 @@ impl BodyGuard<'_> {
         Proof {
             outward: self.0.outward.clone(),
             primitive: self.0.primitive,
+            read_only: false,
         }
     }
 
@@ -472,13 +512,16 @@ impl BodyGuard<'_> {
 
     /// The B-rep for an edit that takes the body's proof and template with it
     /// ([`crate::session::with_body_proof`]): both taken out (so neither stays beside a B-rep
-    /// the edit changes), the kept ray structure dropped, as any mutable access drops them.
+    /// the edit changes), the kept ray structure dropped, and the edit counted, as any mutable
+    /// access drops and counts.
     pub(crate) fn take_proof(&mut self) -> (&mut Brep, Proof) {
         let held = &mut *self.0;
         held.rays = None;
+        held.edits = held.edits.wrapping_add(1);
         let proof = Proof {
             outward: held.outward.take(),
             primitive: held.primitive.take(),
+            read_only: false,
         };
         (&mut held.brep, proof)
     }
@@ -588,6 +631,7 @@ impl Body {
             primitive: None,
             trusted_record: false,
             rays: None,
+            tip_room: None,
             edits: 0,
         }))
     }
@@ -603,6 +647,7 @@ impl Body {
             primitive: Some(t),
             trusted_record: false,
             rays: None,
+            tip_room: None,
             edits: 0,
         }))
     }
@@ -643,6 +688,7 @@ impl Body {
         let proof = Proof {
             outward: held.outward.take(),
             primitive: held.primitive.take(),
+            read_only: false,
         };
         held.rays = None;
         held.edits = held.edits.wrapping_add(1);
@@ -762,6 +808,7 @@ impl Body {
             primitive,
             trusted_record,
             rays: None,
+            tip_room: None,
             edits: 0,
         }));
         Ok((copy, edits))
@@ -1202,9 +1249,12 @@ impl Body {
                 Err(Unsupported::Kernel(e)) => return Err(e),
                 Err(e) => refusal = Some(refused(e)),
             }
-            if RayState::of(b) == before {
-                *kept = proof;
+            *kept = if RayState::of(b) == before {
+                proof
+            } else {
+                Proof::default()
             }
+            .of_a_read();
             Ok(())
         })?;
         if let Some(e) = refusal {
@@ -2086,6 +2136,14 @@ mod tests {
         });
         let stale =
             Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
+        assert!(!body.take_from_unchanged(&stale, seen));
+        assert_eq!(faces(&body), built_faces);
+
+        // so with an edit that takes the body's proof with it; a reading of its record is none
+        let (_, seen) = body.copy_counted().unwrap();
+        body.to_record().unwrap();
+        assert_eq!(body.edits_now(), seen);
+        with_body_proof("kept", &body, |_, _, _, _| Ok(())).unwrap();
         assert!(!body.take_from_unchanged(&stale, seen));
         assert_eq!(faces(&body), built_faces);
     }

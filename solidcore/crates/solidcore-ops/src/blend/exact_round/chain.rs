@@ -24,24 +24,24 @@ use solidcore_record::brep::{
     self as r, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Shell, Vertex,
 };
 
-fn idx(n: usize) -> Option<u32> {
+pub(super) fn idx(n: usize) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
 /// A use's pcurve for the kernel to make ([`Rounded::bare`]).
-fn bare_pcurve() -> Curve2 {
+pub(super) fn bare_pcurve() -> Curve2 {
     Curve2::Spline {
         knots: vec![0.0, 0.0, 1.0, 1.0],
         points: vec![[0.0, 0.0], [1.0, 0.0]],
     }
 }
 
-fn rc(c: k::Curve) -> Option<r::Curve> {
+pub(super) fn rc(c: k::Curve) -> Option<r::Curve> {
     record_curve(c).ok()
 }
 
 /// The use of `edge` in `face`'s loops: (loop, position, forward); `None` unless there is one.
-fn use_in(rec: &r::Brep, face: u32, edge: u32) -> Option<(usize, usize, bool)> {
+pub(super) fn use_in(rec: &r::Brep, face: u32, edge: u32) -> Option<(usize, usize, bool)> {
     let mut found = None;
     for (li, l) in rec.faces.get(face as usize)?.loops.iter().enumerate() {
         if let Loop::Edges { edges } = l {
@@ -59,7 +59,7 @@ fn use_in(rec: &r::Brep, face: u32, edge: u32) -> Option<(usize, usize, bool)> {
 }
 
 /// The face across `faces` from `face`, where `face` is one of them.
-fn other_face(faces: [u32; 2], face: u32) -> Option<u32> {
+pub(super) fn other_face(faces: [u32; 2], face: u32) -> Option<u32> {
     match faces {
         [a, b] if a == face => Some(b),
         [a, b] if b == face => Some(a),
@@ -83,9 +83,26 @@ fn is_line(rec: &r::Brep, edge: u32) -> bool {
         .is_some_and(|e| matches!(e.curve, r::Curve::Line { .. }) && e.nurbs.is_none())
 }
 
+/// Whether `edge` runs straight from its start to its end: a line, or a spline (a line of a
+/// sketch extruded) whose control points lie on that segment, each no nearer the start than the
+/// one before.
+fn is_straight(rec: &r::Brep, edge: u32) -> bool {
+    if is_line(rec, edge) {
+        return true;
+    }
+    let Some(e) = rec.edges.get(edge as usize) else {
+        return false;
+    };
+    let r::Curve::Spline { knots, points } = &e.curve else {
+        return false;
+    };
+    [knots.first(), knots.last()] == [Some(&e.interval[0]), Some(&e.interval[1])]
+        && chain::runs_straight(points)
+}
+
 /// Moves `edge`'s end at vertex `from` to `to`: a line between its vertices' points, its uses'
 /// pcurves left for the kernel.
-fn move_line_end(out: &mut r::Brep, edge: u32, from: u32, to: u32) -> Option<()> {
+pub(super) fn move_line_end(out: &mut r::Brep, edge: u32, from: u32, to: u32) -> Option<()> {
     let ends = out.edges.get(edge as usize)?.vertices;
     let new = ends.map(|v| if v == from { to } else { v });
     let (s, t) = (
@@ -98,6 +115,7 @@ fn move_line_end(out: &mut r::Brep, edge: u32, from: u32, to: u32) -> Option<()>
         .max(solidcore::blend::exact_round::made_tolerance(out.tolerance));
     e.vertices = new;
     e.curve = r::Curve::Line { start: s, end: t };
+    e.nurbs = None;
     e.interval = [0.0, 1.0];
     for f in &mut out.faces {
         for l in &mut f.loops {
@@ -113,7 +131,7 @@ fn move_line_end(out: &mut r::Brep, edge: u32, from: u32, to: u32) -> Option<()>
 
 /// Puts `new` into `face`'s loop between `a` and `b` (adjacent there), running from a's end
 /// to b's.
-fn insert_between(out: &mut r::Brep, face: u32, a: u32, b: u32, new: u32) -> Option<()> {
+pub(super) fn insert_between(out: &mut r::Brep, face: u32, a: u32, b: u32, new: u32) -> Option<()> {
     for l in &mut out.faces.get_mut(face as usize)?.loops {
         let Loop::Edges { edges: uses } = l else {
             continue;
@@ -186,13 +204,13 @@ struct Link {
 
 /// An open chain's end at vertex `v` of its edge `e`: three edges there, `e`, one on the cap
 /// (`on_cap`) and one on the side (`on_side`), both lines on a third face.
-struct Open {
-    face: u32,
-    on_cap: u32,
-    on_side: u32,
+pub(super) struct Open {
+    pub(super) face: u32,
+    pub(super) on_cap: u32,
+    pub(super) on_side: u32,
 }
 
-fn open_end(input: &Input<'_>, e: u32, v: u32, cap: u32, side: u32) -> Option<Open> {
+pub(super) fn open_end(input: &Input<'_>, e: u32, v: u32, cap: u32, side: u32) -> Option<Open> {
     let here = input.at_vertex.get(v as usize)?;
     if here.len() != 3 {
         return None;
@@ -207,7 +225,7 @@ fn open_end(input: &Input<'_>, e: u32, v: u32, cap: u32, side: u32) -> Option<Op
         } else {
             return None;
         };
-        if !is_line(input.rec, g) || face.is_some_and(|f| f != other) {
+        if !is_straight(input.rec, g) || face.is_some_and(|f| f != other) {
             return None;
         }
         face = Some(other);
@@ -555,6 +573,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
             &out.vertices,
             &changed,
             rec.tolerance,
+            false,
         )?;
         *out.faces.get_mut(f as usize)? = face;
     }
@@ -564,7 +583,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
 
 /// `out` (built on `rec`) in canonical order, each use the edit made or moved (`touched`, as
 /// face and edge) left bare, and what each entity stands for in `rec`.
-fn finish(
+pub(super) fn finish(
     rec: &r::Brep,
     mut out: r::Brep,
     touched: &[(u32, u32)],
@@ -603,6 +622,7 @@ fn finish(
         vertices: source(&part.vertices, rec.vertices.len()),
         made: made.iter().map(|&f| new_face(f)).collect::<Option<_>>()?,
         made_as,
+        flanks: Vec::new(),
         record: part.brep,
         bare,
     })
@@ -716,7 +736,14 @@ pub(crate) fn try_chain(
     contract: crate::body::Contract,
     judge: Option<crate::body::FinishJudge>,
 ) -> crate::Result<Option<Vec<usize>>> {
-    match built_chain(body, order, edges, radius, contract, judge) {
+    unless_stopped(built_chain(body, order, edges, radius, contract, judge))
+}
+
+/// `built`, any error but a stop or a body changed meanwhile being `Ok(None)`.
+pub(super) fn unless_stopped(
+    built: crate::Result<Option<Vec<usize>>>,
+) -> crate::Result<Option<Vec<usize>>> {
+    match built {
         Err(
             e @ (crate::Error::Cancelled
             | crate::Error::OutOfFuel { .. }
@@ -736,11 +763,30 @@ fn built_chain(
     contract: crate::body::Contract,
     judge: Option<crate::body::FinishJudge>,
 ) -> crate::Result<Option<Vec<usize>>> {
-    use crate::session::with_body;
     // read on the body as it is: anything not of the class costs nothing more
     if !may_be_chain(body, order, edges) {
         return Ok(None);
     }
+    round_built(body, order, edges, contract, judge, |k, b, picked| {
+        chain_on(k, b, picked, radius)
+    })
+}
+
+/// What `build` makes of a copy of `body` and the edges picked on it, taken by the body as
+/// [`try_chain`] says.
+pub(super) fn round_built(
+    body: &crate::Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    contract: crate::body::Contract,
+    judge: Option<crate::body::FinishJudge>,
+    build: impl FnOnce(
+        &mut Kernel,
+        &mut Brep,
+        &[EdgeId],
+    ) -> solidcore::Result<Option<(Brep, Vec<FaceId>)>>,
+) -> crate::Result<Option<Vec<usize>>> {
+    use crate::session::with_body;
     // one copy, and how often the body had been opened to change when it was taken: the
     // rounds are built on it (making its record gives its faces their trims, which the body's
     // next check would meet as new), the picks mapped onto its own edges
@@ -759,7 +805,7 @@ fn built_chain(
         let Some(picked) = picked else {
             return Ok(Ok::<_, crate::Error>(None));
         };
-        Ok(Ok(chain_on(k, b, &picked, radius)?))
+        Ok(Ok(build(k, b, &picked)?))
     })?;
     let Some((made, faces)) = built? else {
         return Ok(None);

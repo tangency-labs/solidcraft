@@ -1166,6 +1166,36 @@ no section. It was deleted.
 A blend past a check is refused, naming the radius where the check first fails. It is never built
 folded and never trimmed back.
 
+**One exception, tried last, after the refusal and every other route**: a convex constant round
+between a plane and a wall pushed out of it, where the wall bends tighter than the ball at a tip.
+There one ball touches the wall on both sides of the tip and the plane at a point V. The round is
+built up to that ball from either side, so nothing folded is made or cut away, and the tip between
+is covered by the round's own net with its row on the plane drawn together at V. That patch is not a
+ball's: it is tangent to the wall, to the plane at V and to the round at both sides, exactly
+(`exact_round/wall_tips.rs` has the proof), and is built only where it is proved regular. The round
+beside it is the ball's, kept with its definition and proved against it as every other. A ball
+that fits everywhere is still built by the sessions. Where the patch cannot be built the round is
+refused, naming the largest radius whose round and patches have room and build: where the round takes
+the whole wall, reaches the far side of the plane or meets another round on it, not where the ball
+first fails to fit.
+
+*How far the patch is from the ball.* Let C be the centre of the ball that touches both sides of the
+tip, r straight under V, and P a point of the wall's profile over the tip. The patch's section from V
+to the wall below P is a quarter of an ellipse about C, with semi-axes r along the wall and |P - V|
+towards it, so its points are √(r² cos² θ + |P - V|² sin² θ) from C. That runs one way from r at V to
+|P - V| on the wall, so the largest distance between the patch and the ball is
+
+**δ = max over the tip of | |P - V| - r |**, reached where the patch leaves the wall.
+
+In the bend's shape: let the ball's two contacts on the profile be 2w apart, and the tip stand h over
+the line through them. V is r from both, so it lies √(r² - w²) under the middle of that line, and for
+a tip symmetric about that middle and furthest from V there
+
+**δ = h - (r - √(r² - w²))**,
+
+the height of the bend less the height of the ball over the same chord. It is 0 where the ball just
+fits, and always less than h. Where the round's end cuts the tip off, δ is a bound.
+
 ### 3.4 Overflow: trimmed at the crease, in place
 
 Where a rail reaches the rim of its face (a cliff), the blend is kept and the sharp edge moves: the
