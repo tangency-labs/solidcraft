@@ -23069,6 +23069,106 @@ fn a_round_whose_rail_never_reaches_the_dipping_side_edge_is_capped_past_the_ver
     );
 }
 
+/// #36005: a block 20 high whose one side is an arc of radius 20 about the z axis, 150 degrees
+/// long, its straight sides at y = +-20 sin 75. A round of radius 2 on the arc's top edge has its
+/// rail on the top at 18 from the axis, inside y = 19.32: it never meets the straight sides, and
+/// each end is capped at x = 0, where they come nearest (as on the lobed disc above). A blind
+/// hole of radius 1.2 whose wall to the arc is 1.2 thick makes the round overflow into it. That
+/// round was refused ("would take off part of the body beyond its sheet"); it takes off what the
+/// round does without the hole, less what the hole had already taken there.
+///
+/// The round's depth below the top at a distance `rho` from the axis is
+/// `h(rho) = 2 - sqrt(4 - (rho - 18)^2)`. By Pappus the arc's round is its section (`4 - pi`, its
+/// centroid at `20 - 2 (10 - 3 pi) / (3 (4 - pi))` from the axis) over 150 degrees: 43.94215. Past
+/// each vertex the side is at `19.32 / cos(phi)` from the axis, `phi` from the y axis, for 15
+/// degrees: 1.86486 each. The hole's part is `h` over its disc: 0.05336.
+#[test]
+fn a_round_over_a_hole_whose_rail_never_reaches_the_straight_sides_is_capped_there() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let (big_r, r, height) = (20.0_f64, 2.0_f64, 20.0);
+    let half = 75.0_f64.to_radians();
+    let (x, y) = (-big_r * half.cos(), big_r * half.sin());
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let block = || {
+        let profile = [
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: big_r,
+                start: PI - half,
+                end: PI + half,
+            },
+            line([x, -y], [20.0, -y]),
+            line([20.0, -y], [20.0, y]),
+            line([20.0, y], [x, y]),
+        ];
+        let up = [0.0, 0.0, 1.0];
+        extrude(&profile, up, height, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    // the midpoint rule, on functions smooth over the whole of each range
+    let integral = |f: &dyn Fn(f64) -> f64, a: f64, b: f64, n: i32| {
+        let step = (b - a) / f64::from(n);
+        (0..n)
+            .map(|i| f(a + step * (f64::from(i) + 0.5)))
+            .sum::<f64>()
+            * step
+    };
+    let h = |rho: f64| {
+        let u = (rho - (big_r - r)).clamp(0.0, r);
+        r - (r * r - u * u).max(0.0).sqrt()
+    };
+    let centroid = big_r - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
+    let arc = (4.0 - PI) * centroid * 2.0 * half;
+    let past_vertex = integral(
+        &|phi| {
+            let side = y / phi.cos();
+            integral(&|rho| h(rho) * rho, big_r - r, side, 400)
+        },
+        0.0,
+        PI / 2.0 - half,
+        400,
+    );
+    // over the hole's disc in its own polar coordinates
+    let (hole_at, hole_r) = (17.6, 1.2);
+    let in_hole = integral(
+        &|t| {
+            integral(
+                &|s| h((hole_at + s * t.cos()).hypot(s * t.sin())) * s,
+                0.0,
+                hole_r,
+                800,
+            )
+        },
+        0.0,
+        2.0 * PI,
+        800,
+    );
+    for hole in [false, true] {
+        let mut b = block();
+        if hole {
+            let drill = make_cylinder([-hole_at, 0.0, 12.0], hole_r, 10.0).unwrap();
+            b = boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let before = volume(&b);
+        let e = nearest_edge(&b, [-big_r, 0.0, height]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("hole {hole}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "hole {hole}: {report}");
+        let removed = before - volume(&b);
+        let want = arc + 2.0 * past_vertex - if hole { in_hole } else { 0.0 };
+        assert!(
+            (removed - want).abs() <= 1e-4,
+            "hole {hole}: removed {removed}, not {want}"
+        );
+    }
+}
+
 /// The volume the round takes off is continuous in the spline's
 /// position across the point where its edge stops reaching the rail (r 0.5: `bulge` 48.11
 /// reaches it, 48.2 does not), the End on the end face and the capped End being one
