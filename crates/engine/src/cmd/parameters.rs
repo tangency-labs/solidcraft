@@ -158,7 +158,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&IMPORT_CONTRACT)
         .output(output_schema_for::<ParamImportResult>)
-        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing"),
+        .params(
+            "text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing \
+             → imported: [name], errors, switched?: [{feature, name, suppressed}] (the configuration rules run, and their limits marked \
+             enforce_on_edit hold, as for parameters.change)",
+        ),
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
@@ -1080,9 +1084,14 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
     let solved = s.solved_sketches();
+    let live_before = s.model.state().driven_params();
+    let before = s.doc.param_values_with(Some(&live_before)).0;
     let names = s.doc_mut().import_params(&text)?;
+    // The configuration rules apply to imported values as they do to `parameters.change`.
+    let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     s.settle_value_edit(&solved)?;
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new() })
+    reply(cmd, ParamImportResult { imported: names, errors: failing(s), switched, param_warnings: Vec::new() })
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
