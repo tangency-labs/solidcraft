@@ -716,13 +716,17 @@ fn a_refused_stack_request_gives_the_reason() {
         (json!({"contributors": rows(1), "trials": 0}), "`trials` must be between 1 and 500000"),
         (json!({"contributors": rows(1), "trials": 500001}), "`trials` must be between 1 and 500000"),
         (json!({"contributors": [{"nominal": 1e308}, {"nominal": 1e308}]}), "stackup values overflowed finite double precision"),
-        // The rest of the sentence is the JSON reader's.
-        (json!({"contributors": [{"nominal": 1}, {"nominal": "ten"}]}), "invalid parameters: invalid type: string \"ten\""),
-        (json!({"contributors": rows(1), "seed": -1}), "invalid parameters: invalid value: integer `-1`"),
     ] {
         let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
-        let want = format!("invalid parameters for `inspect.tolerance_stack`: {why}");
-        assert!(error.starts_with(&want), "got {error}\nwant {want}");
+        assert_eq!(error, format!("invalid parameters for `inspect.tolerance_stack`: {why}"), "{request}");
+    }
+    // The rest of these two sentences is the JSON reader's wording.
+    for (request, why) in [
+        (json!({"contributors": [{"nominal": 1}, {"nominal": "ten"}]}), "invalid type: string \"ten\""),
+        (json!({"contributors": rows(1), "seed": -1}), "invalid value: integer `-1`"),
+    ] {
+        let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
+        assert!(error.starts_with(&format!("invalid parameters for `inspect.tolerance_stack`: invalid parameters: {why}")), "{error}");
         assert!(!error.contains("contributors["), "{error}");
     }
     // 256 rows are not too many.
