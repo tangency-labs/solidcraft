@@ -370,6 +370,7 @@ fn is_callout(entity: &str) -> bool {
             | "DATUM_FEATURE_CALLOUT"
             | "DATUM_TARGET_CALLOUT"
             | "DIAMETER_DIMENSION"
+            | "DIMENSION_CALLOUT"
             | "DIMENSION_CURVE_DIRECTED_CALLOUT"
             | "DRAUGHTING_ELEMENTS"
             | "GEOMETRICAL_TOLERANCE_CALLOUT"
