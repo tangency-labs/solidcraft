@@ -3283,7 +3283,7 @@ fn a_change_of_line_group_redraws_the_views_in_its_widths() {
 #[test]
 fn a_replys_text_and_fonts_keep_to_its_schema() {
     let style = solidcraft_sketch::TextStyle::default();
-    let (runs, fonts) = solidcraft_sketch::paper_text("\u{d8}12", None, "", Vec2::new(20.0, 30.0), 3.5, 0.5, &style).unwrap().unwrap();
+    let (runs, fonts) = solidcraft_sketch::paper_text("⌀12", None, "", Vec2::new(20.0, 30.0), 3.5, 0.5, &style).unwrap().unwrap();
     let items = runs.into_iter().map(Item::Text).collect();
     let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items }]);
     scene.add_fonts(fonts);
@@ -3308,9 +3308,15 @@ fn a_replys_text_and_fonts_keep_to_its_schema() {
     let reply = serde_json::to_value(reply).unwrap();
     let schema = output_schema_for::<SheetSceneResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
-    assert_eq!(reply["scene"]["groups"][0]["items"][0]["kind"], json!("text"));
-    assert_eq!(reply["scene"]["fonts"][0]["id"], reply["scene"]["groups"][0]["items"][0]["font"]);
-    assert!(reply["scene"]["fonts"][0].get("bytes").is_none());
+    let items = reply["scene"]["groups"][0]["items"].as_array().unwrap();
+    let fonts = reply["scene"]["fonts"].as_array().unwrap();
+    assert_eq!((items.len(), fonts.len()), (2, 2));
+    assert_ne!(items[0]["font"], items[1]["font"]);
+    for item in items {
+        assert_eq!(item["kind"], json!("text"));
+        assert!(fonts.iter().any(|font| font["id"] == item["font"]));
+    }
+    assert!(fonts.iter().all(|font| font.get("bytes").is_none()));
 }
 
 /// A run of text moves with its group: its start moves, and nothing else changes.
@@ -4203,8 +4209,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
             let resolved = Resolved {
                 status: dimension::Status::Ok,
                 measured: None,
-                text: Some("Ø1.00 THRU".into()),
-                number: Some("Ø1.00".into()),
+                text: Some("⌀1.00 THRU".into()),
+                number: Some("⌀1.00".into()),
                 label: Some(LabelKind::Diameter),
                 tolerance: None,
                 warnings: vec![],
