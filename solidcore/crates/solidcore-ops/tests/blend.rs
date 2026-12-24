@@ -35541,6 +35541,378 @@ fn a_concave_round_that_would_fill_a_hole_in_its_band_is_refused() {
     );
 }
 
+/// The part of #37977 before its tube: a floor 45 x 40 x 5 under z 0 with a wall 20 high
+/// and 5 thick along x 0, its foot the edge x = z = 0.
+fn floor_and_wall() -> Body {
+    solidcore_ops::boolean::boolean(
+        make_box([-5.0, -20.0, -5.0], [45.0, 40.0, 5.0]).unwrap(),
+        make_box([-5.0, -20.0, 0.0], [5.0, 40.0, 20.0]).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// [`floor_and_wall`] with a tube `height` tall on the floor, its middle `off` from the wall:
+/// round of radius 1.5, or `square` with sides of 3, its bore of radius 0.8 right through.
+fn wall_and_tube(off: f64, height: f64, square: bool) -> Body {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    let post = if square {
+        make_box([off - 1.5, -1.5, 0.0], [3.0, 3.0, height]).unwrap()
+    } else {
+        make_cylinder([off, 0.0, 0.0], 1.5, height).unwrap()
+    };
+    let bore = make_cylinder([off, 0.0, -8.0], 0.8, 40.0).unwrap();
+    let solid = solidcore_ops::boolean::boolean(floor_and_wall(), post, Union)
+        .unwrap()
+        .unwrap();
+    solidcore_ops::boolean::boolean(solid, bore, Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The volume of [`wall_and_tube`] with a round of 6 at the wall's foot: the bare part, 13000,
+/// and the round's fill, `(1 - pi/4) 36 * 40`; over the tube's foot the part stands up to the
+/// higher of the tube's top and the round (`6 - sqrt(36 - (6 - x)^2)` high at `x` from the wall),
+/// and over the bore there is nothing, the floor's 5 included. Summed over chords at even angles.
+fn rounded_beside_a_tube(off: f64, height: f64, square: bool) -> f64 {
+    filled_beside_a_tube(off, height, square, false)
+}
+
+/// [`rounded_beside_a_tube`], or with a `chamfer` of 6 in place of the round: its fill is
+/// `18 * 40`, `6 - x` high at `x` from the wall.
+fn filled_beside_a_tube(off: f64, height: f64, square: bool, chamfer: bool) -> f64 {
+    let round = |x: f64| {
+        if chamfer {
+            (6.0 - x).max(0.0)
+        } else if x < 6.0 {
+            6.0 - (36.0 - (6.0 - x) * (6.0 - x)).sqrt()
+        } else {
+            0.0
+        }
+    };
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    // the sum of `f` over the circle of radius `r` about the tube's middle, or over the square
+    let over = |r: f64, square: bool, f: &dyn Fn(f64) -> f64| -> f64 {
+        (0..n)
+            .map(|i| {
+                let a = (f64::from(i) + 0.5) * step;
+                let (cos, sin) = (det::cos(a), det::sin(a));
+                let chord = if square { 2.0 * r } else { 2.0 * r * sin };
+                f(off - r * cos) * chord * r * sin * step
+            })
+            .sum()
+    };
+    let top = |x: f64| round(x).max(height);
+    let section = if chamfer {
+        18.0
+    } else {
+        (1.0 - PI / 4.0) * 36.0
+    };
+    let tube = over(1.5, square, &|x| top(x) - round(x));
+    13_000.0 + section * 40.0 + tube - over(0.8, false, &|x| 5.0 + top(x))
+}
+
+/// #37977: a tube on the floor inside the band of a round of 6 at the wall's foot is kept as one
+/// feature, its outside trimming the round and its bore open; a square one as well. It was refused as
+/// a trim that leaks: the faces the rails enclose run over the tube's wall, its top, and down its
+/// bore, and come out past the rails. The issue's part is 13353.461.
+///
+/// Short tubes, the round standing over their near side: 1.9 and 1.4 high (the round is 2.03 high
+/// at the tube's near side, 1.36 at the bore's), 0.3 (over the bore's whole mouth, not the whole
+/// tube: 0.41 at the bore's far side, 0.19 at the tube's), and 0.15, inside the round, where only the
+/// bore is left, going up through the round. One 0.6 high, the round over a part of its bore's
+/// mouth, is not built yet: refused, the part left as it was.
+#[test]
+fn a_concave_round_keeps_a_tube_in_its_band() {
+    all_fixes();
+    assert!((rounded_beside_a_tube(3.0, 12.0, false) - 13_353.461).abs() < 1e-3);
+    let mut failed = Vec::new();
+    for (height, square) in [
+        (12.0, false),
+        (12.0, true),
+        (1.9, false),
+        (1.4, false),
+        (0.3, false),
+        (0.15, false),
+        (0.3, true),
+    ] {
+        let what = format!("{height} high, square {square}");
+        let b = wall_and_tube(3.0, height, square);
+        let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+        if let Err(e) = blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled) {
+            failed.push(format!("{what}: {e:?}"));
+            continue;
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        let (got, want) = (volume(&b), rounded_beside_a_tube(3.0, height, square));
+        if !report.is_valid() || (got - want).abs() > 1e-4 {
+            failed.push(format!("{what}: {got} for {want}, {}", report.text));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    let b = wall_and_tube(3.0, 0.6, false);
+    let before = volume(&b);
+    let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+    let made = blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled);
+    assert!(made.is_err(), "0.6 high: {} from {before}", volume(&b));
+    assert_eq!(volume(&b).to_bits(), before.to_bits());
+}
+
+/// #37977: a boss with no hole but with more faces (72 sides and a top) than the 64 that the
+/// caller's search for lost bosses takes, in the same band. The caller doesn't watch it, so the
+/// round must keep it or be refused, never be made without it. Kept, it adds to the rounded part
+/// what stands over the round: the sum of `12 - round(x)` over a regular polygon of 72 sides with
+/// its corners 1.5 from (3, 0), whose chord at `x` runs straight from corner to corner.
+#[test]
+fn a_concave_round_never_drops_a_boss_of_many_faces() {
+    all_fixes();
+    let sides = 72_u32;
+    let corner = |k: u32| {
+        let a = 2.0 * PI * f64::from(k % sides) / f64::from(sides);
+        [3.0 - 1.5 * det::cos(a), -1.5 * det::sin(a), 0.0]
+    };
+    let rim: Vec<Curve> = (0..sides)
+        .map(|k| Curve::Line {
+            start: corner(k),
+            end: corner(k + 1),
+        })
+        .collect();
+    let post = extrude(
+        &rim,
+        [0.0, 0.0, 1.0],
+        12.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let b =
+        solidcore_ops::boolean::boolean(floor_and_wall(), post, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+    let before = volume(&b);
+    let steps = 400_u32;
+    let mut over = 0.0;
+    for k in 0..sides / 2 {
+        let ([x0, y0, _], [x1, y1, _]) = (corner(k), corner(k + 1));
+        for i in 0..steps {
+            let t = (f64::from(i) + 0.5) / f64::from(steps);
+            let (x, half) = (x0 + t * (x1 - x0), -(y0 + t * (y1 - y0)));
+            let round = 6.0 - (36.0 - (6.0 - x) * (6.0 - x)).sqrt();
+            over += (12.0 - round) * 2.0 * half * (x1 - x0) / f64::from(steps);
+        }
+    }
+    let want = 13_000.0 + (1.0 - PI / 4.0) * 36.0 * 40.0 + over;
+    let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+    match blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled) {
+        Ok(_) => {
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-4, "{got} for {want}");
+        }
+        Err(Error::Argument | Error::Internal(_)) => panic!("not a refusal of this round"),
+        Err(_) => assert_eq!(volume(&b).to_bits(), before.to_bits()),
+    }
+}
+
+/// #37977: a chamfer of 6 at the wall's foot keeps the tube too (3 high at its middle), or is
+/// refused with the part unchanged. The kernel's own chamfer refuses it as main does: the faces its
+/// rails enclose run on over the tube. The app builds it (its test
+/// `a_chamfer_at_a_walls_foot_keeps_what_stands_beside_a_tube`).
+#[test]
+fn a_concave_chamfer_keeps_a_tube_in_its_band() {
+    all_fixes();
+    let b = wall_and_tube(3.0, 12.0, false);
+    let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+    let before = volume(&b);
+    match blend(&b, Blend::Chamfer, &[foot], &[6.0], &[], Corners::Filled) {
+        Ok(_) => {
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let want = filled_beside_a_tube(3.0, 12.0, false, true);
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-4, "{got} for {want}");
+        }
+        Err(Error::Argument | Error::Internal(_)) => panic!("not a refusal of this chamfer"),
+        Err(_) => assert_eq!(volume(&b).to_bits(), before.to_bits()),
+    }
+}
+
+/// #37977: a tube beside a plain hole, both in the band: the hole goes on up through the round
+/// (its circle of radius 0.8, 3 from the wall, takes the floor's 5 and the round over it). A tube
+/// whose foot touches the band's edge (its middle 4.5 from the wall) is not built yet, and a boss
+/// with no hole, or one only as deep as the boss, is still refused: never made without it.
+#[test]
+fn a_round_beside_a_tube_keeps_the_holes_and_loses_no_boss() {
+    all_fixes();
+    let cut = |b: Body, at: [f64; 3], h: f64| {
+        solidcore_ops::boolean::boolean(
+            b,
+            make_cylinder(at, 0.8, h).unwrap(),
+            solidcore_ops::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let b = cut(wall_and_tube(3.0, 12.0, false), [3.0, 8.0, -8.0], 40.0);
+    let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+    blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the hole alone: a tube of no height, less the part with its foot rounded
+    let bare = 13_000.0 + (1.0 - PI / 4.0) * 36.0 * 40.0;
+    let hole = rounded_beside_a_tube(3.0, 0.0, false) - bare;
+    let want = rounded_beside_a_tube(3.0, 12.0, false) + hole;
+    assert!(
+        (volume(&b) - want).abs() < 1e-4,
+        "{} for {want}",
+        volume(&b)
+    );
+
+    let boss = || {
+        solidcore_ops::boolean::boolean(
+            floor_and_wall(),
+            make_cylinder([3.0, 0.0, 0.0], 1.5, 12.0).unwrap(),
+            solidcore_ops::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    for b in [boss(), cut(boss(), [3.0, 0.0, 0.0], 13.0)] {
+        let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+        refused_for_losing(&b, foot, 6.0, blend::BandFeatureKind::Boss, [3.0, 0.0, 0.0]);
+    }
+    let b = wall_and_tube(4.5, 12.0, false);
+    let before = volume(&b);
+    let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+    match blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled) {
+        Ok(_) => {
+            let want = rounded_beside_a_tube(4.5, 12.0, false);
+            assert!(
+                (volume(&b) - want).abs() < 1e-4,
+                "{} for {want}",
+                volume(&b)
+            );
+        }
+        Err(_) => assert_eq!(volume(&b).to_bits(), before.to_bits()),
+    }
+}
+
+/// #37977: a tube whose outside just touches the edge of a round of 4 (its middle and its radius
+/// add up to 4) is kept or the round is refused, the part left as it was. These two were made
+/// without the tube and with its bore open through the round, 13135.674 and 13131.984. Kept, the
+/// part is 13000 and the round's `(1 - pi/4) 16 * 40`, with `max(top - round(x), 0)` over the tube's
+/// foot more, and over its bore nothing, the floor's 5 included (13146.425 and 13133.546), where
+/// `round(x)` is `4 - sqrt(16 - (4 - x)^2)`.
+#[test]
+fn a_round_never_drops_a_tube_that_touches_its_edge() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    for (r, bore, top, y, known) in [
+        (0.998, 0.322, 4.0, 0.0, 13_146.425),
+        (1.145, 0.574, 0.733, 5.0, 13_133.546),
+    ] {
+        let off = 4.0 - r;
+        let over = |r: f64, f: &dyn Fn(f64) -> f64| -> f64 {
+            (0..n)
+                .map(|i| {
+                    let a = (f64::from(i) + 0.5) * step;
+                    let from_rail = 4.0 - off + r * det::cos(a);
+                    let round = 4.0 - (16.0 - from_rail * from_rail).sqrt();
+                    f(round) * 2.0 * r * r * det::sin(a) * det::sin(a) * step
+                })
+                .sum()
+        };
+        let want = 13_000.0 + (1.0 - PI / 4.0) * 640.0 + over(r, &|h| (top - h).max(0.0))
+            - over(bore, &|h| 5.0 + h.max(top));
+        assert!((want - known).abs() < 1e-3, "{want}");
+        let mut b = floor_and_wall();
+        for (tool, op) in [
+            (make_cylinder([off, y, 0.0], r, top).unwrap(), Union),
+            (make_cylinder([off, y, -8.0], bore, 40.0).unwrap(), Subtract),
+        ] {
+            b = solidcore_ops::boolean::boolean(b, tool, op)
+                .unwrap()
+                .unwrap();
+        }
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+        match blend(&b, Blend::Round, &[foot], &[4.0], &[], Corners::Filled) {
+            Ok(_) => {
+                let got = volume(&b);
+                assert!((got - want).abs() < 1e-4, "{r}: {got} for {want}");
+            }
+            Err(_) => assert_eq!(volume(&b).to_bits(), before.to_bits(), "{r}"),
+        }
+    }
+}
+
+/// #37977: a boss with no hole, or a blind hole, beside a tube in the band of a round of 6, and of
+/// a round between two setbacks of 6, whose caller watches neither: kept or the round is refused,
+/// never made without it. A point 1 under the boss's top stays in the part, and one 1 over the
+/// hole's floor stays out of it. The same for a hole of radius 0.45 from 0.25 up in a boss 0.7
+/// tall, all under the round, which is `6 - sqrt(36 - 3.2^2)`, 0.925, high over the boss's far
+/// side: a point 0.25 over its floor stays out.
+#[test]
+fn a_round_beside_a_tube_never_drops_a_closed_boss_or_a_blind_hole() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    let boss = |x, r, height| (make_cylinder([x, 10.0, 0.0], r, height).unwrap(), Union);
+    let hole = |x, from, r| (make_cylinder([x, 10.0, from], r, 5.0).unwrap(), Subtract);
+    // as the round boss of part 2, but a prism of 72 sides
+    let many_sided = || {
+        let at = |i: u32| {
+            let a = f64::from(i % 72) * PI / 36.0;
+            [1.7 + 1.1 * det::cos(a), 10.0 + 1.1 * det::sin(a), 0.0]
+        };
+        let profile: Vec<Curve> = (0..72)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let prism = extrude(&profile, up, 0.7, 0.0, DraftCorner::default(), true).unwrap();
+        (prism, Union)
+    };
+    for (part, probe, side) in [
+        (0, [3.0, 10.0, 11.0], Inside),
+        (1, [3.0, 10.0, -2.0], Outside),
+        (2, [1.7, 10.0, 0.5], Outside),
+        (3, [1.7, 10.0, 0.5], Outside),
+    ] {
+        for setbacks in [false, true] {
+            let tools = match part {
+                0 => vec![boss(3.0, 1.0, 12.0)],
+                1 => vec![hole(3.0, -3.0, 1.0)],
+                2 => vec![boss(1.7, 1.1, 0.7), hole(1.7, 0.25, 0.45)],
+                _ => vec![many_sided(), hole(1.7, 0.25, 0.45)],
+            };
+            let mut b = wall_and_tube(3.0, 12.0, false);
+            for (tool, op) in tools {
+                b = solidcore_ops::boolean::boolean(b, tool, op)
+                    .unwrap()
+                    .unwrap();
+            }
+            let before = volume(&b);
+            let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+            let made = if setbacks {
+                fillet_two_distances(&b, &[foot], [6.0, 6.0], false).is_ok()
+            } else {
+                blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled).is_ok()
+            };
+            let what = format!("part {part}, setbacks {setbacks}, made {made}");
+            assert_eq!(b.classify_point(probe).unwrap(), side, "{what}");
+            if !made {
+                assert_eq!(volume(&b).to_bits(), before.to_bits(), "{what}");
+            }
+        }
+    }
+}
+
 /// #36692: chord-length and curvature-continuous rounds of the step's foot of [`stepped_block`]
 /// over a boss, or over a blind hole, inside their band are refused as the constant round of the
 /// same width is (the two tests above), naming what would be lost, and leave the body as it was.

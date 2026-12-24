@@ -331,6 +331,7 @@ crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	Fille
 crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	2	open	Vec::with_capacity(2 * rim_curves.len())	
 crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	3	proven	Vec::with_capacity(sheet_faces.len())	sheet_faces.len(), an in-memory collection
 crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	4	proven	Vec::with_capacity(blended_edges.len())	blended_edges.len(), an in-memory collection
+crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	points_on	Ord::clamp	1	proven	clamp(FEWEST_ALONG, MOST_ALONG)	constant bounds FEWEST_ALONG (2) <= MOST_ALONG (16)
 crates/solidcore-blend/src/blend/fillet_executive/session/surface.rs	SessionObjects::allocate_surface_surface_solver	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-blend/src/blend/fillet_executive/session/two_offsets.rs	FilletSession::prepare_chamfers_along	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
 crates/solidcore-blend/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	int-rem	1	open	(index + 2) % total_edges	
