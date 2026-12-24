@@ -970,6 +970,7 @@ fn scenarios_part() -> BTreeMap<String, bool> {
         ("sketch palette", include_str!("scenarios/sketch_palette_linetype_icons.json")),
         ("sketch Select Other", include_str!("scenarios/select_other_coincident_lines.json")),
         ("canvas calibration", include_str!("scenarios/s19_canvas_calibrate.json")),
+        ("T-spline cage menu", include_str!("scenarios/surface_tspline_split_from_menu.json")),
     ] {
         let mut scenario = harness();
         scenario.run(&serde_json::from_str(source).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));

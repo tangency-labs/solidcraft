@@ -54,6 +54,7 @@ fn schemas_and_the_key_check_agree() {
             "from_face",
             "from_frame",
             "from_plane",
+            "match_axes",
             "name",
             "participants",
             "to",
