@@ -2890,6 +2890,33 @@ fn a_pin_left_floating_by_a_round_saved_by_0_69_0_is_said_and_rebuilds_joined() 
     assert!((got - want).abs() < 1e-6, "{got}, not {want}");
 }
 
+/// `fillet-past-step-peg-0.70.0.sc` was saved by SolidCraft 0.70.0 (#36434): a step 10 x 10 and
+/// 0.2 high on a 20 x 10 x 20 block, a peg 0.6 x 1 x 0.1 through its side wall, 0.05 clear of the
+/// floor, and the step's top edge rounded 1, rolled past the foot. The round's tool also took a
+/// notch out of the peg's foot past the wall. Opened now, Body1 is said to have come out
+/// differently and is kept as saved; Undo shows the rebuilt one, with the peg whole past the wall.
+///
+/// The volume: the block, the step and the 0.5 of the peg past the wall make 4020.05, less what
+/// the round takes off a bare step, `(int_0^0.6 + 0.4 x 0.2) x 10` where `int` is of the drop
+/// `1 - sqrt(1 - u^2)`: 4018.867506. The notch was the triangle past the wall between the floor's
+/// 0.05 clearance and the line at 45 degrees out 0.1 from the foot, and up: 0.007678 more.
+#[test]
+fn a_round_saved_by_0_70_0_that_notched_a_peg_is_said_and_rebuilds_whole() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-past-step-peg-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 4_018.859_828).abs() < 1e-5, "shown as 0.70.0 saved it: {saved}");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    run(&mut opened, "edit.undo", json!({}));
+    let dropped = |u: f64| u - 0.5 * (u * (1.0 - u * u).sqrt() + u.det_asin());
+    let want = 4020.05 - 10.0 * (dropped(0.6) + 0.4 * 0.2);
+    let got = volume(&mut opened);
+    assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
 /// #36291: a peg on the side of a step 0.2 high, 0.05 clear of the floor, is held by nothing but
 /// the side wall. A round of 1 on the step's top edge takes that whole wall, so the peg comes
 /// loose whatever is kept: the round is built, and its reply says Body1 is in two pieces. The same
