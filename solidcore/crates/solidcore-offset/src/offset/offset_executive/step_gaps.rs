@@ -1254,7 +1254,12 @@ impl OffsetExecutive {
         let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
         let chord = BSplineCurve::create_line_segment(3, vertex_point, gap_end)?;
         let exact = self.create_offset_solid();
-        let straight = chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
+        // At a corner a local operation opened beside a crossing tangent edge
+        // (solidcraft#38166) the segment is the edge two of the four faces meet along, one of
+        // them curved: a plane holds the chord, the other face does not, and closes its gap with
+        // their section. Both take the section.
+        let straight = !original_vertex.is_some_and(|v| self.opened_corners.contains(&v))
+            && chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
 
         // The segment, from the vertex to the gap end, joined at the gap end: straight
         // where that lies on the face's surface, else the face's section by the plane of
@@ -3888,6 +3893,10 @@ impl OffsetExecutive {
             // a corner no face moves at stays one point, and testing it extends its faces, which
             // a corner patch may not allow (solidcraft#34784)
             if self.keeps_vertex(original, v0)? {
+                continue;
+            }
+            // (solidcraft#38166) the mates of its edges ended them at its two new corners
+            if self.opened_corners.contains(&v0) {
                 continue;
             }
             if let Some(split) = corner_split(original, b, v0, &sheet_of, tol)? {

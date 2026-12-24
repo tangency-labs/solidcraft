@@ -940,6 +940,12 @@ pub trait OffsetExecutive<O> {
         let _ = original;
         false
     }
+    /// Not upstream (solidcraft#38166): notes that original vertex `vertex` opens into two in
+    /// a local operation, joined by a new edge
+    /// ([`OffsetGeometryCreation::opened_corner_face`]); nothing unless the adapter keeps it.
+    fn note_opened_corner(&mut self, vertex: O) {
+        let _ = vertex;
+    }
     /// Not upstream (solidcraft#16983): notes offset face `offset_face`, which has an
     /// edge whose offset is inverted (see `TrimmedEdge`); nothing unless the adapter
     /// keeps it.
@@ -5505,9 +5511,9 @@ impl OffsetGeometryCreation {
     /// # Errors
     ///
     /// [`OffsetFailure::TangentEndOffCurve`] where such a neighbour has no vertex on the
-    /// curve; `SER` of the point solves, intersections and evaluations;
-    /// [`SolidError::InvalidInput`] for null objects upstream dereferences. `SER` of
-    /// `SmEdgeuse::CreateUVTrimCurve` is included.
+    /// curve and the corner there does not open into two; `SER` of the point solves,
+    /// intersections and evaluations; [`SolidError::InvalidInput`] for null objects upstream
+    /// dereferences. `SER` of `SmEdgeuse::CreateUVTrimCurve` is included.
     #[allow(clippy::too_many_arguments)]
     pub fn trim_extended_edge<O: ClassObject + SolutionObject>(
         &self,
@@ -6999,6 +7005,9 @@ impl OffsetGeometryCreation {
 
                 // If this has already been mated then we should just grab the point of the vertex
                 let mut found_3d_vertex = false;
+                // (not upstream) whether it is mated and its new surfaces cross: its old UV
+                // curve, run on, then says nothing about where this curve ends
+                let mut crossing = false;
                 // (not upstream) a neighbour between the curve's own two faces, mated before
                 // any edge mated across a lens beside it (`empty_lens`): the end is where its
                 // offset starts at the base vertex, where it lies nearest the curve (both are
@@ -7047,7 +7056,7 @@ impl OffsetGeometryCreation {
                     let tan_edge = brep
                         .edgeuse_edge(tan_eu)?
                         .ok_or(dangling("edge use without edge"))?;
-                    let crossing = executive.crosses_at(tan_eu);
+                    crossing = executive.crosses_at(tan_eu);
                     if crossing && crossing_ends.is_none() {
                         crossing_ends = Some(SolutionArray::with_capacity(2));
                     }
@@ -7117,7 +7126,7 @@ impl OffsetGeometryCreation {
 
                 // If we didn't find a 3D vertex from the offset close enough then we need to do
                 // UV curve extension and intersections to solve for this tangency case.
-                if let (false, Some(tan_uv)) = (found_3d_vertex, tan_uv) {
+                if let (false, Some(tan_uv)) = (found_3d_vertex || crossing, tan_uv) {
                     // get a temporary copy of the pTanEU->UVTrimCurve
                     let uv_copy: Curve = match uv_curve.take() {
                         None => {
@@ -7356,16 +7365,74 @@ impl OffsetGeometryCreation {
             // surfaces are not weighed against it: the plane beside a round cuts the new
             // round's curve on both sides of the old vertex, about as far on each (`√(2 r
             // δ)`), and the cut on the round's continuation gives an arc across the curve.
-            // A mated vertex off the curve is refused, not replaced by a nearest cut.
+            // A mated vertex off the curve is refused, not replaced by a nearest cut, unless
+            // the corner opens there: of the four faces at it, the crossing edge ends on the
+            // one that cuts this curve ([`Self::opened_corner_face`]), and this curve ends
+            // where that face cuts it, the new edge running along the face between the two.
             if let Some(ends) = crossing_ends {
                 if ends.is_empty() {
-                    return Err(
-                        Failure::new(OP_TRIM, OffsetFailure::TangentEndOffCurve).into_error()
-                    );
+                    let cut = face_solutions.iter().any(|&(lo, hi)| lo < hi);
+                    let opened = match off_adj_eus[..] {
+                        [across] if cut => self.opened_corner_face(
+                            k,
+                            brep,
+                            executive,
+                            base_edgeuse,
+                            base_vertex,
+                            mark,
+                            &[across],
+                        )?,
+                        _ => None,
+                    };
+                    if opened.is_none() {
+                        return Err(
+                            Failure::new(OP_TRIM, OffsetFailure::TangentEndOffCurve).into_error()
+                        );
+                    }
+                } else {
+                    solutions = ends;
+                    face_solutions.clear();
+                    crossing_surfaces.clear();
                 }
-                solutions = ends;
-                face_solutions.clear();
-                crossing_surfaces.clear();
+            }
+
+            // Not upstream (solidcraft#38166): where the edge across the vertex is the crossing
+            // one, the face it ends on tells which two faces the new edge joins: that face and
+            // the one beside this edge's other face. This edge ends where the latter cuts it.
+            if face_solutions.len() == 2 && tan_eus.is_empty() {
+                let own: Vec<O> = [Some(base_edgeuse), other_base_edgeuse]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|u| executive.offset_edgeuse(u))
+                    .collect();
+                let on = if own.len() == 2 {
+                    self.opened_corner_face(
+                        k,
+                        brep,
+                        executive,
+                        base_edgeuse,
+                        base_vertex,
+                        mark,
+                        &own,
+                    )?
+                } else {
+                    None
+                };
+                // (the neighbours were collected on the base edge use's face first)
+                let beside = match (on, &face_solutions[..]) {
+                    (Some(0), &[_, other]) => Some(other),
+                    (Some(_), &[base, _]) => Some(base),
+                    _ => None,
+                };
+                if let Some((lo, hi)) = beside.filter(|&(lo, hi)| lo < hi) {
+                    let mut cuts_beside = SolutionArray::with_capacity(2);
+                    for sol in solutions.as_slice().get(lo..hi).unwrap_or(&[]) {
+                        cuts_beside.add(sol);
+                    }
+                    solutions = cuts_beside;
+                    face_solutions = vec![(0, solutions.len())];
+                    crossing_surfaces.clear();
+                }
             }
 
             // Across a collapsed face whose rails are already mated, when the
@@ -7991,6 +8058,181 @@ impl OffsetGeometryCreation {
             along = -along;
         }
         Ok((end - start) * along < 0.0)
+    }
+
+    /// Not upstream (solidcraft#38166): at a vertex of four faces where one edge is a tangent
+    /// one whose new surfaces cross ([`OffsetExecutive::crosses_at`]) and is mated already,
+    /// which one of the offset faces of `candidates` (offset edge uses on them) that edge's
+    /// new end lies on, as an index; `None` where the vertex does not open that way, or the
+    /// end lies on none of them or on more than one.
+    ///
+    /// Four surfaces do not meet in one point once two of them cross that touched before: a
+    /// rib as long as the flat it stands on ends on the lines where the flat runs into the
+    /// rounds, and with the flat kept and a round grown, the two meet past the rib's end.
+    /// The vertex opens into two, joined by a new edge. With F the plane and C the curved face
+    /// of the crossing edge, S the face beside F and E the one beside C, the crossing edge ends
+    /// on S, the new edge runs along S and C, and the edges of E end where C, S and E meet.
+    /// Both ends go back to the vertex as the move goes to nothing.
+    ///
+    /// The body has that corner where the crossing edge and the edge across the vertex, S
+    /// and E's, are both convex and the other two concave, or the other way round: a rib. With
+    /// a groove in the rib's place S would have to cover the step between the two corners
+    /// from its other side, so the vertex does not open that way.
+    ///
+    /// # Errors
+    ///
+    /// Those of the point solves, the evaluations and the convexity tests;
+    /// [`SolidError::InvalidInput`] for dangling topology.
+    fn opened_corner_face<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        base_edgeuse: O,
+        base_vertex: O,
+        mark: MarkType,
+        candidates: &[O],
+    ) -> Result<Option<usize>> {
+        let edges = brep.vertex_edges(base_vertex)?;
+        if !executive.is_local_operation() || edges.len() != 4 {
+            return Ok(None);
+        }
+        let base_faceuse = brep
+            .edgeuse_faceuse(base_edgeuse)?
+            .ok_or(dangling("edge use without face use"))?;
+        let shell = brep.faceuse_shell(base_faceuse)?;
+        // each edge's two uses on the base edge use's side of the body
+        let mut crossing: Option<[O; 2]> = None;
+        let mut others: Vec<[O; 2]> = Vec::new();
+        for e in edges {
+            let mut uses = Vec::new();
+            for eu in brep.edge_edgeuses(e)? {
+                if let Some(faceuse) = brep.edgeuse_faceuse(eu)? {
+                    if brep.faceuse_shell(faceuse)? == shell {
+                        uses.push(eu);
+                    }
+                }
+            }
+            let [one, two] = uses[..] else {
+                return Ok(None);
+            };
+            // (surfaces that met at an angle before cross too)
+            if !executive.crosses_at(one)
+                || !brep.edgeuse_is_tangent_sector(k, one, self.tangency_tol_degrees())?
+            {
+                others.push([one, two]);
+            } else if crossing.replace([one, two]).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(crossing) = crossing else {
+            return Ok(None);
+        };
+        // the crossing edge's new end at the vertex, and its curved face's outward normal there
+        let mut end = None;
+        let mut curved = None;
+        let mut crossing_faces = Vec::new();
+        for eu in crossing {
+            if !brep.edgeuse_is_marked(k, eu, mark)? {
+                return Ok(None);
+            }
+            let Some(off_eu) = executive.offset_edgeuse(eu) else {
+                return Ok(None);
+            };
+            if brep.edgeuse_vertex(eu)? == Some(base_vertex) {
+                end = Some(edgeuse_normalized_evaluate(
+                    k, brep, off_eu, 0.0, false, false, true,
+                )?);
+            }
+            let face = brep
+                .edgeuse_face(off_eu)?
+                .ok_or(dangling("edge use without face"))?;
+            let surface = brep
+                .face_surface(face)?
+                .ok_or(dangling("face without surface"))?;
+            if !matches!(surface_of(brep, surface)?.kind(), SurfaceKind::Plane(_)) {
+                let faceuse = brep
+                    .edgeuse_faceuse(eu)?
+                    .ok_or(dangling("edge use without face use"))?;
+                let outward = brep.faceuse_orientation(faceuse)? != OrientType::Opposite;
+                if curved.replace((surface, outward)).is_some() {
+                    return Ok(None);
+                }
+            }
+            crossing_faces.push(brep.edgeuse_face(eu)?);
+        }
+        let (Some(end), Some((curved, outward))) = (end, curved) else {
+            return Ok(None);
+        };
+        let tol = self.this_approx_tol_3d * 10.0;
+        let Some((extended, uv)) = Self::foot_on_extended(k, brep, executive, curved, end, tol)?
+        else {
+            return Ok(None);
+        };
+        let normal = surface_of(brep, extended)?.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+        // The plane was run on past the old edge to `end`, on the curved face's side: the curved
+        // face goes on that way, and falls away behind the plane where its normal leans that way.
+        let along = normal.dot(end - brep.vertex_point(base_vertex)?);
+        let convex = (along > 0.0) == outward;
+        for [one, two] in others {
+            let across = !crossing_faces.contains(&brep.edgeuse_face(one)?)
+                && !crossing_faces.contains(&brep.edgeuse_face(two)?);
+            if brep.edgeuse_is_tangent_sector(k, one, self.tangency_tol_degrees())?
+                || (brep.edgeuse_is_convex_radial_sector(k, one, 10)? == convex) != across
+            {
+                return Ok(None);
+            }
+        }
+        let mut on = None;
+        for (index, &candidate) in candidates.iter().enumerate() {
+            let face = brep
+                .edgeuse_face(candidate)?
+                .ok_or(dangling("edge use without face"))?;
+            let surface = brep
+                .face_surface(face)?
+                .ok_or(dangling("face without surface"))?;
+            if Self::foot_on_extended(k, brep, executive, surface, end, tol)?.is_some()
+                && on.replace(index).is_some()
+            {
+                return Ok(None);
+            }
+        }
+        if on.is_some() {
+            executive.note_opened_corner(base_vertex);
+        }
+        Ok(on)
+    }
+
+    /// The extended surface of `surface` and the parameters of the point on it nearest
+    /// `point`, `None` where that is farther than `tol`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the extension and the point solve.
+    fn foot_on_extended<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        surface: O,
+        point: Point3,
+        tol: f64,
+    ) -> Result<Option<(O, Point2)>> {
+        let (extended, domain) = executive.get_create_extended_surface(k, brep, surface)?;
+        let nearest: SolutionArray<O> = surface_of(brep, extended)?.global_point_solve(
+            k,
+            None,
+            &domain,
+            SolverOperation::Minimize,
+            point,
+            tol,
+            Some(tol),
+            SolutionRequested::Single,
+        )?;
+        let Some(nearest) = nearest.get(0) else {
+            return Ok(None);
+        };
+        let uv = Point2::new(nearest.start.param(0)?, nearest.start.param(1)?);
+        Ok(Some((extended, uv)))
     }
 
     /// `TrimExtendedEdge`'s choice at a vertex of more than three faces under WR-666
