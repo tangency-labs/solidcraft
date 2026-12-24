@@ -335,6 +335,10 @@ const UNEVEN: f64 = 1.25;
 /// within it stay the sphere or torus, cones among them.
 const STEPS_ROUND: f64 = 2.0;
 
+/// How part_uneven_bands types two bands whose corners are on the sphere or torus too, so the mesh does not say which
+/// it was.
+pub(crate) const ALSO_ROUND: &str = "uneven bands, also on one sphere or torus: two cylinders or cones";
+
 /// The furthest the middle of a side of `tris` is from `s`.
 fn middle_off(tris: &[usize], mesh: &Mesh, s: &Surface) -> f64 {
     bands::middle_off(tris.iter().map(|&t| [0, 1, 2].map(|k| mesh.corner(t, k))), &s.analytic())
@@ -408,7 +412,7 @@ fn uneven_bands(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<[Band; 2
 /// Every sphere or torus that is two bands of a cylinder or cone (uneven_bands) becomes those two faces: painting
 /// takes two bands as one group where their rim bends less than it takes for a crease, and the arc through their
 /// three circles can stand far out from both. Groups in a supergroup keep its surface. Returns how many groups were
-/// parted. `owner` follows.
+/// parted. Where the sphere or torus holds the corners too, the two are typed ALSO_ROUND. `owner` follows.
 pub fn part_uneven_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
     let found = par_map(groups.len(), |i| {
         let g = &groups[i];
@@ -421,23 +425,15 @@ pub fn part_uneven_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]
     for (gi, bands) in found.into_iter().enumerate() {
         let Some(bands) = bands else { continue };
         let painted = groups[gi].painted;
+        let round = groups[gi].fit.is_some_and(|f| worst_distance(&groups[gi].tris, mesh, &f.surface, mesh.exact()) <= mesh.exact());
+        let typed_by = if round { ALSO_ROUND } else { "uneven bands: two cylinders or cones, not the arc through their three circles" };
         for (k, (tris, s)) in bands.into_iter().enumerate() {
             let (fit, max_deviation) = fit_on(&tris, mesh, &s);
             let id = if k == 0 { gi } else { groups.len() };
             for &t in &tris {
                 owner[t] = id as i64;
             }
-            let band = Group {
-                id,
-                tris,
-                painted,
-                kind: Some(s.kind()),
-                fit: Some(fit),
-                max_deviation,
-                typed_by: "uneven bands: two cylinders or cones, not the arc through their three circles",
-                supergroup: None,
-                freeform: None,
-            };
+            let band = Group { id, tris, painted, kind: Some(s.kind()), fit: Some(fit), max_deviation, typed_by, supergroup: None, freeform: None };
             if k == 0 {
                 groups[gi] = band;
             } else {

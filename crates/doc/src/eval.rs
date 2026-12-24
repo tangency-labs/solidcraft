@@ -38684,6 +38684,16 @@ fn eval_feature_kind(
                             made.surface_faces, made.facet_faces, made.tolerance
                         ));
                     }
+                    if made.also_round > 0 {
+                        let note = format!(
+                            "bands read as cylinders or cones in {} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both",
+                            made.also_round
+                        );
+                        *warning = Some(match warning.take() {
+                            Some(other) => format!("{other}; {note}"),
+                            None => note,
+                        });
+                    }
                     let converted = made.body.with_color(source.body.color());
                     crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
                 }

@@ -2223,6 +2223,9 @@ fn reconstruct_takes_unevenly_turning_frusta_as_cones() {
     assert!((exact - 4_060.22).abs() < 0.01, "{exact}");
     let got = volume(&mut s);
     assert!((got - exact).abs() < 0.05, "{got} against {exact}");
+    // the upper two bands' corners are on one torus too, and the conversion says so
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.len() == 1 && notes[0].contains("in 1 place(s) could also be one round face"), "{notes:?}");
 }
 
 /// A ball cut by two planes, 24 steps round, rings at latitudes 45°, 60° and 65.4°: its rows turn 15° and 5.4°, uneven
@@ -2282,4 +2285,61 @@ fn reconstruct_keeps_a_ball_with_a_short_last_row() {
     assert!((exact - 694.20).abs() < 0.01, "{exact}");
     let got = volume(&mut s);
     assert!((got - exact).abs() < 0.05, "{got} against {exact}");
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// A cap of a ball of radius 10, 24 steps round, rings at latitudes 70.5° and 75° and the pole, on a flat face: the
+/// fan at the pole turns 15°, no more than a step round, so it stays a sphere.
+///
+/// The cap above height `10 - h` holds `π h² (3 · 10 - h) / 3`: with `h` 0.5725, 10.100 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_ball_cap_closed_at_the_pole() {
+    let n = 24u32;
+    let rings: [(f64, f64); 2] = [(9.4275, 3.335), (9.6593, 2.5882)];
+    let mut positions = Vec::new();
+    for (z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, z]);
+        }
+    }
+    positions.extend([0.0, 0.0, rings[0].0, 0.0, 0.0, 10.0]);
+    let (bottom, pole) = (2 * n, 2 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        triangles.extend([i, k, n + k, i, n + k, n + i]);
+        triangles.extend([bottom, k, i, pole, n + i, n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "cap.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("sphere"), faces.values().sum::<usize>()), (Some(&1), Some(&1), 2), "{faces:?}");
+    }
+    let h = 10.0 - rings[0].0;
+    let exact = PI * h * h * (30.0 - h) / 3.0;
+    assert!((exact - 10.100).abs() < 0.001, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.01, "{got} against {exact}");
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{notes:?}");
 }
