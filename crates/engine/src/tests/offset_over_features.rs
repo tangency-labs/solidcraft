@@ -169,6 +169,72 @@ fn a_fillet_at_a_walls_foot_keeps_a_tube_within_its_width() {
     assert!((got - want).abs() < 1e-4, "{got} against {want}");
 }
 
+/// #37977: a chamfer at a wall's foot keeps what stands beside a tube in its width. A chamfer of `c`
+/// is `c - x` high at `x` from the wall, so over a foot that lies all within it the mean height is
+/// the one at the foot's middle.
+///
+/// Chamfer 6 on the part of the test above, its tube 12 tall at 3: 13000 + 18 x 40, the tube's
+/// 1.61 pi (12 - 3), less its bore's 0.64 pi (5 + 3): 13749.437. A pin of radius 1.5, 12 tall, at
+/// 3 adds 2.25 pi (12 - 3): 13813.054. A blind hole of radius 1, 3 deep, at 3 takes pi (3 + 3):
+/// 13730.587.
+///
+/// Chamfer 7.46 on a floor 55 x 40 x 5 and a wall 15 x 40 x 20: 23000 + 7.46^2 / 2 x 40 = 24113.032.
+/// A tube of 1.58 and 1.011, 11.44 tall, at 3.17 (4.29 high there) adds
+/// (1.58^2 - 1.011^2) pi (11.44 - 4.29) and takes 1.011^2 pi (5 + 4.29): 24116.317. A square boss of
+/// 0.82, 6.16 tall, its middle at 6.11 (1.35 high there) adds 0.82^2 (6.16 - 1.35): 24119.551.
+#[test]
+fn a_chamfer_at_a_walls_foot_keeps_what_stands_beside_a_tube() {
+    let round = |base: [f64; 3], radius: f64, height: f64| json!({"base": base, "axis": "Z", "radius": radius, "height": height});
+    let square = json!({"corner": [5.7, 7.94, 0], "length": 0.82, "width": 0.82, "height": 6.16});
+    let six = 13_720.0 + 1.61 * PI * 9.0 - 0.64 * PI * 8.0;
+    let bored = 1.011 * 1.011;
+    let wide = 23_000.0 + 7.46 * 7.46 * 20.0 + (1.58 * 1.58 - bored) * PI * 7.15 - bored * PI * 9.29;
+    for (what, back, tube, beside, chamfer, want, known) in [
+        (
+            "pin",
+            5.0,
+            [3.0, 0.0, 1.5, 0.8, 12.0],
+            ("solid.cylinder", round([3.0, 10.0, 0.0], 1.5, 12.0), "join"),
+            6.0,
+            six + 2.25 * PI * 9.0,
+            13_813.054,
+        ),
+        (
+            "blind hole",
+            5.0,
+            [3.0, 0.0, 1.5, 0.8, 12.0],
+            ("solid.cylinder", round([3.0, 10.0, -3.0], 1.0, 5.0), "cut"),
+            6.0,
+            six - PI * 6.0,
+            13_730.587,
+        ),
+        ("square boss", 15.0, [3.17, -6.87, 1.58, 1.011, 11.44], ("solid.box", square, "join"), 7.46, wide + 0.82 * 0.82 * 4.81, 24_119.551),
+    ] {
+        assert!((want - known).abs() < 1e-3, "{what}: {want}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-back, -20, -5], "length": 40.0 + back, "width": 40, "height": 5, "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-back, -20, 0], "length": back, "width": 40, "height": 20, "operation": "join", "targets": ["A"]}),
+        );
+        let [x, y, outside, bore, height] = tube;
+        let (command, shape, operation) = beside;
+        for (command, mut params, operation) in [
+            ("solid.cylinder", round([x, y, 0.0], outside, height), "join"),
+            (command, shape, operation),
+            ("solid.cylinder", round([x, y, -8.0], bore, 34.0), "cut"),
+        ] {
+            params["operation"] = json!(operation);
+            params["targets"] = json!(["A"]);
+            run(&mut s, command, params);
+        }
+        run(&mut s, "solid.chamfer", json!({"edges": [[0, 19.5, 0]], "distance": chamfer}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "{what}: {got} against {want}");
+    }
+}
+
 /// What of a 6 mm fillet at a wall's foot stands over a circle of radius `r` whose middle is 3 from
 /// the wall: `6 - sqrt(36 - (6 - x)^2)` high at `x` from it, over the circle's chord there, summed
 /// over its half angle.

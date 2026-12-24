@@ -86,7 +86,10 @@
 //!   cuts the round; where the round stands over its top, its bore goes on up from its mouth
 //!   there as a hole's does (`tube_faces`). The holes right through beside it are kept with it.
 //!   A boss of more faces than a caller watches is kept the same way: left to the caller, it
-//!   would be lost without a message.
+//!   would be lost without a message. A chamfer is left to its caller unless it asks: refused
+//!   here over a tube, it is cut as the half-space it takes, with every feature in its width. A
+//!   round that would take out a tube, or another boss or hole beside one, is refused
+//!   (`Standing`).
 //! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
@@ -101,6 +104,7 @@ use super::{invalid, FilletObject, FilletSession};
 use crate::blend::chamfer_side;
 use crate::blend::fillet_cliff_overflow::{distance_to_surface, edge_curve, plane_of, Refusal};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomType, FilletSurfaceStorage};
+use crate::blend::fillet_solver::p1::{FilletSurfaceGenerator, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
@@ -676,6 +680,58 @@ struct Site {
     stands_on: Option<(Point3, Vec3)>,
 }
 
+/// Not the fork's: a boss or a hole in the width of a concave round that keeps a tube, which the
+/// round must not take out: the tube itself, whose outside can touch the round's edge without
+/// cutting it while its bore is cut, and what stands beside it and is not kept with it.
+struct Standing {
+    /// A boss, else a hole.
+    boss: bool,
+    /// Its faces (a boss's outside, not its bore's), and the pieces the round's edges cut them in.
+    faces: BTreeSet<FaceId>,
+}
+
+/// Not the fork's: about how many points of the faces a round takes [`points_on`] reads, and the
+/// most and the fewest along one edge.
+const STANDING_POINTS: usize = 256;
+const MOST_ALONG: usize = 16;
+const FEWEST_ALONG: usize = 2;
+
+/// Not the fork's: points of `faces`: along each edge between two of them, or the two sides of one
+/// (its ends left out), and one inside each face where it can be read. An edge they share with
+/// another face is left out: the round may end there.
+fn points_on(k: &Kernel, b: &mut Brep, faces: &BTreeSet<FaceId>) -> Result<Vec<Point3>> {
+    let mut edges = BTreeSet::new();
+    let mut points = Vec::new();
+    for &f in faces {
+        for e in face::p4::edges(b, f, None, false, None)? {
+            if edge::faces(b, e, None)?.iter().all(|g| faces.contains(g)) {
+                edges.insert(e);
+            }
+        }
+        match face_internal_point(k, b, f) {
+            Ok(p) => points.push(p),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let each = STANDING_POINTS
+        .checked_div(edges.len())
+        .unwrap_or(0)
+        .clamp(FEWEST_ALONG, MOST_ALONG);
+    for e in edges {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let span = edge::interval(b, e)?;
+        for i in 0..each {
+            #[allow(clippy::cast_precision_loss)] // at most MOST_ALONG
+            let share = (i as f64 + 0.5) / each as f64;
+            points.push(curve.evaluate_point(k, span.evaluate(share))?);
+        }
+    }
+    Ok(points)
+}
+
 /// Not the fork's: the faces across `rim` from `support`, each once.
 fn faces_across(b: &Brep, support: FaceId, rim: &[EdgeId]) -> Result<Vec<FaceId>> {
     let mut across = Vec::new();
@@ -951,10 +1007,18 @@ const NOT_UPRIGHT: &str = "Fillet Error: a boss inside a round's band, kept, who
 const ON_CURVED_FACE: &str = "Fillet Error: a boss inside a round's band, kept, standing on a curved face (its walls continued down a curved face are not built yet)";
 const NO_ROUND: &str = "Fillet Error: a kept boss's wall continued down meets no round";
 const NOT_CLOSED: &str = "Fillet Error: a round kept round a feature does not close on the body (its rails and creases enclose no part of it)";
+const FEATURE_LOST: &str =
+    "Fillet Error: a round kept round a tube would take out the tube, or a boss or hole beside it";
 const NOT_SEWN: &str =
     "Fillet Error: a round kept round a feature does not sew into the body along its rails and creases";
 
 impl FilletSession<'_> {
+    /// Not the fork's: the refusal of a round that would take out a tube or what is beside it.
+    fn feature_lost(&mut self) -> SolidError {
+        self.note_keep_refusal(FilletErrorType::BadMerge, FEATURE_LOST);
+        not_built(KeepStop::FeatureLost)
+    }
+
     /// The refusal of a kept boss whose walls lean over the band.
     fn not_upright(&mut self) -> SolidError {
         self.note_keep_refusal(FilletErrorType::NotExact, NOT_UPRIGHT);
@@ -1022,6 +1086,8 @@ impl FilletSession<'_> {
                 .key
             });
         let mut rounds: Vec<(Vec<FaceId>, Vec<FaceId>)> = Vec::new();
+        // not the fork's: whether each solver makes a chamfer
+        let mut chamfers: Vec<bool> = Vec::new();
         for &solver in &solvers {
             let FilletObject::Solver(id) = solver else {
                 return Err(invalid("object is not a solver"));
@@ -1058,10 +1124,21 @@ impl FilletSession<'_> {
                 }
             }
             rounds.push((own, rolls_on));
+            chamfers.push(
+                base.fsg
+                    .as_ref()
+                    .map(FilletSurfaceGenerator::fillet_surface_generator_type)
+                    == Some(FilletSurfaceGeneratorType::Linear),
+            );
         }
-        // not the fork's: whether each round adds material (its edge is concave)
+        // not the fork's: whether each round adds material (its edge is concave). A chamfer is
+        // not asked unless its caller wants every feature kept: over a tube its caller cuts the
+        // half-space it takes, which keeps the bosses and holes beside the tube too
         let mut concave = vec![false; blended_edges.len()];
-        for (adds, &e) in concave.iter_mut().zip(&blended_edges) {
+        for ((adds, &e), &chamfer) in concave.iter_mut().zip(&blended_edges).zip(&chamfers) {
+            if chamfer && !self.executive.options.keep_in_fills {
+                continue;
+            }
             *adds = match is_concave_edge(k, self.objects.target, e) {
                 Ok(is) => is,
                 // read for tubes alone, an edge that cannot be told leaves the round as it was
@@ -1198,12 +1275,25 @@ impl FilletSession<'_> {
                 sites.push(site);
             }
         }
+        let mut standing: Vec<Standing> = Vec::new();
         for site in filled {
             if keep_all
                 || (any_tube
                     && unwatched(self.objects.target, site.support, &site.rim, &rolled_on)?)
             {
                 sites.push(site);
+            } else if any_tube {
+                // a boss or a hole beside a tube, for the caller to watch; not every caller does
+                let mut boss = true;
+                for &e in &site.rim {
+                    boss = boss && is_concave_edge(k, self.objects.target, e)?;
+                }
+                let walls = faces_across(self.objects.target, site.support, &site.rim)?;
+                let faces = feature_faces(self.objects.target, site.support, &walls)?;
+                standing.push(Standing {
+                    boss,
+                    faces: faces.into_iter().collect(),
+                });
             }
         }
         let mut features: Vec<Feature> = Vec::new();
@@ -1260,6 +1350,10 @@ impl FilletSession<'_> {
                     let (faces, mouths) =
                         tube_faces(k, self.objects.target, support, &walls, &rolled_on)?;
                     walls = faces;
+                    standing.push(Standing {
+                        boss,
+                        faces: walls.iter().copied().collect(),
+                    });
                     for (top, mouth) in mouths {
                         // (the bore's own wall cuts the round below its mouth)
                         for f in faces_across(self.objects.target, top, &mouth)? {
@@ -1689,8 +1783,13 @@ impl FilletSession<'_> {
             if on.is_empty() {
                 continue;
             }
-            let (_, on_edges) = merge_on_face(k, self.objects.target, f, tol, &on, None)?;
+            let (pieces, on_edges) = merge_on_face(k, self.objects.target, f, tol, &on, None)?;
             stops.extend(on_edges);
+            for one in &mut standing {
+                if one.faces.contains(&f) {
+                    one.faces.extend(pieces.iter().copied());
+                }
+            }
         }
         // a kept boss stands on its footprint: the faces the blends take stop there
         for e in crate::topology::brep::p1::edges(self.objects.target, None)? {
@@ -1737,6 +1836,19 @@ impl FilletSession<'_> {
         if gone.is_empty() || gone.len() >= target_faces {
             self.note_keep_refusal(FilletErrorType::BadMerge, NOT_CLOSED);
             return Err(not_built(KeepStop::RoundNotClosed));
+        }
+        // not the fork's: what the round takes of a tube, or of a boss beside it, must end up
+        // inside the round; a hole beside it that the round does not go on up must not go at all
+        let mut taken: Vec<Point3> = Vec::new();
+        for one in &standing {
+            let faces: BTreeSet<FaceId> = one.faces.intersection(&gone).copied().collect();
+            if faces.is_empty() {
+                continue;
+            }
+            if !one.boss {
+                return Err(self.feature_lost());
+            }
+            taken.extend(points_on(k, self.objects.target, &faces)?);
         }
         for f in gone {
             delete(k, self.objects.target, f)?;
@@ -1795,6 +1907,13 @@ impl FilletSession<'_> {
         {
             self.note_keep_refusal(FilletErrorType::BadMerge, NOT_SEWN);
             return Err(not_built(KeepStop::RoundNotSewn));
+        }
+        // (a point on the boundary, or that cannot be read, is no loss)
+        if !taken.is_empty()
+            && crate::blend::band_islands::in_material(k, self.objects.target, &taken)?
+                .contains(&Some(false))
+        {
+            return Err(self.feature_lost());
         }
         // each boss's wall and its continuation one face again: only the edges along its
         // footprint go
