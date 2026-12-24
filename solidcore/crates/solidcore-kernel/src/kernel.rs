@@ -512,6 +512,9 @@ pub struct Caches {
     /// it ran through itself ([`Kernel::with_loft_walls_noted`]). A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) loft_walls_remade: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38194): what becomes of a loft whose wall runs
+    /// through itself ([`Kernel::with_loft_walls_noted`]).
+    pub(crate) loft_walls: Cell<crate::sweep::skin_through_stack::LoftWalls>,
     /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
@@ -538,6 +541,7 @@ impl Default for Caches {
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             loft_walls_remade: Cell::new(false),
+            loft_walls: Cell::default(),
             contacts: ContactReadings::default(),
         }
     }
@@ -3380,12 +3384,19 @@ impl Kernel {
         (out, self.caches.took_rim_reach.replace(taken))
     }
 
-    /// Runs `f` and gives with its result whether it made a loft whose wall had to be made again,
-    /// as the first ran through itself (tangency-labs/solidcraft#38194): where the body of such a
-    /// loft then fails, its sections are the reason.
-    pub fn with_loft_walls_noted<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> (T, bool) {
+    /// Runs `f`, with `walls` saying what becomes of a loft whose wall runs through itself, and
+    /// gives with its result whether it made a loft whose wall had to be made again
+    /// (tangency-labs/solidcraft#38194): where the body of such a loft then fails, its sections are
+    /// the reason.
+    pub fn with_loft_walls_noted<T>(
+        &mut self,
+        walls: crate::sweep::skin_through_stack::LoftWalls,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
         let held = self.caches.loft_walls_remade.replace(false);
+        let before = self.caches.loft_walls.replace(walls);
         let out = f(self);
+        self.caches.loft_walls.set(before);
         (out, self.caches.loft_walls_remade.replace(held))
     }
 

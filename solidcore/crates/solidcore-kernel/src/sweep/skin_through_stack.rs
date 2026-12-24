@@ -34,6 +34,19 @@ const OP: &str = "sweep::skin_through_stack";
 /// Why a loft is refused whose wall runs through itself however it is made, and what to do.
 pub const WALLS_CROSS: &str = "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart";
 
+/// What becomes of a loft whose wall is shown to run through itself or back past a section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoftWalls {
+    /// The wall is made again as one that does neither; where that fails too the loft is refused
+    /// ([`WALLS_CROSS`]).
+    #[default]
+    MadeAgain,
+    /// The loft is refused ([`WALLS_CROSS`]).
+    Refused,
+    /// The wall stays as it is, and is not looked at.
+    AsTheyAre,
+}
+
 /// How finely a wall is sampled.
 #[derive(Debug, Clone, Copy)]
 struct Grid {

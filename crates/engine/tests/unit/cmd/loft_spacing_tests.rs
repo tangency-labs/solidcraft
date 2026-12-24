@@ -446,10 +446,26 @@ fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
     close(size(&mut old, "Kinked"), 7346.008483689958, "Kinked, edited");
 }
 
+/// Checks `body`, a loft whose wall is made again (#38194): it passes the kernel's check, and its
+/// volume lies between two that its sections alone give. The two sizes of every slice of such a wall
+/// lie between those of the section below and the section above, so each piece holds no less than its
+/// height times the area (`area`) of the smaller sizes and no more than that of the larger.
+/// `sections` are each a height and the two sizes.
+#[track_caller]
+fn made_between(s: &mut Session, body: &str, sections: &[(f64, [f64; 2])], area: impl Fn([f64; 2]) -> f64) {
+    let check = solidcraft_kernel::validity(&s.world_state().unwrap().body(body).unwrap().body);
+    assert!(check.ok(), "{body}: {check:?}");
+    let piece = |pick: fn(f64, f64) -> f64| -> f64 {
+        sections.windows(2).map(|p| (p[1].0 - p[0].0) * area([0, 1].map(|i| pick(p[0].1[i], p[1].1[i])))).sum()
+    };
+    let (least, most, got) = (piece(f64::min), piece(f64::max), size(s, body));
+    assert!(least < got && got < most, "{body}: {got}, not between {least} and {most}");
+}
+
 /// The old spacing is taken only for a solid that has its sections. Through these circles and
-/// ellipses (radii and heights in mm) neither gives one. The new one's has no volume, which its
-/// measure says, and it stays: walls straight between the sections hold 29917 mm3, while what
-/// 0.69.0 made measured 5615 mm3 and had the middle of no inner section inside it.
+/// ellipses (radii and heights in mm) neither gives one: the new one's has no volume, and what
+/// 0.69.0 made measured 5615 mm3 and had the middle of no inner section inside it. The wall is
+/// made again instead (#38194).
 #[test]
 fn a_solid_that_misses_its_sections_is_not_taken_instead() {
     let mut s = crate::session();
@@ -459,7 +475,9 @@ fn a_solid_that_misses_its_sections_is_not_taken_instead() {
         (24.689454516540565, 49.91066677196755, None),
         (26.618747174817408, 9.75027445186738, None),
     ]);
+    let mut sizes = vec![];
     for (i, (z, major, minor)) in rounds.enumerate() {
+        sizes.push((z, [major, minor.unwrap_or(major)]));
         let name = format!("Round{i}");
         run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
         match minor {
@@ -470,8 +488,7 @@ fn a_solid_that_misses_its_sections_is_not_taken_instead() {
         picked.push(json!({"sketch": name}));
     }
     run(&mut s, "solid.loft", json!({"sections": picked, "body_name": "Pinched"}));
-    let measured = solidcraft_kernel::measure(&s.world_state().unwrap().body("Pinched").unwrap().body).map(|m| m.volume);
-    assert!(measured.is_err(), "{measured:?}");
+    made_between(&mut s, "Pinched", &sizes, |[a, b]| std::f64::consts::PI * a * b);
 }
 
 /// Nor is a solid taken whose walls pass through each other: between these three arcs closed by
@@ -501,7 +518,7 @@ fn a_solid_that_passes_through_itself_is_not_taken_instead() {
 /// Nor where the wall that passes through the others is nearly flat: through these five circles on
 /// one axis (height and radius in mm), 0.69.0 made a wall whose profile crosses itself at radius 5.730,
 /// height 16.344. It climbs by only about 0.025 mm in 1 mm there, so a level cut runs almost along
-/// it. The kernel's check refuses the new spacing's.
+/// it. The kernel's check refuses the new spacing's, so the wall is made again (#38194).
 #[test]
 fn a_solid_that_passes_through_itself_in_a_nearly_flat_wall_is_not_taken_instead() {
     let mut s = crate::session();
@@ -520,14 +537,14 @@ fn a_solid_that_passes_through_itself_in_a_nearly_flat_wall_is_not_taken_instead
         run(&mut s, "sketch.finish", json!({}));
         picked.push(json!({"sketch": name}));
     }
-    let made = s.execute("solid.loft", &json!({"sections": picked, "body_name": "Flat"}));
-    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("check refuses")), "{made:?}");
+    run(&mut s, "solid.loft", json!({"sections": picked, "body_name": "Flat"}));
+    made_between(&mut s, "Flat", &rounds.map(|(z, r)| (z, [r, r])), |[a, b]| std::f64::consts::PI * a * b);
 }
 
 /// However little they do: between these slots (height, middle, half the length of the straight
 /// sides and the radius of the ends, mm), 0.69.0 made walls that turn back by 0.026 mm between the
 /// second and the third, 1 mm apart, and an edge runs through a wall there. The kernel's check
-/// refuses the new spacing's.
+/// refuses the new spacing's, so the wall is made again (#38194).
 #[test]
 fn a_solid_whose_walls_turn_back_a_little_is_not_taken_instead() {
     let mut s = crate::session();
@@ -550,8 +567,9 @@ fn a_solid_whose_walls_turn_back_a_little_is_not_taken_instead() {
         run(&mut s, "sketch.finish", json!({}));
         picked.push(json!({"sketch": name}));
     }
-    let made = s.execute("solid.loft", &json!({"sections": picked, "body_name": "Folded"}));
-    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("check refuses")), "{made:?}");
+    run(&mut s, "solid.loft", json!({"sections": picked, "body_name": "Folded"}));
+    let slot = |[half, radius]: [f64; 2]| 4.0 * half * radius + std::f64::consts::PI * radius * radius;
+    made_between(&mut s, "Folded", &slots.map(|(z, _, half, radius)| (z, [half, radius])), slot);
 }
 
 /// The old spacing is only for what the new one cannot make: this funnel through circles of 58, 3

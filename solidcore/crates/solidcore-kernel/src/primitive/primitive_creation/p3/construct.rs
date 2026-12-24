@@ -97,8 +97,8 @@ use crate::sweep::skin_ends::{
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::skin_through_stack::{
-    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, MappedSkin, Stack,
-    WALLS_CROSS,
+    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls, MappedSkin,
+    Stack, WALLS_CROSS,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -821,7 +821,7 @@ enum ThroughStack {
     AsTheyAre,
     /// One is, and these are the skins to take for them.
     Again(Vec<MappedSkin>),
-    /// One is, and so is every other try.
+    /// One is, and so is every other try, or none is asked for ([`LoftWalls::Refused`]).
     AllWrong,
 }
 
@@ -836,6 +836,7 @@ fn through_stack(
     surfaces: &[MappedSkin],
     layer_curves: &[Vec<BSplineCurve>],
     want_maps: bool,
+    walls: LoftWalls,
 ) -> Result<ThroughStack> {
     let Some(planes) = SectionPlanes::of(a, faces)? else {
         return Ok(ThroughStack::AsTheyAre);
@@ -856,6 +857,9 @@ fn through_stack(
     };
     if !wrong(surfaces)? {
         return Ok(ThroughStack::AsTheyAre);
+    }
+    if walls == LoftWalls::Refused {
+        return Ok(ThroughStack::AllWrong);
     }
     for ease in [1.0, 0.0] {
         let again = skinned_surfaces_through_stack(layer_curves, &stack, ease, want_maps)?;
@@ -1445,7 +1449,9 @@ impl PrimitiveCreation {
         // inside out between two sections, is made again as one that cannot, every layer alike
         // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
         // the way there keeps the skins as they are.
-        if free_ends && degree >= 3 {
+        // The caller may ask for the skins as they are, or for the refusal at once.
+        let walls = a.kernel(brep)?.caches.loft_walls.get();
+        if free_ends && degree >= 3 && walls != LoftWalls::AsTheyAre {
             match through_stack(
                 &*a,
                 a.kernel(brep)?,
@@ -1453,6 +1459,7 @@ impl PrimitiveCreation {
                 &surfaces,
                 &layer_curves,
                 want_maps,
+                walls,
             ) {
                 Ok(ThroughStack::Again(again)) => {
                     surfaces = again;
