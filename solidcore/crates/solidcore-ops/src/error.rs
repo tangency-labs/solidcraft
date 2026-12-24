@@ -77,11 +77,11 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
-    /// A union of solids whose result leaves the vertex `at` of an operand outside its
+    /// A union of solids whose result leaves the point `at` of an operand's boundary outside its
     /// material, though a union holds all of both: the result lost material of that operand,
     /// and an intersection of the operands was missed (#35905).
     UnionLostMaterial {
-        /// The operand's vertex the result must hold.
+        /// The operand's vertex, or the middle of its closed edge, the result must hold.
         at: [f64; 3],
     },
     /// A difference or intersection of solids that came back as its first operand whole, though
@@ -803,6 +803,46 @@ impl Error {
         )
     }
 
+    /// True where the error stands for status 1007 (`SM_ERR_INVALID_INPUT`) and says no more: an
+    /// input the kernel, or one of ops' own checks (a measure or a box that is not finite),
+    /// rejected without a reason. [`Error::Refused`] is the same answer with its reason. A
+    /// caller that words this case itself asks this rather than comparing with
+    /// [`INVALID_INPUT`], so it stays correct when the status leaves the error (RFC 0024 §7.3,
+    /// §7.4).
+    #[must_use]
+    #[allow(deprecated)] // the status variant this predicate stands in for
+    pub const fn is_input_rejected_without_reason(&self) -> bool {
+        matches!(self, Error::Status(INVALID_INPUT))
+    }
+
+    /// True where the error stands for status 1001 (`SM_ERR`): the operation failed, as a bare
+    /// status, as a kernel failure that names where the kernel stopped
+    /// ([`Error::NoSectorForNewEdgeuse`]) or as a blend failure that keeps the kernel's statement
+    /// ([`Error::BlendFailed`]), and no size or input to change is named. A caller that then
+    /// looks for a size that does build (a chamfer too large for the faces beside its edges can
+    /// fail this way) asks this rather than matching the number, so it stays correct when the
+    /// status leaves the error (RFC 0024 §7.3, §7.4).
+    #[must_use]
+    #[allow(deprecated)] // the status variant this predicate stands in for
+    pub const fn is_failed_operation(&self) -> bool {
+        use solidcore::error::SM_ERR;
+        matches!(self.generic_status(), Some(SM_ERR))
+            || matches!(self, Error::BlendFailed { status: SM_ERR, .. })
+    }
+
+    /// The status a caller whose own error still has a status variant passes on for this error,
+    /// or `None` where the error has a type of its own: [`passed_status`] with ops' error in
+    /// hand instead of the kernel's. It is for carrying the status on, never for deciding by it
+    /// (the predicates above do that), and goes when the status variant goes (RFC 0024 §7.4).
+    #[must_use]
+    #[allow(deprecated)] // the status variant this reads for a caller
+    pub const fn passed_status(&self) -> Option<i32> {
+        match self {
+            Error::Status(status) => Some(*status),
+            _ => None,
+        }
+    }
+
     /// The code of the ops call `call` failing with this error, a failure ops decided itself:
     /// kind [`FailureCode::OPS`], the variant's [`Error::name`] as its operation, unclassed.
     #[must_use]
@@ -1047,6 +1087,7 @@ impl Error {
                 | OffsetRefusal::FaceCloses { .. }
                 | OffsetRefusal::DraftClosesWall { .. }
                 | OffsetRefusal::LoopGapUncertified
+                | OffsetRefusal::LoopGapOpen { .. }
                 | OffsetRefusal::TangentGapUncertified
                 | OffsetRefusal::VoidsTouch { .. }
                 | OffsetRefusal::Unsound { .. }
@@ -1297,6 +1338,18 @@ pub enum OffsetRefusal {
     /// An offset face has a gap in its loops, and the segment that would bridge it is not
     /// established within tolerance.
     LoopGapUncertified,
+    /// Two faces that meet at a corner have offsets that do not: the segment across the gap
+    /// between them lies `off` from the refused face's offset, more than `tolerance`
+    /// (solidcraft#37063).
+    LoopGapOpen {
+        /// The face across the edge that stops at the gap, by its record index, `None` where
+        /// the call's order does not hold it.
+        beside: Option<usize>,
+        /// How far the segment lies from the refused face's offset.
+        off: f64,
+        /// How far it may lie.
+        tolerance: f64,
+    },
     /// The moved face's new surface and a face beside it that stays (`side`) have no common
     /// point within `clear` of `vertex`, where their edge ends: their meeting turns back short
     /// of it (a notch's wall passed by a drafted side), so no extension of that face reaches
@@ -1591,6 +1644,22 @@ impl std::fmt::Display for OffsetRefusal {
                 write!(
                     f,
                     "how far its neighbours extend to meet it has no certified bound"
+                )
+            }
+            OffsetRefusal::LoopGapOpen {
+                beside,
+                off,
+                tolerance,
+            } => {
+                write!(f, "its offset no longer meets the offset of ")?;
+                match beside {
+                    Some(beside) => write!(f, "face {beside}")?,
+                    None => write!(f, "the face beside it")?,
+                }
+                write!(
+                    f,
+                    " at their corner: a bridge across the gap is {off} off, past the \
+                     tolerance {tolerance}"
                 )
             }
             OffsetRefusal::LoopGapUncertified => {
@@ -2043,7 +2112,7 @@ impl std::fmt::Display for Error {
             ),
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
-                "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+                "the union lost material: the operand's point ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
             ),
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
@@ -3245,6 +3314,44 @@ mod no_answer_tests {
         assert_eq!(is_no_answer(&stage(mid.clone())), by_status(&stage(mid)));
     }
 
+    /// The two causes a caller acts on that are still a status number, and the status a caller
+    /// passes on: each true of its own number alone, bare or, for a failed operation, on a blend
+    /// failure, and none of a typed refusal.
+    #[test]
+    #[allow(deprecated)] // the predicates are tested on the variant they stand in for
+    fn a_rejected_input_and_a_failed_operation_are_told_by_their_own_status() {
+        let blend = |status| Error::BlendFailed {
+            class: solidcore::error::ErrorKind::Failed,
+            status,
+            phrase: "x".into(),
+        };
+        for code in [SM_ERR, SM_ERR_INVALID_INPUT, 1006, 1025, -1, 0] {
+            let bare = Error::Status(code);
+            assert_eq!(bare.passed_status(), Some(code));
+            assert_eq!(
+                bare.is_input_rejected_without_reason(),
+                code == SM_ERR_INVALID_INPUT
+            );
+            assert_eq!(bare.is_failed_operation(), code == SM_ERR);
+            assert_eq!(blend(code).passed_status(), None);
+            assert!(!blend(code).is_input_rejected_without_reason());
+            assert_eq!(blend(code).is_failed_operation(), code == SM_ERR);
+        }
+        // named by where the kernel stopped, and still a failed operation
+        let named = Error::NoSectorForNewEdgeuse;
+        assert!(named.is_failed_operation() && !named.is_input_rejected_without_reason());
+        assert_eq!(named.passed_status(), None);
+        let refused = Error::Refused {
+            operation: OP,
+            reason: "x",
+        };
+        for e in [refused, Error::NoRoom, Error::NotSolid, Error::Cancelled] {
+            assert_eq!(e.passed_status(), None, "{e:?}");
+            assert!(!e.is_input_rejected_without_reason(), "{e:?}");
+            assert!(!e.is_failed_operation(), "{e:?}");
+        }
+    }
+
     #[test]
     #[allow(deprecated)] // the predicate is tested on the variant it stands in for
     fn a_generic_kernel_failure_is_the_status_variant_and_nothing_else() {
@@ -4095,6 +4202,14 @@ mod remedy_tests {
             (offset(OffsetRefusal::DraftNeutralPlanePastApex), None),
             (offset(OffsetRefusal::ReachUncertified), UNSUPPORTED),
             (offset(OffsetRefusal::LoopGapUncertified), UNSUPPORTED),
+            (
+                offset(OffsetRefusal::LoopGapOpen {
+                    beside: Some(1),
+                    off: 2e-3,
+                    tolerance: 1e-3,
+                }),
+                UNSUPPORTED,
+            ),
             (
                 offset(OffsetRefusal::SideMissesFace {
                     side: Some(2),

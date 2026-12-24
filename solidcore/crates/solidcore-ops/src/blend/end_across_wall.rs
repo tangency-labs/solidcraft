@@ -13,7 +13,7 @@ use solidcore::blend::end_across_wall::{
 use solidcore::blend::past_opening::edges_through;
 use solidcore::Vec3;
 
-use super::round_into_wall::{blended_marked, curve, swept, take_marked};
+use super::round_into_wall::{blend_through, curve, swept, take_marked, Steps, Through};
 use super::{blend_expect, edge_point, Blend, BlendOptions, InTurn, SplitEnds};
 use crate::boolean::boolean;
 use crate::session::with_body;
@@ -90,9 +90,19 @@ pub(super) fn blend_ending_across_wall(
         ends: &ends,
         mids: &mids,
         open,
-        size,
-        options,
-        split,
+        steps: Steps {
+            ends: None,
+            expect,
+            kind: Blend::Round,
+            size,
+            // the caller's judge is asked of the body it keeps ([`take_marked`] below)
+            options: BlendOptions {
+                judge: None,
+                ..options
+            },
+            in_turn: InTurn::No,
+            split,
+        },
     };
     // the block only where the edge has no vertex to end the round at
     let block = !to_build.runs_on(&moved, false)?;
@@ -117,9 +127,8 @@ struct Rounds<'a> {
     mids: &'a [[f64; 3]],
     /// How many vertices the picked edges leave off at.
     open: usize,
-    size: f64,
-    options: BlendOptions,
-    split: SplitEnds,
+    /// How they are blended.
+    steps: Steps<'a>,
 }
 
 impl Rounds<'_> {
@@ -142,20 +151,12 @@ impl Rounds<'_> {
                 out = blocked;
             }
         }
-        if (block && !self.runs_on(&out, block)?)
-            || !blended_marked(
-                &out,
-                self.mids,
-                None,
-                self.tolerance(),
-                Blend::Round,
-                self.size,
-                self.options,
-                InTurn::No,
-                self.split,
-            )?
-        {
+        if block && !self.runs_on(&out, block)? {
             return Ok(None);
+        }
+        match blend_through(&out, self.mids, 0, self.tolerance(), self.steps, None)? {
+            Through::Made => {}
+            Through::TooLarge { .. } | Through::Refused => return Ok(None),
         }
         for (end, behind) in self.ends.iter().zip(kept) {
             if block {

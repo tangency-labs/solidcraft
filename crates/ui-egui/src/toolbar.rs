@@ -714,7 +714,13 @@ impl FileAction {
             Self::Command(command) => app.start(command),
             Self::OpenRecent(path) => crate::home::open_recent(app, path),
             Self::ClearRecent => {
-                app.home.recent.clear();
+                // Remembered as removed, as "Remove from list" does, so the web build, which lists
+                // its stored designs again after each reload, does not list them. Not through
+                // `HomeState::forget`: that also drops each design's security-scoped bookmark, and
+                // Clear Recent has never touched those (a design open now, or a linked file, keeps
+                // its access).
+                let cleared = std::mem::take(&mut app.home.recent);
+                app.home.forgotten.extend(cleared);
                 app.home.opened_at.clear();
             }
             Self::Settings => crate::prefs::open_at(app, 0),
@@ -4930,9 +4936,10 @@ mod header_report_tests {
     }
 
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
-    /// then offers the model's name with no `.sdf` ending and no file type: the name given is the
-    /// model's folder, with `model.sdf` and `model.config` in it and the meshes in its `meshes/`
-    /// folder.
+    /// how `model.sdf` names its meshes (relative to it unless chosen otherwise) and whether the
+    /// bodies collide as simple shapes (off unless ticked), then offers the model's name with no
+    /// `.sdf` ending and no file type: the name given is the model's folder, with `model.sdf` and
+    /// `model.config` in it and the meshes in its `meshes/` folder.
     #[test]
     fn file_menu_exports_sdf_as_a_model_folder_of_the_name_given() {
         let mut h = crate::scenario::Harness::new();
@@ -4944,15 +4951,19 @@ mod header_report_tests {
         }));
         h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
         h.app.session.doc_mut().name = "Bracket".into();
-        // The menu item opens the dialog, gravity on; its Export button asks for the folder.
-        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+        // The menu item opens the dialog, gravity on, files named relative to model.sdf and meshes
+        // as collisions; its Export button asks for the folder.
+        let export_with = |h: &mut crate::scenario::Harness, form: crate::dialogs_sdf::SdfExport| {
             run_file_row(&mut h.app, "file.export_sdf");
-            let Some(crate::dialogs::Kind::SdfExport(form)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
-            assert!(form.gravity, "gravity is on unless unticked");
+            let Some(crate::dialogs::Kind::SdfExport(shown)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
+            assert!(shown.gravity && shown.mesh_paths == 0 && !shown.simple_collisions, "{shown:?}");
             h.app.dialog = None;
-            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport { gravity }).unwrap();
+            crate::dialogs_sdf::run(&mut h.app, &form).unwrap();
             h.frames(3);
             h.settle();
+        };
+        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+            export_with(h, crate::dialogs_sdf::SdfExport { gravity, ..crate::dialogs_sdf::SdfExport::default() });
         };
         export(&mut h, false);
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket".to_string(), Vec::new())));
@@ -4971,6 +4982,19 @@ mod header_report_tests {
         export(&mut h, true);
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(!sdf.contains("<gravity>"), "{sdf}");
+
+        // Mesh paths "model:// and file://" and Simple collision shapes ticked: model.sdf names
+        // the meshes model://Bracket/…, model_file_uris.sdf beside it file:// and the folder's
+        // full path, and the box collides as a box, not as its mesh.
+        let both = crate::dialogs_sdf::SdfExport { mesh_paths: 3, simple_collisions: true, ..crate::dialogs_sdf::SdfExport::default() };
+        export_with(&mut h, both);
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        assert!(sdf.contains("<uri>model://Bracket/meshes/"), "{sdf}");
+        let collision = sdf.split("<collision ").nth(1).unwrap_or_default();
+        assert!(collision.contains("<box><size>") && !collision.contains("<mesh>"), "{sdf}");
+        let file_uris = std::fs::read_to_string(folder.join("model_file_uris.sdf")).unwrap();
+        assert!(file_uris.contains("<uri>file://") && file_uris.contains("/Bracket/meshes/"), "{file_uris}");
+        assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL, and no collision mesh");
 
         // A refused export says why on the status line: a regular file where the folder goes.
         std::fs::remove_dir_all(&folder).unwrap();
@@ -5198,6 +5222,20 @@ mod header_report_tests {
         h.app.issue_report.draft = None;
         assert!(FileAction::Undo.enabled(&h.app) && FileAction::Settings.enabled(&h.app) && FileAction::Quit.enabled(&h.app));
         assert!(crate::help::available(&h.app, "shortcuts"));
+    }
+
+    /// A host that lists its stored designs again after a reload (the web build) must not list the
+    /// ones the user cleared: each is remembered as removed, as "Remove from list" does, but its
+    /// bookmark is kept (a no-op outside the Mac App Store build, so not asserted here).
+    #[test]
+    fn clearing_the_recent_designs_removes_each_for_good_like_remove_from_list() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.recent = vec!["/opfs/a.sc".into(), "/opfs/b.sc".into()];
+        FileAction::ClearRecent.run(&mut h.app);
+        assert!(h.app.home.recent.is_empty());
+        assert!(h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"), "{:?}", h.app.home.forgotten);
+        h.app.home.add_recent("/opfs/a.sc");
+        assert!(!h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"));
     }
 
     #[test]
