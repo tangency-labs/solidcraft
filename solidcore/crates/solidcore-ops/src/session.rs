@@ -303,6 +303,46 @@ fn settling<T>(
     first
 }
 
+/// `attempt`, an operation on bodies with spherical faces, which may fail because of a rounding in
+/// how a point's latitude on a sphere is found (tangency-labs/solidcraft#37283): where edges of
+/// ball parts run on each other, a boolean may build with the latitude taken one way
+/// ([`solidcore::surface::sphere::Sphere::step_inversion`]) and not with the other. Where the
+/// first answer does not stand (`stands`), the booleans of the operation run once more with
+/// every latitude taken from the distance to the sphere's axis. The second answer is returned
+/// only where it stands, and else the first, with its failure's words and code for
+/// [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LATITUDE_FROM_AXIS.with(|l| l.set(self.0));
+        }
+    }
+    let first = attempt();
+    if latitude_from_axis() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = {
+        let _restore = Restore(LATITUDE_FROM_AXIS.with(|l| l.replace(true)));
+        attempt()
+    };
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// Whether this thread's booleans take every latitude on a sphere from the distance to its axis
+/// ([`settling_latitudes`]).
+pub(crate) fn latitude_from_axis() -> bool {
+    LATITUDE_FROM_AXIS.with(Cell::get)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -715,6 +755,8 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// Whether this thread's booleans are a second try ([`settling_latitudes`]).
+    static LATITUDE_FROM_AXIS: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
