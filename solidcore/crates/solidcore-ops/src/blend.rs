@@ -11843,11 +11843,60 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
-        fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section,
-        )
-    })
+    let attempt = |closing: &ClosingCorner| {
+        law_corners_or_as_before(body, || {
+            fillet_variable_once(
+                body, order, edge, start, degree, knots, radii, contract, section, closing,
+            )
+        })
+    };
+    let edits = body.edits_now();
+    let noted = crate::session::note();
+    let as_it_closes = ClosingCorner::default();
+    let refused = match attempt(&as_it_closes) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Err(e) => e,
+        made => return made,
+    };
+    let Some(failed) = as_it_closes.failed.take() else {
+        return Err(refused);
+    };
+    let (note, failure) = (crate::session::note(), crate::session::failed_so_far());
+    crate::session::note_back(noted);
+    let turning = ClosingCorner {
+        turning: true,
+        failed: std::cell::RefCell::new(Some(failed)),
+    };
+    match crate::body::expecting_unchanged(body, edits, || attempt(&turning)) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(e) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failure);
+            // the corner's cause is the turned round's failure where the kernel states one
+            Err(match (&refused, e) {
+                (
+                    Error::LawCornerWhereItCloses { .. },
+                    e @ Error::LawCornerWhereItCloses { .. },
+                ) => e,
+                _ => refused,
+            })
+        }
+        made => made,
+    }
+}
+
+/// How a try of [`fillet_variable_impl`] takes a radius law's corner where its closed edge meets
+/// itself. Every try there is makes the round as the edge closes first, and only where all are
+/// refused is it tried with the rim turned (#29647): a round that built before stays the one it
+/// was, whichever try built it.
+#[derive(Default)]
+struct ClosingCorner {
+    /// The rim is turned, the round as it closes having been refused.
+    turning: bool,
+    /// Why the round as it closes was refused, where the corner is to blame.
+    failed: std::cell::RefCell<Option<Error>>,
 }
 
 /// COMPROMISE: `attempt`, and where it failed after a round was split at a corner of its
@@ -11876,7 +11925,7 @@ fn law_corners_or_as_before<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> 
     }
 }
 
-/// [`fillet_variable_impl`]'s one attempt.
+/// [`fillet_variable_impl`]'s one attempt, a corner where the edge closes taken as `closing` says.
 #[allow(clippy::too_many_arguments)] // [`fillet_variable_impl`]'s
 fn fillet_variable_once(
     body: &Body,
@@ -11888,6 +11937,7 @@ fn fillet_variable_once(
     radii: &[f64],
     contract: Contract,
     section: RoundSection,
+    closing: &ClosingCorner,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -12035,50 +12085,47 @@ fn fillet_variable_once(
                     }
                     return done(k, b, expect, contract);
                 };
-                let (noted, log, trimmed) = (
-                    crate::session::note(),
-                    k.blend_face_log.clone(),
-                    trim.noted(),
-                );
-                let first =
-                    crate::attempts::run_nested("ops.fillet_variable.as_it_closes", || {
-                        b.with_rollback(
-                            |b| {
-                                let expect = blend_expect(k, b, contract)?;
-                                if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
-                                    return Ok(Err(e));
-                                }
-                                done(k, b, expect, contract)
-                            },
-                            |r| matches!(r, Ok(Ok(()))),
-                        )
-                    })?;
-                // a typed refusal is passed on as it is; a failure with no reason of its own (a generic
-                // failure, or a result that is not a solid) is the corner's
-                let failed = match first {
-                    Err(error)
-                        if error.is_generic_kernel_failure()
-                            || matches!(
-                                error,
-                                Error::BlendFailed { .. }
-                                    | Error::NotSolid
-                                    | Error::NotSolidBecause(_)
-                            ) =>
-                    {
-                        error
-                    }
-                    other => return Ok(other),
-                };
+                if !closing.turning {
+                    let first =
+                        crate::attempts::run_nested("ops.fillet_variable.as_it_closes", || {
+                            b.with_rollback(
+                                |b| {
+                                    let expect = blend_expect(k, b, contract)?;
+                                    if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
+                                        return Ok(Err(e));
+                                    }
+                                    done(k, b, expect, contract)
+                                },
+                                |r| matches!(r, Ok(Ok(()))),
+                            )
+                        })?;
+                    // a typed refusal is passed on as it is; a failure with no reason of its own
+                    // (a generic failure, or a result that is not a solid) is the corner's
+                    return Ok(match first {
+                        Err(error)
+                            if error.is_generic_kernel_failure()
+                                || matches!(
+                                    error,
+                                    Error::BlendFailed { .. }
+                                        | Error::NotSolid
+                                        | Error::NotSolidBecause(_)
+                                ) =>
+                        {
+                            closing
+                                .failed
+                                .borrow_mut()
+                                .get_or_insert_with(|| error.clone());
+                            Err(Error::LawCornerWhereItCloses {
+                                edge: corner,
+                                cause: Box::new(error),
+                            })
+                        }
+                        other => other,
+                    });
+                }
                 // (#29647) the round built with the rim's vertex moved off the corner, which then lies
                 // inside the edge as any other; the seams are put back after it
-                let left = (
-                    crate::session::note(),
-                    k.blend_face_log.clone(),
-                    trim.noted(),
-                );
-                crate::session::note_back(noted);
-                k.blend_face_log = log;
-                trim.note_back(trimmed);
+                let left = (k.blend_face_log.clone(), trim.noted());
                 let radii_law = RadiiLaw {
                     degree,
                     knots,
@@ -12121,12 +12168,12 @@ fn fillet_variable_once(
                 // neither builds: the corner's cause is the turned round's failure where the kernel
                 // states one, as it has the law's corners inside the edge, else the first one. (Any
                 // other error of the turned round may name its entities in the turned body.)
-                crate::session::note_back(left.0);
-                k.blend_face_log = left.1;
-                trim.note_back(left.2);
+                k.blend_face_log = left.0;
+                trim.note_back(left.1);
+                let cause = own.or_else(|| closing.failed.borrow().clone());
                 Ok(Err(Error::LawCornerWhereItCloses {
                     edge: corner,
-                    cause: Box::new(own.unwrap_or(failed)),
+                    cause: Box::new(cause.unwrap_or(Error::NotSolid)),
                 }))
             })?
         })

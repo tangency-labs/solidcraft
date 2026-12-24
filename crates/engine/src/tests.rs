@@ -8260,6 +8260,28 @@ fn a_variable_fillet_round_a_cylinder_rim_turning_where_it_closes_is_refused_by_
     assert!(rel(v, 24000.0 * PI) < 1e-9, "{v}");
 }
 
+/// A rim whose turning round 0.70.0 already built keeps that round (#29647): the top rim of a
+/// cylinder of radius 36.15 and height 15.37, 1.405 at the rim's start and 1.605 halfway round. The
+/// round is one face beside the wall, the top and the bottom, as 0.70.0 made it, and the volume is
+/// 0.70.0's. Turning the rim first gives three faces more and 0.022 mm3 less, and a design saved
+/// with this round would open changed.
+#[test]
+fn a_variable_fillet_turning_where_a_rim_closes_that_0_70_0_built_stays_as_it_was() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 36.15, "height": 15.37, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[16.39749978953462, 32.21714606622089, 15.37]], "radius": 1.405, "type": "variable", "radius2": 1.405, "start": [36.15, 0, 15.37], "mid": [[0.5, 1.605]]}),
+    );
+    let v = volume(&mut s);
+    assert!((v - 62992.081923).abs() < 1e-3, "{v}");
+    let st = s.world_state().unwrap();
+    let body = &st.body("Part").unwrap().body;
+    assert_eq!(body.face_count(), 4);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
 /// `variable-round-turning-at-the-rims-start-refused-0.69.0.sc` was saved by the 0.69.0 release
 /// CLI (`file.save`) from the cone above with the fillet's radius halfway round a parameter,
 /// `peak`: made at 1 mm, a constant law, then `peak` changed to 2 mm, where 0.69.0 refused it ("a
