@@ -554,7 +554,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body? or face_bodies?: [one body name per face]; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve; a direction along the face all the way along a 3D curve is refused)",
+            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body? or face_bodies?: [one body name per face]; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve, where a closed curve on the faces cuts them along itself only; a direction given sweeps it through all of the faces, the far side of a cylinder too; a direction along the face all the way along a 3D curve is refused)",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.split_body", "Split Body", crate::checked!("solid.split_body", split_body)).begins_edit()
@@ -566,7 +566,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name; ",
             "trim_planes?: [planes] (one or more, timeline.redefine also accepts {saved_plane: zero-based index} to reuse a plane of the edited split), ",
             "trim_piece?: {sides: [bool], at?: [x,y,z]} (keep the piece on the chosen side of each plane, true for positive; at distinguishes disconnected pieces in the body's frame; omit trim_piece to split into all pieces) — or ",
-            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face), tool_sheet?: extended|faces|body, tool_bodies?: [names], tool_body_features?: [id|name] (upstream features whose live surface bodies cut as whole sheets) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
+            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face), tool_sheet?: extended|faces|body (body: the whole tool body as it is, a surface body or a solid; a solid leaves the part inside it and the rest), tool_bodies?: [names], tool_body_features?: [id|name] (upstream features whose live bodies cut whole) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
@@ -966,6 +966,14 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
         stable_one(s, sketch, ss, sel, exact)?;
     }
     Ok(())
+}
+
+/// A patch's 3D loops, given by index, are kept by their curves too, so they stay the same loops
+/// when others are deleted (#36913).
+pub(super) fn stable_patch_loops(s: &Session, kind: &mut FeatureKind) {
+    if let FeatureKind::Patch { sketch: Some(sketch), profiles_3d, loops_3d, .. } = kind {
+        *loops_3d = s.model.state().sketch(sketch.0).map(|ss| solidcraft_doc::capture_patch_loops(ss, profiles_3d)).unwrap_or_default();
+    }
 }
 
 /// [`stable_profiles`] for one selection of one sketch. A mixed list keeps each entry as that
@@ -1607,6 +1615,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // sketch's profiles (a face sketch's projected outline rebuilt), never the curves.
     check_drawn_material(&kind, "profiles")?;
     stable_profiles(s, &mut kind, exact_regions(p))?;
+    stable_patch_loops(s, &mut kind);
     // Blends remember where their edges sat, to find them again after upstream edits.
     let (refs, names) = match &kind {
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. }
@@ -7735,6 +7744,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     if through_axis && direction_only {
         return Err(bad(cmd, "`through_axis` and `direction_only` exclude each other: pick one"));
     }
+    let along_line = line.as_deref().map_or(Ok(None), |line| runs_along_line(s, line, cmd))?;
     let at_angle = |base: solidcraft_doc::PlaneRef, line| solidcraft_doc::PlaneRef::AtAngle {
         base: Box::new(base),
         axis_origin,
@@ -7745,6 +7755,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         pivot,
         through_axis,
         auto_base: axis_only,
+        along_line,
     };
     if axis_only {
         // A new plane uses world XY, carried into the component with the axis. Editing
@@ -7800,6 +7811,22 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base, line) })
 }
 
+/// Which way round a Plane at Angle turns about the sketch line `line` (`along_line` of the plane,
+/// #38476): the way the plane being edited has while it keeps its line, else the way the component
+/// it is made in gives the line now. `None` for another axis.
+fn runs_along_line(s: &Session, line: &GeoRef, cmd: &str) -> Result<Option<bool>> {
+    let kept = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
+        FeatureKind::ConstructionPlane { plane } => plane.along_line(line),
+        _ => None,
+    });
+    if kept.is_some() {
+        return Ok(kept);
+    }
+    // The plane is evaluated in its component's frame, whichever frame this command's picks are in.
+    let into = if s.active_component == 0 { None } else { solidcraft_doc::mat_inverse(&s.active_component_frame()) };
+    solidcraft_doc::construct::runs_along_line(&*s.world_state()?, line, into.as_ref()).map_err(|e| bad(cmd, format!("`axis`: {e}")))
+}
+
 /// Plane at Angle from one sketch line, with no `base` (#17274): through the line, square at 0
 /// degrees to the line's sketch (`sketch_line_plane`), turned about the line by `angle`. Saved as
 /// a perpendicular plane through the line, turned about the line, so both follow it.
@@ -7817,7 +7844,8 @@ fn plane_angle_from_line(s: &mut Session, p: &Value, cmd: &str) -> Result<Value>
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let reference = solidcraft_doc::construct::sketch_line_plane(&*s.world_state()?, &line).map_err(found)?;
     let axis_origin = solidcraft_doc::point_expr(axis_origin);
-    let plane = solidcraft_doc::PlaneRef::from_one_line(reference, line, axis_origin, axis_dir, angle);
+    let along_line = runs_along_line(s, &line, cmd)?;
+    let plane = solidcraft_doc::PlaneRef::from_one_line(reference, line, axis_origin, axis_dir, angle).turning_along(along_line);
     add_feature(s, p, FeatureKind::ConstructionPlane { plane })
 }
 
@@ -7871,6 +7899,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires: Vec::new(),
             direction: None,
             drawn_polylines: false,
+            swept_through: false,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
         let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
@@ -7909,6 +7938,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires,
             direction,
             drawn_polylines: false,
+            swept_through: false,
         }
     } else {
         let plane = plane_param(s, p.get("plane"), cmd)?;
@@ -7923,6 +7953,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires: Vec::new(),
             direction: None,
             drawn_polylines: false,
+            swept_through: false,
         }
     };
     match picked {
@@ -8165,10 +8196,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if tool_plane && tool_sheet != SplitSheet::Extended {
             return Err(bad(cmd, "`tool_plane` splits with one face's plane, so it takes no `tool_sheet`"));
         }
-        if tool_sheet == SplitSheet::Body && !tbody.body.is_surface() {
-            return Err(bad(cmd, format!("`{tb}` is not a surface body, so it cannot split as a whole")));
-        }
-        // More surface bodies that cut with the tool's, each whole (#13303).
+        // More bodies that cut with the tool's, each whole (#13303).
         let tool_bodies = parse_split_tool_bodies(s, p, &body, Some(&tb), cmd)?;
         if tool_sheet != SplitSheet::Body && (!tool_bodies.is_empty() || !tool_body_features.is_empty()) {
             return Err(bad(cmd, "`tool_bodies` and `tool_body_features` need `tool_sheet` \"body\""));
@@ -8274,9 +8302,8 @@ fn parse_split_tool_bodies(s: &mut Session, p: &Value, body: &str, primary: Opti
     let world = if further { Some(s.world_state()?) } else { None };
     for name in names {
         let name = name.as_str().ok_or_else(|| bad(cmd, "`tool_bodies` must be a list of body names"))?;
-        let other = st.body(name).or_else(|| world.as_ref().and_then(|w| w.body(name))).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
-        if !other.body.is_surface() {
-            return Err(bad(cmd, format!("`{name}` is not a surface body, so it cannot split as a whole")));
+        if st.body(name).or_else(|| world.as_ref().and_then(|w| w.body(name))).is_none() {
+            return Err(bad(cmd, format!("no body `{name}`")));
         }
         if name == body {
             return Err(bad(cmd, format!("`{body}` cannot split itself")));
@@ -8295,7 +8322,7 @@ const MAX_SPLIT_CURVES: usize = 1000;
 /// The most other faces one Split Body by faces takes (`tool_faces`).
 const MAX_SPLIT_TOOL_FACES: usize = 1024;
 
-/// The most other surface bodies one Split Body takes (`tool_bodies`).
+/// The most other bodies one Split Body takes (`tool_bodies`).
 const MAX_SPLIT_TOOL_BODIES: usize = 256;
 
 /// The fits [`clearance_diameter`] knows (close, normal, loose, and their older names).
@@ -9861,7 +9888,7 @@ pub(crate) fn loft_connectors_form(v: &Value) -> std::result::Result<Vec<LoftCon
                 .enumerate()
                 .map(|(s, point)| loft_connector_point(point).map_err(|why| format!("`connectors[{c}][{s}]` {why}")))
                 .collect::<std::result::Result<Vec<_>, String>>()?;
-            Ok(LoftConnector { points })
+            Ok(LoftConnector { points, nearest: false })
         })
         .collect()
 }
@@ -9950,7 +9977,8 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// loft `command` (`solid.loft` or `surface.loft`) would make with `params`, worked out on a
 /// scratch copy of the session, so a dialog's preview and an existing feature's parameters both
 /// give it. With `edited`, the loft those parameters redefine, it is spaced as that one stays
-/// ([`super::edit::keep_loft_spacing`]). Nothing in `s` changes.
+/// ([`super::edit::keep_loft_spacing`]), and the connectors they leave as they were are taken as
+/// the edit takes them. Nothing in `s` changes.
 pub(crate) fn loft_handles(
     s: &Session,
     command: &str,
@@ -9966,6 +9994,7 @@ pub(crate) fn loft_handles(
     };
     if let Some(old) = edited.and_then(|name| s.doc.find_feature(name)) {
         super::edit::keep_loft_spacing(&old.kind, &mut kind);
+        super::edit::keep_connectors_nearest_for_the_same_points(&old.kind, &mut kind);
     }
     // A section given as a body face is a sketch the copy made: evaluate it.
     scratch.refresh();

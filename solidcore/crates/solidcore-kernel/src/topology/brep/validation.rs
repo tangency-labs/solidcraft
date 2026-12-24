@@ -7,6 +7,7 @@
 //! |------|----------|
 //! | [`validate_pointers`] | `SmBrep::ValidatePointers` |
 //! | [`soundness`], [`standing`], [`volume`] | (not upstream) the check at level 2, the manifold test and the volume |
+//! | [`slices`] | (not upstream) whether a solid passes through itself where planes cut it |
 //! | [`update_tolerances_after_boolean`] | (not upstream) a boolean result's tolerance update, wide vertices centred first |
 //! | `check_edge_geometry` | `SmEdge::ValidateGeometry(FALSE)` |
 //! | `check_edgeuse_geometry` | `sm_CheckEdgeuseGeometry` |
@@ -21,6 +22,7 @@
 
 mod assert_valid;
 pub mod crossing;
+pub mod slices;
 pub(crate) use assert_valid::standalone_curve_assert_valid;
 mod pointers;
 mod soundness;
@@ -37,11 +39,11 @@ pub use assert_valid::{
 pub use pointers::validate_geometry;
 pub(crate) use pointers::{curve_clears, GROWTH_PAST_RATIO};
 pub use pointers::{
-    edge_tube_reaches, edge_tube_reaches_trimmed, validate_pointers, vertex_ball_reaches,
-    PointerCheck,
+    edge_tube_reaches, edge_tube_reaches_trimmed, tolerance_too_wide, validate_pointers,
+    vertex_ball_reaches, PointerCheck,
 };
 pub(crate) use pointers::{validate_pointers_excluding, validate_pointers_traced};
-pub use soundness::lost_manifold;
+pub use soundness::{empty_parameters, lost_manifold};
 pub use soundness::{soundness, standing, volume_sign, Soundness, Standing};
 pub use wide_vertices::update_tolerances_after_boolean;
 
