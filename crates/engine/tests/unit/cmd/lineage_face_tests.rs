@@ -1657,7 +1657,12 @@ fn a_posts_side_saved_as_a_piece_of_its_rim_round_by_0_70_0_stays_the_side() {
 }
 
 /// The same post, made 22 mm high while it is still rebuilt beside the window: the copy is the side of
-/// the higher post, 2 pi x 10 x 2 mm² larger, and so it is in the step to undo, of the post as it was.
+/// the higher post, and in the step to undo it is the side of the post as it was.
+///
+/// The higher side runs from z = 2 to 20, 360 pi mm². The boss's foot takes a hole out of it: a ball of
+/// radius 4 rolls round there, its centre 14 mm from the post's axis and 9.8 mm from the boss's, at
+/// z = 10, and touches the post 10 asin(sqrt(9.8^2 - (z - 10)^2) / 14) mm along its round to each side of
+/// the boss. Summed over z = 2 to 19.8, the hole is 221.968 mm², and 909.005 mm² are left.
 #[test]
 fn a_posts_side_is_still_the_side_when_the_post_is_edited_before_its_rebuild_ends() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/post-side-named-after-its-rim-round-0.70.0.sc");
@@ -1669,7 +1674,7 @@ fn a_posts_side_is_still_the_side_when_the_post_is_edited_before_its_rebuild_end
     run(&mut s, "timeline.edit", json!({"feature": post, "set": {"height": 22}}));
     s.settle_recheck(true);
     no_errors(&s);
-    let higher = 549.938 + 40.0 * std::f64::consts::PI;
+    let higher = 909.005;
     assert!((copy_area(&s) - higher).abs() < 5e-3, "{} mm², not {higher}", copy_area(&s));
     while !s.undo.is_empty() {
         run(&mut s, "edit.undo", json!({}));
