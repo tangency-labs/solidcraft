@@ -109,7 +109,7 @@ const SAVED_GAP: f64 = 0.01;
 /// [`freeze`], for a body kept as an earlier version saved it. One with a gap that version let
 /// through (#39228) is refused as a record, and its STEP text can come back without the face at the
 /// gap: it is frozen as its own record with the gap stated as the edge's tolerance, where that
-/// comes back as it was saved. Only a closed body is, and only opening a saved design asks for it.
+/// comes back as it was saved and passes the check. Only a closed body is, and only opening a saved design asks for it.
 pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
     let frozen = freeze(s, body);
     let back = match &frozen {
@@ -127,7 +127,12 @@ pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
         let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
         let records = solidcraft_kernel::records_stating_their_gaps(&records.0, SAVED_GAP)?;
         let read = solidcraft_kernel::records_import(&records).ok()?;
-        matches!(read.bodies.as_slice(), [read] if comes_back(body, &read.body)).then_some(records)
+        // As [`try_freeze_native`] wants it: nothing to warn of, and a check that ran and passed.
+        let sound = |read: &solidcraft_kernel::Body| {
+            read.smlib_refusal().is_none() && matches!(solidcraft_kernel::failing_check(read).and_then(solidcraft_kernel::Checked::gate), Ok(None))
+        };
+        let kept = read.warnings.is_empty() && matches!(read.bodies.as_slice(), [read] if sound(&read.body) && comes_back(body, &read.body));
+        kept.then_some(records)
     };
     let Some(records) = stated() else { return frozen };
     Ok(Frozen {
