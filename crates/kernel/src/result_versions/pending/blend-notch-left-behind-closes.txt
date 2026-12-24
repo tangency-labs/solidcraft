@@ -1,0 +1,1 @@
+blend: a round or chamfer in an inside corner that runs past a cone's notched top can rest on that top moved up past the notch (#29693)
