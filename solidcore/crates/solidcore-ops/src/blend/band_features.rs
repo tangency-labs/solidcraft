@@ -228,8 +228,8 @@ pub(super) fn round_over(
 
 /// Whether `joined`, the union of `parts`, has more volume than each of them, as it must where each
 /// holds some material that the other lacks: the round its fill, the body before it the piece
-/// given back. On a part 400 long the join lost a strip of a curvature-continuous round, 1900 of
-/// its 20 million mm³, with every probe of the pin still inside (solidcraft#38335). `false` too
+/// given back: a join that came back without either is no union, though every probe of the pin
+/// may still read inside. `false` too
 /// where a volume cannot be measured. A loss smaller than the piece given back is not seen.
 ///
 /// # Errors

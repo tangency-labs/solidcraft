@@ -219,9 +219,9 @@ fn rounds_keep_the_piece_of_a_short_pin_that_stands_out() {
     }
 }
 
-/// #38335: the same on a part 400 long, whose curvature-continuous rounds lost up to 4200 mm³ of
-/// themselves, with no message, where a join came back without a strip of them. The round is refused,
-/// or the part is the one made with the round first and the pin joined after.
+/// #38335: the same on a part 400 long, whose curvature-continuous rounds came back up to 4200 mm³
+/// too small, with no message: the space between the pin's top and the round was left open. The
+/// round is refused, or the part is the one made with the round first and the pin joined after.
 #[test]
 fn a_wide_round_that_gets_a_pins_piece_back_loses_nothing_of_itself() {
     let part = |s: &mut Session| {
