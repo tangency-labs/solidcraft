@@ -2966,6 +2966,13 @@ mod tests {
         }
         // the surfaces meet there: the two curves cross
         assert!(!curves_pass_beside(&parallel_point(1.0, -4.0, 0.0), 1e-9));
+        // or are as near as numbers of that size can put them, though that parts the curves
+        // by 1e-4: a curvature radius of 1e4 and a gap of 1e-12
+        assert!(!curves_pass_beside(
+            &parallel_point(1e-4, -1e-4, 1e-12),
+            1e-5
+        ));
+        assert!(curves_pass_beside(&parallel_point(1e-4, -1e-4, 1e-9), 1e-5));
         // one side of the other everywhere, and running along one line
         assert!(!curves_pass_beside(&parallel_point(1.0, 4.0, 1e-3), 1e-9));
         assert!(!curves_pass_beside(&parallel_point(1.0, -0.05, 1e-3), 1e-9));

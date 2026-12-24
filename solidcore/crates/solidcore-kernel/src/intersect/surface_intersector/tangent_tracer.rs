@@ -176,6 +176,11 @@ pub(crate) struct TcPt {
 /// the tangent curve pass takes two directions for one line.
 const ONE_CURVE_RATIO: f64 = 0.071_796_769_724_490_8;
 
+/// The gap [`branches_pass_beside`] takes for rounding, in units of the rounding of the
+/// coordinates and the radius of curvature there: a surface's numbers go through a few
+/// transforms and an evaluation of some tens of operations.
+const ROUNDING_ULPS: f64 = 64.0;
+
 /// Not the fork's (#38848): whether the surfaces, evaluated at a point of each where their
 /// normals are parallel, only come near each other there, and meet in two curves that pass the
 /// place on either side, each farther from it than `tol`.
@@ -188,7 +193,8 @@ const ONE_CURVE_RATIO: f64 = 0.071_796_769_724_490_8;
 /// other curve, and which traces do depends on where they start.
 ///
 /// `false` where the two directions lie within 30 degrees of one line: the surfaces then run
-/// along each other, as a round does along its rail, and the point is one of that curve.
+/// along each other, as a round does along its rail, and the point is one of that curve. `false`
+/// too where the gap is no more than rounding ([`ROUNDING_ULPS`]).
 pub(super) fn branches_pass_beside(e: &[TcSrfEval; 2], tol: f64) -> bool {
     let [first, second] = e;
     let normal = first.n;
@@ -222,7 +228,11 @@ pub(super) fn branches_pass_beside(e: &[TcSrfEval; 2], tol: f64) -> bool {
     }
     let gap = (first.p - second.p).dot(normal);
     let across = if gap > 0.0 { -low } else { high };
-    2.0 * gap.abs() > across * tol * tol
+    // Surfaces made to touch are apart by the rounding of the numbers they are made of, a few
+    // ulps of their coordinates and radii: 1e-12 at a radius of 10,000, which alone would part
+    // the curves by 1e-4.
+    let rounding = ROUNDING_ULPS * f64::EPSILON * (len(first.p) + 1.0 / across);
+    gap.abs() > rounding && 2.0 * gap.abs() > across * tol * tol
 }
 
 /// The constraints of [`TangentTracer::solve`] besides the contact rows
