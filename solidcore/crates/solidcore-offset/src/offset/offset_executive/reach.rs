@@ -2408,8 +2408,7 @@ fn ring_clear_of(k: &Kernel, ring: &Implicit, others: &[Exact], tolerance: f64) 
     };
     let reach = round_up(round_up(minor + slack) + tolerance);
     let side = round_up(major);
-    let down = crate::blend::fillet_section::interval::round_down;
-    let span = |c: f64| Ivl::new(down(c - side), round_up(c + side));
+    let span = |c: f64| Ivl::new(round_down(c - side), round_up(c + side));
     let still = V3 {
         x: Ivl::from(0.0),
         y: Ivl::from(0.0),
