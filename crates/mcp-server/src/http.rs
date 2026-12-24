@@ -16,7 +16,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -626,6 +626,7 @@ fn serve_listener(
         // With no thread to accept on there is nothing to serve: an error, not a panic (#26214).
         let accept = start_thread(&shared, "mcp http accept", scope, move || accept_loop(listener, scope, &accept_shared, accept_tx))?;
 
+        // Admitted tool calls drain on this thread before reporting a listener error.
         dispatch(&shared, work_rx);
         accept.join().map_err(|_| io::Error::other("MCP HTTP accept thread ended unexpectedly"))?
     })
@@ -648,6 +649,27 @@ fn start_thread<'scope, T: Send + 'scope>(
     std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work)
 }
 
+/// A stalled stderr reader must never delay listener recovery. One bounded, best-effort
+/// process-wide diagnostic queue also avoids creating a thread for every error or listener.
+fn report_accept_retry(error: &io::Error) {
+    static DIAGNOSTICS: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
+    if let Some(sender) = DIAGNOSTICS.get_or_init(|| {
+        let (sender, messages) = mpsc::sync_channel::<String>(1);
+        std::thread::Builder::new()
+            .name("mcp http diagnostic".into())
+            .spawn(move || {
+                for message in messages {
+                    let _ = writeln!(io::stderr().lock(), "{message}");
+                }
+            })
+            .map(drop)
+            .ok()?;
+        Some(sender)
+    }) {
+        let _ = sender.try_send(format!("MCP HTTP accept failed; retrying: {error}"));
+    }
+}
+
 /// A full descriptor table can make a healthy listener temporarily refuse connections.
 /// Retry with a delay, and reset the error count when the listener becomes responsive again.
 fn accept_with_retry(
@@ -666,7 +688,7 @@ fn accept_with_retry(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 if errors == 0 {
-                    let _ = writeln!(io::stderr().lock(), "MCP HTTP accept failed; retrying: {e}");
+                    report_accept_retry(&e);
                 }
                 errors += 1;
                 if errors == MAX_ACCEPT_ERRORS {
@@ -773,7 +795,7 @@ fn accept_loop<'scope>(
             }
         }
     };
-    shared.shutdown.store(true, Ordering::SeqCst);
+    // The shutdown flag belongs to the caller and may also serve healthy listeners.
     drop(listener);
     shared.active_streams.close_all();
     drop(work_tx);
@@ -2157,6 +2179,14 @@ mod tests {
         let mut config = HttpConfig::new(token);
         config.accept_error_delay = Duration::ZERO;
         let errors = Arc::clone(&config.accept_errors);
+        let shutdown = Arc::clone(&config.shutdown);
+        let peer_config = HttpConfig::new(token).with_shutdown(Arc::clone(&shutdown));
+        let (peer_addr, peer_stop, peer_handle) = start_test_server_with_config(peer_config);
+        let peer_init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let peer_response = post_json(peer_addr, Some(token), None, &peer_init);
+        let peer_sid = peer_response.header("mcp-session-id").unwrap().to_string();
+        let add = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "add", "arguments": {"item": "unsaved"}}});
+        assert_eq!(post_json(peer_addr, Some(token), Some(&peer_sid), &add).status, 200);
         let (addr, _, handle) = start_test_server_with_config(config);
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -2176,6 +2206,15 @@ mod tests {
         assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
         let error = handle.join().unwrap().unwrap_err();
         assert!(error.to_string().contains("injected accept failure"));
+        // A fault on this listener is not a caller request to stop its healthy peer.
+        assert!(!shutdown.load(Ordering::SeqCst));
+        let count = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "count", "arguments": {}}});
+        let peer_response = post_json(peer_addr, Some(token), Some(&peer_sid), &count);
+        assert_eq!(peer_response.status, 200);
+        let state: Value = serde_json::from_str(peer_response.json()["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(state["items"], json!(["unsaved"]));
+        peer_stop.stop();
+        peer_handle.join().unwrap().unwrap();
     }
 
     #[test]
