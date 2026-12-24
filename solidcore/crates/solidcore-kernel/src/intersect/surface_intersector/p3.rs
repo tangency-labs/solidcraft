@@ -59,7 +59,7 @@
 //!   becomes a start point.
 //! - **The nearest start point ends a trace** (not upstream, solidcraft#38419). `TestPoint`
 //!   ends a span on the first listed start point that its span test takes; here on the
-//!   nearest, in list order where they are equally near (`next_start_on_span`).
+//!   nearest of those side by side with it (`next_start_on_span`).
 //! - **Touching points on a start point** (not upstream). `FindBoundaryStartPoints`
 //!   drops a touching point on a start point for good; here it is kept aside, and
 //!   `DoIntersection` adds it at the end when no curve found covers it
@@ -4357,16 +4357,21 @@ fn periodic_uvs_near(
 /// The start point of `starts`, in the order they are to be tried, that the span from `prev`
 /// to `next` has come to; `None` where it has come to none, or `prev` is the trace's own start.
 ///
-/// Not upstream (solidcraft#38419): the nearest one the span test takes, where a later one is
-/// nearer only by more than the tolerance (the two points on a seam are equally near, and stay in
-/// list order). That test takes any point whose foot is inside the span up to half the chord off
-/// it. Two branches that end side by side on a boundary (a plane a hair inside a bore's wall, and
-/// the round of the bore's rim) both matched, and the first in the list ended the trace on the
-/// other branch, up to 0.006 mm away.
+/// Not upstream (solidcraft#38419): the first one the span test takes, or one beside it that is
+/// nearer the span. That test takes any point whose foot is inside the span up to half the chord
+/// off it. Two branches that end side by side on a boundary (a plane a hair inside a bore's wall,
+/// and the round of the bore's rim) both matched, and the first in the list ended the trace on
+/// the other branch, up to 0.006 mm away.
+///
+/// A later start displaces the one found only where all of these hold:
+/// - it is nearer by more than the tolerance: the two points on a seam are equally near;
+/// - their feet are no further apart than the one found is off the span: it is then beside the
+///   span rather than another stop along it, which would be left to be traced again;
+/// - both are crossings, or neither is: crossings are listed to be tried first.
 ///
 /// # Errors
 ///
-/// Those of [`super::p1::distance_on_tsect_curve`] until a start is found, and after that only a
+/// Those of [`super::p1::foot_on_tsect_curve`] until a start is found, and after that only a
 /// cancellation or spent fuel; an unknown point id, or starts and no `prev`, is
 /// [`SolidError::InvalidInput`].
 fn next_start_on_span(
@@ -4384,7 +4389,7 @@ fn next_start_on_span(
     let prev_tsp = si.point(prev)?;
     let next_tsp = si.point(next)?;
     let tol = si.this_approx_tol_3d;
-    let mut nearest: Option<(f64, TsectId)> = None;
+    let mut found: Option<(TsectId, bool, Point3, f64)> = None;
     for &start in starts {
         let start_tsp = si.point(start)?;
 
@@ -4400,26 +4405,31 @@ fn next_start_on_span(
         }
 
         // if StartTsp is on xsect curve segment
-        let off = match super::p1::distance_on_tsect_curve(k, start_tsp, prev_tsp, next_tsp, tol) {
-            Ok(off) => off,
+        let on_span = match super::p1::foot_on_tsect_curve(k, start_tsp, prev_tsp, next_tsp, tol) {
+            Ok(on_span) => on_span,
             Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
                 return Err(e)
             }
             // a start is found: one that cannot be tested does not stop the trace
-            Err(_) if nearest.is_some() => None,
+            Err(_) if found.is_some() => None,
             Err(e) => return Err(e),
         };
-        if let Some(off) = off {
-            if nearest.is_none_or(|(least, _)| off < least - tol) {
-                nearest = Some((off, start));
+        if let Some((foot, off)) = on_span {
+            let crossing = start_tsp.point_type == IntersectionPointType::Crossing;
+            if found.is_none_or(|(_, found_crossing, found_foot, found_off)| {
+                crossing == found_crossing
+                    && off < found_off - tol
+                    && foot.distance(found_foot) <= found_off
+            }) {
+                found = Some((start, crossing, foot, off));
             }
         }
         // none can be nearer by more than the tolerance
-        if nearest.is_some_and(|(least, _)| least <= tol) {
+        if found.is_some_and(|(.., off)| off <= tol) {
             break;
         }
     }
-    Ok(nearest.map(|(_, start)| start))
+    Ok(found.map(|(start, ..)| start))
 }
 
 /// [`SurfaceIntersector::test_point`] on the intersector of `v`, the snapping
@@ -5464,6 +5474,49 @@ mod tests {
         assert!((n.crv_pos().x - 0.5).abs() < 1e-12);
         // the end point learns its parameter
         assert!(si.point(end).expect("end").curve_parameter >= 0.0);
+    }
+
+    /// #38419: of the start points a span has come to, in the order they are tried, a later one is
+    /// taken only where it is beside the first, nearer by more than the tolerance, and as much a
+    /// crossing. The span runs from x = 0.2 to 0.6; each start is given by its place along it, how
+    /// many tolerances it lies off it, and whether it is a crossing.
+    #[test]
+    fn a_span_ends_on_the_nearest_of_the_start_points_side_by_side() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        for (what, starts, taken) in [
+            ("one, off the span", [(0.4, 100.0, true); 2], 0),
+            ("beside", [(0.4, 100.0, true), (0.4, 0.0, true)], 1),
+            ("further on", [(0.3, 1.5, true), (0.5, 0.0, true)], 0),
+            ("before it", [(0.5, 1.5, true), (0.3, 0.0, true)], 0),
+            ("equally near", [(0.4, 5.0, true), (0.4, -4.5, true)], 0),
+            (
+                "a tangent point",
+                [(0.4, 100.0, true), (0.4, 0.0, false)],
+                0,
+            ),
+            (
+                "tangent points",
+                [(0.4, 100.0, false), (0.4, 0.0, false)],
+                1,
+            ),
+        ] {
+            let mut si = intersector(k, &a, &b);
+            let tol = 1e-5;
+            si.this_approx_tol_3d = tol;
+            let prev = si.alloc_point(crossing(&si, 0.2, 0.0));
+            let next = si.alloc_point(crossing(&si, 0.6, 0.4));
+            let ids = starts.map(|(x, off, is_crossing)| {
+                let mut p = crossing(&si, x, -1.0);
+                p.curve_pv[0] += Vec3::new(0.0, off * tol, 0.0);
+                if !is_crossing {
+                    p.point_type = IntersectionPointType::TangentCurve;
+                }
+                si.alloc_point(p)
+            });
+            let found = next_start_on_span(&si, k, Some(prev), next, &ids).expect(what);
+            assert_eq!(found, Some(ids[taken]), "{what}");
+        }
     }
 
     #[test]

@@ -2513,22 +2513,22 @@ pub fn is_point_on_tsect_curve(
     next: &TsectPnt,
     approx_tol_3d: f64,
 ) -> Result<bool> {
-    Ok(distance_on_tsect_curve(k, point_to_test, prev, next, approx_tol_3d)?.is_some())
+    Ok(foot_on_tsect_curve(k, point_to_test, prev, next, approx_tol_3d)?.is_some())
 }
 
-/// How far `point_to_test` is from the traced curve span from `prev` to `next`, where
-/// [`is_point_on_tsect_curve`] holds; `None` where it does not.
+/// The foot of `point_to_test` on the traced curve span from `prev` to `next` and its distance
+/// from it, where [`is_point_on_tsect_curve`] holds; `None` where it does not.
 ///
 /// # Errors
 ///
 /// As [`is_point_on_tsect_curve`].
-pub(super) fn distance_on_tsect_curve(
+pub(super) fn foot_on_tsect_curve(
     k: &Kernel,
     point_to_test: &TsectPnt,
     prev: &TsectPnt,
     next: &TsectPnt,
     approx_tol_3d: f64,
-) -> Result<Option<f64>> {
+) -> Result<Option<(Point3, f64)>> {
     let mut tol = approx_tol_3d;
 
     // get max surfNorm/surfNorm angle at XSectCurve Segment endPoints
@@ -2637,14 +2637,14 @@ pub(super) fn distance_on_tsect_curve(
             let pv = herm_3d.evaluate(t, 1, true)?;
             let tangent = pv.get(1).copied().unwrap_or(Vec3::ZERO);
             if point_to_test.crv_deriv().dot(tangent) < 0.0 {
-                return Ok(Some(dist));
+                return Ok(Some((herm_3d.evaluate_point(t), dist)));
             }
         }
 
         // Check value on interior.  (Pass negative tol: just excludes end points.)
         if hermite_domain.contains_value(t, -EFF_ZERO) {
             let cbi_dist_limit = length / 2.0;
-            return Ok((dist <= cbi_dist_limit).then_some(dist));
+            return Ok((dist <= cbi_dist_limit).then(|| (herm_3d.evaluate_point(t), dist)));
         }
     }
 
