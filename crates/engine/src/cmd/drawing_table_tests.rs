@@ -1,0 +1,1091 @@
+use cad_values::Vec2;
+use solidcraft_derive::json;
+
+use super::*;
+use crate::schema::tests::conforms;
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    let reply = s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let schema = output_schema_for::<TableResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply) || id == DELETE, "{id}: {reply}");
+    reply
+}
+
+/// `id` refuses `p`, leaving the drawing and the undo steps as they were: why.
+fn refused(s: &mut Session, id: &str, p: Value) -> String {
+    let (record, steps) = (s.drawing("test").ok().cloned(), s.undo.len());
+    let message = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{id} accepted {p}"));
+    assert_eq!((s.drawing("test").ok().cloned(), s.undo.len()), (record, steps), "{id} {p}");
+    message
+}
+
+/// A plate and a bolt placed twice in the design, its Bolt inside a component, and a drawing, open.
+fn assembly() -> Session {
+    let mut s = Session::default();
+    for (name, part) in [("Plate", "P-100"), ("Bolt", "B-200")] {
+        s.execute("component.create", &json!({"name": name})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": name})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.metadata.set", &json!({"component": name, "part_number": part})).unwrap();
+    }
+    s.execute("occurrence.copy", &json!({"component": "Bolt", "translate": [0, 50, 0]})).unwrap();
+    s.execute("drawing.create", &json!({})).unwrap();
+    s
+}
+
+fn sheet_of(s: &Session) -> String {
+    ids::encode(s.drawing("test").unwrap().sheets[0].id)
+}
+
+fn id_of(reply: &Value) -> u64 {
+    ids::decode(reply["table"].as_str().unwrap()).unwrap()
+}
+
+fn inspected(s: &mut Session, id: u64) -> Value {
+    let reply = s.execute(INSPECT, &json!({"table": ids::encode(id)})).unwrap();
+    let schema = output_schema_for::<InspectResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    reply
+}
+
+/// The open drawing's first sheet drawn: what it says of table `id`, and the box round its lines.
+fn on_sheet(s: &Session, id: u64) -> (crate::drawing_scene::TableState, Option<Aabb2>) {
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
+    let state = built.tables.iter().find(|t| t.table == id).cloned().unwrap();
+    (state, built.objects.iter().find(|o| o.object == id).map(|o| o.bounds_mm))
+}
+
+/// Where the open drawing's first sheet anchors its tables.
+fn space(s: &Session) -> Aabb2 {
+    crate::drawing_table_paper::drawing_space(&s.drawing("test").unwrap().sheets[0])
+}
+
+fn near(a: Vec2, b: Vec2) -> bool {
+    (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9
+}
+
+/// Table `id` of `s`'s drawing with `change` made to its record, put in as a design file could hold it.
+fn put_table(s: &mut Session, id: u64, change: impl FnOnce(&mut SheetTable)) {
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let at = d.tables.index_of(id).unwrap();
+    change(Arc::make_mut(d.tables.get_mut(at).unwrap()));
+    s.doc_mut().put_drawing(Arc::new(d));
+}
+
+/// The new parts list starts as the plan says: top right, headings on top, QTY, rows of 7 mm, listing
+/// the design. A revision table starts at the bottom left. Each is one undo step, and reads back.
+#[test]
+fn a_new_table_has_its_defaults_and_saves() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let steps = s.undo.len();
+    let list = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(s.undo.len(), steps + 1);
+    let record = &list["record"];
+    assert_eq!(record["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}), "{record}");
+    assert_eq!((&record["table"]["heading"], &record["table"]["row_height_mm"]), (&json!("top"), &json!(7.0)));
+    assert_eq!(record["table"]["columns"][1]["heading"], json!("QTY"));
+    let names: Vec<_> = record["table"]["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["item", "quantity", "name", "description", "material", "mass", "ballooned"], "a new list has no finish column");
+    assert_eq!((&record["table"]["columns"][6]["name"], &record["table"]["columns"][6]["printed"]), (&json!("ballooned"), &json!(false)));
+    // Never on paper: the sheet draws the list, but never this column.
+    let svg = s.execute("drawing.export", &json!({"sheet": sheet, "format": "svg"})).unwrap();
+    assert!(!svg["svg"].as_str().unwrap().to_lowercase().contains("ballooned"), "{svg}");
+    assert_eq!(record["kind"]["parts_list"]["of"]["component"], json!(0));
+    assert_eq!(record["kind"]["parts_list"]["mass"], json!({"unit": "kg", "decimals": 2}));
+    let revisions = run(&mut s, ADD, json!({"sheet": "Sheet 1", "kind": "revision"}));
+    assert_eq!(revisions["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{revisions}");
+    assert_eq!(revisions["record"]["kind"], json!("revision"));
+    assert_eq!(revisions.get("warnings"), None);
+
+    let d = s.drawing("test").unwrap().clone();
+    assert_eq!(d.tables.len(), 2);
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), *d);
+    let listed = s.execute("drawing.inspect", &json!({})).unwrap();
+    assert_eq!(listed["sheets"][0]["tables"].as_array().map(Vec::len), Some(2), "{listed}");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(*s.drawing("test").unwrap().clone(), *d);
+}
+
+/// A parts list draws at the top right of the drawing space, its heading and two rows 7 mm each by
+/// the defaults; a revision table with no rows yet at the bottom left. Each is its own kind of object
+/// in the scene, and the scene and an export both say each one is drawn.
+#[test]
+fn a_table_draws_where_its_record_says() {
+    use solidcraft_geom::paper::ObjectKind;
+
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let revisions = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
+    let drawing = space(&s);
+
+    let (state, bounds) = on_sheet(&s, list);
+    assert_eq!((state.drawn, state.failed, &state.why), (true, false, &None), "{state:?}");
+    let bounds = bounds.unwrap();
+    assert!(near(bounds.max, drawing.max), "{bounds:?} {drawing:?}");
+    assert!((bounds.size().y - 3.0 * 7.0).abs() < 1e-9 && bounds.size().x > 0.0, "a heading and two rows: {bounds:?}");
+    let (state, bounds) = on_sheet(&s, revisions);
+    assert!(state.drawn, "{state:?}");
+    assert!(near(bounds.unwrap().min, drawing.min), "{bounds:?} {drawing:?}");
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+    // A sheet's tables paint in id order, and ids don't follow the order the tables were added.
+    let kinds: Vec<_> = built.objects.iter().filter(|o| o.object == list || o.object == revisions).map(|o| (o.object, o.kind)).collect();
+    let mut by_id = vec![(list, ObjectKind::PartsList), (revisions, ObjectKind::RevisionTable)];
+    by_id.sort_by_key(|(id, _)| *id);
+    assert_eq!(kinds, by_id);
+
+    let schema = output_schema_for::<crate::schema::drawing_scene::SheetSceneResult>();
+    let scene = s.execute("drawing.scene", &json!({"sheet": sheet})).unwrap();
+    assert!(conforms(schema.as_value(), schema.as_value(), &scene), "{scene}");
+    let words = |reply: &Value| reply["tables"].as_array().unwrap().iter().map(|t| (t["status"].clone(), t["drawn"].clone())).collect::<Vec<_>>();
+    assert_eq!(words(&scene), vec![(json!("ok"), json!(true)); 2], "{scene}");
+    let exported = s.execute("drawing.export", &json!({"sheet": sheet, "format": "svg"})).unwrap();
+    assert_eq!(words(&exported), words(&scene), "{exported}");
+    assert_eq!(exported["svg"], s.execute("drawing.export", &json!({"sheet": sheet, "format": "svg"})).unwrap()["svg"], "the same bytes");
+}
+
+/// A design of one part, with no component placed, lists that part (#19883): a row for it, item 1,
+/// one of it, its heading and that row drawn.
+#[test]
+fn a_design_of_one_part_lists_the_part() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    s.execute("drawing.create", &json!({})).unwrap();
+    let sheet = sheet_of(&s);
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let reply = inspected(&mut s, list);
+    assert_eq!((reply["status"].as_str(), reply["listed"].as_u64()), (Some("ok"), Some(1)), "{reply}");
+    let rows = reply["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{reply}");
+    let bounds = on_sheet(&s, list).1.unwrap();
+    assert!((bounds.size().y - 2.0 * 7.0).abs() < 1e-9, "a heading and one row: {bounds:?}");
+}
+
+/// A new parts list has no FINISH column, so its width and columns are what they were; a column named
+/// `finish` added through the table's columns shows each part's finish property, or its free `finish`
+/// property when it has none, and nothing for a part with neither.
+#[test]
+fn a_parts_list_starts_without_a_finish_column_and_prints_the_finish_once_added() {
+    let mut s = assembly();
+    // The model changes only with the drawing closed.
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    s.execute("drawing.close", &json!({})).unwrap();
+    s.execute("component.metadata.set", &json!({"component": "Plate", "finish": "Powder coat, RAL 9005, matt"})).unwrap();
+    s.execute("component.metadata.set", &json!({"component": "Bolt", "properties": {"finish": "Zinc plate"}})).unwrap();
+    s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+    let sheet = sheet_of(&s);
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let words = |s: &Session| {
+        let d = s.drawing("test").unwrap().clone();
+        let table = d.tables.by_id(list).unwrap();
+        let lettering = PaperFonts::new(&d.font, &d.language, true);
+        let placed = place(s, &d, table, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+        std::iter::once(&placed.layout.heading)
+            .chain(&placed.layout.rows)
+            .flat_map(|row| &row.cells)
+            .flat_map(|cell| &cell.lines)
+            .map(|line| line.text.clone())
+            .collect::<Vec<String>>()
+    };
+    let before = words(&s);
+    assert!(!before.iter().any(|w| w == "FINISH" || w == "Zinc plate" || w == "Powder coat, RAL 9005, matt"), "{before:?}");
+    assert!(!s.drawing("test").unwrap().tables.by_id(list).unwrap().table.columns.iter().any(|c| c.name == "finish"));
+    // The existing add-column workflow: the material's column, named for the finish.
+    let columns = s.drawing("test").unwrap().tables.by_id(list).unwrap().table.columns.clone();
+    let material = columns.iter().position(|c| c.name == "material").unwrap();
+    let mut finish: Value = serde_json::to_value(&columns[material]).unwrap();
+    finish["name"] = json!("finish");
+    finish["heading"] = json!("FINISH");
+    finish["content"] = serde_json::from_str(&finish["content"].to_string().replace("material", "finish")).unwrap();
+    let mut all = serde_json::to_value(&columns).unwrap();
+    all.as_array_mut().unwrap().insert(material + 1, finish);
+    run(&mut s, EDIT, json!({"table": ids::encode(list), "set": {"columns": all}}));
+    let after = words(&s);
+    for word in ["FINISH", "Powder coat, RAL 9005, matt", "Zinc plate"] {
+        assert!(after.iter().any(|w| w == word), "{word} in {after:?}");
+    }
+}
+
+/// An offset moves an anchored table; a heading at the bottom keeps the same corner of the outline;
+/// a free place names the outline's top left. A change of paper takes an anchored table along and
+/// leaves a free one where it was.
+#[test]
+fn a_tables_place_follows_its_record_and_the_paper() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let free = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"place": {"at": [30, 200]}}})));
+    let at = on_sheet(&s, table).1.unwrap();
+    let was_free = on_sheet(&s, free).1.unwrap();
+    assert!(near(Vec2::new(was_free.min.x, was_free.max.y), Vec2::new(30.0, 200.0)), "{was_free:?}");
+
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"place": {"anchor": {"corner": "top_right", "offset_mm": [-5, -7]}}}}));
+    let moved = on_sheet(&s, table).1.unwrap();
+    assert!(near(moved.max, at.max + Vec2::new(-5.0, -7.0)), "{moved:?} {at:?}");
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"heading": "bottom"}}));
+    let bottom = on_sheet(&s, table).1.unwrap();
+    assert!(near(bottom.max, moved.max) && near(bottom.min, moved.min), "the same outline: {bottom:?} {moved:?}");
+
+    // An assembly's drawing starts on A2: the paper grows to A1, set as a user sets it.
+    let a2 = space(&s);
+    s.execute("drawing.sheet.set", &json!({"sheet": sheet, "size": {"standard": "a1"}})).unwrap();
+    let grown = space(&s).max - a2.max;
+    assert!(grown.x > 0.0, "{grown:?}");
+    assert!(near(on_sheet(&s, table).1.unwrap().max, bottom.max + grown), "it follows the paper");
+    assert_eq!(on_sheet(&s, free).1, Some(was_free), "a free one stays");
+}
+
+/// Tables are anchored inside a sheet's drawing border, and on its paper when it has none.
+#[test]
+fn a_tables_space_is_inside_the_drawing_border() {
+    let s = assembly();
+    let mut sheet = (*s.drawing("test").unwrap().sheets[0]).clone();
+    let paper = sheet.sheet.size_mm().unwrap();
+    let border = sheet.border.as_ref().unwrap().layout(&sheet.sheet).unwrap().drawing_border;
+    let space = crate::drawing_table_paper::drawing_space(&sheet);
+    assert_eq!((space.min, space.max), (border.min, border.max));
+    assert!(space.min.x > 0.0 && space.max.x < paper.x, "{space:?}");
+    sheet.border = None;
+    let bare = crate::drawing_table_paper::drawing_space(&sheet);
+    assert_eq!((bare.min, bare.max), (Vec2::ZERO, paper));
+}
+
+/// A list of a component the design no longer has can't be read: it says why and draws nothing, the
+/// sheet's other table still draws, and inspect says the same.
+#[test]
+fn a_table_that_cant_be_read_says_why_and_the_sheet_still_draws() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let good = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let bad = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    put_table(&mut s, bad, |table| {
+        if let Kind::PartsList(list) = &mut table.kind {
+            list.of.component = 999_999;
+        }
+    });
+    let (state, bounds) = on_sheet(&s, bad);
+    assert_eq!((state.drawn, state.failed, bounds), (false, true, None), "{state:?}");
+    assert!(state.why.as_deref().is_some_and(|why| why.contains("999999")), "{state:?}");
+    assert!(on_sheet(&s, good).0.drawn);
+    let reply = inspected(&mut s, bad);
+    assert_eq!((reply["status"].as_str(), reply.get("outline_mm")), (Some("failed"), None), "{reply}");
+    assert_eq!(reply["why"].as_str(), state.why.as_deref());
+    let scene = s.execute("drawing.scene", &json!({"sheet": sheet})).unwrap();
+    let said = scene["tables"].as_array().unwrap().iter().find(|t| t["table"] == json!(ids::encode(bad))).cloned().unwrap();
+    assert_eq!((said["status"].as_str(), said["drawn"].as_bool()), (Some("failed"), Some(false)), "{said}");
+}
+
+/// A parts list a file made that lists another design's file says why it can't be read and draws
+/// nothing: it is never filled with the parts of the design the drawing is in (`Session::drawn`).
+#[test]
+fn a_list_of_a_linked_design_is_never_filled_from_this_one() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let linked = d.sources.iter().map(|source| source.id).max().unwrap() + 1;
+    d.sources.push(solidcraft_doc::drawing::Source { id: linked, path: Some("plate.solidcraft".into()) });
+    s.doc_mut().put_drawing(Arc::new(d));
+    put_table(&mut s, table, |table| {
+        if let Kind::PartsList(list) = &mut table.kind {
+            list.of.source = linked;
+        }
+    });
+    s.drawing("test").unwrap().validate().unwrap();
+    let (state, bounds) = on_sheet(&s, table);
+    assert_eq!((state.drawn, state.failed, bounds), (false, true, None), "{state:?}");
+    assert!(state.why.as_deref().is_some_and(|why| why.contains("linked design")), "{state:?}");
+    let reply = inspected(&mut s, table);
+    assert_eq!((reply["status"].as_str(), reply["listed"].as_u64()), (Some("failed"), Some(0)), "{reply}");
+}
+
+/// Inspect gives what a placed table shows: its outline (the scene's box round it), each row with its
+/// key and rectangle, a cell an override changed with the value it replaced, named by its column even
+/// past a column that isn't printed, a filter that leaves nothing, and a word wider than its column.
+/// It changes nothing.
+#[test]
+fn inspect_says_where_a_table_is_and_what_it_shows() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let steps = s.undo.len();
+    let reply = inspected(&mut s, table);
+    assert_eq!((reply["status"].as_str(), reply["listed"].as_u64()), (Some("ok"), Some(2)), "{reply}");
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+    let bounds = on_sheet(&s, table).1.unwrap();
+    let outline: Vec<f64> = reply["outline_mm"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    assert_eq!(outline, [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y]);
+    let rows = reply["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let top = |row: &Value| row["rect_mm"][3].as_f64().unwrap();
+    assert!((top(&rows[0]) - (outline[3] - 7.0)).abs() < 1e-9 && (top(&rows[1]) - (outline[3] - 14.0)).abs() < 1e-9, "{reply}");
+
+    // DESCRIPTION, before MATERIAL, off the paper: the override still names MATERIAL.
+    let mut columns = s.drawing("test").unwrap().tables.by_id(table).unwrap().table.columns.clone();
+    columns.iter_mut().filter(|c| c.name == "description").for_each(|c| c.printed = false);
+    let key = rows[0]["key"].as_str().unwrap().to_string();
+    let overrides = json!([{"row": key, "column": "material", "text": "By hand"}]);
+    let set = json!({"columns": serde_json::to_value(&columns).unwrap(), "overrides": overrides});
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": set}));
+    let reply = inspected(&mut s, table);
+    let changed = &reply["overrides"][0];
+    assert_eq!((&changed["row"], &changed["column"], &changed["text"]), (&json!(key), &json!("material"), &json!("By hand")), "{reply}");
+
+    let filter = json!({"text": [{"column": "name", "contains": "no such part"}]});
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"filter": filter, "overrides": []}}));
+    let reply = inspected(&mut s, table);
+    assert_eq!((reply["listed"].as_u64(), reply.get("rows")), (Some(2), None), "the filter leaves nothing: {reply}");
+
+    columns.iter_mut().filter(|c| c.name == "name").for_each(|c| c.width_mm = Some(3.0));
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"filter": {}, "columns": serde_json::to_value(&columns).unwrap()}}));
+    let reply = inspected(&mut s, table);
+    assert!(reply["warnings"].as_array().unwrap().iter().any(|w| w["column"] == "name" && w["warning"] == "width"), "{reply}");
+}
+
+/// The window's sheet keeps its tables until what they read changes: drawn as a build draws them,
+/// read again for a table's edit and not for nothing, and showing a part's new name once it opens again.
+#[test]
+fn the_window_keeps_a_table_until_what_it_reads_changes() {
+    let mut s = assembly();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": ids::encode(sheet), "kind": "parts_list"})));
+    let settled = |s: &mut Session| {
+        crate::drawing_scene::extract(s, sheet).unwrap();
+        while crate::drawing_scene::step(s) {}
+        let view = crate::drawing_scene::extract(s, sheet).unwrap();
+        let d = s.drawing("test").unwrap().clone();
+        assert_eq!(*view.scene, crate::drawing_scene::build(s, &d, sheet).unwrap().scene, "as a build draws it");
+        view
+    };
+    let first = settled(&mut s);
+    assert!(first.tables.iter().any(|t| t.table == table && t.drawn), "{:?}", first.tables);
+    assert_eq!(settled(&mut s).generation, first.generation, "nothing read again");
+
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"row_height_mm": 9.0}}));
+    let edited = settled(&mut s);
+    assert_ne!(edited.generation, first.generation);
+    // The model changes only with the drawing closed. Opened again, the list reads the part's new name.
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    s.execute("drawing.close", &json!({})).unwrap();
+    s.execute("component.rename", &json!({"component": "Bolt", "name": "Long bolt"})).unwrap();
+    s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+    settled(&mut s);
+    let d = s.drawing("test").unwrap().clone();
+    let lettering = PaperFonts::new(&d.font, &d.language, true);
+    let placed = place(&s, &d, d.tables.by_id(table).unwrap(), drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    let names: Vec<_> = placed.layout.rows.iter().flat_map(|row| &row.cells).flat_map(|cell| &cell.lines).map(|line| line.text.as_str()).collect();
+    assert!(names.contains(&"Long bolt"), "the list shows the part's new name: {names:?}");
+}
+
+/// A table's words stand in its cells: each line on its baseline, its left, middle or right at the
+/// anchor its layout gives as its column aligns. The scene carries their fonts, the export draws
+/// each one, and a redraw gives the same scene.
+#[test]
+fn a_tables_words_stand_where_their_cells_say() {
+    use solidcraft_geom::cell::HAlign;
+    use solidcraft_geom::paper::Item;
+
+    let mut s = assembly();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": ids::encode(sheet), "kind": "parts_list"})));
+    let mut words = 0;
+    for (align, along) in [(HAlign::Left, 0.0), (HAlign::Centre, 0.5), (HAlign::Right, 1.0)] {
+        put_table(&mut s, table, |record| record.table.columns.iter_mut().for_each(|column| column.align = align));
+        let d = s.drawing("test").unwrap().clone();
+        let scene = crate::drawing_scene::build(&s, &d, sheet).unwrap().scene;
+        let lettering = PaperFonts::new(&d.font, &d.language, true);
+        let record = d.tables.by_id(table).unwrap();
+        let placed = place(&s, &d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+        let group = scene.groups.iter().find(|g| g.object == table).unwrap();
+        let mut runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
+        let lines: Vec<_> =
+            std::iter::once(&placed.layout.heading).chain(&placed.layout.rows).flat_map(|row| &row.cells).flat_map(|cell| &cell.lines).collect();
+        assert!(lines.iter().any(|line| line.text == "Bolt") && lines.iter().any(|line| line.text == "QTY"), "{lines:?}");
+        assert_eq!(lines.len(), runs.len(), "{align:?}");
+        words = lines.len();
+        for line in lines {
+            let at = runs.iter().position(|run| run.text == line.text && (run.origin.y - line.at.y).abs() < 1e-9).unwrap();
+            let run = runs.swap_remove(at);
+            assert!((run.origin.x + run.reach() * along - line.at.x).abs() < 1e-9, "{align:?} {line:?} {:?}", run.origin);
+            assert_eq!(run.angle, 0.0);
+        }
+        assert!(!scene.fonts.is_empty());
+        assert_eq!(scene, crate::drawing_scene::build(&s, &d, sheet).unwrap().scene, "the same scene on a redraw");
+    }
+    let exported = s.execute("drawing.export", &json!({"sheet": ids::encode(sheet), "format": "svg"})).unwrap();
+    let svg = exported["svg"].as_str().unwrap();
+    let group = svg.split(&format!("data-object=\"{table}\"")).nth(1).unwrap().split("</g>").next().unwrap();
+    assert_eq!(group.matches("<path fill=\"#000\" stroke=\"none\" d=\"").count(), words, "each word is in the file: {group}");
+}
+
+/// A word no font can set is left off and its table says why; the table and the rest of its words
+/// still draw. Here an override puts an unassigned code point in one cell.
+#[test]
+fn a_word_no_font_can_set_is_left_off_and_says_why() {
+    use solidcraft_geom::paper::Item;
+
+    let mut s = assembly();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": ids::encode(sheet), "kind": "parts_list"})));
+    let texts = |s: &Session| {
+        let d = s.drawing("test").unwrap().clone();
+        let scene = crate::drawing_scene::build(s, &d, sheet).unwrap().scene;
+        let group = scene.groups.iter().find(|g| g.object == table).cloned().unwrap();
+        group.items.iter().filter(|item| matches!(item, Item::Text(_))).count()
+    };
+    let plain = texts(&s);
+    assert_eq!(on_sheet(&s, table).0.why, None);
+    let key = inspected(&mut s, table)["rows"][0]["key"].as_str().unwrap().to_string();
+    // U+FFFF, a noncharacter no font maps: Unifont draws a box for unassigned code points (#26297).
+    let overrides = json!([{"row": key, "column": "name", "text": "\u{FFFF}"}]);
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"overrides": overrides}}));
+    let (state, bounds) = on_sheet(&s, table);
+    assert!(state.drawn && !state.failed && bounds.is_some(), "{state:?}");
+    assert!(state.why.as_deref().is_some_and(|why| why.contains('\u{FFFF}') && why.contains("can't set")), "{state:?}");
+    assert_eq!(texts(&s) + 1, plain, "only that word goes");
+    let scene = s.execute("drawing.scene", &json!({"sheet": ids::encode(sheet)})).unwrap();
+    assert_eq!((&scene["tables"][0]["status"], &scene["tables"][0]["drawn"]), (&json!("ok"), &json!(true)), "{scene}");
+    assert!(scene["tables"][0]["why"].as_str().is_some(), "{scene}");
+}
+
+/// The window's sheet never waits for the search for a font to fall back to: a table's word in a
+/// script the drawing's font lacks leaves the table off until the search answers, and the settled
+/// sheet is the one `build` gives (which waits). The character is this test's alone, so no other
+/// test has searched for it first.
+#[test]
+fn a_tables_word_waits_for_its_font_off_the_windows_thread() {
+    let mut s = assembly();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": ids::encode(sheet), "kind": "parts_list"})));
+    crate::drawing_scene::extract(&mut s, sheet).unwrap();
+    let key = inspected(&mut s, table)["rows"][0]["key"].as_str().unwrap().to_string();
+    let overrides = json!([{"row": key, "column": "name", "text": "Bolt \u{30f5}"}]);
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"overrides": overrides}}));
+    let started = std::time::Instant::now();
+    let mut answer = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+    assert!(answer.waiting_for_fonts, "the answer says its text is waiting");
+    assert!(answer.tables.iter().all(|t| t.table != table), "off the sheet while it waits: {:?}", answer.tables);
+    while crate::drawing_scene::step(&mut s) || answer.waiting_for_fonts {
+        assert!(started.elapsed().as_secs() < 120, "the sheet never settled");
+        std::thread::yield_now();
+        answer = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+    }
+    let d = s.drawing("test").unwrap().clone();
+    assert_eq!(*answer.scene, crate::drawing_scene::build(&s, &d, sheet).unwrap().scene);
+    assert!(answer.tables.iter().any(|t| t.table == table && t.drawn), "{:?}", answer.tables);
+}
+
+/// A list's sheet documents the component it starts with.
+#[test]
+fn a_new_list_lists_what_its_sheet_documents() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let bolt = s.doc.find_component("Bolt").unwrap();
+    let source = ids::encode(s.drawing("test").unwrap().sources[0].id);
+    s.execute("drawing.sheet.set", &json!({"sheet": sheet, "documents": {"source": source, "component": bolt}})).unwrap();
+    let list = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(list["record"]["kind"]["parts_list"]["of"]["component"], json!(bolt), "{list}");
+    let named = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"component": "root"}}}));
+    assert_eq!(named["record"]["kind"]["parts_list"]["of"]["component"], json!(0), "{named}");
+}
+
+/// Placing a list saves what its view shows, once: the same numbers, one numbering however many lists
+/// show the view, and the step after it doesn't save them again. A list of another view numbers that
+/// view. An undo puts back the drawing and keeps the numbers, as a drawing's step puts back only the
+/// drawing; no model is evaluated for it.
+#[test]
+fn placing_a_list_keeps_the_numbers_its_view_shows() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    // A model read, so with the drawing closed for it.
+    let shown = |s: &mut Session| {
+        let drawing = ids::encode(s.open_drawing.unwrap());
+        s.execute("drawing.close", &json!({})).unwrap();
+        let rows = s.execute("assembly.bom", &json!({"levels": "flat"})).unwrap()["rows"].clone();
+        s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+        rows
+    };
+    let before = shown(&mut s);
+    assert!(s.doc.assembly.item_numbers.is_empty());
+    let (revision, model) = (s.revision, s.model.state());
+    run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert!(Arc::ptr_eq(&model, &s.model.state()), "the model isn't evaluated");
+    assert!(s.revision > revision);
+    assert_eq!(s.doc.assembly.item_numbers.len(), 1);
+    let rows = |v: &Value| v.as_array().unwrap().iter().map(|r| (r["item"].clone(), r["part_number"].clone())).collect::<Vec<_>>();
+    assert_eq!(rows(&shown(&mut s)), rows(&before), "what it showed");
+
+    let numbers = s.doc.assembly.item_numbers.clone();
+    let second = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(s.doc.assembly.item_numbers, numbers, "one numbering for one view");
+    let (one, two) = (s.drawing("test").unwrap().tables[0].kind.clone(), s.drawing("test").unwrap().tables[1].kind.clone());
+    assert_eq!(one, two, "{second}");
+
+    run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"levels": "top"}}}));
+    assert_eq!(s.doc.assembly.item_numbers.len(), 2);
+    let edited = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    run(&mut s, EDIT, json!({"table": ids::encode(edited), "set": {"list": {"levels": "all"}}}));
+    assert_eq!(s.doc.assembly.item_numbers.len(), 3, "an edit to another view numbers that one");
+
+    let numbers = s.doc.assembly.item_numbers.clone();
+    while !s.drawing("test").unwrap().tables.is_empty() {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(s.doc.assembly.item_numbers, numbers, "the design's, not the drawing's");
+}
+
+/// A revision table numbers nothing, and a list a renumbered view keeps its numbers.
+#[test]
+fn a_saved_numbering_stays_as_it_is() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"}));
+    assert!(s.doc.assembly.item_numbers.is_empty());
+    s.execute("drawing.close", &json!({})).unwrap();
+    s.execute("assembly.bom.renumber", &json!({"levels": "flat", "start": 10, "step": 10})).unwrap();
+    let numbers = s.doc.assembly.item_numbers.clone();
+    let drawing = ids::encode(s.doc.drawings[0].id);
+    s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+    run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(s.doc.assembly.item_numbers, numbers);
+}
+
+/// An edit changes what it names and nothing else, one step, none when nothing changes. A table moves
+/// between sheets; a change of paper moves nothing in the record. A sheet's delete counts its tables
+/// and takes them, leaving the others'.
+#[test]
+fn a_table_edits_moves_and_goes_with_its_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let id = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let table = ids::encode(id);
+    let set = |s: &mut Session, set: Value| run(s, EDIT, json!({"table": table, "set": set}));
+
+    let edited = set(&mut s, json!({"heading": "bottom", "row_height_mm": 9.0, "place": {"at": [20.0, 30.0]}}));
+    assert_eq!((&edited["record"]["table"]["heading"], &edited["record"]["place"]), (&json!("bottom"), &json!({"at": [20.0, 30.0]})), "{edited}");
+    assert_eq!(edited["record"]["table"]["columns"][1]["heading"], json!("QTY"), "the rest stays");
+    let steps = s.undo.len();
+    set(&mut s, json!({"heading": "bottom"}));
+    assert_eq!(s.undo.len(), steps, "nothing changed, no step");
+
+    let filter = json!({"only": "parts", "text": [{"column": "name", "contains": "bolt"}]});
+    let overrides = json!([{"row": "a-key", "column": "name", "text": "Typed"}]);
+    let edited = set(&mut s, json!({"filter": filter, "overrides": overrides}));
+    assert_eq!((&edited["record"]["table"]["filter"], &edited["record"]["table"]["overrides"]), (&filter, &overrides), "{edited}");
+
+    let before = s.drawing("test").unwrap().tables.by_id(id).unwrap().clone();
+    s.execute("drawing.sheet.set", &json!({"sheet": sheet, "size": {"standard": "a1"}})).unwrap();
+    assert_eq!(*s.drawing("test").unwrap().tables.by_id(id).unwrap(), before, "a change of paper moves nothing");
+
+    let other = s.execute("drawing.sheet.add", &json!({"name": "Other"})).unwrap()["sheet"].as_str().unwrap().to_string();
+    let moved = set(&mut s, json!({"sheet": "Other"}));
+    assert_eq!(moved["sheet"], json!(other), "{moved}");
+    let held = s.execute("drawing.sheet.delete", &json!({"sheet": other})).unwrap_err().to_string();
+    assert!(held.contains("1 table"), "{held}");
+    s.execute("drawing.sheet.delete", &json!({"sheet": other, "contents": "delete"})).unwrap();
+    assert!(s.drawing("test").unwrap().tables.is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    let id = s.drawing("test").unwrap().tables[0].id;
+    let deleted = run(&mut s, DELETE, json!({"table": ids::encode(id)}));
+    assert_eq!(deleted, json!({"table": ids::encode(id)}));
+    assert!(s.drawing("test").unwrap().tables.is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+}
+
+/// A table's id is drawn from the ids the drawing shares, and a damaged file's table is refused.
+#[test]
+fn hostile_tables_are_refused_with_nothing_changed() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let table = ids::encode(id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}))));
+    let revisions = ids::encode(id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"}))));
+    for bad in [
+        json!({"sheet": "no such", "kind": "revision"}),
+        json!({"sheet": sheet, "kind": "chart"}),
+        json!({"sheet": sheet}),
+        json!({"sheet": sheet, "kind": "revision", "set": {"list": {"levels": "flat"}}}),
+        json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"component": "no such"}}}),
+    ] {
+        refused(&mut s, ADD, bad);
+    }
+    let long = "x".repeat(70_000);
+    for bad in [
+        json!({"columns": []}),
+        json!({"columns": "x"}),
+        json!({"columns": [{"name": "A b", "heading": "A", "content": []}]}),
+        json!({"columns": [{"name": "a", "heading": long, "content": []}]}),
+        json!({"heading": "sideways"}),
+        // Read as given, null reaches the table and is refused there: it changes nothing.
+        json!({"heading": null}),
+        json!({"row_height_mm": 0.0}),
+        json!({"row_height_mm": -7.0}),
+        json!({"row_height_mm": 1e300}),
+        json!({"cap_mm": 8.0}),
+        json!({"filter": {"text": [{"column": "nope", "contains": "x"}]}}),
+        json!({"overrides": [{"row": "a", "column": "nope", "text": "x"}]}),
+        json!({"place": {"at": [1e300, 0.0]}}),
+        json!({"place": {"at": [0.0]}}),
+        json!({"place": {"anchor": {"corner": "middle"}}}),
+        json!({"place": {"anchor": {"corner": "top_left", "offset_mm": [-6000.0, 0.0]}}}),
+        json!({"sheet": "no such"}),
+        json!({"list": {"levels": "some"}}),
+        json!({"list": {"group_by": "colour"}}),
+        json!({"list": {"group_children": "yes"}}),
+        json!({"list": {"mass": {"unit": "stone", "decimals": 2}}}),
+        json!({"list": {"mass": {"unit": "kg", "decimals": 7}}}),
+        json!({"list": {"component": [1]}}),
+    ] {
+        refused(&mut s, EDIT, json!({"table": table, "set": bad}));
+    }
+    assert!(refused(&mut s, EDIT, json!({"table": revisions, "set": {"list": {}}})).contains("parts list"));
+    refused(&mut s, EDIT, json!({"table": "0000000000000", "set": {}}));
+    refused(&mut s, DELETE, json!({"table": "0000000000000"}));
+    s.drawing("test").unwrap().validate().unwrap();
+}
+
+/// Too large a design to list still places the list, says so, and saves no numbering.
+#[test]
+fn a_view_that_cant_be_numbered_still_places_its_list() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let mut doc = (*s.doc).clone();
+    let Some(first) = doc.occurrences.first().cloned() else { panic!("an occurrence") };
+    doc.occurrences =
+        (0..=solidcraft_doc::MAX_PLACEMENTS as u64).map(|i| solidcraft_doc::Occurrence { id: 1_000_000 + i, ..first.clone() }).collect();
+    s.doc = Arc::new(doc);
+    let reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert!(reply["warnings"][0].as_str().is_some_and(|w| w.contains("can still move")), "{reply}");
+    assert!(s.doc.assembly.item_numbers.is_empty());
+    assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+}
+
+/// A sheet metal plate, 100 x 60 x 2, as the component `Plate` placed once in the design.
+fn sheet_part() -> Session {
+    let mut s = Session::default();
+    let rule = json!({"name": "Test", "thickness": "2 mm", "k_factor": "0.44", "bend_radius": "2 mm", "gap": "0.5 mm", "active": true});
+    s.execute("sheet.manage_rules", &rule).unwrap();
+    s.execute("component.create", &json!({"name": "Plate"})).unwrap();
+    s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"})).unwrap();
+    s.execute("sheet.convert", &json!({"body": "Plate", "face": [50, 30, 2]})).unwrap();
+    s
+}
+
+fn fit(s: &mut Session, p: Value) {
+    s.execute("sheet.hardware", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+}
+
+/// The rows a parts list of the design has (with or without its hardware rows), as (key, name, description, part number, count).
+fn listed_rows(s: &Session, hardware: bool) -> Vec<(String, String, String, String, String)> {
+    let list = PartsList {
+        of: SheetComponent { source: 1, component: 0 },
+        view: Default::default(),
+        group: Default::default(),
+        fold: false,
+        purchased_contents: false,
+        mass: MassFormat::default(),
+        hardware,
+    };
+    let state = s.model.state();
+    let mut tree = solidcraft_doc::bom::Tree::new(&s.doc, &state);
+    let bom = solidcraft_doc::bom::list_with(&mut tree, &list.request(), true).unwrap();
+    let counted = if hardware { tree.press_in_hardware(&bom) } else { Vec::new() };
+    let field = |row: &solidcraft_geom::table::Row, key: &str| row.fields.get(key).cloned().unwrap_or_default();
+    list.rows_with(&bom, "mm", &counted)
+        .iter()
+        .map(|row| (row.key.clone(), field(row, "name"), field(row, "description"), field(row, "part_number"), field(row, "count")))
+        .collect()
+}
+
+/// A parts list counts the press-in hardware of the parts it lists: two M5 flush nuts and one M4 x 10 mm stud
+/// are two rows, each a purchased part with the catalogue part id, counted 2 and 1; a list saved without
+/// the flag has the component's row alone, as it always had.
+#[test]
+fn a_parts_list_counts_the_press_in_hardware_of_its_parts() {
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]}));
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [80, 30, 2]}));
+    fit(&mut s, json!({"kind": "stud", "thread": "M4", "length": "10 mm", "position": [50, 45, 2]}));
+    let without = listed_rows(&s, false);
+    assert_eq!(without.len(), 1, "{without:?}");
+    let rows = listed_rows(&s, true);
+    assert_eq!(&rows[..1], &without[..], "the component's row is first and unchanged");
+    let hardware: Vec<(&str, &str, &str, &str, &str)> =
+        rows[1..].iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.as_str(), r.3.as_str(), r.4.as_str())).collect();
+    assert_eq!(
+        hardware,
+        [("hardware:flush-nut.m5", "Flush nut M5", "M5", "flush-nut.m5", "2"), ("hardware:stud.m4:10", "Stud M4", "M4 \u{d7} 10 mm", "stud.m4", "1"),]
+    );
+}
+
+/// Every copy of a patterned nut is a nut to fit; a nut whose hole a later cut removed is not.
+#[test]
+fn hardware_rows_count_every_pattern_copy_and_skip_a_cut_away_hole() {
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "nut", "thread": "M3", "position": [20, 15, 2], "name": "Nut"}));
+    s.execute("solid.pattern.rectangular", &json!({"features": ["Nut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 15})).unwrap();
+    fit(&mut s, json!({"kind": "stud", "thread": "M4", "length": "10 mm", "position": [70, 40, 2]}));
+    let counts = |s: &Session| listed_rows(s, true).into_iter().skip(1).map(|r| (r.3, r.4)).collect::<Vec<_>>();
+    assert_eq!(counts(&s), [("nut.m3".to_string(), "3".to_string()), ("stud.m4".to_string(), "1".to_string())]);
+    s.execute("solid.box", &json!({"corner": [60, 30, -5], "length": 20, "width": 20, "height": 20, "operation": "cut"})).unwrap();
+    assert_eq!(counts(&s), [("nut.m3".to_string(), "3".to_string())], "the stud's hole is gone");
+}
+
+/// A part placed twice is listed with its hardware twice over.
+#[test]
+fn hardware_rows_multiply_by_the_quantity_of_the_part() {
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]}));
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute("occurrence.copy", &json!({"component": "Plate", "translate": [0, 100, 0]})).unwrap();
+    let rows = listed_rows(&s, true);
+    assert_eq!(rows[0].4, "2", "{rows:?}");
+    assert_eq!((rows[1].0.as_str(), rows[1].4.as_str()), ("hardware:flush-nut.m5", "2"), "{rows:?}");
+}
+
+/// A new parts list shows its hardware rows; a saved list without the flag does not, and saves no flag.
+#[test]
+fn a_new_parts_list_shows_hardware_and_an_old_one_does_not() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(reply["record"]["kind"]["parts_list"]["press_in_hardware"], json!(true), "{reply}");
+    let table = id_of(&reply);
+    let off = run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"list": {"press_in_hardware": false}}}));
+    assert_eq!(off["record"]["kind"]["parts_list"].get("press_in_hardware"), None, "{off}");
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    let Some(Kind::PartsList(list)) = s.drawing("test").unwrap().tables.by_id(table).map(|t| t.kind.clone()) else { panic!("no list") };
+    assert!(!list.hardware && !saved.contains("press_in_hardware"));
+}
+
+/// Use the same first-level parts list layout as the on-sheet AS-03 recipe.
+fn w23_add_parts_list(s: &mut Session, sheet: Value) -> Value {
+    let contract: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/w23-assembly-sheet/cases.json")).unwrap();
+    let recipe = contract["cases"].as_array().unwrap().iter().find(|c| c["id"] == "W23-AS-03").unwrap();
+    let step = recipe["steps"].as_array().unwrap().iter().find(|c| c["do"] == "drawing.table.add").unwrap();
+    let mut params = step["params"].clone();
+    params["sheet"] = sheet;
+    run(s, ADD, params)
+}
+
+/// Check the fixture's hand-counted fields and the actual words placed in their cells.
+/// The W23 parts list explicitly prints its part-number column.
+fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str], expected: &[Vec<String>]) {
+    use solidcraft_geom::cell::HAlign;
+    use solidcraft_geom::paper::Item;
+
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
+    let state = built.tables.iter().find(|t| t.table == table).unwrap();
+    assert!(state.drawn && !state.failed && state.why.is_none(), "{state:?}");
+    let record = d.tables.by_id(table).unwrap();
+    let lettering = PaperFonts::new(&d.font, &d.language, true);
+    let placed = place(s, &d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    let printed: Vec<_> = record.table.columns.iter().filter(|c| c.printed).collect();
+    let default_columns: &[&str] = if columns.contains(&"part_number") {
+        &["item", "quantity", "part_number", "name", "description", "material", "mass"]
+    } else {
+        &["revision", "description", "designer", "checker", "date"]
+    };
+    assert_eq!(printed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), default_columns);
+    assert_eq!(placed.rows.len(), expected.len());
+    assert_eq!(placed.layout.rows.len(), expected.len());
+    for (layout, want) in placed.layout.rows.iter().zip(expected) {
+        let row = placed.rows.iter().find(|r| layout.key.as_deref() == Some(r.key.as_str())).unwrap();
+        assert_eq!(want.len(), columns.len());
+        for (column, value) in columns.iter().zip(want) {
+            assert_eq!(row.fields.get(*column), Some(value), "{column}: {row:?}");
+            if let Some(i) = printed.iter().position(|c| c.name == *column) {
+                let text = layout.cells[i].lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join(" ");
+                assert_eq!(&text, value, "{column}: {layout:?}");
+            }
+        }
+    }
+    let group = built.scene.groups.iter().find(|g| g.object == table).unwrap();
+    let mut runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
+    for cell in std::iter::once(&placed.layout.heading).chain(&placed.layout.rows).flat_map(|row| &row.cells) {
+        let along = match cell.align {
+            HAlign::Left => 0.0,
+            HAlign::Centre => 0.5,
+            HAlign::Right => 1.0,
+        };
+        for line in &cell.lines {
+            let at = runs
+                .iter()
+                .position(|run| {
+                    run.text == line.text && (run.origin.y - line.at.y).abs() < 1e-9 && (run.origin.x + run.reach() * along - line.at.x).abs() < 1e-9
+                })
+                .unwrap_or_else(|| panic!("missing word {:?} in table {table}", line.text));
+            assert_eq!(runs.swap_remove(at).angle, 0.0);
+        }
+    }
+    assert!(runs.is_empty(), "unexpected words on table {table}");
+    assert!(!built.scene.fonts.is_empty());
+}
+
+/// The two balloons and revision tag are on the very sheet being exported.
+fn w23_assert_assembly_annotations(s: &Session, balloons: &[u64; 2], tag: u64) {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Seg2;
+
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
+    for &id in balloons {
+        let state = built.balloons.iter().find(|b| b.balloon == id).unwrap();
+        assert!(state.drawn && state.why.is_none(), "{state:?}");
+        assert_eq!(state.row.item(), Some("2"));
+        let group = built.scene.groups.iter().find(|g| g.object == id).unwrap();
+        assert_eq!(group.kind, ObjectKind::Balloon);
+        assert!(group.items.iter().any(|i| matches!(i, Item::Text(run) if run.text == "2")));
+        assert!(group.items.iter().any(|i| matches!(i, Item::Fill { .. })));
+    }
+    let state = built.tags.iter().find(|t| t.tag == tag).unwrap();
+    assert!(state.drawn && state.why.is_none(), "{state:?}");
+    let group = built.scene.groups.iter().find(|g| g.object == tag).unwrap();
+    assert_eq!(group.kind, ObjectKind::RevisionTag);
+    assert!(group.items.iter().any(|i| matches!(i, Item::Text(run) if run.text == "3")));
+    let triangle = group
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Item::Stroke { path, closed: true, .. } => Some(path),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(triangle.len(), 3);
+    let mut centre = Vec2::ZERO;
+    for seg in triangle {
+        let Seg2::Line { a, .. } = seg else { panic!("revision tag is not a triangle") };
+        centre += *a;
+    }
+    assert!(near(centre / 3.0, Vec2::new(200.0, 120.0)), "{centre:?}");
+}
+
+/// Recipes 3, 5 and 6 of #11773 on the W23 assembly sheet, from its command script. An assembly's
+/// drawing starts on A2. The first-level parts list, placed at (330, 250), keeps items 1, 2 and 3 for
+/// BP-100 1, HL-300 2 and SC-M6 4; with the second holder deleted only HL-300 drops to 1, and undo
+/// brings it back. Revision rows 1, 2 and 3 with row 2 deleted leave 1 and 3, next 4, and a tag on 3
+/// at (200, 120) shows 3. Moving the second holder changes none of it, nor the drawing's record. The
+/// sheet exports the same SVG after save and reopen. Every model edit is made with the drawing closed.
+#[test]
+fn the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model() {
+    let (mut s, named) = crate::tests::w23_assembly_sheet();
+    let second = named["second_holder"];
+    let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+
+    exec(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    let created = exec(&mut s, "drawing.create", json!({}));
+    assert_eq!(created["sheets"][0]["size_mm"], json!([594.0, 420.0]), "an assembly's drawing starts on A2: {created}");
+    let drawing = s.drawing("test").unwrap().id;
+    let sheet = sheet_of(&s);
+    let top =
+        exec(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let list = w23_add_parts_list(&mut s, json!("Sheet 1"));
+    let list = list["table"].clone();
+    let list_id = ids::decode(list.as_str().unwrap()).unwrap();
+    let revision_table = id_of(&run(&mut s, ADD, json!({"sheet": "Sheet 1", "kind": "revision"})));
+    let balloons =
+        [(named["first_holder"], [50.0, 10.0, 40.0], [0.0, 60.0]), (second, [50.0, 50.0, 40.0], [40.0, 60.0])].map(|(holder, point, at)| {
+            let reply =
+                exec(&mut s, "drawing.balloon.add", json!({"view": top, "edge": {"point": point, "path": [holder, named["block"]]}, "at": at}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            ids::decode(reply["balloon"].as_str().unwrap()).unwrap()
+        });
+    assert_ne!(balloons[0], balloons[1]);
+    let contract: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/w23-assembly-sheet/cases.json")).unwrap();
+    let assembly: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/w23-assembly-sheet/assembly.json")).unwrap();
+    let recipe = &contract["cases"].as_array().unwrap().iter().find(|c| c["id"] == "W23-AS-03").unwrap()["expect"];
+    let parts_on_paper = |s: &Session, when: &str| {
+        let expected = recipe[when]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let name = assembly["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["command"] == "component.metadata.set" && c["params"]["part_number"] == row["part_number"])
+                    .unwrap()["params"]["component"]
+                    .as_str()
+                    .unwrap();
+                vec![
+                    row["item"].as_str().unwrap().to_owned(),
+                    row["part_number"].as_str().unwrap().to_owned(),
+                    name.to_owned(),
+                    row["description"].as_str().unwrap().to_owned(),
+                    row["quantity"].to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        w23_assert_table_on_paper(s, list_id, &["item", "part_number", "name", "description", "quantity"], &expected);
+    };
+    let revisions_on_paper = |s: &Session, wanted: &[&str]| {
+        let values = [("1", "First issue", "2026-11-03"), ("2", "Withdrawn", "2026-11-04"), ("3", "Holder moved", "2026-11-05")];
+        let expected = wanted
+            .iter()
+            .map(|number| {
+                let (n, description, date) = values.iter().find(|v| v.0 == *number).unwrap();
+                [*n, *description, "BS", *date].map(String::from).to_vec()
+            })
+            .collect::<Vec<_>>();
+        w23_assert_table_on_paper(s, revision_table, &["revision", "description", "designer", "date"], &expected);
+    };
+    parts_on_paper(&s, "rows");
+    let mut rows = Vec::new();
+    for (description, date) in [("First issue", "2026-11-03"), ("Withdrawn", "2026-11-04"), ("Holder moved", "2026-11-05")] {
+        rows.push(exec(&mut s, "drawing.revision.add", json!({"set": {"description": description, "designer": "BS", "date": date}}))["row"].clone());
+    }
+    let three = exec(&mut s, "drawing.inspect", json!({}))["revisions"].clone();
+    let numbers = |r: &Value| r["rows"].as_array().unwrap().iter().map(|r| r["revision"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((numbers(&three), three["next"].as_str()), (vec!["1".to_string(), "2".into(), "3".into()], Some("4")), "{three}");
+    revisions_on_paper(&s, &["1", "2", "3"]);
+    exec(&mut s, "drawing.revision.delete", json!({"row": rows[1]}));
+    revisions_on_paper(&s, &["1", "3"]);
+    let tag = exec(&mut s, "drawing.revision.tag.add", json!({"row": rows[2], "sheet": sheet, "at": [200.0, 120.0]}))["tag"].clone();
+
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    // The list's items as the drawing has them, its revisions, and the drawing's record.
+    let printed = |s: &mut Session| {
+        let inspect = exec(s, "drawing.inspect", json!({}));
+        let on_list = inspect["parts_lists"].as_array().unwrap().iter().find(|l| l["table"] == list).cloned().unwrap_or_else(|| panic!("{inspect}"));
+        let items: Vec<String> = on_list["ballooned"].as_array().unwrap_or_else(|| panic!("{on_list}")).iter().map(|r| text(&r["item"])).collect();
+        (items, inspect["revisions"].clone(), s.drawing("test").unwrap().to_json().unwrap())
+    };
+    // The first level as the model counts it: item, part number, count. A model read, so with the drawing closed.
+    let counted = |s: &mut Session| {
+        let top = crate::drawing_scene::tests::with_the_model(s, |s| exec(s, "assembly.bom", json!({"levels": "top"})));
+        let rows = top["rows"].as_array().unwrap().iter();
+        rows.map(|r| (text(&r["item"]), r["part_number"].as_str().unwrap().to_string(), r["count"].as_u64().unwrap())).collect::<Vec<_>>()
+    };
+    let on_the_model = crate::drawing_scene::tests::in_the_model;
+    let first_level =
+        |holders: u64| vec![("1".to_string(), "BP-100".to_string(), 1), ("2".into(), "HL-300".into(), holders), ("3".into(), "SC-M6".into(), 4)];
+
+    let tag_id = ids::decode(tag.as_str().unwrap()).unwrap();
+    w23_assert_assembly_annotations(&s, &balloons, tag_id);
+    let (items, revisions, record) = printed(&mut s);
+    assert_eq!(items, ["1", "2", "3"], "the list's items on the sheet");
+    assert_eq!(counted(&mut s), first_level(2), "the hand counts");
+    assert_eq!((numbers(&revisions), revisions["next"].as_str()), (vec!["1".to_string(), "3".into()], Some("4")), "{revisions}");
+    let tags = &revisions["tags"];
+    assert_eq!(
+        (&tags[0]["tag"], &tags[0]["shows"], &tags[0]["lost"], &tags[0]["at"]),
+        (&tag, &json!("3"), &json!(false), &json!([200.0, 120.0])),
+        "{tags}"
+    );
+
+    // The second holder deleted: only HL-300 drops to 1, every item stays; undone, back to 2.
+    on_the_model(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    assert_eq!(counted(&mut s), first_level(1), "the second holder deleted");
+    parts_on_paper(&s, "rows_after_delete");
+    revisions_on_paper(&s, &["1", "3"]);
+    assert_eq!(printed(&mut s), (items.clone(), revisions.clone(), record.clone()), "the drawing as it was");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(counted(&mut s), first_level(2), "undone");
+    parts_on_paper(&s, "rows");
+    w23_assert_assembly_annotations(&s, &balloons, tag_id);
+
+    // The second holder moved 30 mm along Y: the list, the revisions, the tag and the record stay.
+    on_the_model(&mut s, "occurrence.move", json!({"occurrence": second, "space": "world", "translate": [0, 30, 0]}));
+    assert_eq!(counted(&mut s), first_level(2));
+    assert_eq!(printed(&mut s), (items.clone(), revisions.clone(), record.clone()), "a model edit leaves the drawing alone");
+
+    // Saved and opened again: the same SVG, list, revisions, tag and record.
+    let svg = |s: &mut Session| exec(s, "drawing.export", json!({"sheet": "Sheet 1"}))["svg"].as_str().unwrap().to_string();
+    parts_on_paper(&s, "rows");
+    revisions_on_paper(&s, &["1", "3"]);
+    w23_assert_assembly_annotations(&s, &balloons, tag_id);
+    // Saved, the design takes its file's name, which its title block shows (#19009): the sheet is
+    // exported once it has its name.
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
+    let before = svg(&mut s);
+    for object in [list_id, revision_table, balloons[0], balloons[1], tag_id] {
+        let marker = format!("data-object=\"{object}\"");
+        let group = before.split(&marker).nth(1).unwrap_or_else(|| panic!("missing object {object} in SVG")).split("</g>").next().unwrap();
+        assert!(group.contains("<path fill=\"#000\" stroke=\"none\" d=\""), "missing filled outlines for object {object}");
+    }
+    assert_eq!(svg(&mut opened), before, "the same SVG after save and reopen");
+    parts_on_paper(&opened, "rows");
+    revisions_on_paper(&opened, &["1", "3"]);
+    w23_assert_assembly_annotations(&opened, &balloons, tag_id);
+    assert_eq!(printed(&mut opened), (items, revisions, record), "opened again");
+    assert_eq!(counted(&mut opened), first_level(2));
+}
+
+/// With #19179 the assembly can change while its drawing is open. The W23 sheet's
+/// first-level list and both balloons follow the edit without closing or reopening.
+#[test]
+fn the_open_assembly_sheet_follows_a_deleted_holder() {
+    let (mut s, named) = crate::tests::w23_assembly_sheet();
+    let first = named["first_holder"];
+    let second = named["second_holder"];
+    let block = named["block"];
+    let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    exec(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    let created = exec(&mut s, "drawing.create", json!({}));
+    assert_eq!(created["sheets"][0]["size_mm"], json!([594.0, 420.0]));
+    let open = s.open_drawing;
+    assert!(open.is_some());
+    let sheet = sheet_of(&s);
+    let top = exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let list = id_of(&w23_add_parts_list(&mut s, json!(sheet)));
+    let balloons = [(first, [50.0, 10.0, 40.0], [0.0, 60.0]), (second, [50.0, 50.0, 40.0], [40.0, 60.0])].map(|(holder, point, at)| {
+        let reply = exec(
+            &mut s,
+            "drawing.balloon.add",
+            json!({"view": top, "edge": {"point": point, "path": [holder, block]}, "at": at, "parts_list": ids::encode(list)}),
+        );
+        assert_eq!((&reply["status"], &reply["occurrence"]), (&json!("ok"), &json!([holder, block])), "{reply}");
+        reply["balloon"].as_str().unwrap().to_owned()
+    });
+    assert_ne!(balloons[0], balloons[1]);
+    let counts = |holders: &str| [["1", "BP-100", "1"], ["2", "HL-300", holders], ["3", "SC-M6", "4"]].map(|row| row.map(String::from).to_vec());
+    let inspect = |s: &mut Session, balloon: &str| exec(s, "drawing.balloon.inspect", json!({"balloon": balloon}));
+    let check_sheet = |s: &mut Session, holders: &str, lost: bool| {
+        assert_eq!(s.open_drawing, open);
+        w23_assert_table_on_paper(s, list, &["item", "part_number", "quantity"], &counts(holders));
+        let scene = exec(s, "drawing.scene", json!({"sheet": sheet}));
+        for (i, balloon) in balloons.iter().enumerate() {
+            let removed = lost && i == 1;
+            let info = inspect(s, balloon);
+            let word = scene["balloons"].as_array().unwrap().iter().find(|b| b["balloon"] == json!(balloon)).unwrap();
+            let id = ids::decode(balloon).unwrap();
+            let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|g| g["object"] == json!(id)).unwrap();
+            assert_eq!(info["occurrence"], json!([if i == 0 { first } else { second }, block]));
+            assert_eq!(info["status"], if removed { "lost" } else { "ok" });
+            assert_eq!(info["row_status"], if removed { "not_found" } else { "ok" });
+            assert_eq!((&word["status"], &word["row_status"], &word["drawn"]), (&info["status"], &info["row_status"], &json!(true)));
+            assert_eq!(group["kind"], "balloon");
+            let items = group["items"].as_array().unwrap();
+            let text = items.iter().filter(|item| item["kind"] == "text").collect::<Vec<_>>();
+            let fills = items.iter().filter(|item| item["kind"] == "fill").count();
+            if removed {
+                assert!(text.is_empty() && fills == 0, "{group}");
+                assert!(items.iter().any(|item| item["kind"] == "stroke" && item["closed"] == true), "{group}");
+            } else {
+                assert_eq!((&info["item"], &word["item"]), (&json!("2"), &json!("2")));
+                assert_eq!(info["parts_list"], json!(ids::encode(list)));
+                assert_eq!(text.len(), 1);
+                assert_eq!(text[0]["text"], "2");
+                assert_eq!(fills, 1);
+            }
+        }
+        assert_eq!(s.drawing("test").unwrap().balloons.len(), 2);
+    };
+    exec(&mut s, "drawing.update", json!({}));
+    check_sheet(&mut s, "2", false);
+    let before = inspect(&mut s, &balloons[1])["record"].clone();
+    exec(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    assert_eq!(s.open_drawing, open, "the model edit must not close the sheet");
+    exec(&mut s, "drawing.update", json!({}));
+    check_sheet(&mut s, "1", true);
+    assert_eq!(inspect(&mut s, &balloons[1])["record"], before, "the lost balloon keeps its original reference");
+}

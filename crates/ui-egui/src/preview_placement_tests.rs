@@ -7,8 +7,8 @@
 //! `Session::preview_world` (shipped in #4455); these tests pin the placement of the cut tool
 //! the preview draws.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
@@ -57,12 +57,22 @@ fn two_circle_cut_on_face(s: &mut Session, component: u64, occurrence: u64, face
     (commands, sketch)
 }
 
-/// The vertices the cut preview draws as the see-through red tool (`GpuScene::xray`: 28-byte
-/// records of position, normal and palette index), as their world bounds.
-fn tool_bounds(xray: &[u8]) -> (Vec3, Vec3) {
-    assert!(!xray.is_empty() && xray.len().is_multiple_of(28), "the cut preview must draw its tool");
+/// The vertices the cut preview draws in the cut colour (the faces the cut makes, opaque red in
+/// `GpuScene::tris`: records of `TRI_SIZE` bytes, position first, colour index at 24..28), as
+/// their world bounds.
+fn tool_bounds(built: &crate::preview::Built, colors: crate::preview::Colors) -> (Vec3, Vec3) {
+    let red = [colors.removed[0], colors.removed[1], colors.removed[2], 255];
+    let scene = &built.scene;
+    let cut: Vec<&[u8; crate::gpu::TRI_SIZE]> = scene
+        .tris
+        .as_chunks::<{ crate::gpu::TRI_SIZE }>()
+        .0
+        .iter()
+        .filter(|record| scene.palette.get(crate::gpu::PaletteIndex(u32::from_le_bytes(record[24..28].try_into().unwrap()))) == Some(red))
+        .collect();
+    assert!(!cut.is_empty(), "the cut preview must draw the faces it cuts");
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-    for record in xray.as_chunks::<28>().0 {
+    for record in cut {
         for k in 0..3 {
             let v = f32::from_le_bytes(record[k * 4..k * 4 + 4].try_into().unwrap()) as f64;
             lo[k] = lo[k].min(v);
@@ -75,9 +85,9 @@ fn tool_bounds(xray: &[u8]) -> (Vec3, Vec3) {
 /// The tool must sit at `want` (world): its bounds centre within a tenth of a millimetre, its
 /// spans within half a millimetre (an inscribed tessellation), and far from `buggy` — where a
 /// preview built from the component-local state would draw it (#2103).
-fn assert_tool_at(built: &crate::preview::Built, want: [f64; 3], buggy: [f64; 3]) {
+fn assert_tool_at(built: &crate::preview::Built, colors: crate::preview::Colors, want: [f64; 3], buggy: [f64; 3]) {
     assert_eq!(built.error, None, "the cut preview must not fail");
-    let (lo, hi) = tool_bounds(&built.scene.xray);
+    let (lo, hi) = tool_bounds(built, colors);
     let mid = [(lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, (lo.z + hi.z) / 2.0];
     let span = [hi.x - lo.x, hi.y - lo.y, hi.z - lo.z];
     for k in 0..3 {
@@ -99,12 +109,29 @@ fn assert_tool_at(built: &crate::preview::Built, want: [f64; 3], buggy: [f64; 3]
 fn extrude_cut_preview_on_a_face_sketch_in_a_translated_component_sits_at_the_sketch() {
     let (mut s, component, occurrence) = ear(false);
     let (commands, sketch) = two_circle_cut_on_face(&mut s, component, occurrence, [30.0, 30.0, 10.0]);
-    let colors = crate::preview::Colors::from_tokens(&crate::theme::Tokens::dark());
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
     let built = crate::preview::compute(&s, &commands, colors).unwrap();
     // Placed: the local top-face centre (20, 10, 10) plus [10, 20, 0]; the tool cuts 5 mm down.
-    assert_tool_at(&built, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
+    assert_tool_at(&built, colors, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
     // The sketch is anchored to the face of the placed body, as in the issue.
     let FeatureKind::Sketch { plane: PlaneRef::Face { .. }, .. } = s.doc.feature(sketch).unwrap().kind else { panic!("a sketch on a face") };
+}
+
+#[test]
+fn transform_face_preview_and_redefine_draw_the_placed_support() {
+    let (mut s, _, _) = ear(false);
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let params = |rise| json!({"body":"EarBlock","face":[30,30,10],"translate":[0,0,rise]});
+    let command = "solid.transform_face";
+    let check = |s: &Session, id: &str, p: Value, height: f64| {
+        let built = crate::preview::compute(s, &[(id.into(), p)], colors).unwrap();
+        assert!(built.layer.is_none(), "a face edit must not move the whole body as a GPU layer");
+        assert!(built.bounds.min.dist(Vec3::new(10.0, 20.0, 0.0)) < 1e-6, "{:?}", built.bounds);
+        assert!(built.bounds.max.dist(Vec3::new(50.0, 40.0, height)) < 1e-6, "{:?}", built.bounds);
+    };
+    check(&s, command, params(2), 12.0);
+    let feature = run(&mut s, command, params(2))["feature"].as_u64().unwrap();
+    check(&s, "timeline.redefine", json!({"feature":feature,"command":command,"params":params(4)}), 14.0);
 }
 
 /// #2103: the shape of the STEP repro — a component whose body was mirrored, placed as a copy
@@ -115,8 +142,47 @@ fn extrude_cut_preview_on_a_face_sketch_in_a_translated_component_sits_at_the_sk
 fn extrude_cut_preview_on_a_face_sketch_in_a_mirrored_component_sits_at_the_sketch() {
     let (mut s, component, occurrence) = ear(true);
     let (commands, sketch) = two_circle_cut_on_face(&mut s, component, occurrence, [30.0, 30.0, 10.0]);
-    let colors = crate::preview::Colors::from_tokens(&crate::theme::Tokens::dark());
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
     let built = crate::preview::compute(&s, &commands, colors).unwrap();
-    assert_tool_at(&built, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
+    assert_tool_at(&built, colors, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
     let FeatureKind::Sketch { plane: PlaneRef::Face { .. }, .. } = s.doc.feature(sketch).unwrap().kind else { panic!("a sketch on a face") };
+}
+
+/// #22942: the live preview of a pattern of components shows the copies it places, as a pattern
+/// of bodies does. The copies are placements, which only the placed world shows, so the preview
+/// reaches them instead of showing nothing.
+#[test]
+fn pattern_of_components_preview_shows_the_placed_copies() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "PegBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let rect = |extra: Value| {
+        let mut p = json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        vec![("solid.pattern.rectangular".to_string(), p)]
+    };
+    for objects in [json!({"components": ["Peg"]}), json!({"occurrences": [[2]]})] {
+        let built = crate::preview::compute(&s, &rect(objects.clone()), colors).unwrap();
+        // The seed spans 0..10 in x; three copies 20 apart span 0..50.
+        assert!((built.bounds.max.x - 50.0).abs() < 1e-6, "{objects}: {:?}", built.bounds);
+    }
+}
+
+/// #8400: the live preview of a mirror of components shows the copy across the plane, for the
+/// same part and for a new opposite-hand part, not beside the original or not at all.
+#[test]
+fn mirror_of_components_preview_shows_the_copy_across_the_plane() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "PegBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    for how in ["instance", "opposite_hand"] {
+        let cmds = vec![("solid.mirror".to_string(), json!({"components": ["Peg"], "plane": "YZ", "as": how}))];
+        let built = crate::preview::compute(&s, &cmds, colors).unwrap();
+        // The original spans 20..30 in x; its mirror across YZ spans -30..-20.
+        assert!((built.bounds.min.x + 30.0).abs() < 1e-6, "{how}: {:?}", built.bounds);
+    }
 }

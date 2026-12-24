@@ -1,0 +1,276 @@
+//! Groove welds along lines and arcs (T49, Q218 A): two bent sheets 4 thick butted end to end,
+//! each made by sweeping its section along flange 30, a quarter bend of radius 12 (the toe's) and
+//! flange 24. A square butt 2 apart and a 60° V with a land 1 and a gap 2, filled flush, from the
+//! outside of the bend and from the inside: the weld's volume against its closed form (the
+//! section's area along each flange, Pappus round the bend), the picks in both orders, the parts
+//! only read; a sheet with a flange 1.5 tolerances, 1 or 10 shorter.
+//!
+//! Curved T joints (Q218 B): a bent sheet 6 thick standing on a plate's face, its end beveled 45°
+//! from its toe face 4 down to the plate, from the outside of the bend and from the inside; the
+//! plate passed first, and the sheet standing 1 off the plate, refused.
+
+use std::f64::consts::FRAC_PI_2;
+
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcraft_kernel::{Body, Contour, FaceSurface, FillOptions, PathSeg, face_surface, sweep};
+
+use super::{BentPick, BentRefusal, bent_groove_weld};
+use crate::weld_groove::{GrooveRefusal, JointPart};
+
+const T: f64 = 4.0;
+const R: f64 = 12.0;
+const L1: f64 = 30.0;
+const L2: f64 = 24.0;
+const W: f64 = 20.0;
+const GAP: f64 = 2.0;
+const LAND: f64 = 1.0;
+
+/// The toe's run: along x to the bend, a quarter turn about the line through (0, 0, 12) along y,
+/// up z along the second flange `l2` long.
+fn path(l2: f64) -> [PathSeg; 3] {
+    [
+        PathSeg::Line { a: Vec3::new(-L1, 0.0, 0.0), b: Vec3::new(0.0, 0.0, 0.0) },
+        PathSeg::Arc { a: Vec3::new(0.0, 0.0, 0.0), center: Vec3::new(0.0, 0.0, R), axis: Vec3::new(0.0, -1.0, 0.0), angle: FRAC_PI_2 },
+        PathSeg::Line { a: Vec3::new(R, 0.0, R), b: Vec3::new(R, 0.0, R + l2) },
+    ]
+}
+
+/// A sheet swept along [`path`] from its section corners: x across the joint (world -y), y out of
+/// the toe's face (world -z at the start, away from the bend's axis).
+fn sheet(corners: &[(f64, f64)], l2: f64) -> Body {
+    let start = Plane { origin: Vec3::new(-L1, 0.0, 0.0), x: Vec3::new(0.0, -1.0, 0.0), y: Vec3::new(0.0, 0.0, -1.0) };
+    let pts: Vec<Vec2> = corners.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    sweep(&start, &Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() }, &path(l2)).unwrap()
+}
+
+/// The bevel's run across the sheet: (4 - 1) tan 30°.
+fn bevel() -> f64 {
+    (T - LAND) * 30.0_f64.to_radians().tan()
+}
+
+/// The V's section, welded from the toe's side (`side` -1: the sheet below the toe, the outside
+/// of the bend; 1: above it, the inside).
+fn v_weld(side: f64) -> Vec<(f64, f64)> {
+    let (g, o) = (GAP / 2.0, bevel());
+    vec![(-g - o, 0.0), (-g, side * (T - LAND)), (-g, side * T), (g, side * T), (g, side * (T - LAND)), (g + o, 0.0)]
+}
+
+/// Two sheets with a 60° V (see [`v_weld`]), the second's second flange `l2` long.
+fn v_sheets(side: f64, l2: f64) -> (Body, Body) {
+    let (g, o, s) = (GAP / 2.0, bevel(), side);
+    let mut left = vec![(-W, s * T), (-g, s * T), (-g, s * (T - LAND)), (-g - o, 0.0), (-W, 0.0)];
+    let mut right = vec![(g, s * T), (W, s * T), (W, 0.0), (g + o, 0.0), (g, s * (T - LAND))];
+    if side > 0.0 {
+        left.reverse();
+        right.reverse();
+    }
+    (sheet(&left, L2), sheet(&right, l2))
+}
+
+/// The faces of `b` whose surface `keep` takes.
+fn faces_where(b: &Body, keep: impl Fn(&FaceSurface) -> bool) -> Vec<usize> {
+    (0..b.record().faces.len()).filter(|&f| face_surface(b, f).as_ref().is_some_and(&keep)).collect()
+}
+
+/// The groove faces: planes leaning across y (bevels, lands, square ends) but the far end, and
+/// cones (the bevel round the bend).
+fn groove(b: &Body) -> Vec<usize> {
+    faces_where(b, |s| match *s {
+        FaceSurface::Plane { normal, point } => normal.y.abs() > 1e-6 && (point.y.abs() - W).abs() > 1e-9,
+        FaceSurface::Cone { .. } => true,
+        _ => false,
+    })
+}
+
+/// The faces along the toe's run: the first flange's at z 0, the bend's at radius 12, the second
+/// flange's at x 12.
+fn outer(b: &Body) -> Vec<usize> {
+    let got = faces_where(b, |s| match *s {
+        FaceSurface::Plane { normal, point } => {
+            (normal.z.abs() > 0.999 && point.z.abs() < 1e-9) || (normal.x.abs() > 0.999 && (point.x - R).abs() < 1e-9)
+        }
+        FaceSurface::Cylinder { radius, .. } => (radius - R).abs() < 1e-9,
+        _ => false,
+    });
+    assert_eq!(got.len(), 3, "{got:?}");
+    got
+}
+
+fn flush() -> FillOptions {
+    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+}
+
+/// The volume of `section` (x across, y away from the bend's axis, toe at the origin) along both
+/// flanges and turned a quarter turn round the bend (Pappus: its moment about the axis, radius
+/// 12 + y).
+fn closed_form(section: &[(f64, f64)]) -> f64 {
+    let n = section.len();
+    let (mut area, mut moment) = (0.0, 0.0);
+    for i in 0..n {
+        let ((x0, y0), (x1, y1)) = (section[i], section[(i + 1) % n]);
+        let c = x0 * y1 - x1 * y0;
+        area += c / 2.0;
+        moment += (y0 + y1) * c / 6.0;
+    }
+    // the signed sums share the loop's turn: ∫ y dA = moment / sign(area)
+    let (area, moment) = (area.abs(), moment * area.signum());
+    area * (L1 + L2) + FRAC_PI_2 * (R * area + moment)
+}
+
+#[test]
+fn a_square_butt_between_bent_sheets_is_filled_along_both_flanges_and_round_the_bend() {
+    let g = GAP / 2.0;
+    let left = sheet(&[(-W, -T), (-g, -T), (-g, 0.0), (-W, 0.0)], L2);
+    let right = sheet(&[(g, -T), (W, -T), (W, 0.0), (g, 0.0)], L2);
+    let (lf, lo, rf, ro) = (groove(&left), outer(&left), groove(&right), outer(&right));
+    let l = BentPick { part: &left, faces: &lf, outer: &lo };
+    let r = BentPick { part: &right, faces: &rf, outer: &ro };
+    let got = bent_groove_weld([&l, &r], &flush()).unwrap();
+    // 2 x 4 along 30 + 24, and round the bend about its centroid at radius 12 - 2
+    let want = GAP * T * (L1 + L2) + FRAC_PI_2 * (R - T / 2.0) * GAP * T;
+    assert!((closed_form(&[(-g, 0.0), (-g, -T), (g, -T), (g, 0.0)]) - want).abs() < 1e-9);
+    let volume = got.body.volume_at(1e-9).unwrap();
+    assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
+}
+
+#[test]
+fn a_v_groove_between_bent_sheets_is_filled_from_the_outside_of_the_bend() {
+    let (left, right) = v_sheets(-1.0, L2);
+    let before = [left.record().clone(), right.record().clone()];
+    let (lf, lo, rf, ro) = (groove(&left), outer(&left), groove(&right), outer(&right));
+    assert_eq!((lf.len(), rf.len()), (6, 6), "a bevel and a land along each flange and round the bend");
+    let l = BentPick { part: &left, faces: &lf, outer: &lo };
+    let r = BentPick { part: &right, faces: &rf, outer: &ro };
+    let want = closed_form(&v_weld(-1.0));
+    for picks in [[&l, &r], [&r, &l]] {
+        let got = bent_groove_weld(picks, &flush()).unwrap();
+        let volume = got.body.volume_at(1e-9).unwrap();
+        assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
+        assert!(got.notes().is_empty(), "{:?}", got.notes());
+    }
+    assert_eq!([left.record().clone(), right.record().clone()], before, "the parts are only read");
+}
+
+#[test]
+fn a_v_groove_from_the_inside_of_the_bend_fills_outwards() {
+    let (left, right) = v_sheets(1.0, L2);
+    let (lf, lo, rf, ro) = (groove(&left), outer(&left), groove(&right), outer(&right));
+    let l = BentPick { part: &left, faces: &lf, outer: &lo };
+    let r = BentPick { part: &right, faces: &rf, outer: &ro };
+    let got = bent_groove_weld([&l, &r], &flush()).unwrap();
+    let want = closed_form(&v_weld(1.0));
+    let volume = got.body.volume_at(1e-9).unwrap();
+    assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
+}
+
+#[test]
+fn a_sheet_with_a_shorter_flange_is_named() {
+    // 1.5 tolerances short (CodeRabbit on #24123: every reading inside the flange agrees, the
+    // walls' ends are checked at the edge's end), 1 short (CodeRabbit on #24094) and 10 short
+    let tol = crate::weld_groove::zone_tolerance().unwrap() * crate::weld_groove::ALLOWANCE;
+    for short in [1.5 * tol, 1.0, 10.0] {
+        let (left, right) = v_sheets(-1.0, L2 - short);
+        let (lf, lo, rf, ro) = (groove(&left), outer(&left), groove(&right), outer(&right));
+        let l = BentPick { part: &left, faces: &lf, outer: &lo };
+        let r = BentPick { part: &right, faces: &rf, outer: &ro };
+        let got = bent_groove_weld([&l, &r], &flush()).unwrap_err();
+        assert!(matches!(got, BentRefusal::NoSection { part: JointPart::Right, .. }), "{short} short: {got:?}");
+    }
+}
+
+// ---- curved T joints (Q218 B) ----
+
+const STEM: f64 = 6.0;
+const BEVEL: f64 = 4.0;
+
+/// A bent sheet standing on a plate: the sheet [`STEM`] thick swept along [`path`], 20 high above
+/// its toe, its end beveled 45° from the toe down to the plate [`BEVEL`] below it (section `x`
+/// towards the plate, world -y), welded from the outside of the bend (`side` -1) or the inside
+/// (1); the plate 8 thick under it, its face at world y = -`BEVEL` - `lift`. The sheet, the plate
+/// and the plate's face.
+fn tee(side: f64, lift: f64) -> (Body, Body, Vec<usize>) {
+    let s = side;
+    let mut corners = vec![(-20.0, s * STEM), (BEVEL, s * STEM), (BEVEL, s * BEVEL), (0.0, 0.0), (-20.0, 0.0)];
+    if side > 0.0 {
+        corners.reverse();
+    }
+    let stem = sheet(&corners, L2);
+    let face = -BEVEL - lift;
+    let from = Plane { origin: Vec3::new(0.0, face, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let outline = [(-50.0, -30.0), (50.0, -30.0), (50.0, 70.0), (-50.0, 70.0)].map(|(x, y)| Vec2::new(x, y));
+    let path = [PathSeg::Line { a: from.origin, b: Vec3::new(0.0, face - 8.0, 0.0) }];
+    let plate = sweep(&from, &Region2 { outer: Loop2::polygon(&outline), holes: Vec::new() }, &path).unwrap();
+    let top = faces_where(&plate, |s| matches!(*s, FaceSurface::Plane { normal, point } if normal.y.abs() > 0.999 && (point.y - face).abs() < 1e-9));
+    assert_eq!(top.len(), 1, "{top:?}");
+    (stem, plate, top)
+}
+
+/// The sheet's bevel: planes leaning across world y along the flanges, a cone round the bend.
+fn tee_bevel(b: &Body) -> Vec<usize> {
+    faces_where(b, |s| match *s {
+        FaceSurface::Plane { normal, .. } => normal.y.abs() > 1e-6 && normal.y.abs() < 0.999,
+        FaceSurface::Cone { .. } => true,
+        _ => false,
+    })
+}
+
+#[test]
+fn a_bent_sheet_beveled_on_a_plate_is_filled_along_both_flanges_and_round_the_bend() {
+    for side in [-1.0, 1.0] {
+        let (stem, plate, top) = tee(side, 0.0);
+        let before = [stem.record().clone(), plate.record().clone()];
+        let (bevel, toe) = (tee_bevel(&stem), outer(&stem));
+        assert_eq!(bevel.len(), 3, "a bevel along each flange and round the bend");
+        let s = BentPick { part: &stem, faces: &bevel, outer: &toe };
+        let p = BentPick { part: &plate, faces: &top, outer: &top };
+        let got = bent_groove_weld([&s, &p], &flush()).unwrap();
+        // the triangle from the toe down the bevel to the plate and back along the plate, flush
+        // with the sheet's toe face
+        let want = closed_form(&[(0.0, 0.0), (BEVEL, side * BEVEL), (BEVEL, 0.0)]);
+        let volume = got.body.volume_at(1e-9).unwrap();
+        assert!((volume - want).abs() <= 1e-6 * want, "side {side}: {volume} != {want}");
+        assert!(got.notes().is_empty(), "{:?}", got.notes());
+        assert_eq!([stem.record().clone(), plate.record().clone()], before, "the parts are only read");
+    }
+}
+
+#[test]
+fn a_curved_t_joint_with_the_plate_first_or_the_sheet_off_the_plate_is_refused() {
+    let (stem, plate, top) = tee(-1.0, 0.0);
+    let (bevel, toe) = (tee_bevel(&stem), outer(&stem));
+    let s = BentPick { part: &stem, faces: &bevel, outer: &toe };
+    let p = BentPick { part: &plate, faces: &top, outer: &top };
+    let got = bent_groove_weld([&p, &s], &flush()).unwrap_err();
+    assert!(matches!(got, BentRefusal::Groove(GrooveRefusal::Invalid(_))), "{got:?}");
+    let (stem, plate, top) = tee(-1.0, 1.0);
+    let (bevel, toe) = (tee_bevel(&stem), outer(&stem));
+    let s = BentPick { part: &stem, faces: &bevel, outer: &toe };
+    let p = BentPick { part: &plate, faces: &top, outer: &top };
+    let got = bent_groove_weld([&s, &p], &flush()).unwrap_err();
+    assert_eq!(got, BentRefusal::Groove(GrooveRefusal::StemOffThroughPart { part: JointPart::Left }));
+}
+
+/// T216: the V between the two bent sheets, both turned 37° about (1, 2, 3), moved by
+/// (10, -20, 5) and read back from their records, is the weld built in place moved the same way.
+#[test]
+fn the_weld_between_bent_sheets_follows_them_turned_and_read_back() {
+    let (left, right) = v_sheets(-1.0, L2);
+    let (lf, lo, rf, ro) = (groove(&left), outer(&left), groove(&right), outer(&right));
+    let move_it = |b: &Body| {
+        let m = solidcraft_kernel::transform(b, Vec3::new(10.0, -20.0, 5.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), 37f64.to_radians()).unwrap();
+        Body::from_record(m.record().clone()).unwrap()
+    };
+    let build = |left: &Body, right: &Body| {
+        let l = BentPick { part: left, faces: &lf, outer: &lo };
+        let r = BentPick { part: right, faces: &rf, outer: &ro };
+        bent_groove_weld([&l, &r], &flush()).unwrap().body
+    };
+    let here = build(&left, &right);
+    let there = build(&move_it(&left), &move_it(&right));
+    let (vh, vt) = (here.volume_at(1e-9).unwrap(), there.volume_at(1e-9).unwrap());
+    assert!((vh - vt).abs() <= 1e-6 * vh, "volume {vh} here, {vt} there");
+    let (a, b) = (move_it(&here).exact_bounds().unwrap(), there.exact_bounds().unwrap());
+    for (p, q) in [(a.min, b.min), (a.max, b.max)] {
+        assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && (p.z - q.z).abs() < 1e-6, "{a:?} against {b:?}");
+    }
+}

@@ -1,0 +1,583 @@
+//! What an [`ExportModel`] becomes in cadmpeg's neutral model and in the files cadmpeg writes:
+//! models built by hand from boxes and a cylinder, with the values the design's own readers give
+//! (the design's walk, shown placements, looks) written out.
+
+// They read and write exact shapes through solidcore-cadir (the `cadir` feature).
+#![cfg(feature = "cadir")]
+
+use std::collections::{HashMap, HashSet};
+
+use cad_values::Vec3;
+use solidcraft_doc::appearance::Look;
+use solidcraft_doc::{IDENTITY, MAX_PLACEMENT_DEPTH};
+
+use super::*;
+use crate::export_build::{self, Writes};
+
+/// The mesh the design is drawn with for `body`, as io makes it.
+fn mesh_of(body: &solidcraft_kernel::Body) -> Result<solidcraft_geom::Mesh, String> {
+    body.mesh(&solidcraft_kernel::MeshTolerance::chord(body.size() * 2e-4)).map_err(|e| e.to_string())
+}
+
+/// A 10 × 20 × 30 mm box with its corner at `at`.
+fn block(at: Vec3) -> solidcraft_kernel::Body {
+    solidcraft_kernel::box_solid(at, at + Vec3::new(10.0, 20.0, 30.0)).unwrap()
+}
+
+fn body(name: &str, body: &solidcraft_kernel::Body) -> ExportBody {
+    ExportBody {
+        name: name.into(),
+        definition: name.into(),
+        is_mesh: body.is_mesh(),
+        record: solidcraft_kernel::shared_brep_record(body).map_err(|e| e.to_string()),
+        mesh: Some(mesh_of(body)),
+        offset: None,
+        source_transform: IDENTITY,
+        look: None,
+        colour: None,
+        opacity: 1.0,
+        face_looks: Vec::new(),
+    }
+}
+
+fn shown(b: ExportBody) -> ShownBody {
+    ShownBody { body: b, hidden: false }
+}
+
+/// A model of the bodies `shown` (the whole design, with no components).
+pub(crate) fn flat(name: &str, shown: Vec<ShownBody>) -> ExportModel {
+    ExportModel {
+        name: name.into(),
+        whole: true,
+        shown: Ok(shown),
+        structure: None,
+        physics: None,
+        surfaces: Vec::new(),
+        decals: Vec::new(),
+        optics: Vec::new(),
+    }
+}
+
+fn options(name: &str) -> ExportOptions {
+    ExportOptions { name: name.into(), ..Default::default() }
+}
+
+/// `model` as CADIR for OpenUSD, as `export` builds it.
+fn cadir(model: &ExportModel) -> export_build::Built {
+    export_build::design_for(model, &options("design.usda"), &model.surfaces, &model.decals, "design", Writes::USD).unwrap()
+}
+
+fn placement(id: u64, component: u64, parent: u64, name: &str) -> ExportPlacement {
+    ExportPlacement { id, component, parent, name: name.into(), transform: IDENTITY, grounded: false }
+}
+
+/// The ids of the galvanometer's frame and needle components, and of its placements: the frame at
+/// the root, and the needle placed twice in it.
+const FRAME: u64 = 1;
+const NEEDLE: u64 = 2;
+const FRAME_AT: u64 = 10;
+const NEEDLE_AT: [u64; 2] = [11, 12];
+
+/// A frame holding a needle placed twice, one body in each component (named `frame` and
+/// `needle`); `hidden` holds the needle placements the view hides, and `hidden_in` how many of
+/// the needle's shown placements hide its body.
+fn galvanometer(frame: &solidcraft_kernel::Body, needle: &solidcraft_kernel::Body, hidden: &[usize], hidden_in: usize) -> ExportModel {
+    let paths: Vec<Vec<u64>> = NEEDLE_AT.iter().map(|n| vec![FRAME_AT, *n]).collect();
+    let shown_needles: Vec<Vec<u64>> = paths.iter().enumerate().filter(|(k, _)| !hidden.contains(k)).map(|(_, p)| p.clone()).collect();
+    let part = |b: ExportBody, component, hidden_in| Part { body: b, frame_error: None, component, hidden_in, mass: None };
+    let structure = Structure {
+        components: vec![Component { id: FRAME, name: "Frame".into() }, Component { id: NEEDLE, name: "Needle".into() }],
+        placements: vec![
+            placement(FRAME_AT, FRAME, 0, "Frame:1"),
+            placement(NEEDLE_AT[0], NEEDLE, FRAME, "Needle:1"),
+            placement(NEEDLE_AT[1], NEEDLE, FRAME, "Needle:2"),
+        ],
+        parts: vec![part(body("frame", frame), FRAME, 0), part(body("needle", needle), NEEDLE, hidden_in)],
+        walked: [vec![], vec![FRAME_AT], paths[0].clone(), paths[1].clone()].into_iter().collect(),
+        complete: true,
+        shown: HashMap::from([(0, vec![vec![]]), (FRAME, vec![vec![FRAME_AT]]), (NEEDLE, shown_needles)]),
+        hidden_placements: hidden.iter().map(|k| paths[*k].clone()).collect(),
+        unplaced: None,
+    };
+    ExportModel { structure: Some(structure), ..flat("Galvanometer", vec![shown(body("frame", frame)), shown(body("needle", needle))]) }
+}
+
+/// The two needle placements' paths.
+fn needles() -> Vec<Vec<u64>> {
+    NEEDLE_AT.iter().map(|n| vec![FRAME_AT, *n]).collect()
+}
+
+/// A 2 × 2 RGBA PNG.
+fn tiny_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255u8; 16]).unwrap();
+    }
+    out
+}
+
+/// One box's surface plan: a base-colour image projected along x and y, 10 mm a repeat along x
+/// and 20 mm along y, the image's v as stored.
+fn box_surface(body: &str) -> SurfacePlan {
+    SurfacePlan {
+        setup: "Studio".into(),
+        definition: body.into(),
+        component: 0,
+        path: Vec::new(),
+        world: body.into(),
+        origin: [0.0; 3],
+        u: [10.0, 0.0, 0.0],
+        v: [0.0, 20.0, 0.0],
+        flip_v: false,
+        normal_strength: 1.0,
+        base_color: Some(SurfaceMap { sha256: "f00d".into(), bytes: std::sync::Arc::from(tiny_png()) }),
+        normal: None,
+        roughness: None,
+        metallic: None,
+    }
+}
+
+/// `plan` with its base-colour image named `sha`.
+fn with_image(mut plan: SurfacePlan, sha: &str) -> SurfacePlan {
+    plan.base_color = Some(SurfaceMap { sha256: sha.into(), bytes: std::sync::Arc::from(tiny_png()) });
+    plan
+}
+
+/// Glass of index `ior`, without absorption, for body `body`.
+fn glass(body: &str, ior: f64) -> OpticsPlan {
+    OpticsPlan {
+        setup: "Glass".into(),
+        definition: body.into(),
+        component: 0,
+        path: Vec::new(),
+        world: body.into(),
+        ior,
+        absorption_per_mm: [0.0; 3],
+        thin_sheet: false,
+    }
+}
+
+/// The OpenPBR transmission properties of the appearances of `built` with optics: each one's index
+/// of refraction and base colour.
+fn optical(built: &export_build::Built) -> Vec<(Option<f64>, Option<[f32; 4]>)> {
+    built
+        .ir
+        .model
+        .appearances
+        .iter()
+        .filter(|a| a.properties.keys().any(|k| k.as_str().ends_with("transmission_weight")))
+        .map(|a| {
+            let ior = a.properties.iter().find(|(k, _)| k.as_str() == "ior").map(|(_, v)| v.get());
+            (ior, a.base_color.map(|c| [c.r(), c.g(), c.b(), c.a()]))
+        })
+        .collect()
+}
+
+/// A chain of components nested two levels past [`MAX_PLACEMENT_DEPTH`] is written as far as the
+/// design's own walk (the display's) reaches it: one occurrence for each placement that walk
+/// holds, its deepest one level past the depth, and a warning for the rest.
+#[test]
+fn placements_are_written_as_deep_as_the_design_walks_them() {
+    let one = block(Vec3::ZERO);
+    let levels = MAX_PLACEMENT_DEPTH as u64 + 2;
+    let mut walked: HashSet<Vec<u64>> = HashSet::from([vec![]]);
+    walked.extend((1..=MAX_PLACEMENT_DEPTH as u64 + 1).map(|k| (1..=k).collect::<Vec<u64>>()));
+    let structure = Structure {
+        components: (1..=levels).map(|k| Component { id: k, name: format!("Level {}", k - 1) }).collect(),
+        placements: (1..=levels).map(|k| placement(k, k, k - 1, &format!("Level {}:1", k - 1))).collect(),
+        parts: vec![Part { body: body("Body1", &one), frame_error: None, component: 0, hidden_in: 0, mass: None }],
+        walked: walked.clone(),
+        complete: false,
+        shown: HashMap::new(),
+        hidden_placements: HashSet::new(),
+        unplaced: None,
+    };
+    let model = ExportModel { structure: Some(structure), ..flat("Chain", vec![shown(body("Body1", &one))]) };
+    let built = cadir(&model);
+    assert_eq!(walked.iter().map(Vec::len).max(), Some(MAX_PLACEMENT_DEPTH + 1));
+    // The design's walk holds the root too, as the written root occurrence.
+    assert_eq!(built.ir.model.occurrences.len(), walked.len(), "{:?}", built.warnings);
+    assert!(built.warnings.iter().any(|w| w.contains("too large or too deep")), "{:?}", built.warnings);
+}
+
+/// A face with a look of its own becomes a triangle group of the mesh bound to its own material;
+/// the rest keep the body's. The top face of the 10 × 20 × 30 mm box is the one at z = 30, so
+/// every triangle of its group lies there.
+#[test]
+fn a_face_with_its_own_look_gets_its_own_material() {
+    let one = block(Vec3::ZERO);
+    let mesh = mesh_of(&one).unwrap();
+    let on_top = |t: &[u32; 3]| t.iter().all(|&v| (mesh.positions[v as usize].z - 30.0).abs() < 1e-9);
+    let top = mesh.triangles.iter().zip(&mesh.tri_face).find(|(t, _)| on_top(t)).map(|(_, f)| *f).unwrap();
+    let mut red = Look::custom([255, 0, 0], 1.0);
+    red.name = "Red".into();
+    let mut b = body("Body1", &one);
+    b.look = Some(Look::custom([200, 200, 200], 1.0));
+    b.face_looks = vec![(top as usize, red)];
+    let built = cadir(&flat("Box", vec![shown(b)]));
+    let model_ir = &built.ir.model;
+    let t = &model_ir.tessellations[0];
+    let groups = t.triangle_groups();
+    let top = groups.iter().find(|g| g.source_id.is_some()).unwrap_or_else(|| panic!("no face group: {groups:?}"));
+    let (points, triangles) = (t.vertices(), t.triangles());
+    for &i in &top.triangles {
+        for &v in &triangles[i as usize] {
+            assert!((points[v as usize].get().z - 30.0).abs() < 1e-9, "a triangle of the face's group is off the top face");
+        }
+    }
+    // The top face is two triangles at least, and the other five faces are not in its group.
+    assert!(top.triangles.len() >= 2 && top.triangles.len() < triangles.len());
+    let red = model_ir.appearances.iter().find(|a| a.name.as_deref() == Some("Red")).unwrap();
+    let bound = |pick: fn(&cadmpeg_ir::appearance::AppearanceTarget) -> bool| {
+        model_ir.appearance_bindings.iter().filter(|b| b.appearance == red.id && pick(&b.target)).count()
+    };
+    use cadmpeg_ir::appearance::AppearanceTarget as T;
+    assert_eq!(bound(|t| matches!(t, T::TriangleGroup { .. })), 1);
+    assert_eq!(bound(|t| matches!(t, T::Face(_))), 0);
+}
+
+/// Placements of a component the design does not have are left out once, and the rest keep their
+/// place among all their parent's children: a damaged design with many of them under a part
+/// placed twice still finishes, each needle at the ordinal the design gives it.
+#[test]
+fn placements_of_missing_components_keep_the_others_ordinals() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    let structure = model.structure.as_mut().unwrap();
+    let missing = |i: u64, parent: u64| placement(u64::MAX - i, u64::MAX - i, parent, &format!("Missing {i}"));
+    // One before the needles in their frame, and many under the needle placed twice.
+    structure.placements.insert(1, missing(0, FRAME));
+    structure.placements.extend((1..5_000).map(|i| missing(i, NEEDLE)));
+    let built = cadir(&model);
+    let occurrences = &built.ir.model.occurrences;
+    assert!(occurrences.iter().all(|o| !o.name.as_deref().unwrap_or("").starts_with("Missing")));
+    let mut ordinals: Vec<u32> =
+        occurrences.iter().filter(|o| o.name.as_deref().is_some_and(|n| n.starts_with("Needle"))).map(|o| o.ordinal).collect();
+    ordinals.sort_unstable();
+    assert_eq!(ordinals, [1, 2]);
+}
+
+/// With physics, a frame placed twice grounds its grounded needle in both placements, as the
+/// design does, and every placement of a part with mass is a rigid body, joined or not: the two
+/// frames and the four needles.
+#[test]
+fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    let second_frame_at = 13;
+    let structure = model.structure.as_mut().unwrap();
+    structure.placements.push(placement(second_frame_at, FRAME, 0, "Frame:2"));
+    // Only the first needle placement is grounded.
+    structure.placements.iter_mut().filter(|p| p.component == NEEDLE).take(1).for_each(|p| p.grounded = true);
+    structure.walked.extend(needles().into_iter().map(|p| std::iter::once(second_frame_at).chain(p.into_iter().skip(1)).collect::<Vec<u64>>()));
+    structure.walked.insert(vec![second_frame_at]);
+    let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+    structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    let options = ExportOptions { physics: true, ..options("design.usda") };
+    let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
+    let grounded = built.ir.model.assembly_joints.iter().filter(|j| j.native_ref.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
+    assert_eq!(grounded, 2, "{:?}", built.warnings);
+    assert_eq!(built.ir.model.rigid_bodies.len(), 6, "{:?}", built.warnings);
+}
+
+/// A hidden placement's image does not count: the needle's shown placement has image B, its
+/// hidden one image A, and B is written with no warning.
+#[test]
+fn the_shown_placements_image_is_written_when_a_hidden_one_differs() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let paths = needles();
+    let plan = |path: &Vec<u64>, sha: &str| {
+        let mut p = with_image(box_surface("needle"), sha);
+        p.component = NEEDLE;
+        p.path = path.clone();
+        p
+    };
+    let mut model = galvanometer(&frame, &needle, &[0], 0);
+    model.surfaces = vec![plan(&paths[0], "aaaa"), plan(&paths[1], "bbbb")];
+    let built = cadir(&model);
+    assert!(!built.warnings.iter().any(|w| w.contains("different images")), "{:?}", built.warnings);
+    let assets: Vec<&str> = built.ir.model.assets.iter().map(|a| a.id.as_str()).collect();
+    assert!(assets.iter().any(|a| a.ends_with("bbbb")) && !assets.iter().any(|a| a.ends_with("aaaa")), "{assets:?}");
+}
+
+/// Two placements with the same base colour and different half-strength normal maps, which are
+/// left out of both, share the base colour.
+#[test]
+fn normal_maps_left_out_do_not_tell_placements_apart() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let plan = |path: &Vec<u64>, normal: &str| {
+        let mut p = box_surface("needle");
+        p.component = NEEDLE;
+        p.path = path.clone();
+        p.normal_strength = 0.5;
+        p.normal = Some(SurfaceMap { sha256: normal.into(), bytes: std::sync::Arc::from(tiny_png()) });
+        p
+    };
+    let paths = needles();
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    model.surfaces = vec![plan(&paths[0], "n1"), plan(&paths[1], "n2")];
+    let built = cadir(&model);
+    assert!(!built.warnings.iter().any(|w| w.contains("different images")), "{:?}", built.warnings);
+    assert!(built.ir.model.assets.iter().any(|a| a.id.as_str().ends_with("f00d")), "{:?}", built.warnings);
+}
+
+/// Two bodies of colours (imported red and blue) and no look of their own.
+fn coloured_pair(boxes: &[solidcraft_kernel::Body; 2]) -> ExportModel {
+    let coloured = |name: &str, body_: &solidcraft_kernel::Body, colour| {
+        let mut b = body(name, body_);
+        b.colour = Some(colour);
+        shown(b)
+    };
+    flat("Pair", vec![coloured("Body1", &boxes[0], [1.0, 0.0, 0.0]), coloured("Body2", &boxes[1], [0.0, 0.0, 1.0])])
+}
+
+/// Two bodies with no look of their own, one imported red and one blue, given the same roughness
+/// image, keep their own colours: two textured appearances, not one.
+#[test]
+fn bodies_of_different_colours_with_one_image_keep_their_colours() {
+    let boxes = [block(Vec3::ZERO), block(Vec3::new(50.0, 0.0, 0.0))];
+    let mut model = coloured_pair(&boxes);
+    model.surfaces = ["Body1", "Body2"]
+        .iter()
+        .map(|b| {
+            let mut p = box_surface(b);
+            p.roughness = p.base_color.take();
+            p
+        })
+        .collect();
+    let built = cadir(&model);
+    let textured: Vec<_> = built.ir.model.appearances.iter().filter(|a| !a.textures.is_empty()).map(|a| a.base_color).collect();
+    assert_eq!(textured.len(), 2, "{textured:?}");
+    assert_ne!(textured[0], textured[1], "{textured:?}");
+}
+
+/// The pictures shown on the model are written with the whole design only: a picture belongs to
+/// no body, so an export of chosen bodies cannot tell its own from another body's, and leaves them
+/// out with a warning.
+#[test]
+fn chosen_bodies_leave_the_pictures_out() {
+    let one = block(Vec3::ZERO);
+    let corners = [[0.0, 0.0, 30.0], [10.0, 0.0, 30.0], [10.0, 5.0, 30.0], [0.0, 5.0, 30.0]];
+    let image = SurfaceMap { sha256: "f00d".into(), bytes: std::sync::Arc::from(tiny_png()) };
+    let decals = vec![DecalPlan { name: "Logo".into(), component: 0, local: corners, world: corners, image }];
+    let logo = |built: &export_build::Built| built.ir.model.bodies.iter().any(|b| b.name.as_deref() == Some("Logo"));
+    let mut model = flat("Box", vec![shown(body("Body1", &one))]);
+    model.decals = decals;
+    let all = cadir(&model);
+    assert!(logo(&all), "{:?}", all.warnings);
+    model.whole = false;
+    let chosen = cadir(&model);
+    assert!(!logo(&chosen));
+    assert!(chosen.warnings.iter().any(|w| w.contains("pictures shown on the model are not written")), "{:?}", chosen.warnings);
+}
+
+/// A hidden placement's optics do not count: the needle's shown placement is glass of index
+/// 1.52, its hidden one 1.33, and 1.52 is written with no warning.
+#[test]
+fn the_shown_placements_optics_are_written_when_a_hidden_one_differs() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let paths = needles();
+    let plan = |path: &Vec<u64>, ior: f64| {
+        let mut p = glass("needle", ior);
+        p.component = NEEDLE;
+        p.path = path.clone();
+        p
+    };
+    let mut model = galvanometer(&frame, &needle, &[0], 0);
+    model.optics = vec![plan(&paths[0], 1.33), plan(&paths[1], 1.52)];
+    let built = cadir(&model);
+    assert!(!built.warnings.iter().any(|w| w.contains("different optics")), "{:?}", built.warnings);
+    let iors: Vec<Option<f64>> = optical(&built).into_iter().map(|(ior, _)| ior).collect();
+    assert_eq!(iors, [Some(1.52)], "{:?}", built.warnings);
+}
+
+/// Two bodies with no look of their own, one imported red and one blue, given the same optics,
+/// keep their own colours: two glass appearances, not one.
+#[test]
+fn bodies_of_different_colours_with_one_glass_keep_their_colours() {
+    let boxes = [block(Vec3::ZERO), block(Vec3::new(50.0, 0.0, 0.0))];
+    let mut model = coloured_pair(&boxes);
+    model.optics = vec![glass("Body1", 1.5), glass("Body2", 1.5)];
+    let built = cadir(&model);
+    let colours: Vec<Option<[f32; 4]>> = optical(&built).into_iter().map(|(_, c)| c).collect();
+    assert_eq!(colours.len(), 2, "{colours:?}");
+    assert_ne!(colours[0], colours[1], "{colours:?}");
+}
+
+/// A Rhino file as cadmpeg reads it back.
+fn rhino_model(bytes: &[u8]) -> cadmpeg_ir::document::CadIr {
+    let (format, decoded) = crate::decode::decode("x.3dm", "3dm", bytes, &["rhino"], DEFAULT_MAX_BYTES).unwrap();
+    assert_eq!(format, "rhino");
+    decoded.into_parts().0
+}
+
+/// A body exports to Rhino as an exact solid named after the body.
+#[test]
+fn a_box_exports_to_rhino_named_after_the_body() {
+    let one = block(Vec3::ZERO);
+    let exported = export(&flat("Block", vec![shown(body("Body1", &one))]), Format::Rhino, &options("block.3dm")).unwrap();
+    assert!(exported.bytes.starts_with(b"3D Geometry File Format "), "{:?}", exported.bytes.get(..32));
+    assert!(exported.warnings.is_empty(), "{:?}", exported.warnings);
+    let ir = rhino_model(&exported.bytes);
+    let names: Vec<_> = ir.model.bodies.iter().filter_map(|b| b.name.clone()).collect();
+    assert_eq!(names, vec!["Body1".to_string()]);
+}
+
+/// A body's look is its colour in the Rhino file, sRGB as SolidCraft keeps it (a Rhino colour is
+/// the bytes themselves); a cylinder, whose round faces cadmpeg's Rhino writer cannot write
+/// exactly yet, is written as its mesh, and that mesh spans the cylinder: radius 6 mm, 15 mm high,
+/// at x = 80 mm.
+#[test]
+fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
+    let one = block(Vec3::ZERO);
+    let cylinder = solidcraft_kernel::cylinder(Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let look = |rgb| Some(Look::custom(rgb, 1.0));
+    let (mut a, mut b) = (body("Body1", &one), body("Body2", &cylinder));
+    (a.look, b.look) = (look([255, 128, 0]), look([0, 64, 255]));
+    let exported = export(&flat("Parts", vec![shown(a), shown(b)]), Format::Rhino, &options("parts.3dm")).unwrap();
+    let ir = rhino_model(&exported.bytes);
+    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
+    let c = block.color.unwrap();
+    assert_eq!([c.r(), c.g(), c.b(), c.a()], [1.0, 128.0 / 255.0, 0.0, 1.0]);
+    let [mesh] = ir.model.tessellations.as_slice() else { panic!("one mesh: {}", ir.model.tessellations.len()) };
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in mesh.vertices() {
+        let p = p.get();
+        for (k, v) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[k] = lo[k].min(v);
+            hi[k] = hi[k].max(v);
+        }
+    }
+    for (got, want) in lo.iter().chain(&hi).zip([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]) {
+        // Within the mesh's chord tolerance (2e-4 of the cylinder's 22.6 mm diagonal).
+        assert!((got - want).abs() < 0.01, "{lo:?} {hi:?}");
+    }
+}
+
+/// A hidden body Rhino writes as its exact shape is hidden in the file; a hidden cylinder, which
+/// cadmpeg's Rhino writer writes as a mesh with no visibility, is said to be written shown.
+#[test]
+fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
+    let one = block(Vec3::ZERO);
+    let cylinder = solidcraft_kernel::cylinder(Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let hidden = |name, b| ShownBody { hidden: true, ..shown(body(name, b)) };
+    let model = flat("Parts", vec![hidden("Body1", &one), hidden("Body2", &cylinder)]);
+    let exported = export(&model, Format::Rhino, &options("parts.3dm")).unwrap();
+    let said = |name: &str| exported.warnings.iter().any(|w| w.starts_with(&format!("{name}: hidden, but written shown")));
+    assert!(said("Body2"), "{:?}", exported.warnings);
+    assert!(!said("Body1"), "{:?}", exported.warnings);
+    let ir = rhino_model(&exported.bytes);
+    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
+    assert_eq!(block.visible, Some(false));
+}
+
+/// A body with an exact B-rep whose display mesh cannot be made is written as its B-rep alone,
+/// with a warning naming it; the meshes' size cap stays fatal, and so does a failed mesh of a body
+/// with no exact shape, which has nothing else to be written as.
+#[test]
+fn a_failed_display_mesh_keeps_the_exact_body() {
+    use export_build::{Unmeshed, kept_without_mesh};
+    let mut warnings = Vec::new();
+    let failed = || Err(Unmeshed::Failed("could not be meshed: no face meshed".into()));
+    assert!(matches!(kept_without_mesh(failed(), true, "Body1", &mut warnings), Ok(None)));
+    assert_eq!(warnings, vec!["Body1: its mesh was not written (could not be meshed: no face meshed), so the file's writer meshes it".to_string()]);
+    let e = kept_without_mesh(failed(), false, "Body1", &mut warnings).err();
+    assert_eq!(e.as_deref(), Some("Body1: could not be meshed: no face meshed"));
+    let large = Err(Unmeshed::TooLarge("Body1: the meshes are too large for the file".into()));
+    let e = kept_without_mesh(large, true, "Body1", &mut warnings).err();
+    assert_eq!(e.as_deref(), Some("Body1: the meshes are too large for the file"));
+    assert_eq!(warnings.len(), 1);
+    assert!(kept_without_mesh(Ok(solidcraft_geom::Mesh::default()), false, "Body1", &mut warnings).unwrap().is_some());
+}
+
+/// In a meshes-only export, a body whose mesh fails is written as its exact shape, when it has
+/// one; a mesh body has none, a mesh that passes the size cap stays fatal, and an export with exact
+/// shapes keeps its own rule.
+#[test]
+fn a_meshes_only_export_falls_back_to_the_exact_shape() {
+    use export_build::{Unmeshed, shape_instead};
+    let failed = Err(Unmeshed::Failed("no face meshed".into()));
+    let large = Err(Unmeshed::TooLarge("too large".into()));
+    assert!(shape_instead(&failed, true, false));
+    assert!(!shape_instead(&failed, true, true));
+    assert!(!shape_instead(&failed, false, false));
+    assert!(!shape_instead(&large, true, false));
+    assert!(!shape_instead(&Ok(solidcraft_geom::Mesh::default()), true, false));
+}
+
+/// cadmpeg's single-precision loss is kept quiet for a mesh beside an exact B-rep, and for a mesh
+/// alone whose rounding is within the weld distance; it is said for a mesh alone so far from the
+/// origin for its size that its points round past it. A 1 mm triangle at x = 1e9 mm: single
+/// precision rounds there to within 1e9 · 2⁻²⁴ ≈ 60 mm, past its weld distance of 1e-6 mm.
+#[test]
+fn single_precision_is_said_for_a_mesh_alone_that_it_moves() {
+    use cadmpeg_ir::ids::BodyId;
+    use cadmpeg_ir::math::Point3;
+    use cadmpeg_ir::tessellation::{Tessellation, TessellationId, TessellationMesh};
+    use cadmpeg_ir::topology::{Body, BodyKind};
+    let triangle = |at: f64, body: Option<&str>| {
+        let positions = vec![Point3::new(at, 0.0, 0.0), Point3::new(at + 1.0, 0.0, 0.0), Point3::new(at, 1.0, 0.0)];
+        let lanes = TessellationMesh::from_list_lanes(positions, vec![[0, 1, 2]], None).unwrap();
+        let id = TessellationId::try_from("test:model:tessellation#0".to_string()).unwrap();
+        Tessellation::new(id, lanes, Vec::new()).unwrap().with_body(body.map(|b| BodyId::try_from(b.to_string()).unwrap()))
+    };
+    let body = |id: &str, regions: Vec<cadmpeg_ir::ids::RegionId>| Body {
+        id: BodyId::try_from(id.to_string()).unwrap(),
+        kind: BodyKind::General,
+        regions,
+        transform: None,
+        name: None,
+        color: None,
+        visible: None,
+    };
+    let with = |t: Tessellation, b: Option<Body>| {
+        let mut ir = cadmpeg_ir::document::CadIr::empty();
+        ir.model.tessellations.push(t);
+        ir.model.bodies.extend(b);
+        ir
+    };
+    let region = cadmpeg_ir::ids::RegionId::try_from("test:model:region#0".to_string()).unwrap();
+    let rounds = |ir| export_write::mesh_only_rounds(&ir);
+    // Alone, near the origin and far from it.
+    assert!(!rounds(with(triangle(10.0, None), None)));
+    assert!(rounds(with(triangle(1e9, None), None)));
+    // A bound mesh of a body with no regions is the body's only geometry too.
+    assert!(rounds(with(triangle(1e9, Some("test:model:body#0")), Some(body("test:model:body#0", Vec::new())))));
+    // Beside an exact B-rep, the B-rep keeps double precision.
+    assert!(!rounds(with(triangle(1e9, Some("test:model:body#0")), Some(body("test:model:body#0", vec![region])))));
+}
+
+/// A file name picks OpenUSD's encoding: `.usda` text, `.usdc` and `.usd` binary, `.usdz` a package.
+#[test]
+fn a_usd_file_name_picks_its_encoding() {
+    let target = export_write::usd_target;
+    assert_eq!([target("x.usda"), target("x.usdc"), target("x.usd"), target("x.usdz")], [Some("usda"), Some("usdc"), Some("usdc"), Some("usdz")]);
+}
+
+/// A shape the writer writes is exported with no mesh given, and one it cannot write (a cylinder to
+/// Rhino) asks for its mesh, listed with every other such body, and is then written as its mesh.
+#[test]
+fn a_mesh_is_asked_for_only_where_the_shape_cannot_be_written() {
+    let one = block(Vec3::ZERO);
+    let cylinder = solidcraft_kernel::cylinder(Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let meshless = |name: &str, b: &solidcraft_kernel::Body| {
+        let mut e = body(name, b);
+        e.mesh = None;
+        shown(e)
+    };
+    let written = export(&flat("Block", vec![meshless("Body1", &one)]), Format::Rhino, &options("block.3dm")).unwrap();
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+    let mut model = flat("Parts", vec![meshless("Body1", &cylinder)]);
+    assert!(matches!(export(&model, Format::Rhino, &options("parts.3dm")), Err(ExchangeError::MeshesWanted(w)) if w == [0]));
+    model.shown.as_mut().unwrap()[0].body.mesh = Some(mesh_of(&cylinder));
+    let exported = export(&model, Format::Rhino, &options("parts.3dm")).unwrap();
+    assert!(exported.warnings.iter().any(|w| w.starts_with("Body1: written as its mesh only")), "{:?}", exported.warnings);
+    let many = flat("Parts", vec![meshless("Body1", &one), meshless("Body2", &cylinder), meshless("Body3", &cylinder)]);
+    assert!(matches!(export(&many, Format::Rhino, &options("parts.3dm")), Err(ExchangeError::MeshesWanted(w)) if w == [1, 2]));
+}

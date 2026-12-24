@@ -19,9 +19,9 @@ use sha2::{Digest, Sha256};
 const MARKER: &str = "/* @build */";
 const SW: &str = "sw.js";
 const BUILD: &str = "build.json";
-/// Files the app fetches only when it needs them (Japanese ~4.7 MB and Chinese subsets under
-/// `fonts/` in apps/solidcraft-web): not kept for offline use, so not every user downloads them.
-/// The worker leaves them to the network.
+/// Files the app fetches only when it needs them (Japanese ~4.7 MB and the Chinese and Korean
+/// subsets under `fonts/` in apps/solidcraft-web): not kept for offline use, so not every user
+/// downloads them. The worker leaves them to the network.
 const ON_DEMAND: &[&str] = &["fonts/"];
 /// The version that makes sw.js retire (the template's own).
 const RETIRE_VERSION: &str = "dev";
@@ -171,5 +171,26 @@ mod tests {
         assert_eq!(build["version"], version.as_str());
         assert_eq!(build["files"][1], json!({ "file": "snippets/a.js", "sha256": sha256(b"abc") }));
         assert_eq!(build["files"][0]["file"], "index.html");
+    }
+
+    #[test]
+    fn the_release_web_build_uses_the_smaller_download_profile() {
+        let read = |path: &str| std::fs::read_to_string(crate::root().join(path)).unwrap();
+        let page = read("apps/solidcraft-web/index.html");
+        // One wasm: the app, which also runs the Forms compute worker (compute-worker.js).
+        let links: Vec<&str> = page.lines().filter(|line| line.contains("data-trunk rel=\"rust\"")).collect();
+        assert_eq!(links.len(), 1, "{links:?}");
+        for link in links {
+            assert!(link.contains("data-cargo-profile-release=\"web-release\""), "{link}");
+        }
+
+        let manifest: toml::Table = read("Cargo.toml").parse().unwrap();
+        let web = &manifest["profile"]["web-release"];
+        assert_eq!(web["inherits"].as_str(), Some("release"));
+        assert_eq!(web["opt-level"].as_str(), Some("s"));
+        // Geometry, the sketch solver and drawing stay optimised for speed.
+        for name in ["solidcore", "solidcraft-kernel", "solidcraft-sketch", "solidcraft-render"] {
+            assert_eq!(web["package"][name]["opt-level"].as_integer(), Some(3), "{name}");
+        }
     }
 }

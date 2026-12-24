@@ -1,0 +1,86 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b1": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b1"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  5.0,
+                  0.0,
+                  13.0
+                ],
+                [
+                  11.0,
+                  0.0,
+                  13.0
+                ]
+              ],
+              "index": 18
+            }
+          ],
+          "points": [
+            [
+              8.0,
+              0.0,
+              13.0
+            ]
+          ],
+          "tolerance": 0.01
+        },
+        "kind": "chamfer",
+        "sizes": [
+          0.5
+        ],
+        "turn": "mitre"
+      }
+    }
+  ],
+  "case": "11991-chamfer-cylinder-edge-ending-on-a-round-tangent-line",
+  "expected": {
+    "body_count": 1,
+    "method": "Before: 30*20*20 - (1 - pi/4)*5^2*20 + (pi*2^2/2)*6 = 12000 - 500 (1 - pi/4) + 12 pi = 11930.398193541801. The chamfer 0.5 has each foot the straight distance 0.5 from the edge E = (y, z) = (0, 13) in the section x = const: P1 = (0, 12.5) on the face y = 0 and, the chord 0.5 round the circle (a turn of t = 2 asin(0.5 / 4) = 0.2506556623361308 rad from E about (0, 15)), T2 = (-2 sin t, 15 - 2 cos t) = (-0.4960783708246107, 13.0625); it runs the full 6 mm between the cylinder's end faces. It adds 6 times the triangle P1 E T2 (0.5 * 0.5 * 2 sin t = 0.12401959270615268) less the circle's segment between E and T2 (2 (t - sin t) = 0.0052329538476508786): A = 0.1187866388585018. Volume 11930.398193541801 + 6 A = 11931.110913374952. body_count 1",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#11991"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "volume_mm3": 11931.110913374952,
+    "what": "the chamfer twin of 11991-round-cylinder-edge-ending-on-a-round-tangent-line: a box 30 x 20 x 20 with its vertical edge at x = y = 0 rounded R5, joined with a half cylinder r2 along x (axis y = 0, z = 15, x 5..11) standing out of the front face y = 0; the cylinder's end x = 5 lies exactly on the line where the front face runs tangent into the R5 round. A 0.5 chamfer on the concave edge where the cylinder meets the front face (z = 13). Failed on 0.40.0-rc.2 with SMLib status 1001; builds on rc.3."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "11991-chamfer-cylinder-edge-ending-on-a-round-tangent-line.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b2"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#11991",
+    "tangency-labs/solidcore#2843"
+  ],
+  "ungraded": [],
+  "what": "the chamfer twin of 11991-round-cylinder-edge-ending-on-a-round-tangent-line: a box 30 x 20 x 20 with its vertical edge at x = y = 0 rounded R5, joined with a half cylinder r2 along x (axis y = 0, z = 15, x 5..11) standing out of the front face y = 0; the cylinder's end x = 5 lies exactly on the line where the front face runs tangent into the R5 round. A 0.5 chamfer on the concave edge where the cylinder meets the front face (z = 13). Failed on 0.40.0-rc.2 with SMLib status 1001; builds on rc.3.",
+  "why_not": []
+}

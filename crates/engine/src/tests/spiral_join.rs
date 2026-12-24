@@ -1,5 +1,6 @@
 //! Two interleaved spiral walls, joined (the case a of #844: 22 mm pitch, 0.75 turn).
 
+use solidcraft_derive::json;
 use std::f64::consts::TAU;
 
 use super::*;

@@ -1,0 +1,404 @@
+//! The rounds that overflow go first, and the rounds that go second meet them as one blend:
+//! [`solidcore_ops::blend`] hands its second pass the faces its first made (the kernel's
+//! `FilletSession::add_earlier_pass_face`), so a round running on into a first round's end
+//! is not capped at a smooth vertex. On SolidCraft's own inputs (the kernel's issue 2364
+//! files, its rig's blend-call dumps): the plate (fillets/5158) and the notched block
+//! (fillets/1080). Each value is the kernel's own two-pass build of the same rounds
+//! (`crates/solidcore/tests/issue_2364_alpha1_ends.rs`); with the cap the plate has 2 pi - 16/3
+//! more and the block 15 faces. Its own test binary: the fix set is the process kernel's.
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)] // test helpers
+
+/// #16735's leak checks on a body read into the kernel: test code measuring geometry, which
+/// this crate itself does not (docs/layers.md §4).
+#[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
+mod solidcraft_fixes;
+
+#[path = "../../solidcore/tests/support/volume_leak.rs"]
+#[allow(clippy::disallowed_methods)]
+mod volume_leak;
+
+use solidcore::geom::attribute::AttributeStore;
+use solidcore::kernel::Kernel;
+use solidcore::query::api_queries::edge_closest_point;
+use solidcore::topology::api_files::read_brep_from_file;
+use solidcore::topology::brep::p10::TopologyEnv;
+use solidcore::topology::loopuse;
+use solidcore::topology::topology::NotifyRecords;
+use solidcore::Vec3;
+use solidcore_ops::{blend, session, Blend, Body, CheckLevel, Corners};
+
+const PLATE: &[u8] =
+    include_bytes!("../../solidcore/tests/data/issue_2364_solidcraft_5158_plate.smb");
+const NOTCHED: &[u8] =
+    include_bytes!("../../solidcore/tests/data/issue_2364_solidcraft_1080_notched_block.smb");
+
+/// SolidCraft's rig set at the time of the kernel's check: every fix but those listed.
+fn fixes() {
+    let off = ["fillet_round_on_round_as_definition"];
+    let on = solidcore::kernel::UpstreamFixes::NAMES
+        .iter()
+        .copied()
+        .filter(|n| !off.contains(n));
+    session::set_thread_fixes(on).unwrap();
+}
+
+/// The index of the edge nearest each point, read as `Body::from_smb` reads the file (the same
+/// order).
+fn edges_at(bytes: &[u8], at: &[[f64; 3]]) -> Vec<usize> {
+    let mut k = Kernel::default();
+    let mut attributes = AttributeStore::default();
+    let mut records = NotifyRecords::new();
+    let mut env = TopologyEnv {
+        all_attributes: &[],
+        attributes: &mut attributes,
+        key_of: &loopuse::notify_ref,
+        records: &mut records,
+        next_key: 1 << 50,
+    };
+    let b = read_brep_from_file(&mut k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+    at.iter()
+        .map(|p| {
+            let q = Vec3::new(p[0], p[1], p[2]);
+            let d =
+                |e| edge_closest_point(&k, &b, e, q).map_or(f64::INFINITY, |c| c.closest.distance);
+            let list = b.edge_list();
+            (0..list.len())
+                .min_by(|&i, &j| d(list[i]).total_cmp(&d(list[j])))
+                .unwrap()
+        })
+        .collect()
+}
+
+/// The tolerance of the edge at index `i`, read as [`edges_at`] reads the file.
+fn edge_tolerance(bytes: &[u8], i: usize) -> f64 {
+    let mut k = Kernel::default();
+    let mut attributes = AttributeStore::default();
+    let mut records = NotifyRecords::new();
+    let mut env = TopologyEnv {
+        all_attributes: &[],
+        attributes: &mut attributes,
+        key_of: &loopuse::notify_ref,
+        records: &mut records,
+        next_key: 1 << 50,
+    };
+    let b = read_brep_from_file(&mut k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+    solidcore::topology::edge::tolerance(&b, b.edge_list()[i]).unwrap()
+}
+
+fn rounded(bytes: &[u8], at: &[[f64; 3]], r: f64) -> (usize, f64, Vec<bool>) {
+    fixes();
+    let edges = edges_at(bytes, at);
+    let b = Body::from_smb(bytes.to_vec(), false).unwrap();
+    let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    (
+        b.counts().unwrap()[0],
+        b.volume(1e-8).unwrap(),
+        made.dropped,
+    )
+}
+
+/// The plate's two top edges rounded r 2 in one call: the hole-side edge (-15, 0, 2)
+/// overflows and goes first, the other's round meets it as one blend. 8 faces, the kernel's
+/// two passes' 1681.903764986 (the closed form 1681.903758348; capped, 1682.853610631) until
+/// `brep_volume` closed tolerant edges' gaps (#16735): the 2.0e-8 excess was its leak, and the
+/// body is now the closed form to 1.2e-11 (MEASURED).
+#[test]
+fn the_plate_s_second_round_meets_the_first() {
+    let (faces, v, dropped) = rounded(PLATE, &[[-15.0, 0.0, 2.0], [0.0, 15.5, 2.0]], 2.0);
+    assert_eq!(faces, 8, "8 as one blend; 10 with the smooth-vertex caps");
+    assert!((v - 1_681.903_758_348).abs() <= 1e-10 * v, "{v}");
+    assert_eq!(dropped, vec![false, false]);
+}
+
+/// The notched block's top outline R8 in one call: the front and right edges (over the
+/// notch) go first, then the back and left meet them. 13 faces, 10198.718249145 (capped, 15
+/// faces and 10320.299091700) until `brep_volume` closed tolerant edges' gaps (#16735): the
+/// 2.1e-8 excess was its leak, and the body is now the closed form 10198.718038816 to 5.8e-12
+/// (MEASURED, `issue_2364_alpha1_ends`).
+#[test]
+fn the_notched_block_s_second_rounds_meet_the_first() {
+    let at = [
+        [20.0, 0.0, 10.0],
+        [40.0, 15.0, 10.0],
+        [20.0, 30.0, 10.0],
+        [0.0, 15.0, 10.0],
+    ];
+    let (faces, v, dropped) = rounded(NOTCHED, &at, 8.0);
+    assert_eq!(faces, 13, "13 as one blend; 15 with the smooth-vertex caps");
+    assert!((v - 10_198.718_038_816).abs() <= 1e-10 * v, "{v}");
+    assert_eq!(dropped, vec![false; 4]);
+}
+
+/// A 60 x 40 plate with corners of radius 8, `h` thick, and its top outline: its four sides and
+/// four corner arcs, one tangent chain (tangency-labs/solidcraft#10843: a mask's 1.1 rim with a
+/// 1.3 round round its top).
+fn rounded_plate(h: f64) -> (Body, Vec<usize>) {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let arc = |c: [f64; 2], start: f64| Curve::Arc {
+        center: [c[0], c[1], 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 8.0,
+        start,
+        end: start + FRAC_PI_2,
+    };
+    let profile = [
+        line([-22.0, -20.0], [22.0, -20.0]),
+        arc([22.0, -12.0], -FRAC_PI_2),
+        line([30.0, -12.0], [30.0, 12.0]),
+        arc([22.0, 12.0], 0.0),
+        line([22.0, 20.0], [-22.0, 20.0]),
+        arc([-22.0, 12.0], FRAC_PI_2),
+        line([-30.0, 12.0], [-30.0, -12.0]),
+        arc([-22.0, -12.0], PI),
+    ];
+    let b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        h,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let s = 8.0 * FRAC_1_SQRT_2;
+    let at: Vec<[f64; 3]> = [
+        [0.0, -20.0],
+        [30.0, 0.0],
+        [0.0, 20.0],
+        [-30.0, 0.0],
+        [22.0 + s, -12.0 - s],
+        [22.0 + s, 12.0 + s],
+        [-22.0 - s, 12.0 + s],
+        [-22.0 - s, -12.0 - s],
+    ]
+    .iter()
+    .map(|p| [p[0], p[1], h])
+    .collect();
+    let edges = edges_at(&b.to_smb(false).unwrap(), &at);
+    (b, edges)
+}
+
+/// The section a round of radius `r` takes off a right-angled edge of a wall `h` high, its
+/// area and its first moment about the wall: the region between the edge and the arc, whose
+/// distance from the wall at height `w` is `r - sqrt(r^2 - t^2)`, `t = w - h + r`, over the
+/// wall (`t >= 0`). Past `r = h` the arc runs below the wall's foot and is cut there. With
+/// `F(t) = (t sqrt(r^2 - t^2) + r^2 asin(t / r)) / 2` (the integral of `sqrt(r^2 - t^2)`) and
+/// `a = max(r - h, 0)`, the area is `r (r - a) - (pi r^2 / 4 - F(a))` and the moment half the
+/// integral of the distance squared, `2 r^2 (r - a) - (r^3 - a^3) / 3 - 2 r (pi r^2 / 4 -
+/// F(a))`.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn round_section(r: f64, h: f64) -> (f64, f64) {
+    let a = (r - h).max(0.0);
+    let f = |t: f64| (t * (r * r - t * t).sqrt() + r * r * (t / r).asin()) / 2.0;
+    let under = std::f64::consts::PI * r * r / 4.0 - f(a);
+    let area = r * (r - a) - under;
+    let moment = (2.0 * r * r * (r - a) - (r * r * r - a * a * a) / 3.0 - 2.0 * r * under) / 2.0;
+    (area, moment)
+}
+
+/// The plate `h` thick with its whole top outline rounded `r`: the sides, 2 (44 + 24) = 136
+/// long, each lose the section; the corner arcs, a whole circle of radius 8 about their axes
+/// together, lose it turned about them (Pappus: 2 pi (8 area - moment)).
+fn rounded_plate_volume(r: f64, h: f64) -> f64 {
+    use std::f64::consts::PI;
+    let (area, moment) = round_section(r, h);
+    h * (2400.0 - (4.0 - PI) * 64.0) - 136.0 * area - 2.0 * PI * (8.0 * area - moment)
+}
+
+/// tangency-labs/solidcraft#10843: the 1.1 plate's top outline rounded past its thickness in one
+/// call. Each round overflows the wall below it, whose foot is a cliff: the round is built on the
+/// walls continued and trimmed where it crosses the bottom face, so the walls go and the sharp
+/// edge moves down to the bottom (generic-blend.md §3.4). Each of the eight edges is first
+/// classified alone, and a corner arc alone, its ends running on into unrounded sides, fails in
+/// its trace (no section points, status 1001): that failure was the answer for the whole outline,
+/// "Fillet Surface Computation Failure", though the outline together builds. An edge that cannot
+/// be classified alone now goes as the first call found it, here with the others, in one pass. At
+/// 1.0 and 1.1 the round stays on the walls and builds as before. The volume is the closed form
+/// at each radius (`rounded_plate_volume`; MEASURED within 1e-15 of it).
+#[test]
+fn a_plate_s_whole_top_rounded_past_its_thickness_is_trimmed_at_its_bottom() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let h = 1.1;
+    for r in [1.0, 1.1, 1.3, 2.0] {
+        let (b, edges) = rounded_plate(h);
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(made.dropped, vec![false; 8], "r {r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        let (v, want) = (b.volume(1e-8).unwrap(), rounded_plate_volume(r, h));
+        assert!((v - want).abs() <= 1e-10 * want, "r {r}: {v}, want {want}");
+    }
+}
+
+/// The same plate's front side alone, rounded 1.3, is refused naming the radius that fits: its
+/// round would overflow the wall and run on past its ends onto the corners' cylindrical walls,
+/// which do not cut it (an open end is cut only by a plane). The largest radius that fits keeps
+/// its rail on the wall: the thickness less the fit margin (a thousand of the edge's
+/// tolerances, 0.01 here), 1.09, which builds.
+#[test]
+fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickness() {
+    use solidcore_ops::{Error, FitKind};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let h = 1.1;
+    let (b, edges) = rounded_plate(h);
+    let front = edges[0];
+    let size = match blend(&b, Blend::Round, &[front], &[1.3], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), front);
+    assert!(
+        (size - (h - margin)).abs() <= 1e-10,
+        "{size} against {}",
+        h - margin
+    );
+    blend(&b, Blend::Round, &[front], &[size], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.solid_count().unwrap(), 1);
+}
+
+/// A single corner arc on the same plate should give the usable radius when the
+/// rolling ball would carry its rail past the bottom.
+#[test]
+fn a_plate_s_corner_arc_alone_reports_the_radius_that_fits() {
+    use solidcore_ops::{Error, FitKind, RoomReason};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let h = 1.1;
+    let (b, edges) = rounded_plate(h);
+    let arc = edges[4];
+    let size = match blend(&b, Blend::Round, &[arc], &[1.3], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), arc);
+    assert!((size - (h - margin)).abs() <= 1e-12, "size {size}");
+    assert!((size - 1.09).abs() <= 1e-12, "size {size}");
+    let made = blend(&b, Blend::Round, &[arc], &[size], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.solid_count().unwrap(), 1);
+}
+
+#[test]
+fn a_bore_near_the_corner_blocks_the_wall_height_certificate() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp, Error, FitKind};
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (plate, _) = rounded_plate(1.1);
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let z = 7.4 * diagonal;
+    let bore = make_cylinder([22.0 + z, -12.0 - z, -1.0], 0.18, 3.0).unwrap();
+    let plate = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = [22.0 + 8.0 * diagonal, -12.0 - 8.0 * diagonal, 1.1];
+    let arc = edges_at(&plate.to_smb(false).unwrap(), &[corner])[0];
+    let refusal = blend(&plate, Blend::Round, &[arc], &[1.3], &[], Corners::Filled).unwrap_err();
+    if let Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        ..
+    } = refusal
+    {
+        assert!(
+            (size - 1.09).abs() > 1e-9,
+            "the cap rail meets the bore before the wall's foot sets its limit"
+        );
+    }
+}
+
+/// A round whose G^n section certificate starts with every first span unproved builds within
+/// its work budget (SolidCraft's fuzz `atomic_commands`, seed 2: its body `b27` as the rig's
+/// export gives it, edges 28 and 22 of the five-edge tangent chain at their record indices,
+/// rounded 2.99). Edge 28's face is a 3 mm round already in the body, so the ball's offset tube
+/// is 0.01 across, near the focal distance. Before the certificate kept the offset's
+/// cancellation there (#16652), its spans stayed unproved: without a budget it certified after
+/// 1,271 halvings (about 450 s, measured 2026-11-11) and the operation then failed with status
+/// 1001; with this budget it was refused at 123 halvings (165 stations). It now certifies
+/// within the budget, and the round builds a valid body. No real round is refused end to end
+/// any more: the refusal itself is covered by the kernel's tests on synthetic rounds
+/// (`blend::fillet_section::section`, `work_budget_case` and `budget_round`) and by
+/// `blend::tests::a_certificate_past_its_budget_is_refused_as_not_certified`. A guard
+/// cancels the round after five minutes, so a certificate that stops being held to its budget
+/// fails the test instead of running on.
+#[test]
+fn the_fuzz_round_near_a_focal_distance_builds_within_its_budget() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use std::io::Read;
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let gz: &[u8] = include_bytes!("data/atomic_seed2_b27.bodies.json.gz");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut text)
+        .unwrap();
+    let mut records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: solidcore_record::brep::Brep =
+        serde_json::from_value(records["b27"].take()).unwrap();
+    let (input, order) = Body::from_record(&record, true).unwrap();
+    let v0 = input.volume(1e-8).unwrap();
+    // 5,577.325354466 with the integrator before #16735, which leaked through the tolerant
+    // edges' gaps; with them closed it reads 1.3e-5 lower (MEASURED: no closed form). The move
+    // is checked on the body: within its old leak bound, and origin-free.
+    assert!((v0 - 5_577.325_341_277_863).abs() <= 1e-9 * v0, "{v0}");
+    {
+        let mut k = Kernel::default();
+        let mut b = volume_leak::read_smb(&mut k, &input.to_smb(false).unwrap(), false);
+        volume_leak::assert_moved_by_the_old_leak(&k, &mut b, 5_577.325_354_466, v0, 1e-8);
+    }
+    let (body, order) = input.copy_with_order(&order).unwrap();
+    // a guard: a certificate that is not held to its budget is cancelled after five minutes
+    // (and the test fails, Cancelled), instead of running on for hours. Held to it, the round
+    // built in 74 to 85 s (goldens profile, a loaded 32-thread box, 2026-11-15)
+    let token = solidcore_ops::cancel::CancelToken::default();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let guard = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            if done_rx
+                .recv_timeout(std::time::Duration::from_secs(300))
+                .is_err()
+            {
+                token.cancel();
+            }
+        })
+    };
+    let r = solidcore_ops::cancel::within(&token, || {
+        blend_ordered(
+            &body,
+            &order,
+            Blend::Round,
+            &[28, 22],
+            &[2.99],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+    });
+    let _ = done_tx.send(());
+    guard.join().unwrap();
+    r.unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(body.counts().unwrap()[0], 16);
+    // the round removes 26.371 of 5,577.325. Tolerance chosen, not derived: 1e-6 of the
+    // volume (0.0056), far above the volume integral's 1e-8 accuracy and small station moves
+    // a later certificate may make, and some 5,000 times below what the round removes
+    let v = body.volume(1e-8).unwrap();
+    assert!((v - 5_550.953_986_400).abs() <= 1e-6 * v, "{v}");
+}

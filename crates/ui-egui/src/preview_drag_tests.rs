@@ -8,10 +8,16 @@ fn colors() -> Colors {
         added: [2, 2, 2, 255],
         new_body: [2, 2, 2, 255],
         removed: [3, 3, 3, 100],
+        lost: [5, 5, 5, 100],
+        selected: [7, 7, 7, 255],
+        mirrored: [6, 6, 6, 100],
         edge: [0, 0, 0, 255],
         ghost: true,
         tint_new: true,
         cut_tint: true,
+        replaced_ghost: true,
+        glass_new: false,
+        wireframe: false,
     }
 }
 
@@ -288,7 +294,7 @@ fn a_preview_left_behind_stops_before_its_next_feature() {
     // The job waits before the fillet (feature 1) until it is cancelled.
     progress.hold_at(1);
     pv.running_stream_key = keys(&first).1;
-    spawn(&mut pv, keys(&first).0, s.scratch(), first, colors(), false, progress.clone());
+    spawn(&mut pv, keys(&first).0, s.scratch(), first, colors(), false, PreviewWork { progress: progress.clone(), ..PreviewWork::default() });
     let (key, stream) = keys(&second);
     pv.poll(key, stream);
     assert!(progress.is_cancelled() && pv.running.is_none() && pv.detached.len() == 1, "left behind and asked to stop");
@@ -299,4 +305,75 @@ fn a_preview_left_behind_stops_before_its_next_feature() {
         pv.poll(key, stream);
     }
     assert!(pv.shown_key.is_none() && !pv.active && pv.error.is_none(), "its result is never shown");
+}
+
+/// A Rectangular Pattern's preview leaves a run for values typed on the way to others behind
+/// instead of waiting for it (#8523): a spacing of 1 on the way to 15 over an 80 mm extent makes
+/// 81 copies. Every value is its own setup, so a changed one never reuses the old result.
+#[test]
+fn a_rectangular_pattern_preview_leaves_runs_for_old_values_behind() {
+    let pattern = |spacing: &str| {
+        vec![(
+            "solid.pattern.rectangular".to_string(),
+            json!({"bodies":["Body1"],"dir1":[1,0,0],"distance1":"spacing_extent","spacing1":spacing,"extent1":"80 mm"}),
+        )]
+    };
+    let one = stream_key(&pattern("1 mm"), 7, colors());
+    assert!(one.is_some());
+    assert_ne!(one, stream_key(&pattern("15 mm"), 7, colors()));
+    assert_eq!(one, stream_key(&pattern("1 mm"), 7, colors()));
+    let s = fixture();
+    let mut pv = PreviewState::default();
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    pv.running = Some((job_key(&pattern("1 mm"), s.revision, colors()), rx));
+    pv.running_stream_key = stream_key(&pattern("1 mm"), s.revision, colors());
+    pv.poll(job_key(&pattern("15 mm"), s.revision, colors()), stream_key(&pattern("15 mm"), s.revision, colors()));
+    assert!(pv.running.is_none(), "the run for the old spacing is left behind");
+    drop(tx);
+}
+
+/// A loft preview left behind by a dragged end arrow stops inside the kernel's check that its
+/// walls do not fold (#28187). Both ends turned in by 60 degrees at strength 2.9 fold, and the
+/// kernel takes about 6 seconds (on an M1 Pro) to refuse that. Cancelled once the loft is being
+/// built, the job ends within moments, so the drag's latest value need not wait for it: the
+/// check stops at its next patch, not after it ran out its budget.
+#[test]
+fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
+    let mut s = Session::new(solidcraft_engine::doc::Document::new("Folding loft"));
+    for step in [
+        ("sketch.create", json!({"name":"Base", "plane":"XY"})),
+        ("sketch.rectangle.two_point", json!({"p0":[-10,-10], "p1":[10,10]})),
+        ("sketch.finish", json!({})),
+        ("sketch.create", json!({"name":"Top", "plane":{"origin":[0,0,40], "x_dir":[1,0,0], "y_dir":[0,1,0]}})),
+        ("sketch.circle.center", json!({"center":[0,0], "radius":6})),
+        ("sketch.finish", json!({})),
+    ] {
+        s.execute(step.0, &step.1).unwrap();
+    }
+    let turned = json!({"angle":-60, "strength":2.9});
+    let cmds = vec![("solid.loft".to_string(), json!({"sections":[{"sketch":"Base"}, {"sketch":"Top"}], "leave":[turned, turned]}))];
+    let (key, stream) = (job_key(&cmds, s.revision, colors()), stream_key(&cmds, s.revision, colors()));
+    assert!(stream.is_some() && shapes_loft(&cmds), "a loft's end arrows stream");
+    let mut pv = PreviewState::default();
+    let progress = Arc::new(Progress::default());
+    spawn(&mut pv, key, s.scratch(), cmds, colors(), false, PreviewWork { progress: progress.clone(), ..PreviewWork::default() });
+    let Some((_, rx)) = pv.running.take() else { panic!("the preview did not start") };
+    // Into the loft, the last feature, then a little into its kernel work.
+    let t0 = std::time::Instant::now();
+    while !matches!(progress.features(), (done, total) if total > 0 && done + 1 >= total) {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the preview never reached the loft");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    progress.cancel();
+    let cancelled = std::time::Instant::now();
+    let job = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the cancelled preview ends");
+    let stopped = cancelled.elapsed();
+    let error = match &job {
+        Ok(built) => built.error.clone(),
+        Err(e) => Some(e.clone()),
+    };
+    let error = error.expect("a cancelled loft builds nothing");
+    assert!(error.contains("cancelled"), "the loft ends cancelled: {error}");
+    assert!(stopped < std::time::Duration::from_secs(2), "the check ran on for {stopped:?} after the cancel");
 }

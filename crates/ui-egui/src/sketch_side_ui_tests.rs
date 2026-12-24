@@ -2,8 +2,8 @@
 //! turns to it from where it was, never round to the far side (#1586).
 
 use crate::scenario::Harness;
+use cad_values::{Plane, Vec3};
 use serde_json::json;
-use solidcore_record::{Plane, Vec3};
 use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
 

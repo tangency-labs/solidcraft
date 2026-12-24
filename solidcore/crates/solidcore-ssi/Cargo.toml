@@ -1,0 +1,14 @@
+[package]
+name = "solidcore-ssi"
+description = "Surface/surface intersection of rational B-spline patches, and solidcore's surfaces through it: patches in, B-rep intersection curves out"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+solidcore = { path = "../solidcore" }
+
+[lints]
+workspace = true

@@ -1,18 +1,25 @@
-//! Ribbon-anchored command search. Ranking comes from the registry; document results use
-//! existing feature-edit and parameter commands. JSON mode never starts an interactive tool.
+//! Classic ribbon placement and interaction for the command-search description.
 
+#[cfg(test)]
+use crate::modules::command_search::command_score;
+use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance};
+pub use crate::modules::command_search::{SearchMatch as Row, score, search};
+use crate::ui_intent::{Act, Intent, Module, NodeId, Phase, ValueData};
+use crate::ui_kit::present::command_search::CommandRow;
 use crate::ui_kit::{Container, Surface};
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::command_specs;
+use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 
-use crate::theme::Tokens;
 use crate::{SolveApp, ui_kit};
+use solidcraft_theme::Tokens;
 
 /// How many recent commands are kept.
 const RECENT: usize = 12;
 pub(crate) const MAX_QUERY: usize = 4096;
-const MAX_RESULTS: usize = 80;
+pub(crate) const MAX_RESULTS: usize = 80;
 
 #[derive(Default)]
 pub struct ShortcutBox {
@@ -22,14 +29,15 @@ pub struct ShortcutBox {
     index: usize,
     /// What is typed.
     pub text: String,
+    pub(crate) query_revision: u64,
     /// Ask the field for focus on the next frame. Set when the box opens, then cleared.
     /// Requesting focus on every frame restarts the text edit's held key, so a Wayland
     /// repeat never sees the release and the key keeps repeating after the app loses focus (#724).
-    focus: bool,
+    pub(crate) focus: bool,
     /// Most recent first.
     pub recent: Vec<String>,
     pub pinned: Vec<String>,
-    design: Option<(u64, Vec<DesignRow>)>,
+    design: std::cell::RefCell<Option<(u64, u64, Vec<DesignRow>)>>,
     /// Retained paint content while closing; the public query still clears immediately.
     closing_text: String,
     /// The pointer moved while the box was open: only then does a hovered result reveal its
@@ -37,6 +45,9 @@ pub struct ShortcutBox {
     moved: bool,
     /// The command whose place the ribbon shows (#7287).
     pub reveal: Option<Reveal>,
+    /// The commands search leaves out (#9734), worked out at one revision of the design: whether
+    /// a command opens a dialog depends on the design and the selection.
+    pub(crate) hidden: Option<(u64, Arc<BTreeSet<&'static str>>)>,
 }
 
 /// A command the ribbon points out: its button pulses, or its section's drop-down opens on its
@@ -71,7 +82,7 @@ impl Reveal {
 
 /// Shows the hovered result's place in the ribbon (#7287): its tab, then its button or its
 /// section drop-down row. `None` ends a preview and goes back to the tab the user was on.
-fn preview(app: &mut SolveApp, now: f64, id: Option<&'static str>) {
+pub(crate) fn preview(app: &mut SolveApp, now: f64, id: Option<&'static str>) {
     let Some(id) = id else {
         end_preview(app);
         return;
@@ -97,6 +108,13 @@ fn end_preview(app: &mut SolveApp) {
 }
 
 impl ShortcutBox {
+    pub(crate) fn set_query(&mut self, query: String) {
+        if query != self.text {
+            self.text = query;
+            self.query_revision = self.query_revision.saturating_add(1);
+        }
+    }
+
     pub fn prefs(&self) -> Value {
         json!({ "recent": self.recent, "pinned": self.pinned })
     }
@@ -128,125 +146,92 @@ impl ShortcutBox {
     }
 }
 
-/// How well `q` matches `s` (0 = not at all): a prefix beats a word start beats a substring
-/// beats the letters in order with gaps.
-pub fn score(q: &str, s: &str) -> u32 {
-    if q.is_empty() {
-        return 1;
-    }
-    let s = s.to_lowercase();
-    if s.starts_with(q) {
-        return 1000 - s.len().min(500) as u32;
-    }
-    if s.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(q)) {
-        return 800;
-    }
-    if s.contains(q) {
-        return 600;
-    }
-    // Letters in order: fewer gaps score higher.
-    let mut gaps = 0u32;
-    let mut it = s.chars();
-    let mut last_hit = true;
-    for qc in q.chars() {
-        let mut found = false;
-        for c in it.by_ref() {
-            if c == qc {
-                found = true;
-                break;
-            }
-            if last_hit {
-                gaps += 1;
-            }
-            last_hit = false;
-        }
-        if !found {
-            return 0;
-        }
-        last_hit = true;
-    }
-    300u32.saturating_sub(gaps * 20).max(10)
+/// Whether search lists command `c` (#9734): it has a place in the ribbon, runs with no values,
+/// or starting it does something of its own (a dialog, a tool, the Render workspace's settings,
+/// the Drawing workspace's options panel, values `start` gives it). The rest exist for scripts and
+/// agents; picking one only fails with a missing value ("`name` is required"), so search leaves
+/// them out unless their exact id is typed.
+pub(crate) fn listed(app: &SolveApp, c: &solidcraft_engine::CommandSpec) -> bool {
+    crate::workspace::destination(c).is_some()
+        || !needs_values(c.id)
+        || app.starts_its_own_way(c.id)
+        || crate::drawing_workspace::can_open_options(c.id)
 }
 
-/// Words people look for a command by that its name doesn't hold (file formats, what it is for).
-fn keywords(id: &str) -> &'static str {
-    match id {
-        "file.save_mesh" => "export stl 3mf mesh 3d print printing slicer",
-        "file.export" => "export stl 3mf obj step urdf mesh 3d print",
-        "file.export_step" => "stp cad",
-        "file.export_stl" | "file.export_3mf" => "mesh 3d print printing",
-        "file.export_obj" => "mesh",
-        "file.export_urdf" => "robot ros simulation",
-        _ => "",
+/// The commands search leaves out now: the ones `listed` refuses.
+pub(crate) fn hidden_now(app: &SolveApp) -> Arc<BTreeSet<&'static str>> {
+    Arc::new(command_specs().into_iter().filter(|c| !listed(app, c)).map(|c| c.id).collect())
+}
+
+/// Work out again, when the design or the selection changed, which commands search leaves out.
+fn refresh_hidden(app: &mut SolveApp) {
+    if app.sbox.hidden.as_ref().is_none_or(|(revision, _)| *revision != app.session.revision) {
+        let hidden = hidden_now(app);
+        app.sbox.hidden = Some((app.session.revision, hidden));
     }
 }
 
-/// How well `q` matches a command's `keywords`: every word of the query starts a keyword.
-fn keyword_score(q: &str, keywords: &str) -> u32 {
-    if keywords.is_empty() || q.is_empty() {
-        return 0;
-    }
-    let words = || keywords.split_whitespace();
-    if q.split_whitespace().all(|w| words().any(|k| k.starts_with(w))) { 700 } else { 0 }
-}
-
-/// A row of the box: the command id, its label, its icon, and where it lives on the toolbar
-/// (tab, panel; `None` off the toolbar), in the current language.
-pub type Row = (&'static str, &'static str, &'static str, Option<(&'static str, &'static str)>);
-
-/// Commands matching `q`, best first. With an empty query, recent commands come first, then
-/// everything by name.
-///
-/// The query matches the label, tab and panel in the current language and in English, and the
-/// id, so a name typed in either language, or an id, finds the command in every language.
-pub fn search(app: &SolveApp, q: &str) -> Vec<Row> {
-    let q = q.trim().to_lowercase();
-    let mut v: Vec<(u32, Row)> = command_specs()
-        .into_iter()
-        .filter(|c| !crate::workspace::AGENT_ONLY.contains(&c.id))
-        .filter_map(|c| {
-            let (home_tab, home_panel) = crate::workspace::destination(c).unwrap_or(("", ""));
-            let info = crate::render_workspace::interactive_command_info(app, c);
-            let (label, tab, panel) =
-                (crate::i18n::tr_label(info.label), crate::i18n::tr_label(crate::workspace::tab_label(home_tab)), crate::i18n::tr_label(home_panel));
-            let place = (!home_tab.is_empty()).then_some((tab, panel));
-            let s = score(&q, label)
-                .max(score(&q, c.label))
-                .max(score(&q, info.label))
-                .max(score(&q, c.id) * 9 / 10)
-                .max(keyword_score(&q, keywords(c.id)))
-                .max(score(&q, tab).max(score(&q, home_tab)) / 3)
-                .max(score(&q, panel).max(score(&q, home_panel)) / 3);
-            let recent = app.sbox.recent.iter().position(|r| r == c.id).map_or(0, |i| 2000u32.saturating_sub(i.min(2000) as u32));
-            // Commands that can run now come before those that can't.
-            let usable = if info.enabled { 150 } else { 0 };
-            (s > 0).then_some((s + usable + if q.is_empty() { recent } else { recent / 20 }, (c.id, label, info.icon, place)))
+/// Whether command `id` refuses to run without values: its input schema requires a key. A
+/// command without a schema yet (`schema/unconverted.txt`) counts as running without, so search
+/// keeps listing it as before.
+fn needs_values(id: &str) -> bool {
+    static NEEDING: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+    NEEDING
+        .get_or_init(|| {
+            command_specs()
+                .into_iter()
+                .filter(|c| {
+                    c.contract
+                        .and_then(|contract| serde_json::to_value(contract.input_schema()).ok())
+                        .is_some_and(|schema| requires(&schema, &schema, 0))
+                })
+                .map(|c| c.id)
+                .collect()
         })
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.1.cmp(b.1.1)));
-    v.into_iter().map(|(_, row)| row).collect()
+        .contains(id)
+}
+
+/// Whether a JSON Schema requires a key: `required` names one, every `anyOf` or `oneOf` branch
+/// does, or an `allOf` part does. `$ref`s into the root's `$defs` are followed, to a bounded depth.
+fn requires(schema: &Value, root: &Value, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if let Some(target) = schema.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/"))
+        && root.get("$defs").and_then(|d| d.get(target)).is_some_and(|s| requires(s, root, depth + 1))
+    {
+        return true;
+    }
+    let branches = |key: &str| schema.get(key).and_then(Value::as_array).filter(|b| !b.is_empty());
+    schema.get("required").and_then(Value::as_array).is_some_and(|r| !r.is_empty())
+        || ["anyOf", "oneOf"].iter().any(|k| branches(k).is_some_and(|b| b.iter().all(|s| requires(s, root, depth + 1))))
+        || branches("allOf").is_some_and(|b| b.iter().any(|s| requires(s, root, depth + 1)))
 }
 
 #[derive(Clone, Debug)]
-enum DesignTarget {
+pub(crate) enum DesignTarget {
     Feature(u64),
     Parameter(String),
 }
 
 #[derive(Clone, Debug)]
-struct DesignRow {
-    label: String,
-    detail: String,
-    icon: &'static str,
-    target: DesignTarget,
+pub(crate) struct DesignRow {
+    pub(crate) label: String,
+    pub(crate) detail: String,
+    pub(crate) icon: &'static str,
+    pub(crate) target: DesignTarget,
 }
 
-fn bounded(text: &str) -> String {
+pub(crate) fn bounded(text: &str) -> String {
     text.chars().take(MAX_QUERY).collect()
 }
 
-fn design_rows(app: &mut SolveApp, query: &str) -> Vec<DesignRow> {
-    if app.sbox.design.as_ref().is_none_or(|(revision, _)| *revision != app.session.revision) {
+pub(crate) fn design_rows(app: &SolveApp, query: &str) -> Vec<DesignRow> {
+    if query.trim().is_empty() || crate::drawing_workspace::active(app) {
+        return Vec::new();
+    }
+    let mut cache = app.sbox.design.borrow_mut();
+    if cache.as_ref().is_none_or(|(uid, revision, _)| (*uid, *revision) != (app.session.uid, app.session.revision)) {
         let doc = &app.session.doc;
         let params = doc.param_rows();
         let values: std::collections::BTreeMap<_, _> = params.iter().take(20_000).map(|p| (p.name.as_str(), p)).collect();
@@ -261,7 +246,7 @@ fn design_rows(app: &mut SolveApp, query: &str) -> Vec<DesignRow> {
                 .unwrap_or_default();
             rows.push(DesignRow {
                 label: bounded(&feature.name),
-                detail: format!("{} · {value}", crate::i18n::tr("search.feature")),
+                detail: value,
                 icon: crate::timeline::icon_of(&feature.kind),
                 target: DesignTarget::Feature(feature.id),
             });
@@ -269,22 +254,15 @@ fn design_rows(app: &mut SolveApp, query: &str) -> Vec<DesignRow> {
         let icon = solidcraft_engine::find_command("parameters.change").map_or("", |c| c.icon);
         for p in params.iter().filter(|p| p.source == "user").take(10_000) {
             let value = p.display_value.or(p.value).filter(|v| v.is_finite()).map_or_else(|| bounded(&p.expression), |v| format!("{v} {}", p.unit));
-            rows.push(DesignRow {
-                label: bounded(&p.name),
-                detail: format!("{} · {value}", crate::i18n::tr("search.parameter")),
-                icon,
-                target: DesignTarget::Parameter(p.name.clone()),
-            });
+            rows.push(DesignRow { label: bounded(&p.name), detail: value, icon, target: DesignTarget::Parameter(p.name.clone()) });
         }
-        app.sbox.design = Some((app.session.revision, rows));
+        *cache = Some((app.session.uid, app.session.revision, rows));
     }
     let q = query.trim().to_lowercase();
-    let mut rows: Vec<_> = app
-        .sbox
-        .design
+    let mut rows: Vec<_> = cache
         .as_ref()
         .into_iter()
-        .flat_map(|(_, rows)| rows)
+        .flat_map(|(_, _, rows)| rows)
         .filter_map(|row| {
             let rank = score(&q, &row.label);
             (rank > 0).then_some((rank, row.clone()))
@@ -295,7 +273,7 @@ fn design_rows(app: &mut SolveApp, query: &str) -> Vec<DesignRow> {
 }
 
 /// Same split, serde parser and error messages as the original command line.
-fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
+pub(crate) fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
     let line = line.trim();
     if !line.contains('{') {
         return None;
@@ -304,34 +282,27 @@ fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
     let id = line.get(..split).unwrap_or_default();
     let rest = line.get(split..).unwrap_or_default().trim();
     let result = if solidcraft_engine::find_command(id).is_none() {
-        Err(crate::i18n::format("shortcut.no_command", &[("id", id)]))
+        Err(tr!("shortcut.no_command", id = id))
     } else {
-        serde_json::from_str::<Value>(rest).map_err(|e| crate::i18n::format("shortcut.json_error", &[("error", &e.to_string())]))
+        serde_json::from_str::<Value>(rest).map_err(|e| tr!("shortcut.json_error", error = &e.to_string()))
     };
     Some((id, result))
 }
 
-/// Bounded Levenshtein distance also handles transposed/missing letters in a no-match query.
 fn closest(query: &str) -> Option<&'static str> {
     let q: Vec<_> = query.trim().to_lowercase().chars().take(128).collect();
+    let limit = match q.len() {
+        0..=2 => return None,
+        3..=4 => 1,
+        _ => 2,
+    };
     command_specs()
         .into_iter()
         .map(|c| {
-            let label = crate::i18n::tr_label(c.label);
-            let mut prev: Vec<_> = (0..=q.len()).collect();
-            for (j, ch) in label.to_lowercase().chars().take(128).enumerate() {
-                let mut next = vec![j + 1];
-                for (i, qc) in q.iter().enumerate() {
-                    next.push(
-                        (prev.get(i).copied().unwrap_or(128) + usize::from(ch != *qc))
-                            .min(prev.get(i + 1).copied().unwrap_or(128) + 1)
-                            .min(next.last().copied().unwrap_or(128) + 1),
-                    );
-                }
-                prev = next;
-            }
-            (prev.last().copied().unwrap_or(128), label)
+            let label = solidcraft_ui_text::tr_command(c.id, c.label);
+            (edit_distance(&q, label), label)
         })
+        .filter(|(distance, _)| *distance <= limit)
         .min()
         .map(|(_, label)| label)
 }
@@ -341,15 +312,15 @@ pub fn open(app: &mut SolveApp, at: Option<Pos2>) {
     app.ui.palette_open = true;
     app.sbox.at = at;
     app.sbox.index = 0;
-    app.sbox.text.clear();
+    app.sbox.set_query(String::new());
     app.sbox.focus = true;
-    app.sbox.design = None;
+    *app.sbox.design.get_mut() = None;
     app.sbox.moved = false;
 }
 
 /// A line typed as `command.id {"param": value}`: the command runs at once with those parameters
 /// (the same entry the bottom command line used to take).
-fn run_typed(app: &mut SolveApp, line: &str) {
+pub(crate) fn run_typed(app: &mut SolveApp, line: &str) {
     if let Some((id, result)) = typed(line) {
         match result {
             Ok(params) => {
@@ -362,11 +333,26 @@ fn run_typed(app: &mut SolveApp, line: &str) {
     close(app);
 }
 
-fn close(app: &mut SolveApp) {
+pub(crate) fn close(app: &mut SolveApp) {
     end_preview(app);
     app.ui.palette_open = false;
     app.sbox.at = None;
-    app.sbox.text.clear();
+    app.sbox.set_query(String::new());
+}
+
+pub(crate) fn activate_command(app: &mut SolveApp, id: &'static str) {
+    app.sbox.used(id);
+    close(app);
+    // A File menu command that needs a path starts as the menu does, with a picker.
+    if let Some(row) = crate::toolbar::file_menu_row(id) {
+        crate::toolbar::run_file_row(app, row);
+    } else {
+        app.start(id);
+    }
+    // The ribbon shows where it was started from: its button or section label pulses.
+    if app.preferences.ribbon_reveal {
+        app.sbox.reveal = Some(Reveal { id, since: app.now, preview: false, back: String::new() });
+    }
 }
 
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
@@ -375,15 +361,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let open = app.ui.palette_open;
     // Respect egui's instant/reduced animation policy, with a 120 ms upper bound.
     let progress = ctx.animate_bool_with_time_and_easing(
-        egui::Id::new("sc_search_expansion"),
+        egui::Id::unique("sc_search_expansion"),
         open,
         ctx.global_style().animation_time.clamp(0.0, 0.12),
         egui::emath::easing::cubic_out,
     );
-    let ribbon = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("sc_ribbon_search")));
+    let ribbon = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("sc_ribbon_search")));
     if !open {
         app.sbox.focus = false;
-        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("sc_sbox_text")));
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("sc_sbox_text")));
         if progress == 0.0 {
             app.sbox.at = None;
         }
@@ -392,8 +378,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     let fallback = app.sbox.at.filter(|p| p.x.is_finite() && p.y.is_finite()).unwrap_or(screen.center());
-    let width = ui_kit::CommandSearch::width().min((screen.width() - t.space_8).max(t.space_24));
-    let closed = ribbon.unwrap_or_else(|| {
+    // Open centred over the view (#18309): the field sits at full width in the view's middle,
+    // a third of the way down so the results have room under it; the ribbon slot stays empty.
+    let view = app.viewport.rect.filter(|r| r.is_finite() && r.is_positive()).unwrap_or(screen);
+    let centred = app.preferences.command_search_centred && (open || progress > 0.0);
+    let room = if centred { view.width() } else { screen.width() };
+    let width = ui_kit::CommandSearch::width().min((room - t.space_8).max(t.space_24));
+    let centre =
+        centred.then(|| Rect::from_min_size(pos2(view.center().x - width / 2.0, view.top() + view.height() / 3.0), vec2(width, t.control_height)));
+    let closed = centre.or(ribbon).unwrap_or_else(|| {
         Rect::from_min_size(
             pos2(
                 fallback.x.clamp(screen.left() + t.space_4, (screen.right() - width - t.space_4).max(screen.left() + t.space_4)),
@@ -405,8 +398,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let field_size = egui::lerp(closed.size()..=vec2(width, t.control_height + t.space_12), progress);
     let pos = pos2(closed.right() - field_size.x, closed.top());
     let height = (screen.bottom() - pos.y - field_size.y - t.space_8).max(t.space_24 * 4.0);
+    static SEARCH: std::sync::LazyLock<Result<CommandSearch, crate::ui_intent::IdError>> = std::sync::LazyLock::new(CommandSearch::new);
+    let Ok(search) = SEARCH.as_ref() else { return };
+    let sink = app.ui_runtime.post();
+    let mut pending = false;
+    let mut post = |node: &NodeId, act, phase| {
+        pending = true;
+        if let Err(error) = sink.post(Intent { node: node.clone(), instance: search.instance(), act, phase }) {
+            log::warn!("Search intent for {node}: {error}");
+        }
+    };
     let mut query = if open {
-        bounded(&app.sbox.text)
+        let ValueData::Search(query) = search.query_value(app).value else { return };
+        query
     } else if progress > 0.0 {
         app.sbox.closing_text.clone()
     } else {
@@ -422,22 +426,21 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             i.modifiers.shift,
         )
     });
+    let mut open_field = false;
     let mut picked = None;
     let mut menu = None;
     // The command result under the pointer, when it has a place on the ribbon to show.
     let mut hovered = None;
-    let now = ctx.input(|i| i.time);
     if open && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
         app.sbox.moved = true;
     }
-    let mut rows = Vec::new();
-    let mut design = Vec::new();
-    let mut mode = None;
+    let mut results = SearchResults::default();
     // Closed, the field is part of the ribbon and belongs under the system windows the rest of
-    // the ribbon goes under (Preferences, say); open, its sheet floats over everything.
-    let floating = open || progress > 0.0;
+    // the ribbon goes under (Preferences, say); open, its sheet floats over everything. The
+    // folded ribbon's panels, open over the view (#10112), keep it on top of them too.
+    let floating = open || progress > 0.0 || app.ui.ribbon_open;
     let response = Container::new(ctx, Surface::Popup)
-        .area(egui::Id::new("sc_sbox"))
+        .area(egui::Id::unique("sc_sbox"))
         .fixed_pos(pos)
         .order(if floating { egui::Order::Foreground } else { egui::Order::Background })
         .fade_in(false)
@@ -451,6 +454,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::scope(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let invalid = typed(&query).is_some_and(|(_, result)| result.is_err());
+                    let key = crate::keymap::display_for(app, "ui.palette");
                     let field = ui_kit::CommandSearch::field(
                         ui,
                         &mut query,
@@ -462,13 +466,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                             progress,
                             radius: ui_kit::CommandSearch::field_radius(progress, ui_kit::Container::new(ctx, ui_kit::Surface::Chrome).floating()),
                         },
+                        key.as_deref(),
                         MAX_QUERY,
                     );
                     if !open && progress == 0.0 {
                         if field.clicked()
-                            || ui.interact(Rect::from_min_size(pos, field_size), ui.id().with("search_open"), egui::Sense::click()).clicked()
+                            || ui.interact(Rect::from_min_size(pos, field_size), ui.scope_id().with("search_open"), egui::Sense::click()).clicked()
                         {
-                            app.start("ui.palette");
+                            open_field = true;
                             ctx.request_repaint();
                         }
                         return;
@@ -476,28 +481,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     if field.changed() {
                         app.sbox.index = 0;
                     }
-                    mode = typed(&query).map(|(id, result)| (id.to_owned(), result));
-                    if mode.is_none() {
-                        rows = search(app, &query)
-                            .into_iter()
-                            .filter(|r| {
-                                !query.trim().is_empty()
-                                    || (app.sbox.recent.is_empty() && app.sbox.pinned.is_empty())
-                                    || app.sbox.recent.iter().chain(&app.sbox.pinned).any(|id| id == r.0)
-                            })
-                            .take(if query.trim().is_empty() {
-                                if app.sbox.recent.is_empty() && app.sbox.pinned.is_empty() { 8 } else { MAX_RESULTS }
-                            } else {
-                                56
-                            })
-                            .collect();
-                        design = if query.trim().is_empty() { Vec::new() } else { design_rows(app, &query) };
+                    if !query.contains('{') {
+                        refresh_hidden(app);
                     }
+                    results = search.results(app, &query);
+                    let SearchResults { commands: rows, design, typed: mode } = &results;
                     let enabled: Vec<_> = rows
                         .iter()
-                        .map(|r| {
-                            solidcraft_engine::find_command(r.0).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
-                        })
+                        .map(|r| CommandRow::from_row(r).is_some_and(|r| r.enabled()))
                         .chain(design.iter().map(|_| true))
                         .take(MAX_RESULTS)
                         .collect();
@@ -518,15 +509,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui.add_enabled_ui(open, |ui| {
                         ui_kit::CommandSearch::sheet(ui, field_size.x, progress, mode.is_some(), |ui| {
                             egui::ScrollArea::vertical().max_height((height - t.control_height * 4.0).max(t.control_height)).show(ui, |ui| {
-                                if let Some((id, result)) = &mode {
-                                    let mut row = ui_kit::MenuItem::new(
-                                        "search:run",
-                                        crate::i18n::tr("search.run"),
-                                        solidcraft_engine::find_command(id).map_or("", |c| c.icon),
-                                    );
-                                    row.enabled = result.is_ok();
+                                if let Some(TypedResult { command: id, params: result, row: result_row }) = mode {
+                                    let label = ui_kit::present::resolve(&result_row.label);
+                                    let icon = result_row.icon.as_ref().map_or("", |i| i.0.as_str());
+                                    let mut row = ui_kit::MenuItem::new("search:run", &label, icon);
+                                    row.enabled = result_row.availability == crate::ui_intent::Availability::Enabled;
                                     row.highlighted = true;
-                                    let badge = crate::i18n::tr(if result.is_ok() { "search.valid" } else { "search.invalid" });
+                                    let badge = if result.is_ok() { tr!("search.valid") } else { tr!("search.invalid") };
                                     row.shortcut = badge;
                                     if row
                                         .search_row(
@@ -551,33 +540,31 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                 } else {
                                     let empty = query.trim().is_empty();
                                     let mut last_recent = None;
-                                    for (index, (id, label, icon, place)) in rows.iter().enumerate() {
-                                        let recent = empty && app.sbox.recent.iter().any(|r| r == id);
-                                        if last_recent != Some(recent) {
-                                            let count =
-                                                rows.iter().filter(|r| (empty && app.sbox.recent.iter().any(|id| id == r.0)) == recent).count();
-                                            ui_kit::CommandSearch::heading(ui, if recent { "search.recent" } else { "search.commands" }, count);
-                                            last_recent = Some(recent);
+                                    let recent = |row: &CommandRow<'_>| empty && app.sbox.recent.iter().any(|id| id == row.command);
+                                    for (index, row) in rows.iter().filter_map(CommandRow::from_row).enumerate() {
+                                        let is_recent = recent(&row);
+                                        if last_recent != Some(is_recent) {
+                                            let count = rows.iter().filter_map(CommandRow::from_row).filter(|r| recent(r) == is_recent).count();
+                                            ui_kit::CommandSearch::heading(ui, if is_recent { "search.recent" } else { "search.commands" }, count);
+                                            last_recent = Some(is_recent);
                                         }
-                                        let mut item = ui_kit::MenuItem::new(id, label, icon);
-                                        item.enabled = enabled.get(index).copied().unwrap_or(false);
-                                        item.highlighted = index == app.sbox.index;
-                                        let shortcut = crate::keymap::display_for(app, id).unwrap_or_default();
-                                        item.shortcut = &shortcut;
-                                        let path = place.map_or_else(|| id.to_string(), |(tab, panel)| format!("{tab} › {panel}"));
-                                        let response = item.search_row(ui, &query, &path, None);
-                                        crate::scenario::publish_target(&format!("search:command:{id}"), response.rect);
-                                        if item.highlighted && (up || down) {
+                                        let highlighted = index == app.sbox.index;
+                                        let spec = solidcraft_engine::find_command(row.command);
+                                        let dim = !row.enabled()
+                                            || (crate::drawing_workspace::active(app)
+                                                && spec.is_some_and(|c| !crate::render_workspace::interactive_command_info(app, c).enabled));
+                                        let response = row.show(ui, &query, highlighted, dim);
+                                        if highlighted && (up || down) {
                                             ui.scroll_to_rect(response.rect, None);
                                         }
                                         if response.clicked() {
                                             picked = Some(index);
                                         }
-                                        if response.hovered() && place.is_some() {
-                                            hovered = Some(*id);
+                                        if response.hovered() && row.has_ribbon_place() {
+                                            hovered = Some((row.node.id.clone(), row.command.to_owned()));
                                         }
                                         if response.secondary_clicked() {
-                                            menu = Some((response.rect.left_bottom(), (*id).to_owned()));
+                                            menu = Some((response.rect.left_bottom(), row.command.to_owned()));
                                         }
                                     }
                                     if !design.is_empty() {
@@ -585,14 +572,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                     }
                                     for (index, row) in design.iter().enumerate() {
                                         let handle = format!("search:design:{index}");
-                                        let mut item = ui_kit::MenuItem::new(&handle, &row.label, row.icon);
+                                        let label = ui_kit::present::resolve(&row.label);
+                                        let icon = row.icon.as_ref().map_or("", |i| i.0.as_str());
+                                        let mut item = ui_kit::MenuItem::new(&handle, &label, icon);
                                         item.highlighted = app.sbox.index == rows.len() + index;
-                                        let badge = crate::i18n::tr(match row.target {
-                                            DesignTarget::Feature(_) => "search.feature",
-                                            DesignTarget::Parameter(_) => "search.parameter",
-                                        });
-                                        item.shortcut = badge;
-                                        let response = item.search_row(ui, &query, &row.detail, Some(ui_kit::SearchBadge::Kind));
+                                        let [detail, kind] = row.cells.as_slice() else { continue };
+                                        let badge = ui_kit::present::resolve(kind);
+                                        item.shortcut = &badge;
+                                        let response = item.search_row(
+                                            ui,
+                                            &query,
+                                            &format!("{badge} · {}", ui_kit::present::resolve(detail)),
+                                            Some(ui_kit::SearchBadge::Kind),
+                                        );
                                         if item.highlighted && (up || down) {
                                             ui.scroll_to_rect(response.rect, None);
                                         }
@@ -603,15 +595,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                     if rows.is_empty() && design.is_empty() {
                                         ui.add_space(t.space_16);
                                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                                            ui_kit::text(
-                                                ui,
-                                                &crate::i18n::format("search.no_match", &[("query", &query)]),
-                                                ui_kit::Text::Heading("search_no_match"),
-                                            );
+                                            ui_kit::text(ui, &tr!("search.no_match", query = &query), ui_kit::Text::Heading("search_no_match"));
                                             if let Some(label) = closest(&query) {
                                                 ui_kit::text(
                                                     ui,
-                                                    &crate::i18n::format("search.suggest", &[("label", label)]),
+                                                    &tr!("search.suggest", label = label),
                                                     ui_kit::Text::Report("search_suggest", false),
                                                 );
                                             }
@@ -621,7 +609,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                     if empty {
                                         ui_kit::text(
                                             ui,
-                                            &crate::i18n::format("search.try", &[("example", r#"solid.extrude {"distance": 20}"#)]),
+                                            &tr!("search.try", example = r#"solid.extrude {"distance": 20}"#),
                                             ui_kit::Text::Note("search_try"),
                                         );
                                     }
@@ -633,73 +621,86 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             });
         });
     if !open {
+        if open_field {
+            post(&search.query, Act::Focus, Phase::Commit);
+            app.apply_module_intents(ctx);
+        }
+        app.record_search(ctx, search, results, open_field);
         return;
     }
-    preview(app, now, hovered.filter(|_| app.preferences.ribbon_reveal && app.sbox.moved && menu.is_none()));
+    app.sbox.closing_text = query.clone();
+    let changed = query != app.sbox.text;
+    if changed {
+        post(&search.query, Act::Set(ValueData::Search(query.clone())), Phase::Live);
+    }
+    let previous = app.sbox.reveal.as_ref().filter(|r| r.preview).map(|r| r.id);
+    let hovered = hovered.filter(|_| app.preferences.ribbon_reveal && app.sbox.moved && menu.is_none());
+    let hover_changed = hovered.as_ref().map(|(_, id)| id.as_str()) != previous;
+    if hover_changed {
+        if let Some((node, _)) = hovered {
+            post(&node, Act::Hover(true), Phase::Live);
+        } else {
+            post(search.id().as_node_id(), Act::Hover(false), Phase::Live);
+        }
+    }
+
     if app.sbox.reveal.is_some() {
         ctx.request_repaint();
     }
-    app.sbox.text = query;
-    app.sbox.closing_text = app.sbox.text.clone();
     if let Some((at, id)) = menu {
+        if pending {
+            app.apply_module_intents(ctx);
+        }
         crate::context_menu::open_for(app, at, crate::context_menu::Target::ToolbarCommand { id });
+        app.record_search(ctx, search, results, pending);
         return;
     }
+    let SearchResults { commands: rows, design, typed: mode } = &results;
     if tab && mode.is_none() {
-        if let Some(row) = rows.get(app.sbox.index) {
-            app.sbox.text = row.0.to_owned();
-        } else if let Some(row) = design.get(app.sbox.index.saturating_sub(rows.len())) {
-            app.sbox.text = row.label.clone();
+        let completion = rows
+            .get(app.sbox.index)
+            .and_then(CommandRow::from_row)
+            .map(|row| row.command.to_owned())
+            .or_else(|| design.get(app.sbox.index.saturating_sub(rows.len())).map(|row| ui_kit::present::resolve(&row.label)));
+        if let Some(text) = completion {
+            post(&search.query, Act::Set(ValueData::Search(text)), Phase::Commit);
         }
         app.sbox.focus = true;
     }
+    let mut retain_line = false;
     if enter || picked.is_some() {
-        if mode.is_some() {
-            let line = app.sbox.text.clone();
+        if let Some(mode) = mode {
             // Invalid submissions retain the old error, while the field remains editable.
-            if let Some((_, Err(error))) = &mode {
+            if let Err(error) = &mode.params {
                 app.set_status(error.clone(), true);
-            } else {
-                run_typed(app, &line);
-                if keep {
-                    app.ui.palette_open = true;
-                    app.sbox.at = Some(pos);
-                    app.sbox.text = line;
-                    app.sbox.focus = true;
-                }
+            } else if let Some(run) = mode.row.actions.first() {
+                post(&run.id, Act::Activate, Phase::Commit);
+                retain_line = keep;
             }
         } else {
             let index = picked.unwrap_or(app.sbox.index);
-            if let Some((id, ..)) = rows
-                .get(index)
-                .filter(|r| solidcraft_engine::find_command(r.0).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled))
-            {
-                app.sbox.used(id);
-                close(app);
-                app.start(id);
-                // The ribbon shows where it was started from: its button or section label pulses.
-                if app.preferences.ribbon_reveal {
-                    app.sbox.reveal = Some(Reveal { id, since: now, preview: false, back: String::new() });
-                }
-            } else if let Some(row) = design.get(index.saturating_sub(rows.len())).filter(|_| index >= rows.len()) {
-                let target = row.target.clone();
-                close(app);
-                match target {
-                    DesignTarget::Feature(id) => app.edit_feature(id),
-                    DesignTarget::Parameter(name) => {
-                        app.start("parameters.change");
-                        if let Some(dialog) = &mut app.params {
-                            dialog.filter = name;
-                        }
-                    }
-                }
+            if let Some(row) = rows.get(index).and_then(CommandRow::from_row).filter(|r| r.enabled()) {
+                post(&row.node.id, Act::Activate, Phase::Commit);
+            } else if let Some(run) = index.checked_sub(rows.len()).and_then(|i| design.get(i)).and_then(|row| row.actions.first()) {
+                post(&run.id, Act::Activate, Phase::Commit);
             }
         }
     }
     let outside = ctx.input(|i| i.pointer.any_pressed()) && !response.response.contains_pointer();
     if esc || outside {
-        close(app);
+        post(search.id().as_node_id(), Act::Dismiss, Phase::Commit);
+        retain_line = false;
     }
+    if pending {
+        app.apply_module_intents(ctx);
+    }
+    if retain_line && !app.ui.palette_open {
+        app.ui.palette_open = true;
+        app.sbox.at = Some(pos);
+        app.sbox.set_query(query);
+        app.sbox.focus = true;
+    }
+    app.record_search(ctx, search, results, pending);
     if app.ui.palette_open != open {
         ctx.request_repaint();
     }
@@ -708,6 +709,116 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(rows: &[Row]) -> Vec<&'static str> {
+        rows.iter().map(|r| r.0).collect()
+    }
+
+    /// #9734: commands for scripts and agents (no ribbon place, no dialog or tool, values needed)
+    /// are not offered by name, where picking one only failed with "`name` is required". Their
+    /// exact id still finds them.
+    #[test]
+    fn script_only_commands_are_found_by_their_exact_id_not_by_name() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for (query, id) in [
+            ("rename parameter", "parameters.rename"),
+            ("delete parameter", "parameters.delete"),
+            ("comment parameter", "parameters.comment"),
+            ("activate configuration", "config.activate"),
+        ] {
+            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is a command");
+            assert!(!ids(&search(&app, query)).contains(&id), "{query:?} must not offer {id}");
+            assert_eq!(ids(&search(&app, id)).first(), Some(&id), "typing the id {id} finds it first");
+        }
+    }
+
+    /// The rule leaves out only commands that can't run from search: every command with a ribbon
+    /// place, a tool, or no required values stays listed (#9734).
+    #[test]
+    fn search_keeps_every_command_with_a_ribbon_place_a_tool_or_no_values() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let hidden = hidden_now(&app);
+        for c in command_specs() {
+            let keeps = crate::workspace::destination(c).is_some() || crate::tools::Tool::for_command(c.id).is_some() || !needs_values(c.id);
+            if keeps {
+                assert!(!hidden.contains(c.id), "{} has a ribbon place, a tool or needs no values, but search leaves it out", c.id);
+            }
+        }
+        assert!(hidden.len() > 50, "search leaves out the script-only commands ({} now)", hidden.len());
+        // The window works the set out once per revision of the design.
+        refresh_hidden(&mut app);
+        assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
+    }
+
+    /// In the Drawing workspace, picking a drawing command that opens its options panel does
+    /// something, so search lists it even though it needs values to run (#9734).
+    #[test]
+    fn search_in_the_drawing_workspace_lists_every_command_that_opens_its_options() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.ui.tab = "DRAWING LAYOUT".into();
+        assert!(crate::drawing_workspace::active(&app));
+        let ids: Vec<&str> = search(&app, "").into_iter().map(|(id, ..)| id).collect();
+        let opening: Vec<&str> = command_specs().into_iter().map(|c| c.id).filter(|id| crate::drawing_workspace::can_open_options(id)).collect();
+        assert!(!opening.is_empty());
+        for id in opening {
+            assert!(ids.contains(&id), "{id} opens its options in Drawing, but search leaves it out");
+        }
+    }
+
+    /// Every command `SolveApp::start` handles by name does something when picked, so search
+    /// lists it. A new special case in `start` for a command that needs values goes in
+    /// `STARTED_WITH_VALUES` (#9734).
+    #[test]
+    fn start_special_cases_stay_in_command_search() {
+        let source = include_str!("lib.rs");
+        let body = source
+            .split_once("fn start_with_variant_memory(")
+            .and_then(|(_, rest)| rest.split_once("pub(crate) fn interactive("))
+            .map(|(body, _)| body)
+            .expect("start_with_variant_memory is followed by interactive in lib.rs");
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let hidden = hidden_now(&app);
+        let mut checked = 0;
+        for quoted in body.split('"').skip(1).step_by(2) {
+            if let Some(c) = solidcraft_engine::find_command(quoted) {
+                checked += 1;
+                assert!(!hidden.contains(c.id), "start handles {} by name, but search leaves it out", c.id);
+            }
+        }
+        // A group `start` handles by prefix (`if id.starts_with("settings.profile.")`).
+        for prefix in body.split("if id.starts_with(\"").skip(1).filter_map(|rest| rest.split_once('"').map(|(prefix, _)| prefix)) {
+            for c in command_specs().into_iter().filter(|c| c.id.starts_with(prefix)) {
+                checked += 1;
+                assert!(!hidden.contains(c.id), "start handles {} by its prefix {prefix}, but search leaves it out", c.id);
+            }
+        }
+        assert!(checked > 50, "the special cases were found in start ({checked})");
+    }
+
+    /// File menu commands that need a path stay in search and start as the menu does, with a
+    /// picker, instead of failing with "`path` is required" (#9734).
+    #[test]
+    fn export_and_save_as_stay_in_search_and_start_through_the_file_menu() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for (query, id) in [("export step", "file.export_step"), ("export stl", "file.export_stl"), ("save as", "file.save_as")] {
+            assert!(ids(&search(&app, query)).contains(&id), "{query:?} still offers {id}");
+            assert!(crate::toolbar::file_menu_row(id).is_some(), "{id} starts through the File menu");
+        }
+    }
+
+    #[test]
+    fn a_schema_requires_values_when_it_names_a_required_key_on_every_branch() {
+        let check = |schema: Value| requires(&schema, &schema, 0);
+        assert!(check(json!({"type":"object","required":["name"]})));
+        assert!(!check(json!({"type":"object","properties":{"name":{"type":"string"}}})));
+        assert!(!check(json!({"type":"object","required":[]})));
+        assert!(check(json!({"anyOf":[{"required":["a"]},{"required":["b"]}]})), "every way to call it needs a value");
+        assert!(!check(json!({"anyOf":[{"required":["a"]},{}]})), "one way to call it needs none");
+        assert!(check(json!({"allOf":[{},{"required":["a"]}]})));
+        assert!(check(json!({"$ref":"#/$defs/P","$defs":{"P":{"required":["a"]}}})));
+        // A `$ref` that loops ends at the depth limit instead of recursing for ever.
+        assert!(!check(json!({"$ref":"#/$defs/P","$defs":{"P":{"$ref":"#/$defs/P"}}})));
+    }
 
     #[test]
     fn fuzzy_scores_prefixes_over_words_over_letters() {
@@ -729,7 +840,7 @@ mod tests {
     fn the_search_field_asks_for_focus_once_per_opening() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let ctx = crate::fonts::test_context();
-        let field = egui::Id::new("sc_sbox_text");
+        let field = egui::Id::unique("sc_sbox_text");
         open(&mut app, None);
         frame(&mut app, &ctx);
         frame(&mut app, &ctx);
@@ -818,7 +929,7 @@ mod tests {
         let row = rect_of("ribbon:reveal").expect("the revealed row");
         assert!(rect_of("toolbar_dropdown").unwrap().contains_rect(row), "{row:?}");
         assert!(rect_of("ribbon:reveal_tooltip").is_some_and(|tip| tip.left() >= row.right()), "the row's tooltip beside it");
-        assert_eq!(h.ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("sc_panel_open"))), None, "the preview doesn't open it for good");
+        assert_eq!(h.ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open"))), None, "the preview doesn't open it for good");
 
         // Starting it from the box: the section label pulses, then stays marked while it runs.
         h.call("ui.key", json!({"key": "Enter"}));
@@ -872,6 +983,11 @@ mod tests {
         assert_eq!(search(&app, "extr").first().map(|x| x.0), Some("solid.extrude"));
         assert_eq!(search(&app, "solid.fil").first().map(|x| x.0), Some("solid.fillet"));
         assert!(search(&app, "constrain").iter().any(|x| x.0 == "sketch.constraint.parallel"), "by panel");
+        for (query, id) in
+            [("g1", "sketch.constraint.tangent"), ("g2", "sketch.constraint.curvature"), ("g2", "sketch.blend_curve"), ("g2", "solid.fillet")]
+        {
+            assert!(search(&app, query).iter().any(|x| x.0 == id), "{query:?} finds {id}");
+        }
         app.sbox.used("solid.shell");
         app.sbox.used("solid.revolve");
         let all = search(&app, "");
@@ -880,6 +996,25 @@ mod tests {
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.sbox.load(&app.sbox.prefs());
         assert_eq!((other.sbox.pinned.clone(), other.sbox.recent.len()), (vec!["solid.extrude".to_string()], 2));
+    }
+
+    #[test]
+    fn drawing_search_exposes_only_drawing_and_explicit_source_actions() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        assert!(!search(&app, "").iter().any(|row| row.0.starts_with("drawing.")));
+        crate::workspace::enter(&mut app, "drawing").unwrap();
+        let rows = search(&app, "");
+        assert!(rows.iter().any(|row| row.0 == "drawing.view.base.planned"));
+        assert!(rows.iter().any(|row| row.0 == "assembly.bom"));
+        assert!(!rows.iter().any(|row| row.0 == "solid.extrude"));
+        let module = CommandSearch::new().unwrap();
+        let enabled = |id| {
+            let results = module.results(&app, id);
+            results.commands.iter().filter_map(CommandRow::from_row).find(|row| row.command == id).unwrap().enabled()
+        };
+        assert!(enabled("drawing.view.base.planned"), "known options are inspectable");
+        assert!(!enabled("drawing.view.section.planned"), "uncertain tools cannot start");
+        assert!(!solidcraft_engine::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
     }
 
     #[test]
@@ -896,8 +1031,8 @@ mod tests {
     #[test]
     fn search_shows_and_matches_the_current_language() {
         let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        let _ja = crate::i18n::scope("ja");
-        let ja = crate::i18n::Locale::for_language("ja");
+        let _ja = solidcraft_ui_text::scope("ja");
+        let ja = solidcraft_ui_text::Locale::for_language("ja");
         let name = ja.text("cmd.sketch_rectangle_center");
         assert_ne!(name, "Center Rectangle");
         let place = Some((ja.label("SKETCH"), ja.label("CREATE")));
@@ -960,15 +1095,13 @@ mod tests {
     }
     #[test]
     fn command_mode_preserves_parser_and_keeps_invalid_input_editable() {
+        crate::i18n::install();
         assert!(typed("solid.box").is_none());
         assert_eq!(typed(r#"solid.box {"length":10}"#).unwrap().1.unwrap(), json!({"length":10}));
         assert!(typed("solid.box {}").unwrap().1.is_ok());
         assert!(typed("not.a.command {}").unwrap().1.unwrap_err().contains("no command"));
         let expected = serde_json::from_str::<Value>(r#"{"length": }"#).unwrap_err();
-        assert_eq!(
-            typed(r#"solid.box {"length": }"#).unwrap().1.unwrap_err(),
-            crate::i18n::format("shortcut.json_error", &[("error", &expected.to_string())])
-        );
+        assert_eq!(typed(r#"solid.box {"length": }"#).unwrap().1.unwrap_err(), tr!("shortcut.json_error", error = &expected.to_string()));
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.call("ui.palette", json!({"text": r#"solid.box {"length": }"#}));
@@ -992,7 +1125,7 @@ mod tests {
         assert_eq!(h.app.session.doc.features.len(), 1, "{:?}", h.app.status);
         assert!(h.app.ui.palette_open);
         assert_eq!(h.app.sbox.text, query);
-        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::new("sc_sbox_text"))));
+        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("sc_sbox_text"))));
         h.step(&json!({"key":"Enter"})).unwrap();
         h.frames(2);
         assert_eq!(h.app.session.doc.features.len(), 2);
@@ -1005,7 +1138,7 @@ mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":6,"width":6,"height":6})).unwrap();
         h.app.run("parameters.add", json!({"name":"box_width", "expression":"6 mm"})).unwrap();
-        let rows = design_rows(&mut h.app, "box");
+        let rows = design_rows(&h.app, "box");
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows.iter().any(|r| matches!(r.target, DesignTarget::Feature(_)) && r.detail.contains("6 mm")));
         assert!(rows.iter().any(|r| matches!(r.target, DesignTarget::Parameter(_)) && r.detail.contains("6 mm")));
@@ -1043,6 +1176,53 @@ mod tests {
     }
 
     #[test]
+    fn command_search_collection_keeps_the_ranked_commands() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let module = CommandSearch::new().unwrap();
+        let mut rt = std::mem::take(&mut app.ui_runtime);
+        let mut host = crate::ui_intent::TestHost::default();
+        rt.visible.insert(module.id().clone());
+        let results_id = NodeId::new("search/results").unwrap();
+        app.sbox.used("view.grid");
+        app.sbox.used("view.home");
+        app.sbox.used("view.fit");
+        for (query, first) in [("", "view.fit"), ("extr", "solid.extrude"), ("solid.fil", "solid.fillet"), ("parameters.rename", "parameters.rename")]
+        {
+            host.queue(Intent {
+                node: module.query.clone(),
+                instance: module.instance(),
+                act: Act::Set(ValueData::Search(query.into())),
+                phase: Phase::Live,
+            });
+            let report = rt.frame(&mut app, &mut host);
+            assert_eq!(report.handled, 1, "{report:?}");
+            let crate::ui_intent::NodeKind::Collection(results) = &host.find(&results_id).unwrap().kind else { panic!("results collection") };
+            let commands: Vec<_> = results.window.rows.iter().map(|row| CommandRow::from_row(row).unwrap().command).collect();
+            let expected: Vec<_> = search(&app, query)
+                .into_iter()
+                .filter(|r| !query.is_empty() || app.sbox.recent.iter().any(|id| id == r.0))
+                .take(56)
+                .map(|r| r.0)
+                .collect();
+            if query.is_empty() {
+                assert_eq!(commands, ["view.fit", "view.home", "view.grid"]);
+            }
+            assert_eq!(commands.first(), Some(&first), "{query}");
+            assert_eq!(commands, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn command_search_rejects_weak_matches_and_unrelated_suggestions() {
+        assert_eq!(command_score("fillet", "Delete Settings Profile"), 0);
+        assert_eq!(command_score("mesure", "Remove Surface Binding"), 0);
+        assert!(command_score("mesure", "Measure") > 0);
+        assert!(command_score("ppl", "Press Pull") > 0);
+        assert_eq!(closest("xyzzy nothing"), None);
+        assert_eq!(closest("fliet"), Some("Fillet"));
+    }
+
+    #[test]
     fn hostile_queries_and_non_finite_anchors_are_bounded() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -1062,23 +1242,68 @@ mod tests {
         h.app.home.open = false;
         h.frames(3);
         let order = |h: &crate::scenario::Harness| {
-            h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().find(|l| l.id == egui::Id::new("sc_sbox")).map(|l| l.order))
+            h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().find(|l| l.id == egui::Id::unique("sc_sbox")).map(|l| l.order))
         };
         // Closed, the field is ribbon chrome: Preferences and the other system windows cover it.
         assert_eq!(order(&h), Some(egui::Order::Background), "the closed field belongs to the ribbon");
         h.call("ui.prefs", json!({"open": "General"}));
         h.frames(3);
-        let window = h.ctx.memory(|m| m.area_rect(egui::Id::new("sc_prefs"))).unwrap();
+        let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_prefs"))).unwrap();
         let field = crate::scenario::rect_of("ribbon:search").unwrap();
         assert!(order(&h) < Some(egui::Order::Middle), "a system window draws over the closed field");
         assert!(
-            !window.contains(field.center()) || h.ctx.memory(|m| m.layer_id_at(field.center())).is_some_and(|l| l.id == egui::Id::new("sc_prefs"))
+            !window.contains(field.center()) || h.ctx.memory(|m| m.layer_id_at(field.center())).is_some_and(|l| l.id == egui::Id::unique("sc_prefs"))
         );
         h.call("ui.prefs", json!({"button": "cancel"}));
         // Open, the sheet is a popup again and floats over every window.
         h.call("ui.palette", json!({}));
         h.frames(3);
         assert_eq!(order(&h), Some(egui::Order::Foreground), "the open sheet floats over windows");
+    }
+
+    /// With `command_search_centred` (#18309) the shortcut opens the same search centred over
+    /// the view, not in the ribbon's corner; Esc or a started command closes it, and the
+    /// closed field stays in the ribbon. Off (the default) it opens in place.
+    #[test]
+    fn the_preference_opens_the_search_centred_over_the_view() {
+        use crate::scenario::rect_of;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert!(!h.app.preferences.command_search_centred, "off by default");
+        h.frames(3);
+        let closed = rect_of("ribbon:search").unwrap();
+        h.call("ui.palette", json!({}));
+        h.frames(10);
+        assert_eq!(rect_of("ribbon:search").unwrap().right(), closed.right(), "off: it opens in the ribbon");
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.frames(10);
+
+        h.app.preferences.command_search_centred = true;
+        h.frames(2);
+        assert_eq!(rect_of("ribbon:search"), Some(closed), "closed, the field stays in the ribbon");
+        h.call("ui.key", json!({"key": "S"}));
+        h.frames(10);
+        assert!(h.app.ui.palette_open);
+        let view = h.app.viewport.rect.unwrap();
+        let field = rect_of("ribbon:search").unwrap();
+        assert!(view.contains_rect(field), "{field:?} in {view:?}");
+        assert!((field.center().x - view.center().x).abs() < 1.0, "{field:?} centred in {view:?}");
+        assert!(field.top() > closed.bottom() + 100.0, "{field:?} below the ribbon");
+        assert!(view.contains_rect(rect_of("ribbon:search_popup").unwrap()), "the results under it");
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.frames(10);
+        assert!(!h.app.ui.palette_open);
+        assert_eq!(rect_of("ribbon:search"), Some(closed), "Esc closes it back into the ribbon");
+
+        // The same results and keys: a command run from it closes it.
+        h.call("ui.palette", json!({}));
+        h.app.sbox.text = "extrude".into();
+        h.frames(3);
+        h.call("ui.key", json!({"key": "Enter"}));
+        h.frames(10);
+        assert!(!h.app.ui.palette_open);
+        assert_eq!(h.app.sbox.recent.first().map(String::as_str), Some("solid.extrude"));
+        assert_eq!(rect_of("ribbon:search"), Some(closed));
     }
 
     #[test]
@@ -1091,7 +1316,7 @@ mod tests {
         let toolbar = crate::scenario::rect_of("toolbar").unwrap();
         assert_eq!(crate::toolbar::TAB_ROW_HEIGHT, 30.0);
         assert_eq!(crate::toolbar::RIBBON_HEIGHT, 117.0);
-        assert_eq!(closed.size(), vec2(ui_kit::CommandSearch::closed_width(&h.ctx), 22.0));
+        assert_eq!(closed.size(), vec2(ui_kit::CommandSearch::closed_width(&h.ctx, Some("S")), 22.0));
         assert_eq!(closed.right(), toolbar.right() - 4.0);
         assert_eq!(closed.top(), toolbar.top() + 4.0);
         assert_eq!(closed.center().y, toolbar.top() + 15.0);
@@ -1120,11 +1345,18 @@ mod tests {
         assert_eq!(footer, Rect::from_min_max(pos2(sheet.left(), footer.top()), sheet.right_bottom()));
         // Inspect native accessibility widgets, not just aliases or painted labels.
         let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
-        let search_edit = h.ctx.read_response(egui::Id::new("sc_sbox_text")).unwrap().rect;
+        let search_edit = h.ctx.read_response(egui::Id::unique("sc_sbox_text")).unwrap().rect;
         let fields: Vec<_> = nodes
             .iter()
             .filter(|(_, n)| n.role() == egui::accesskit::Role::TextInput)
-            .filter(|(_, n)| n.bounds().is_some_and(|b| b.y0 >= f64::from(field.top()) && b.y1 <= f64::from(sheet.bottom())))
+            .filter(|(_, n)| {
+                n.bounds().is_some_and(|b| {
+                    b.y0 >= f64::from(field.top())
+                        && b.y1 <= f64::from(sheet.bottom())
+                        && b.x0 >= f64::from(field.left())
+                        && b.x1 <= f64::from(field.right())
+                })
+            })
             .collect();
         assert_eq!(fields.len(), 1, "one editor in the field and sheet: {fields:?}");
         assert!(field.contains_rect(search_edit));

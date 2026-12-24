@@ -1,0 +1,14 @@
+//! Colour rules and data shared by every crate: the sRGB transfer function ([`srgb`]), colours as `#rrggbb` text
+//! ([`hex`]) and the surface analysis palette ([`AnalysisColors`]). No app types and no dependencies, so the renderer,
+//! the document and the theme all read the same rule and the same colours.
+
+mod analysis;
+pub mod hex;
+pub mod srgb;
+
+pub use analysis::AnalysisColors;
+
+/// Shared compile-time input: `crates/color/inputs/palette.toml`.
+pub const ICON_PALETTE: &str = include_str!("../inputs/palette.toml");
+/// Path for file-based readers of `crates/color/inputs/palette.toml`.
+pub const ICON_PALETTE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/palette.toml");

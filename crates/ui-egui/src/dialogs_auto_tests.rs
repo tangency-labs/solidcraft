@@ -1,0 +1,119 @@
+//! The Plane, Axis and Point windows stand in for one method of their family. These cover
+//! changing that method in the open window (#17274), rather than cancelling it and running
+//! another command.
+
+use serde_json::json;
+use solidcraft_engine::Sel;
+
+use super::*;
+use crate::dialogs::Kind;
+
+/// A sketch holding one line, that line selected, and the Plane window open on it. One sketch
+/// line chooses Plane Along Path, as the engine's `construct.plane` does without an angle.
+fn plane_window_on_one_line() -> (crate::scenario::Harness, Sel) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,40],[30,40]],"ids":["hinge"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let hinge = Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) };
+    h.app.session.selection = vec![hinge.clone()];
+    h.app.start("construct.plane");
+    h.frames(2);
+    (h, hinge)
+}
+
+#[test]
+fn the_plane_window_lists_its_family_and_marks_the_method_its_picks_chose() {
+    let (h, _) = plane_window_on_one_line();
+    let d = h.app.dialog.as_ref().unwrap();
+    let (family, now) = methods(d).expect("the Plane window stands in for a method");
+    let labels: Vec<&str> = family.iter().map(|m| m.label).collect();
+    assert!(labels.contains(&"Plane at Angle"), "{labels:?}");
+    assert!(labels.contains(&"Plane Along Path"), "{labels:?}");
+    assert_eq!(family[now.expect("its picks chose one")].id, "construct.plane.along_path");
+}
+
+#[test]
+fn the_method_changes_to_plane_at_angle_in_the_window_and_keeps_the_line() {
+    let (mut h, hinge) = plane_window_on_one_line();
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    assert_eq!(d.command(), Some("construct.plane.at_angle"));
+    assert!(matches!(d.kind, Kind::AnglePlane { .. }), "{:?}", d.kind);
+    assert_eq!(d.inputs[1].items, vec![hinge], "the line it was opened on is its axis");
+    assert!(d.auto.is_some(), "it still stands in for the Plane tool");
+}
+
+#[test]
+fn the_method_changes_back_to_the_one_the_picks_chose() {
+    let (mut h, hinge) = plane_window_on_one_line();
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    set_method(&h.app, &mut d, "construct.plane.along_path");
+    assert_eq!(d.command(), Some("construct.plane.along_path"));
+    assert!(d.inputs.iter().any(|i| i.items == vec![hinge.clone()]), "the line is its path: {:?}", d.inputs);
+}
+
+#[test]
+fn the_method_asked_for_holds_the_window_when_more_is_picked() {
+    // Without this the next pick chooses again from the family, and the window the user asked
+    // for is taken from under them.
+    let (mut h, hinge) = plane_window_on_one_line();
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    if let Some(a) = &mut d.auto {
+        a.toggle(Sel::Plane { name: "XY".into() });
+    }
+    sync(&h.app, &mut d);
+    assert_eq!(d.command(), Some("construct.plane.at_angle"));
+    assert_eq!(d.inputs[0].items, vec![Sel::Plane { name: "XY".into() }], "the plane is its base");
+    assert_eq!(d.inputs[1].items, vec![hinge], "the line is still its axis");
+}
+
+#[test]
+fn a_pick_the_asked_method_can_hold_fills_its_row_though_an_older_one_cannot() {
+    // Offset Plane takes no sketch line. Picking a plane after asking for it must show that
+    // plane: placing all the picks or none would leave the row empty and the click look dead.
+    let (mut h, _) = plane_window_on_one_line();
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.offset");
+    let xy = Sel::Plane { name: "XY".into() };
+    if let Some(a) = &mut d.auto {
+        a.toggle(xy.clone());
+    }
+    sync(&h.app, &mut d);
+    assert_eq!(d.command(), Some("construct.plane.offset"));
+    assert_eq!(d.inputs[0].items, vec![xy], "the plane it can hold shows: {:?}", d.inputs);
+}
+
+#[test]
+fn automatic_hands_the_method_back_to_the_picks() {
+    let (mut h, _) = plane_window_on_one_line();
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    set_automatic(&h.app, &mut d);
+    assert_eq!(d.command(), Some("construct.plane.along_path"), "one sketch line chooses Plane Along Path again");
+}
+
+#[test]
+fn ok_runs_the_method_asked_for() {
+    let (mut h, _) = plane_window_on_one_line();
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    let cmds = apply_commands(&h.app, &d).expect("it builds from the line alone");
+    assert_eq!(cmds.first().map(|c| c.0.as_str()), Some("construct.plane.at_angle"));
+}
+
+#[test]
+fn a_method_that_cannot_hold_the_picks_leaves_them_with_the_tool() {
+    // Plane Through Three Points takes points, and a line is none: its rows come up empty, and
+    // the line is still the tool's, so a method that takes it has it again.
+    let (mut h, hinge) = plane_window_on_one_line();
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.three_points");
+    assert_eq!(d.command(), Some("construct.plane.three_points"));
+    assert!(d.inputs.iter().all(|i| i.items.is_empty()), "a line is no point: {:?}", d.inputs);
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    assert_eq!(d.inputs[1].items, vec![hinge], "the line came back from the tool");
+}

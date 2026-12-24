@@ -1,8 +1,8 @@
 //! Inspection: curvature combs and minimum radius on sketch curves, model edges and faces;
 //! centre of mass of bodies.
 
+use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&CENTER_CONTRACT)
         .output(output_schema_for::<CentersOfMass>)
-        .params("bodies?: [names] (default all): the centre of mass (uniform density) of each and of all together, from the exact mass properties `inspect.measure` takes → center, volume, bodies: [{body, center, volume}], skipped: [{body, reason}] (bodies that enclose no volume or could not be measured)"),
+        .params("bodies?: [names] (default all): the centre of mass of each body and of all together (weighted by each body's material density), from the exact mass properties `inspect.measure` takes → center, volume, bodies: [{body, center, volume}], skipped: [{body, reason}] (bodies that enclose no volume or could not be measured)"),
 ];
 
 /// Curvature (signed, 1/mm) and unit normal of a segment at `t`.
@@ -147,7 +147,7 @@ fn pick_teeth(s: &Session, pick: &CombPick, density: usize) -> Result<Vec<(Strin
             let world = s.world_state()?;
             let (body, face) = iso_face_at(s, &world, *at).ok_or_else(|| bad(cmd, "no face there"))?;
             let mut out = Vec::new();
-            for (k, line) in body.iso_lines(face, *count)?.iter().enumerate() {
+            for (k, line) in body.iso_lines(face, *count, solidcraft_doc::display_quality::current())?.iter().enumerate() {
                 out.push((format!("face@{},{},{}#{k}", at.x, at.y, at.z), teeth_exact(&crate::kernel::iso_comb(&body.body, face, line, density)?)));
             }
             Ok(out)
@@ -299,14 +299,28 @@ fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     [seg(a, b), seg(b, c), seg(c, a)].into_iter().min_by(|x, y| x.dist(p).total_cmp(&y.dist(p))).unwrap_or(a)
 }
 
-/// Smallest radius of curvature over a face of a mesh, from the turn of the vertex normals
-/// along each triangle side: (radius, where).
-fn face_min_radius(m: &solidcraft_geom::Mesh, face: u32) -> Option<(f64, Vec3)> {
-    let mut best: Option<(f64, Vec3)> = None;
-    for (ti, t) in m.triangles.iter().enumerate() {
-        if m.tri_face.get(ti) != Some(&face) {
+#[cfg(test)]
+thread_local! {
+    /// Triangles `face_min_radius` has read on this thread, so the tests can count its scans.
+    static TRIANGLES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Smallest radius of curvature over each of the `count` faces numbered from `first` of a mesh,
+/// from the turn of the vertex normals along each triangle side: (radius, where), one entry a face.
+///
+/// One pass over the triangles serves every face, instead of one pass a face (#28127). The result
+/// is the same as scanning the mesh once for each face: a face's entry is updated only by its own
+/// triangles (those whose `tri_face` is that face), still in triangle order and with the same sums,
+/// so each face keeps the same smallest radius, and the first of equal ones, bit for bit.
+fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Option<(f64, Vec3)>> {
+    let mut found: Vec<Option<(f64, Vec3)>> = vec![None; count as usize];
+    // A triangle without a `tri_face` entry is on no face, as `zip` leaves it out.
+    for (t, face) in m.triangles.iter().zip(&m.tri_face) {
+        #[cfg(test)]
+        TRIANGLES_READ.with(|n| n.set(n.get() + 1));
+        let Some(best) = face.checked_sub(first).and_then(|i| found.get_mut(i as usize)) else {
             continue;
-        }
+        };
         for k in 0..3 {
             let (i, j) = (t[k] as usize, t[(k + 1) % 3] as usize);
             let (Some(pi), Some(pj), Some(ni), Some(nj)) = (m.positions.get(i), m.positions.get(j), m.normals.get(i), m.normals.get(j)) else {
@@ -319,11 +333,11 @@ fn face_min_radius(m: &solidcraft_geom::Mesh, face: u32) -> Option<(f64, Vec3)> 
             }
             let kappa = ((*nj - *ni).dot(d) / dd).abs();
             if kappa > 1e-6 && best.is_none_or(|b| 1.0 / kappa < b.0) {
-                best = Some((1.0 / kappa, (*pi + *pj) * 0.5));
+                *best = Some((1.0 / kappa, (*pi + *pj) * 0.5));
             }
         }
     }
-    best
+    found
 }
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
@@ -356,15 +370,15 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     for at in &faces {
         let (bi, f) = face_at(&st, *at).ok_or_else(|| bad(cmd, "no face there"))?;
         let m = st.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f)));
+        items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
     if items.is_empty() {
-        // Every face of every body.
+        // Every face of every body, each body's faces in one pass over its mesh.
         for b in &st.bodies {
             let m = b.mesh();
             let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
-            for f in 0..n.min(100_000) {
-                items.push((format!("{}:face{f}", b.name), face_min_radius(&m, f)));
+            for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
+                items.push((format!("{}:face{f}", b.name), found));
             }
         }
     }
@@ -417,7 +431,7 @@ fn isocurves(s: &mut Session, p: &Value) -> Result<Value> {
     for v in faces {
         let at = vec3(v).ok_or_else(|| bad(cmd, "`faces` must list points [x,y,z] on faces"))?;
         let (body, face) = iso_face_at(s, &st, at).ok_or_else(|| bad(cmd, "no face there"))?;
-        let lines = body.iso_lines(face, count)?;
+        let lines = body.iso_lines(face, count, solidcraft_doc::display_quality::current())?;
         let along_u = lines.iter().filter(|l| l.along_u).count();
         shown.push(IsoFace { body: body.name.clone(), face, count, u_curves: along_u, v_curves: lines.len() - along_u });
         curves.extend(lines.iter().map(|l| l.points.iter().map(|q| [q.x, q.y, q.z]).collect::<Vec<_>>()));
@@ -441,10 +455,11 @@ fn isocurves(s: &mut Session, p: &Value) -> Result<Value> {
 
 impl Session {
     /// The curves Isocurve Analysis shows, for the viewport to draw: those of each face in
-    /// [`Session::isocurves`] of a visible body, found again from its picked point (worked out
-    /// once per face and count, [`solidcraft_doc::ModelBody::iso_lines`]). A pick whose body or
-    /// face is gone shows nothing.
-    pub fn isocurve_lines(&self) -> Vec<std::sync::Arc<[crate::kernel::IsoLine]>> {
+    /// [`Session::isocurves`] of a visible body drawn at all ([`Session::display_opacity`]), found
+    /// again from its picked point (worked out once per face and count,
+    /// [`solidcraft_doc::ModelBody::iso_lines`]), at display quality `quality` (the one the
+    /// viewport's window draws at). A pick whose body or face is gone shows nothing.
+    pub fn isocurve_lines(&self, quality: solidcraft_doc::display_quality::DisplayQuality) -> Vec<std::sync::Arc<[crate::kernel::IsoLine]>> {
         if self.isocurves.is_empty() {
             return Vec::new();
         }
@@ -452,9 +467,9 @@ impl Session {
         self.isocurves
             .iter()
             .filter_map(|k| {
-                let b = st.body(&k.body).filter(|b| self.body_visible(&b.name))?;
+                let b = st.body(&k.body).filter(|b| self.body_visible(&b.name) && self.display_opacity(&b.name) > 0.0)?;
                 let face = solidcraft_doc::appearance::face_index_at(b, k.at)?;
-                b.iso_lines(face, k.count).ok()
+                b.iso_lines(face, k.count, quality).ok()
             })
             .collect()
     }
@@ -466,17 +481,25 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     // The world state, as Measure reads: placed occurrences where they are, each placement once.
     let st = s.world_state()?;
     let mut out = Vec::new();
-    let (mut vol, mut moment) = (0.0, Vec3::ZERO);
+    let (mut vol, mut mass, mut moment) = (0.0, 0.0, Vec3::ZERO);
     let mut skipped = Vec::new();
     // Each body's exact mass properties, as `inspect.measure` takes them: a body that encloses no
     // volume (a surface body, an open mesh) or that cannot be measured has no centre of mass.
     for b in st.bodies.iter().filter(|b| names.is_empty() || names.contains(&b.name)) {
-        if !super::inspect::encloses_volume(&b.body) {
+        if !b.is_closed() {
             skipped.push(SkippedBody { body: b.name.clone(), reason: "it encloses no volume".into() });
             continue;
         }
-        let m = match b.measure() {
-            Ok(m) if m.volume.is_finite() && m.centroid.is_finite() => m,
+        // Volume and centre alone: the topology counts a full measure adds are not wanted here,
+        // and on curved faces counting them can take as long as the integration (#24991). A
+        // full measure already worked out is read back.
+        let measured = if b.has_cached_measure() {
+            b.measure().map(|m| (m.volume, m.centroid))
+        } else {
+            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid))
+        };
+        let (volume, centroid) = match measured {
+            Ok((v, c)) if v.is_finite() && c.is_finite() => (v, c),
             Ok(_) => {
                 skipped.push(SkippedBody { body: b.name.clone(), reason: "its measure is not finite".into() });
                 continue;
@@ -486,9 +509,11 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        vol += m.volume;
-        moment += m.centroid * m.volume;
-        out.push(BodyCenter { body: b.name.clone(), center: m.centroid.into(), volume: m.volume });
+        let body_mass = volume * s.doc.density(b.definition_name());
+        vol += volume;
+        mass += body_mass;
+        moment += centroid * body_mass;
+        out.push(BodyCenter { body: b.name.clone(), center: centroid.into(), volume });
     }
     if out.is_empty() {
         return Err(bad(
@@ -500,9 +525,13 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             },
         ));
     }
-    let c = if vol.abs() > 1e-300 { moment / vol } else { Vec3::ZERO };
+    let c = if mass.abs() > 1e-300 { moment / mass } else { Vec3::ZERO };
     reply(cmd, CentersOfMass { center: c.into(), volume: vol, bodies: out, skipped, param_warnings: Vec::new() })
 }
+
+#[cfg(test)]
+#[path = "sketch_inspect_min_radius_tests.rs"]
+mod min_radius_tests;
 
 #[cfg(test)]
 mod tests {
@@ -546,7 +575,7 @@ mod tests {
     /// options, a sketch curve keeps its own sketch, and `clear` turns the analysis off.
     #[test]
     fn added_combs_share_one_scale_and_clear_turns_them_off() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let mut s = Session::default();
         s.execute("solid.cylinder", &json!({"radius": 5, "height": 10})).unwrap();
         s.execute("solid.cylinder", &json!({"base": [40, 0, 0], "radius": 10, "height": 10})).unwrap();
@@ -694,6 +723,24 @@ mod tests {
     }
 
     #[test]
+    fn center_of_mass_reads_the_same_with_or_without_a_full_measure() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"corner": [1, 2, 3], "length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+        // Volume and centre alone, nothing measured before.
+        let first = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block"]})).unwrap();
+        // By hand: the corner plus half of each side, and 10 × 20 × 30.
+        for (k, want) in [6.0, 12.0, 18.0].into_iter().enumerate() {
+            assert!((first["center"][k].as_f64().unwrap() - want).abs() < 1e-9, "{k}: {first}");
+        }
+        assert!((first["volume"].as_f64().unwrap() - 6000.0).abs() < 1e-9, "{first}");
+        // After a full measure (with the topology counts) the centre reads that measure back: the
+        // same numbers, bit for bit.
+        s.execute("inspect.measure", &json!({"bodies": ["Block"]})).unwrap();
+        let again = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block"]})).unwrap();
+        assert_eq!(first, again);
+    }
+
+    #[test]
     fn minimum_radius_and_center_of_mass() {
         let mut s = Session::default();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
@@ -757,7 +804,7 @@ mod tests {
         let face = &r["faces"][0];
         assert_eq!((face["u_curves"].as_u64(), face["v_curves"].as_u64()), (Some(5), Some(5)), "{face}");
         assert_eq!(s.isocurves.len(), 1);
-        assert_eq!(s.isocurve_lines().iter().map(|l| l.len()).sum::<usize>(), 10);
+        assert_eq!(s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().map(|l| l.len()).sum::<usize>(), 10);
         // A hole of radius 3 through it along X, at half height.
         s.execute("solid.cylinder", &json!({"radius": 3, "height": 30, "base": [-15, 0, 20], "axis": "X", "operation": "cut"})).unwrap();
         let r = s.execute("inspect.isocurve", &json!({"faces": [[0, 10, 20]], "count": 9})).unwrap();
@@ -791,7 +838,7 @@ mod tests {
         assert_eq!(s.isocurves.last().map(|k| k.count), Some(4));
         let before = s.doc.clone();
         s.execute("inspect.isocurve", &json!({"clear": true})).unwrap();
-        assert!(s.isocurves.is_empty() && s.isocurve_lines().is_empty());
+        assert!(s.isocurves.is_empty() && s.isocurve_lines(solidcraft_doc::display_quality::current()).is_empty());
         assert!(std::sync::Arc::ptr_eq(&before, &s.doc), "view state only: the design is untouched");
         // Hostile counts and picks.
         for count in [json!(0), json!(-3), json!(2.5), json!(101), json!(1e300), json!("8"), json!([4])] {
@@ -842,7 +889,7 @@ mod tests {
         let spline = face["face"].as_u64().unwrap() as u32;
         for c in curve_points(&r) {
             for q in &c {
-                let p = solidcore_record::Vec3::new(q[0], q[1], q[2]);
+                let p = cad_values::Vec3::new(q[0], q[1], q[2]);
                 // On that face (within the display mesh's sag), within its extent, clear of the hole.
                 let d = mesh
                     .triangles
@@ -897,5 +944,49 @@ mod tests {
             .clone();
         let r = s.execute("inspect.center_of_mass", &json!({"bodies": [copy]})).unwrap();
         assert!((at(&r, 1) - 305.0).abs() < 1e-6, "{r}");
+    }
+
+    /// Multi-body `inspect.center_of_mass` weights each body by its assigned material density
+    /// (matching `component.properties`), including placed occurrence copies.
+    #[test]
+    fn center_of_mass_weights_bodies_by_material_density() {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("material.create", json!({"name": "Light", "density_g_cm3": 2.0})),
+            ("material.create", json!({"name": "Heavy", "density_g_cm3": 8.0})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "LightBox"})),
+            ("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "HeavyBox"})),
+            ("material.assign", json!({"bodies": ["LightBox"], "material": "Light"})),
+            ("material.assign", json!({"bodies": ["HeavyBox"], "material": "Heavy"})),
+        ] {
+            s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        let at = |r: &Value, k: usize| r["center"][k].as_f64().unwrap();
+        let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+        // Equal volumes at x=5 (rho=2) and x=105 (rho=8) => mass-weighted x = (5*2 + 105*8) / 10 = 85.
+        assert!((at(&r, 0) - 85.0).abs() < 1e-6, "expected mass-weighted x=85, got {r}");
+        assert!((at(&r, 1) - 5.0).abs() < 1e-6 && (at(&r, 2) - 5.0).abs() < 1e-6, "{r}");
+        let props = s.execute("component.properties", &json!({"component": "root"})).unwrap();
+        for k in 0..3 {
+            let want = props["total"]["center_of_mass"][k].as_f64().unwrap();
+            assert!((at(&r, k) - want).abs() < 1e-9, "{k}: {r} vs {props}");
+        }
+
+        // A placed copy inherits its definition body's material density too.
+        for (c, p) in [
+            ("component.create", json!({"name": "Weight"})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Slug"})),
+            ("material.assign", json!({"bodies": ["Slug"], "material": "Heavy"})),
+            ("component.activate", json!({"component": "root"})),
+            ("occurrence.copy", json!({"component": "Weight", "translate": [0, 100, 0]})),
+        ] {
+            s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+        let props = s.execute("component.properties", &json!({"component": "root"})).unwrap();
+        for k in 0..3 {
+            let want = props["total"]["center_of_mass"][k].as_f64().unwrap();
+            assert!((at(&r, k) - want).abs() < 1e-9, "with copy dim {k}: {r} vs {props}");
+        }
     }
 }

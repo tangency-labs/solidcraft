@@ -3,7 +3,7 @@
 //! (distance from the centre equals the radius) is a double root there, so it converged to only
 //! sqrt(residual) of tangent and lost a row of rank when the start already was tangent.
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::tests::{Lcg, v};
