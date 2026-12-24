@@ -619,8 +619,8 @@ jobs:
           # result before it lands. Over 11 hours on 2026-11-26, 827 pull request runs covered 524
           # heads: one full run per head is the goal. Over three days, 872 of 1,241 such merges brought in nothing that
           # touched the pull request's files, and each restarted the whole run.
-          # Adding checks:refresh asks for fresh checks of this head (on today's main), and full-ci
-          # for its full run, so neither carries an earlier pass.
+          # Adding checks:refresh asks for fresh checks of this head (on today's main), so it never
+          # carries an earlier pass.
           carried=
           merge_state() {
             python3 -I scripts/ci/main_merge.py --base "$BASE_SHA" --head "$HEAD_SHA" --repo "$REPO" \
@@ -630,10 +630,11 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ] && [ "$native" = true ]; then
             if [ "$ADDED_LABEL" = checks:refresh ]; then
               echo "checks:refresh added: fresh fast checks of this head, no carried result."
-            elif [ "$full_run" = true ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
-              # Asked for by name: a head that only looks carried (its fast checks ran before the pass it
-              # would carry) has no other way to its tests. "Re-run all jobs" after a pass still carries it.
-              echo "full-ci added: the full run of this head, no carried result."
+            elif [ "$full_run" = true ]; then
+              # full-ci again on a head that passed, or on a clean merge of main into one, runs nothing a
+              # second time. A rebased or reworded commit with the same files does run: the merge tooling
+              # reads a commit's own checks and cannot see that kind of carry.
+              carried=$(merge_state --not-by-tree | sed -n 's/^carried=//p')
             else
               carried=$(merge_state | sed -n 's/^carried=//p')
             fi

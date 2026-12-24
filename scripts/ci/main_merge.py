@@ -30,7 +30,8 @@ result after it lands. Any doubt (an error, an API failure, an unexpected shape)
 `carried=` and nothing is carried.
 
 With --linted it prints `linted=<url>` instead: the run in which this very commit passed Clippy, so
-adding approved-for-ci again need not lint it a second time. Reads GH_TOKEN from the environment for the API.
+adding approved-for-ci again need not lint it a second time. With --not-by-tree another commit with
+the same tree is no reason to carry (ci.yml's full-ci); the other reasons still are. Reads GH_TOKEN from the environment for the API.
 """
 import argparse
 import json
@@ -179,6 +180,7 @@ def main():
     ap.add_argument("--run-id", default="")
     ap.add_argument("--attempt", type=int, default=1)
     ap.add_argument("--linted", action="store_true")
+    ap.add_argument("--not-by-tree", action="store_true")
     a = ap.parse_args()
     if a.linted:
         linted = ""
@@ -200,7 +202,7 @@ def main():
             carried = passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} already passed: {carried}", file=sys.stderr)
-        if token and not carried:
+        if token and not carried and not a.not_by_tree:
             sha, carried = same_tree_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} has the tree of {sha}, which passed: {carried}", file=sys.stderr)
