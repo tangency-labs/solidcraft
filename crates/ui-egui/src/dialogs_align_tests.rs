@@ -155,6 +155,65 @@ fn undo_takes_back_a_kept_match_before_the_design() {
     assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 2);
 }
 
+/// Undo last match and Clear matches leave nothing kept. A click on empty space or a key that types
+/// then forgot the steps, and Ctrl+Z could not bring the match back (review of #37748).
+#[test]
+fn undo_brings_removed_matches_back_after_a_click_on_empty_space() {
+    for button in ["undo_match", "clear_matches"] {
+        let mut h = plate_and_peg();
+        align_click(&mut h, "Cumulative snap");
+        click_edge(&mut h, Vec3::new(104., 20., 0.));
+        click_edge(&mut h, Vec3::new(49., 20., 10.));
+        align_click(&mut h, "action:keep_match");
+        let design = h.app.session.undo.len();
+        let matches = |h: &Harness| {
+            let draft = h.app.dialog.as_ref().unwrap().align_matches.as_deref().unwrap();
+            (draft.is_empty(), format!("{draft:?}"))
+        };
+        let harmless = |h: &mut Harness| {
+            h.step(&json!({"click": {"world": [150., -120., 0.]}})).unwrap();
+            h.step(&json!({"text": "q"})).unwrap();
+            h.frames(3);
+        };
+        let kept = matches(&h);
+        assert!(!kept.0);
+        align_click(&mut h, &format!("action:{button}"));
+        harmless(&mut h);
+        assert!(matches(&h).0, "{button} leaves nothing kept");
+        undo_key(&mut h, "Z");
+        assert_eq!(matches(&h), kept, "{button} goes back after the click");
+        // Keep match goes back too, and Redo reaches it past the same click.
+        undo_key(&mut h, "Z");
+        assert!(matches(&h).0);
+        harmless(&mut h);
+        undo_key(&mut h, "Y");
+        assert_eq!(matches(&h), kept, "Redo keeps it again after the click");
+        assert_eq!(h.app.session.undo.len(), design, "the design is left as it was");
+    }
+}
+
+/// Hiding a body or showing it again changes no model, so the matches picked on it stay good. A
+/// change to the model does make them stale, and OK is refused (review of #37748).
+#[test]
+fn kept_matches_outlast_hiding_a_body_but_not_a_change_to_the_model() {
+    let mut h = plate_and_peg();
+    align_click(&mut h, "Cumulative snap");
+    click_edge(&mut h, Vec3::new(104., 20., 0.));
+    click_edge(&mut h, Vec3::new(49., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+    let kept = commands(&h).unwrap();
+    let revision = h.app.session.revision;
+    for visible in [false, true] {
+        h.app.run("browser.visibility", json!({"items": ["Plate"], "visible": visible})).unwrap();
+        h.frames(3);
+        assert_eq!(commands(&h).unwrap(), kept, "Plate visible: {visible}");
+    }
+    assert!(h.app.session.revision > revision, "the view did change");
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 60, 0], "body_name": "Extra"})).unwrap();
+    assert!(commands(&h).unwrap_err().contains("model changed"));
+}
+
 #[test]
 fn cumulative_snap_flips_a_kept_origin_axis_without_losing_concentricity() {
     let mut h = plate_and_peg();
