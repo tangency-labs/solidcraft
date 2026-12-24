@@ -53,9 +53,10 @@ thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
 }
 
-/// The box a drag has cloud `id`'s trim box at now, while one does.
-pub(crate) fn live(id: ObjectId) -> Option<TrimBox> {
-    DRAG.with(|d| d.borrow().as_ref().filter(|d| d.cloud == id).map(|d| d.live))
+/// The box a drag has the trim box of cloud `id` in the design `doc` (its session's uid) at now,
+/// while one does. Another design's cloud with the same id is not being dragged.
+pub(crate) fn live(doc: u64, id: ObjectId) -> Option<TrimBox> {
+    DRAG.with(|d| d.borrow().as_ref().filter(|d| d.doc == doc && d.cloud == id).map(|d| d.live))
 }
 
 /// The cloud whose box shows handles: the one the Edit Point Cloud card is open on, when it is
@@ -66,7 +67,7 @@ fn target(app: &SolveApp) -> Option<(ObjectId, Mat, TrimBox)> {
     }
     let id = app.tree.cloud_panel.as_ref()?.cloud;
     let c = solidcraft_engine::view::shown_point_clouds(&app.session).find(|c| c.id == id)?;
-    let trim = live(id).or(c.trim)?;
+    let trim = live(app.session.uid, id).or(c.trim)?;
     Some((id, c.transform, trim))
 }
 
@@ -286,6 +287,10 @@ mod tests {
         h.frame_with(vec![button(pos(0.0), true)]);
         h.frame_with(vec![egui::Event::PointerMoved(pos(0.25))]);
         h.frame_with(vec![egui::Event::PointerMoved(pos(0.5))]);
+        // The box follows the drag in this design alone: cloud ids repeat across designs.
+        let doc = h.app.session.uid;
+        assert!(live(doc, cloud).is_some_and(|t| t.max[0] > 22.0), "{:?}", live(doc, cloud));
+        assert_eq!(live(doc.wrapping_add(1), cloud), None, "another design's cloud with the same id is not trimmed");
         h.frame_with(vec![button(pos(0.5), false)]);
         h.frames(2);
         let t = h.app.session.doc.point_clouds[0].trim.expect("the box is kept");

@@ -170,14 +170,6 @@ pub(crate) fn cancel() {
     DRAG.with(|d| *d.borrow_mut() = None);
 }
 
-/// A resize handle at `p`: a small square, filled when `lit` (under the pointer or held).
-pub(crate) fn paint_handle(painter: &Painter, p: Pos2, lit: bool) {
-    let tk = Tokens::get();
-    let r = Rect::from_center_size(p, vec2(8.0, 8.0));
-    painter.rect_filled(r, 1.0, if lit { tk.accent } else { tk.panel });
-    painter.rect_stroke(r, 1.0, Stroke::new(1.5, tk.accent), StrokeKind::Middle);
-}
-
 pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj, hover: Option<Pos2>) {
     let Some((_, _, _, _, at)) = handles(app, proj) else {
         if dragging() {
@@ -185,11 +177,14 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj
         }
         return;
     };
+    let tk = Tokens::get();
     let drag = DRAG.with(|d| d.borrow().as_ref().map(|d| d.side));
     let under = hover.and_then(|p| hit(app, proj, p));
     for (side, p) in &at {
         let lit = drag == Some(*side) || (drag.is_none() && under == Some(*side));
-        paint_handle(painter, *p, lit);
+        let r = Rect::from_center_size(*p, vec2(8.0, 8.0));
+        painter.rect_filled(r, 1.0, if lit { tk.accent } else { tk.panel });
+        painter.rect_stroke(r, 1.0, Stroke::new(1.5, tk.accent), StrokeKind::Middle);
         crate::scenario::publish_handle(&format!("plane_size_{}_{}", side.0, side.1), *p);
     }
     if let Some(side) = drag.or(under) {
