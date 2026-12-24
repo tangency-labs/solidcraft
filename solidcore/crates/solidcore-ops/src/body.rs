@@ -1162,6 +1162,22 @@ impl Body {
         self.with_record("brep::to_record", |_, record, order| Ok((record, order)))
     }
 
+    /// [`Body::to_record`] of a sheet made only to read a file's trims from
+    /// ([`crate::pcurve::KernelTrims`]): the trims it builds raise their edges' tolerances by a
+    /// sampled distance, not a proved one ([`Kernel::with_sampled_trim_raise`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::to_record`].
+    pub(crate) fn to_record_sampled(&self) -> Result<(Record, Order)> {
+        with_body("brep::to_record", self, |k, b| {
+            match k.with_sampled_trim_raise(|k| to_record(k, b)) {
+                Ok(made) => Ok(Ok(made)),
+                Err(Unsupported::Kernel(e)) => Err(e),
+                Err(e) => Ok(Err(refused(e))),
+            }
+        })?
+    }
+
     /// `f` on this body's kernel B-rep with its record and [`Order`] ([`Body::to_record`]), in
     /// one call under the body's lock, so the order is the one of the B-rep `f` reads. The body
     /// is edited as [`Body::to_record`] edits it.
