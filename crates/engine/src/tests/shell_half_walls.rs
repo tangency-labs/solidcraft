@@ -41,3 +41,28 @@ fn a_shell_0_69_0_left_part_solid_says_so_when_opened() {
     let got = volume(&mut s);
     assert!((got - 3346.0).abs() < 1e-6, "rebuilt: {got}");
 }
+
+/// A 22 x 24 x 11 block with a closed hollow of 10 x 6 x 3 and a slot of 2 x 11 x 2 from the back
+/// that touches it along one edge only (x = 14, z = 6), the top open. With a wall of 2, half the
+/// slot's height above the bottom, the shell lost the walls round the closed hollow and said nothing:
+/// 2896 left. It is right or refused; a wall a hundredth thinner or thicker is right.
+///
+/// The volumes left are by hand: the block less its two cuts, less the block moved in by the wall
+/// where neither cut, moved out by the wall, reaches. For 2 that is 5584 - 1992 = 3592.
+#[test]
+fn a_shell_keeps_the_walls_of_a_closed_hollow_that_touches_a_slot() {
+    for (wall, right) in [(1.99, 3574.3592), (2.0, 3592.0), (2.01, 3605.5052)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 22, "width": 24, "height": 11}));
+        run(&mut s, "solid.box", json!({"corner": [4, 11, 6], "length": 10, "width": 6, "height": 3, "operation": "cut"}));
+        run(&mut s, "solid.box", json!({"corner": [14, 13, 4], "length": 2, "width": 11, "height": 2, "operation": "cut"}));
+        let shell = json!({"faces": [[11.4, 12.4, 11]], "thickness": wall});
+        match s.execute("solid.shell", &shell) {
+            Ok(_) => {
+                let got = volume(&mut s);
+                assert!((got - right).abs() < 1e-3, "{wall}: {got}, right {right}");
+            }
+            Err(e) => assert!(wall == 2.0, "{wall}: refused: {e}"),
+        }
+    }
+}
