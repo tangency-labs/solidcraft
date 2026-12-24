@@ -179,10 +179,10 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     Ok(())
 }
 
-/// [`keep_length_units`] of one length expression: it written so that it keeps its value where a
-/// bare number is read in another unit than `units` (`scale` millimetres), or `None` to leave it
-/// (a number on its own, or with its unit, is the caller's to read).
-pub(super) fn keep_length_expression(e: &str, units: &str, scale: f64, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> Option<String> {
+/// Length expression `e` with the design's `units` (`scale` mm) written into what it reads in them:
+/// a number added to a length, or a result with no unit. `values` are the parameters it reads.
+/// `None` where nothing is to be written, or the unit can't be (`max(w, 1)`).
+pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> Option<String> {
     use solidcraft_doc::expr;
     // A radius saved from a bare diameter before #779, `(20) / 2`, opens as that diameter in
     // the design's units, so it follows them as the bare number did.
@@ -211,7 +211,7 @@ pub(super) fn keep_length_expression(e: &str, units: &str, scale: f64, values: &
 pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> bool {
     use solidcraft_doc::expr::{self, Kind};
     let Some((Kind::Length, scale)) = expr::unit_info(units.trim()) else { return false };
-    let rewritten = |e: &str| keep_length_expression(e, units, scale, values);
+    let rewritten = |e: &str| length_with_unit(e, units, scale, values);
     let mut changed = false;
     for (_, e, input) in kind.inputs_mut() {
         if input == Kind::Length
@@ -343,8 +343,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             added.plate_face_history = feature.plate_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
-            // A pasted cut chooses anew which piece keeps a body's name (#29302).
-            added.name_kept_by = solidcraft_doc::names_pieces_by_size(added).then(Vec::new);
+            // A pasted cut or join chooses anew which piece keeps a body's name (#29302).
+            added.name_kept_by = solidcraft_doc::records_kept_piece(added).then(Vec::new);
             for name in &mut added.param_names {
                 if text_names.contains(name) {
                     *name = model_parameter_name(&mut taken)?;

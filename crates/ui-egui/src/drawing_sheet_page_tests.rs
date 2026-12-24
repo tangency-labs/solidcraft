@@ -2808,6 +2808,33 @@ fn centre_line_tool_joins_two_holes_and_drops_a_hole_clicked_again() {
     assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes the marks and the line back");
 }
 
+/// Regression for #35481: on the Center Line placing card (no OK button), Apply stays disabled
+/// with 0 or 1 picked holes, becomes enabled once 2 holes are picked, and clicking the card's
+/// Apply button keeps the centerline and clears the picks for the next set.
+#[test]
+fn centre_line_tool_enables_apply_button_once_two_holes_are_picked() {
+    use crate::drawing_workspace::centre_line::picked;
+    let (mut h, _) = bolt_circle_plate();
+    h.frames(2);
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(0.0), "0 holes: Apply disabled");
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    h.frames(2);
+    assert_eq!(picked(&h.app), 1);
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(0.0), "1 hole: Apply disabled");
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    h.frames(2);
+    assert_eq!(picked(&h.app), 2);
+    assert_eq!(centre_records(&h), (2, 1, 0));
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(1.0), "2 holes: Apply enabled");
+    let apply_rect = crate::scenario::rect_of("dialog:apply").expect("Apply button is drawn on the card");
+    h.step(&json!({"click": [apply_rect.center().x, apply_rect.center().y]})).unwrap();
+    h.frames(2);
+    assert_eq!(picked(&h.app), 0, "clicking Apply keeps the set and starts the next one");
+    assert_eq!(centre_records(&h), (2, 1, 0), "the centerline and marks stay on the sheet");
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "Center Line tool stays in hand");
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(0.0), "after Apply: disabled until next 2 picks");
+}
+
 /// Picks stand only for the sheet and design revision they were made on: after an undo or on
 /// another sheet, OK makes nothing from them. A refusal is cleared by the next OK that works.
 #[test]
