@@ -394,7 +394,15 @@ points. Apply is one Undo step. Scripts use `form.prototype.interpolate`; the
 `interpolate` of its reply holds the same numbers.
 
 Frozen points stay, and the surface is not solved for them: the result counts
-them. With symmetry on, the partners of the given points move with them. Rims,
+them. The two rim points of a derived trim wall can be selected, but they are
+no control points of the surface: the Form works them out from the trimmed
+edge and the wall's offset. Interpolate leaves them out and solves for the
+other selected points, and the rim follows its edge as it always does, without
+being counted among the points that moved. With
+only frozen points or only such rim points selected there is nothing to solve,
+and Interpolate is refused: "nothing to interpolate: the points are frozen, or
+the Form derives them". With symmetry on, the partners of the given points
+move with them. Rims,
 creases and sharp points are solved as the Form shows them: a point on an open
 rim or a full crease comes to lie on that curve, and a sharp point lies on the
 surface already. Interpolate is refused when the surface passes through the
@@ -404,7 +412,16 @@ cage grows once more.
 
 An unrefined Form takes any number of points. A refined Form is solved as
 surface points are, 256 points at once at most and fewer at a high display
-level; a refusal says how many points would move. A Form Surface is drawn
+level; a refusal says how many points would move. There too only the selected
+control points move. A control point of a coarser level moves at its own
+level, and the control points beside it would go part of the way with it, as
+they do after a solved edit of Smooth. Interpolate puts each of those that is
+not selected back where it was, frozen or not, and solves with them there.
+Where the points beside it are control points, only the point itself moves;
+where they are not (beside faces that are not refined) they follow it as in a
+drag. Beside a control point that is put back, the surface keeps a small
+unevenness: the points around it that are no control points went part of the
+way, the control point itself did not. A Form Surface is drawn
 through its guide points and needs no Interpolate. With Match on, detach it
 first: Match keeps its rim on the support. Edit Face in Form mode shows the
 control net of a CAD face, which is not the cage of a Form's surface, and

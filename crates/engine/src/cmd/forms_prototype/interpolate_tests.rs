@@ -284,6 +284,219 @@ fn a_refined_form_passes_through_its_given_points() {
     assert_eq!(form(&s).control_positions(), original);
 }
 
+/// The control points of the active Form that are none of `given` and stand elsewhere than in
+/// `original`, each with where it was and how far it went.
+fn strayed(s: &Session, given: &[usize], original: &[Vec3]) -> Vec<(usize, Vec3, f64)> {
+    let now = form(s).control_positions();
+    let moved = |id: usize| (id, original[id], now[id].dist(original[id]));
+    (0..original.len()).filter(|&id| form(s).selectable_control(id) && !given.contains(&id)).map(moved).filter(|&(_, _, by)| by > 1e-9).collect()
+}
+
+#[test]
+fn on_a_refined_form_only_the_given_points_move() {
+    // The corner face of the sheet, refined. A refined Form shows its points a level finer: the
+    // sheet's corner (20, 20) at (6 * 20 + 10 + 20) / 8 = 18.75 mm along x and y, the middles of
+    // the corner face's two rim edges, which are control points now, at (15, 20) and (20, 15).
+    // The corner's place on the rim is (4 p + a + b) / 6 with those two:
+    // (4 * 18.75 + 15 + 20) / 6 = 18 1/3 mm, 5/12 mm inside along each axis, 5 √2 / 12 mm off.
+    let mut s = sheet();
+    let corners = [id(&s, [10.0, 10.0, 0.0]), id(&s, [20.0, 20.0, 0.0])];
+    let face = form(&s).logical.faces.iter().position(|face| corners.iter().all(|id| face.contains(id))).unwrap();
+    s.execute("form.prototype.refine", &json!({"faces":[face]})).unwrap();
+    let original = form(&s).control_positions();
+    assert_eq!((0..original.len()).filter(|&id| form(&s).selectable_control(id)).count(), 30);
+    let corner = id(&s, [18.75, 18.75, 0.0]);
+    let along = id(&s, [15.0, 20.0, 0.0]);
+    assert!(near(form(&s).surface.vertices[corner], [55.0 / 3.0, 55.0 / 3.0, 0.0], 1e-9));
+    // Only the corner is given, so the two middles stay, and the surface passes through
+    // (18.75, 18.75) when the corner shows at (6 * 18.75 - 15 - 20) / 4 = 19.375 mm: 0.625 mm
+    // further along each axis.
+    let reply = s.execute("form.prototype.interpolate", &json!({"vertices":[corner]})).unwrap();
+    let told = &reply["interpolate"];
+    let strays = strayed(&s, &[corner], &original);
+    assert!(strays.is_empty(), "points that were not given moved: {strays:?}");
+    assert!(near(form(&s).control_positions()[corner], [19.375, 19.375, 0.0], THROUGH), "{:?}", form(&s).control_positions()[corner]);
+    assert!(off(&s, &[corner], &original) < THROUGH);
+    assert_eq!([&told["points"], &told["held"], &told["moved"]], [&json!(1), &json!(0), &json!(1)], "{told}");
+    assert!((told["largest_move"].as_f64().unwrap() - 0.625 * 2.0_f64.sqrt()).abs() < 1e-6, "{told}");
+    assert!((told["before"].as_f64().unwrap() - 5.0 * 2.0_f64.sqrt() / 12.0).abs() < 1e-9, "{told}");
+    s.execute("form.prototype.undo", &json!({})).unwrap();
+    assert_eq!(form(&s).control_positions(), original);
+    // With the middle (15, 20) frozen the same: it stays as it did unselected, and it is none
+    // of the given points, so the result counts no frozen one.
+    s.execute("form.prototype.freeze", &json!({"vertices":[along]})).unwrap();
+    let reply = s.execute("form.prototype.interpolate", &json!({"vertices":[corner]})).unwrap();
+    let told = &reply["interpolate"];
+    assert_eq!([&told["points"], &told["held"], &told["moved"]], [&json!(1), &json!(0), &json!(1)], "{told}");
+    assert!(near(form(&s).control_positions()[corner], [19.375, 19.375, 0.0], THROUGH), "{:?}", form(&s).control_positions()[corner]);
+    let strays = strayed(&s, &[corner], &original);
+    assert!(strays.is_empty(), "points that were not given moved: {strays:?}");
+    for _ in 0..2 {
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+    }
+    assert!(form(&s).frozen.is_empty());
+    // The corner and one of the middles given. Each lies on the rim between two points, and the
+    // other middle (20, 15) and the sheet's point (10, 20) stay. With the corner at P and the
+    // middle at Q: 4 P + Q + (20, 15) = 6 (18.75, 18.75) and 4 Q + P + (10, 20) = 6 (15, 20), so
+    // 15 P = 4 (92.5, 97.5) - (80, 100): P = (19 1/3, 19 1/3) and Q = (15 1/6, 20 1/6).
+    s.execute("form.prototype.interpolate", &json!({"vertices":[corner, along]})).unwrap();
+    let strays = strayed(&s, &[corner, along], &original);
+    assert!(strays.is_empty(), "points that were not given moved: {strays:?}");
+    let after = form(&s).control_positions();
+    assert!(near(after[corner], [58.0 / 3.0, 58.0 / 3.0, 0.0], THROUGH), "{:?}", after[corner]);
+    assert!(near(after[along], [91.0 / 6.0, 121.0 / 6.0, 0.0], THROUGH), "{:?}", after[along]);
+    assert!(off(&s, &[corner, along], &original) < THROUGH);
+    s.execute("form.prototype.undo", &json!({})).unwrap();
+    // A drag of the corner's surface point is solved for the same point, and there the points
+    // beside it go part of the way. Interpolate after it does not take that solve's answer: from
+    // where the points then stand, with the middles at a and b, the corner alone moves, to
+    // (6 c - a - b) / 4.
+    let up = id(&s, [20.0, 15.0, 0.0]);
+    s.execute("form.prototype.set_surface_vertices", &json!({"vertices":[corner],"positions":[[19.5, 19.0, 0.5]]})).unwrap();
+    assert!(!strayed(&s, &[corner], &original).is_empty());
+    let dragged = form(&s).control_positions();
+    let wanted = (dragged[corner] * 6.0 - dragged[along] - dragged[up]) / 4.0;
+    s.execute("form.prototype.interpolate", &json!({"vertices":[corner]})).unwrap();
+    let strays = strayed(&s, &[corner], &dragged);
+    assert!(strays.is_empty(), "points that were not given moved: {strays:?}");
+    assert!(form(&s).control_positions()[corner].dist(wanted) < THROUGH, "{:?} is not {wanted:?}", form(&s).control_positions()[corner]);
+    assert!(off(&s, &[corner], &dragged) < THROUGH);
+    for _ in 0..2 {
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+    }
+    assert_eq!(form(&s).control_positions(), original);
+    {
+        // The corner face refined to 4 by 4 faces, two levels finer. The corner then shows at
+        // (6 * 18.75 + 15 + 20) / 8 = 18.4375 mm, and the rim points beside it, control points
+        // too, halfway from (18.75, 18.75) to (15, 20) and to (20, 15): at (16.875, 19.375) and
+        // (19.375, 16.875). With them in place the surface passes through (18.4375, 18.4375)
+        // when the corner shows at (6 * 18.4375 - 16.875 - 19.375) / 4 = 18.59375 mm.
+        let mut s = sheet();
+        s.execute("form.prototype.refine", &json!({"faces":[face],"counts":[4, 4]})).unwrap();
+        let original = form(&s).control_positions();
+        let corner = id(&s, [18.4375, 18.4375, 0.0]);
+        assert!(form(&s).selectable_control(id(&s, [16.875, 19.375, 0.0])) && form(&s).selectable_control(id(&s, [19.375, 16.875, 0.0])));
+        let reply = s.execute("form.prototype.interpolate", &json!({"vertices":[corner]})).unwrap();
+        assert_eq!(reply["interpolate"]["moved"], 1, "{}", reply["interpolate"]);
+        let strays = strayed(&s, &[corner], &original);
+        assert!(strays.is_empty(), "points that were not given moved: {strays:?}");
+        assert!(near(form(&s).control_positions()[corner], [18.59375, 18.59375, 0.0], THROUGH), "{:?}", form(&s).control_positions()[corner]);
+        assert!(off(&s, &[corner], &original) < THROUGH);
+    }
+    // The corner across the sheet has no refined face beside it, so the rim points beside it are
+    // no control points: they follow it, each half as far as the sheet's corner goes, and the
+    // corner itself shows 3/4 of that. Its place goes (4 * 3/4 + 1/2 + 1/2) / 6 = 2/3 of it and
+    // has to go 5/12 mm along each axis: the sheet's corner goes 0.625 mm, and the corner shows
+    // 0.46875 mm further out, at 19.21875 mm. The sheet's points beside it are control points,
+    // and stay.
+    let far = id(&s, [-18.75, -18.75, 0.0]);
+    let reply = s.execute("form.prototype.interpolate", &json!({"vertices":[far]})).unwrap();
+    let told = &reply["interpolate"];
+    let strays = strayed(&s, &[far], &original);
+    assert!(strays.is_empty(), "points that were not given moved: {strays:?}");
+    assert!(near(form(&s).control_positions()[far], [-19.21875, -19.21875, 0.0], THROUGH), "{:?}", form(&s).control_positions()[far]);
+    assert!(off(&s, &[far], &original) < THROUGH);
+    assert_eq!([&told["points"], &told["moved"]], [&json!(1), &json!(1)], "{told}");
+    assert!((told["largest_move"].as_f64().unwrap() - 0.46875 * 2.0_f64.sqrt()).abs() < 1e-6, "{told}");
+}
+
+#[test]
+fn a_frozen_point_of_a_coarser_level_is_put_back_like_any_other() {
+    // The sheet with its corner face refined, as above. The sheet's point (20, 10) beside the
+    // corner is of the corner's own level and shows at (6 * 10 + 20 + 0) / 8 = 10 mm along y. It
+    // is frozen. The corner would take it 1/8 of its own way, and it is put back as the points
+    // that are not selected are: the corner ends at 19.375 mm as it does with nothing frozen.
+    // Held by a move at its own level instead, it would take the net's point (20, 5) between it
+    // and the sheet's next point, which is no control point, half that move along.
+    let mut s = sheet();
+    let corners = [id(&s, [10.0, 10.0, 0.0]), id(&s, [20.0, 20.0, 0.0])];
+    let face = form(&s).logical.faces.iter().position(|face| corners.iter().all(|id| face.contains(id))).unwrap();
+    s.execute("form.prototype.refine", &json!({"faces":[face]})).unwrap();
+    let original = form(&s).control_positions();
+    let corner = id(&s, [18.75, 18.75, 0.0]);
+    let beside = id(&s, [20.0, 10.0, 0.0]);
+    let beyond = id(&s, [20.0, 5.0, 0.0]);
+    let levels = &form(&s).hierarchy.as_ref().unwrap().controls;
+    assert_eq!([levels[&corner], levels[&beside]], [0, 0]);
+    assert!(!form(&s).selectable_control(beyond));
+    s.execute("form.prototype.freeze", &json!({"vertices":[beside]})).unwrap();
+    let reply = s.execute("form.prototype.interpolate", &json!({"vertices":[corner]})).unwrap();
+    let told = &reply["interpolate"];
+    assert_eq!([&told["points"], &told["held"], &told["moved"]], [&json!(1), &json!(0), &json!(1)], "{told}");
+    let after = form(&s).control_positions();
+    assert!(near(after[corner], [19.375, 19.375, 0.0], THROUGH), "{:?}", after[corner]);
+    assert!(off(&s, &[corner], &original) < THROUGH);
+    let strays = strayed(&s, &[corner], &original);
+    assert!(strays.is_empty(), "points that were not given moved: {strays:?}");
+    assert!(after[beside].dist(original[beside]) < 1e-9, "the frozen point went to {:?}", after[beside]);
+    assert!(after[beyond].dist(original[beyond]) < 1e-9, "the point beyond the frozen one went to {:?}", after[beyond]);
+    assert!(form(&s).frozen.contains(&beside));
+}
+
+#[test]
+fn the_rim_of_a_trim_wall_is_left_out_and_follows_its_edge() {
+    // A refined sheet with one small face deleted and a wall of 2 mm drawn up from a side of the
+    // hole, as in Smooth's test of the wall.
+    let mut s = Session::default();
+    s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":1})).unwrap();
+    s.execute("form.prototype.refine", &json!({"faces":[5],"counts":[2,2]})).unwrap();
+    let hole = form(&s).logical.faces[16].clone();
+    s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[16]})).unwrap();
+    let hierarchy = form(&s).hierarchy.as_ref().unwrap();
+    let edge = hole
+        .iter()
+        .zip(hole.iter().cycle().skip(1))
+        .find_map(|(&a, &b)| hierarchy.trim_attachments(&[[a, b]]).ok()?.into_iter().find(|t| t.root == 5).map(|t| t.edge))
+        .unwrap();
+    s.execute("form.prototype.extrude_drag", &json!({"edges":[edge],"displacement":[0,0,2]})).unwrap();
+    // The two points of the wall's rim are points of the Form that its cage does not have.
+    let wall = form(&s).cage.points.len();
+    let rim = [wall, wall + 1];
+    assert!(form(&s).hierarchy.as_ref().unwrap().has_trim_wall() && form(&s).logical.points.len() == wall + 2);
+    assert!(rim.iter().all(|&id| form(&s).selectable_control(id)));
+    // How far each rim point is from standing 2 mm above an end of the wall's edge.
+    let above = |s: &Session| {
+        let points = form(s).control_positions();
+        rim.map(|top| edge.iter().map(|&foot| (points[top] - points[foot]).dist(Vec3::new(0.0, 0.0, 2.0))).fold(f64::INFINITY, f64::min))
+    };
+    assert!(above(&s).iter().all(|&off| off < 1e-9), "{:?}", above(&s));
+    // The rim alone: the Form derives it, so there is nothing to solve.
+    let before = form(&s).inspect();
+    assert_eq!(
+        message(s.execute("form.prototype.interpolate", &json!({"vertices":rim}))),
+        "nothing to interpolate: the points are frozen, or the Form derives them"
+    );
+    assert_eq!(form(&s).inspect(), before);
+    // An end of the wall's edge, lifted by 1 mm, given with the rim: the rim is left out, and one
+    // point is solved for and moved. The rim point above it follows, 2 mm above it as before; the
+    // Form derives it, so it is not counted. No other point moved.
+    let foot = edge[0];
+    let lifted = form(&s).control_positions()[foot] + Vec3::new(0.0, 0.0, 1.0);
+    s.execute("form.prototype.set_vertices", &json!({"vertices":[foot],"positions":[[lifted.x, lifted.y, lifted.z]]})).unwrap();
+    let original = form(&s).control_positions();
+    assert!(off(&s, &[foot], &original) > 0.1 && above(&s).iter().all(|&off| off < 1e-9));
+    let reply = s.execute("form.prototype.interpolate", &json!({"vertices":[foot, wall, wall + 1]})).unwrap();
+    let told = &reply["interpolate"];
+    assert_eq!([&told["points"], &told["held"], &told["moved"]], [&json!(1), &json!(0), &json!(1)], "{told}");
+    assert!(off(&s, &[foot], &original) < THROUGH);
+    assert!(form(&s).control_positions()[foot].dist(original[foot]) > 0.1);
+    assert!(above(&s).iter().all(|&off| off < 1e-9), "{:?}", above(&s));
+    let strays = strayed(&s, &[foot, wall, wall + 1], &original);
+    assert!(strays.is_empty(), "points that were not given moved: {strays:?}");
+    // A point of the sheet itself, of the level before the refinement and away from the hole,
+    // lifted by 4 mm: it alone moves on this Form too.
+    let coarse = id_of(&original, [5.0, 5.0]);
+    assert_eq!(form(&s).hierarchy.as_ref().unwrap().controls[&coarse], 0);
+    let lifted = original[coarse] + Vec3::new(0.0, 0.0, 4.0);
+    s.execute("form.prototype.set_vertices", &json!({"vertices":[coarse],"positions":[[lifted.x, lifted.y, lifted.z]]})).unwrap();
+    let original = form(&s).control_positions();
+    let reply = s.execute("form.prototype.interpolate", &json!({"vertices":[coarse]})).unwrap();
+    assert_eq!([&reply["interpolate"]["points"], &reply["interpolate"]["moved"]], [&json!(1), &json!(1)], "{}", reply["interpolate"]);
+    assert!(off(&s, &[coarse], &original) < THROUGH);
+    let strays = strayed(&s, &[coarse], &original);
+    assert!(strays.is_empty(), "points that were not given moved: {strays:?}");
+}
+
 #[test]
 fn interpolate_previews_applies_and_cancels_as_a_form_tool() {
     let mut s = cube(12.0);

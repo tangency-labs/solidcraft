@@ -155,6 +155,18 @@ enum ResponseSpace {
     BaseSurface,
     HierarchicalControl,
     HierarchicalSurface(usize),
+    /// As `HierarchicalSurface`, with every control that was not requested left where it shows.
+    HierarchicalThrough(usize),
+}
+
+/// What a refined solve is given places for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    Controls,
+    /// The controls' points on the surface. Controls beside them go part of the way along.
+    Surface,
+    /// The controls' points on the surface, and no control but these moves (Interpolate).
+    SurfaceAlone,
 }
 
 struct ResponseCache {
@@ -1069,7 +1081,7 @@ impl Form {
     }
     fn set_local(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool) -> Result<()> {
         if self.hierarchy.is_some() {
-            return self.set_hierarchical(indices, positions, checkpoint, false);
+            return self.set_hierarchical(indices, positions, checkpoint, Placed::Controls);
         }
         if indices.is_empty() || indices.len() != positions.len() || indices.len() > self.cage.points.len() {
             return Err(EngineError::Other("select matching vertices and positions".into()));
@@ -1146,7 +1158,7 @@ impl Form {
             return self.set_local(indices, positions, checkpoint);
         }
         if self.hierarchy.is_some() {
-            return self.set_hierarchical(indices, positions, checkpoint, true);
+            return self.set_hierarchical(indices, positions, checkpoint, Placed::Surface);
         }
         if indices.len() != positions.len() {
             return Err(error("select matching vertices and positions"));
@@ -1254,7 +1266,8 @@ impl Form {
             self.response.clone_from(&other.response);
         }
     }
-    fn set_hierarchical(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, surface: bool) -> Result<()> {
+    fn set_hierarchical(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, placed: Placed) -> Result<()> {
+        let surface = placed != Placed::Controls;
         if indices.len() != positions.len() || indices.is_empty() || indices.len() > 256 {
             return Err(error("select at most256 matching hierarchical targets"));
         }
@@ -1293,7 +1306,11 @@ impl Form {
         if rhs.iter().all(|v| v.len() < 1e-12) {
             return Ok(());
         }
-        let space = if surface { ResponseSpace::HierarchicalSurface(order) } else { ResponseSpace::HierarchicalControl };
+        let space = match placed {
+            Placed::Controls => ResponseSpace::HierarchicalControl,
+            Placed::Surface => ResponseSpace::HierarchicalSurface(order),
+            Placed::SurfaceAlone => ResponseSpace::HierarchicalThrough(order),
+        };
         let response = match &self.response {
             Some(response) if response.matches(indices, self.levels, space) => response.clone(),
             // Frozen controls that the moved ones would carry along join the solve, held in place.
@@ -1302,6 +1319,11 @@ impl Form {
         rhs.resize(response.vertices.len(), Vec3::ZERO);
         let deltas = solve_response(&response.matrix, rhs)?;
         h.add_deltas(&response.vertices, &deltas).map_err(error)?;
+        if placed == Placed::SurfaceAlone {
+            // What the moved controls carried along goes back, as the response reckoned.
+            let kept = interpolate::left_in_place(&h, indices);
+            h = self.put_back(h, &kept)?;
+        }
         self.adopt_hierarchy(h, checkpoint)?;
         // Only detail coefficients changed. Structural edits and history restores
         // clear this cache through their ordinary adoption paths.

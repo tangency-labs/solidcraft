@@ -485,9 +485,9 @@ pub struct InterpolateReply {
     /// How many of the given points and their partners are frozen: they stay where they were, and
     /// the surface is not solved for them.
     pub held: usize,
-    /// How many points of the Form moved.
+    /// How many control points moved.
     pub moved: usize,
-    /// The farthest a point went (mm).
+    /// The farthest a control point went (mm).
     pub largest_move: f64,
     /// How far the surface was from the worst of the points before (mm).
     pub before: f64,
