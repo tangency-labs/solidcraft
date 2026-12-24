@@ -20,11 +20,13 @@
 //! same place is the same. Any other must be one of the other body's held the same way nearby, or
 //! lie on one nearby: its points (along the edge, spread over the face) on that member by the
 //! kernel's exact queries (on its surface and inside its loops). A point no nearby member holds is
-//! put to the exact closest-point solve against all of them. Both ways round, so a face or edge
+//! put to the exact closest-point solve against all of them. An edge between two pieces of one smooth
+//! surface may have slid a little along it. Both ways round, so a face or edge
 //! held another way (a plane by another of its points) still matches while a moved hole, a mirrored
 //! feature or a body turned in place does not. Members are found near a point through a grid of
 //! their sample points, so the comparison stays near linear in the number of faces. Then a spline face
-//! along a flat one is looked at in every piece of it: a narrow bump can lie between those points. Last,
+//! along a flat one is looked at in every piece of it: a narrow bump can lie between those points. So is one that
+//! lies in a flat face's plane, by its area: it can be folded over itself there. Last,
 //! the faces that are not the same surface in the same place must have the same area together, and a solid
 //! the same volume: a face folded over itself inside its own outline covers the same points, and so do
 //! the faces of a cavity that turned inside out. Rounding that differs between builds and operating
@@ -45,6 +47,12 @@ use std::sync::{Arc, Condvar, Mutex};
 const LABEL: &str = "Keep Saved Model";
 /// The least distance two vertices may be apart and still be one (mm), whatever their tolerances.
 const BASE_TOL: f64 = 1e-6;
+/// How far (mm) the edge between two pieces of one smooth surface may have slid along them and still
+/// be the same edge ([`slid`]).
+const SLIDE: f64 = 1e-3;
+/// The angle in degrees between the normals of two faces that meet as pieces of one smooth surface,
+/// at most.
+const SMOOTH: f64 = 1.0;
 
 /// What a body whose flat side came back curved between the points looked at is said to differ by.
 const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn with";
@@ -86,10 +94,22 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     // Then every edge and face: one held the same way in the same place is the same; any other
     // must lie on the other body's edges or faces, both ways round, within tolerance.
     let tol = body_tolerance(a).max(body_tolerance(b));
-    if let Some(what) = moved_edge(a, b, tol).or_else(|| changed_face(a, b, tol)) {
+    let mut slides = false;
+    if let Some(what) = moved_edge(a, b, tol, &mut slides).or_else(|| changed_face(a, b, tol)) {
         return Some(with_volume(what, saved, rebuilt));
     }
-    changed_size(a, b, tol)
+    changed_size(a, b, tol).or_else(|| if slides { changed_volume(a, b) } else { None })
+}
+
+/// The volume that differs between bodies `a` and `b`, one of whose edges only [`slid`], said in
+/// plain words: by more than [`BASE_TOL`] over the whole boundary, with a thousandth of a millionth
+/// for the rounding. A body that cannot be measured is said to differ, as before.
+fn changed_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Option<String> {
+    let (Ok(ma), Ok(mb)) = (solidcraft_kernel::measure_mass(a), solidcraft_kernel::measure_mass(b)) else {
+        return Some("an edge between its faces moved".into());
+    };
+    let volume_tol = BASE_TOL * ma.area.max(mb.area) + 1e-9 * ma.volume.abs().max(mb.volume.abs());
+    ((ma.volume - mb.volume).abs() > volume_tol).then(|| format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume))
 }
 
 /// The area or volume that differs between bodies `a` and `b` whose corners, edges and faces lie in
@@ -323,10 +343,39 @@ thread_local! {
     static TAKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether edge `edge` of `from`, whose point `p` is off all the edges of the other body (`to`), only
+/// slid along the smooth surface it divides. Where two pieces of a chamfer meet almost flat, their
+/// tolerance leaves room for where they meet, and two builds can put the edge between them in places
+/// a little apart on the same two faces. So: an edge of the other body within [`SLIDE`], between two
+/// faces that meet there at no more than a degree ([`SMOOTH`]), with `p` still on the surfaces of
+/// both within `tol`, and the two faces together as large as the two of `from`. A hole's edge moved
+/// along the face it opens in is off the hole's wall, and meets it at an angle.
+fn slid(from: &solidcraft_kernel::Body, edge: usize, to: &Target, p: [f64; 3], tol: f64) -> bool {
+    let pair = |faces: Vec<usize>| if let [f, g] = faces[..] { (f != g).then_some([f, g]) } else { None };
+    let area = |body: &solidcraft_kernel::Body, faces: [usize; 2]| faces.iter().map(|f| body.face_area(*f).ok().flatten()).sum::<Option<f64>>();
+    let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+    let holds = |f: usize| {
+        solidcraft_kernel::query::face_surface_points(to.body, f, &[p])
+            .is_ok_and(|on| on.first().copied().flatten().is_some_and(|q| dist(p, q) <= tol + BASE_TOL))
+    };
+    let Some(mine) = pair(solidcraft_kernel::query::Query::of(from).edge_faces(edge)) else { return false };
+    to.near(p).into_iter().any(|m| {
+        let Ok(Some(c)) = to.body.closest_to_point(&[], &[m], p) else { return false };
+        let Some([f, g]) = pair(to.query.edge_faces(m)).filter(|_| c.distance <= SLIDE) else { return false };
+        let normal = |f: usize| to.query.face_uv(f, v(c.to), tol + BASE_TOL).and_then(|uv| to.query.face_normal(f, uv));
+        holds(f)
+            && holds(g)
+            && normal(f).zip(normal(g)).is_some_and(|(x, y)| solidcraft_kernel::angle_between_deg(x.into(), y.into()) <= SMOOTH)
+            && area(from, mine).zip(area(to.body, [f, g])).is_some_and(|(x, y)| (x - y).abs() <= 1e-5 * x.max(y))
+    })
+}
+
 /// An edge of either body held otherwise than the other's in its place, with a point off all the
 /// other's edges, said in plain words: a straight edge that became an arc between the same
 /// corners, a hole edge moved along its face.
-fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
+///
+/// An edge that only [`slid`] is not one of them; `slides` is set where there was one.
+fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64, slides: &mut bool) -> Option<String> {
     let same_place = |i: usize| {
         let (pa, pb) = (edge_points(a, i), edge_points(b, i));
         !pa.is_empty() && pa.len() == pb.len() && pa.iter().zip(&pb).all(|(p, q)| dist(*p, *q) <= tol + BASE_TOL)
@@ -352,7 +401,13 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
             if elsewhere {
                 continue;
             }
-            if let Some(p) = points.into_iter().find(|p| !to.holds(*p, tol)) {
+            let moved = points.into_iter().find(|p| {
+                let off = !to.holds(*p, tol);
+                let slides_here = off && slid(from, i, to, *p, tol);
+                *slides |= slides_here;
+                off && !slides_here
+            });
+            if let Some(p) = moved {
                 return Some(format!("its edge through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
             }
         }
@@ -561,29 +616,78 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     }
     // A face held another way can still bulge between the points looked at (#36318: a narrow bump
     // in a wall): a flat one is measured by itself, whatever its share of the volume.
-    let (on_a, on_b) = on.as_ref()?;
+    let ((on_a, on_b), (edges_a, edges_b)) = (on.as_ref()?, targets.as_ref()?);
     if bulged(on_a, on_b, tol) {
         return Some(FOLLOWS_ITS_CURVE.to_string());
     }
-    None
+    folded(on_a, on_b, (edges_a, edges_b), tol)
+        .or_else(|| folded(on_b, on_a, (edges_b, edges_a), tol).map(|(rebuilt, saved)| (saved, rebuilt)))
+        .map(|(saved, rebuilt)| format!("{CHANGED_AREA}{saved:.3} mm² saved, {rebuilt:.3} mm² rebuilt"))
+}
+
+/// The areas of a spline face of `a` and the flat face of `b` it lies in, where they differ: the
+/// spline lies folded over itself in that plane, between the same edges, so every point of either
+/// is on the other. A Boundary Surface on a loop with an inward corner did in 0.70.0 (#38273).
+///
+/// [`changed_size`] allows an area what the bodies' tolerances do, and a folded face has wide ones:
+/// its corners are held to 0.4 mm. But two faces in one plane differ in area only by what lies
+/// between their rims, so how far the rims really are apart is measured here instead.
+fn folded(a: &Target, b: &Target, (edges_a, edges_b): (&[Vec<usize>], &[Vec<usize>]), tol: f64) -> Option<(f64, f64)> {
+    let near = tol + BASE_TOL;
+    let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+    (0..a.members).filter(|i| !analytic(a.body, *i)).find_map(|i| {
+        let marks = a.samples.get(i).filter(|marks| !marks.is_empty())?;
+        let m = b.near(*marks.last()?).into_iter().find(|m| flat_side(b.body, *m).is_some_and(|flat| flat.holds(marks, near)))?;
+        // The one face in the other's place: this one's points are in that one, and their rims are
+        // one. (Whether a folded face holds a point beside its fold can't be asked.)
+        let spread = face_points(a.body, i, edges_a, tol);
+        let rims = [edges_a.get(i)?, edges_b.get(m)?];
+        let points = |body: &solidcraft_kernel::Body, k: usize| -> Vec<Vec<[f64; 3]>> { rims[k].iter().map(|e| edge_points(body, *e)).collect() };
+        let (rim_a, rim_b) = (points(a.body, 0), points(b.body, 1));
+        // How far a point is from the other's rim. A solve that fails cannot tell, and gives the tolerance.
+        let off = |body: &solidcraft_kernel::Body, rim: &[usize], p: &[f64; 3]| {
+            body.closest_to_point(&[], rim, *p).ok().flatten().map_or(tol, |c| c.distance)
+        };
+        let apart = rim_a
+            .iter()
+            .flatten()
+            .map(|p| off(b.body, rims[1], p))
+            .chain(rim_b.iter().flatten().map(|p| off(a.body, rims[0], p)))
+            .fold(BASE_TOL, f64::max);
+        if apart > near || !spread.iter().all(|p| b.query.face_contains(m, v(*p), near)) {
+            return None;
+        }
+        let (area_a, area_b) = (a.body.face_area(i).ok()??, b.body.face_area(m).ok()??);
+        let rounding = 1e-5 * area_a.max(area_b);
+        if (area_a - area_b).abs() <= rounding {
+            return None;
+        }
+        // An edge's length by its points at a quarter, half and three quarters of it.
+        let around: f64 = rim_a.iter().flat_map(|e| e.windows(2)).map(|w| if let [p, q] = w { 2.0 * dist(*p, *q) } else { 0.0 }).sum();
+        ((area_a - area_b).abs() > apart * around + rounding).then_some((area_a, area_b))
+    })
+}
+
+/// The plane of face `f` of `body`, where it is flat.
+fn flat_side(body: &solidcraft_kernel::Body, f: usize) -> Option<FlatSide> {
+    match solidcraft_kernel::face_surface_kind(body, f) {
+        solidcraft_kernel::FaceSurfaceKind::Analytic(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
+            Some(FlatSide { normal: normal.vec().into(), point: point.into() })
+        }
+        _ => None,
+    }
 }
 
 /// Whether a spline face of `b` runs along one of `a`'s flat faces, all round its edges, and leaves
 /// its plane by more than `tol` in between ([`FlatSide::left_by`]). A face whose net is not read
 /// cannot tell.
 fn bulged(a: &Target, b: &Target, tol: f64) -> bool {
-    let plane = |f: usize| match solidcraft_kernel::face_surface_kind(a.body, f) {
-        solidcraft_kernel::FaceSurfaceKind::Analytic(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
-            Some(FlatSide { normal: normal.vec().into(), point: point.into() })
-        }
-        _ => None,
-    };
     let near = tol + BASE_TOL;
     (0..b.members).filter(|f| !analytic(b.body, *f)).any(|f| {
         let Some(marks) = b.samples.get(f).filter(|marks| !marks.is_empty()) else { return false };
         // The flat face it was: every edge point of the spline is on it.
         let mut beside = marks.last().map(|mark| a.near(*mark)).unwrap_or_default().into_iter().chain([f]);
-        let Some(was) = beside.find_map(|m| plane(m).filter(|was| was.holds(marks, near))) else { return false };
+        let Some(was) = beside.find_map(|m| flat_side(a.body, m).filter(|was| was.holds(marks, near))) else { return false };
         let Ok(net) = solidcraft_kernel::nets::face_net(b.body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
         let along = [0, 1].map(|k| Along { knots: &net.knots[k], domain: net.domain[k], degree: net.degree[k] });
         // (only what lies inside the face's loops is the face)
@@ -854,6 +958,14 @@ fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str) -> BTreeSet
     names
 }
 
+/// The pieces a Split Body step of `doc` makes of the body `name` in `rebuilt` that `saved` does not
+/// have: a split refused when the design was saved, or one that gives more pieces now. The body kept
+/// as it was saved holds their material. The pieces of a body that `name` only cuts are not among them.
+fn split_by_a_step(doc: &Document, saved: &ModelState, rebuilt: &ModelState, name: &str) -> Vec<String> {
+    let of_it = |piece: &&ModelBody| doc.feature(piece.feature).is_some_and(|f| matches!(&f.kind, FeatureKind::Split { body, .. } if body.0 == name));
+    rebuilt.bodies.iter().filter(|piece| saved.body(&piece.name).is_none()).filter(of_it).map(|piece| piece.name.clone()).collect()
+}
+
 /// [`keep_saved_model`] for the design `s`, edited since it opened. Of the bodies that came out
 /// differently from the design as it opened, one the edit changed or took away is shown as the
 /// edit leaves it, which is said: the saved shape is older than the edit. The others are kept as
@@ -1050,6 +1162,7 @@ fn keep_bodies(
             // Replacing the saved whole must also remove pieces that exist only
             // because this rebuild separated it. Bodies already saved separately stay.
             let mut removed = with_pieces(saved_state, &rebuilt, &body.name);
+            removed.extend(split_by_a_step(&before.doc, saved_state, &rebuilt, &body.name));
             if !*still_built {
                 removed.remove(&body.name);
             }
@@ -2101,6 +2214,90 @@ mod tests {
         assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), ["A"]);
     }
 
+    /// A 10 mm box A intersected with a box B, `side` mm wide, which holds it: what is left is A. With
+    /// `broken` the Combine is refused: here, for its target listed as its own tool too.
+    fn combined(side: f64, broken: bool) -> Session {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "length": side, "width": side, "height": side})).unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "intersect"})).unwrap();
+        if broken {
+            let mut doc = (*s.doc).clone();
+            let combine = doc.features.last().unwrap().id;
+            if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
+                tools.push(solidcraft_doc::BodyName("A".into()));
+            }
+            s.set_doc(doc);
+            s.refresh();
+        }
+        s
+    }
+
+    /// `opened` as the rebuild beside the window found it, saved when the Combine still built (B 20 mm
+    /// wide): its Combine had failed there too with `refused`.
+    fn rebuilt_beside(opened: &Session, refused: bool) -> super::Early {
+        let good = combined(20.0, false);
+        let saved = std::sync::Arc::new(good.model.saved(&good.doc).unwrap());
+        let combine = opened.doc.features.last().unwrap().id;
+        super::Early {
+            saved,
+            opened: opened.doc.clone(),
+            rebuilt: opened.model.state(),
+            bodies: Vec::new(),
+            refused: refused.then_some(combine).into_iter().collect(),
+        }
+    }
+
+    fn shown(s: &Session) -> Vec<String> {
+        s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+    }
+
+    /// The Combine is refused by this version, and a box is added during the rebuild: the tool B is left
+    /// out all the same, and the added box stays.
+    #[test]
+    fn an_edit_elsewhere_still_leaves_a_refused_combines_tool_out() {
+        let early = rebuilt_beside(&combined(20.0, true), true);
+        let mut s = combined(20.0, true);
+        s.execute("solid.box", &json!({"body_name": "C", "length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "operation": "new"})).unwrap();
+        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        assert_eq!(shown(&s), ["A", "C"], "{said}");
+        assert!(said.contains("B is left out"), "{said}");
+    }
+
+    /// The Combine is refused by this version, and B is made wider during the rebuild: the edited B stays.
+    /// The Combine is still named.
+    #[test]
+    fn a_refused_combines_tool_edited_meanwhile_stays() {
+        let early = rebuilt_beside(&combined(20.0, true), true);
+        let mut s = combined(21.0, true);
+        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        assert_eq!(shown(&s), ["A", "B"], "{said}");
+        assert!(said.contains("no longer builds") && !said.contains("left out"), "{said}");
+    }
+
+    /// The Combine built in this version too, until the edit made during the rebuild broke it: nothing is
+    /// taken away, and nothing is said of this version.
+    #[test]
+    fn a_combine_only_the_edit_broke_is_not_called_refused() {
+        let early = rebuilt_beside(&combined(20.0, false), false);
+        let mut s = combined(20.0, true);
+        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        assert_eq!(shown(&s), ["A", "B"], "{said}");
+        assert!(said.is_empty(), "{said}");
+    }
+
+    /// The Combine is refused by this version, and B's edge is rounded during the rebuild: without B that
+    /// round would fail, so B stays.
+    #[test]
+    fn a_refused_combines_tool_rounded_meanwhile_stays() {
+        let early = rebuilt_beside(&combined(20.0, true), true);
+        let mut s = combined(20.0, true);
+        s.execute("solid.fillet", &json!({"edges": [[20, 20, 10]], "radius": 2})).unwrap();
+        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        assert_eq!(shown(&s), ["A", "B"], "{said}");
+        assert!(s.model.results.last().unwrap().error.is_none() && !said.contains("left out"), "{said}");
+    }
+
     /// A plate with `n` x `n` holes cut by a pattern, from one corner or from the other: the same
     /// shape with its faces numbered in another order.
     fn plate(n: usize, reversed: bool) -> Session {
@@ -2162,7 +2359,7 @@ mod tests {
                 let _ = super::moved_vertex(x, y, [&[], &[]]);
             });
             let edges = step(&|| {
-                let _ = super::moved_edge(x, y, tol);
+                let _ = super::moved_edge(x, y, tol, &mut false);
             });
             let faces = step(&|| {
                 let _ = super::changed_face(x, y, tol);
