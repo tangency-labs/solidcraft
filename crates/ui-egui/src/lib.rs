@@ -2844,6 +2844,7 @@ impl SolveApp {
                 // A drawing inserted with curves kept as drawn that the curve check refuses says so,
                 // as other imports' warnings do (#16190).
                 "sketch.insert_svg" | "sketch.insert_dxf" => {
+                    timeline::keep_warnings(self, v);
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
                         use i18n::LocaleNames as _;
                         let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
@@ -5685,6 +5686,7 @@ impl SolveApp {
         let mut said = left_out.is_some();
         // The import's warnings, as the desktop's open says them (`file_load`), before the
         // notices that follow it there too.
+        timeline::keep_warnings(self, &r);
         if let Some(summary) = timeline::import_warning_status(self, &r) {
             said = true;
             self.set_status(summary, false);
@@ -5826,6 +5828,7 @@ impl SolveApp {
         let r = self.run(cmd, params)?;
         self.fit_view();
         stand_up::offer(self, path, &before, Some(&r));
+        timeline::keep_warnings(self, &r);
         let warning = timeline::import_warning_status(self, &r);
         let said = warning.is_some();
         if let Some(summary) = warning {

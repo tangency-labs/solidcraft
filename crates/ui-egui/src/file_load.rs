@@ -3145,6 +3145,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         crate::stand_up::offer(app, &request.path, &running.before, Some(&made.result));
                     }
                     crate::frame_watch::step(app, "stand-up offer");
+                    crate::timeline::keep_warnings(app, &made.result);
                     if let Kind::Recover { .. } = request.kind {
                         recovered(app, request);
                     } else {
