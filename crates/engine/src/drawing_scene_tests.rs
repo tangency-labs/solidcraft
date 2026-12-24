@@ -4202,6 +4202,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 number: Some("Ø1.00".into()),
                 label: Some(LabelKind::Diameter),
                 tolerance: None,
+                shows: Default::default(),
+                followed: None,
                 warnings: vec![],
                 members: vec![],
                 exact: true,
