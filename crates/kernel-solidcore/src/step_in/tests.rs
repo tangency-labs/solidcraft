@@ -558,7 +558,7 @@ fn a_ball_whose_flat_lies_a_hair_off_its_edge_is_still_the_ball() {
         let text = ball_cut_flat("0.,0.,1.", ".T.", ".F.", axis, reference);
         let plane = "#5=PLANE('',#4);";
         assert!(text.contains(plane));
-        for off in [-3e-3, -1e-4, -1e-5, 1e-5, 1e-4, 3e-3] {
+        for off in [-3e-3_f64, -1e-4, -1e-5, 1e-5, 1e-4, 3e-3] {
             let moved = text.replace(
                 plane,
                 &format!("#90=CARTESIAN_POINT('',(0.,0.,{:?}));\n#91=AXIS2_PLACEMENT_3D('',#90,#2,#3);\n#5=PLANE('',#91);", 3.0 + off),
