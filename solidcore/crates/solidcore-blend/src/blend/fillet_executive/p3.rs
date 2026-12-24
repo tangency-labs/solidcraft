@@ -294,6 +294,9 @@ pub struct ExecutionOptions {
     /// the band of a concave round too
     /// ([`FilletSession::set_keep_features_in_fills`](super::session::FilletSession::set_keep_features_in_fills)).
     pub keep_in_fills: bool,
+    /// Not upstream (solidcraft#37597): a round whose rail crosses a gap in its face runs on past it
+    /// ([`FilletSession::set_run_on_past_gaps`](super::session::FilletSession::set_run_on_past_gaps)).
+    pub run_on_past_gaps: bool,
 }
 
 impl Default for ExecutionOptions {
@@ -306,6 +309,7 @@ impl Default for ExecutionOptions {
             trimming: true,
             classification: true,
             keep_in_fills: false,
+            run_on_past_gaps: false,
         }
     }
 }
@@ -746,6 +750,12 @@ pub struct FilletExecutive<O> {
     /// when a blend's rail could ride a sharp edge partway and [`Self::ride_edges`] is off
     /// (`RailsFit::could_ride_edge`, `FilletSession::left_an_edge_ride`).
     pub left_edge_ride: bool,
+    /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow` when a
+    /// blend's rail crosses a gap in its face ([`RailsFit::crosses_gap`],
+    /// `FilletSession::crossed_gap`).
+    ///
+    /// [`RailsFit::crosses_gap`]: crate::blend::fillet_solver::p5::RailsFit::crosses_gap
+    pub crossed_gap: bool,
     /// `m_vOverflowEdges` (the fork's, WR-634; cleared by `SetFilletParameters`): the
     /// edges of the blends that overflow, in solver order, when stopped so.
     pub overflow_edges: Vec<O>,
@@ -3566,6 +3576,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             if judged.could_ride_edge {
                 self.left_edge_ride = true;
             }
+            self.crossed_gap |= judged.crosses_gap;
             if continued {
                 self.continued_cliffs
                     .insert(solver, judged.continued_cliffs);
