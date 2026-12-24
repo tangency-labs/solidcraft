@@ -3442,8 +3442,7 @@ const TRACE_SPREAD: f64 = 64.0;
 /// Pinned by the engine's `the_dome_of_25995_shells_at_every_wall`: without it an edge of the
 /// 2.999, 2.9999 and 4 mm walls ends at the tangent point where its branch comes twice, and
 /// those walls are refused. And by `two_curves_with_a_third_midway_between_them_stay_two`: with the
-/// middles between them read at a quarter, half and three quarters of the way, one of the two was
-/// dropped.
+/// middles between them read at four points of each knot span, one of the two was dropped.
 ///
 /// # Errors
 ///
@@ -14747,10 +14746,11 @@ mod tests {
     }
 
     /// #34749 review: and where a third curve runs between them. The surface
-    /// `z = 10^4 y^2 (a^2 - y^2)`, `a = 0.4 u (1 - u)`, meets the plane `z = 0` in the same two
+    /// `z = h y^2 (a^2 - y^2)`, `a = 0.4 u (1 - u)`, meets the plane `z = 0` in the same two
     /// curves `y = ±a` and in the line `y = 0` midway between them. All the middles between the two
-    /// lie on that line, on both surfaces, while at half the way to it the surface is 0.19 mm above
-    /// the plane. Read at the middles, one of the two was dropped.
+    /// lie on that line, on both surfaces, while at half the way to it the surface is above the
+    /// plane by more than the tolerance: by 0.019 mm where `h` is 10^3, by 0.19 mm where it is
+    /// 10^4. Read at the middles, one of the two was dropped where `h` is 10^3.
     #[test]
     fn two_curves_with_a_third_midway_between_them_stay_two() {
         let k = Kernel::default();
@@ -14759,20 +14759,25 @@ mod tests {
         let a2 = [0.0, 0.0, 0.16 / 6.0, 0.0, 0.0];
         let y2 = [0.09, 0.0, -0.03, 0.0, 0.09];
         let y4 = [0.0081, -0.0081, 0.0081, -0.0081, 0.0081];
-        let waves = over_ten_by_six_tenths(4, 4, |i, j| 1e4 * (a2[i] * y2[j] - y4[j]));
-        let z = |u: f64, y: f64| {
-            let uv = Point2::new(u, (y + 0.3) / 0.6);
-            waves.evaluate_point(&k, uv).unwrap().z
-        };
-        for i in 0..=100 {
-            let u = f64::from(i) / 100.0;
-            let a = 0.4 * u * (1.0 - u);
-            assert!([-a, 0.0, a].iter().all(|&y| z(u, y).abs() < 1e-11), "{u}");
+        for h in [1e3, 1e4] {
+            let waves = over_ten_by_six_tenths(4, 4, |i, j| h * (a2[i] * y2[j] - y4[j]));
+            let z = |u: f64, y: f64| {
+                let uv = Point2::new(u, (y + 0.3) / 0.6);
+                waves.evaluate_point(&k, uv).unwrap().z
+            };
+            for i in 0..=100 {
+                let u = f64::from(i) / 100.0;
+                let a = 0.4 * u * (1.0 - u);
+                assert!(
+                    [-a, 0.0, a].iter().all(|&y| z(u, y).abs() < 1e-11),
+                    "{h} {u}"
+                );
+            }
+            assert!((z(0.5, 0.05) - 1.875e-5 * h).abs() < 1e-11, "{h}");
+            let mut ssi = two_bows(0.0, 0.0);
+            drop_repeated_pieces(&k, &mut ssi, [&flat, &waves], 0.01).unwrap();
+            assert_eq!(ssi.curves_3d.len(), 2, "h = {h}");
         }
-        assert!((z(0.5, 0.05) - 0.1875).abs() < 1e-11);
-        let mut ssi = two_bows(0.0, 0.0);
-        drop_repeated_pieces(&k, &mut ssi, [&flat, &waves], 0.01).unwrap();
-        assert_eq!(ssi.curves_3d.len(), 2);
     }
 
     /// #34749 review: and where the surfaces stay near each other all the way between them. The
