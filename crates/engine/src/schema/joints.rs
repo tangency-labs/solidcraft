@@ -184,7 +184,8 @@ pub struct EditJointParams {
     #[serde(default, deserialize_with = "present")]
     pub suppressed: Option<bool>,
     /// The joint's new name, at most 128 characters once surrounding spaces are cut (the joint's
-    /// own name is taken whatever its length). Blank text changes nothing.
+    /// own name is taken whatever its length). Left out or blank, the joint keeps its name, but an
+    /// automatic one (`Rigid Joint1`) follows a changed `type`.
     #[serde(default, deserialize_with = "present")]
     pub name: Option<String>,
     /// Leave out the degrees of freedom and the fixed occurrences in the reply.
@@ -300,6 +301,9 @@ pub struct OccurrenceDof {
 pub struct EditJointResult {
     /// The edited joint, by id.
     pub joint: u64,
+    /// The joint's new name, when its automatic name followed its new type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub conflicts: Vec<JointProblem>,
     pub errors: Vec<JointProblem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -793,8 +797,9 @@ pub struct CreateJointParams {
     #[schemars(with = "JointValue")]
     pub offset_y: Option<JointValue>,
     /// The turn about that distance, in degrees or an expression; for an angle relation, its tilt
-    /// from mated. Default: none, or a half turn where that turns b less, so faces that already
-    /// meet stay as they are.
+    /// from mated. It is fixed: the joint's values start from there and don't include it.
+    /// Default: none, or a half turn where that turns b less, so faces that already meet stay as
+    /// they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub angle: Option<JointValue>,
@@ -979,6 +984,11 @@ pub struct CreateConstraintParams {
     /// is against, a flush along, the others as the parts face now.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together, so b moves
+    /// sideways as well as across the gap. Default: false, b keeps its place in the plane. Any
+    /// other rule or reference is refused.
+    #[serde(default)]
+    pub center_faces: Option<bool>,
     /// The constraint's name. Default: the rule and the first free number (Mate1).
     #[serde(default)]
     pub name: Option<String>,
@@ -997,6 +1007,7 @@ impl<'de> Deserialize<'de> for CreateConstraintParams {
             offset: given(&m, "offset", JointValue::read)?,
             angle: given(&m, "angle", JointValue::read)?,
             flip: flag(&m, "flip")?,
+            center_faces: flag(&m, "center_faces")?,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
         })
@@ -1023,6 +1034,11 @@ pub struct EditConstraintParams {
     /// True turns b over: from the new rule's way after a type change, else from how it faces now.
     #[serde(default, deserialize_with = "present")]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together (b moves
+    /// sideways as well as across the gap), false leaves b where it is in the plane. Default: as
+    /// it is. Any other rule or reference is refused.
+    #[serde(default, deserialize_with = "present")]
+    pub center_faces: Option<bool>,
     /// The constraint's new name, at most 128 characters once surrounding spaces are cut (the
     /// constraint's own name is taken whatever its length). Blank text changes nothing.
     #[serde(default, deserialize_with = "present")]
@@ -1328,7 +1344,8 @@ pub struct JointAddedResult {
     pub marker: Option<u64>,
     /// A value that starts inside its limits, not where it was given: the part moved there as it
     /// was joined; or a joint between two grounded parts that don't meet where it puts them, which
-    /// moves neither (#12867). Left out when there is none.
+    /// moves neither (#12867); or a `face` point on the border between faces: which one was taken,
+    /// and the others there. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1556,8 +1573,17 @@ pub struct ListedJoint {
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.
     pub offset_xy: [f64; 2],
+    /// The fixed turn from a's frame to b's about z, in degrees, before the joint's motion: the
+    /// values turn b on from there. An angle relation's tilt from mated.
+    pub angle: f64,
     /// Whether the joint is suppressed (it places nothing).
     pub suppressed: bool,
+    /// Whether the joint places nothing now though it isn't suppressed itself: a part it joins is
+    /// not placed (the active configuration suppresses it, the pattern that placed it is
+    /// suppressed or rolled back, or nothing places the component it is in), or the position marker it is held from is rolled back. Left
+    /// out when it isn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
     /// Whether the joint is shown in the viewport.
     pub visible: bool,
     /// The direction in the world along which `offset` is measured (a's frame z), `null` when a's
@@ -1728,8 +1754,8 @@ pub struct ListJointsParams {
     /// `component.unlock` removes them). Rigid joints between top-level parts stay. Default: false.
     #[serde(default)]
     pub exclude_rigid_groups: Option<bool>,
-    /// Keep only joints that let something move: leave out rigid joints and suppressed joints (a
-    /// suppressed joint places nothing). Default: false.
+    /// Keep only joints that let something move: leave out rigid joints, suppressed joints and
+    /// `inactive` ones (they place nothing). Default: false.
     #[serde(default)]
     pub moving_only: Option<bool>,
     /// Keep only joints with an end at one of these occurrences (by id or name) or at an
@@ -1781,7 +1807,7 @@ pub struct InspectJointParams {
     /// Not used with `joint`.
     #[serde(default)]
     pub exclude_rigid_groups: Option<bool>,
-    /// As `joint.list`'s: leave out rigid and suppressed joints. Not used with `joint`.
+    /// As `joint.list`'s: leave out rigid, suppressed and inactive joints. Not used with `joint`.
     #[serde(default)]
     pub moving_only: Option<bool>,
     /// As `joint.list`'s: only joints with an end at (or inside) one of these occurrences. Not
@@ -1998,6 +2024,10 @@ pub struct InspectedJoint {
     pub kind: JointKind,
     /// Whether the joint is suppressed.
     pub suppressed: bool,
+    /// As in `joint.list`: the joint places nothing now though it isn't suppressed itself. Left
+    /// out when it isn't so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
     /// Whether the joint is shown in the viewport.
     pub visible: bool,
     /// Whether b's z lies along a's.
@@ -2124,7 +2154,8 @@ pub struct DriveJointResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Vec<HeldValue>>,
     /// Why the joint can move nothing: it is suppressed, its origins are lost, its chain joins
-    /// nothing grounded, or, when nothing moved, the first held value's reason.
+    /// nothing grounded, the position marker it is held from is rolled back, or, when nothing
+    /// moved, the first held value's reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The occurrence joined to nothing grounded, when that is the reason.
@@ -3015,6 +3046,10 @@ impl<'de> Deserialize<'de> for MakeJointOriginParams {
 pub struct MakeJointOriginResult {
     /// The new joint origin's name, as joints take it for a side.
     pub origin: String,
+    /// A `face` point on the border between faces: which one was taken, and the others there. Left
+    /// out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

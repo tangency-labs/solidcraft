@@ -50,7 +50,7 @@ use solidcore::prism::profile as kp;
 use solidcore::surface::surface::p4::NoObject;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::api_brep::{
-    create_curve_sweep_with_placements, create_linear_sweep, create_rotational_sweep,
+    create_curve_sweep_with_placements, create_rotational_sweep, CheckedLinearSweepProfile,
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
@@ -1379,7 +1379,9 @@ pub fn sweep_placed(
         let mut doubt: Option<PathDoubt> = None;
         match path::path_as_line(k, &lines, &PATH)? {
             PathShape::Is(l) => {
-                let r = match create_linear_sweep(k, &refs, l.direction, l.length, cap) {
+                let r = match CheckedLinearSweepProfile::check(k, &refs)
+                    .and_then(|checked| checked.sweep(k, &refs, l.direction, l.length, cap))
+                {
                     Ok(r) => r,
                     Err(e) => return Ok(Err(status(e))),
                 };
@@ -2153,6 +2155,32 @@ pub fn match_open_space_loft_sections(
     }
 }
 
+/// The points a loft through open sections in space pairs with `point` on section `section`, one
+/// on every section, through the sections matched with `connectors` (the kernel's
+/// `sweep::loft_sections::open::space_paired_points`). `None` where there is no such point.
+///
+/// # Errors
+/// [`Error::Argument`] for a section or a fraction refused; the kernel's status for connectors it
+/// refuses ([`match_open_space_loft_sections`] names them).
+pub fn space_loft_paired_points(
+    sections: &[LoftSpaceSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    section: usize,
+    point: LoftSectionPoint,
+    max_segments: usize,
+) -> Result<Option<Vec<LoftSectionPoint>>> {
+    solidcore::sweep::loft_sections::open::space_paired_points(
+        sections,
+        joins,
+        connectors,
+        section,
+        point,
+        max_segments,
+    )
+    .map_err(argument_or_status)
+}
+
 /// The point of an open loft section in space nearest `point`: its piece and the fraction of
 /// that piece's own parameter (as [`match_open_space_loft_sections`] takes it), and the
 /// distance. `None` for a section with no pieces (the kernel's
@@ -2178,6 +2206,20 @@ pub fn space_loft_curve_point(
     fraction: f64,
 ) -> Option<[f64; 3]> {
     solidcore::sweep::loft_sections::open::space_curve_point(spans, fraction).map(Into::into)
+}
+
+/// The fraction (0 to 1) of a curve drawn as the spans `spans` nearest `point`, each span an
+/// equal share (the inverse of [`space_loft_curve_point`]), and the distance there. `None` for
+/// no spans (the kernel's `sweep::loft_sections::open::space_curve_fraction`).
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite or a span that does not evaluate.
+pub fn space_loft_curve_fraction(
+    spans: &[cad_geom::path::PathSpan],
+    point: [f64; 3],
+) -> Result<Option<(f64, f64)>> {
+    solidcore::sweep::loft_sections::open::space_curve_fraction(spans, point.into())
+        .map_err(argument_or_status)
 }
 
 /// The point of `section` as given nearest `point` (in space): its piece and the fraction of
@@ -2884,7 +2926,7 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
         let (weight, order, angle) = match end {
             LoftEnd::Free => continue,
-            LoftEnd::Square { weight, order } => (weight, order, 0.0),
+            LoftEnd::Square { weight, order, .. } => (weight, order, 0.0),
             LoftEnd::Drafted {
                 angle,
                 weight,
@@ -2899,7 +2941,17 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
             return Err(Error::Argument);
         }
         *to = if angle == 0.0 {
-            SkinEnd::Square { weight, order }
+            SkinEnd::Square {
+                weight,
+                order,
+                by_control_points: matches!(
+                    end,
+                    LoftEnd::Square {
+                        by_control_points: true,
+                        ..
+                    }
+                ),
+            }
         } else {
             SkinEnd::Drafted {
                 angle,
@@ -3003,7 +3055,10 @@ fn skinned_sheet(
                 SkinSources::Traced(faces) => Some(faces),
                 SkinSources::NotTraced { .. } => None,
             };
-            Ok(finish_closed(k, skin.brep, Expect::FACES)?.map(|b| (b, traced)))
+            let mut brep = skin.brep;
+            // a ruling tangent to its section at the section's end (an oloid's patch, #30146)
+            solidcore::topology::brep::flat_corners_off::moved_off_flat_corners(k, &mut brep)?;
+            Ok(finish_closed(k, brep, Expect::FACES)?.map(|b| (b, traced)))
         },
     )?;
     let (brep, traced) = made?;
@@ -3260,6 +3315,11 @@ pub enum LoftEnd {
         weight: f64,
         /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
         order: usize,
+        /// Between two circles, the speeds are measured between their arcs' control points, as
+        /// before tangency-labs/solidcraft#38055, which creases the wall at the arcs' ends: for
+        /// a caller that keeps the shape of a loft it made then. `false` measures between the
+        /// circles' points, and about one axis the wall is a surface of revolution.
+        by_control_points: bool,
     },
     /// Along the section's drafted extrusion: as [`LoftEnd::Square`], each line of the section
     /// leaving along the plane through it that leans `angle` (radians) from square, outward
@@ -4485,6 +4545,9 @@ mod tests {
     //! Tests for profile-segment placement and the loft it feeds.
 
     use super::*;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::tol::ANG_TOL_DEG;
+    use solidcore::surface::surface::Surface as KSurface;
     use solidcore_record::profile::Seg2;
 
     #[test]
@@ -5030,6 +5093,210 @@ mod tests {
         assert!(message.contains("walls cross"), "{message}");
     }
 
+    /// A plate 60 wide from `up` to `up + 30` at `x`, with a V-groove down to `up + floor`:
+    /// its flat floor `width` wide, its mouth 10 wider.
+    fn grooved(x: f64, width: f64, floor: f64, up: f64) -> Vec<Curve> {
+        let (f, top) = (width / 2.0, up + 30.0);
+        outline(
+            x,
+            &[
+                [-30.0, up],
+                [30.0, up],
+                [30.0, top],
+                [f + 5.0, top],
+                [f, up + floor],
+                [-f, up + floor],
+                [-f - 5.0, top],
+                [-30.0, top],
+            ],
+        )
+    }
+
+    /// The quadratic across three sections is one parabola, through the middle section at a
+    /// parameter u that is near 1/2 (the sections are 30 apart and differ by at most a few mm).
+    /// Through the floor widths a, b, b it is b + (a - b)(t - u)(t - 1)/u, least at
+    /// t = (1 + u)/2, where it is b - (a - b)(1 - u)^2/(4u). For 10, 0.5, 0.5 and u = 1/2 that
+    /// is 0.5 - 9.5/8 = -0.69: the floor's ends pass each other, and both sides of the groove
+    /// leave it upwards, so they cross. It stays negative for every u below 0.8. For 10, 5, 5 it
+    /// is 5 - 5/8 = 4.4, and the groove stays open.
+    #[test]
+    fn a_loft_of_a_groove_whose_flat_floor_turns_round_is_refused() {
+        let sections = |widths: [f64; 3], floors: [f64; 3], up: f64| -> Vec<Vec<Curve>> {
+            [0.0, 30.0, 60.0]
+                .into_iter()
+                .zip(widths.into_iter().zip(floors))
+                .map(|(x, (width, floor))| grooved(x, width, floor, up))
+                .collect()
+        };
+        // A floor at one height is a plane; one at 12, 18 and 15 is a curved wall, whose
+        // equal coordinates rounding can part, more or less with where the sections lie.
+        for floors in [[15.0, 15.0, 15.0], [12.0, 18.0, 15.0]] {
+            for up in [0.0, 5.0] {
+                let message = loft(&sections([10.0, 0.5, 0.5], floors, up), 2, true)
+                    .expect_err("the groove's sides cross")
+                    .to_string();
+                assert!(
+                    message.contains("walls cross"),
+                    "{floors:?} {up}: {message}"
+                );
+                let open = loft(&sections([10.0, 5.0, 5.0], floors, up), 2, true);
+                assert!(open.is_ok(), "{floors:?} {up}: {:?}", open.err());
+            }
+        }
+    }
+
+    /// `section`, of lines at one x, turned by `degrees` about the x axis.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test turns its input, within rounding"
+    )]
+    fn turned(mut section: Vec<Curve>, degrees: f64) -> Vec<Curve> {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let turn = |p: &mut [f64; 3]| {
+            let [x, y, z] = *p;
+            *p = [x, cos * y - sin * z, sin * y + cos * z];
+        };
+        for curve in &mut section {
+            if let Curve::Line { start, end } = curve {
+                turn(start);
+                turn(end);
+            }
+        }
+        section
+    }
+
+    /// Turning every section alike turns the loft with them, so the groove whose sides cross (the
+    /// test above) is refused at every angle, and the open one has one volume at every angle. So
+    /// has the step whose edge turns round with its walls leaving to opposite sides, 6104 mm³ as
+    /// in its own test.
+    #[test]
+    fn a_loft_whose_flat_wall_turns_round_is_judged_alike_at_every_angle() {
+        let groove = |width: f64, degrees: f64| -> Vec<Vec<Curve>> {
+            [(0.0, 10.0), (30.0, width), (60.0, width)]
+                .into_iter()
+                .map(|(x, w)| turned(grooved(x, w, 15.0, 0.0), degrees))
+                .collect()
+        };
+        let step = |degrees: f64| -> Vec<Vec<Curve>> {
+            [(0.0, 8.0, 5.0), (30.0, 12.0, 7.0), (60.0, 8.0, 5.0)]
+                .into_iter()
+                .map(|(x, w, h)| {
+                    let corners = [
+                        [0.0, 0.0],
+                        [10.0, 0.0],
+                        [10.0, h],
+                        [w, h],
+                        [w, 10.0],
+                        [0.0, 10.0],
+                    ];
+                    turned(outline(x, &corners), degrees)
+                })
+                .collect()
+        };
+        let volume = |sections: &[Vec<Curve>]| {
+            let body = loft(sections, 2, true).expect("nothing crosses");
+            body.volume(1.0e-3).expect("volume")
+        };
+        let open = volume(&groove(5.0, 0.0));
+        for degrees in [0.0, 17.0, 90.0] {
+            let message = loft(&groove(0.5, degrees), 2, true)
+                .expect_err("the groove's sides cross")
+                .to_string();
+            assert!(message.contains("walls cross"), "{degrees}: {message}");
+            let got = volume(&groove(5.0, degrees));
+            assert!((got - open).abs() < 0.01, "{degrees}: {got} for {open}");
+            let got = volume(&step(degrees));
+            assert!((got - 6104.0).abs() < 0.01, "{degrees}: {got}");
+        }
+    }
+
+    /// The plate 60 by 30 with a V-groove 15 deep and 30 wide at its mouth, its flat floor `floor`
+    /// wide at each of the sections at z = 0, 30 and 60, turned by `degrees` in its sketches, every
+    /// corner then rounded to `decimals` places, as a person types it.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test turns its input, within rounding"
+    )]
+    fn typed_groove(floor: [f64; 3], degrees: f64, decimals: i32) -> Vec<Vec<Curve>> {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let scale = (0..decimals).fold(1.0, |scale, _| scale * 10.0);
+        [0.0, 30.0, 60.0]
+            .into_iter()
+            .zip(floor)
+            .map(|(z, width)| {
+                let f = width / 2.0;
+                let corners = [
+                    [-30.0, -15.0],
+                    [30.0, -15.0],
+                    [30.0, 15.0],
+                    [15.0, 15.0],
+                    [f, 0.0],
+                    [-f, 0.0],
+                    [-15.0, 15.0],
+                    [-30.0, 15.0],
+                ]
+                .map(|[x, y]: [f64; 2]| {
+                    let typed = |value: f64| (value * scale).round() / scale;
+                    [typed(cos * x - sin * y), typed(sin * x + cos * y), z]
+                });
+                corners
+                    .iter()
+                    .zip(corners.iter().cycle().skip(1))
+                    .map(|(a, b)| Curve::Line { start: *a, end: *b })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Rounded corners leave the floor's direction a little different from section to section (at
+    /// 17 degrees and 4 places by 1e-5 radians), but its width is still the parabola through 10,
+    /// 0.5 and 0.5, -0.69 at its least, and both sides of the groove leave it upwards: they cross.
+    #[test]
+    fn a_loft_of_a_groove_typed_as_rounded_numbers_is_refused_when_its_sides_cross() {
+        for degrees in [17.0, 33.0] {
+            for decimals in [2, 3, 4, 6] {
+                let message = loft(&typed_groove([10.0, 0.5, 0.5], degrees, decimals), 2, true)
+                    .expect_err("the groove's sides cross")
+                    .to_string();
+                assert!(
+                    message.contains("walls cross"),
+                    "{degrees} {decimals}: {message}"
+                );
+            }
+        }
+    }
+
+    /// The floor narrows through 10, 2.6 and 0.01: about 9.62 t² - 19.61 t + 10, which stays above
+    /// 0 up to t = 1, so nothing turns round. The section's area is 1800 - 15 (30 + w)/2 =
+    /// 1575 - 7.5 w, and with the mean of w 3.40 the volume is 60 (1575 - 25.5) = 92 969.
+    #[test]
+    fn a_loft_of_a_groove_narrowing_to_nearly_nothing_builds() {
+        for (degrees, decimals) in [(0.0, 4), (17.0, 4), (33.0, 3)] {
+            let body = loft(&typed_groove([10.0, 2.6, 0.01], degrees, decimals), 2, true)
+                .expect("the sides stay apart");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - 92_969.0).abs() < 30.0, "{degrees}: {got}");
+        }
+    }
+
+    /// A square of side 20 turned 40 degrees from each section to the next, three sections 30
+    /// apart: its edges turn round through 80 degrees, rightly. Equal turns space the middle
+    /// section at parameter 1/2, so x = 60t, and with tau = 2t - 1 the corners at t are those of
+    /// the middle square under [[a, -b], [b, a]], a = 1 - k tau², b = tau sin 40, k = 1 - cos 40.
+    /// Its area is 400 (a² + b²) = 400 (1 - 2k tau² + k² tau⁴ + k (2 - k) tau²), whose mean over
+    /// tau in [-1, 1] is 400 (1 - 2k²/15). So V = 24000 (1 - 2k²/15) = 23824.85.
+    #[test]
+    fn a_loft_of_a_twisted_square_builds() {
+        let square = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        let sections: Vec<Vec<Curve>> = [(0.0, -40.0), (30.0, 0.0), (60.0, 40.0)]
+            .into_iter()
+            .map(|(x, degrees)| turned(outline(x, &square), degrees))
+            .collect();
+        let body = loft(&sections, 2, true).expect("a twisted square never crosses itself");
+        let got = body.volume(1.0e-3).expect("volume");
+        assert!((got - 23_824.85).abs() < 0.1, "{got}");
+    }
+
     /// A spline beside the axis (its plane misses it), revolved a whole turn, is a valid band
     /// whatever its knots start at: with parameter 0 inside them, the revolution's frame faces
     /// the point there and not the profile's start, from which its angles are measured.
@@ -5127,5 +5394,124 @@ mod tests {
         });
         assert_eq!(checked, Ok(()));
         assert_eq!(decided, 1, "the proof asked for");
+    }
+
+    /// The single face of a loft sheet with its surface, its domain and its surface's natural
+    /// box.
+    fn only_face(sheet: &Body) -> (KSurface, Extent2d, Extent2d) {
+        let k = Kernel::default();
+        let b = sheet.lock();
+        let faces = solidcore::topology::brep::p1::faces(&b, None).unwrap();
+        assert_eq!(faces.len(), 1);
+        let face = b.face(faces[0]).unwrap();
+        let surface = face.surface.clone().unwrap();
+        let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        (surface, face.uv_domain, natural)
+    }
+
+    /// One patch of an oloid of radius 30 (#30146): its end rulings are tangent to both arcs,
+    /// so the ruled surface through the arcs has flat corners there, which the check refuses.
+    /// The loft continues the surface past its two end rulings (its v sides) and no further:
+    /// the face keeps its own domain, inside which its trims and spans lie, and over it the
+    /// surface is still the ruled surface between the arcs (straight in u, its u sides on the
+    /// arcs).
+    #[test]
+    fn an_oloid_patch_lofts_off_its_flat_corners() {
+        let r = 30.0;
+        let arc = |center: [f64; 3], axis: [f64; 3], start: f64, end: f64| Curve::Arc {
+            center,
+            axis,
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start,
+            end,
+        };
+        let one = arc([-r / 2.0, 0.0, 0.0], [0.0, -1.0, 0.0], PI / 3.0, PI);
+        let two = arc([r / 2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, 2.0 * PI / 3.0);
+        let (sheet, _) = loft_sheet(&[vec![one], vec![two]], 1).expect("the patch lofts");
+        let k = Kernel::default();
+        let (surface, domain, natural) = only_face(&sheet);
+        assert_eq!(
+            surface.flat_corners(&k, ANG_TOL_DEG, false).unwrap().flags,
+            0
+        );
+        // over the face: its u sides on the arcs (the sections), each ruling straight in u
+        let at = |u: f64, v: f64| {
+            surface
+                .evaluate_point(&k, solidcore::math::Point2::new(u, v))
+                .unwrap()
+        };
+        for i in 0..=8 {
+            let v = domain.v_min() + (domain.v_max() - domain.v_min()) * f64::from(i) / 8.0;
+            let (p, q) = (at(domain.u_min(), v), at(domain.u_max(), v));
+            let (a, c) = (p.x + r / 2.0, p.z);
+            assert!(p.y.abs() < 1e-9 && (a * a + c * c - r * r).abs() < 1e-9 * r);
+            let (a, c) = (q.x - r / 2.0, q.y);
+            assert!(q.z.abs() < 1e-9 && (a * a + c * c - r * r).abs() < 1e-9 * r);
+            for j in 1..8 {
+                let t = f64::from(j) / 8.0;
+                let u = domain.u_min() + (domain.u_max() - domain.u_min()) * t;
+                let on = p + (q - p) * t;
+                let d = at(u, v) - on;
+                assert!(
+                    d.x.abs().max(d.y.abs()).max(d.z.abs()) < 1e-9,
+                    "u {u} v {v}"
+                );
+            }
+        }
+        // the surface runs on past both end rulings (v), not past the sections (u)
+        assert!(natural.v_min() < domain.v_min() && domain.v_max() < natural.v_max());
+        assert_eq!(
+            (natural.u_min(), natural.u_max()),
+            (domain.u_min(), domain.u_max())
+        );
+        // the face covers what its trims bound, not the continuation
+        let mut b = sheet.lock();
+        let f = solidcore::topology::brep::p1::faces(&b, None).unwrap()[0];
+        let fu = solidcore::topology::face::p2::upward_faceuse(&b, f)
+            .unwrap()
+            .unwrap();
+        let mut trimmed =
+            solidcore::topology::face::p4::TrimmedFace::new(&k, &mut b, f, fu).unwrap();
+        let [[u0, u1], [v0, v1]] = trimmed.uv_bounds();
+        assert_eq!(
+            [[u0, u1], [v0, v1]],
+            [
+                [domain.u_min(), domain.u_max()],
+                [domain.v_min(), domain.v_max()]
+            ]
+        );
+        assert_eq!(trimmed.v_spans(0.5 * (u0 + u1)).unwrap(), vec![[v0, v1]]);
+    }
+
+    /// A loft whose rulings meet its sections at an angle has no flat corner: its surface is
+    /// not continued, the face's domain is its surface's natural box.
+    #[test]
+    fn a_loft_without_a_flat_corner_keeps_its_surface() {
+        let arc = |z: f64, radius: f64| Curve::Arc {
+            center: [0.0, 0.0, z],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.0,
+            end: PI / 2.0,
+        };
+        let (sheet, _) =
+            loft_sheet(&[vec![arc(0.0, 20.0)], vec![arc(10.0, 10.0)]], 1).expect("the loft");
+        let (_, domain, natural) = only_face(&sheet);
+        assert_eq!(
+            [
+                domain.u_min(),
+                domain.u_max(),
+                domain.v_min(),
+                domain.v_max()
+            ],
+            [
+                natural.u_min(),
+                natural.u_max(),
+                natural.v_min(),
+                natural.v_max()
+            ]
+        );
     }
 }
