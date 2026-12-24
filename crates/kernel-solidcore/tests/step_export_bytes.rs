@@ -179,6 +179,12 @@ const NO_READ_BACK: &[&str] = &[];
 /// 0.21407085951831023 -> 0.2140708595187045 (3.9e-13 mm, 1.8e-12 relative). It is the widest edge
 /// tolerance, three times a measured gap, so the change is rounding in that measurement. Every
 /// point, curve, surface and face is the same text.
+/// A circle that cuts a sphere at a slant now also gets its curve in the sphere's own angles (#36234),
+/// fitted within half the uncertainty the file states; the 3D circle stays the master. Measured as
+/// the exports' text just before and just after it, three rows move, each only by those added curves:
+/// `ball_through_hole_and_flat_axes_turned.step` (8), `ball_through_hole_beside_flat_axes_turned.step`
+/// (6) and `curve_warnings_block.step` (2). Every other point, curve, surface and 3D edge is the same
+/// after renumbering, line #8 too, and each reads back with the face count, volume and area it had.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -224,8 +230,8 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/torus_ring_nurbs.step", "07abc558d865feb7"),
     ("tests/step-conformance/washer.step", "3c03e85536ca0fb7"),
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
-    ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "f7782d6c77101166"),
-    ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "181beb71c36cec65"),
+    ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "719b79e2c5865acc"),
+    ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "fa115fbe88cfbece"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "7614453f81959c23"),
@@ -236,7 +242,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/cone_band_rims_same_winding.step", "965316f7dce060a6"),
     ("tests/step-regressions/cone_band_split_rim_same_winding.step", "9d5e70fcd44060ad"),
     ("tests/step-regressions/cr_edgetol_0001.step", "e3406ee40ccdfb19"),
-    ("tests/step-regressions/curve_warnings_block.step", "1d6e6e4b3faf937b"),
+    ("tests/step-regressions/curve_warnings_block.step", "f6f347e6017565b1"),
     ("tests/step-regressions/cylinder_rim_off_its_wall.step", "74b91fde399c92f0"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "bd0afd6201326154"),
     ("tests/step-regressions/cylinder_spline_rims.step", "09f9eb96001ac8bb"),
