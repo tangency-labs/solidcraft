@@ -354,10 +354,10 @@ pub struct ItemResult {
     pub dry_run: bool,
 }
 
-/// One face or edge an annotation references.
+/// One face, edge or corner an annotation references.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReferenceResult {
-    /// `face` or `edge`.
+    /// `face` or `edge`, or in `annotation.query` `vertex`, a corner a dimension is taken from.
     pub kind: String,
     pub body: String,
     pub name: String,

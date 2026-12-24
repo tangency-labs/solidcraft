@@ -216,7 +216,9 @@ conditions narrow the result. It reads the design and changes nothing.
 Asking for a hole's wall or its rim asks for the whole hole: its size on the rim, the
 tolerances on that size and on the wall, and every datum those name. A datum that comes in
 only because a tolerance names it says so in `through`. A flat face gives what is on that face
-and the distances to a flat face across from it, not the holes that open in it.
+and the distances to a flat face across from it, not the holes that open in it. Of a part placed
+more than once, ask for one placement with `path`: what is saved in the part is on each of them,
+and what an assembly's plane measures on one is on that one only.
 
 Each entry has an `id` that lasts:
 
@@ -232,7 +234,8 @@ again. It holds inside one design.
 
 An entry whose face or edge is gone stays in the answer, with its `status` and the findings
 of `annotation.check`. `suppressed` means that a suppressed or rolled back step made it, so it
-comes back with the step, and `lost` that the model no longer has it.
+comes back with the step, and `lost` that the model no longer has it. Its number is then the one
+it was saved with, however the rest of the model changes.
 
 The numbers are millimetres or degrees whatever the design's unit, and `text` is what the window
 shows. A dimension's `upper` and `lower` are worked out from its tolerance, but not yet for a fit

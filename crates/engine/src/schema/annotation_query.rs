@@ -138,7 +138,7 @@ pub struct RequirementResult {
     /// What is wrong with it, as `annotation.check` says it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<RequirementFinding>,
-    /// The faces and edges it is on: every one with `members`, else those not found.
+    /// The faces, edges and corners it is on: every one with `members`, else those not found.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<TargetResult>,
 }
@@ -196,7 +196,7 @@ pub struct DatumUse {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DimensionResult {
     pub measures: Measures,
-    /// Read off the model now, in `unit`. The last value while what it measures isn't found.
+    /// Read off the model now, in `unit`. While what it measures isn't found, what it was saved with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nominal: Option<f64>,
     /// The greatest and the least value its tolerance allows. None without one, and for a fit.
@@ -249,7 +249,7 @@ pub struct RequirementFinding {
     pub on_plane: bool,
 }
 
-/// One face or edge a requirement is on.
+/// One face, edge or corner a requirement is on.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TargetResult {
     #[serde(flatten)]

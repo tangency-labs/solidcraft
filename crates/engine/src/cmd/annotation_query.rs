@@ -13,14 +13,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use solidcraft_doc::annotations::{AnnotationId, AnnotationPlane, ModelControls, ModelDatum, ModelFrame};
-use solidcraft_doc::drawing::dimension::{EdgePick, Reference, ReferencePart, Status};
+use solidcraft_doc::annotations::{AnnotationId, AnnotationPlane, ModelControls, ModelDatum, ModelFrame, features_named};
+use solidcraft_doc::drawing::dimension::{Reference, ReferencePart, Status};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::persistent_name::{EdgeName, FaceName, same_edge};
 use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance};
 
 use super::CommandSpec;
-use super::annotation::{PlaneNow, dimension_links, dimension_text, has_component, link_reference, plane_now, reference_status, references};
+use super::annotation::{PlaneNow, dimension_text, has_component, measured_references, plane_now, reference_status, references};
 use super::annotation_check::{kind_of, on_plane, plane_finding};
 use super::annotation_rules::faces_between;
 use crate::params::bad;
@@ -44,7 +44,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(QUERY, "Query Annotatio
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<QueryResult>)
-    .params("on?: {face: a face} | {edge: an edge} | {name: a persistent name, body?, path?}; feature?: id or name of the step that made it; component?: id; plane?: id; kind?: frame|datum|dimension; status?: ok|lost|ambiguous|suppressed|failed|unmeasurable; needs_attention?; members?; limit? (1 to 1000, default 200); offset? → {items: [{id, kind, component, plane, text, standard: {name, from: chosen|units}, status, findings?, …}], total, offset, truncated}: what is required of the model, each requirement once. A wall or a rim of a hole asks about the whole hole: its size, its tolerances and each datum they use, once each (through says which tolerances use it). id (frame/7, datum/5, dimension/4/k1) stays the same when steps move, names change or the design is opened again. A tolerance has characteristic, tolerance_mm, zone, modifiers and datums in order, each with its id; a dimension measures, nominal, upper, lower, unit (mm|deg), fit and role; one on a dimension has of. findings are annotation.check's. One whose face is gone or suppressed stays, and says why; name finds it by the name it was saved with. targets, the faces and edges it is on, has only those not found unless members: true. Read-only.")];
+    .params("on?: {face: a face} | {edge: an edge} | {name: a persistent name, body?, path?}; feature?: id or name of the step that made it; component?: id; plane?: id; kind?: frame|datum|dimension; status?: ok|lost|ambiguous|suppressed|failed|unmeasurable; needs_attention?; members?; limit? (1 to 1000, default 200); offset? → {items: [{id, kind, component, plane, text, standard: {name, from: chosen|units}, status, findings?, …}], total, offset, truncated}: what is required of the model, each requirement once. A wall or a rim of a hole asks about the whole hole: its size, its tolerances and each datum they use, once each (through says which tolerances use it). id (frame/7, datum/5, dimension/4/k1) stays the same when steps move, names change or the design is opened again. A tolerance has characteristic, tolerance_mm, zone, modifiers and datums in order, each with its id; a dimension measures, nominal, upper, lower, unit (mm|deg), fit and role; one on a dimension has of. findings are annotation.check's. One whose face is gone or suppressed stays, and says why; name finds it by the name it was saved with. targets, the faces, edges and corners it is on, has only those not found unless members: true. Read-only.")];
 
 /// An annotation plane with its dimensions as the model has them now.
 struct Host<'a> {
@@ -81,10 +81,9 @@ impl Host<'_> {
         AnnotationId::Dimension { plane: self.plane.id, constraint: constraint.to_owned() }.to_string()
     }
 
-    /// The model faces and edges dimension `c` measures, each with how it stands.
+    /// The model faces, edges and corners dimension `c` measures, each with how it stands.
     fn measured(&self, c: &Constraint) -> Vec<(ReferenceResult, Status)> {
-        let links = dimension_links(&self.now.sketch, c);
-        links.into_iter().filter_map(|l| Some((link_reference(l)?, self.now.link_status(&l.id)))).collect()
+        measured_references(&self.now.sketch, c).into_iter().map(|(reference, link)| (reference, self.now.link_status(&link.id))).collect()
     }
 }
 
@@ -134,8 +133,25 @@ impl Row<'_> {
         }
     }
 
-    /// The faces and edges it is on, each with how it stands: what it measures, for one on a
-    /// dimension.
+    /// The features that made what it is on. A distance taken from two corners is on the flat faces
+    /// it runs between, not on every feature that has a face at a corner; while those faces can't be
+    /// told, as when a corner is gone, it is on each of them.
+    fn makers(&self, s: &Session) -> BTreeSet<u64> {
+        let (plane, now) = (self.host.plane, &self.host.now);
+        let between = self.record.constraint().map(|c| faces_between(s, plane, now, c)).unwrap_or_default();
+        let mut makers: BTreeSet<u64> = between.iter().filter_map(|face| made_by(s, &face.name)).collect();
+        for (target, _) in self.targets(s) {
+            if target.kind != "vertex" {
+                makers.extend(made_by(s, &target.name));
+            } else if between.is_empty() {
+                makers.extend(features_named(&target.name));
+            }
+        }
+        makers
+    }
+
+    /// The faces, edges and corners it is on, each with how it stands: what it measures, for one on
+    /// a dimension.
     fn targets(&self, s: &Session) -> Vec<(ReferenceResult, Status)> {
         match (self.record.constraint(), self.record.controls()) {
             (Some(constraint), _) => self.host.dimension(constraint).map(|c| self.host.measured(c)).unwrap_or_default(),
@@ -198,14 +214,17 @@ impl Asked {
 
     /// Whether `reference` is what is asked about: found there now, or saved under its name.
     fn is(&self, s: &Session, reference: &ReferenceResult) -> bool {
-        let named = same_edge(&reference.name, &self.name)
-            && self.body.as_ref().is_none_or(|b| *b == reference.body)
-            && (reference.path.is_empty() || reference.path == self.path);
-        named || (!self.parts.is_empty() && part(s, reference).is_some_and(|p| self.has(&p)))
+        let gone = self.parts.is_empty();
+        // What the model no longer has may be asked for without saying which placement it was on.
+        let here = reference.path.is_empty() || reference.path == self.path || (gone && self.path.is_empty());
+        let named = here && same_edge(&reference.name, &self.name) && self.body.as_ref().is_none_or(|b| *b == reference.body);
+        named || (!gone && part(s, reference).is_some_and(|p| self.has(&p, &reference.path)))
     }
 
-    fn has(&self, part: &ReferencePart) -> bool {
-        self.parts.iter().any(|asked| part.is_at(asked))
+    /// Whether `part`, saved for the placement `path`, is asked about. One saved without a placement
+    /// is asked about on every one, and one saved for a placement only there.
+    fn has(&self, part: &ReferencePart, path: &[u64]) -> bool {
+        self.parts.iter().any(|asked| if path.is_empty() { part.is_at(asked) } else { part == asked })
     }
 
     /// Whether a dimension measures it: by one of the faces and edges it is taken from, or as the
@@ -213,22 +232,22 @@ impl Asked {
     fn is_measured(&self, s: &Session, host: &Host<'_>, c: &Constraint) -> bool {
         host.measured(c).iter().any(|(reference, _)| self.is(s, reference))
             || (!self.parts.is_empty()
-                && faces_between(s, host.plane, &host.now, &c.id).into_iter().any(|(body, index)| {
-                    let face = s.doc.face_reference(&s.model, &EdgePick::Index { body, index }, &[]);
-                    let found = face.ok().and_then(|face| s.doc.reference_shape(&s.model, Reference::Face(&face)));
-                    found.is_some_and(|(part, _)| self.has(&part))
+                && faces_between(s, host.plane, &host.now, &c.id).iter().any(|face| {
+                    let found = s.doc.reference_shape(&s.model, Reference::Face(face));
+                    found.is_some_and(|(part, _)| self.has(&part, &face.path))
                 }))
     }
 }
 
-/// The face or edge of the model `reference` finds now.
+/// The face or edge of the model `reference` finds now. None for a corner, which is no part of a face
+/// or an edge.
 fn part(s: &Session, reference: &ReferenceResult) -> Option<ReferencePart> {
     let origin_feature = s.model.state().body(&reference.body)?.feature;
     let (body, name, path) = (reference.body.clone(), reference.name.clone(), reference.path.clone());
-    let found = if reference.kind == "face" {
-        s.doc.reference_shape(&s.model, Reference::Face(&ModelFace { body, origin_feature, name, path }))
-    } else {
-        s.doc.reference_shape(&s.model, Reference::Edge(&ModelEdge { body, origin_feature, name, path }))
+    let found = match reference.kind.as_str() {
+        "face" => s.doc.reference_shape(&s.model, Reference::Face(&ModelFace { body, origin_feature, name, path })),
+        "edge" => s.doc.reference_shape(&s.model, Reference::Edge(&ModelEdge { body, origin_feature, name, path })),
+        _ => None,
     };
     found.map(|(part, _)| part)
 }
@@ -281,7 +300,7 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
         // One that was deleted still has what was saved on it, by its id.
         let known = super::edit::feature_id(s, Some(&feature.0), QUERY);
         let id = known.as_ref().ok().copied().or(feature.0.as_u64());
-        rows = with_their_datums(rows, |row| row.targets(s).iter().any(|(r, _)| id.is_some() && made_by(s, &r.name) == id));
+        rows = with_their_datums(rows, |row| id.is_some_and(|id| row.makers(s).contains(&id)));
         if rows.is_empty() {
             known?;
         }
@@ -399,7 +418,7 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
     let (mut tolerance, mut dimension, mut letters, mut used_by) = (None, None, None, Vec::new());
     match row.record {
         Record::Dimension(c) => {
-            let value = solidcraft_sketch::measure_dimension(&row.host.now.sketch, &c.kind);
+            let value = row.host.now.reading(plane, &c.id);
             text = value.map(|v| dimension_text(c, v, solidcraft_doc::display_units::unit_scale(&s.doc.units).0));
             dimension = Some(measured(c, value));
             used_by = (row.host.records())

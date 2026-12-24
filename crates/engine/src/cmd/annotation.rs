@@ -748,10 +748,10 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             let sketch = &now.sketch;
             let scale = solidcraft_doc::display_units::unit_scale(&s.doc.units).0;
             for c in sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
-                let links = dimension_links(sketch, c);
                 let gone = now.is_lost(&c.id);
                 let (word, why, _) = status_words(now.status(&c.id));
-                let measured = solidcraft_sketch::measure_dimension(sketch, &c.kind);
+                let measured = now.reading(plane, &c.id);
+                let references = measured_references(sketch, c).into_iter().map(|(reference, _)| reference);
                 let mut attention = Vec::new();
                 if gone {
                     attention.push(why.unwrap_or_else(|| format!("what it measures is {word}")));
@@ -763,7 +763,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                     component: plane.component,
                     record: json(c)?,
                     text: measured.map(|v| dimension_text(c, v, scale)),
-                    references: links.iter().filter_map(|l| link_reference(l)).collect(),
+                    references: references.filter(|r| r.kind != "vertex").collect(),
                     status: if gone { word.into() } else { plane_status.into() },
                     attention,
                     frames: plane
@@ -822,6 +822,15 @@ impl PlaneNow {
     pub fn link_status(&self, link: &str) -> Status {
         self.links.get(link).cloned().unwrap_or(Status::Ok)
     }
+
+    /// What dimension `constraint` of `plane` measures now. One that is lost reads what it was saved
+    /// with: a lost link keeps its place while the others move, so between them there is no length
+    /// the model ever had.
+    pub fn reading(&self, plane: &AnnotationPlane, constraint: &str) -> Option<f64> {
+        let sketch = if self.is_lost(constraint) { &plane.sketch } else { &self.sketch };
+        let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
+        solidcraft_sketch::measure_dimension(sketch, &c.kind)
+    }
 }
 
 /// [`PlaneNow`] for `plane`.
@@ -829,38 +838,34 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
     let mut sketch = plane.sketch.clone();
     let mut lost = Vec::new();
     let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
-    // Every dimension on a plane is driven: each reads what it measures on the geometry as found
-    // now, whether or not the refresh solved the sketch.
-    let measured: Vec<(usize, f64)> = sketch
-        .constraints
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.driven && c.kind.is_dimension())
-        .filter_map(|(i, c)| solidcraft_sketch::measure_dimension(&sketch, &c.kind).map(|v| (i, v)))
-        .collect();
-    for (i, v) in measured {
-        if let Some(c) = sketch.constraints.get_mut(i) {
-            c.kind.set_value(v);
-        }
+    let stands = |name: &str| missing(&s.model, name, None, "what it measures is gone from the model".into());
+    let mut links: BTreeMap<String, Status> = lost.into_iter().map(|l| (l.link, stands(&l.name))).collect();
+    // A link that can't be read for another reason than its name, such as the placed part it was
+    // picked on being deleted, is only marked, and keeps its last geometry.
+    for link in sketch.links.iter().filter(|l| l.lost) {
+        links.entry(link.id.clone()).or_insert_with(|| stands(&link_reference(link).map(|r| r.name).unwrap_or_default()));
     }
-    let links: BTreeMap<String, Status> = lost
-        .into_iter()
-        .map(|l| {
-            let status = missing(&s.model, &l.name, None, "what it measures is gone from the model".into());
-            (l.link, status)
-        })
-        .collect();
     let lost = sketch
         .constraints
         .iter()
         .filter(|c| c.kind.is_dimension() && dimension_links(&sketch, c).iter().any(|l| links.contains_key(&l.id)))
         .map(|c| c.id.clone())
         .collect();
-    PlaneNow { sketch, lost, links }
+    let mut now = PlaneNow { sketch, lost, links };
+    // Every dimension on a plane is driven: each reads what it measures on the geometry as found
+    // now, whether or not the refresh solved the sketch.
+    let dimensions = now.sketch.constraints.iter().enumerate().filter(|(_, c)| c.driven && c.kind.is_dimension());
+    let read: Vec<(usize, f64)> = dimensions.filter_map(|(i, c)| Some((i, now.reading(plane, &c.id)?))).collect();
+    for (i, v) in read {
+        if let Some(c) = now.sketch.constraints.get_mut(i) {
+            c.kind.set_value(v);
+        }
+    }
+    now
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.
-pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
+fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
     let (points, curves) = c.kind.indices();
     let mut ids: Vec<&str> = curves.iter().filter_map(|i| sketch.curves.get(*i).and_then(|cu| cu.link.as_deref())).collect();
     ids.extend(points.iter().chain(sketch.constraint_points(&c.kind).iter()).filter_map(|i| sketch.points.get(*i).and_then(|p| p.link.as_deref())));
@@ -869,19 +874,56 @@ pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &sol
     sketch.links.iter().filter(|l| ids.contains(&l.id.as_str())).collect()
 }
 
-/// The face or edge `link` projects, by persistent name, when it names one.
-pub(super) fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
+/// The model faces, edges and corners dimension `c` of `sketch` measures, by persistent name, each
+/// with the link that projects it. Of a face projected whole it is the edge that `c` measures: a
+/// hole's rim there is the hole's size, not the face's.
+pub(super) fn measured_references<'a>(
+    sketch: &'a solidcraft_sketch::Sketch,
+    c: &solidcraft_sketch::Constraint,
+) -> Vec<(ReferenceResult, &'a solidcraft_sketch::Link)> {
+    let (_, curves) = c.kind.indices();
+    let mut out = Vec::new();
+    for link in dimension_links(sketch, c) {
+        let edges: Vec<ReferenceResult> = curves.iter().filter_map(|curve| outline_edge(sketch, link, *curve)).collect();
+        if edges.is_empty() {
+            out.extend(link_reference(link).map(|reference| (reference, link)));
+        } else {
+            out.extend(edges.into_iter().map(|reference| (reference, link)));
+        }
+    }
+    out
+}
+
+/// The edge curve `curve` of `sketch` was projected from, when `link` projects a whole face and the
+/// curve is one of its outline.
+fn outline_edge(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, curve: usize) -> Option<ReferenceResult> {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+    let LinkSource::Face { body, .. } = &link.source else { return None };
+    if link.kind != LinkKind::Project {
+        return None;
+    }
+    let at = sketch.link_curves(&link.id).iter().position(|c| *c == curve)?;
+    let name = link.curve_edges.get(at).filter(|name| !name.is_empty())?;
+    Some(ReferenceResult { kind: "edge".into(), body: body.clone(), name: name.clone(), path: link_path(link).to_vec() })
+}
+
+/// The occurrences the part `link` was picked on is placed through: empty for a link that reads its
+/// source where the plane's component has it.
+pub(super) fn link_path(link: &solidcraft_sketch::Link) -> &[u64] {
+    link.placement.as_ref().map_or(&[][..], |placement| placement.source.as_slice())
+}
+
+/// The face, edge or corner `link` projects, by persistent name, when it names one.
+fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
     use solidcraft_sketch::LinkSource;
-    let (kind, body) = match &link.source {
-        LinkSource::Edge { body, .. } => ("edge", body),
-        LinkSource::Face { body, .. } => ("face", body),
+    let (kind, body, name) = match &link.source {
+        LinkSource::Edge { body, .. } => ("edge", body, link.edge_name.as_ref().or(link.curve_edges.first())),
+        LinkSource::Face { body, .. } => ("face", body, link.face_name.as_ref()),
+        LinkSource::Vertex { body, .. } => ("vertex", body, link.vertex_name.as_ref()),
         _ => return None,
     };
-    let name = match kind {
-        "edge" => link.edge_name.clone().or_else(|| link.curve_edges.first().cloned()),
-        _ => link.face_name.clone(),
-    }?;
-    Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: Vec::new() }).filter(|r| !r.name.is_empty())
+    let name = name.filter(|name| !name.is_empty())?.clone();
+    Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: link_path(link).to_vec() })
 }
 
 /// A plane dimension's text: its measured number (in the design's length unit, `scale` per mm, as the

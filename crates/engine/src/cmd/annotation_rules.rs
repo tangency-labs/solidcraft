@@ -13,14 +13,15 @@
 use std::fmt::Write as _;
 
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg};
+use solidcraft_doc::Mat;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
-use solidcraft_doc::drawing::dimension::{ModelEdge, Reference, ReferencePart, ReferenceShape};
+use solidcraft_doc::drawing::dimension::{EdgePick, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
 use solidcraft_kernel::api::record::{Plane, Vec3};
-use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, LinkSource, Sketch};
+use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, Link, LinkSource, Sketch};
 
-use super::annotation::{PlaneNow, plane_now};
+use super::annotation::{PlaneNow, link_path, plane_now};
 use super::annotation_check::{linked_ends, not_a_size, other_component};
 use crate::Session;
 use crate::schema::annotation::{CheckKind, ShapeWord};
@@ -437,78 +438,121 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
     let sketch = &now.sketch;
     let kind = &sketch.constraints.iter().find(|c| c.id == constraint)?.kind;
     let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).ok()?;
-    // A plane on a view or a construction plane is in its component's frame, and a face's is kept as
-    // found in the design's.
-    let placed = |direction: Vec3| match plane.on {
-        PlaneSource::Plane { .. } => solidcraft_doc::apply_vector(&s.doc.component_transform(plane.component), direction),
-        PlaneSource::Face { .. } => direction,
-    };
     match *kind {
         ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => {
             let curve = sketch.curves.get(c)?;
             // A model circle projects as a circle only where the plane is square to its axis.
             let round = matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. })
                 && matches!(curve.link.as_deref().and_then(|id| source(sketch, id)), Some(LinkSource::Edge { .. }));
-            Some(Shape::Diameter(round.then(|| placed(frame.normal()))))
+            Some(Shape::Diameter(round.then(|| placed(s, plane, frame.normal()))))
         }
         ConstraintKind::LinearDiameter { .. } => Some(Shape::Diameter(None)),
         _ => {
-            let (along, faces) = width(s, sketch, kind, &frame)?;
-            faces.iter().all(|(_, at)| !at.is_empty()).then(|| Shape::Width(placed(along)))
+            let (along, ends) = width(s, plane, sketch, kind, &frame)?;
+            ends.iter().all(|(_, faces)| !faces.is_empty()).then_some(Shape::Width(along))
         }
     }
 }
 
-/// The way the distance `kind` runs, square to `frame`'s normal, and at each of its two ends the
-/// body and its flat faces square to that way.
-fn width<'a>(s: &Session, sketch: &'a Sketch, kind: &ConstraintKind, frame: &Plane) -> Option<(Vec3, [(&'a str, Vec<usize>); 2])> {
-    let [a, b] = linked_ends(sketch, kind)?;
-    let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
-    let along = frame.dir_to_world(dir);
-    let ends = if a == b { edge_ends(s, sketch, a)? } else { [end(source(sketch, a)?)?, end(source(sketch, b)?)?] };
-    Some((along, ends.map(|(body, at)| (body, flat_faces_at(s, body, at, along)))))
+/// `direction`, of `plane`'s frame, in the design's. A plane on a view or a construction plane is in
+/// its component's frame, and a face's is kept as found in the design's.
+fn placed(s: &Session, plane: &AnnotationPlane, direction: Vec3) -> Vec3 {
+    match plane.on {
+        PlaneSource::Plane { .. } => solidcraft_doc::apply_vector(&s.doc.component_transform(plane.component), direction),
+        PlaneSource::Face { .. } => direction,
+    }
 }
 
-/// The faces, each by its body and index, that plane dimension `constraint` measures between: none
-/// unless it is the distance between two flat faces.
-pub(super) fn faces_between(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Vec<(String, usize)> {
+/// One end of a distance: a point of a body in the body's own place, where the kernel reads it, and
+/// the way there from the design's frame.
+struct End<'a> {
+    link: &'a Link,
+    body: &'a str,
+    own: Mat,
+    at: Vec3,
+}
+
+/// The way the distance `kind` runs, in the design's frame, and each of its two ends with the flat
+/// faces square to that way there.
+fn width<'a>(
+    s: &Session,
+    plane: &AnnotationPlane,
+    sketch: &'a Sketch,
+    kind: &ConstraintKind,
+    frame: &Plane,
+) -> Option<(Vec3, [(End<'a>, Vec<usize>); 2])> {
+    let [a, b] = linked_ends(sketch, kind)?;
+    let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
+    let along = placed(s, plane, frame.dir_to_world(dir));
+    let ends = if a == b { edge_ends(s, sketch, a)? } else { [end(s, plane, sketch, a)?, end(s, plane, sketch, b)?] };
+    Some((
+        along,
+        ends.map(|end| {
+            let faces = flat_faces_at(s, &end, along);
+            (end, faces)
+        }),
+    ))
+}
+
+/// The faces that plane dimension `constraint` measures between: none unless it is the distance
+/// between two flat faces.
+pub(super) fn faces_between(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Vec<ModelFace> {
     if !matches!(size(s, plane, now, constraint), Some(Shape::Width(_))) {
         return Vec::new();
     }
     let kind = now.sketch.constraints.iter().find(|c| c.id == constraint).map(|c| &c.kind);
     let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).ok();
-    let ends = kind.zip(frame).and_then(|(kind, frame)| width(s, &now.sketch, kind, &frame));
-    ends.into_iter().flat_map(|(_, ends)| ends).flat_map(|(body, faces)| faces.into_iter().map(|f| (body.to_owned(), f))).collect()
+    let ends = kind.zip(frame).and_then(|(kind, frame)| width(s, plane, &now.sketch, kind, &frame));
+    let mut out = Vec::new();
+    for (end, faces) in ends.into_iter().flat_map(|(_, ends)| ends) {
+        let face = |index| s.doc.face_reference(&s.model, &EdgePick::Index { body: end.body.to_owned(), index }, link_path(end.link)).ok();
+        out.extend(faces.into_iter().filter_map(face));
+    }
+    out
 }
 
 fn source<'a>(sketch: &'a Sketch, link: &str) -> Option<&'a LinkSource> {
     sketch.links.iter().find(|l| l.id == link).map(|l| &l.source)
 }
 
-/// The body and the point of it a dimension's end is linked to.
-fn end(source: &LinkSource) -> Option<(&str, Vec3)> {
-    match source {
-        LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at } => Some((body, *at)),
-        _ => None,
-    }
+/// The way from the design's frame into the own place of `body`, on the placement `link` reads.
+fn own_place(s: &Session, link: &Link, body: &str) -> Option<Mat> {
+    let state = s.model.state();
+    solidcraft_doc::mat_inverse(&s.doc.body_frame_at(state.body(body)?, link_path(link)).ok()?)
 }
 
-/// The body and the two ends of the straight edge that `link`, a dimension of its length, projects.
-/// The edge is the one the link names: the point it was picked at may be a corner by now, or lie
-/// elsewhere on a part that was moved.
-fn edge_ends<'a>(s: &Session, sketch: &'a Sketch, link: &str) -> Option<[(&'a str, Vec3); 2]> {
+/// The point of a body that `link`, one end of a distance on `plane`, projects.
+fn end<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch, link: &str) -> Option<End<'a>> {
+    let link = sketch.links.iter().find(|l| l.id == link)?;
+    let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &link.source else { return None };
+    let own = own_place(s, link, body)?;
+    // A pick on one of several placements keeps its point in the body's own place, any other in the
+    // frame of the plane's component.
+    let at = match link.placement {
+        Some(_) => *at,
+        None => solidcraft_doc::apply_point(&own, solidcraft_doc::apply_point(&s.doc.component_transform(plane.component), *at)),
+    };
+    Some(End { link, body, own, at })
+}
+
+/// The two ends of the straight edge that `link`, a dimension of its length, projects. The edge is
+/// the one the link names: the point it was picked at may be a corner by now, or lie elsewhere on a
+/// part that was moved.
+fn edge_ends<'a>(s: &Session, sketch: &'a Sketch, link: &str) -> Option<[End<'a>; 2]> {
     let link = sketch.links.iter().find(|l| l.id == link)?;
     let (LinkSource::Edge { body, .. }, Some(name)) = (&link.source, &link.edge_name) else { return None };
+    let own = own_place(s, link, body)?;
     let origin_feature = s.model.state().body(body)?.feature;
-    let edge = ModelEdge { body: body.clone(), origin_feature, name: name.clone(), path: Vec::new() };
-    Some(s.doc.straight_edge_ends(&s.model, &edge)?.map(|p| (body.as_str(), p)))
+    let edge = ModelEdge { body: body.clone(), origin_feature, name: name.clone(), path: link_path(link).to_vec() };
+    Some(s.doc.straight_edge_ends(&s.model, &edge)?.map(|at| End { link, body, own, at }))
 }
 
-/// The flat faces of `body` square to `along` that pass through `at`.
-fn flat_faces_at(s: &Session, body: &str, at: Vec3, along: Vec3) -> Vec<usize> {
+/// The flat faces at `end` that are square to `along`, a direction of the design's frame.
+fn flat_faces_at(s: &Session, end: &End<'_>, along: Vec3) -> Vec<usize> {
     let state = s.model.state();
-    let Some(b) = state.body(body) else { return Vec::new() };
+    let Some(b) = state.body(end.body) else { return Vec::new() };
+    let way = solidcraft_doc::apply_vector(&end.own, along);
     let reach = (b.body.size() * 1e-9).max(1e-6);
-    let square = |f: &usize| b.body.planar_face(*f).is_some_and(|plane| directions_parallel(plane.normal().into(), along.into(), PARALLEL_ANGLE));
-    solidcraft_kernel::query::Query::of(&b.body).faces_at(at, reach).into_iter().map(|(_, face)| face).filter(square).collect()
+    let square = |f: &usize| b.body.planar_face(*f).is_some_and(|plane| directions_parallel(plane.normal().into(), way.into(), PARALLEL_ANGLE));
+    solidcraft_kernel::query::Query::of(&b.body).faces_at(end.at, reach).into_iter().map(|(_, face)| face).filter(square).collect()
 }
