@@ -199,6 +199,190 @@ mod tests {
         let schema = serde_json::to_value(output_schema_for::<WeldDeleted>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
     }
+    /// W42 (#24180): the design's weld standard is set, read, kept when set again (no undo step),
+    /// rewrites every existing weld when set or changed, taken by a new weld that names none and
+    /// refused for one that names another, cleared only in a design with no welds, saved only when
+    /// set, and an unknown standard is refused, or dropped when read from a file.
+    #[test]
+    fn weld_standard_is_the_design_s_and_new_welds_take_it() {
+        let mut s = Session::default();
+        let saved = |s: &Session| serde_json::from_str::<serde_json::Value>(&s.doc.to_json()).unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldDesignStandard>()).unwrap();
+        assert_keys(input_schema_for::<WeldDesignStandardParams>(), &["clear", "standard"]);
+        let r = s.execute("weld.standard", &json!({})).unwrap();
+        assert_eq!(r["standard"], json!(null), "{r}");
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"5 mm"}}));
+        s.execute("weld.create", &p).unwrap();
+        assert_eq!(s.doc.welds[0].settings.symbol_standard, "iso2553_2019_a", "no design standard: as before");
+        let r = s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        assert_eq!(r["standard"], "aws_a2_4_2020", "{r}");
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        assert_eq!(saved(&s)["weld_standard"], "aws_a2_4_2020");
+        let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!(back.weld_standard.as_deref(), Some("aws_a2_4_2020"), "read back");
+        let p = crate::tests::tee_weld(&mut s, 1, json!({"size":{"z":"4 mm"}}));
+        s.execute("weld.create", &p).unwrap();
+        // one standard per design (AlexanderMech's review): a weld naming another is refused
+        let mixed = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"z":"4 mm"},"symbol_standard":"iso2553_2019_b"}));
+        assert!(mixed.as_ref().is_err_and(|e| e.to_string().contains("every weld follows it")), "{mixed:?}");
+        let standards: Vec<&str> = s.doc.welds.iter().map(|w| w.settings.symbol_standard.as_str()).collect();
+        assert_eq!(standards, ["aws_a2_4_2020", "aws_a2_4_2020"], "setting aws rewrote the first weld's; the new one took it");
+        let undo = s.undo.len();
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        s.execute("weld.standard", &json!({})).unwrap();
+        assert_eq!(s.undo.len(), undo, "setting the standard it has, or reading it, adds no undo step");
+        for wrong in [json!({"standard":"jis_z_3021"}), json!({"standard":"aws_a2_4_2020","clear":true}), json!({"name":"iso2553_2019_a"})] {
+            assert!(s.execute("weld.standard", &wrong).is_err(), "{wrong}");
+        }
+        // cleared with welds in it, the standards would mix: refused
+        let cleared = s.execute("weld.standard", &json!({"clear":true}));
+        assert!(cleared.as_ref().is_err_and(|e| e.to_string().contains("no welds")), "{cleared:?}");
+        assert_eq!(s.doc.weld_standard.as_deref(), Some("aws_a2_4_2020"));
+        let mut v = saved(&s);
+        let mut empty = Session::default();
+        empty.execute("weld.standard", &json!({"standard":"iso2553_2019_b"})).unwrap();
+        let r = empty.execute("weld.standard", &json!({"clear":true})).unwrap();
+        assert_eq!(r["standard"], json!(null), "{r}");
+        assert!(saved(&empty).get("weld_standard").is_none(), "not saved while unset");
+        empty.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(empty.doc.weld_standard.as_deref(), Some("iso2553_2019_b"), "undone");
+        v["weld_standard"] = json!("gost_2_312");
+        assert_eq!(solidcraft_doc::format::read(&v.to_string()).unwrap().weld_standard, None, "an unknown standard is dropped");
+    }
+    /// The standard is one per design: setting or changing it rewrites every existing weld's
+    /// symbol_standard, in one undo step (ISO 2553:2019 4.7.2.1, Table 5: system A and B mark the
+    /// side differently, so a drawing that mixes them misreads). Under AWS a fillet sized by its
+    /// throat takes its equal leg and a symbol built from its settings follows; the tolerance family moves with the standard (Family::of_weld), which this pins too.
+    #[test]
+    fn weld_standard_rewrites_existing_welds_symbol_and_tolerance_family() {
+        use solidcraft_doc::weld_tolerance::{Deviation, Joint, Level, Sizes};
+        let mut s = Session::default();
+        use solidcraft_feature_weld::symbol_drawing::{Convention, Style};
+        // a deep penetration throat has no AWS callout: the switch is refused, naming the weld,
+        // and nothing changes (AlexanderMech on #29347: every weld updates or none does)
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":"5 mm","s":"7 mm"}}));
+        s.execute("weld.create", &p).unwrap();
+        let undo = s.undo.len();
+        let deep = s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"}));
+        assert!(deep.as_ref().is_err_and(|e| e.to_string().contains("W1 has no symbol under aws_a2_4_2020")), "{deep:?}");
+        assert_eq!((s.undo.len(), s.doc.weld_standard.clone()), (undo, None), "every weld updates or none does");
+        assert_eq!(s.doc.welds[0].settings.symbol_standard, "iso2553_2019_a");
+        s.execute("edit.undo", &json!({})).unwrap();
+        let p = crate::tests::tee_weld(&mut s, 1, json!({"size":{"a":"5 mm"}}));
+        s.execute("weld.create", &p).unwrap();
+        let p = crate::tests::tee_weld(&mut s, 2, json!({"size":{"z":"6 mm"}}));
+        s.execute("weld.create", &p).unwrap();
+        let symbol_before: Vec<_> = s.doc.welds.iter().map(|w| w.symbol.clone()).collect();
+        let sizes = Sizes { a: Some(5.0), ..Sizes::default() };
+        let band_before = s.doc.welds[0].settings.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::default()).unwrap();
+        assert!(band_before.source.contains("ISO 5817"), "{}", band_before.source);
+        let undo = s.undo.len();
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        assert_eq!(s.undo.len(), undo + 1, "one undo step for the whole design");
+        for weld in &s.doc.welds {
+            assert_eq!(weld.settings.symbol_standard, "aws_a2_4_2020", "every weld's standard was rewritten");
+        }
+        let symbol_after: Vec<_> = s.doc.welds.iter().map(|w| w.symbol.clone()).collect();
+        assert_ne!(symbol_after[0], symbol_before[0], "the a5 fillet's symbol, built from its settings, follows its leg");
+        assert_eq!(symbol_after[0], s.doc.welds[0].settings.symbol().ok());
+        assert_eq!(symbol_after[1], symbol_before[1], "the z6 fillet's symbol is untouched");
+        let band_after = s.doc.welds[0].settings.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::default()).unwrap();
+        assert!(band_after.source.contains("AWS"), "{}", band_after.source);
+        assert_ne!(band_before.source, band_after.source, "the tolerance family moved with the standard");
+        // the a5 fillet takes the equal leg of its throat at 90° (z = a·√2), in the same step, and
+        // its symbol calls out 7.1 under AWS; the z6 fillet keeps its leg
+        let legs: Vec<_> =
+            s.doc.welds.iter().map(|w| (w.settings.size_by_leg, w.settings.size.get("z").copied(), w.settings.size.get("a").copied())).collect();
+        assert!(legs[0].0 && legs[0].1.is_some_and(|z| (z - 5.0 * std::f64::consts::SQRT_2).abs() < 1e-9) && legs[0].2.is_none(), "{legs:?}");
+        assert_eq!((legs[1].1, legs[1].2), (Some(6.0), None), "the z6 fillet keeps its leg");
+        let round = |v: f64| Ok((format!("{v:.1}"), (v * 10.0).round() / 10.0));
+        let drawn =
+            s.doc.welds[0].symbol.clone().unwrap().draw(Convention::AwsA2_4_2020, Style::default(), round, |t, h| t.len() as f64 * h * 0.6).unwrap();
+        assert!(drawn.text.iter().any(|t| t.text == "7.1"), "{:?}", drawn.text.iter().map(|t| &t.text).collect::<Vec<_>>());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.weld_standard.is_none(), "one undo step back");
+        let standards: Vec<&str> = s.doc.welds.iter().map(|w| w.settings.symbol_standard.as_str()).collect();
+        assert_eq!(standards, ["iso2553_2019_a", "iso2553_2019_a"], "the undo step restores every weld");
+        assert_eq!((s.doc.welds[0].settings.size_by_leg, s.doc.welds[0].settings.size.get("a").copied()), (false, Some(5.0)), "and its throat");
+        assert_eq!(s.doc.welds.iter().map(|w| w.symbol.clone()).collect::<Vec<_>>(), symbol_before, "and its symbol");
+    }
+    /// AlexanderMech and the review on #29347: under AWS a throat becomes the leg that keeps it at the
+    /// weld's own joint angle and with its own face, on a switch and for a new weld; joints at
+    /// different angles, which no one leg serves, refuse the switch by the weld's name.
+    #[test]
+    fn an_aws_design_sizes_fillets_by_the_leg_that_keeps_their_throat() {
+        use solidcraft_doc::weld_tolerance::ACCURACY;
+        // a base 8 high and a web 30 high on it, its top `lean` over to -x: its +x side is 120 degrees to
+        // the base's top where that is 30 / tan 60
+        let web_on_base = |s: &mut Session, lean: f64, extra: serde_json::Value| {
+            s.execute("solid.box", &json!({"length":120,"width":40,"height":8,"corner":[-60,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+            s.execute("sketch.create", &json!({"plane":"XZ"})).unwrap();
+            // (the XZ plane's second axis points down)
+            let points = json!([[4.0, -8.0], [4.0 - lean, -38.0], [-8.0 - lean, -38.0], [-8.0, -8.0], [4.0, -8.0]]);
+            s.execute("sketch.line", &json!({"points":points})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"distance":40,"symmetric":true,"operation":"new","body_name":"Web"})).unwrap();
+            let state = s.model.state();
+            let hit = |name: &str, from: [f64; 3], dir: [f64; 3]| {
+                let hits = state.body(name).unwrap().body.face_hits_by_ray(from, dir).unwrap();
+                hits.into_iter().min_by(|a, b| a.distance.total_cmp(&b.distance)).unwrap()
+            };
+            let (side, top) = (hit("Web", [40.0, 0.0, 20.0], [-1.0, 0.0, 0.0]), hit("Base", [20.0, 0.0, 50.0], [0.0, 0.0, -1.0]));
+            let mut weld = json!({"weld_type":"fillet","face":"flat","size":{"a":5},"picks":{"line":[
+                {"face":side.point,"body":"Web","index":side.face},
+                {"face":top.point,"body":"Base","index":top.face}
+            ]}});
+            weld.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            weld
+        };
+        let volume = |s: &Session| s.weld_beads().iter().map(|b| b.body.volume_at(1e-9).unwrap()).sum::<f64>();
+        let leg = |s: &Session| {
+            let w = &s.doc.welds[0].settings;
+            assert!(w.size_by_leg && !w.size.contains_key("a"), "{:?}", w.size);
+            w.size["z"]
+        };
+        let over = 30.0 / 3f64.sqrt();
+        let aws = json!({"standard":"aws_a2_4_2020"});
+        // 120 degrees: a 5 throat takes a 10 leg, and the bead stays as it was
+        let mut s = Session::default();
+        let weld = web_on_base(&mut s, over, json!({}));
+        s.execute("weld.create", &weld).unwrap();
+        let before = volume(&s);
+        s.execute("weld.standard", &aws).unwrap();
+        assert!((leg(&s) - 10.0).abs() < 1e-6, "{}", leg(&s));
+        assert!((volume(&s) - before).abs() < before * 1e-6, "{} against {before}", volume(&s));
+        // the web leans the other way on its other side (60 degrees): no one leg keeps both throats
+        let mut s = Session::default();
+        let weld = web_on_base(&mut s, over, json!({"both_sides":true}));
+        s.execute("weld.create", &weld).unwrap();
+        let doc = s.doc.clone();
+        let refused = s.execute("weld.standard", &aws);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("W1") && e.to_string().contains("no one leg")), "{refused:?}");
+        assert_eq!(s.doc, doc, "every weld updates or none does");
+        // a concave face 1 deep: the throat counts the dip and stays 5
+        let mut s = Session::default();
+        let weld = web_on_base(&mut s, 0.0, json!({"face":"concave","size":{"a":5,"h":1}}));
+        s.execute("weld.create", &weld).unwrap();
+        let before = volume(&s);
+        s.execute("weld.standard", &aws).unwrap();
+        assert!(leg(&s) > 5.0 * std::f64::consts::SQRT_2 + 1.0, "the leg takes the dip: {}", leg(&s));
+        let built = solidcraft_kernel::bead::legs_and_throat(solidcraft_kernel::bead::Size::Legs([leg(&s); 2]), std::f64::consts::FRAC_PI_2, -1.0);
+        assert!(built.is_some_and(|(_, throat)| (throat - 5.0).abs() < ACCURACY), "{built:?}");
+        assert!((volume(&s) - before).abs() < before * 1e-6, "{} against {before}", volume(&s));
+        // a new weld with no size in an AWS design: its default throat is saved as its leg, so its
+        // symbol draws
+        let mut s = Session::default();
+        s.execute("weld.standard", &aws).unwrap();
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({}));
+        s.execute("weld.create", &weld).unwrap();
+        assert!((leg(&s) - 3.0 * std::f64::consts::SQRT_2).abs() < 1e-6, "{}", leg(&s));
+        let symbol = s.doc.welds[0].symbol.clone().unwrap();
+        use solidcraft_feature_weld::symbol_drawing::{Convention, Style};
+        let round = |v: f64| Ok((format!("{v:.1}"), (v * 10.0).round() / 10.0));
+        let drawn = symbol.draw(Convention::AwsA2_4_2020, Style::default(), round, |t, h| t.len() as f64 * h * 0.6).unwrap();
+        assert!(drawn.text.iter().any(|t| t.text == "4.2"), "{:?}", drawn.text.iter().map(|t| &t.text).collect::<Vec<_>>());
+    }
     /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
     /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or
     /// repeated weld is refused.
@@ -497,6 +681,81 @@ mod tests {
         assert!(notices.iter().any(|n| n.as_str().is_some_and(|t| t.contains("0.50 mm") && t.contains("off the sheet before it"))), "{reply}");
         assert_eq!(s.execute("weld.status", &json!({"id":id})).unwrap()["welds"][0]["notices"].as_array().map(Vec::len), Some(notices.len()));
     }
+    /// #24180 W60: a fillet with legs of 4 along a web 400 long (its bead x from 4 to 8, z from 8
+    /// to 12) runs into a rib standing on the base at x from 6 to 10, y from -2 to 2: they share
+    /// 4 × 2 = 8 mm³ around x 7, y 0, z 9, under the share of the bead that is cut out of it, and
+    /// the note names the rib. The rib moved clear, or only touching the bead's toe, nothing is
+    /// told; moved back, the note is back; suppressed, it is gone.
+    #[test]
+    fn weld_status_names_a_part_the_bead_runs_into() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":60,"width":400,"height":8,"corner":[-30,-200,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":400,"height":32,"corner":[-4,-200,8],"operation":"new","body_name":"Web"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[6,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
+        let rib = s.doc.features.last().unwrap().id;
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([20.0, 15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldStatuses>()).unwrap();
+        let notes = |s: &mut Session| {
+            let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
+            assert!(conforms(&schema, &schema, &reply), "{reply}");
+            assert_eq!(reply["welds"][0]["status"], "built", "{reply}");
+            reply["welds"][0].get("notes").and_then(serde_json::Value::as_array).cloned().unwrap_or_default()
+        };
+        let clashes = |s: &mut Session| {
+            let notes = notes(s);
+            let [note] = notes.as_slice() else { panic!("{notes:?}") };
+            assert_eq!((&note["code"], &note["words"]["part"]), (&json!("clash"), &json!("Rib")), "{note}");
+            let near = |key: &str, want: f64| note["values"][key].as_f64().is_some_and(|v| (v - want).abs() < 1e-3);
+            assert!(near("volume", 8.0) && near("x", 7.0) && near("y", 0.0) && near("z", 9.0), "{note}");
+        };
+        clashes(&mut s);
+        // clear of the bead, then with its foot's edge on the bead's toe
+        for corner in [[20, -2, 8], [8, -2, 8]] {
+            s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":corner}})).unwrap();
+            assert!(notes(&mut s).is_empty(), "the rib at {corner:?}");
+        }
+        s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":[6,-2,8]}})).unwrap();
+        clashes(&mut s);
+        s.execute("timeline.suppress", &json!({"feature":rib,"suppressed":true})).unwrap();
+        assert!(notes(&mut s).is_empty(), "the rib suppressed");
+    }
+    /// #24180 W60: a weldment moved as one onto a standing part is built again there, so its bead's
+    /// clash is told: carried along, it would keep what was told where it stood.
+    #[test]
+    fn a_weldment_moved_onto_a_part_tells_the_clash_there() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":60,"width":400,"height":8,"corner":[-30,-200,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":400,"height":32,"corner":[-4,-200,8],"operation":"new","body_name":"Web"})).unwrap();
+        // where the bead of the parts moved 100 along x runs, and far from it before
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[106,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([20.0, 15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        s.tie_welds_to_model();
+        assert!(!s.weld_notices(id).unwrap().iter().any(|n| matches!(n, solidcraft_doc::weld_build::WeldNotice::Clash { .. })));
+        s.execute("solid.move", &json!({"bodies":["Base","Web"],"translate":[100,0,0]})).unwrap();
+        s.tie_welds_to_model();
+        let told = s.weld_notices(id).unwrap();
+        let at = told.iter().find_map(|n| match n {
+            solidcraft_doc::weld_build::WeldNotice::Clash { part, at, .. } if part == "Rib" => Some(*at),
+            _ => None,
+        });
+        assert!(at.is_some_and(|[x, y, z]| (x - 107.0).abs() < 1e-3 && y.abs() < 1e-3 && (z - 9.0).abs() < 1e-3), "{told:?}");
+    }
     /// #24180 W19: a built weld's notices the panel words come back as notes, a code and its
     /// numbers: a slot through the base under the web's foot (y from -5 to 5) splits the fillet
     /// into two stretches, 30 in all. The panel reads the same notice from the beads the
@@ -549,6 +808,94 @@ mod tests {
         assert!(conforms(&schema, &schema, &reply), "{reply}");
         let notes = reply["notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
         assert!(notes.iter().filter_map(serde_json::Value::as_str).any(|n| n.contains("longer than the thinner part")), "{reply}");
+    }
+    /// #24180 W59: a fillet with legs of 4 on Web's right side (x = 4) and the base, copied
+    /// mirrored about x = 20 onto Web 2 (x from 36 to 44) and moved 50 along x onto Web 3 (x from
+    /// 46 to 54): each copy is the next number, finds its faces on its own web and the base, builds
+    /// a bead of the same volume (8 × 40 = 320) and undoes in one step. A copy onto a part its
+    /// point misses, in place on its own parts, or with both an offset and a mirror is refused,
+    /// and nothing is saved.
+    #[test]
+    fn weld_copy_mirrors_or_moves_a_weld_onto_other_parts() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":100,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        for (name, x) in [("Web", -4), ("Web 2", 36), ("Web 3", 46)] {
+            s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[x,-20,8],"operation":"new","body_name":name})).unwrap();
+        }
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 5.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([6.0, 5.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldCopied>()).unwrap();
+        let mirrored = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 2"},"mirror":{"point":[20,0,0],"normal":[1,0,0]}})).unwrap();
+        assert!(conforms(&schema, &schema, &mirrored), "{mirrored}");
+        assert_eq!(mirrored["number"], "W2", "{mirrored}");
+        let moved = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 3"},"offset":[50,0,0]})).unwrap();
+        assert_eq!(moved["number"], "W3", "{moved}");
+        let reply = s.execute("weld.status", &json!({})).unwrap();
+        let built: Vec<&str> = reply["welds"].as_array().unwrap().iter().filter_map(|w| w["status"].as_str()).collect();
+        assert_eq!(built, ["built", "built", "built"], "{reply}");
+        // beads are for display only (#29046): read from the drawn beads, not the model
+        let beads = s.weld_beads();
+        for bead in ["W1 fillet 1", "W2 fillet 1", "W3 fillet 1"] {
+            let volume = beads.iter().find(|b| b.name == bead).unwrap_or_else(|| panic!("{bead}")).body.volume_at(1e-9).unwrap();
+            assert!((volume - 320.0).abs() < 1e-6, "{bead}: {volume}");
+        }
+        let copied = |n: usize| s.doc.welds[n].settings.picks["line"].iter().map(|p| p.body.clone().unwrap_or_default()).collect::<Vec<_>>();
+        assert_eq!(copied(1), ["Web 2", "Base"]);
+        assert_eq!(copied(2), ["Web 3", "Base"]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds.len(), 2, "one undo step");
+
+        let before = s.doc.clone();
+        let missed = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 2"},"offset":[0,0,100]}));
+        assert!(missed.as_ref().is_err_and(|e| e.to_string().contains("lands on no face")), "{missed:?}");
+        let twice = s.execute("weld.copy", &json!({"id":id}));
+        assert!(twice.as_ref().is_err_and(|e| e.to_string().contains("twice")), "{twice:?}");
+        let both = s.execute("weld.copy", &json!({"id":id,"offset":[1,0,0],"mirror":{"point":[0,0,0],"normal":[1,0,0]}}));
+        assert!(both.is_err(), "{both:?}");
+        // a zero offset, or a part map naming the same parts, leaves every pick where it is
+        for in_place in [json!({"id":id,"offset":[0,0,0]}), json!({"id":id,"parts":{"Web":"Web"}})] {
+            let got = s.execute("weld.copy", &in_place);
+            assert!(got.as_ref().is_err_and(|e| e.to_string().contains("twice")), "{in_place}: {got:?}");
+        }
+        let flat = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 2"},"mirror":{"point":[20,0,0],"normal":[0,0,0]}}));
+        assert!(flat.as_ref().is_err_and(|e| e.to_string().contains("no length")), "{flat:?}");
+        assert_eq!(s.doc, before, "nothing saved");
+        // a part hung 6 mm over the base: the picks land on both, but no bead of 4 bridges the gap, so
+        // the copy is refused, as weld.create refuses a weld that does not build, and nothing is saved
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":26,"corner":[56,-20,14],"operation":"new","body_name":"Hung"})).unwrap();
+        let before = s.doc.clone();
+        let hung = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Hung"},"offset":[60,0,0]}));
+        assert!(hung.as_ref().is_err_and(|e| !e.to_string().contains("lands on no")), "the builder refuses it: {hung:?}");
+        assert_eq!(s.doc, before, "nothing saved");
+
+        // review on #32707: the copy starts from where the weld is now. Web made 10 long, its side
+        // face moves from x = 4 to x = 6; mirrored about x = 26 it lands on Web 3's face at x = 46 (W2
+        // welds Web 2's at x = 36)
+        // picks made in the panel carry their names; these, made without, are named on the parts as
+        // they are (a pick with no name is found again only where it was picked, #27177)
+        let named = {
+            let state = s.world_state().unwrap();
+            let parts: Vec<_> = state.bodies.iter().collect();
+            solidcraft_doc::weld_follow::follow_picks(&s.doc.welds[0].settings, &parts).unwrap()
+        };
+        s.doc_mut().welds[0].settings = named;
+        let web_box = s.doc.features[1].id;
+        s.execute("timeline.edit", &json!({"feature": web_box.to_string(), "set": {"length": 10}})).unwrap();
+        let after = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 3"},"mirror":{"point":[26,0,0],"normal":[1,0,0]}})).unwrap();
+        let reply = s.execute("weld.status", &json!({})).unwrap();
+        let built: Vec<&str> = reply["welds"].as_array().unwrap().iter().filter_map(|w| w["status"].as_str()).collect();
+        assert_eq!(built, ["built", "built", "built"], "{reply}");
+        let copy = s.doc.welds.iter().find(|w| Some(w.id) == after["id"].as_u64()).unwrap();
+        let on_web = copy.settings.picks["line"].iter().find(|p| p.body.as_deref() == Some("Web 3")).unwrap();
+        assert!(on_web.face.is_some_and(|q| (q[0] - 46.0).abs() < 1e-6), "{on_web:?}");
+        assert!(s.doc.welds[0].settings.picks["line"][0].face.is_some_and(|q| (q[0] - 4.0).abs() < 1e-6), "the source weld is not written");
     }
     /// #24180 W19 item 2: a hole through the base under the fillet's leg (x from 5 to 9, y from 5
     /// to 13), not crossing the joint: the weld is built over it and its note names the part.
@@ -978,7 +1325,7 @@ mod tests {
         }
     }
 }
-use super::types::{LengthExpr, NumberExpr, Point3};
+use super::types::{Direction3, LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1011,7 +1358,10 @@ pub struct WeldCreateParams {
     /// backing strip, with a backing root). Default: empty.
     #[serde(default)]
     pub picks: Option<BTreeMap<String, Vec<WeldPickParams>>>,
-    /// Type-specific positive sizes: a,z,z1,z2,h,h2,s,d,w,t,l,e (length expressions), n (unitless positive integer).
+    /// Type-specific positive sizes: a,z,z1,z2,h,h2,s,d,w,t,l,e,o (length expressions), n (unitless positive integer).
+    /// A spot weld with the inset `o`, an edge of its top sheet in `line` and a click on the face
+    /// beside it in `point` lays a row of spots along the edge, `o` in from it: one every `e`, or
+    /// `n` (at most 10000) spread evenly (#24180 W48); without `o` it lays its clicked spots.
     /// h2: a fillet's second half's face height, with different_halves. A butt weld's t only with
     /// path (a floating groove's plate thickness).
     #[serde(default)]
@@ -1451,6 +1801,63 @@ pub struct WeldDeleted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Set, clear or read the design's weld symbol standard (#24180 W42).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldDesignStandardParams {
+    /// iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020: the standard to set.
+    #[serde(default)]
+    pub standard: Option<String>,
+    /// True: remove the design's standard. Without standard or clear it is only read.
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+/// The design's weld symbol standard after the command.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldDesignStandard {
+    /// The standard, or null when the design has none.
+    pub standard: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Copy a weld moved by an offset or mirrored about a plane, onto the same or other parts
+/// (#24180 W59): each of its picks found again where its point lands.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldCopyParams {
+    /// The weld to copy.
+    pub id: u64,
+    /// Part names to put in place of the weld's own, `{"Web": "Web 2"}`; a part not named stays.
+    #[serde(default)]
+    pub parts: BTreeMap<String, String>,
+    /// [x, y, z] mm: the copy moved by this.
+    #[serde(default)]
+    pub offset: Option<Point3>,
+    /// The copy mirrored about this plane.
+    #[serde(default)]
+    pub mirror: Option<WeldMirrorPlane>,
+}
+/// A plane to mirror a weld about: through `point`, square to `normal`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldMirrorPlane {
+    pub point: Point3,
+    pub normal: Direction3,
+}
+/// The copy made.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldCopied {
+    pub id: u64,
+    pub number: String,
+    /// What the builder tells of the copy's bead, as weld.create's `notes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// Set, clear or read the design's weld sequence (#24180 W55).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1770,7 +2177,10 @@ pub struct WeldStatusEntry {
     /// stops_past_fillet_angle: round a tube on a tube joint `joint`'s bead stops where the faces
     /// open past `degrees`, per `source`, and a groove weld is needed beyond;
     /// stops_where_leg_leaves_face: round a tube on a tube joint `joint`'s bead stops where a leg
-    /// runs off its face, the faces meeting at `degrees`).
+    /// runs off its face, the faces meeting at `degrees`; clash: a bead runs into the part `part`,
+    /// which the weld does not join, sharing `volume` mm³ of material around `x`, `y`, `z`;
+    /// stack_differs: spot `spot` goes through `count` sheets, spot `first_spot`,
+    /// the first that joins a stack, through `first_count`, 2T or 3T, #24180 W49).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
     /// For every status but built: true when its bead on show is its last good shape (drawn in the theme's error colour),
@@ -1785,7 +2195,9 @@ pub struct WeldStatusNote {
     pub values: std::collections::BTreeMap<String, f64>,
     /// Words the note names (hole_under_toe: `part`, the part the hole is in;
     /// concavity_past_standard: `source`, the standard's rows; joints_lost: `why`, the first lost
-    /// joint's reason).
+    /// joint's reason; clash: `part`, the part the bead runs into;
+    /// stack_differs: `sheets` and `first`, the parts of that spot's stack and of
+    /// spot `first_spot`'s, top sheet first).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub words: std::collections::BTreeMap<String, String>,
 }

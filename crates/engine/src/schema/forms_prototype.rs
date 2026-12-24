@@ -149,6 +149,33 @@ pub struct Pipe {
     #[serde(default)]
     pub regenerate: bool,
 }
+/// One closed, flat profile of sketch curves or CAD edges, extruded along the normal of its plane.
+/// At most 128 curves or edges, which do not cross or touch one another: curved parts that pass
+/// within 0.0011 mm of each other may count as touching, a thin tip such as a trailing edge does
+/// not. A 3D sketch curve known only as points (as from a mesh body) is refused.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Extrude {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+    /// Distance in mm along the normal of the profile's plane, 0.001..10000 either way (20).
+    pub distance: Option<f64>,
+    /// Half of the distance to each side of the profile (false).
+    pub symmetric: Option<bool>,
+    /// Segments around the profile, 3..256 (16). Closed ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments along the distance, 1..64 (2). The cage has at most 1875 faces, those of closed
+    /// ends included: with open ends, `segments` times `layers`.
+    pub layers: Option<usize>,
+    /// The change of direction in degrees above which the profile has a sharp corner, 1..180 (30).
+    pub corner_angle: Option<f64>,
+    /// Close both ends (true).
+    pub caps: Option<bool>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipeOverride {
@@ -584,6 +611,21 @@ pub struct Topology {
     pub fill_mode: FillMode,
     /// CAD fit tolerance in millimetres for refined Fill, Erase and Fill or cap removal.
     pub tolerance: Option<f64>,
+    /// Bridge: rows of faces across the gap, 1 to 64. Each row after the first adds a ring of
+    /// points between the two openings.
+    #[serde(default = "one")]
+    pub segments: usize,
+    /// Bridge: turns the pairing of the two openings' points by this many points, negative the
+    /// other way. 0 pairs the nearest points.
+    #[serde(default)]
+    pub offset: i64,
+    /// Bridge with several segments: how far the rings follow the direction of the faces at both
+    /// openings, from 0 (straight lines between the openings) to 1 (the default).
+    #[serde(default = "full_blend")]
+    pub blend: f64,
+}
+fn full_blend() -> f64 {
+    1.0
 }
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -622,6 +664,7 @@ fn half() -> f64 {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolPreview {
+    pub extrude: Option<Extrude>,
     pub pipe: Option<Pipe>,
     pub surface: Option<Surface>,
     pub matching: Option<Match>,

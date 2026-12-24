@@ -360,6 +360,41 @@ fn bodies_folder_tells_surfaces_from_solids() {
 }
 
 #[test]
+fn swap_visibility_keeps_sketch_rows_and_viewport_in_step() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let own = part["occurrence"].as_u64().unwrap();
+    let mut sketches = Vec::new();
+    for x in [0, 10] {
+        sketches.push(h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap());
+        h.app.run("sketch.point", json!({"point":[x, 1]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"occurrence":own,"translate":[36,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("browser.visibility", json!({"items":[sketches[1]],"visible":false})).unwrap();
+    h.app.run("browser.visibility", json!({"paths":[[own]],"visible":false})).unwrap();
+    let rows = super::entries(&h.app, component, "sketches");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(rows.len(), 2);
+    let design = crate::context_menu::Target::Component { id: 0 };
+    assert!(
+        crate::context_menu::entries(&h.app, &design).iter().any(|item| {
+            item.id == "browser.visibility" && item.params.as_ref().is_some_and(|p| p["folder"] == "sketches" && p["visible"] == true)
+        })
+    );
+    let world = h.app.session.world_state().unwrap();
+    for (row, &id) in rows.iter().zip(&sketches) {
+        assert!(row.is_visible(&h.app, Some(&[own])));
+        assert!(crate::viewport::visible_sketches(&h.app).contains(&id));
+        let show_copy = id == sketches[1];
+        assert_eq!(row.is_visible(&h.app, Some(&[copy])), show_copy);
+        assert_eq!(!crate::viewport::sketch_copies_shown(&h.app, &world, id).is_empty(), show_copy);
+    }
+}
+
+#[test]
 fn construction_rows_include_points_and_axes() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("construct.point.vertex", json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap();
@@ -390,11 +425,11 @@ fn construction_rows_include_points_and_axes() {
     // eyes read the session, as a plane's does, not what the row held when it was built.
     h.app.session.visibility.hidden_origin.push("Axis1".into());
     for row in &rows {
-        assert!(!row.is_visible(&h.app), "{} still shows an open eye", row.label);
+        assert!(!row.is_visible(&h.app, None), "{} still shows an open eye", row.label);
     }
     h.app.session.visibility.hidden_origin.clear();
     for row in &rows {
-        assert!(row.is_visible(&h.app), "{} still shows a closed eye", row.label);
+        assert!(row.is_visible(&h.app, None), "{} still shows a closed eye", row.label);
     }
     h.app.run("selection.delete", json!({"items": rows.iter().map(|r| r.sel.clone().unwrap()).collect::<Vec<_>>()})).unwrap();
     super::prepare_model(&mut h.app);
@@ -779,6 +814,95 @@ fn a_design_saved_before_nested_groups_keeps_its_browser_order() {
         let rows = super::arrange(&h.app.session.doc, 0, "bodies", "c0", super::entries(&h.app, 0, "bodies"));
         assert_eq!(drawn(&rows), expected, "groups {groups:?}, saved order {saved:?}");
     }
+}
+
+/// Both lists in the command reply exceed the old UI truncation point (#33144).
+#[test]
+fn expand_and_collapse_all_apply_every_key_in_a_large_reply() {
+    let mut h = Harness::new();
+    let doc = h.app.session.doc_mut();
+    let mut parent = 0;
+    for name in ["Room", "Rack", "Part"] {
+        let component = doc.add_component_unplaced(Some(name), parent).unwrap();
+        for _ in 0..22 {
+            doc.add_occurrence(component, parent, solidcraft_engine::doc::IDENTITY).unwrap();
+        }
+        parent = component;
+    }
+    for (command, open) in [("browser.expand_all", true), ("browser.collapse_all", false)] {
+        let reply = h.app.run(command, json!({})).unwrap();
+        for field in ["open_by_default", "closed_by_default"] {
+            let keys = reply[field].as_array().unwrap();
+            assert!(keys.len() > 10_000);
+            for key in keys {
+                let key = key.as_str().unwrap();
+                assert_eq!(h.app.tree.expanded.contains(key), open, "{command}: {key}");
+                assert_eq!(h.app.tree.collapsed.contains(key), !open, "{command}: {key}");
+            }
+        }
+        assert!(!h.app.tree.collapsed.contains("c0"));
+        // Saved and restored, the folds past the first 10,000 keys are the same too.
+        let folds = (h.app.tree.expanded.clone(), h.app.tree.collapsed.clone());
+        let prefs = h.app.prefs();
+        h.app.load_prefs(&prefs);
+        assert!((&h.app.tree.expanded, &h.app.tree.collapsed) == (&folds.0, &folds.1), "{command}: the saved folds differ");
+    }
+}
+
+/// The preferences keep the Browser's folds whole or not at all (#33144). The web app's storage
+/// refuses a value that is too large, and then no setting is saved: folds over the size that is
+/// saved are left out, the other settings are saved as ever, and the session keeps every fold.
+#[test]
+fn folds_over_the_saved_size_are_left_out_of_the_preferences_and_the_rest_is_saved() {
+    use super::SAVED_FOLD_BYTES;
+    let lists = |prefs: &serde_json::Value| prefs["browser_collapsed"].to_string().len() + prefs["browser_expanded"].to_string().len();
+    let restart = |prefs: &str, grid: bool| {
+        let mut next = Harness::new();
+        next.app.ui.show_grid = !grid;
+        next.app.tree.expanded.insert("namedviews".into());
+        next.app.load_prefs(prefs);
+        assert_eq!(next.app.ui.show_grid, grid, "the other settings are restored");
+        (std::mem::take(&mut next.app.tree.collapsed), std::mem::take(&mut next.app.tree.expanded))
+    };
+    let mut h = Harness::new();
+    let none: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+
+    // Thirteen characters, the quotes and the comma: 16 bytes a key, so 65,536 keys are the size.
+    let key = |i: usize| format!("o:{i:011}");
+    let count = SAVED_FOLD_BYTES / 16;
+    h.app.tree.collapsed = (0..count / 2).map(key).collect();
+    h.app.tree.expanded = (count / 2..count).map(key).collect();
+    let folds = (h.app.tree.collapsed.clone(), h.app.tree.expanded.clone());
+    let at = h.app.prefs();
+    // Two pairs of brackets, and no comma after the last key of each list.
+    assert_eq!(lists(&serde_json::from_str(&at).unwrap()), SAVED_FOLD_BYTES + 2);
+    assert!(restart(&at, h.app.ui.show_grid) == folds, "at the size every fold is saved and restored");
+
+    // One more row opened is over the size: no fold is saved, a setting changed since is.
+    h.app.tree.expanded.insert("c0/features".into());
+    h.app.ui.show_grid = !h.app.ui.show_grid;
+    let over = h.app.prefs();
+    let saved: serde_json::Value = serde_json::from_str(&over).unwrap();
+    let mut expected = none;
+    expected["grid"] = json!(h.app.ui.show_grid);
+    assert!(saved == expected, "the preferences of an app with no folds and the grid changed");
+    assert_eq!(h.app.tree.collapsed.len() + h.app.tree.expanded.len(), count + 1, "the session keeps its folds");
+    assert!(restart(&over, h.app.ui.show_grid) == Default::default(), "the next start shows the rows as they start");
+
+    // Lists over the size, as an earlier version saved them, restore no fold either.
+    let mut earlier = saved;
+    earlier["browser_collapsed"] = json!(h.app.tree.collapsed);
+    earlier["browser_expanded"] = json!(h.app.tree.expanded);
+    assert!(restart(&earlier.to_string(), h.app.ui.show_grid) == Default::default());
+
+    // A key counts as it is written: a control character takes six bytes, so these are 64 a key.
+    let key = |i: usize| format!("{}{i:07}", "\u{1}".repeat(9));
+    let count = SAVED_FOLD_BYTES / 64;
+    h.app.tree.collapsed = (0..count).map(key).collect();
+    h.app.tree.expanded.clear();
+    assert_eq!(lists(&serde_json::from_str(&h.app.prefs()).unwrap()), SAVED_FOLD_BYTES + 3);
+    h.app.tree.collapsed.insert(key(count));
+    assert_eq!(lists(&serde_json::from_str(&h.app.prefs()).unwrap()), 4, "two empty lists");
 }
 
 /// #9274: placements start closed, so a large assembly opens as a short list. Opening one shows

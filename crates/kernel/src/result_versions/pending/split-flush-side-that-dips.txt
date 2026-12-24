@@ -1,0 +1,1 @@
+split: a side that runs flush along a flat face and then dips through it is cut where it crosses, not left whole (#36862)
