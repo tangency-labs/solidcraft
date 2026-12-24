@@ -1196,6 +1196,33 @@ fn normal_rib_and_web_extend_the_open_ends_to_the_first_wall() {
     }
 }
 
+/// Draft leans both sides of an extended wall over its whole length: a short line run on to the
+/// tray's sides gives the wall of the line drawn to them, 56 mm long.
+#[test]
+fn normal_rib_and_web_draft_their_extensions() {
+    let tray = |s: &mut Session| {
+        run(s, "solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0],"body_name":"Tray"}));
+        run(s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+    };
+    for command in ["solid.rib", "solid.web"] {
+        let mut added = |x: i32, extend: bool, draft: f64| {
+            let mut s = Session::default();
+            tray(&mut s);
+            run(&mut s, "sketch.create", json!({"plane":"XY","offset":20,"name":"R"}));
+            run(&mut s, "sketch.line", json!({"points":[[-x,8],[x,8]],"ids":["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let before = volume(&mut s);
+            run(&mut s, command, json!({"sketch":"R","curves":["l1"],"direction":"normal","thickness":1.5,"extend":extend,"draft":draft}));
+            volume(&mut s) - before
+        };
+        let (short, whole) = (added(10, true, 2.0), added(28, false, 2.0));
+        assert!(rel(short, whole) < 1e-9, "{command}: {short}, drawn whole {whole}");
+        // Each side leans by 18 tan 2° over the wall's 18 mm.
+        let lean = 56.0 * 18.0 * 18.0 * 2f64.to_radians().tan();
+        assert!(rel((short - 56.0 * 1.5 * 18.0).abs(), lean) < 1e-6, "{command}: {short}");
+    }
+}
+
 /// An older editor can add a wall with a stale in-plane flag to a design that
 /// already carries the Normal extension change. Only the authored wall grows.
 #[test]

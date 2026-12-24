@@ -592,11 +592,8 @@ impl ExactSketchCurves<'_> {
                 )
             })
         };
-        for (id, _, originals) in &self.segments {
-            if !curves.iter().any(|c| c == id) {
-                continue;
-            }
-            let found = originals.iter().find_map(|original| match (*original, *generated) {
+        let beside = |originals: &[Seg2]| {
+            originals.iter().find_map(|original| match (*original, *generated) {
                 (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => {
                     let direction = b - a;
                     let length = direction.len();
@@ -632,17 +629,23 @@ impl ExactSketchCurves<'_> {
                     overlaps.then_some(if left { "left" } else { "right" })
                 }
                 _ => None,
-            });
-            if let Some(side) = found.or_else(|| cap(originals)) {
+            })
+        };
+        for (id, _, originals) in &self.segments {
+            if !curves.iter().any(|c| c == id) {
+                continue;
+            }
+            if let Some(side) = beside(originals).or_else(|| cap(originals)) {
                 roles.push(format!("wall:{id}:{side}"));
             }
         }
-        // A wall that runs past the curve ends at the far tip of its extension.
-        // Look only for exposed ends here so the original side names stay unchanged.
+        // A wall that runs past the curve keeps the curve's sides along its extension, and ends
+        // at the extension's far tip.
         if roles.is_empty() {
             for (id, line) in extensions {
-                if let Some(end) = cap(std::slice::from_ref(line)) {
-                    roles.push(format!("wall:{id}:{end}"));
+                let line = std::slice::from_ref(line);
+                if let Some(role) = beside(line).or_else(|| cap(line)) {
+                    roles.push(format!("wall:{id}:{role}"));
                 }
             }
         }
