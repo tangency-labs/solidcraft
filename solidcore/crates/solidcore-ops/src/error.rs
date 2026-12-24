@@ -1813,6 +1813,12 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// A round over both floor edges of a groove would fill a hole in the floor, or in a side
+    /// below its contact line.
+    HoleInBand,
+    /// A round over both floor edges of a groove would bury a boss on the floor, or on a side
+    /// below its contact line.
+    BossInBand,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -1870,6 +1876,12 @@ impl RoomReason {
             }
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
+            }
+            RoomReason::HoleInBand => {
+                "the round would remove the hole inside its band, which it cannot keep yet: round it smaller, or make the hole after the round"
+            }
+            RoomReason::BossInBand => {
+                "the round would remove the boss inside its band, which it cannot keep yet: round it smaller, or make the boss after the round"
             }
         }
     }

@@ -27,7 +27,7 @@
 
 use std::collections::BTreeSet;
 
-use solidcore::blend::consume::{plan, Consume};
+use solidcore::blend::consume::{covered_in_groove as covered, plan, Consume};
 use solidcore::blend::past_opening::edges_through;
 use solidcore::topology::edge;
 
@@ -198,4 +198,53 @@ pub(super) fn blend_consuming_faces(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// Whether the round of one radius on the two edges at `edges` of `body` (through `order`), the
+/// floor edges of a groove, would cover a hole (`Some(false)`) or a boss (`Some(true)`)
+/// ([`solidcore::blend::consume::covered_in_groove`]). `None` for neither, and where that cannot
+/// be read: the refusal asked about stands as it is. The session's note of that refusal is kept.
+///
+/// # Errors
+/// Cancellation and the session running out of fuel.
+pub(super) fn covered_in_groove(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    sizes: &[f64],
+) -> Result<Option<bool>> {
+    let Some(&size) = sizes.first() else {
+        return Ok(None);
+    };
+    if edges.len() != 2 || sizes.iter().any(|&r| r != size) {
+        return Ok(None);
+    }
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    let read = || -> Result<Option<bool>> {
+        let (copy, mapped) = if let Some(o) = order {
+            let (copy, mapped) = body.copy_with_order(o)?;
+            (copy, Some(mapped))
+        } else {
+            (body.copy()?, None)
+        };
+        with_body("blend_covered_in_groove", &copy, |k, b| {
+            let edge_order = mapped
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let picked: Vec<_> = edges
+                .iter()
+                .filter_map(|&i| edge_order.get(i).copied())
+                .filter(|e| b.edge_list().contains(e))
+                .collect();
+            Ok(Ok::<_, Error>(covered(k, b, &picked, size)?))
+        })?
+    };
+    let found = match read() {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        found => found.unwrap_or_default(),
+    };
+    crate::session::note_back(note);
+    crate::session::code_back(code);
+    Ok(found)
 }

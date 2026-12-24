@@ -1138,8 +1138,10 @@ Other concave hanging-cliff overflows, rounds among them, remain refused. Convex
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
 groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
 the round of the part with the strip taken out and the sides extended to meet behind it, where
-the contact lines are on the sides, the end faces are flat and square to the edges, and the
-result holds the whole of the part (`blend::consume`, solidcraft#22150).
+the contact lines are on the sides, nothing comes into a side between its floor edge and its
+contact line (a hole, a boss, a slot, another edge), the end faces are flat and square to the
+edges, and the result holds the whole of the part (`blend::consume`, solidcraft#22150). A round
+too large for such a groove that would cover a hole or a boss is refused naming it.
 
 ### 3.5 Refusals name the size that fits
 

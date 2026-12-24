@@ -3843,6 +3843,18 @@ fn blend_impl_tried(
     else {
         return made;
     };
+    // a round over both floor edges of a groove that would cover a hole or a boss says so
+    // ([`consume::covered_in_groove`], #22150); the refusal stays one a smaller size answers
+    let why = if kind == Blend::Round && setbacks.is_empty() && !any_swept(options.turn, edge_turns)
+    {
+        match consume::covered_in_groove(body, order, edges, sizes)? {
+            Some(true) => Some(RoomReason::BossInBand),
+            Some(false) => Some(RoomReason::HoleInBand),
+            None => why,
+        }
+    } else {
+        why
+    };
     let too_large = |size: f64, builds: bool| Error::TooLarge {
         size,
         kind: fit,

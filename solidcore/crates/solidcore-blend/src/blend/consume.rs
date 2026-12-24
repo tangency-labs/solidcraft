@@ -20,13 +20,13 @@ use std::collections::BTreeSet;
 
 use crate::blend::carried_face::{plane_normal, SQUARE};
 use crate::blend::fillet_solver::p5::is_concave_edge;
-use crate::blend::run_out::holds_contact_line;
+use crate::blend::run_out::{holds_contact_line, loops_in_box};
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge, CORNER};
-use crate::math::det;
+use crate::math::{det, Vec2};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
-use crate::{Brep, Kernel, Point3, Result};
+use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 /// A swallowed-faces plan ([`plan`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -95,13 +95,9 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
         let interval = edge::interval(b, e)?;
         kept.push(curve.evaluate_point(k, interval.evaluate(0.5))?);
     }
-    let part = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
-        .size()
-        .length();
-    if !(part > 0.0 && part.is_finite()) {
+    let Some((part, tolerance)) = sizes(k, b)? else {
         return Ok(None);
-    }
-    let tolerance = (part * 1e-9).max(1e-9);
+    };
     if concave {
         let (Some(&strip), 1, &[first, second]) = (swallowed.first(), swallowed.len(), picked)
         else {
@@ -153,31 +149,54 @@ fn is_swallowed(b: &mut Brep, f: FaceId, picked: &[EdgeId], size: f64) -> Result
     Ok(true)
 }
 
-/// Whether a round of radius `r` on the concave `edges`, both on the flat face `strip`, uses the
-/// strip up as one ball touching the two other faces. All of:
-///
-/// - both edges are straight between flat faces ([`straight_wedge`]), parallel, end to end
-///   level, and at each end every other face at their vertices is flat and square to them;
-/// - the other two faces' planes meet behind the strip, where the ball's centre line is the
-///   crossing of those planes each moved out by `r`;
-/// - each contact line lies beyond its edge, on its face;
-/// - every point of the strip is more than `r` from the centre line: it lies behind the round.
-///
-/// A ball that reaches the strip leaves some of it, and is the ordinary blend's to build.
-fn groove(
+/// The size of `b` (its bounding box's diagonal) and the distance points of it are found
+/// within, a billionth of that. `None` for a part with no size.
+fn sizes(k: &Kernel, b: &mut Brep) -> Result<Option<(f64, f64)>> {
+    let part = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    Ok((part > 0.0 && part.is_finite()).then(|| (part, (part * 1e-9).max(1e-9))))
+}
+
+/// A side of a groove under a round over its floor ([`measure`]).
+struct Side {
+    /// The floor's edge on this side.
+    wedge: StraightWedge,
+    /// The side face.
+    face: FaceId,
+    /// The direction into the side face, square to the edge.
+    into: Vec3,
+    /// How far up the side the round's contact line lies.
+    reach: f64,
+}
+
+/// A groove under a round over its floor ([`measure`]).
+struct Groove {
+    /// The two sides.
+    sides: [Side; 2],
+    /// The direction into the floor from the first side's edge, square to it.
+    floor: Vec3,
+    /// The floor's width.
+    width: f64,
+}
+
+/// The groove of the concave `edges`, both on the flat face `strip`, under a round of radius `r`
+/// that uses the strip up: `None` unless all of [`groove`]'s conditions hold but those on what
+/// the side faces hold.
+fn measure(
     k: &Kernel,
     b: &mut Brep,
     strip: FaceId,
     edges: [EdgeId; 2],
     r: f64,
     tolerance: f64,
-) -> Result<bool> {
+) -> Result<Option<Groove>> {
     let [first, second] = edges;
     let (Some(one), Some(two)) = (
         straight_wedge(k, b, first, tolerance)?,
         straight_wedge(k, b, second, tolerance)?,
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     // the face of each edge that is not the strip, and the direction into it
     let side = |one: &StraightWedge| match one.faces {
@@ -186,21 +205,21 @@ fn groove(
         _ => None,
     };
     let (Some((face_one, up_one)), Some((face_two, up_two))) = (side(&one), side(&two)) else {
-        return Ok(false);
+        return Ok(None);
     };
     let along = one.along;
     let length = (one.end - one.start).length();
     if along.cross(two.along).length() > SQUARE {
-        return Ok(false);
+        return Ok(None);
     }
     let levels = [two.start, two.end].map(|p| (p - one.start).dot(along));
     let level = |low: f64, high: f64| low.abs() <= tolerance && (high - length).abs() <= tolerance;
     if !(level(levels[0], levels[1]) || level(levels[1], levels[0])) {
-        return Ok(false);
+        return Ok(None);
     }
     for wedge in [&one, &two] {
         if !square_ends(k, b, wedge, tolerance)? {
-            return Ok(false);
+            return Ok(None);
         }
     }
     // the second edge from the first, square to them: across the strip
@@ -211,13 +230,13 @@ fn groove(
     let cos = up_one.dot(up_two);
     let sin2 = 1.0 - cos * cos;
     if !(width > tolerance && sin2 > CORNER) {
-        return Ok(false);
+        return Ok(None);
     }
     let (on_one, on_two) = (across.dot(up_one), across.dot(up_two));
     let deep_one = (on_two * cos - on_one) / sin2;
     let deep_two = on_two + deep_one * cos;
     if !(deep_one > tolerance && deep_two > tolerance) {
-        return Ok(false);
+        return Ok(None);
     }
     // the ball's centre, from the first edge, and its tangent length from where the planes meet
     let sin = det::sqrt(sin2);
@@ -226,15 +245,68 @@ fn groove(
     let nearest = (centre.dot(across) / (width * width)).clamp(0.0, 1.0);
     let clear = (centre - across * nearest).length();
     if clear.is_nan() || clear <= r + tolerance {
-        return Ok(false);
+        return Ok(None);
     }
-    for (wedge, face, into, reach) in [
-        (&one, face_one, up_one, tangent - deep_one),
-        (&two, face_two, up_two, tangent - deep_two),
-    ] {
-        if reach.is_nan() || reach <= tolerance {
-            return Ok(false);
-        }
+    let (reach_one, reach_two) = (tangent - deep_one, tangent - deep_two);
+    if !(reach_one > tolerance && reach_two > tolerance) {
+        return Ok(None);
+    }
+    let floor = match one.faces {
+        [f, _] if f == strip => one.into[0],
+        _ => one.into[1],
+    };
+    Ok(Some(Groove {
+        sides: [
+            Side {
+                wedge: one,
+                face: face_one,
+                into: up_one,
+                reach: reach_one,
+            },
+            Side {
+                wedge: two,
+                face: face_two,
+                into: up_two,
+                reach: reach_two,
+            },
+        ],
+        floor,
+        width,
+    }))
+}
+
+/// Whether a round of radius `r` on the concave `edges`, both on the flat face `strip`, uses the
+/// strip up as one ball touching the two other faces. All of:
+///
+/// - both edges are straight between flat faces ([`straight_wedge`]), parallel, end to end
+///   level, and at each end every other face at their vertices is flat and square to them;
+/// - the other two faces' planes meet behind the strip, where the ball's centre line is the
+///   crossing of those planes each moved out by `r`;
+/// - each contact line lies beyond its edge, on its face;
+/// - every point of the strip is more than `r` from the centre line: it lies behind the round;
+/// - what the round covers of each side face, from its edge to its contact line, is plain: no
+///   hole, boss, slot or other edge of the face comes into it.
+///
+/// A ball that reaches the strip leaves some of it, and is the ordinary blend's to build.
+fn groove(
+    k: &Kernel,
+    b: &mut Brep,
+    strip: FaceId,
+    edges: [EdgeId; 2],
+    r: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let Some(Groove { sides, .. }) = measure(k, b, strip, edges, r, tolerance)? else {
+        return Ok(false);
+    };
+    for Side {
+        wedge,
+        face,
+        into,
+        reach,
+    } in &sides
+    {
+        let (face, into, reach) = (*face, *into, *reach);
         let run = (wedge.end - wedge.start).length();
         // the whole line, but for its two ends on the end faces' edges: the ends are square
         // ([`square_ends`]), so nothing of the line is left to them
@@ -251,8 +323,90 @@ fn groove(
         )? {
             return Ok(false);
         }
+        // the face between the edge and that line, but for the edge and the two ends
+        let low = Vec2::new(inset, tolerance);
+        let high = Vec2::new(run - inset, reach - tolerance);
+        let met = loops_in_box(k, b, wedge, face, into, low, high, tolerance)?;
+        if met.is_none_or(|m| m.outer || !m.holes.is_empty()) {
+            return Ok(false);
+        }
     }
     Ok(true)
+}
+
+/// Whether a round of radius `size` over both floor edges of a groove, `picked`, would cover a
+/// hole or a boss: one with its rim in the floor, or in a side face between the floor and the
+/// round's contact line. `Some(true)` for a boss, `Some(false)` for a hole, `None` for neither,
+/// or where the edges are no such pair. For the refusal's words: [`plan`] gives no plan for
+/// such a part.
+///
+/// # Errors
+/// The kernel's errors from the topology walks, the edges' curves and the bounding box.
+pub fn covered_in_groove(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    size: f64,
+) -> Result<Option<bool>> {
+    let &[first, second] = picked else {
+        return Ok(None);
+    };
+    if !(is_concave_edge(k, b, first)? && is_concave_edge(k, b, second)?) {
+        return Ok(None);
+    }
+    let beside = edge::faces(b, second, None)?;
+    let Some(strip) = edge::faces(b, first, None)?
+        .into_iter()
+        .find(|f| beside.contains(f))
+    else {
+        return Ok(None);
+    };
+    let Some((_, tolerance)) = sizes(k, b)? else {
+        return Ok(None);
+    };
+    let Some(Groove {
+        sides,
+        floor,
+        width,
+    }) = measure(k, b, strip, [first, second], size, tolerance)?
+    else {
+        return Ok(None);
+    };
+    let [one, two] = &sides;
+    // the floor, the whole width of it, and each side up to its contact line
+    for (wedge, face, into, reach) in [
+        (&one.wedge, strip, floor, width),
+        (&one.wedge, one.face, one.into, one.reach),
+        (&two.wedge, two.face, two.into, two.reach),
+    ] {
+        let run = (wedge.end - wedge.start).length();
+        let inset = (2.0 * tolerance).min(run * 0.5);
+        let low = Vec2::new(inset, tolerance);
+        let high = Vec2::new(run - inset, reach - tolerance);
+        let Some(met) = loops_in_box(k, b, wedge, face, into, low, high, tolerance)? else {
+            continue;
+        };
+        let Some(&(least, most)) = met.holes.first() else {
+            continue;
+        };
+        // a boss rises from the face at an inside corner, a hole drops from it at an outside one
+        for e in face_edges(b, face)? {
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let middle = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+            let at = middle - wedge.start;
+            let (x, y) = (at.dot(wedge.along), at.dot(into));
+            if x >= least.x - tolerance
+                && x <= most.x + tolerance
+                && y >= least.y - tolerance
+                && y <= most.y + tolerance
+            {
+                return Ok(Some(is_concave_edge(k, b, e)?));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Whether, at both ends of `w`'s edge, every face at the vertex other than the edge's two is

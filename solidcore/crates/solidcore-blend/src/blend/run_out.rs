@@ -2551,6 +2551,126 @@ pub(super) fn holds_contact_line(
         .any(|r| segment_in_region(r, a, z, tolerance / 2.0) == Some(true)))
 }
 
+/// The loops of a flat face that come into a rectangle of its plane ([`loops_in_box`]).
+pub(super) struct InBox {
+    /// Whether an outer loop does.
+    pub outer: bool,
+    /// The bounds of each hole's loop that does: its control points' least and greatest.
+    pub holes: Vec<(Vec2, Vec2)>,
+}
+
+/// The loops of the planar `face` that come within half the tolerance of the rectangle from
+/// `low` to `high`, read in the face's own plane in the frame of `w`'s edge start, the edge's
+/// direction and `into`, as [`holds_contact_line`] reads it. `None` where the face holds a loop
+/// that is not read exactly in that plane, or where one is not decided.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loops_in_box(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    face: FaceId,
+    into: Vec3,
+    low: Vec2,
+    high: Vec2,
+    tolerance: f64,
+) -> Result<Option<InBox>> {
+    let frame = Frame {
+        origin: [w.start.x, w.start.y, w.start.z],
+        x_axis: [w.along.x, w.along.y, w.along.z],
+        y_axis: [into.x, into.y, into.z],
+    };
+    let regions = match planar_face_regions(k, b, &frame, tolerance, |f, _| Ok(f == face)) {
+        Ok(read) => read.regions,
+        Err(SolidError::Unsupported { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if regions.is_empty() {
+        return Ok(None);
+    }
+    let near = tolerance / 2.0;
+    let (low, high) = (low - Vec2::new(near, near), high + Vec2::new(near, near));
+    let mut met = InBox {
+        outer: false,
+        holes: Vec::new(),
+    };
+    for region in &regions {
+        for (hole, l) in
+            std::iter::once((false, &region.outer)).chain(region.holes.iter().map(|h| (true, h)))
+        {
+            let mut comes_in = false;
+            let mut least = Vec2::new(f64::INFINITY, f64::INFINITY);
+            let mut most = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for s in &l.segs {
+                let Some(spans) = s.spans() else {
+                    return Ok(None);
+                };
+                for span in spans {
+                    for p in span.iter().map(|&q| point_of(q)) {
+                        least = Vec2::new(least.x.min(p.x), least.y.min(p.y));
+                        most = Vec2::new(most.x.max(p.x), most.y.max(p.y));
+                    }
+                    if !comes_in {
+                        let Some(clear) = clear_of_box(span, low, high) else {
+                            return Ok(None);
+                        };
+                        comes_in = !clear;
+                    }
+                }
+            }
+            if comes_in {
+                if hole {
+                    met.holes.push((least, most));
+                } else {
+                    met.outer = true;
+                }
+            }
+        }
+    }
+    Ok(Some(met))
+}
+
+/// Whether the rational Bézier `span` stays out of the rectangle from `low` to `high`: split
+/// until each piece's control points (which hold the piece, its weights being positive) lie all
+/// past one side of the rectangle, or an end of a piece (a point of the span) lies in it. None
+/// for a weight that is not positive and finite, or a piece still undecided after
+/// [`SPLIT_DEPTH`] halvings.
+fn clear_of_box(span: Vec<H2>, low: Vec2, high: Vec2) -> Option<bool> {
+    let mut todo = vec![(span, 0u32)];
+    while let Some((c, depth)) = todo.pop() {
+        if c.iter()
+            .any(|q| !(q[2] > 0.0 && q.iter().all(|x| x.is_finite())))
+        {
+            return None;
+        }
+        let pts: Vec<Vec2> = c.iter().map(|&q| point_of(q)).collect();
+        if pts.iter().all(|p| p.x < low.x)
+            || pts.iter().all(|p| p.x > high.x)
+            || pts.iter().all(|p| p.y < low.y)
+            || pts.iter().all(|p| p.y > high.y)
+        {
+            continue;
+        }
+        if pts
+            .first()
+            .into_iter()
+            .chain(pts.last())
+            .any(|p| p.x >= low.x && p.x <= high.x && p.y >= low.y && p.y <= high.y)
+        {
+            return Some(false);
+        }
+        if depth >= SPLIT_DEPTH {
+            return None;
+        }
+        let (l, r) = halves(&c);
+        todo.push((l, depth + 1));
+        todo.push((r, depth + 1));
+    }
+    Some(true)
+}
+
 /// Whether the segment from `a` to `b` lies wholly in `region`: both ends held by it
 /// ([`crate::prism::profile::Loop2::holds`]) and no segment of its loops within `near` of it ([`clear_of_line`]). None
 /// where a hold or a segment cannot be decided, or `near` is not positive.
