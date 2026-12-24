@@ -480,6 +480,11 @@ mod tests {
         open_report(&mut h);
         h.app.run("view.review", json!({"visible": true})).unwrap();
         h.frames(4);
+        // A pin being placed takes the first press and leaves both windows.
+        h.app.review.placing = true;
+        h.run(&json!([{"key":"Escape"}])).unwrap();
+        h.frames(2);
+        assert!(!h.app.review.placing && h.app.review.open && h.app.bom.is_some(), "only the placing ends");
         h.run(&json!([{"key":"Escape"}])).unwrap();
         h.frames(2);
         assert!(!h.app.review.open && h.app.bom.is_some(), "Review closes first");

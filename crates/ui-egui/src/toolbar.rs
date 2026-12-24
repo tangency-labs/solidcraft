@@ -3511,7 +3511,11 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
 /// (#39156). One window a press, Review first: it is drawn over the report. A pin being written or
 /// placed is Review's own to cancel.
 fn close_report_window(app: &mut SolveApp) -> bool {
-    if app.review.open && app.review.draft.is_none() && !app.review.placing {
+    if app.review.open {
+        // Its own Escape: the report under it stays for the next press.
+        if app.review.draft.is_some() || app.review.placing {
+            return false;
+        }
         crate::review_pins::set_open(app, Some(false));
         return true;
     }
@@ -4122,7 +4126,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // nothing in front takes the press; the bodies it measured stay coloured.
                     app.last_escape = None;
                 } else if (crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat))
-                    || (!app.session.has_selection() && app.session.active_sketch.is_none() && close_report_window(app))
+                    || (!app.session.has_selection() && app.session.active_sketch.is_none() && !repeat && close_report_window(app))
                 {
                     app.last_escape = None;
                 } else if app.session.has_selection() || app.tree.selected_weld.is_some() || app.session.active_sketch.is_none() {
