@@ -1011,7 +1011,8 @@ fn fonts_with(wanted: FontsWanted) -> Option<FontsFound> {
     if !state.running {
         // The thread waits for this lock before it says it is done.
         let spawned = std::thread::Builder::new().name("font-names".into()).spawn(move || {
-            let found = search_fonts_with(&wanted);
+            // A search that panics has found no font: the next one can start, and the window stops asking for this one.
+            let found = std::panic::catch_unwind(|| search_fonts_with(&wanted)).unwrap_or_default();
             let mut state = fonts_search();
             if state.found.len() >= MAX_FONTS_FOUND {
                 state.found.clear();

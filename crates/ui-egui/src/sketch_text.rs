@@ -2083,6 +2083,7 @@ mod tests {
 
     #[test]
     fn the_missing_characters_row_names_each_font_with_what_it_has() {
+        crate::i18n::install();
         let note = |fonts| missing_characters_rows(&MissingCharacters { characters: vec!['▶', 'Ⅱ'], more: false, fonts });
         assert_eq!(note(None), ["This font lacks ▶ Ⅱ"]);
         assert_eq!(note(Some(Vec::new())), ["This font lacks ▶ Ⅱ. No installed font was found with it; choose a font file"]);
