@@ -182,38 +182,3 @@ fn a_slanted_edge_is_chamfered_to_its_size_however_it_was_cut() {
     let took = [slanted_cut_chamfered(30.0), slanted_cut_chamfered(46.6), slanted_cut_of_the_issue()];
     assert!(took.iter().all(|t| (t - by_hand).abs() < 1e-3), "{took:?} against {by_hand}");
 }
-
-/// Temporary, for one run (#38168 part 1): it fails on purpose, with what the search for the
-/// chamfer's ends did in the message. Each body is made in a process of its own, with
-/// `PROBE38203` set, which is what makes the kernel print.
-#[test]
-fn probe_38203_the_ends_found() {
-    const TEST: &str = "tests::chamfer_open_rim_saved::probe_38203_the_ends_found";
-    const CASE: &str = "PROBE38203";
-    if let Ok(case) = std::env::var(CASE) {
-        let took = match case.as_str() {
-            "sketch-46.6" => slanted_cut_chamfered(46.6),
-            "sketch-30" => slanted_cut_chamfered(30.0),
-            _ => slanted_cut_of_the_issue(),
-        };
-        eprintln!("PROBE38203 [test] {case} took {took}");
-        return;
-    }
-    let mut said = Vec::new();
-    for case in ["sketch-46.6", "issue", "sketch-30"] {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-            .env(CASE, case)
-            .output()
-            .unwrap();
-        said.push(format!("==== {case} ({})", out.status));
-        let err = String::from_utf8_lossy(&out.stderr);
-        said.extend(err.lines().filter(|l| l.starts_with(CASE)).map(str::to_owned));
-        // a child that failed says why at its end
-        if !out.status.success() {
-            let lines: Vec<&str> = err.lines().filter(|l| !l.starts_with(CASE)).collect();
-            said.extend(lines.iter().rev().take(6).rev().map(|l| format!("[child] {l}")));
-        }
-    }
-    panic!("what the search for the ends did:\n{}", said.join("\n"));
-}
