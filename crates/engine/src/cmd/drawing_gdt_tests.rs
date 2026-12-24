@@ -1397,6 +1397,114 @@ fn a_sketch_dimension_isnt_put_on_faces_named_from_geometry() {
     assert!(after.2 == "unmeasurable" && after.3.contains("worked out from geometry") && after.4.is_empty(), "{after:?}");
 }
 
+/// The design of `s` opened again from its file, where every curve of the sketch named `sketch` is
+/// fixed as drawn and the parameter `param` of one of its dimensions is `value`, which the fixed
+/// curves don't allow. A command refuses such a value; a saved design can hold it.
+fn opened_unsolved(s: &Session, sketch: &str, param: &str, value: &str) -> Session {
+    let mut doc = (*s.doc).clone();
+    let id = doc.features.iter().find(|f| f.name == sketch).unwrap().id;
+    for curve in &mut doc.sketch_mut(id).unwrap().curves {
+        curve.fixed = true;
+    }
+    doc.change_param(param, value, None, None).unwrap();
+    let opened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    assert!(!opened.model.state().sketch(id).unwrap().report.ok(), "{param} = {value} is not solved");
+    opened
+}
+
+/// A sketch that can't be solved keeps the geometry it had, and the part is made from that: 90 ±0.1
+/// on a side fixed at 80 isn't the part's, nor is ⌀25 H7 on a bore of 20, nor 40° between sides at
+/// 30°. The list, the check and the export say so and write no such size. The dimensions that still
+/// hold are written, a driven one with what it measures, and so is each again at the size drawn.
+#[test]
+fn a_sketch_dimension_its_sketch_isnt_solved_to_is_reported_and_not_written() {
+    let mut plate = Session::default();
+    run(&mut plate, "sketch.create", json!({"plane": "XY", "name": "Drawn"}));
+    let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
+    run(&mut plate, "sketch.line", outline);
+    run(&mut plate, "sketch.circle.center", json!({"center": [40, 25], "radius": 10, "id": "bore"}));
+    run(&mut plate, "sketch.dimension", json!({"entities": ["bottom"], "value": 80, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    run(&mut plate, "sketch.dimension", json!({"entities": ["bore"], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}}));
+    run(&mut plate, "sketch.dimension", json!({"entities": ["left"], "driven": true, "tolerance": {"plus": 0.2, "minus": 0.2}}));
+    let mut wedge = Session::default();
+    run(&mut wedge, "sketch.create", json!({"plane": "XY", "name": "Drawn"}));
+    let outline = json!({"points": [[0, 0], [60, 0], [60, 34.64101615137754]], "closed": true, "infer": false, "ids": ["base", "rise", "slope"]});
+    run(&mut wedge, "sketch.line", outline);
+    let slope = json!({"entities": ["base", "slope"], "type": "angle", "value": 30, "tolerance": {"plus": 0.5, "minus": 0.5}});
+    run(&mut wedge, "sketch.dimension", slope);
+    for s in [&mut plate, &mut wedge] {
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Drawn", "distance": 12}));
+    }
+    let states = |s: &mut Session| pmi_listed(s).into_iter().map(|(id, _, status, ..)| (id, status)).collect::<Vec<_>>();
+    for (drawn, which, unsolved, solved) in [(&plate, 0, "90 mm", "80 mm"), (&plate, 1, "25 mm", "20 mm"), (&wedge, 0, "40 deg", "30 deg")] {
+        let ids = sketch_dimensions(drawn, "Drawn");
+        let id = &ids[which];
+        let sketch = drawn.doc.features.iter().find(|f| f.name == "Drawn").unwrap().id;
+        let param = drawn.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == *id).unwrap().param.clone().unwrap();
+        let mut s = opened_unsolved(drawn, "Drawn", &param, unsolved);
+        let listed = pmi_listed(&mut s);
+        for (item, of) in listed.iter().zip(&ids) {
+            assert_eq!((&item.0, item.2.as_str()), (of, if of == id { "failed" } else { "ok" }), "{unsolved}: {listed:?}");
+        }
+        let (why, faces) = (&listed[which].3, &listed[which].4);
+        assert!(why.contains("sketch `Drawn` isn't solved to this dimension") && why.contains(id.as_str()) && faces.is_empty(), "{unsolved}: {why}");
+        let checked = run(&mut s, "annotation.check", json!({}));
+        let findings = checked["findings"].as_array().unwrap();
+        assert!(findings.len() == 1 && findings[0]["kind"] == "failed" && findings[0]["object"]["id"] == json!(id), "{unsolved}: {checked}");
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert_eq!((listed.len(), written.len()), (ids.len(), ids.len() - 1), "{unsolved}: {reply}");
+        let left_out = reply["not_written"].as_array().unwrap();
+        assert_eq!(left_out.len(), 1, "{unsolved}: {reply}");
+        let line = left_out[0].as_str().unwrap();
+        assert!(line.starts_with(&format!("dimension {id} of sketch Drawn: ")) && line.contains("isn't solved to this dimension"), "{line}");
+
+        run(&mut s, "parameters.change", json!({"name": param, "expression": solved}));
+        assert_eq!(states(&mut s), ids.iter().map(|id| (id.clone(), "ok".to_owned())).collect::<Vec<_>>(), "{solved}");
+        assert_eq!(pmi_written(&mut s, json!({})).1.len(), ids.len(), "{solved}");
+    }
+}
+
+/// Flat faces are compared with the dimension as far as the part reaches, not only where the sketch
+/// has their lines. Drafted by 0.00005°, the walls of a part 1000 tall each run 1000 tan 0.00005° =
+/// 0.00087 off, and a side drawn 0.0005 off square over 1000 runs that far: an 80 ±0.001 between
+/// them is on no face. Straight walls that tall take it, 100 m from the origin and turned by 30° too.
+#[test]
+fn a_sketch_dimension_is_on_no_wall_that_leans_a_little_over_a_long_part() {
+    let turned = |x: f64, y: f64| {
+        let (sin, cos) = 30f64.to_radians().sin_cos();
+        [100_000.0 + x * cos - y * sin, 50_000.0 + x * sin + y * cos]
+    };
+    let plate = [[0.0, 0.0], [80.0, 0.0], [80.0, 50.0], [0.0, 50.0]];
+    let far = [turned(0.0, 0.0), turned(80.0, 0.0), turned(80.0, 50.0), turned(0.0, 50.0)];
+    let skewed = [[0.0, 0.0], [80.0, 0.0], [80.0005, 1000.0], [0.0, 1000.0]];
+    for (what, corners, taper, fits) in [
+        ("straight", plate, None, true),
+        ("far and turned", far, None, true),
+        ("drafted", plate, Some("0.00005 deg"), false),
+        ("a side off square", skewed, None, false),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tall"}));
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["bottom"], "value": 80, "tolerance": {"plus": 0.001, "minus": 0.001}}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut extrude = json!({"sketch": "Tall", "distance": 1000});
+        if let Some(taper) = taper {
+            extrude["taper"] = json!(taper);
+        }
+        run(&mut s, "solid.extrude", extrude);
+        let (_, _, status, why, faces) = pmi_listed(&mut s).remove(0);
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        if fits {
+            assert_eq!((status.as_str(), faces.len(), written.len()), ("ok", 2, 1), "{what}: {why} {reply}");
+        } else {
+            assert!(status == "unmeasurable" && why.contains("not flat and square to it") && faces.is_empty(), "{what}: {status}: {why}");
+            assert!(written.is_empty() && reply["not_written"].as_array().unwrap().len() == 1, "{what}: {reply}");
+        }
+    }
+}
+
 #[test]
 fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_its_size() {
     // RFC 0025's S1a plate: datums A, B and C, a ⌀12 ±0.05 hole dimension on the Front plane, and

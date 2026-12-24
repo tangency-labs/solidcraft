@@ -4,18 +4,18 @@
 //!
 //! A dimension is put on faces its sketch's curves made, found by their persistent names
 //! (`F2:side:c1`, and the pieces of one a later feature cut), and only where they are what it
-//! measures: exact cylinders about its circle, or flat faces square to it through its ends. A side
-//! drawn in collinear lines is one face, which each of them made. A copy a pattern or a mirror made
-//! isn't one of them, and neither is a face named only from its geometry. One that isn't found, whose
-//! body a Move or an Align took away from its sketch, or that several bodies fit, says why instead;
-//! it is never put on the nearest face.
+//! measures: exact cylinders about its circle, or flat faces square to it through its ends, as far as
+//! the body reaches. A side drawn in collinear lines is one face, which each of them made. A copy a
+//! pattern or a mirror made isn't one of them, and neither is a face named only from its geometry. One
+//! that isn't found, whose body a Move or an Align took away from its sketch, that several bodies fit,
+//! or that its sketch isn't solved to, says why instead; it is never put on the nearest face.
 
 use cad_geom::vec_geom::polyline_distance;
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{FaceSurface, face_surface, same_surface};
-use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimFrame, DimensionRole, dim_frame};
+use solidcraft_sketch::{CONSISTENT, Constraint, ConstraintKind, CurveKind, DimFrame, DimensionRole, dim_frame, kind_residual, measure_dimension};
 
 use crate::drawing::dimension::{MAX_CANDIDATES, gone};
 use crate::history_names::Names;
@@ -27,10 +27,9 @@ use crate::{Document, Feature, FeatureKind, Model, ModelBody, ModelState, Solved
 /// How far apart two places in the sketch may be and still be one, mm: well over what its solver
 /// leaves between them. The same wherever the part lies.
 const AGREES: f64 = 1e-6;
-/// How far a line square to the dimension may run along it, mm for each mm of its length.
+/// How far a line taken as square to the dimension may run along it, mm for each mm of its length.
+/// The face it made is then compared as far as its body reaches.
 const SKEW: f64 = 1e-6;
-/// How near the cosine of the angle between a flat face's normal and the dimension is to 1.
-const SQUARE: f64 = 1.0 - 1e-12;
 
 /// A sketch dimension that is part of the design's PMI, and the faces it is on.
 #[derive(Clone, Debug)]
@@ -182,6 +181,7 @@ impl<'a> Made<'a> {
         if self.users.is_empty() {
             return Err(Status::Unmeasurable("no feature is made from its sketch yet, so it measures no face of the part".into()));
         }
+        self.solved_to(c)?;
         let direction = match dim_frame(&self.solved.sketch, &c.kind) {
             Some(DimFrame::Linear { dir, .. }) => Some(self.solved.plane.dir_to_world(dir)),
             _ => None,
@@ -221,6 +221,36 @@ impl<'a> Made<'a> {
         }
     }
 
+    /// Refuses a dimension the sketch doesn't have. A sketch that can't be solved keeps the geometry
+    /// it had, and the part is made from that. Read from the geometry, not from the solve's report:
+    /// that also names the dimensions in the conflict which still hold there.
+    fn solved_to(&self, c: &Constraint) -> std::result::Result<(), Status> {
+        let sketch = &self.solved.sketch;
+        let off = if c.driven {
+            // It constrains nothing, and says what it measured last.
+            measure_dimension(sketch, &c.kind).zip(c.kind.value()).map_or(0.0, |(now, said)| (now - said).abs())
+        } else {
+            kind_residual(sketch, &c.kind)
+        };
+        if off <= CONSISTENT {
+            return Ok(());
+        }
+        let report = &self.solved.report;
+        let why = if report.keeps_orientation() {
+            "a sketch group holds it, so the sketch is solved without it".to_owned()
+        } else {
+            report.failure(|failing| format!("its constraints conflict ({failing})"))
+        };
+        Err(Status::Failed(format!("sketch `{}` isn't solved to this dimension: {why}", self.solved.name)))
+    }
+
+    /// Whether `wall` lies on the surface `drawn`, by its body's own tolerance and as far as the
+    /// body reaches.
+    fn lies_on(&self, wall: &Wall, drawn: &FaceSurface) -> bool {
+        let (Some(b), Some(surface)) = (self.state.bodies.get(wall.body), &wall.surface) else { return false };
+        b.body.exact_bounds().is_ok_and(|reach| same_surface(surface, drawn, on_tolerance(b), &reach))
+    }
+
     /// The cylinder circle or arc `curve` made, on one body.
     fn round(&self, curve: usize) -> std::result::Result<On, Status> {
         let found = self.cylinders(curve)?;
@@ -239,12 +269,7 @@ impl<'a> Made<'a> {
         let axis = UnitVec3::from_unit(self.solved.plane.normal()).ok_or_else(no_place)?;
         let drawn = FaceSurface::Cylinder { origin: self.solved.plane.to_world(centre), axis, radius };
         let made = self.made_by(|c| c == curve)?;
-        // One surface with the cylinder drawn, as far as its body reaches.
-        let is_drawn = |w: &Wall| {
-            let (Some(b), Some(surface)) = (self.state.bodies.get(w.body), &w.surface) else { return false };
-            b.body.exact_bounds().is_ok_and(|reach| same_surface(surface, &drawn, on_tolerance(b), &reach))
-        };
-        let round: Vec<&Wall> = made.iter().copied().filter(|w| is_drawn(w)).collect();
+        let round: Vec<&Wall> = made.iter().copied().filter(|w| self.lies_on(w, &drawn)).collect();
         if round.is_empty() {
             let cylinders = made.iter().copied().filter(|w| matches!(w.surface, Some(FaceSurface::Cylinder { .. })));
             let what = "is not a cylinder of the sketch's radius where the sketch has it (a tapered or moved one is not)";
@@ -304,17 +329,14 @@ impl<'a> Made<'a> {
             return Err(no_place());
         }
         let made = self.made_by(|curve| lines.contains(&curve))?;
-        // Compared where the sketch has a line that made it, by the body's own tolerance: how far
-        // the face's plane is given from there, or the part lies from the origin, doesn't count.
+        let normal = UnitVec3::from_unit(square.normal()).ok_or_else(no_place)?;
+        // Compared with the plane square to the dimension through a line that made the face: one that
+        // leans away from it up a tall part, or along a long side, isn't that plane.
         let is_drawn = |w: &Wall| {
-            let (Some(b), Some(FaceSurface::Plane { normal, point })) = (self.state.bodies.get(w.body), &w.surface) else { return false };
-            let Some(face) = Plane::from_normal(*point, *normal) else { return false };
-            let along = square.normal();
-            lines.iter().filter(|l| w.made_by(self.id(**l))).any(|line| {
-                self.line_ends(*line).is_ok_and(|(from, to)| {
-                    [along, -along].iter().any(|n| [from, to].iter().all(|at| face.matches_oriented_face(*at, *n, SQUARE, on_tolerance(b))))
-                })
-            })
+            lines
+                .iter()
+                .filter(|l| w.made_by(self.id(**l)))
+                .any(|l| self.line_ends(*l).is_ok_and(|(point, _)| self.lies_on(w, &FaceSurface::Plane { normal, point })))
         };
         let flat: Vec<&Wall> = made.iter().copied().filter(|w| is_drawn(w)).collect();
         if flat.is_empty() {
