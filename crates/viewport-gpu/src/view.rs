@@ -16,6 +16,7 @@ use cad_values::Vec3;
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::environment::Environment;
+pub use crate::environment::expect_classic;
 use crate::pbr;
 
 mod ao;
@@ -1774,8 +1775,8 @@ pub struct Frame {
     pub hatch: [[f32; 3]; solidcraft_viewport::hatch::HATCH_COLOURS],
     /// The world's up direction and 1 to shade in linear light with a sky fill that follows it
     /// (#7974); 0 shades as before. Plus 2: opaque faces get their material finish (a palette
-    /// entry's PBR material, else a satin one) in a studio around that up direction. Zero (the
-    /// product preview, captures): lit as before.
+    /// entry's PBR material, else a satin one) in a studio around that up direction; plus 8: in the
+    /// classic look. Zero (the product preview, captures): lit as before.
     pub sky: [f32; 4],
     /// Bodies being dragged (a component's Move triad), drawn moved; `None`: none.
     pub moving: Option<MovingLayer>,
@@ -5871,7 +5872,9 @@ impl Renderer {
                 None,
             ));
         }
-        res.uniform_bgl.environment.upload(queue);
+        if let Some(light) = crate::environment::Light::of(cb.sky[3]) {
+            res.uniform_bgl.environment.upload(queue, light);
+        }
         res.motions.set(queue, &cb.motions);
         let tess = res.tess.as_ref().map(|t| (t, &mut *encoder));
         uploads.push(res.pic.model.take_sharing(
@@ -10800,6 +10803,23 @@ mod glass_tests {
         frame.product = true;
         let preview = middle(&render_frame(&mut r, &device, &queue, &frame, true));
         assert!(preview[2] > preview[0] + 60, "the preview shows its own blue square: {preview:?}");
+    }
+
+    /// A device lost before or during the startup check ends it with `DeviceLost` instead of
+    /// waiting on the lost device, which panics inside wgpu (#35617).
+    #[test]
+    fn startup_msaa_check_on_a_lost_device_returns_an_error() {
+        let (_adapter, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(d) => d,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the startup check needs a GPU: {e}"),
+        };
+        let depth = crate::depth_format(&device, true);
+        let window = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let mut renderer = Renderer::with_window_target(&device, GpuTarget { depth: Some(depth), ..window }, window, None);
+        let lost = crate::DeviceLost::default();
+        lost.mark("test: device lost");
+        assert!(matches!(renderer.check_msaa_watching(&device, &queue, &lost), Err(crate::GpuError::DeviceLost)));
     }
 
     /// The startup check that picks the viewport's anti-aliasing: it passes where the device

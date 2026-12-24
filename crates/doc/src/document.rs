@@ -293,7 +293,13 @@ pub enum ProfileSel {
     /// to it nor cutting it (as for `All`). Worked out again from the sketch on
     /// every evaluation, so it follows an outline drawn again with new curves (#33362). Saved as
     /// `{"type": "drawn_material"}`; older designs saved the curves of the profiles it took.
+    /// A gap is told apart from material by even-odd containment in each drawn loop, so what a
+    /// self-crossing loop covers twice stays out, as 0.69.0 built it.
     DrawnMaterial,
+    /// [`Self::DrawnMaterial`] that keeps what a self-crossing loop covers twice (nonzero
+    /// winding, #31336): what a feature made or picked now saves. Saved as
+    /// `{"type": "drawn_material_filled"}`.
+    DrawnMaterialFilled,
     /// Profiles by index in the solved sketch's profile list.
     Indices { indices: Vec<usize> },
     /// Profiles whose outer loop is made of exactly these curves, or pieces of them where other
@@ -336,6 +342,13 @@ pub enum ProfileSel {
     /// finds its region and a curve pick its curves after a parameter change. An entry is a
     /// selection of one profile and never a mixed list itself; the profiles come in entry order.
     Mixed { picks: Vec<ProfileSel> },
+}
+
+impl ProfileSel {
+    /// Whether this is the default pick, with or without its twice-covered regions.
+    pub fn is_drawn_material(&self) -> bool {
+        matches!(self, Self::DrawnMaterial | Self::DrawnMaterialFilled)
+    }
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
@@ -2747,6 +2760,11 @@ pub enum FeatureKind {
         /// when the profile's size changes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         locate: Option<[f64; 2]>,
+        /// How far the profile is moved from its `anchor`, [a, b] along its own axes as drawn
+        /// (mirrored when the member is). Measured from the anchor at every rebuild, so the member
+        /// keeps its place when the profile's size changes. `locate` goes before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<[f64; 2]>,
         /// How two members ending at one point are cut (default none: ends square to their lines).
         #[serde(default, skip_serializing_if = "crate::frame::CornerType::is_none")]
         corner: crate::frame::CornerType,
@@ -3419,6 +3437,11 @@ pub enum FeatureKind {
         /// Where the wire ends; axial when absent.
         #[serde(default, skip_serializing_if = "CoilEndCut::is_axial")]
         end_cut: CoilEndCut,
+        /// How the coil was sized when it was made (#31021): the dialog's mode, the height as
+        /// typed and what it measures, so editing reopens it as it was made. The coil itself
+        /// reads only `pitch` and `turns`. Absent in older designs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sizing: Option<CoilSizing>,
         #[serde(default)]
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4223,12 +4246,14 @@ pub enum FeatureKind {
         /// sections' planes, exactly, as a solid loft's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_ends: bool,
-        /// Sections on 3D sketch curves, with both ends g0 and no guide rails, are sampled at
-        /// stations into one blended face, as designs saved before #32055 built them, so their
+        /// Sections on 3D sketch curves or a body's edges, with both ends g0 and no guide rails,
+        /// are sampled at stations into one blended face, as designs saved before #32055 (3D
+        /// sketch curves) and #36112 (a body's edges) built them, so their
         /// result and what refers to its faces and edges stay as they were
-        /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
+        /// (`format/v95/surface-loft-sampled-sections.rs`,
+        /// `format/pending/surface-loft-edge-sections.rs`). Off for a new surface loft and
         /// after any redefine: the loft then runs through the sections' own curves, exactly, as
-        /// one with guide rails always did. Closed sections, which the blend never built, are
+        /// one with guide rails always did. Closed 3D sketch sections, which the blend never built, are
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
@@ -4621,6 +4646,11 @@ pub enum FeatureKind {
         /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
+        /// Where `a` and `b` keep their points (#37978): set, each in the frame of the body it lies
+        /// on; unset, as designs saved before it keep them, in the frame of the feature's component,
+        /// and both are read in the first surface's frame, as those designs were built.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
@@ -4646,6 +4676,9 @@ pub enum FeatureKind {
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// As [`FeatureKind::SurfaceFillet`]'s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     Move {
         bodies: Vec<BodyName>,
@@ -5756,6 +5789,29 @@ impl CoilEndCut {
         *self == Self::Axial
     }
 }
+
+/// How a coil was sized when it was made: which two of revolutions, height and pitch the dialog
+/// took, the height as typed and what the height measures (#31021, #20674, #20736). Kept with
+/// the feature so editing reopens the coil as it was made; the built coil reads only `pitch` and
+/// `turns`. Its expressions are not inputs: they are what the dialog was given, and a walked
+/// height would name a parameter the coil does not take.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoilSizing {
+    /// The dialog's Size by: `height_pitch` is height and pitch, `height_revolutions` is height
+    /// and revolutions; absent is revolutions and pitch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_by: Option<String>,
+    /// The height as typed, as an expression, before it worked out the turns; a parameter-driven
+    /// height keeps its parameter here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<Expr>,
+    /// What the height measures: absent or `center_line` is the helix's centre line, `overall`
+    /// the coil end to end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_measure: Option<String>,
+}
+
+impl crate::walk::Walk for CoilSizing {}
 
 fn is_zero_i8(v: &i8) -> bool {
     *v == 0
@@ -7183,7 +7239,9 @@ pub struct Feature {
     pub least_face_piece_order: bool,
     /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
     /// made the body and the least name of the faces the cut made on that piece
-    /// (`lineage::order_lumps`), saved as `[[id, name]]`. `Some([])` on a cut made since then until
+    /// (`lineage::order_lumps`), saved as `[[id, name]]`. A join, pattern, or mirror that keeps
+    /// touching pieces apart records it too (#37253), with the name of a face the body had that
+    /// only that piece holds. `Some([])` on a cut made since then until
     /// it first splits a body. If it then splits one body, its largest piece keeps the name, and the
     /// next command that pins body names (not a drag or deferred evaluation) stores its key here,
     /// after which the name stays on that piece; a cut whose one split body cannot be measured
@@ -7191,6 +7249,8 @@ pub struct Feature {
     /// several bodies one feature made, the record becomes `None`. `None` on older cuts and other
     /// features too. Those, and a body split only after the record was stored, have their pieces
     /// ordered by their faces alone.
+    /// A join an older build made has it stored as its design opens, where the saved bodies tell
+    /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_kept_by: Option<Vec<(u64, String)>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
@@ -7932,6 +7992,10 @@ pub struct Document {
     /// ignored by equality.
     #[serde(skip)]
     pub faces_renumbered: bool,
+    /// An older build saved this design, and may have named the pieces a join split a body into otherwise
+    /// than this one (#37253): the open compares them with its saved bodies. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub pieces_named_before: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
     pub body_name_log: BodyNameLog,
@@ -8745,6 +8809,7 @@ impl Document {
         Document {
             load_warnings: Vec::new(),
             faces_renumbered: false,
+            pieces_named_before: false,
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
@@ -9230,6 +9295,7 @@ impl Document {
         let Document {
             load_warnings,
             faces_renumbered: _,
+            pieces_named_before: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             body_name_log: _,
