@@ -99,9 +99,7 @@ use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::TemporaryMove;
 use crate::topology::face::p2 as face;
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
-use crate::topology::{
-    edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, RegionId, VertexId,
-};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
 use crate::EntityRef;
 
 mod arena_pair;
@@ -1760,20 +1758,8 @@ fn remate_edges_beside(
     Ok(())
 }
 
-/// A face [`classify_edge_faces`] put off: the common edge (the primary's and the other's), whether
-/// the face is the other operand's, and its edge use there.
-type PutOff = (EdgeId, EdgeId, bool, EdgeuseId);
-
 // One direction of the common-edge face classification. Coincidence is always
 // recorded primary-to-other, including when reached from an other edge use.
-//
-// Not upstream (#38848): with `put_off` given, a face whose side this edge does not decide by
-// itself ([`edge::find_radial_sector_at_edge`]) is put on that list, not classified, so that
-// another of its common edges, where the walls cross at a clear angle, gives its class. Beside a
-// near miss an edge can run at less than 10 degrees from end to end (a sphere of radius 4 whose
-// wall a cylinder passes by 2.6e-7), and the steps off it, the walls within the tolerance of
-// each other, read either side: the first edge met put the cylinder's outside in the ball. The
-// edge uses put off come back as `only`, one at a time, for the faces no other edge classified.
 fn classify_edge_faces(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Brep,
@@ -1786,8 +1772,6 @@ fn classify_edge_faces(
     edge_id: EdgeId,
     other_edge: EdgeId,
     reverse: bool,
-    only: Option<EdgeuseId>,
-    mut put_off: Option<&mut Vec<PutOff>>,
     faces: &mut Faces,
 ) -> Result<bool> {
     let edgeuses = if reverse {
@@ -1796,9 +1780,6 @@ fn classify_edge_faces(
         edge::edgeuses(primary, edge_id, None, None)?
     };
     for &edgeuse in edgeuses.iter().step_by(2) {
-        if only.is_some_and(|one| one != edgeuse) {
-            continue;
-        }
         let (source, source_marks, source_k, mark) = if reverse {
             (&*other, &state.other_marks, kernels.other(), marks.1)
         } else {
@@ -1815,9 +1796,7 @@ fn classify_edge_faces(
         )?;
         let source_marked = source_marks.is_marked(source_k, Entity::Face(source_face), mark);
         if source_marked
-            && (only.is_some()
-                || operation != BooleanOperation::Difference
-                || state.intersection_loop_closed)
+            && (operation != BooleanOperation::Difference || state.intersection_loop_closed)
         {
             continue;
         }
@@ -1968,31 +1947,6 @@ fn classify_edge_faces(
         // Check missing sectors above even for faces classified at another edge.
         if source_marked {
             continue;
-        }
-        if let (Some(put_off), None) = (put_off.as_deref_mut(), sector.coincident_faceuse) {
-            let clear = if reverse {
-                ignored(edge::find_radial_sector_at_edge(
-                    kernels.primary,
-                    primary,
-                    edge_id,
-                    Some(&mut *other),
-                    edgeuse,
-                    OrientType::Same,
-                ))?
-            } else {
-                ignored(edge::find_radial_sector_at_edge(
-                    kernels.other(),
-                    other,
-                    other_edge,
-                    Some(&mut *primary),
-                    edgeuse,
-                    OrientType::Same,
-                ))?
-            };
-            if clear.flatten().is_none() {
-                put_off.push((edge_id, other_edge, reverse, edgeuse));
-                continue;
-            }
         }
         if let Some(found) = sector.coincident_faceuse {
             let source_fu = linked(
@@ -2573,7 +2527,11 @@ fn clear_edges_disagree(
 /// the edge, and the set lies on the side its face leaves the edge on. A set holding two (the
 /// face on either side of an edge drawn inside it, or both faces of an edge the sheet only
 /// touches from outside) reaches round to the other side.
-fn on_one_side(b: &Brep, edgeuses: &[EdgeuseId], faces: &[FaceId]) -> Result<bool> {
+fn on_one_side(
+    b: &Brep,
+    edgeuses: &[crate::topology::EdgeuseId],
+    faces: &[FaceId],
+) -> Result<bool> {
     let mut found = false;
     for &edgeuse in edgeuses.iter().step_by(2) {
         if eu::is_shell_edgeuse(b, edgeuse)? {
@@ -2773,7 +2731,7 @@ fn witness(
     other: &mut Brep,
     in_other: bool,
     face: FaceId,
-    edgeuse: EdgeuseId,
+    edgeuse: crate::topology::EdgeuseId,
     (edge_id, other_edge): (EdgeId, EdgeId),
     operation: BooleanOperation,
     recorded: bool,
@@ -4610,60 +4568,36 @@ fn editing_stages(
             .copied()
             .zip(state.other_edges.iter().copied())
             .collect();
-        // only a closed loop cuts the boundary through, so that any common edge of a face may
-        // speak for it: with an open one a face can lie on both sides
-        let put_off_unclear = state.intersection_loop_closed
-            && matches!(
+        for (e, oe) in edge_pairs {
+            if !classify_edge_faces(
+                kernels,
+                primary,
+                other,
+                attributes,
+                state,
+                intersector,
                 operation,
-                BooleanOperation::Union
-                    | BooleanOperation::Difference
-                    | BooleanOperation::Intersection
-            );
-        let mut put_off = Vec::new();
-        'pairs: for (e, oe) in edge_pairs {
-            for reverse in [false, true] {
-                if !classify_edge_faces(
-                    kernels,
-                    primary,
-                    other,
-                    attributes,
-                    state,
-                    intersector,
-                    operation,
-                    marks,
-                    e,
-                    oe,
-                    reverse,
-                    None,
-                    put_off_unclear.then_some(&mut put_off),
-                    faces,
-                )? {
-                    done = false;
-                    break 'pairs;
-                }
-            }
-        }
-        if done {
-            for (e, oe, reverse, edgeuse) in put_off {
-                if !classify_edge_faces(
-                    kernels,
-                    primary,
-                    other,
-                    attributes,
-                    state,
-                    intersector,
-                    operation,
-                    marks,
-                    e,
-                    oe,
-                    reverse,
-                    Some(edgeuse),
-                    None,
-                    faces,
-                )? {
-                    done = false;
-                    break;
-                }
+                marks,
+                e,
+                oe,
+                false,
+                faces,
+            )? || !classify_edge_faces(
+                kernels,
+                primary,
+                other,
+                attributes,
+                state,
+                intersector,
+                operation,
+                marks,
+                e,
+                oe,
+                true,
+                faces,
+            )? {
+                done = false;
+                break;
             }
         }
         if done {

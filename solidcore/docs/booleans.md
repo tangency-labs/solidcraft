@@ -210,15 +210,6 @@ hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's ot
 walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
 class: `region_keep` reads its void flag.
 
-A third thing differs (#38848): a face whose side only a step off its first common edge would read
-is put off (`classify_edge_faces`, `boolean/merge/p4.rs`), and another of its common edges, met
-later in the same order, classifies it if its binormals decide there. The edges put off are read
-with steps, as before, for the faces that no other edge classified. Beside a near miss a whole edge
-can run under 10°: where a cylinder passes a ball's wall by 2.6e-7 from inside, one such edge put
-the cylinder's outside in the ball, and the intersection was the whole cylinder. Coincident faces
-are not put off, and none is where the intersection loop stays open (§8): a face can then lie on
-both sides, and no edge speaks for all of it.
-
 A sector whose faces coincide is the coincident case of §5.
 
 **A sector read off the edge.** A face can cross the other body's face close beside the edge the two
