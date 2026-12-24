@@ -1858,6 +1858,9 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     let all_edgeless = all_edgeless(app, bodies);
     let one = bodies.len() == 1;
     let locked = bodies.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
+    // Delete takes a body from every placement of its part, so one locked on any of them stays.
+    let kept = app.session.locked_on_any_placement(bodies.iter().map(String::as_str));
+    let kept = bodies.iter().all(|b| kept.contains(b));
     let items = json!(bodies.iter().map(|b| json!({"type": "body", "name": b})).collect::<Vec<_>>());
     let several = rename_selected(app, bodies);
     let mut v = vec![
@@ -1876,7 +1879,7 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(crate::edit_clipboard::can_cut(app)),
         act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(crate::edit_clipboard::something_to_copy(app)),
         act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")).on(crate::edit_clipboard::can_paste(app)),
-        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": items })).on(!locked),
+        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": items })).on(!kept),
         cmd(app, "solid.remove", "Remove").with(json!({ "bodies": names })).on(!locked),
         // F2 renames the selection: with several bodies selected, it is Rename Selected Bodies.
         act("ui.rename", "Rename", "rename").key(if several.is_some() { "" } else { "F2" }).with(json!({ "body": bodies.first() })).on(one),
@@ -6520,6 +6523,37 @@ mod tests {
         let show = item(&h, "Lid (K:2)");
         run_item(&mut h.app, &show, Pos2::ZERO);
         assert!(h.app.session.doc.edgeless_bodies.is_empty(), "shown again");
+    }
+
+    /// A body locked on one placement of its part is deleted from no other: Delete is off in the
+    /// other's menu too, and a picked copy, or a face of a locked mesh, is left out of what the
+    /// Delete key takes.
+    #[test]
+    fn a_body_locked_on_one_placement_is_not_deleted_from_another() {
+        let mut h = crate::preselect_tests::mesh_conversion_harness();
+        h.app.run("component.create", json!({"name": "K"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "Lid"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]})).unwrap();
+        let picks = [json!({"type": "body", "name": "Lid (K:2)"}), json!({"type": "face", "body": "Mesh", "index": 0, "point": [0, 0, 0]})];
+        for (pick, name) in picks.iter().zip(["Lid", "Mesh"]) {
+            h.app.run("select.set", json!({"items": [pick]})).unwrap();
+            let taken = |h: &Harness| crate::delete::selection_params(&h.app)["items"].as_array().map(Vec::len);
+            assert_eq!(taken(&h), Some(1), "{name} unlocked");
+            h.app.session.visibility.locked_bodies = vec![name.into()];
+            assert_eq!(taken(&h), Some(0), "{name} locked");
+            h.app.session.visibility.locked_bodies.clear();
+        }
+        let delete = |h: &Harness| {
+            items(&h.app, &Target::Body { name: "Lid (K:2)".into() })
+                .into_iter()
+                .find(|i| i.id == "ui.delete")
+                .expect("body menu offers Delete")
+                .enabled
+        };
+        assert!(delete(&h));
+        h.app.session.visibility.locked_bodies = vec!["Lid".into()];
+        assert!(!delete(&h), "locked on the first placement");
     }
 
     /// A mesh body's menu turns its triangle edges on and off (`body.triangle_edges`); a solid's

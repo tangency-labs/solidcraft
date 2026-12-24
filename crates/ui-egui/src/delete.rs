@@ -27,7 +27,19 @@ pub struct Pending {
 pub fn selection_params(app: &SolveApp) -> Value {
     use solidcraft_engine::Sel;
     let mut items: Vec<Sel> = Vec::new();
-    for s in app.session.selection.iter().filter(|s| !matches!(s, Sel::Body { name } if app.session.locked_on_any_placement(name))) {
+    let locked = app.session.locked_on_any_placement(app.session.selection.iter().filter_map(|s| match s {
+        Sel::Body { name } | Sel::Face { body: name, .. } => Some(name.as_str()),
+        _ => None,
+    }));
+    let stays = |s: &&Sel| match s {
+        Sel::Body { name } => locked.contains(name),
+        // A face of a mesh stands for the whole mesh.
+        Sel::Face { body, .. } => {
+            locked.contains(body) && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh())
+        }
+        _ => false,
+    };
+    for s in app.session.selection.iter().filter(|s| !stays(s)) {
         // A MidPoint glyph shared by lines whose midpoints meet removes every constraint it
         // shows, and the point they shared when nothing else holds it.
         let group = match s {

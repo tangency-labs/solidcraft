@@ -1190,17 +1190,18 @@ mod tests {
             // Deleting every body leaves one that is locked on either placement.
             for locked in ["Lid", lid.as_str()] {
                 s.visibility.locked_bodies = vec![locked.to_string()];
-                assert!(s.locked_on_any_placement("Lid") && s.locked_on_any_placement(&lid) && !s.locked_on_any_placement("Base"), "{locked}");
+                let found = s.locked_on_any_placement(["Lid", lid.as_str(), "Base"]);
+                assert_eq!(found, [String::from("Lid"), lid.clone()].into(), "{locked}");
                 assert_eq!(run(&mut s, "selection.delete", json!({"all_bodies": true}))["bodies"], json!(["Base"]), "{locked} is locked");
                 run(&mut s, "edit.undo", json!({}));
             }
         }
     }
 
-    /// Two placements that show different bodies under one name: a pick takes the first, the one
-    /// the same name reads everywhere else, and never the other body.
+    /// Two placements that show different bodies under one name: the name means neither, so a
+    /// delete of it is refused and takes no body.
     #[test]
-    fn a_name_two_placements_share_is_the_first_ones_body() {
+    fn a_name_two_placements_share_deletes_neither_body() {
         let mut s = Session::default();
         for (component, body) in [("A (B", "C"), ("B", "C (A")] {
             run(&mut s, "component.create", json!({"name": component}));
@@ -1210,9 +1211,11 @@ mod tests {
         for component in ["A (B", "B"] {
             run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20, 0, 0]}));
         }
-        for (name, first) in s.body_frames().iter().map(|(world, ..)| (world.clone(), s.own_body_name(world).unwrap())).collect::<Vec<_>>() {
-            assert_eq!(s.own_body_names(vec![name.clone()]), [first], "{name}");
-        }
+        let shown: Vec<String> = s.body_frames().iter().map(|(world, ..)| world.clone()).collect();
+        let shared = shown.iter().find(|name| shown.iter().filter(|other| other == name).count() == 2).unwrap_or_else(|| panic!("{shown:?}"));
+        let e = s.execute("selection.delete", &json!({"items": [{"type": "body", "name": shared}]})).unwrap_err().to_string();
+        assert!(e.contains(&format!("no body `{shared}`")), "{e}");
+        assert_eq!(bodies(&s), 2);
     }
 
     /// A body removed from a part placed several times leaves no hide, lock or see-through behind in

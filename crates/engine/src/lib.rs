@@ -4104,25 +4104,35 @@ impl Session {
         let st = self.model.state();
         let own: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
         let copies: std::collections::HashSet<&str> = names.into_iter().filter(|name| !own.contains(name)).collect();
-        let mut out = std::collections::HashMap::new();
+        let mut out: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
         if copies.is_empty() {
-            return out;
+            return Default::default();
         }
         for (world, own, _) in self.body_frames().iter().filter(|(world, ..)| copies.contains(world.as_str())) {
-            // Two placements can show one name: the first has it, as in `own_body_name`.
-            out.entry(world.clone()).or_insert_with(|| own.clone());
+            // Two placements can show different bodies under one name: it means neither of them.
+            out.entry(world.clone())
+                .and_modify(|had| {
+                    if had.as_ref() != Some(own) {
+                        *had = None;
+                    }
+                })
+                .or_insert_with(|| Some(own.clone()));
         }
-        out
+        out.into_iter().filter_map(|(world, own)| Some((world, own?))).collect()
     }
 
-    /// Whether the body shown as `name` is locked on that placement of its part or on another one:
+    /// Those of `names` whose body is locked, on the placement that shows it so or on another one:
     /// a delete takes a body from all of them.
-    pub fn locked_on_any_placement(&self, name: &str) -> bool {
+    pub fn locked_on_any_placement<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> std::collections::HashSet<String> {
         let locked = &self.visibility.locked_bodies;
-        if locked.is_empty() || locked.iter().any(|l| l == name) {
-            return !locked.is_empty();
+        if locked.is_empty() {
+            return Default::default();
         }
-        self.own_body_name(name).is_some_and(|own| self.own_body_names(locked.clone()).contains(&own))
+        let names: Vec<&str> = names.into_iter().collect();
+        let copies = self.own_bodies_of_copies(names.iter().copied().chain(locked.iter().map(String::as_str)));
+        let own = |name: &str| copies.get(name).cloned().unwrap_or_else(|| name.to_string());
+        let locked: std::collections::HashSet<String> = locked.iter().map(|name| own(name)).collect();
+        names.into_iter().filter(|name| locked.contains(&own(name))).map(str::to_string).collect()
     }
 
     /// Each of `names` as the model's own body it means, each body once: two placements of a part
