@@ -1244,7 +1244,7 @@ fn feature_row_body(
         editing: crate::timeline::editing_feature(app) == Some(id),
         recent: crate::timeline::last_edited(app, id),
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
-        dim: rolled,
+        dim: rolled && crate::timeline::editing_feature(app) != Some(id),
         suppressed: *suppressed,
         error: error.is_some(),
         warning: warning.is_some(),

@@ -2109,7 +2109,8 @@ impl history_bar::Contents for BarSteps<'_> {
                     editing: editing_feature(app) == Some(*id),
                     recent: last_edited(app, *id),
                     highlighted: strip.from_view.contains(&Some(*id)),
-                    rolled_back: rolled,
+                    // Edit Feature rolls back to before the feature it opens, which is not faded for it.
+                    rolled_back: rolled && editing_feature(app) != Some(*id),
                     suppressed: *suppressed,
                     last_done: at + 1 == self.marker,
                 },
@@ -4937,6 +4938,32 @@ mod tests {
         h.settle();
         assert!(super::editing_feature(&h.app).is_none(), "closed");
         assert!(super::last_edited(&h.app, first.id) && !super::last_edited(&h.app, second), "the first stays marked");
+    }
+
+    /// Edit Feature rolls the History back to before the feature, whose chip stays at full strength
+    /// while the steps after it are faded.
+    #[test]
+    fn the_chip_of_the_feature_open_for_editing_is_not_faded() {
+        let mut h = two_boxes(false);
+        let first = h.app.session.doc.features[0].name.clone();
+        h.call("ui.editFeature", json!({"feature": first}));
+        h.settle();
+        let t = solidcraft_theme::Tokens::get();
+        let accent = crate::workspace::tab_accent(&t, &h.app.ui.tab);
+        let ctx = crate::fonts::test_context();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::panel_inline(&mut h.app, ui));
+        out.textures_delta.clear();
+        let chips: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.size() == egui::vec2(28.0, 28.0) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chips.len(), 2);
+        assert_eq!((chips[0].fill, chips[0].stroke.color), (accent.color.gamma_multiply(0.4), accent.color), "the open one");
+        assert_eq!(chips[1].stroke.color, t.border.gamma_multiply(0.42), "the step after it");
     }
 
     /// Feature numbers start again in every design, so another design's feature with the same
