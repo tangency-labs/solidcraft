@@ -205,3 +205,27 @@ fn a_round_on_the_wall_s_top_does_not_let_the_bores_be_filled() {
     let (inside, column) = (volume(&mut s), (PI * 0.36 - bores) * (10.0 + tip));
     assert!((inside - column).abs() < 1e-6, "{inside} against {column}");
 }
+
+/// A low step with a hole of radius 0.17 down through its wall, both long edges of the wall rounded
+/// by 7.307 at once. The top edge's round leaves 0.421 of the flat wall. The round at the foot would
+/// fill part of the hole, so it isn't built with the floor carried on. Nor is it with the wall
+/// carried on: that kept only the 0.421 beside the flat wall and lost 72.3 mm³ with no message.
+#[test]
+fn a_step_s_foot_is_not_rounded_only_as_high_as_its_flat_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 8.114, 10], "length": 30, "width": 11.886, "height": 7.728, "operation": "join", "targets": ["A"]}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 0.17, "height": 60, "base": [17, 8.728, -20], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}),
+    );
+    let before = volume(&mut s);
+    let said = s.execute("solid.fillet", &json!({"edges": [[5, 8.114, 10], [5, 8.114, 17.728]], "radius": 7.307})).unwrap_err().to_string();
+    assert!(said.contains("larger than the faces beside its edges allow"), "{said}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+}
