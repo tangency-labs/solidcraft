@@ -1134,10 +1134,9 @@ impl Document {
     /// [`Self::inactive_pattern_occurrences`] with what only those placements hold, also while no
     /// configuration suppresses one. The two differ only once the placement a pattern copies is
     /// deleted: the parts inside are then placed by its copies alone, and by nothing while the
-    /// pattern is suppressed or rolled back (#38976).
+    /// pattern is suppressed or rolled back, or once it is deleted too (#38976).
     pub fn unplaced_occurrences(&self) -> std::collections::BTreeSet<u64> {
-        let inactive = self.inactive_pattern_occurrences();
-        if inactive.is_empty() { inactive } else { self.with_unreached(inactive) }
+        self.with_unreached(self.inactive_pattern_occurrences())
     }
 
     /// `inactive` and the occurrences that no other placement reaches from the design.

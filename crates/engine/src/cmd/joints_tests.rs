@@ -3772,10 +3772,19 @@ fn joints_on_parts_a_configuration_suppresses_are_inactive_and_not_floating() {
     run(&mut s, "joint.motion_link", json!({"a": "Belt on Gear", "b": "Shoulder", "ratio": 1}));
     let played = run(&mut s, "motion.play", json!({"study": "Turn", "step": 10}));
     assert!(played["moved"] == true && played["unmoved"] == json!([]), "{played}");
+    run(&mut s, "motion.play", json!({"study": "Turn", "step": 0}));
     run(&mut s, "config.activate", json!({"row": "Off"}));
     let played = run(&mut s, "motion.play", json!({"study": "Turn", "step": 10}));
     let why = played["unmoved"][0]["reason"].as_str().unwrap_or_default();
     assert!(why.starts_with("Belt on Gear: a part it joins is not placed now"), "{played}");
+    // The played value is stored, though P and Q float: with the parts back, the belt is at the
+    // study's 30 degrees and the arm follows it at ratio 1.
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let l = run(&mut s, "joint.list", json!({}));
+    for name in ["Belt on Gear", "Shoulder"] {
+        let j = l["joints"].as_array().unwrap().iter().find(|j| j["name"] == name).unwrap();
+        assert!(j["values"][0]["value"].as_f64().is_some_and(|v| (v - 30.0).abs() < 1e-6), "{j}");
+    }
 }
 
 /// A joint held from a position marker is inactive while the marker is rolled back, and a played
@@ -3814,8 +3823,8 @@ fn a_joint_whose_marker_is_rolled_back_is_inactive_and_says_so() {
 
 /// The parts inside a patterned subassembly are placed by its original while the pattern is
 /// suppressed, so their joint stays active. Once the original is deleted only the copies hold
-/// them: suppressing or rolling back the pattern then leaves them out, and their joint is inactive
-/// and in no floating chain (#38976).
+/// them: suppressing, rolling back or deleting the pattern then leaves them out, and their joint is
+/// inactive and in no floating chain (#38976).
 #[test]
 fn a_joint_inside_a_patterned_subassembly_is_inactive_once_nothing_places_it() {
     let mut s = Session::default();
@@ -3860,6 +3869,10 @@ fn a_joint_inside_a_patterned_subassembly_is_inactive_once_nothing_places_it() {
     check(&mut s, true);
     let before = s.doc.feature_index(row).unwrap();
     run(&mut s, "timeline.rollback", json!({"position": before}));
+    check(&mut s, false);
+    run(&mut s, "timeline.roll_to", json!({}));
+    check(&mut s, true);
+    run(&mut s, "timeline.delete", json!({"feature": row}));
     check(&mut s, false);
 }
 

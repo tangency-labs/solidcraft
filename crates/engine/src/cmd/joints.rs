@@ -722,8 +722,8 @@ pub(crate) fn effective_values(s: &Session, id: u64) -> Option<Vec<Value>> {
     effective_value_list(s, id).map(|list| list.into_iter().map(|v| serde_json::to_value(v).unwrap_or_default()).collect())
 }
 
-/// The design's active assembly, also without the parts that only copies of an inactive pattern
-/// hold ([`Document::unplaced_occurrences`]) and the joints on them.
+/// The design's active assembly, also without the parts in a component that nothing places now
+/// ([`Document::unplaced_occurrences`]) and the joints on them.
 fn placed_assembly(doc: &Document) -> Cow<'_, Document> {
     let mut placed = doc.active_assembly();
     let unplaced = doc.unplaced_occurrences();
@@ -781,7 +781,8 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
     // Its value carries through motion links to joints that may move (a suppressed dial too), but
     // the solve leaves out a joint on an inactive placement with its links.
     let left_out = j.uses_any_occurrence(&s.doc.inactive_pattern_occurrences());
-    if !left_out && s.doc.assembly.links.iter().any(|l| l.a == id || l.b == id) {
+    let linked = s.doc.assembly.links.iter().any(|l| l.a == id || l.b == id);
+    if linked && !left_out {
         return None;
     }
     if j.suppressed {
@@ -805,15 +806,22 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
     // group, and the reply says which part is joined to nothing.
     let afloat = !sol.reaches_ground(top(j.a.occurrence)) && !sol.reaches_ground(top(j.b.occurrence));
     let name = occurrence_name(s, top(j.a.occurrence));
-    let why = if left_out || j.uses_any_occurrence(&s.doc.unplaced_occurrences()) {
+    // Only a part inside another component can be unplaced and not `left_out`. For a joint between
+    // top-level parts the walk over every placement is skipped: this runs for each joint asked about.
+    let nested = || s.doc.occurrences.iter().any(|o| o.parent != 0 && j.a.occurrences().chain(j.b.occurrences()).any(|end| end == o.id));
+    let why = if left_out {
         Some("a part it joins is not placed now (the active configuration or its pattern suppresses it, or the timeline is rolled back)")
+    } else if nested() && j.uses_any_occurrence(&s.doc.unplaced_occurrences()) {
+        Some("a part it joins is not placed now (nothing places the component it is in)")
     } else if s.doc.joints_waiting_for_marker().contains(&id) {
         Some("the position marker it is held from is rolled back, so it places nothing now (roll the timeline forward past the marker)")
     } else {
         None
     };
     if let Some(why) = why {
-        return Some((format!("{}: {why}", j.name), afloat.then_some(name)));
+        // A study stores the value of a joint with a motion link as it does with its parts placed:
+        // the joints it drives follow once they are again.
+        return Some((format!("{}: {why}", j.name), (afloat && !linked).then_some(name)));
     }
     if !afloat {
         return None;
