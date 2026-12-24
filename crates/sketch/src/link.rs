@@ -1976,12 +1976,14 @@ impl Sketch {
         Some(geom.iter().enumerate().flat_map(|(i, g)| pieces.remove(&i).unwrap_or_else(|| vec![g.clone()])).collect())
     }
 
-    /// A saved face boundary may split one circular edge at an interior vertex that the
-    /// current body no longer has. Keep the sketch's two pieces when they cover exactly
-    /// the same arc, so saved profiles can still name both of them.
+    /// A saved face boundary may split circular edges at vertices inside them that the current body
+    /// no longer has: a circle was two halves once, so a slot through a ring left its inner and
+    /// outer edge in three pieces each, which are one arc each now (#37119). Keep the sketch's
+    /// pieces where they run head to tail over exactly the same arcs, so saved profiles can still
+    /// name all of them. `None` when that does not account for every curve the link holds.
     fn keep_saved_arc_split(&self, id: &str, geom: &[LinkGeom]) -> Option<Vec<LinkGeom>> {
         let curves = self.link_curves(id);
-        if curves.len() != geom.len().saturating_add(1) || curves.len() > MAX_FAMILY {
+        if curves.len() <= geom.len() || curves.len() > MAX_FAMILY {
             return None;
         }
         let saved_arcs: Vec<_> = curves
@@ -1991,40 +1993,46 @@ impl Sketch {
                 Some((self.point(c)?, self.point(a)?, self.point(b)?))
             })
             .collect();
-        let mut splits = geom.iter().enumerate().filter_map(|(index, edge)| {
-            let LinkGeom::Arc { c, a, b } = *edge else { return None };
+        // The points between the saved pieces that cover the arc from `a` to `b` about `c`.
+        let joins = |c: Vec2, a: Vec2, b: Vec2| -> Option<Vec<Vec2>> {
             let radius = c.dist(a);
             let tolerance = MERGE_TOL * (1.0 + radius);
             let on_circle = |p: Vec2| (p.dist(c) - radius).abs() <= tolerance;
             if !radius.is_finite() || radius <= tolerance || !on_circle(b) || a.dist(b) <= tolerance {
                 return None;
             }
-
-            let mut begins =
-                saved_arcs.iter().filter(|&&(center, start, mid)| center.dist(c) <= tolerance && start.dist(a) <= tolerance && on_circle(mid));
-            let &(_, _, join) = begins.next()?;
-            let mut ends = saved_arcs.iter().filter(|&&(center, mid, end)| center.dist(c) <= tolerance && end.dist(b) <= tolerance && on_circle(mid));
-            let &(_, other_join, _) = ends.next()?;
-            if begins.next().is_some() || ends.next().is_some() || join.dist(other_join) > tolerance {
-                return None;
-            }
-
             let angle_from_start = |p: Vec2| ((p - c).angle() - (a - c).angle()).rem_euclid(TAU);
-            let (middle, sweep) = (angle_from_start(join), angle_from_start(b));
-            let slack = tolerance / radius;
-            if middle <= slack || middle + slack >= sweep {
-                return None;
+            let (sweep, slack) = (angle_from_start(b), tolerance / radius);
+            let (mut at, mut reached, mut joins) = (a, 0.0, Vec::new());
+            loop {
+                let mut next = saved_arcs.iter().filter(|(center, start, _)| center.dist(c) <= tolerance && start.dist(at) <= tolerance);
+                let (Some(&(_, _, end)), None) = (next.next(), next.next()) else { return None };
+                if end.dist(b) <= tolerance {
+                    return Some(joins);
+                }
+                // Every piece goes on toward `b`, so the walk ends.
+                let angle = angle_from_start(end);
+                if !on_circle(end) || angle <= reached + slack || angle + slack >= sweep {
+                    return None;
+                }
+                joins.push(c + (end - c).normalized()? * radius);
+                (at, reached) = (end, angle);
             }
-            let join = c + (join - c).normalized()? * radius;
-            Some((index, [LinkGeom::Arc { c, a, b: join }, LinkGeom::Arc { c, a: join, b }]))
-        });
-        let (index, split) = splits.next()?;
-        if splits.next().is_some() {
-            return None;
+        };
+        let mut expanded = Vec::with_capacity(curves.len());
+        for edge in geom {
+            let LinkGeom::Arc { c, a, b } = *edge else {
+                expanded.push(edge.clone());
+                continue;
+            };
+            let mut from = a;
+            for join in joins(c, a, b).unwrap_or_default() {
+                expanded.push(LinkGeom::Arc { c, a: from, b: join });
+                from = join;
+            }
+            expanded.push(LinkGeom::Arc { c, a: from, b });
         }
-        let mut expanded = geom.to_vec();
-        drop(expanded.splice(index..=index, split));
-        Some(expanded)
+        (expanded.len() == curves.len()).then_some(expanded)
     }
 
     /// `geom` with each spline that runs between the ends of an arc link `id` holds, and stays

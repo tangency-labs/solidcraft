@@ -2465,3 +2465,41 @@ fn intersect_saved_as_chords_redrawn_as_one_ellipse_reports_the_constraint_on_a_
     assert!(matches!(sk.curves[curves[0]].kind, CurveKind::Ellipse { .. }));
     assert!(!sk.link(&link).unwrap().lost);
 }
+
+/// #37119: a ring (radii 5 and 3) with one slot. Its two edges were saved in three pieces each, cut
+/// where the circles' halves met, and are read as one arc each now, in another order.
+#[test]
+fn a_saved_slotted_ring_keeps_all_six_arc_ids_when_both_edges_are_read_whole() {
+    let c = Vec2::new(0.0, 0.0);
+    let at = |r: f64, y: f64| Vec2::new((r * r - y * y).sqrt(), y);
+    let arc = |a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let [(outer_from, outer_to), (inner_from, inner_to)] = [5.0, 3.0].map(|r| (at(r, 1.0), at(r, -1.0)));
+    let halves = |r: f64| [Vec2::new(0.0, r), Vec2::new(0.0, -r)];
+    let pieces = |a: Vec2, b: Vec2, r: f64| {
+        let [top, bottom] = halves(r);
+        [arc(a, top), arc(top, bottom), arc(bottom, b)]
+    };
+    let sides = [LinkGeom::Line(inner_from, outer_from), LinkGeom::Line(outer_to, inner_to)];
+    let saved = [&pieces(outer_from, outer_to, 5.0)[..], &sides, &pieces(inner_from, inner_to, 3.0)].concat();
+    let mut sketch = Sketch::new();
+    let link = sketch.add_link(LinkKind::Project, face(), &saved).unwrap();
+    let ids = |sketch: &Sketch| sketch.link_curves(&link).iter().map(|index| sketch.curves[*index].id.clone()).collect::<Vec<_>>();
+    let before = ids(&sketch);
+    let area = |r: f64| r * r * (std::f64::consts::PI - (1.0 / r).asin()) - (r * r - 1.0).sqrt();
+    let mut one_edge_moved = sketch.clone();
+
+    let fresh = [arc(inner_from, inner_to), sides[1].clone(), arc(outer_from, outer_to), sides[0].clone()];
+    sketch.update_link(&link, &fresh).unwrap();
+    assert_eq!(ids(&sketch), before);
+    let profiles = crate::find_profiles(&sketch);
+    assert_eq!(profiles.len(), 1);
+    assert!((profiles[0].area - (area(5.0) - area(3.0))).abs() < 1e-9, "{}", profiles[0].area);
+
+    // The saved pieces of an inner edge that is another size now are not kept.
+    let (from, to) = (at(3.5, 1.0), at(3.5, -1.0));
+    let moved = [arc(from, to), LinkGeom::Line(outer_to, to), arc(outer_from, outer_to), LinkGeom::Line(from, outer_from)];
+    one_edge_moved.update_link(&link, &moved).unwrap();
+    let profiles = crate::find_profiles(&one_edge_moved);
+    assert_eq!(profiles.len(), 1);
+    assert!((profiles[0].area - (area(5.0) - area(3.5))).abs() < 1e-9, "{}", profiles[0].area);
+}
