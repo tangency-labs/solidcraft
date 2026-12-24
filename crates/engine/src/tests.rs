@@ -2401,6 +2401,7 @@ mod countersink_seat_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
+mod cut_a_hair_off_two_ways;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
 mod drafted_off_xy_saved;

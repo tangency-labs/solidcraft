@@ -20,7 +20,7 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, sized_tolerances, CarriedTolerance,
+    matched_tolerances, matched_tolerances_or_without_planes, sized_tolerances, CarriedTolerance,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -241,34 +241,20 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             latitudes_from_axis(&mut cb, true)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
-        matched_tolerances(k, &mut ca, &mut cb)?;
-        let primary_orig_slots = ca
-            .faces()
-            .ids()
-            .next_back()
-            .map_or(0, |f| f.index().saturating_add(1));
-        let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let carried = CarriedTolerance::of([&ca, &cb])?;
-        let held = if op == BooleanOp::Union {
-            Held::of(k, &[&ca, &cb], expect)?
-        } else {
-            Held::default()
-        };
-        let res = if op == BooleanOp::Union {
-            sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
-        } else {
-            sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
-        };
-        let done = finish_or_refute_empty(
-            k,
-            res,
-            witnesses,
-            expect,
-            contract,
-            primary_orig_slots,
-            carried,
-        )
-        .map(|d| held.refute(k, d));
+        let without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
+        let mut done = matched_pair(k, ca, cb, op, expect, contract);
+        // (#37439) The planes' gap tightened both bodies and that boolean is refused: once more
+        // without it. Only a body proved sound stands in for the refusal.
+        if let (Some(without), true, true) = (without_planes, expect.solid(), refused(&done)) {
+            let again = without
+                .matched(k)
+                .and_then(|(ca, cb)| matched_pair(k, ca, cb, op, expect, Contract::Proved));
+            match again {
+                Ok(Done::Body(..)) => done = again,
+                Err(stop) if stop.is_cancelled() => return Err(stop),
+                _ => {}
+            }
+        }
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -292,6 +278,55 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         (d, _) => d?,
     };
     result(d, Ok(None))
+}
+
+/// Whether the kernel ran `done` to its end and refused the shape: not where it was stopped, or
+/// could not certify what it found.
+fn refused(done: &KernelResult<Done>) -> bool {
+    match done {
+        Ok(Done::Refused(_)) => true,
+        Ok(_) => false,
+        Err(e) => !e.is_unported_or_cancelled() && !e.root_cause().is_not_certified(),
+    }
+}
+
+/// `a` op `b` of operands whose tolerances are matched, with [`boolean_with`]'s checks of the
+/// result.
+fn matched_pair(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    op: BooleanOp,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<Done> {
+    let primary_orig_slots = a
+        .faces()
+        .ids()
+        .next_back()
+        .map_or(0, |f| f.index().saturating_add(1));
+    let witnesses = Witnesses::of(k, &a, &b, op, expect)?;
+    let carried = CarriedTolerance::of([&a, &b])?;
+    let held = if op == BooleanOp::Union {
+        Held::of(k, &[&a, &b], expect)?
+    } else {
+        Held::default()
+    };
+    let res = if op == BooleanOp::Union {
+        sm::boolean_union_constrained(k, a, b).map(|body| (body, None))
+    } else {
+        sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(op))
+    };
+    finish_or_refute_empty(
+        k,
+        res,
+        witnesses,
+        expect,
+        contract,
+        primary_orig_slots,
+        carried,
+    )
+    .map(|d| held.refute(k, d))
 }
 
 /// Union copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
