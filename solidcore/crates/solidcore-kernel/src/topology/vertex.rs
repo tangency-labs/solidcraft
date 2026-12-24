@@ -1553,9 +1553,7 @@ pub fn cover_ends_and_faces(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<()>
     let rounding = crate::nurbs::math::gamma(64) * size;
     let mut reach = edge_end_reach(k, b, v)?;
     for vu in vertexuses(b, v)? {
-        let gap =
-            crate::error::ignored(crate::topology::vertexuse::vertex_face_gap(k, b, vu, true))?
-                .flatten();
+        let gap = crate::error::ignored(vertexuse::vertex_face_gap(k, b, vu, true))?.flatten();
         if let Some(gap) = gap {
             let far = up(gap.gap_3d + rounding);
             if far.is_finite() {
@@ -1564,7 +1562,7 @@ pub fn cover_ends_and_faces(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<()>
         }
     }
     let cover = up(2.0 * reach);
-    let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    let limit = tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
     if reach <= own && cover > own && cover < limit {
         set_tolerance(b, v, cover, true, true)?;
     }
