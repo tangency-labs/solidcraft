@@ -29,7 +29,11 @@
 //! ([`Shape::is_thin`]). The body the cavity is taken from keeps its strip in one piece.
 //!
 //! **When.** Only for an inward shell refused without it (`shell_brep_simple_reporting`): what
-//! builds today is made as before.
+//! builds today is made as before. The strip is judged by its own two neighbours alone, so what
+//! lies beyond them can still make the shell wrong: a round hole whose wall, moved in, comes back
+//! out past a pocket's next side loses that part of its wall (`short_wall` leaves such a strip to
+//! the refusal). A shell made here is therefore taken only where its cavity keeps the wall's
+//! distance from every face that is not open ([`too_near`]).
 //!
 //! References: O. Aichholzer, F. Aurenhammer, D. Alberts, B. Gärtner, "A novel type of skeleton
 //! for polygons", J. UCS 1(12) (1995) 752–761 (the edge event; see `eliminated_strip`).
@@ -49,12 +53,13 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
+use crate::query::api_queries::closest_to_points;
 use crate::surface::surface::exact_pieces::trim_unsnapped;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p5::{make_edge_in_face_with_uv_curve, EdgeInFace};
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::p2 as face2;
-use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "offset::offset_executive::closing_strips";
 
@@ -74,6 +79,10 @@ const SETTLED: f64 = 1e-3;
 /// The cosine between a strip's rail and the normal of the face at its end under which the strip
 /// does not end on that face: it runs on into it.
 const ENDS: f64 = 0.1;
+/// How many tolerances nearer than the wall a point of a cavity may lie to a face ([`too_near`]).
+const NEAR: f64 = 10.0;
+/// The parameters along an edge of a cavity it is looked at ([`too_near`]), of its interval.
+const LOOKS: [f64; 3] = [0.25, 0.5, 0.75];
 /// How many times the body's tolerance long a part at a strip's end must be to be a piece of its
 /// own. A shorter one is no wider than the tolerance unless its rails part at once.
 const SHORTEST: f64 = 10.0;
@@ -970,6 +979,67 @@ pub(super) fn any(
     Ok(false)
 }
 
+/// Whether the inward shell `made` of `original` has a wall thinner than `wall`: a corner of its
+/// cavity, or a point of one of its edges ([`LOOKS`]), nearer than that to a face of `original`
+/// that is not `open`. An inset is nowhere nearer to a face than the wall, also where it runs on
+/// past that face's end to a sharp corner. The corners and edges that `original` has itself lie on
+/// its faces, and those of the rims in the open ones, where an edge can cross the wall: neither is
+/// of the cavity. A point is allowed [`NEAR`] times the larger of its own tolerance and the
+/// body's, and one whose distance cannot be worked out counts as too near.
+///
+/// # Errors
+///
+/// Those of reading and copying the bodies; a cancellation.
+pub(super) fn too_near(
+    k: &mut Kernel,
+    original: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    let mut points: Vec<Point3> = Vec::new();
+    let mut allowed: Vec<f64> = Vec::new();
+    let least = original.tolerance().max(made.tolerance());
+    for &v in made.vertex_list() {
+        points.push(vertex::point(made, v)?);
+        allowed.push(NEAR * least.max(vertex::tolerance(made, v)?));
+    }
+    for &e in made.edge_list() {
+        let Some(curve) = edge::curve(made, e)? else {
+            continue;
+        };
+        let span = edge::interval(made, e)?;
+        for at in LOOKS {
+            points.push(curve.evaluate_point(k, span.evaluate(at))?);
+            allowed.push(NEAR * least.max(edge::tolerance(made, e)?));
+        }
+    }
+    let mut body = original.clone_standing_for_self_keeping_definitions()?;
+    let (opened, walls): (Vec<FaceId>, Vec<FaceId>) = body
+        .face_list()
+        .iter()
+        .copied()
+        .partition(|f| open.contains(f));
+    let mut distances = |faces: &[FaceId]| -> Result<Vec<Option<f64>>> {
+        if faces.is_empty() {
+            return Ok(vec![Some(f64::INFINITY); points.len()]);
+        }
+        closest_to_points(k, &mut body, BrepId::from_index(0), faces, &points)?
+            .into_iter()
+            .map(|found| Ok(ignored(found)?.map(|near| near.distance)))
+            .collect()
+    };
+    let (rims, near) = (distances(&opened)?, distances(&walls)?);
+    Ok(rims
+        .into_iter()
+        .zip(near)
+        .zip(allowed)
+        .any(|((rim, near), allowed)| {
+            let of_the_cavity = !rim.is_some_and(|d| d <= allowed);
+            of_the_cavity && near.is_none_or(|d| d > allowed && d < wall - allowed)
+        }))
+}
+
 /// The shape of `strip` and the parts of it that close at `wall`. `None` where none does, and for
 /// a strip that cannot be measured: it is then left as it is.
 fn closing(
@@ -989,7 +1059,7 @@ fn closing(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{any, split, Splits};
+    use super::{any, split, too_near, Splits};
     use crate::boolean::api_brep::boolean_difference;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
@@ -1032,6 +1102,36 @@ pub(super) mod tests {
         )
         .unwrap();
         boolean_difference(k, block, cutter).unwrap()
+    }
+
+    /// #34749: a cavity nearer to a face than the wall is told, on every side of it, and one that
+    /// keeps the wall is not. The block of 40 x 30 x 30 is hollowed by a box, open at `z = 30`: 5
+    /// from each face; then 4.99 from the face at `x = 0`, and from the bottom, alone. The rim
+    /// lies in the open face and its outer edges on the walls: neither counts.
+    #[test]
+    fn a_cavity_nearer_to_a_face_than_the_wall_is_told() {
+        let hollow = |x: f64, z: f64| {
+            let mut k = Kernel::default();
+            let block = create_box(&mut k, Point3::ZERO, 40.0, 30.0, 30.0).unwrap();
+            let open = [face_at(&block, 30.0)];
+            let copy = create_box(&mut k, Point3::ZERO, 40.0, 30.0, 30.0).unwrap();
+            let tool = create_box(&mut k, Point3::new(x, 5.0, z), 35.0 - x, 20.0, 40.0).unwrap();
+            let made = boolean_difference(&mut k, copy, tool).unwrap();
+            too_near(&mut k, &block, &made, &open, 5.0).unwrap()
+        };
+        assert!(!hollow(5.0, 5.0), "a wall of 5 all round");
+        assert!(!hollow(6.0, 7.0), "thicker on two sides");
+        assert!(hollow(4.99, 5.0), "4.99 at x = 0");
+        assert!(hollow(5.0, 4.99), "4.99 at the bottom");
+    }
+
+    /// The face of the block in the plane `z`.
+    fn face_at(b: &Brep, z: f64) -> FaceId {
+        bp1::faces(b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| corners_of(b, f).iter().all(|p| (p.z - z).abs() < 1e-9))
+            .unwrap()
     }
 
     /// Where along `x` the chamfer's inset by `wall` closes: its neighbours' insets meet in the

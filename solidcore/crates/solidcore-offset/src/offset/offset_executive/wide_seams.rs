@@ -199,11 +199,11 @@ fn mate_seam(
     let Some(((f0, f1), (s0, s1))) = seam_faces(b, e)? else {
         return Ok(None);
     };
-    // (#34749 review) no extension keeps a procedural blend's definition (its net would stand
-    // in for it on the whole face), so a seam whose face would have to extend one, itself or as
-    // an offset's base, is left as it is
+    // (#34749 review) no extension keeps the definition a net carries (the net would stand in for
+    // it on the whole face), so a seam whose face would have to extend one, itself or as an
+    // offset's base, is left as it is
     for (f, s) in [(f0, &s0), (f1, &s1)] {
-        if !extended.get(&f).is_some_and(|&reach| reach >= margin) && is_blend(s) {
+        if !extended.get(&f).is_some_and(|&reach| reach >= margin) && is_defined(s) {
             return Ok(None);
         }
     }
@@ -572,12 +572,14 @@ fn recentre_vertex(
     Ok(true)
 }
 
-/// Whether `s` is a blend, by its kind or by the definition its net carries
-/// ([`Surface::procedural_blend`]), or an offset of one: extending such a face would leave the
-/// definition behind, so its seam is left as the stitch made it (#34749 review).
-fn is_blend(s: &Surface) -> bool {
-    s.procedural_blend().is_some()
-        || matches!(s.kind(), SurfaceKind::OffsetSurface(o) if o.base_surface().procedural_blend().is_some())
+/// Whether `s` is what a definition says rather than its own net: a blend, a swept wall or an
+/// offset sheet, by its kind or by the definition its net carries
+/// ([`Surface::procedural_definition`]), an evaluation copy of a net fitted to one
+/// ([`Surface::net_is_fitted`]), or an offset of such a surface. Extending the face would leave
+/// the definition behind, so its seam is left as the stitch made it (#34749 review).
+fn is_defined(s: &Surface) -> bool {
+    let defined = |s: &Surface| s.procedural_definition().is_some() || s.net_is_fitted();
+    defined(s) || matches!(s.kind(), SurfaceKind::OffsetSurface(o) if defined(o.base_surface()))
 }
 
 fn componentwise(a: Vec3, c: Vec3, pick: fn(f64, f64) -> f64) -> Vec3 {
@@ -626,6 +628,32 @@ mod tests {
             "two uses a face, as the doc says"
         );
         assert_eq!(got, faces);
+    }
+
+    /// (#34749 review) A face whose surface is what a definition says is one whatever the definition:
+    /// a certified offset sheet (a net 2 mm above a flat patch that keeps the patch and the distance)
+    /// is, and so is an offset of it; the bare patch and an offset of that are not.
+    #[test]
+    fn a_net_that_carries_an_offset_definition_is_defined() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Net;
+        use crate::surface::offset_definition::certified_sheet_surface;
+        use crate::surface::offset_surface::OffsetSurface;
+
+        let kernel = Kernel::default();
+        let flat = |z: f64| {
+            let row = |x: f64| [0.0, 10.0].map(|y| CPoint::new(x, y, z, 1.0)).to_vec();
+            let knots = || vec![0.0, 0.0, 10.0, 10.0];
+            Net::new(vec![row(0.0), row(10.0)], 1, 1, knots(), knots()).unwrap()
+        };
+        let bare = Surface::from(BSplineSurface::from_nurb(flat(0.0), false));
+        let sheet = certified_sheet_surface(flat(2.0), bare.clone(), 2.0, 0.0).unwrap();
+        let moved = |s: &Surface| {
+            Surface::from(OffsetSurface::new(&kernel, 1.0, s.clone(), true, 0).unwrap())
+        };
+        assert!(is_defined(&sheet) && is_defined(&moved(&sheet)));
+        assert!(!is_defined(&bare) && !is_defined(&moved(&bare)));
     }
 
     /// A kept extension and a kept vertex move reach the observers (#34749 review): the pass's

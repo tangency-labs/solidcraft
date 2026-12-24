@@ -10,28 +10,37 @@
 //! turns on a radius under the floor of `SmBSplineCurve::Test #13` (a trim) or `#14` (the edge's
 //! curve), and the body is refused.
 //!
+//! Where such a step reaches the border of a surface, the projection onto it keeps the trim inside
+//! by turning its tangent along the border on one side of a knot, and the trim kinks there
+//! (`Test #7`) though the edge's curve runs on smoothly. One edge can have both: a kink in one of its
+//! trims, a turn too sharp in the other. A kink of the edge's own curve (`Test #8`) is a corner the
+//! edge was given, and no bridge is made over it.
+//!
 //! The refits of [`super`] fit the whole curve again, which a long edge with a step in it does not
 //! follow within its tolerance. Here the curve is kept as it is but for a short stretch around each
 //! sharp place, where one cubic piece takes over with the curve's own points and derivatives at
 //! the stretch's ends. A sideways step `w` made over a length `l` turns on a radius of about
 //! `l² / (6 w)`, so a stretch of a hundred tolerances is mostly enough.
 //!
-//! **The order.** The sharp trims alone, against the edge's curve as it is; where that finds
-//! none, the edge's curve and all its trims together, over the same stretches: they carry on
-//! from the same points at the same speed, so they stay together.
+//! **What is bridged.** Where the edge's own curve is smooth, its sharp trims alone, each against
+//! that curve. Where the curve is sharp too, the curve and all the trims together, over the same
+//! stretches: they carry on from the same points at the same speed, so they stay together. Of the
+//! stretches tried, the one whose bridge is proved nearest is taken, the first within the edge's
+//! tolerance.
 //!
 //! **What is held.** Nothing is taken on trust. Every bridged curve passes all tests of its kind
 //! and keeps its ends, and every trim's image is proved within the allowed gap of the edge's curve
 //! over the whole edge, which holds the edge's curve as near to each of its faces' surfaces. The
-//! gap allowed is the edge's own tolerance, or the caller's `most` where that is more; a trim
-//! proved past the edge's tolerance raises it, and its two vertices', to the gap proved. No edge or
-//! vertex is added.
+//! gap allowed is the edge's own tolerance, or what the caller's [`Growth`] lets it grow to, which
+//! is no less than how far off its edge a trim lay before: a trim proved past the edge's tolerance raises it, and its two vertices', to the gap proved, once
+//! the caller has answered that nothing else of the body lies within that. No edge or vertex is
+//! added.
 
 use std::collections::BTreeSet;
 
 use super::{
     check_bspline, failing_params_for_test, has_any_failure, prepared_curve_for_eval,
-    replace_3d_curve_preserving_trims, validate_2d_uv_trim_candidate, HealedTrim, UvClamp, OP,
+    replace_3d_curve_preserving_trims, sound_uv_trim, Growth, HealedTrim, UvClamp, OP,
 };
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result};
@@ -59,10 +68,19 @@ const FIRST_REACH: f64 = 64.0;
 const WIDER: f64 = 4.0;
 /// The farthest a stretch reaches, as a share of the edge's length.
 const MOST_SHARE: f64 = 0.125;
+/// The most reaches tried: from any tolerance an edge has, far fewer come to [`MOST_SHARE`].
+const MOST_REACHES: usize = 64;
+/// How finely a bridge's gap is bounded, as a share of the edge's tolerance: the bound is what the
+/// tolerance is raised to.
+const GAP_FLOOR: f64 = 1e-3;
+/// How far off its edge a trim may lie before it is bridged and still stay about as far off, in the
+/// edge's tolerances ([`SharpEdge::trims_alone`]). Beyond it the trim is no fit of the edge any
+/// more. On the loft of #20595 with both ends open such trims lie 114 tolerances off.
+const MOST_OFF: f64 = 256.0;
 
-/// Bridges the sharp places of `e`'s trims, and of its curve where it has any or where a trim
-/// cannot be bridged beside it, within the edge's tolerance or `most` where that is more. The trims
-/// made anew; empty where nothing is sharp or no bridge passes, and the body is then as it was.
+/// Bridges the sharp places of `e`'s trims, and of its curve where that is sharp too, within the
+/// edge's tolerance or what `growth` lets it grow to. The trims made anew; empty where no trim is
+/// sharp or no bridge passes, and the body is then as it was.
 ///
 /// # Errors
 /// Cancellation and arena/geometry evaluation failures.
@@ -70,22 +88,45 @@ pub(super) fn bridge_sharp_places(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
-    most: f64,
+    growth: Option<&mut Growth<'_>>,
     env: &mut NotifyEnv<'_>,
 ) -> Result<Vec<HealedTrim>> {
-    let Some(sharp) = SharpEdge::read(k, b, e)? else {
+    let ends = edge_ends(k, b, e)?;
+    let Some(trims) = trims_of(k, b, e, &ends)? else {
         return Ok(Vec::new());
     };
-    if sharp.places.is_empty() {
-        if let Some(made) = sharp.trims_alone(k, b, most)? {
-            return install(b, e, made);
+    if trims.of_splines.iter().all(|t| t.places.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let Some(sharp) = SharpEdge::read(k, b, e, trims, ends)? else {
+        return Ok(Vec::new());
+    };
+    let leave = growth.as_ref().map(|g| g.most);
+    let bridge = if sharp.places.is_empty() {
+        sharp.trims_alone(k, b, leave)?.map(|made| (None, made))
+    } else {
+        let most = leave.unwrap_or(0.0);
+        let together = sharp.together(k, b, most)?;
+        together.map(|(curve, made)| (Some(curve), made))
+    };
+    let Some((curve, made)) = bridge else {
+        return Ok(Vec::new());
+    };
+    let gap = made.iter().fold(0.0_f64, |m, t| m.max(t.gap));
+    if gap > sharp.tolerance {
+        let on = curve.as_ref().unwrap_or(&sharp.curve);
+        let clear = match growth {
+            Some(growth) => (growth.clear)(k, b, e, on, gap)?,
+            None => false,
+        };
+        if !clear {
+            return Ok(Vec::new());
         }
     }
-    let Some((curve, made)) = sharp.together(k, b, most)? else {
-        return Ok(Vec::new());
-    };
-    replace_3d_curve_preserving_trims(b, e, curve, env)?;
-    install(b, e, made)
+    if let Some(curve) = curve {
+        replace_3d_curve_preserving_trims(b, e, curve, env)?;
+    }
+    install(b, e, made, gap)
 }
 
 /// A trim of the edge.
@@ -95,11 +136,20 @@ struct Trim {
     surface: Surface,
     clamp: UvClamp,
     curve: BSplineCurve,
-    /// Where it turns too sharply.
+    /// Where it turns too sharply or kinks.
     places: Vec<f64>,
 }
 
-/// An edge that turns too sharply somewhere, in its curve or in a trim.
+/// The trims of an edge, one for each edge use that holds its own.
+struct Trims {
+    /// Those that are B-splines.
+    of_splines: Vec<Trim>,
+    /// Whether that is all of them. One of another kind (a line, a conic) turns nowhere too sharply
+    /// and stands as it is beside the edge's own curve, but it cannot follow a bridge of that curve.
+    all: bool,
+}
+
+/// An edge with a trim that turns too sharply or kinks somewhere.
 struct SharpEdge {
     e: EdgeId,
     tolerance: f64,
@@ -109,26 +159,49 @@ struct SharpEdge {
     curve: Curve,
     /// Where the edge's curve itself turns too sharply.
     places: Vec<f64>,
-    trims: Vec<Trim>,
+    trims: Trims,
     /// How far the stretches reach, nearest first, in the edge's parameter.
     reaches: Vec<f64>,
 }
 
-/// A trim bridged: whose it is, its curve and the gap proved for it.
-type Bridged = (EdgeuseId, FaceId, (BSplineCurve, f64));
+/// A trim bridged.
+struct Bridged {
+    holder: EdgeuseId,
+    face: FaceId,
+    curve: BSplineCurve,
+    /// How far its image is proved to be from the edge's curve at most.
+    gap: f64,
+}
 
 /// What a try over some stretches gave.
 enum Tried<T> {
-    Made(T),
+    /// A bridge, and the gap proved for it.
+    Made(T, f64),
     /// The curves still turn too sharply, here.
     StillSharp(Vec<f64>),
     Refused,
 }
 
+/// How far the stretches reach either side of a sharp place, one try after the other, on an edge of
+/// `length` with `tolerance`: none from a tolerance of zero or less, which no factor widens, and
+/// [`MOST_REACHES`] at most.
+fn reaches(tolerance: f64, length: f64) -> impl Iterator<Item = f64> {
+    let first = (tolerance > 0.0).then_some(FIRST_REACH * tolerance);
+    std::iter::successors(first, |r| Some(r * WIDER))
+        .take_while(move |r| *r <= MOST_SHARE * length)
+        .take(MOST_REACHES)
+}
+
 impl SharpEdge {
-    /// `e` with its trims and their sharp places. `None` where nothing is sharp, and where a
-    /// bridge is no answer: a trim that is no B-spline, or a curve that fails another test too.
-    fn read(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<Self>> {
+    /// `e` with its `trims`. `None` where a bridge is no answer: the edge's curve fails a test
+    /// other than the turn's, or has no length or tolerance to measure the stretches by.
+    fn read(
+        k: &Kernel,
+        b: &mut Brep,
+        e: EdgeId,
+        trims: Trims,
+        ends: EdgeEnds,
+    ) -> Result<Option<Self>> {
         let Some(curve) = b.edge(e)?.curve.as_ref() else {
             return Ok(None);
         };
@@ -137,21 +210,17 @@ impl SharpEdge {
         let tolerance = edge::tolerance(b, e)?;
         let length = curve.approximate_length(k, &ivl, 5, false)?.0;
         let per_mm = (ivl.max() - ivl.min()) / length;
-        if !(length > 0.0 && per_mm.is_finite() && per_mm > 0.0) {
+        let measured = length > 0.0 && per_mm.is_finite() && per_mm > 0.0;
+        if !(measured && tolerance.is_finite() && tolerance > 0.0) {
             return Ok(None);
         }
-        let ends = edge_ends(k, b, e)?;
         let places = match own_curve(&curve) {
             Some(c) => sharp_places(k, c, e.index(), None, &ends)?,
             None => Some(Vec::new()),
         };
-        let (Some(places), Some(trims)) = (places, trims_of(k, b, e, &ends)?) else {
+        let Some(places) = places else {
             return Ok(None);
         };
-        if places.is_empty() && trims.iter().all(|t| t.places.is_empty()) {
-            return Ok(None);
-        }
-        let farther = std::iter::successors(Some(FIRST_REACH * tolerance), |r| Some(r * WIDER));
         Ok(Some(Self {
             e,
             tolerance,
@@ -160,33 +229,36 @@ impl SharpEdge {
             curve,
             places,
             trims,
-            reaches: farther
-                .take_while(|r| *r <= MOST_SHARE * length)
-                .map(|r| r * per_mm)
-                .collect(),
+            reaches: reaches(tolerance, length).map(|r| r * per_mm).collect(),
         }))
     }
 
-    /// The sharp trims, each bridged against the edge's curve as it is; `None` where one of them
-    /// cannot be.
-    fn trims_alone(&self, k: &Kernel, b: &mut Brep, most: f64) -> Result<Option<Vec<Bridged>>> {
+    /// The sharp trims, each bridged against the edge's curve as it is, by a gap of at most the
+    /// edge's tolerance or `leave`, the most the caller lets it grow to; `None` where one of them
+    /// cannot be. A trim that lay farther off already may stay as far off, but only with such a
+    /// leave: the edge then takes that gap as its tolerance, once the caller finds it clear.
+    ///
+    /// Pinned by `a_trim_already_off_its_edge_is_not_bridged_without_leave`; without the second
+    /// part, the loft of #20595 with both ends open is refused at 4.15 and 4.35 mm.
+    fn trims_alone(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        leave: Option<f64>,
+    ) -> Result<Option<Vec<Bridged>>> {
         let mut made = Vec::new();
-        for t in self.trims.iter().filter(|t| !t.places.is_empty()) {
-            let was = trim_same_parameter_gap_bound_within(
-                k,
-                &t.surface,
-                &self.curve,
-                &Curve::from(t.curve.clone()),
-                self.range,
-                1e-12,
-                [self.tolerance, self.tolerance * 100.0],
-                None,
-            )?;
-            // a trim that lay farther off already may stay as far off
-            let was = was.filter(|g| g.is_finite()).unwrap_or(0.0);
-            let allowed = self.tolerance.max(most).max(was);
+        let sharp = self
+            .trims
+            .of_splines
+            .iter()
+            .filter(|t| !t.places.is_empty());
+        for t in sharp {
+            let most = match leave {
+                Some(most) => most.max(self.already_off(k, t)?),
+                None => 0.0,
+            };
             let bridge = self.over_stretches(k, t.places.clone(), |over| {
-                self.bridged_trim(k, b, t, over, &self.curve, allowed)
+                self.bridged_trim(k, b, t, over, &self.curve, most)
             })?;
             let Some(bridge) = bridge else {
                 return Ok(None);
@@ -196,19 +268,37 @@ impl SharpEdge {
         Ok(Some(made))
     }
 
+    /// How far off the edge's curve the trim `t` is proved to lie at most as it is, and the edge's
+    /// tolerance more, within which its bridge follows it; zero where the trim lies more than
+    /// [`MOST_OFF`] tolerances off.
+    fn already_off(&self, k: &Kernel, t: &Trim) -> Result<f64> {
+        let most = MOST_OFF * self.tolerance;
+        let gap = trim_same_parameter_gap_bound_within(
+            k,
+            &t.surface,
+            &self.curve,
+            &Curve::from(t.curve.clone()),
+            self.range,
+            GAP_FLOOR * self.tolerance,
+            [self.tolerance, most],
+            None,
+        )?;
+        Ok(gap.filter(|g| *g <= most).map_or(0.0, |g| g + self.tolerance))
+    }
+
     /// The edge's curve and all its trims, bridged over the same stretches; `None` where they
-    /// cannot be, or where the edge's curve is no B-spline.
+    /// cannot be, or where the edge's curve or one of its trims is no B-spline.
     fn together(
         &self,
         k: &Kernel,
         b: &mut Brep,
         most: f64,
     ) -> Result<Option<(Curve, Vec<Bridged>)>> {
-        let Some(own) = own_curve(&self.curve) else {
+        let Some(own) = own_curve(&self.curve).filter(|_| self.trims.all) else {
             return Ok(None);
         };
-        let allowed = self.tolerance.max(most);
-        let of_trims = self.trims.iter().flat_map(|t| t.places.iter().copied());
+        let trims = &self.trims.of_splines;
+        let of_trims = trims.iter().flat_map(|t| t.places.iter().copied());
         let places = self.places.iter().copied().chain(of_trims).collect();
         self.over_stretches(k, places, |over| {
             let Some(c) = bridged(k, own, self.range, over)? else {
@@ -220,19 +310,23 @@ impl SharpEdge {
                 None => return Ok(Tried::Refused),
             }
             let curve = Curve::from(c);
-            let mut made = Vec::new();
-            for t in &self.trims {
-                match self.bridged_trim(k, b, t, over, &curve, allowed)? {
-                    Tried::Made(bridge) => made.push(bridge),
+            let (mut made, mut widest) = (Vec::new(), 0.0_f64);
+            for t in trims {
+                match self.bridged_trim(k, b, t, over, &curve, most)? {
+                    Tried::Made(bridge, gap) => {
+                        made.push(bridge);
+                        widest = widest.max(gap);
+                    }
                     Tried::StillSharp(left) => return Ok(Tried::StillSharp(left)),
                     Tried::Refused => return Ok(Tried::Refused),
                 }
             }
-            Ok(Tried::Made((curve, made)))
+            Ok(Tried::Made((curve, made), widest))
         })
     }
 
-    /// `t` bridged over the stretches `over`, proved within `allowed` of `curve`.
+    /// `t` bridged over the stretches `over`, proved within the edge's tolerance of `curve`, or
+    /// within `most` where that is more.
     fn bridged_trim(
         &self,
         k: &Kernel,
@@ -240,7 +334,7 @@ impl SharpEdge {
         t: &Trim,
         over: &[[f64; 2]],
         curve: &Curve,
-        allowed: f64,
+        most: f64,
     ) -> Result<Tried<Bridged>> {
         let Some(c) = bridged(k, &t.curve, self.range, over)? else {
             return Ok(Tried::Refused);
@@ -250,29 +344,58 @@ impl SharpEdge {
             Some(left) => return Ok(Tried::StillSharp(left)),
             None => return Ok(Tried::Refused),
         }
-        let proved = validate_2d_uv_trim_candidate(
-            k, b, t.holder, &t.surface, curve, c, self.range, &t.clamp, allowed, &self.ends,
+        let sound = sound_uv_trim(k, b, t.holder, &t.surface, c, &t.clamp, &self.ends)?;
+        let Some(c) = sound else {
+            return Ok(Tried::Refused);
+        };
+        let allowed = self.tolerance.max(most);
+        let gap = trim_same_parameter_gap_bound_within(
+            k,
+            &t.surface,
+            curve,
+            &Curve::from(c.clone()),
+            self.range,
+            GAP_FLOOR * self.tolerance,
+            [self.tolerance, allowed],
+            None,
         )?;
-        Ok(match proved {
-            Some(proved) => Tried::Made((t.holder, t.face, proved)),
-            None => Tried::Refused,
+        Ok(match gap {
+            Some(gap) if gap <= allowed => {
+                let (holder, face) = (t.holder, t.face);
+                let bridge = Bridged {
+                    holder,
+                    face,
+                    curve: c,
+                    gap,
+                };
+                Tried::Made(bridge, gap)
+            }
+            _ => Tried::Refused,
         })
     }
 
-    /// The first bridge `attempt` makes over the stretches around `places`, the shortest first. A
-    /// curve still sharp after a try is tried again at the same reach with those places taken in.
+    /// Of the bridges `attempt` makes over the stretches around `places`, the shortest first, the
+    /// first whose gap is within the edge's tolerance, or else the one with the least. A curve
+    /// still sharp after a try is tried again at the same reach with those places taken in.
     fn over_stretches<T>(
         &self,
         k: &Kernel,
         mut places: Vec<f64>,
         mut attempt: impl FnMut(&[[f64; 2]]) -> Result<Tried<T>>,
     ) -> Result<Option<T>> {
+        let mut best: Option<(T, f64)> = None;
         for &reach in &self.reaches {
             let mut over = stretches(&places, self.range, reach);
             for _ in 0..MOST_TRIES {
                 k.check_cancelled(OP)?;
                 match attempt(&over)? {
-                    Tried::Made(made) => return Ok(Some(made)),
+                    Tried::Made(made, gap) if gap <= self.tolerance => return Ok(Some(made)),
+                    Tried::Made(made, gap) => {
+                        if best.as_ref().is_none_or(|(_, least)| gap < *least) {
+                            best = Some((made, gap));
+                        }
+                        break;
+                    }
                     Tried::Refused => break,
                     Tried::StillSharp(left) => places.extend(left),
                 }
@@ -283,7 +406,7 @@ impl SharpEdge {
                 over = wider;
             }
         }
-        Ok(None)
+        Ok(best.map(|(made, _)| made))
     }
 }
 
@@ -295,10 +418,12 @@ fn own_curve(curve: &Curve) -> Option<&BSplineCurve> {
     }
 }
 
-/// The trims of `e`, one for each edge use that holds its own; `None` where one is no B-spline or
-/// fails a test other than the turn's.
-fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<Vec<Trim>>> {
-    let mut trims = Vec::new();
+/// The trims of `e`; `None` where one fails a test other than the turn's.
+fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<Trims>> {
+    let mut trims = Trims {
+        of_splines: Vec::new(),
+        all: true,
+    };
     let mut seen = BTreeSet::new();
     for eu in edge::edgeuses(b, e, None, None)? {
         let (Some(trim), Some(holder)) = eu1::uv_trim_curve(b, eu)? else {
@@ -307,7 +432,11 @@ fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<V
         if !seen.insert(holder) {
             continue;
         }
-        let (CurveKind::BSpline(curve), Some(face)) = (trim.kind(), eu1::face(b, holder)?) else {
+        let CurveKind::BSpline(curve) = trim.kind() else {
+            trims.all = false;
+            continue;
+        };
+        let Some(face) = eu1::face(b, holder)? else {
             return Ok(None);
         };
         let surface = b.face(face)?.surface.as_ref();
@@ -317,7 +446,7 @@ fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<V
         let Some(places) = sharp_places(k, curve, holder.index(), Some(&surface), ends)? else {
             return Ok(None);
         };
-        trims.push(Trim {
+        trims.of_splines.push(Trim {
             holder,
             face,
             clamp: UvClamp::from_surface(k, &surface)?,
@@ -330,8 +459,8 @@ fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<V
 }
 
 /// The parameters at which `c` turns too sharply: `SmBSplineCurve::Test #13` for a trim on
-/// `surface`, `#14` for an edge's curve. `None` where it fails another test, which no bridge
-/// is for.
+/// `surface`, or `#7` where it kinks at a knot; `#14` for an edge's curve. `None` where it fails
+/// another test, which no bridge is for.
 fn sharp_places(
     k: &Kernel,
     c: &BSplineCurve,
@@ -343,33 +472,36 @@ fn sharp_places(
     if !has_any_failure(ok, &list) {
         return Ok(Some(Vec::new()));
     }
-    let turn = if surface.is_some() { 13 } else { 14 };
-    let places = failing_params_for_test(&list, turn);
+    let turns: &[u64] = if surface.is_some() { &[13, 7] } else { &[14] };
+    let places = turns
+        .iter()
+        .flat_map(|&test| failing_params_for_test(&list, test));
+    let places: Vec<f64> = places.collect();
     let mut failed = list.reports().iter().filter(|r| !r.ok && !r.is_warning());
-    let only_turns = failed.all(|r| r.test_index == turn);
+    let only_turns = failed.all(|r| turns.contains(&r.test_index));
     Ok((only_turns && !places.is_empty()).then_some(places))
 }
 
 /// Puts the bridged trims on edge `e`'s uses, and raises the edge's tolerance and its vertices' to
-/// the gap proved where that is more.
-fn install(b: &mut Brep, e: EdgeId, made: Vec<Bridged>) -> Result<Vec<HealedTrim>> {
+/// `gap`, the most proved for one of them, where that is more.
+fn install(b: &mut Brep, e: EdgeId, made: Vec<Bridged>, gap: f64) -> Result<Vec<HealedTrim>> {
     let mut healed = Vec::new();
-    for (holder, face, (curve, certified_gap)) in made {
-        let new = eu1::UvTrimCurveArg::New(Box::new(Curve::from(curve)));
-        eu1::set_uv_trim_curve(b, holder, new, 0.0, true, None)?;
-        if certified_gap > b.edge(e)?.tolerance {
-            b.edge_mut(e)?.tolerance = certified_gap;
-            let (start, end) = edge::start_end_vertices(b, e)?;
-            for v in [start, end].into_iter().flatten() {
-                let vertex = b.vertex_mut(v)?;
-                vertex.tolerance = vertex.tolerance.max(certified_gap);
-            }
-        }
+    for t in made {
+        let new = eu1::UvTrimCurveArg::New(Box::new(Curve::from(t.curve)));
+        eu1::set_uv_trim_curve(b, t.holder, new, 0.0, true, None)?;
         healed.push(HealedTrim {
             edge: e,
-            face,
-            certified_gap,
+            face: t.face,
+            certified_gap: t.gap,
         });
+    }
+    if gap > b.edge(e)?.tolerance {
+        b.edge_mut(e)?.tolerance = gap;
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        for v in [start, end].into_iter().flatten() {
+            let vertex = b.vertex_mut(v)?;
+            vertex.tolerance = vertex.tolerance.max(gap);
+        }
     }
     Ok(healed)
 }
@@ -535,7 +667,17 @@ mod tests {
 
         /// Steps the edge's curve off its line by `step` around the parameter `at`.
         fn step_edge(&mut self, at: f64, step: Vec3) {
-            let c = stepped(|t| self.point(t), self.range(), at, step, 3);
+            self.shape_edge(stepped, at, step);
+        }
+
+        /// Steps the trim on `side` by what `step` is on its face.
+        fn step_trim(&mut self, side: usize, at: f64, step: Vec3) {
+            self.shape_trim(stepped, side, at, step);
+        }
+
+        /// Gives the edge a curve that leaves its line by `step` around the parameter `at`.
+        fn shape_edge(&mut self, shape: Shape, at: f64, step: Vec3) {
+            let c = shape(&|t| self.point(t), self.range(), at, step, 3);
             let e = self.e;
             edit_brep(&mut self.k, &mut self.b, |_, b, scope| {
                 replace_3d_curve_preserving_trims(b, e, Curve::from(c), scope.env)
@@ -543,15 +685,15 @@ mod tests {
             .unwrap();
         }
 
-        /// Steps the trim on `side` by what `step` is on its face.
-        fn step_trim(&mut self, side: usize, at: f64, step: Vec3) {
+        /// Gives the trim on `side` one that leaves its line by what `step` is on its face.
+        fn shape_trim(&mut self, shape: Shape, side: usize, at: f64, step: Vec3) {
             let [u, v] = self.axes(side);
             let step = Vec3::new(
                 step.dot(u) / u.length_squared(),
                 step.dot(v) / v.length_squared(),
                 0.0,
             );
-            let c = stepped(|t| self.uv(side, t), self.range(), at, step, 2);
+            let c = shape(&|t| self.uv(side, t), self.range(), at, step, 2);
             let new = eu1::UvTrimCurveArg::New(Box::new(Curve::from(c)));
             let holder = self.trims[side].0;
             eu1::set_uv_trim_curve(&mut self.b, holder, new, 0.0, true, None).unwrap();
@@ -593,10 +735,14 @@ mod tests {
         }
     }
 
+    /// A curve of so many dimensions over an interval that follows a line but for a step off it
+    /// around a parameter.
+    type Shape = fn(&dyn Fn(f64) -> Vec3, [f64; 2], f64, Vec3, u64) -> BSplineCurve;
+
     /// A cubic over `[t0, t1]` that follows `line`, steps off it by `step` within a hundredth of a
     /// thousandth of its length around `at`, and runs back to it by the far end.
     fn stepped(
-        line: impl Fn(f64) -> Vec3,
+        line: &dyn Fn(f64) -> Vec3,
         [t0, t1]: [f64; 2],
         at: f64,
         step: Vec3,
@@ -619,11 +765,52 @@ mod tests {
         BSplineCurve::from_nurb(curve, dim, false)
     }
 
-    fn heal(s: &mut Stepped, most: f64) -> super::super::CurveCuspHealed {
+    /// A cubic over `[t0, t1]` that follows `line` to a knot at `at`, leaves it there at a corner,
+    /// its first handle moved by `step`, and is back on it within two hundredths of a thousandth of
+    /// its length: as a trim is left whose tangent is laid along a surface's border on one side of a
+    /// knot.
+    fn kinked(
+        line: &dyn Fn(f64) -> Vec3,
+        [t0, t1]: [f64; 2],
+        at: f64,
+        step: Vec3,
+        dim: u64,
+    ) -> BSplineCurve {
+        let back = at + 2e-5 * (t1 - t0);
+        let knots = [&[t0; 4][..], &[at; 3], &[back; 3], &[t1; 4]].concat();
+        let points = (0..10).map(|i| {
+            let on = line((knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0);
+            let p = if i == 4 { on + step } else { on };
+            CPoint::new(p.x, p.y, p.z, NOW)
+        });
+        let curve = NlCurve::new(points.collect(), 3, knots.clone()).unwrap();
+        BSplineCurve::from_nurb(curve, dim, false)
+    }
+
+    /// The healing with no leave to raise a tolerance.
+    fn heal(s: &mut Stepped) -> Vec<HealedTrim> {
         edit_brep(&mut s.k, &mut s.b, |k, b, scope| {
-            super::super::heal_trim_cusps(k, b, most, scope.env)
+            super::super::heal_trim_cusps(k, b, None, scope.env)
         })
         .unwrap()
+    }
+
+    /// The healing with leave to raise a tolerance to `most` where `clear` says so, and the
+    /// tolerances it asked for.
+    fn heal_within(s: &mut Stepped, most: f64, clear: bool) -> (Vec<HealedTrim>, Vec<f64>) {
+        let mut asked = Vec::new();
+        let mut may = |_: &Kernel, _: &Brep, _: EdgeId, _: &Curve, r: f64| {
+            asked.push(r);
+            Ok(clear)
+        };
+        let healed = edit_brep(&mut s.k, &mut s.b, |k, b, scope| {
+            let growth = Growth {
+                most,
+                clear: &mut may,
+            };
+            super::super::heal_trim_cusps(k, b, Some(growth), scope.env)
+        });
+        (healed.unwrap(), asked)
     }
 
     /// The edge of two offset walls that all but touch (#20595): its curve and both its trims step
@@ -652,8 +839,8 @@ mod tests {
             let read = |s: &Stepped, t: f64| [s.point(t), s.uv(0, t), s.uv(1, t)];
             let far = [t0, t0 + 0.3 * (t1 - t0), t0 + 0.7 * (t1 - t0), t1];
             let before = far.map(|t| read(&s, t));
-            let healed = heal(&mut s, 0.0);
-            assert_eq!(healed.healed_trims.len(), 2, "at {at}: {healed:?}");
+            let healed = heal(&mut s);
+            assert_eq!(healed.len(), 2, "at {at}: {healed:?}");
             assert_eq!(s.failed(), clean, "at {at}");
             assert_eq!((s.counts(), s.tolerance()), (counts, tolerance), "at {at}");
             for (t, was) in far.into_iter().zip(before) {
@@ -688,17 +875,84 @@ mod tests {
             format!("{:?} {other:?} {}", edge.curve, edge.tolerance)
         };
         let before = text(&s);
-        let healed = heal(&mut s, 0.0);
-        assert_eq!(healed.healed_trims.len(), 1, "{healed:?}");
+        let healed = heal(&mut s);
+        assert_eq!(healed.len(), 1, "{healed:?}");
         assert_eq!(s.failed(), clean);
         assert_eq!(text(&s), before);
         assert!(s.off(0) <= s.tolerance());
     }
 
+    /// The edge of the 4.2 mm wall of #20595's loft: the trim on one face kinks at a knot by 3.4
+    /// degrees (#7) and the one on the other turns too sharply somewhere else (#13), beside a curve
+    /// that runs on smoothly. Both are bridged within the edge's tolerance, and the kink alone is
+    /// too; the edge's curve and its tolerance stay as they were.
+    ///
+    /// While a kink counted as a test no bridge is for, it kept the other trim from its bridge as
+    /// well, and the wall was built only by a second, certified run of the whole shell.
+    #[test]
+    fn a_trim_that_kinks_is_bridged_alone_and_beside_a_sharp_one() {
+        for beside in [false, true] {
+            let mut s = Stepped::cube();
+            let clean = s.failed();
+            let [t0, t1] = s.range();
+            let place = |share: f64| t0 + share * (t1 - t0);
+            let step = 0.4 * s.tolerance();
+            let (a, b) = (s.along(0), s.along(1));
+            s.shape_trim(kinked, 0, place(0.3), a * step);
+            if beside {
+                s.step_trim(1, place(0.7), b * step);
+            }
+            let new: Vec<u64> = s.failed().difference(&clean).copied().collect();
+            let expected: &[u64] = if beside { &[7, 13] } else { &[7] };
+            assert_eq!(new, expected);
+
+            let text = |s: &Stepped| {
+                let edge = s.b.edge(s.e).unwrap();
+                format!("{:?} {} {:?}", edge.curve, edge.tolerance, s.counts())
+            };
+            let before = text(&s);
+            let healed = heal(&mut s);
+            assert_eq!(healed.len(), expected.len(), "{healed:?}");
+            assert_eq!(s.failed(), clean, "beside a sharp one: {beside}");
+            assert_eq!(text(&s), before);
+            assert!(s.off(0).max(s.off(1)) <= s.tolerance());
+        }
+    }
+
+    /// An edge whose own curve has the corner (#8), its trims with it (#7), was given that corner:
+    /// it is not rounded away, however wide a gap is allowed.
+    #[test]
+    fn a_corner_of_the_edge_itself_is_kept() {
+        let mut s = Stepped::cube();
+        let clean = s.failed();
+        let [t0, t1] = s.range();
+        let place = 0.5 * (t0 + t1);
+        let step = (s.along(0) + s.along(1)) * (0.4 * s.tolerance());
+        s.shape_edge(kinked, place, step);
+        s.shape_trim(kinked, 0, place, step);
+        s.shape_trim(kinked, 1, place, step);
+        let new: Vec<u64> = s.failed().difference(&clean).copied().collect();
+        assert_eq!(new, [7, 8]);
+
+        let text = |s: &Stepped| {
+            let trims = [0, 1].map(|i| eu1::uv_trim_curve(&s.b, s.trims[i].0).unwrap().0.cloned());
+            let edge = s.b.edge(s.e).unwrap();
+            format!("{:?} {trims:?} {}", edge.curve, edge.tolerance)
+        };
+        let before = text(&s);
+        let most = 64.0 * s.tolerance();
+        let (healed, asked) = heal_within(&mut s, most, true);
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(healed.is_empty(), "{healed:?}");
+        assert_eq!(text(&s), before);
+    }
+
     /// Where the trims step apart by more than the edge's tolerance, no bridge lies within it: the
-    /// body is left as it was. Allowed a wider gap, the bridge is made, and the edge and its two
-    /// vertices take the gap proved as their tolerance, which is no less than what the trims lie
-    /// apart and no more than what was allowed. Every other edge and vertex keeps its own.
+    /// body is left as it was, and so it is where the caller finds something else within the wider
+    /// gap. Allowed it, the bridge is made, and the edge and its two vertices take the gap proved as
+    /// their tolerance, the very one the caller was asked about. Of the bridges that could be made
+    /// the nearest is taken, the widest here, whose trim is back a little nearer the edge where it
+    /// ends: less than the step itself. Every other edge and vertex keeps its own.
     #[test]
     fn a_step_wider_than_the_tolerance_needs_leave_to_raise_it() {
         let mut s = Stepped::cube();
@@ -712,13 +966,6 @@ mod tests {
         s.step_trim(1, place, b * small);
         assert!(s.failed().is_superset(&[13, 14].into()));
 
-        let bridge = |s: &mut Stepped, most: f64| {
-            let e = s.e;
-            edit_brep(&mut s.k, &mut s.b, |k, b, scope| {
-                bridge_sharp_places(k, b, e, most, scope.env)
-            })
-            .unwrap()
-        };
         let widths = |s: &Stepped| {
             let of_edges =
                 s.b.edge_list()
@@ -730,15 +977,22 @@ mod tests {
         };
         let text = |s: &Stepped| format!("{:?} {:?}", s.b.edge(s.e).unwrap().curve, widths(s));
         let before = (text(&s), widths(&s));
-        assert!(bridge(&mut s, 0.0).is_empty());
+        assert!(heal(&mut s).is_empty());
         assert_eq!(text(&s), before.0);
 
         let most = 64.0 * tolerance;
-        let made = bridge(&mut s, most);
+        let (made, refused) = heal_within(&mut s, most, false);
+        assert!(made.is_empty(), "{made:?}");
+        assert_eq!(refused.len(), 1, "asked once, for the bridge it would take");
+        assert_eq!(text(&s), before.0);
+
+        let (made, asked) = heal_within(&mut s, most, true);
+        assert_eq!(asked, refused);
         assert_eq!(made.len(), 2);
         let proved = made.iter().fold(0.0_f64, |m, h| m.max(h.certified_gap));
-        assert!((0.9 * wide..=most).contains(&proved), "{proved}");
+        assert!((0.8 * wide..wide).contains(&proved), "{proved}");
         assert_eq!(s.b.edge(s.e).unwrap().tolerance, proved);
+        assert_eq!(asked, [proved]);
         assert!(s.off(0).max(s.off(1)) <= proved);
         let wider = widths(&s)
             .into_iter()
@@ -747,6 +1001,74 @@ mod tests {
         let wider: Vec<f64> = wider.map(|(now, _)| now).collect();
         assert_eq!(wider, [proved; 3], "the edge and its two vertices");
         assert_eq!(s.failed(), clean);
+    }
+
+    /// (#34749 review) A trim that lies off its straight edge by five tolerances already, where it
+    /// steps, is not bridged without leave: the bridge would lie as far off, and the edge would take
+    /// that as its tolerance though the caller allowed no growth. With leave for less than those
+    /// five tolerances it is bridged, no farther off than it was, once the caller finds that clear.
+    #[test]
+    fn a_trim_already_off_its_edge_is_not_bridged_without_leave() {
+        let mut s = Stepped::cube();
+        let clean = s.failed();
+        let [t0, t1] = s.range();
+        let step = s.along(0) * (5.0 * s.tolerance());
+        s.step_trim(0, 0.5 * (t0 + t1), step);
+        assert!(s.failed().is_superset(&[13].into()));
+
+        let text = |s: &Stepped| {
+            let trim = eu1::uv_trim_curve(&s.b, s.trims[0].0).unwrap().0.cloned();
+            format!("{trim:?} {}", s.tolerance())
+        };
+        let before = text(&s);
+        let healed = heal(&mut s);
+        assert!(healed.is_empty(), "{healed:?}");
+        assert_eq!(text(&s), before);
+
+        let (was, most) = (5.0 * s.tolerance(), 2.0 * s.tolerance());
+        let (healed, refused) = heal_within(&mut s, most, false);
+        assert!(healed.is_empty(), "{healed:?}");
+        assert_eq!(refused.len(), 1, "asked for the gap the trim has");
+        assert_eq!(text(&s), before);
+
+        let (healed, asked) = heal_within(&mut s, most, true);
+        assert_eq!(healed.len(), 1);
+        assert_eq!(asked, refused);
+        let [proved] = asked[..] else {
+            panic!("{asked:?}")
+        };
+        assert!(most < proved && proved <= 1.01 * was, "{proved} {was}");
+        assert_eq!(s.tolerance(), proved);
+        assert_eq!(s.failed(), clean);
+    }
+
+    /// (#34749 review) From an edge tolerance of zero or less, or one that is no number, there is no
+    /// stretch to begin with, and none longer than it: the healing leaves the edge as it is at once.
+    #[test]
+    fn an_edge_without_a_positive_tolerance_is_left_alone() {
+        for tolerance in [0.0, -1e-6, f64::NAN] {
+            let mut s = Stepped::cube();
+            let [t0, t1] = s.range();
+            let step = s.along(0) * (0.4 * s.tolerance());
+            s.step_trim(0, 0.5 * (t0 + t1), step);
+            s.b.edge_mut(s.e).unwrap().tolerance = tolerance;
+            let healed = heal(&mut s);
+            assert!(healed.is_empty(), "{tolerance}: {healed:?}");
+        }
+    }
+
+    /// (#34749 review) The tries end whatever the edge's tolerance is: none from zero, below zero or
+    /// no number, where the old sequence went on for ever (cut here at 1000), and a bounded number
+    /// from the smallest one a number can hold. An ordinary edge has all of its reaches.
+    #[test]
+    fn the_reaches_end_from_any_tolerance() {
+        let tries = |tolerance: f64| reaches(tolerance, 100.0).take(1000).count();
+        for tolerance in [0.0, -0.0, -1e-6, f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert_eq!(tries(tolerance), 0, "{tolerance}");
+        }
+        assert_eq!(tries(5e-324), MOST_REACHES);
+        // 64, 256, 1024, 4096 and 16384 times 5e-4 mm reach up to an eighth of 100 mm
+        assert_eq!(tries(5e-4), 5);
     }
 
     /// The stretches reach the same way either side of each place and run in order. One that would

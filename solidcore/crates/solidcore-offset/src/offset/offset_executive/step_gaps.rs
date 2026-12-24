@@ -30,6 +30,7 @@ use super::p1::{forget_seconds, OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
+use crate::curve::curve::p8::curves_stay_within;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::intersect::IntersectFailure;
 use crate::error::offset::OffsetFailure;
@@ -39,6 +40,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::contact_reach;
+use crate::heal::curve_cusps::{heal_trim_cusps, Growth};
 use crate::kernel::Kernel;
 use crate::math::{det, max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p2::ControlPointForm;
@@ -119,17 +121,21 @@ fn point_at(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Point3> {
 /// Not upstream (#34749 review): whether a ball of radius `r` about vertex `v` reaches nothing
 /// `v` does not bound, so that `v`'s tolerance may grow to `r` (Jackson 1995, §3.2: a curve end
 /// need only lie within its vertex's tolerance; §3.1: a tolerance region is the entity's own).
-/// Every vertex of the faces at `v` other than `v` (the far ends of `v`'s own edges included)
-/// must lie farther than `r` plus its own tolerance, and every edge of the body not at `v` farther than
-/// `r` plus the edge's tolerance, proved by boxes ([`curve_clears`]): an edge of a face that
-/// does not meet `v` (a cavity's rim beside it) is reached by the ball as well (#34749
-/// review). A vertex of such a face is left to the merge (below, and in the code), and so is
-/// an edge of such a face that ends within the ball. A far edge is cleared by its first box. Only what the grown ball newly reaches
-/// counts: a vertex already within `v`'s tolerance plus its own, or an edge already within
-/// `v`'s tolerance plus the edge's (the offset faces' own copies of `v` and of its edges, which
-/// lie where `v` is until the faces are merged), is identified with `v` before the raise and
-/// stays so; refusing it refused the 5 mm wall of the loft in
-/// `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`.
+/// Every vertex other than `v` must lie farther than `r` plus its own tolerance, and every edge
+/// not at `v` farther than `r` plus the edge's, proved by boxes ([`curve_clears`]); a far edge is
+/// cleared by its first box. Two kinds of neighbour are left out:
+/// - what the ball does not newly reach: a vertex already within `v`'s tolerance plus its own, or
+///   an edge already within `v`'s tolerance plus the edge's, is identified with `v` before the
+///   raise and stays so (refusing it refused the 5 mm wall of the loft in
+///   `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`);
+/// - a copy of `v`: the neighbouring offset faces each hold their own until the faces are merged,
+///   0.00007 to 0.00009 mm from `v` at the #25995 dome's open wall. `copy_of_v` tells one by the
+///   vertex of the input body it is the offset of, not by how near it lies (#35649 review).
+///
+/// An edge that ends at either of the two meets `v` there, and is left out with it. The curve of
+/// such an edge can stop short of its own vertex, as the one does whose gap `v` is grown for: at
+/// the dome's open wall that vertex lies 2e-6 mm from `v`, while the curve keeps outside both
+/// tolerances. Refusing it refused 36 shells of the dome and the loft.
 ///
 /// Pinned by `a_vertex_ball_that_reaches_another_vertex_is_not_clear`; with [`tolerance_gap`]
 /// it lets the dome of #34749 shell with its side face or small end open at 1 and 2 mm, which
@@ -138,40 +144,30 @@ fn point_at(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Point3> {
 /// # Errors
 ///
 /// A cancellation; those of the topology reads and the solves.
-fn ball_is_clear(kernel: &Kernel, b: &Brep, v: VertexId, r: f64) -> Result<bool> {
+fn ball_is_clear(
+    kernel: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    r: f64,
+    copy_of_v: impl Fn(VertexId) -> Result<bool>,
+) -> Result<bool> {
     const OP: &str = "step_gaps::ball_is_clear";
     let p = b.vertex(v)?.point;
     let before = b.vertex(v)?.tolerance;
     let at_v = crate::topology::vertex::edges(b, v, None)?;
-    // the vertices of the faces at `v`: a vertex of another face within the grown ball is
-    // one of `v`'s copies on the neighbouring offset faces (0.00007 to 0.00009 mm from it at
-    // the #25995 dome's open wall, past the old tolerances), which the merge takes into `v`;
-    // refusing those refused 22 shells of the dome. The merge's own check refuses a merged
-    // vertex whose tolerance reaches a vertex it does not bound (`certified_vertex_gaps`)
-    let mut near: Vec<VertexId> = Vec::new();
-    let mut near_edges: Vec<EdgeId> = Vec::new();
-    for &e in &at_v {
-        for g in edge::faces(b, e, None)? {
-            for o in crate::topology::topology_traverser::face_edges(b, g)? {
-                if !near_edges.contains(&o) {
-                    near_edges.push(o);
-                }
-                for w in edge::vertices(b, o, None)?.into_iter().flatten() {
-                    if !near.contains(&w) {
-                        near.push(w);
-                    }
-                }
-            }
-        }
-    }
-    for &w in &near {
-        kernel.check_cancelled(OP)?;
+    // the vertices that are `v` to the merge: those it reached already, and its copies
+    let mut same: Vec<VertexId> = Vec::new();
+    for &w in b.vertex_list() {
         let x = b.vertex(w)?;
         let d = x.point.distance(p);
-        // (a copy of `v` already within the two tolerances is `v`)
-        if w != v && d > before + x.tolerance && d <= r + x.tolerance {
+        if w == v || d > r + x.tolerance {
+            continue;
+        }
+        kernel.check_cancelled(OP)?;
+        if d > before + x.tolerance && !copy_of_v(w)? {
             return Ok(false);
         }
+        same.push(w);
     }
     for &o in b.edge_list() {
         if at_v.contains(&o) {
@@ -188,10 +184,12 @@ fn ball_is_clear(kernel: &Kernel, b: &Brep, v: VertexId, r: f64) -> Result<bool>
         if curve_clears(kernel, curve, &ivl, p, before + b.edge(o)?.tolerance)? == Some(false) {
             continue;
         }
-        // an edge of a face not at `v` that ends within the ball is left to the merge with that
-        // end, as the vertex is above: the neighbouring offset faces' copies of `v`'s edges end
-        // at copies of `v`, and refusing them refused 8 shells of the dome
-        if !near_edges.contains(&o) && ends_within(b, o, p, r)? {
+        // an edge that ends at one of those meets `v` there
+        if edge::vertices(b, o, None)?
+            .into_iter()
+            .flatten()
+            .any(|w| same.contains(&w))
+        {
             continue;
         }
         // only a proof clears the edge: a closest point solve passes over the spans it fails
@@ -201,21 +199,6 @@ fn ball_is_clear(kernel: &Kernel, b: &Brep, v: VertexId, r: f64) -> Result<bool>
         }
     }
     Ok(true)
-}
-
-/// Whether an end of edge `o` lies within `r` plus its own tolerance of `p`.
-///
-/// # Errors
-///
-/// Those of the topology reads.
-fn ends_within(b: &Brep, o: EdgeId, p: Point3, r: f64) -> Result<bool> {
-    for w in edge::vertices(b, o, None)?.into_iter().flatten() {
-        let x = b.vertex(w)?;
-        if x.point.distance(p) <= r + x.tolerance {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Not upstream (#34749 review): whether a tube of radius `r` about `curve` over `ivl`, the
@@ -228,16 +211,18 @@ fn ends_within(b: &Brep, o: EdgeId, p: Point3, r: f64) -> Result<bool> {
 /// tolerance plus its own (the offset faces' copies of that end) or within `e`'s own tolerance
 /// plus its own of `e`'s stored curve (already on `e`, as the copies of `e` the offset faces
 /// hold until they are merged) is left out; the stored curve, not the new one, says what `e`
-/// already reached (#34749 review). An edge with such a vertex meets `e` there: near an end of
-/// `e`, at an angle whose sine is at least [`MEETING_SINE`], it leaves the tube within
-/// `(r + tolerances) / sine` of the meeting point, so it is left out only within twice that
-/// ([`meeting_sine`]) and proved apart beyond (#34749 review); one that runs along `e` there,
-/// or meets it away from its ends, is left out, as the ball about that vertex is proved clear
-/// separately.
+/// already reached (#34749 review). An edge with such a vertex meets `e` there: the stretches over
+/// which the two only run apart ([`joints_at`]) are left out against each other, since over them it
+/// leaves the tube for good, and everything else of the two is proved apart, however slowly they
+/// part and wherever on `e` they meet (#34749 and #35649 review). One that parts from `e` nowhere is
+/// passed over only where it is proved to lie on `e` as stored all along ([`runs_on`]: a copy of
+/// `e`, or of a part of it, on a neighbouring offset face).
 ///
-/// Pinned by `a_raised_edges_tube_that_reaches_another_edge_is_not_clear` and, through the
-/// shell, `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` (engine): without the
-/// copies left out, the 5 mm wall is refused.
+/// Pinned by `a_raised_edges_tube_that_reaches_another_edge_is_not_clear`,
+/// `an_edge_that_comes_back_beside_its_joint_is_not_clear`,
+/// `a_raised_edges_tube_reaches_an_edge_that_leaves_it_slowly` and, through the shell,
+/// `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` (engine): without the copies
+/// left out, the 5 mm wall is refused.
 ///
 /// # Errors
 ///
@@ -294,42 +279,188 @@ fn tube_is_clear(
             continue;
         };
         let (o_ivl, o_tol) = (b.edge(o)?.interval, b.edge(o)?.tolerance);
-        // where `o` meets `e`, the ball it may lie in before it leaves the tube
-        let mut zones: Vec<(Point3, f64)> = Vec::new();
-        let mut along = false;
+        // where `o` meets `e`, the stretches over which the two only run apart
+        let mut joints: Vec<Joint> = Vec::new();
+        let mut parts = true;
         for w in edge::vertices(b, o, None)?.into_iter().flatten() {
             if !at_an_end(w)? {
                 continue;
             }
             let x = b.vertex(w)?;
             let near = r + x.tolerance + o_tol;
-            match meeting_sine(kernel, (curve, ivl), (&other, &o_ivl), x.point, near)? {
-                Some(sine) if sine >= MEETING_SINE => zones.push((x.point, 2.0 * near / sine)),
-                _ => along = true,
+            match joints_at(kernel, (curve, ivl), (&other, &o_ivl), x.point, near)? {
+                Some(found) => joints.extend(found),
+                None => parts = false,
             }
         }
-        if along {
-            continue;
+        if !parts {
+            let on_e = match stored.as_ref() {
+                Some(c) => runs_on(kernel, (&other, &o_ivl), (c, &stored_ivl), before + o_tol)?,
+                None => false,
+            };
+            if on_e {
+                continue;
+            }
+            return Ok(false);
         }
         kernel.check_cancelled(OP)?;
         let room = r + o_tol;
-        if curves_apart(kernel, curve, ivl, &other, &o_ivl, room, &zones)? != Some(true) {
+        if curves_apart(kernel, curve, ivl, &other, &o_ivl, room, &joints)? != Some(true) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
+/// Two curves' stretches from the point where they meet, over which they only run apart
+/// ([`joints_at`]).
+struct Joint {
+    a: [f64; 2],
+    c: [f64; 2],
+}
+
+/// The least sine of the angle at which two edges are taken to leave the point where they meet
+/// ([`joints_at`]): one that parts slower runs along the other, for a thousand times what the raised
+/// edge reaches there and more.
+const LEAVING_SINE: f64 = 1e-3;
+
+/// How many times [`joints_at`] halves the two curves towards the point where they meet: past it a
+/// stretch is a billionth of its curve.
+const JOINT_HALVINGS: usize = 30;
+
+/// Not upstream (#34749 review): where `c` over `ic` ends within `near` of `p`, a point of `a` over
+/// `ia`: the longest halved stretches of the two from there over which every direction of the one is
+/// at an angle to every direction of the other whose sine is at least [`LEAVING_SINE`]
+/// ([`Curve::leaving_sine`]), so that over them `c` leaves any tube about `a` for good. A stretch
+/// for each side of `a`, where they meet between its ends, and for each end of a closed curve.
+/// `None` where `c` has no end there or `a` does not pass there, and where on one of those sides the
+/// directions of the two meet however short the stretches.
+///
+/// # Errors
+///
+/// A cancellation or a kernel defect of the evaluations.
+fn joints_at(
+    kernel: &Kernel,
+    (a, ia): (&Curve, &Extent1d),
+    (c, ic): (&Curve, &Extent1d),
+    p: Point3,
+    near: f64,
+) -> Result<Option<Vec<Joint>>> {
+    // the whole curve from each end it has within `near` of `p`, and whether that is its start
+    let ends = |curve: &Curve, ivl: &Extent1d| -> Result<Vec<([f64; 2], bool)>> {
+        let mut found = Vec::new();
+        for (t, start) in [(ivl.min(), true), (ivl.max(), false)] {
+            match curve.evaluate_point(kernel, t) {
+                Ok(q) if q.distance(p) <= near => found.push(([ivl.min(), ivl.max()], start)),
+                Ok(_) => {}
+                Err(e) if e.is_cancelled() || e.is_defect() => return Err(e),
+                Err(_) => return Ok(Vec::new()),
+            }
+        }
+        Ok(found)
+    };
+    let mut of_a = ends(a, ia)?;
+    if of_a.is_empty() {
+        let foot = a.drop_point(kernel, ia, p, None, near, None, SolverOperation::Minimize);
+        let foot = match foot {
+            Err(e) if e.is_cancelled() || e.is_defect() => return Err(e),
+            foot => foot.ok().filter(|f| f.success && f.parameter.is_finite()),
+        };
+        let Some(at) = foot.map(|f| f.parameter) else {
+            return Ok(None);
+        };
+        of_a.push(([at, ia.max()], true));
+        of_a.push(([ia.min(), at], false));
+    }
+    let of_c = ends(c, ic)?;
+    let mut found = Vec::new();
+    for &from_a in &of_a {
+        for &from_c in &of_c {
+            match running_apart(a, from_a, c, from_c)? {
+                Some(joint) => found.push(joint),
+                None => return Ok(None),
+            }
+        }
+    }
+    Ok((!found.is_empty()).then_some(found))
+}
+
+/// The longest halved stretches of `a` and `c`, each from its start (`true`) or its end, over which
+/// they run apart at a sine of at least [`LEAVING_SINE`] ([`joints_at`]).
+///
+/// # Errors
+///
+/// The kernel's cancellation.
+fn running_apart(
+    a: &Curve,
+    (mut over_a, from_a): ([f64; 2], bool),
+    c: &Curve,
+    (mut over_c, from_c): ([f64; 2], bool),
+) -> Result<Option<Joint>> {
+    let nearer = |[lo, hi]: [f64; 2], from_start: bool| {
+        let mid = 0.5 * (lo + hi);
+        if from_start {
+            [lo, mid]
+        } else {
+            [mid, hi]
+        }
+    };
+    for _ in 0..JOINT_HALVINGS {
+        let sine = a.leaving_sine((over_a, from_a), c, (over_c, from_c))?;
+        if sine.is_some_and(|sine| sine >= LEAVING_SINE) {
+            return Ok(Some(Joint {
+                a: over_a,
+                c: over_c,
+            }));
+        }
+        over_a = nearer(over_a, from_a);
+        over_c = nearer(over_c, from_c);
+    }
+    Ok(None)
+}
+
+/// Not upstream (#35649 review): whether `a` over `ia` lies on `c` over `ic` all along, within
+/// `tol`, from where `a`'s ends are nearest on `c`: a proof ([`curves_stay_within`]), never a
+/// sample.
+///
+/// # Errors
+///
+/// A cancellation or a kernel defect of the solves and the evaluations.
+fn runs_on(
+    kernel: &Kernel,
+    (a, ia): (&Curve, &Extent1d),
+    (c, ic): (&Curve, &Extent1d),
+    tol: f64,
+) -> Result<bool> {
+    let proved = || -> Result<bool> {
+        let foot = |t: f64| -> Result<Option<f64>> {
+            let p = a.evaluate_point(kernel, t)?;
+            let found = c.drop_point(kernel, ic, p, None, tol, None, SolverOperation::Minimize)?;
+            Ok((found.success && found.parameter.is_finite()).then_some(found.parameter))
+        };
+        let (from, to) = (ia.min(), ia.max());
+        let (Some(first), Some(last)) = (foot(from)?, foot(to)?) else {
+            return Ok(false);
+        };
+        curves_stay_within(kernel, a, c, [from, first], [to, last], tol)
+    };
+    match proved() {
+        Err(e) if !(e.is_cancelled() || e.is_defect()) => Ok(false),
+        found => found,
+    }
+}
+
 /// Not upstream (#34749 review): whether the curves `a` over `ia` and `c` over `ic` lie apart
-/// by more than `gap` everywhere outside the balls `zones` (a piece of `c` whose box lies in
-/// one is left out), proved with boxes that hold them
+/// by more than `gap` everywhere but over the stretches of their `joints` against each other,
+/// proved with boxes that hold them
 /// ([`Curve::certified_bounding_box`]): pairs of pieces are halved, the one with the larger box
 /// first, until each pair's boxes lie apart by more than `gap` and the rounding of their
 /// distance (`Some(true)`), or the pieces' middles lie within `gap` (`Some(false)`). `None` when
 /// a piece has no certified box, a middle cannot be evaluated, or the proof takes more than
 /// [`CLEAR_BOXES`] pairs: one count for the whole search.
 ///
-/// Pinned by `a_raised_edges_tube_that_reaches_another_edge_is_not_clear`.
+/// Pinned by `a_raised_edges_tube_that_reaches_another_edge_is_not_clear` and
+/// `a_curve_meeting_another_at_an_end_is_proved_apart_beyond_their_joint`.
 ///
 /// # Errors
 ///
@@ -341,7 +472,7 @@ fn curves_apart(
     c: &Curve,
     ic: &Extent1d,
     gap: f64,
-    zones: &[(Point3, f64)],
+    joints: &[Joint],
 ) -> Result<Option<bool>> {
     const OP: &str = "step_gaps::curves_apart";
     let point = |curve: &Curve, t: f64| -> Result<Option<Point3>> {
@@ -351,7 +482,20 @@ fn curves_apart(
             Err(_) => Ok(None),
         }
     };
-    let mut pairs = vec![((ia.min(), ia.max()), (ic.min(), ic.max()))];
+    // cut where a joint begins and ends, so that each piece lies inside it or outside
+    let pieces = |ivl: &Extent1d, joints: Vec<f64>| -> Vec<(f64, f64)> {
+        let within = joints
+            .into_iter()
+            .filter(|&t| ivl.min() < t && t < ivl.max());
+        let mut at: Vec<f64> = within.chain([ivl.min(), ivl.max()]).collect();
+        at.sort_by(f64::total_cmp);
+        at.iter().copied().zip(at.iter().copied().skip(1)).collect()
+    };
+    let of_c = pieces(ic, joints.iter().flat_map(|j| j.c).collect());
+    let mut pairs = Vec::new();
+    for of_a in pieces(ia, joints.iter().flat_map(|j| j.a).collect()) {
+        pairs.extend(of_c.iter().map(|&of_c| (of_a, of_c)));
+    }
     let mut boxes = 0_usize;
     while let Some(((alo, ahi), (clo, chi))) = pairs.pop() {
         kernel.check_cancelled(OP)?;
@@ -371,12 +515,11 @@ fn curves_apart(
         if !apart.is_nan() && apart > 0.0 {
             continue;
         }
-        // (within a zone with the rounding of the box's distance)
-        let inside = zones.iter().any(|&(q, rad)| {
-            let far = bc.max_distance_to_point(q) + 64.0 * f64::EPSILON * (size + rad);
-            !far.is_nan() && far <= rad
-        });
-        if inside {
+        let within = |[lo, hi]: [f64; 2], from: f64, to: f64| lo <= from && to <= hi;
+        if joints
+            .iter()
+            .any(|j| within(j.a, alo, ahi) && within(j.c, clo, chi))
+        {
             continue;
         }
         let (am, cm) = (0.5 * (alo + ahi), 0.5 * (clo + chi));
@@ -396,47 +539,30 @@ fn curves_apart(
     Ok(Some(true))
 }
 
-/// The least sine of the angle at which an edge meeting a raised edge at its end is proved
-/// apart from its tube beyond the meeting point's ball ([`tube_is_clear`]): below it the two
-/// run together near the vertex and the edge is left out, as before (#34749 review).
-const MEETING_SINE: f64 = 0.1;
-
-/// Not upstream (#34749 review): the sine of the angle between `a` and `c` where they meet at
-/// `p`: each curve's direction at its end within `near` of `p`. `None` when either curve has no
-/// end there (`c` meets `a` away from its ends) or a direction cannot be evaluated.
+/// Not upstream (#34749 review): whether edge `e`, on `curve` over `ivl`, may take the tolerance
+/// `r` with nothing it does not bound coming to lie within it. Each end whose vertex the raise
+/// grows keeps a clear ball of that size ([`ball_is_clear`]): an edge or vertex of a face round it
+/// inside the new zone would be excused by it. The raise grows the zone along the whole edge, not
+/// only at its ends, so every other vertex and edge is proved outside the new tube as well
+/// ([`tube_is_clear`]). `same_vertex` tells whether two vertices are copies of one another.
 ///
 /// # Errors
 ///
-/// A cancellation or a kernel defect of the evaluations.
-fn meeting_sine(
+/// Those of the two.
+fn raise_is_clear(
     kernel: &Kernel,
-    (a, ia): (&Curve, &Extent1d),
-    (c, ic): (&Curve, &Extent1d),
-    p: Point3,
-    near: f64,
-) -> Result<Option<f64>> {
-    let direction = |curve: &Curve, ivl: &Extent1d| -> Result<Option<Vec3>> {
-        for t in [ivl.min(), ivl.max()] {
-            let at = match curve.evaluate(kernel, t, 1, false, false) {
-                Ok(v) => v,
-                Err(e) if e.is_cancelled() || e.is_defect() => return Err(e),
-                Err(_) => return Ok(None),
-            };
-            let (Some(&q), Some(&d)) = (at.first(), at.get(1)) else {
-                return Ok(None);
-            };
-            if Point3::from(q).distance(p) <= near {
-                return Ok(Some(d));
-            }
+    b: &Brep,
+    e: EdgeId,
+    (curve, ivl): (&Curve, &Extent1d),
+    r: f64,
+    same_vertex: impl Fn(VertexId, VertexId) -> Result<bool>,
+) -> Result<bool> {
+    for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+        if b.vertex(v)?.tolerance < r && !ball_is_clear(kernel, b, v, r, |w| same_vertex(v, w))? {
+            return Ok(false);
         }
-        Ok(None)
-    };
-    let (Some(da), Some(dc)) = (direction(a, ia)?, direction(c, ic)?) else {
-        return Ok(None);
-    };
-    let lengths = da.length() * dc.length();
-    let sine = da.cross(dc).length() / lengths;
-    Ok((lengths > 0.0 && sine.is_finite()).then_some(sine))
+    }
+    tube_is_clear(kernel, b, e, curve, ivl, r)
 }
 
 /// Not upstream (#34749 review): whether `s` is an offset whose base's net is fitted to its
@@ -1124,19 +1250,7 @@ impl OffsetExecutive {
                         }
                         // the original vertex the gap is the offset of: where the
                         // original edge use of `next` starts (the end of its mate's)
-                        let vertex = match self.edgeuse_to_edgeuses.firsts(next).as_slice() {
-                            [orig] => Some(edgeuse_vertex(original, *orig)?),
-                            _ => match self
-                                .edgeuse_to_edgeuses
-                                .firsts(required_mate(b, next)?)
-                                .as_slice()
-                            {
-                                [orig] => {
-                                    Some(edgeuse_vertex(original, required_mate(original, *orig)?)?)
-                                }
-                                _ => None,
-                            },
-                        };
+                        let vertex = self.original_start(original, b, next)?;
                         // (#21446 review) a face whose outline touches itself at the vertex
                         // is left to the steps before #21215 there
                         let pinched = match vertex {
@@ -1765,29 +1879,14 @@ impl OffsetExecutive {
                             }
                         }
                     }
-                    // each end whose vertex the raised tolerance grows keeps a clear ball of that
-                    // size: an edge or vertex of a face round it inside the new zone would be
-                    // excused by it (#34749 review)
-                    if on_every_face {
-                        for w in [Some(v), far_vertex].into_iter().flatten() {
-                            if b.vertex(w)?.tolerance < value
-                                && !ball_is_clear(kernel, b, w, value)?
-                            {
-                                on_every_face = false;
-                                break;
-                            }
-                        }
-                    }
-                    // the raise grows the zone along the whole edge, not only at its ends: every
-                    // other vertex and edge must be proved outside the new tube (#34749 review)
                     let clear = on_every_face
-                        && tube_is_clear(
+                        && raise_is_clear(
                             kernel,
                             b,
                             e,
-                            &Curve::from(curve.clone()),
-                            &joined,
+                            (&Curve::from(curve.clone()), &joined),
                             value,
+                            |v, w| self.are_copies(original, b, v, w),
                         )?;
                     if clear {
                         set_edge_curve(kernel, b, e, curve, notifications)?;
@@ -1861,7 +1960,9 @@ impl OffsetExecutive {
         // body's vertex/edge gaps must (docs/validity-and-tolerances.md, #34749 review).
         let gap_length = vertex_point.distance(gap_end);
         let grown = max2(2.0 * gap_length, b.tolerance());
-        if gap_length <= tolerance_gap(b) && ball_is_clear(kernel, b, v, grown)? {
+        if gap_length <= tolerance_gap(b)
+            && ball_is_clear(kernel, b, v, grown, |w| self.are_copies(original, b, v, w))?
+        {
             crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
             return Ok(None);
         }
@@ -4012,15 +4113,16 @@ fn tolerance_gap(b: &Brep) -> f64 {
 }
 
 /// Not upstream (#34749), asked for by [`Kernel::mate_parted_tangent_edges`]: mends the trims of a
-/// shell that turn too sharply for the check (`SmBSplineCurve::Test #13`), and the curves of their
-/// edges with them.
+/// shell that turn too sharply for the check (`SmBSplineCurve::Test #13`) or kink at a knot
+/// (`Test #7`), and the curves of their edges with them.
 ///
 /// Two offset walls that meet at a thousandth of a radian cross where the error of their fits
 /// says, and the edge they meet in steps sideways by a few micrometres, within its tolerance: on
 /// the loft of #20595, at 7 of 123 walls. The faces and the volume are right, and the check
 /// refuses the body for the radius of that step.
 /// [`heal_trim_cusps`](crate::heal::curve_cusps::heal_trim_cusps) bridges it within the edge's
-/// tolerance, or within [`tolerance_gap`], which the edge then takes as its tolerance.
+/// tolerance, or within [`tolerance_gap`], which the edge then takes as its tolerance where
+/// nothing else of the shell comes to lie within that ([`raise_is_clear`]).
 ///
 /// Nothing is let through here: the caller's check judges the body as this leaves it. A shell
 /// with no such trim is left as it is, and so is one the healing cannot mend.
@@ -4038,7 +4140,16 @@ pub(super) fn mend_sharp_trims(k: &mut Kernel, shell: &mut Brep) -> Result<()> {
         // the check reads the trims an edge has none of as it makes them itself: they are made
         // first, or the sharp ones among them are found only there
         crate::topology::brep::p2::create_missing_uv_trim_curves(k, b)?;
-        crate::heal::curve_cusps::heal_trim_cusps(k, b, most, scope.env)
+        let mut clear = |k: &Kernel, b: &Brep, e: EdgeId, curve: &Curve, r: f64| {
+            // (the shell's faces are merged: no vertex of it has a copy)
+            let ivl = b.edge(e)?.interval;
+            raise_is_clear(k, b, e, (curve, &ivl), r, |_, _| Ok(false))
+        };
+        let growth = Growth {
+            most,
+            clear: &mut clear,
+        };
+        heal_trim_cusps(k, b, Some(growth), scope.env)
     });
     match mended {
         // a defect of the kernel is no refusal of the geometry: it is passed on (#34749 review)
@@ -5769,6 +5880,52 @@ impl OffsetExecutive {
         Failure::new(OP, OffsetFailure::LoopGapUncertified { face }).into_error()
     }
 
+    /// The vertex of `original` that the start of offset edge use `u` is the offset of: where the
+    /// edge use it was made from starts, or its mate's ends. `None` for an edge the offset added.
+    fn original_start(&self, original: &Brep, b: &Brep, u: EdgeuseId) -> Result<Option<VertexId>> {
+        if let [from] = self.edgeuse_to_edgeuses.firsts(u).as_slice() {
+            return Ok(Some(edgeuse_vertex(original, *from)?));
+        }
+        match self
+            .edgeuse_to_edgeuses
+            .firsts(required_mate(b, u)?)
+            .as_slice()
+        {
+            [from] => Ok(Some(edgeuse_vertex(
+                original,
+                required_mate(original, *from)?,
+            )?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The vertex of `original` that offset vertex `v` is the offset of, by the edge uses that start
+    /// there ([`Self::original_start`]); `None` where they name none, or more than one.
+    fn original_vertex(&self, original: &Brep, b: &Brep, v: VertexId) -> Result<Option<VertexId>> {
+        let mut found = None;
+        for e in crate::topology::vertex::edges(b, v, None)? {
+            for u in edge::edgeuses(b, e, None, None)? {
+                if edgeuse_vertex(b, u)? != v {
+                    continue;
+                }
+                let Some(from) = self.original_start(original, b, u)? else {
+                    continue;
+                };
+                if *found.get_or_insert(from) != from {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether offset vertices `v` and `w` are copies of one another on neighbouring offset faces
+    /// ([`ball_is_clear`]): each is the offset of one vertex of `original`, the same one.
+    fn are_copies(&self, original: &Brep, b: &Brep, v: VertexId, w: VertexId) -> Result<bool> {
+        let of_v = self.original_vertex(original, b, v)?;
+        Ok(of_v.is_some() && self.original_vertex(original, b, w)? == of_v)
+    }
+
     /// The original edge offset edge use `u` (or its mate) was made from, where it maps
     /// to one.
     pub(crate) fn original_edge(
@@ -6398,8 +6555,85 @@ mod tests {
                     < 1e-9
             })
             .unwrap();
-        assert!(ball_is_clear(&kernel, &b, v, 9.9).unwrap());
-        assert!(!ball_is_clear(&kernel, &b, v, 10.5).unwrap());
+        let none = |_| Ok(false);
+        assert!(ball_is_clear(&kernel, &b, v, 9.9, none).unwrap());
+        assert!(!ball_is_clear(&kernel, &b, v, 10.5, none).unwrap());
+    }
+
+    /// A 10 mm box from the origin, and beside it in the same body one of the size given from its
+    /// least corner.
+    fn two_boxes(kernel: &mut Kernel, from: Point3, [x, y, z]: [f64; 3]) -> Brep {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_box;
+        use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+
+        let mut b = create_box(kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut frame = Axis2Placement::default();
+        frame.set_canonical(from, Vec3::X, Vec3::Y).unwrap();
+        PrimitiveCreation::new(b.infinite_region(), 0, true)
+            .create_box(kernel, &mut b, x, y, z, &frame)
+            .unwrap();
+        b.refresh_cached_topology();
+        b
+    }
+
+    /// The first edge of `b` whose middle is `at`.
+    fn edge_about(kernel: &Kernel, b: &Brep, at: Point3) -> EdgeId {
+        let found = b.edge_list().iter().copied().find(|&e| {
+            let of = b.edge(e).unwrap();
+            let middle = of.interval.evaluate(0.5);
+            let p = of.curve.as_ref().unwrap().evaluate_point(kernel, middle);
+            p.unwrap().distance(at) < 1e-9
+        });
+        found.unwrap()
+    }
+
+    /// (#35649 review) A ball that reaches a corner of a separate piece of the body is not clear,
+    /// though the edges that come into it end there. Above the corner (0, 0, 10) of a 10 mm box
+    /// stands a second box, its corner 0.5 mm away and on no face of the first one: a ball of
+    /// 0.4 mm holds neither the corner nor its edges, one of 0.6 mm both, unless the corner is told
+    /// to be a copy of the vertex, as a neighbouring offset face's own copy is. The check read
+    /// only the vertices of the faces at the vertex and left out every edge that ends in the ball.
+    #[test]
+    fn a_vertex_ball_that_reaches_a_corner_of_another_piece_is_not_clear() {
+        let mut kernel = Kernel::default();
+        let b = two_boxes(&mut kernel, Point3::new(0.0, 0.0, 10.5), [1.0; 3]);
+        let corner = |z: f64| {
+            let at = Point3::new(0.0, 0.0, z);
+            let mut all = b.vertex_list().iter().copied();
+            all.find(|&v| b.vertex(v).unwrap().point.distance(at) < 1e-9)
+                .unwrap()
+        };
+        let (v, other) = (corner(10.0), corner(10.5));
+        let clear = |r: f64, copy: Option<VertexId>| {
+            ball_is_clear(&kernel, &b, v, r, |w| Ok(Some(w) == copy)).unwrap()
+        };
+        assert!(clear(0.4, None));
+        assert!(!clear(0.6, None), "the other box's corner is in the ball");
+        assert!(clear(0.6, Some(other)));
+    }
+
+    /// (#34749) An edge meets the vertex where its own vertex already lies on it, though its curve
+    /// ends a gap away: that gap is what the vertex is grown for. The corner of the second box of
+    /// `a_vertex_ball_that_reaches_a_corner_of_another_piece_is_not_clear` is moved onto the first
+    /// one's, and its edges' curves still end 0.5 mm off: a ball of 0.6 mm is clear. Back at the
+    /// curves' ends the same ball is not. Telling only copies apart, the check took those edges for
+    /// strangers and refused 36 shells of the dome of #25995 and the loft of #20595.
+    #[test]
+    fn a_vertex_ball_is_clear_of_an_edge_whose_vertex_is_already_there() {
+        let mut kernel = Kernel::default();
+        let mut b = two_boxes(&mut kernel, Point3::new(0.0, 0.0, 10.5), [1.0; 3]);
+        let at = |b: &Brep, z: f64| {
+            let p = Point3::new(0.0, 0.0, z);
+            let mut all = b.vertex_list().iter().copied();
+            all.find(|&v| b.vertex(v).unwrap().point.distance(p) < 1e-9)
+                .unwrap()
+        };
+        let (v, other) = (at(&b, 10.0), at(&b, 10.5));
+        let clear = |b: &Brep| ball_is_clear(&kernel, b, v, 0.6, |_| Ok(false)).unwrap();
+        assert!(!clear(&b), "the other box's corner is in the ball");
+        b.vertex_mut(other).unwrap().point = b.vertex(v).unwrap().point;
+        assert!(clear(&b), "its corner is the vertex, its edges meet it");
     }
 
     /// (#34749 review) A raised edge's tube is clear only where every other vertex and every edge
@@ -6432,46 +6666,107 @@ mod tests {
         assert!(!tube_is_clear(&kernel, &b, e, &curve, &ivl, 10.5).unwrap());
     }
 
-    /// (#34749 review) A curve meeting another at an end is left out only within the ball given
-    /// for that end. The line (0, 0, 0) to (10, 0, 0) and a polyline from the same origin up to
-    /// (0, 5, 0) and on to (8, 3, 0), 3 mm off the line, lie more than 1 mm apart beyond a ball
-    /// of 2 mm about the origin, while at the origin they meet; and a polyline that comes back
-    /// to (8, 0.5, 0) is within 1 mm of the line far from the ball, so it is not apart.
+    /// (#34749 review) Two curves that meet are left out against each other only over the stretches
+    /// on which they run apart. From the line (0, 0, 0) to (10, 0, 0) a polyline rises 5 mm, at the
+    /// line's end or from its middle, and comes on to 3 mm off the line: they lie more than 1 mm
+    /// apart but for their joint, which has a stretch on each side of the line's middle. One that
+    /// comes back to 0.5 mm off the line does not, far from the joint or just beside it.
     #[test]
-    fn a_curve_meeting_another_at_an_end_is_proved_apart_beyond_its_ball() {
+    fn a_curve_meeting_another_at_an_end_is_proved_apart_beyond_their_joint() {
         let kernel = Kernel::default();
-        let line = Curve::from(spline(
-            &[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
-            1,
-            &[0.0, 0.0, 1.0, 1.0],
-        ));
-        let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
-        let away = Curve::from(spline(
-            &[[0.0, 0.0, 0.0], [0.0, 5.0, 0.0], [8.0, 3.0, 0.0]],
-            1,
-            &knots,
-        ));
-        let back = Curve::from(spline(
-            &[[0.0, 0.0, 0.0], [0.0, 5.0, 0.0], [8.0, 0.5, 0.0]],
-            1,
-            &knots,
-        ));
         let unit = Extent1d::from_min_max(0.0, 1.0);
-        let ball = [(Point3::ZERO, 2.0)];
-        let apart = |c: &Curve, zones: &[(Point3, f64)]| {
-            curves_apart(&kernel, &line, &unit, c, &unit, 1.0, zones).unwrap()
+        let ends = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        let line = Curve::from(spline(&ends, 1, &[0.0, 0.0, 1.0, 1.0]));
+        for from in [0.0, 5.0] {
+            let rises_and_ends = |rise: f64, x: f64, y: f64| {
+                let points = [[from, 0.0, 0.0], [from, rise, 0.0], [from + x, y, 0.0]];
+                Curve::from(spline(&points, 1, &[0.0, 0.0, 0.5, 1.0, 1.0]))
+            };
+            let apart = |c: &Curve| {
+                let at = Point3::new(from, 0.0, 0.0);
+                let joints = joints_at(&kernel, (&line, &unit), (c, &unit), at, 1e-6);
+                let joints = joints.unwrap().expect("they part");
+                assert_eq!(joints.len(), if from > 0.0 { 2 } else { 1 });
+                let proved = |joints: &[Joint]| {
+                    curves_apart(&kernel, &line, &unit, c, &unit, 1.0, joints).unwrap()
+                };
+                assert_eq!(proved(&[]), Some(false), "they meet at {from}");
+                proved(&joints)
+            };
+            assert_eq!(apart(&rises_and_ends(5.0, 4.0, 3.0)), Some(true));
+            assert_eq!(apart(&rises_and_ends(5.0, 4.0, 0.5)), Some(false));
+            assert_eq!(apart(&rises_and_ends(1.5, 0.5, 0.5)), Some(false));
+        }
+    }
+
+    /// The tube's answer for the 10 mm box's bottom right edge, from (10, 0, 0) to (10, 10, 0), on a
+    /// new curve through `points`, raised to `r`.
+    fn bottom_right_edge_on(points: &[[f64; 3]], knots: &[f64], r: f64) -> bool {
+        let mut kernel = Kernel::default();
+        let make = crate::primitive::api_primitives::create_box;
+        let b = make(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let e = edge_about(&kernel, &b, Point3::new(10.0, 5.0, 0.0));
+        let curve = Curve::from(spline(points, 1, knots));
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        tube_is_clear(&kernel, &b, e, &curve, &unit, r).unwrap()
+    }
+
+    /// (#34749 review) A raised edge that comes back into its tube just beside the corner where it
+    /// meets another edge is not clear. Raised to 0.01 mm, the box's bottom right edge leaves
+    /// (10, 0, 0) square to the front edge, turns 0.015 mm off it and passes 0.005 mm from it 5
+    /// micrometres on: that lies within twice the 0.01 mm of the corner, where the front edge was
+    /// left out against the whole curve. With the same turn at 0.02 mm and no way back it is clear.
+    #[test]
+    fn an_edge_that_comes_back_beside_its_joint_is_not_clear() {
+        let knots = [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+        let end = [[8.0, 5.0, 0.0], [10.0, 10.0, 0.0]];
+        let through = |turn: f64, next: [f64; 3]| {
+            let points = [[10.0, 0.0, 0.0], [10.0, turn, 0.0], next, end[0], end[1]];
+            bottom_right_edge_on(&points, &knots, 0.01)
         };
-        assert_eq!(apart(&away, &[]), Some(false), "they meet at the origin");
-        assert_eq!(apart(&away, &ball), Some(true), "apart beyond the ball");
-        assert_eq!(
-            apart(&back, &ball),
-            Some(false),
-            "it comes back within 1 mm"
-        );
-        let sine = meeting_sine(&kernel, (&line, &unit), (&away, &unit), Point3::ZERO, 1e-6)
-            .unwrap()
-            .unwrap();
-        assert!((sine - 1.0).abs() < 1e-12, "{sine}");
+        assert!(!through(0.015, [9.995, 0.005, 0.0]));
+        assert!(through(0.02, [9.995, 0.03, 0.0]));
+    }
+
+    /// (#35649 review) An edge that leaves a raised edge at a shallow angle is proved apart from
+    /// its tube beyond their joint, not left out: the box's bottom right edge, from (10, 0, 0), is
+    /// given a new curve that first runs beside the bottom front edge at a sine of 0.01 and comes
+    /// back over it at (5, y, 0). A tube of 1e-3 mm reaches the front edge there at y = 8e-4 and not
+    /// at y = 0.02, and near the corner in both. Left out, both passed.
+    #[test]
+    fn a_raised_edges_tube_reaches_an_edge_that_leaves_it_slowly() {
+        let clear = |y: f64| {
+            let points = [
+                [10.0, 0.0, 0.0],
+                [9.0, 0.01, 0.0],
+                [5.0, y, 0.0],
+                [8.0, 5.0, 0.0],
+                [10.0, 10.0, 0.0],
+            ];
+            bottom_right_edge_on(&points, &[0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0], 1e-3)
+        };
+        assert!(!clear(8e-4), "the front edge lies in the tube at (5, 0, 0)");
+        assert!(clear(0.02), "it lies outside the tube past the corner");
+    }
+
+    /// What already lies on a raised edge is not newly reached. Under the 10 mm box stands a second
+    /// one half as long, its top front edge along the first half of the first one's bottom front
+    /// edge, as an offset face's own copy of a part of an edge lies until the faces are merged. Two
+    /// more of its edges leave from the raised edge's middle. Raised to 1 mm on the curve it has,
+    /// the edge is clear; the half edge moved 0.5 mm down is no copy, and it is not.
+    #[test]
+    fn a_copy_of_a_part_of_a_raised_edge_is_not_newly_reached() {
+        let clear = |top: f64| {
+            let mut kernel = Kernel::default();
+            let from = Point3::new(0.0, 0.0, top - 10.0);
+            let b = two_boxes(&mut kernel, from, [5.0, 10.0, 10.0]);
+            let e = edge_about(&kernel, &b, Point3::new(5.0, 0.0, 0.0));
+            let of = b.edge(e).unwrap();
+            let (curve, ivl) = (of.curve.clone().unwrap(), of.interval);
+            tube_is_clear(&kernel, &b, e, &curve, &ivl, 1.0).unwrap()
+        };
+        assert!(clear(0.0));
+        assert!(!clear(-0.5));
     }
 
     /// (#34749 review) What a raised edge already reached is read on its stored curve, not on
