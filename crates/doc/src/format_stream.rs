@@ -3975,7 +3975,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 pattern_names_by_place: false,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
-                link_face_numbers: Vec::new(),
+                link_face_numbers: Default::default(),
                 link_threads: w.link_threads,
                 touching: w.touching,
                 keep_removed: false,
@@ -4033,7 +4033,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
-        link_face_numbers: Vec<crate::linked_face_numbers::FaceNumbers>,
+        link_face_numbers: crate::linked_face_numbers::LinkedFaceNumbers,
         #[serde(default)]
         link_threads: Vec<Vec<crate::ThreadInfo>>,
         #[serde(default)]
@@ -4178,7 +4178,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 pattern_names_by_place: false,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
-                link_face_numbers: Vec::new(),
+                link_face_numbers: Default::default(),
                 link_threads: w.link_threads,
                 touching: w.touching,
                 keep_removed: false,

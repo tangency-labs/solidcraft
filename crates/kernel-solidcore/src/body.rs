@@ -2840,6 +2840,9 @@ impl Body {
 
     /// For each of `points`, in order, the faces within `reach` of it by the exact distance to the
     /// trimmed face, in face order: [`Body::faces_within`] for many points at once.
+    ///
+    /// # Errors
+    /// For a mesh body or one the kernel can't take, and when a distance can't be measured.
     pub fn faces_within_each(&self, points: &[Vec3], reach: f64) -> Result<Vec<Vec<usize>>> {
         if self.held_body().is_some() {
             return points.iter().map(|p| Ok(self.faces_within(*p, reach)?.into_iter().map(|(face, _)| face).collect())).collect();
@@ -2848,10 +2851,11 @@ impl Body {
         if points.is_empty() {
             return Ok(found);
         }
-        let Some(form) = self.ops_body() else { return Ok(found) };
+        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("faces near points: a mesh body".into()))?;
         let (ops, order) = &*form;
-        // The kernel's answer is dense, one distance per face per point.
-        let batch = (65_536 / self.face_count().max(1)).clamp(1, 2048);
+        // The kernel's answer is dense, one distance per face per point, and each call reads
+        // every face again: at most 16 MB of distances a call.
+        let batch = (1_048_576 / self.face_count().max(1)).clamp(1, 2048);
         for (samples, near) in points.chunks(batch).zip(found.chunks_mut(batch)) {
             let xyz: Vec<_> = samples.iter().map(|p| [p.x, p.y, p.z]).collect();
             let distances = ops.face_distances_within(order, &xyz, reach).map_err(|e| KernelError::Failed(format!("faces near points: {e}")))?;

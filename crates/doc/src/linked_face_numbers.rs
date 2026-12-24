@@ -12,6 +12,40 @@ use solidcraft_kernel::{Body, FaceSurface};
 /// than the digits a STEP file leaves off its numbers, less than any change someone makes.
 const SAME_FACE: f64 = 1e-4;
 
+/// The numbers the faces of a linked file go by, and the file they are for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedFaceNumbers {
+    /// The digest of the file ([`file_digest`]). The numbers say nothing about another version of
+    /// it, which a release that does not read them can have put here.
+    #[serde(default)]
+    pub file: String,
+    /// The numbers by the file's body index.
+    #[serde(default)]
+    pub bodies: Vec<FaceNumbers>,
+}
+
+impl LinkedFaceNumbers {
+    /// Whether every face goes by its place in the file.
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty()
+    }
+
+    /// The numbers by body, for the file whose digest is `file`: none when they are for another.
+    pub fn for_file(&self, file: &str) -> &[FaceNumbers] {
+        if self.file == file { &self.bodies } else { &[] }
+    }
+}
+
+/// The digest of what an import holds, as its evaluation and its faces' certificates have it.
+/// `None` for records the kernel can't digest.
+pub fn file_digest(step: &str, records: Option<&solidcraft_kernel::ImportRecords>) -> Option<String> {
+    match records {
+        Some(records) => solidcraft_kernel::records_digest(records).ok().map(|digest| digest.sha256.clone()),
+        None => Some(crate::config::payload_digest(step)),
+    }
+}
+
 /// The numbers the faces of one body go by, by their place in the file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +68,12 @@ impl FaceNumbers {
             // The file is read with more faces than when it was numbered.
             None => self.next.saturating_add(place - self.faces.len()),
         }
+    }
+
+    /// Numbers no face had for the `count` faces of a body that is new, from `next` on.
+    pub fn fresh(count: usize, next: usize) -> Self {
+        let end = next.saturating_add(count);
+        Self::new((next..end).collect(), end)
     }
 
     /// The numbers `faces`, kept only when they say more than the faces' places do.
@@ -59,19 +99,21 @@ pub struct Carried {
 /// A face keeps its number when one face of the new version, and no other, lies on its surface and
 /// over it. When none does, the face at its place in the file takes the number, if that one is new
 /// and a surface of the same kind that faces the same way: a wall the new version moved.
-pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: &Body) -> Carried {
+///
+/// `None` when the kernel can't say which faces lie on each other (a mesh body, a failed query).
+pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: &Body) -> Option<Carried> {
     if old.same_content(new) {
-        return Carried { numbers: was.clone(), changed: Vec::new() };
+        return Some(Carried { numbers: was.clone(), changed: Vec::new() });
     }
     let count = new.face_count();
     let first_free = old_numbers.iter().flatten().map(|n| n.saturating_add(1)).fold(was.next.max(old_numbers.len()), usize::max);
-    let met = Met::of(old, new);
+    let met = Met::of(old, new)?;
     let mut numbers: Vec<Option<usize>> = vec![None; count];
     let mut changed = Vec::new();
     for (face, number) in old_numbers.iter().enumerate() {
         let Some(number) = *number else { continue };
         let found = met.partner(face);
-        let place = || (0..count).find(|k| was.of(*k) == number).filter(|k| met.is_new(face, *k) && same_way(old, face, new, *k));
+        let place = || (0..count).find(|k| was.of(*k) == number).filter(|k| met.is_new(face, *k) && met.same_way(old, face, new, *k));
         if !matches!(found, Some((_, true))) {
             changed.push(number);
         }
@@ -89,7 +131,7 @@ pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: 
             })
         })
         .collect();
-    Carried { numbers: FaceNumbers::new(faces, next), changed }
+    Some(Carried { numbers: FaceNumbers::new(faces, next), changed })
 }
 
 /// Which faces of two bodies lie on one surface and over each other.
@@ -98,13 +140,20 @@ struct Met {
     by_old: Vec<Vec<(usize, bool)>>,
     /// For each new face, the old faces it meets, the same way.
     by_new: Vec<Vec<(usize, bool)>>,
+    /// A point inside each old face, and inside each new one.
+    inside: [Vec<cad_values::Vec3>; 2],
 }
 
 impl Met {
-    fn of(old: &Body, new: &Body) -> Self {
-        let mut met = Self { by_old: vec![Vec::new(); old.face_count()], by_new: vec![Vec::new(); new.face_count()] };
-        let on_new = under(old, new);
-        let on_old = under(new, old);
+    /// `None` when a query failed: no answer is not "no face there".
+    fn of(old: &Body, new: &Body) -> Option<Self> {
+        // Measured once and kept: `one_surface` asks for it with each pair.
+        new.exact_bounds().ok()?;
+        let inside = [points_inside(old)?, points_inside(new)?];
+        let [in_old, in_new] = &inside;
+        let on_new = new.faces_within_each(in_old, SAME_FACE).ok()?;
+        let on_old = old.faces_within_each(in_new, SAME_FACE).ok()?;
+        let mut met = Self { by_old: vec![Vec::new(); old.face_count()], by_new: vec![Vec::new(); new.face_count()], inside };
         let holds = |rows: &[Vec<usize>], face: usize, other: usize| rows.get(face).is_some_and(|row| row.contains(&other));
         let mut pairs: Vec<(usize, usize)> = on_new.iter().enumerate().flat_map(|(o, row)| row.iter().map(move |n| (o, *n))).collect();
         pairs.extend(on_old.iter().enumerate().flat_map(|(n, row)| row.iter().map(move |o| (*o, n))));
@@ -122,7 +171,7 @@ impl Met {
                 row.push((o, both));
             }
         }
-        met
+        Some(met)
     }
 
     /// The new face that old face `face` is now, and whether it is that one beyond doubt: no other
@@ -143,6 +192,28 @@ impl Met {
     fn is_new(&self, face: usize, new: usize) -> bool {
         self.by_old.get(face).is_some_and(Vec::is_empty) && self.by_new.get(new).is_some_and(Vec::is_empty)
     }
+
+    /// Whether face `o` of `old` and face `n` of `new` are surfaces of one kind that face the same
+    /// way: planes with one outward normal, round faces about one direction, freeform faces with
+    /// one outward normal at the point inside each.
+    fn same_way(&self, old: &Body, o: usize, new: &Body, n: usize) -> bool {
+        use FaceSurface::{Cone, Cylinder, Plane, Sphere, Torus};
+        match (solidcraft_kernel::face_surface(old, o), solidcraft_kernel::face_surface(new, n)) {
+            (Some(Plane { normal: a, .. }), Some(Plane { normal: b, .. })) => aligned(a.vec(), b.vec(), false),
+            (Some(Cylinder { axis: a, .. }), Some(Cylinder { axis: b, .. }))
+            | (Some(Cone { axis: a, .. }), Some(Cone { axis: b, .. }))
+            | (Some(Torus { axis: a, .. }), Some(Torus { axis: b, .. })) => aligned(a.vec(), b.vec(), true),
+            (Some(Sphere { .. }), Some(Sphere { .. })) => true,
+            (None, None) => {
+                let kind = |b: &Body, face| b.face_exact(face).map(|exact| std::mem::discriminant(&exact.surface));
+                let [in_old, in_new] = &self.inside;
+                let normal = |b: &Body, face, points: &[cad_values::Vec3]| b.face_normal_at(face, *points.get(face)?).ok().flatten();
+                kind(old, o).is_some_and(|was| kind(new, n) == Some(was))
+                    && normal(old, o, in_old).zip(normal(new, n, in_new)).is_some_and(|(a, b)| aligned(a, b, false))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The one face of `row` that holds the other's inner point and the other way round.
@@ -151,20 +222,13 @@ fn only(row: &[(usize, bool)]) -> Option<usize> {
     both.next().filter(|_| both.next().is_none())
 }
 
-/// For each face of `from`, the faces of `onto` that a point inside it lies on.
-fn under(from: &Body, onto: &Body) -> Vec<Vec<usize>> {
-    let points: Vec<Option<cad_values::Vec3>> = match from.points_inside_faces() {
-        Ok(points) => points.into_iter().map(Some).collect(),
+/// A point inside each face of `body`; `None` when there is none for one of them.
+fn points_inside(body: &Body) -> Option<Vec<cad_values::Vec3>> {
+    body.points_inside_faces().ok().or_else(|| {
         // A face the kernel places no point in: every point from the triangles instead.
-        Err(_) => {
-            let shown = crate::ModelBody::new(String::new(), from.clone(), 0);
-            crate::naming::face_spots(&shown).into_iter().map(|spot| spot.map(|spot| spot.point)).collect()
-        }
-    };
-    let known: Vec<cad_values::Vec3> = points.iter().flatten().copied().collect();
-    let Ok(found) = onto.faces_within_each(&known, SAME_FACE) else { return vec![Vec::new(); points.len()] };
-    let mut found = found.into_iter();
-    points.iter().map(|point| point.and_then(|_| found.next()).unwrap_or_default()).collect()
+        let shown = crate::ModelBody::new(String::new(), body.clone(), 0);
+        crate::naming::face_spots(&shown).into_iter().map(|spot| spot.map(|spot| spot.point)).collect()
+    })
 }
 
 /// Whether face `o` of `old` and face `n` of `new` lie on one surface, and face the same way when
@@ -188,20 +252,6 @@ pub(crate) fn one_surface(old: &Body, o: usize, new: &Body, n: usize) -> bool {
 /// either way along when `unsigned`.
 fn aligned(a: cad_values::Vec3, b: cad_values::Vec3, unsigned: bool) -> bool {
     cad_geom::vector::directions_aligned(a.into(), b.into(), cad_geom::det::cos(cad_geom::affine::PARALLEL_ANGLE), unsigned)
-}
-
-/// Whether face `o` of `old` and face `n` of `new` are surfaces of one kind that face the same
-/// way: planes with one outward normal, round faces about one direction.
-fn same_way(old: &Body, o: usize, new: &Body, n: usize) -> bool {
-    use FaceSurface::{Cone, Cylinder, Plane, Sphere, Torus};
-    match (solidcraft_kernel::face_surface(old, o), solidcraft_kernel::face_surface(new, n)) {
-        (Some(Plane { normal: a, .. }), Some(Plane { normal: b, .. })) => aligned(a.vec(), b.vec(), false),
-        (Some(Cylinder { axis: a, .. }), Some(Cylinder { axis: b, .. }))
-        | (Some(Cone { axis: a, .. }), Some(Cone { axis: b, .. }))
-        | (Some(Torus { axis: a, .. }), Some(Torus { axis: b, .. })) => aligned(a.vec(), b.vec(), true),
-        (Some(Sphere { .. }), Some(Sphere { .. })) | (None, None) => true,
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -232,7 +282,7 @@ mod tests {
     fn a_face_that_is_still_there_keeps_its_number_and_a_new_one_gets_its_own() {
         let old = block([0.0; 3], [40.0, 24.0, 10.0]);
         let new = cut(&old, &block([15.0, -1.0, 6.0], [25.0, 25.0, 11.0]));
-        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &new);
+        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &new).unwrap();
         for p in [[0.0, 12.0, 5.0], [40.0, 12.0, 5.0], [5.0, 12.0, 0.0], [5.0, 0.0, 5.0], [5.0, 24.0, 5.0]] {
             assert_eq!(carried.numbers.of(face_at(&new, p)), face_at(&old, p), "{p:?}");
         }
@@ -250,7 +300,7 @@ mod tests {
 
         // Back to the first version: the slot's numbers are gone for good.
         let by_face: Vec<_> = (0..new.face_count()).map(|k| Some(carried.numbers.of(k))).collect();
-        let back = carry(&new, &carried.numbers, &by_face, &old);
+        let back = carry(&new, &carried.numbers, &by_face, &old).unwrap();
         assert_eq!(back.numbers.of(face_at(&old, [0.0, 12.0, 5.0])), face_at(&old, [0.0, 12.0, 5.0]));
         assert!(back.numbers.next >= carried.numbers.next);
     }
@@ -259,9 +309,65 @@ mod tests {
     #[test]
     fn a_wall_that_moved_keeps_its_number_by_its_place() {
         let (old, new) = (block([0.0; 3], [60.0, 24.0, 10.0]), block([0.0; 3], [80.0, 24.0, 10.0]));
-        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &new);
+        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &new).unwrap();
         assert_eq!(carried.numbers, FaceNumbers::default());
         assert_eq!(carried.changed, [face_at(&old, [60.0, 12.0, 5.0])]);
+    }
+
+    /// A block of 20 x 10 x 5 mm whose third wall is a freeform bulge, each outline point through
+    /// `to`.
+    fn bulged(to: impl Fn(f64, f64) -> cad_values::Vec2) -> Body {
+        use solidcraft_kernel::{Loop2, Region2, Seg2};
+        let segs = vec![
+            Seg2::Line { a: to(0.0, 0.0), b: to(20.0, 0.0) },
+            Seg2::Line { a: to(20.0, 0.0), b: to(20.0, 10.0) },
+            Seg2::Cubic { p0: to(20.0, 10.0), p1: to(14.0, 15.0), p2: to(8.0, 12.0), p3: to(0.0, 10.0) },
+            Seg2::Line { a: to(0.0, 10.0), b: to(0.0, 0.0) },
+        ];
+        let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        solidcraft_kernel::extrude(&solidcraft_kernel::Plane::XY, &[region], 0.0, 5.0).unwrap().remove(0)
+    }
+
+    /// A freeform wall that moved is followed by its place only where the face there faces the
+    /// same way.
+    #[test]
+    fn a_freeform_wall_that_moved_is_followed_only_when_it_faces_the_same_way() {
+        let freeform = |b: &Body| (0..b.face_count()).find(|k| solidcraft_kernel::face_surface(b, *k).is_none()).unwrap();
+        let old = bulged(cad_values::Vec2::new);
+        let wall = freeform(&old);
+        let further = bulged(|x, y| cad_values::Vec2::new(x, y * 1.5));
+        assert_eq!(freeform(&further), wall);
+        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &further).unwrap();
+        assert!(carried.changed.contains(&wall));
+        let turned = bulged(|x, y| cad_values::Vec2::new(60.0 - x, -20.0 - y));
+        assert_eq!(freeform(&turned), wall);
+        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &turned).unwrap();
+        assert!(carried.changed.contains(&wall));
+        assert!(carried.numbers.of(wall) >= old.face_count(), "the wall faces the other way");
+        let moved = bulged(|x, y| cad_values::Vec2::new(x + 100.0, y));
+        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &moved).unwrap();
+        assert!(carried.changed.contains(&wall));
+        assert_eq!(carried.numbers.of(wall), wall, "the same wall further on");
+        // Not moved, only listed again: the same one.
+        let same = carry(&old, &FaceNumbers::default(), &numbered(&old), &cut(&old, &block([1.0, 1.0, 4.0], [2.0, 2.0, 6.0]))).unwrap();
+        assert!(!same.changed.contains(&wall));
+    }
+
+    /// Faces the kernel can't measure are not "gone": there is no answer.
+    #[test]
+    fn a_body_whose_faces_cannot_be_measured_gives_no_answer() {
+        use cad_values::Vec3 as V;
+        let mesh = solidcraft_kernel::mesh_body(&[V::ZERO, V::X, V::Y, V::Z], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+        let old = block([0.0; 3], [40.0, 24.0, 10.0]);
+        assert_eq!(carry(&old, &FaceNumbers::default(), &numbered(&old), &mesh), None);
+    }
+
+    #[test]
+    fn numbers_for_another_version_of_the_file_are_not_used() {
+        let bodies = vec![FaceNumbers { faces: vec![1, 0], next: 2 }];
+        let numbers = LinkedFaceNumbers { file: file_digest("one", None).unwrap(), bodies: bodies.clone() };
+        assert_eq!(numbers.for_file(&file_digest("one", None).unwrap()), bodies);
+        assert!(numbers.for_file(&file_digest("two", None).unwrap()).is_empty());
     }
 
     #[test]

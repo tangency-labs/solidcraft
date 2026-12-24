@@ -555,11 +555,13 @@ impl Document {
                     indices
                 };
                 // A face with a number for its name is the one it was when it still lies on the
-                // same surface (`linked_face_numbers`).
+                // same surface, in a file that names no faces: only there does the update match
+                // the numbered faces (`linked_face_numbers`).
                 if linked && name.starts_with(&format!("F{feature}:face:")) {
                     let was = crate::naming::faces_with_stem(old, &target.name);
                     let same = |now: &usize| was.iter().any(|was| crate::linked_face_numbers::one_surface(&old.body, *was, &new.body, *now));
-                    moved = !indices.iter().all(same);
+                    let matched = doc.feature(feature).is_some_and(|f| f.link_faces.iter().all(Vec::is_empty));
+                    moved = !matched || !indices.iter().all(same);
                 }
                 let mut certificate = None;
                 for index in indices {

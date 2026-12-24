@@ -7373,8 +7373,8 @@ pub struct Feature {
     /// The Import feature of a linked file whose faces have no names of their own (a STEP file):
     /// the numbers its faces go by, by the file's body index, once an update has listed them in
     /// another order (#39268). Empty, or an empty entry: each face goes by its place in the file.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub link_face_numbers: Vec<crate::linked_face_numbers::FaceNumbers>,
+    #[serde(default, skip_serializing_if = "crate::linked_face_numbers::LinkedFaceNumbers::is_empty")]
+    pub link_face_numbers: crate::linked_face_numbers::LinkedFaceNumbers,
     /// Cosmetic threads carried with a linked Import, by the file's body index. Their
     /// coordinates are in the imported geometry's frame; evaluation assigns local identities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10588,7 +10588,7 @@ impl Document {
             pattern_names_by_place: false,
             made_component: None,
             link_faces: Vec::new(),
-            link_face_numbers: Vec::new(),
+            link_face_numbers: Default::default(),
             link_threads: Vec::new(),
             touching: Touching::Separate,
             keep_removed: false,

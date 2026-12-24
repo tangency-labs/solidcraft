@@ -201,7 +201,7 @@ fn an_imports_fingerprint_follows_every_field_of_it() {
         (
             "linked face numbers",
             true,
-            Box::new(|f: &mut Feature| f.link_face_numbers = vec![crate::linked_face_numbers::FaceNumbers { faces: vec![1, 0], next: 2 }]),
+            Box::new(|f: &mut Feature| f.link_face_numbers.bodies = vec![crate::linked_face_numbers::FaceNumbers { faces: vec![1, 0], next: 2 }]),
         ),
         ("body names", true, Box::new(|f: &mut Feature| f.body_names = vec!["Renamed".into()])),
         ("name", true, Box::new(|f: &mut Feature| f.name = "Other".into())),
