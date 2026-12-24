@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_wall_that_tilts_alone_or_is_gone_turns_nothing() {
-        let (sin, cos) = 0.05f64.sin_cos();
+        let (sin, cos) = cad_geom::det::sin_cos(0.05);
         // The wall that faced y leans in the plan, then over the edge at its foot: the second keeps
         // its angle to the wall facing x, so only the third face tells.
         for tilted in [[sin, cos, 0.0], [0.0, cos, sin]] {
