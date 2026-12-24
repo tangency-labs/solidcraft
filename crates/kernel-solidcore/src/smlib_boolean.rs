@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 pub(crate) use smlib::tries;
-pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
+pub(crate) use smlib::{boolean as smlib_boolean, cylinders_found, stopped, union_all as smlib_union_all};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -54,7 +54,9 @@ mod smlib {
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
     /// a spherical face still fails, once more with the latitudes on it found the other way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
+    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]). Where all
+    /// that fails and an operand was read on a written cylinder off the one its face's form gives,
+    /// it is all tried once more on the found ones ([`cylinders_found`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
@@ -65,8 +67,22 @@ mod smlib {
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
         };
-        let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
+        let holds = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
+        let made = cylinders_found(&[a, b], || settled(&[a, b], &contacts, holds), holds);
         if lost(&made) { Err(lost_material()) } else { made }
+    }
+
+    /// `attempt`, tried again with every face of `operands` that was read on its written cylinder,
+    /// off the one SMLib's test finds in its NURBS form, read on the found one, where the first
+    /// answer fails `passes` ([`solidcore_ops::session::settling_cylinders`], #38997).
+    pub(crate) fn cylinders_found<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
+        solidcore_ops::session::settling_cylinders(attempt, passes, || operands.iter().any(|b| reads_written_cylinders(b)))
+    }
+
+    /// Whether `body`'s SMLib form has a face on a written cylinder off the found one
+    /// ([`solidcraft_smlib::Brep::reads_written_cylinders`]).
+    fn reads_written_cylinders(body: &Body) -> bool {
+        !body.is_mesh() && body.smlib().is_ok_and(|s| s.reads_written_cylinders())
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -307,7 +323,8 @@ mod smlib {
         let guarded = bodies.iter().any(|b| has_ball_face(b));
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
-        let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
+        let holds = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
+        let made = cylinders_found(bodies, || settled(bodies, &contacts, holds), holds);
         if lost(&made) { Err(lost_material()) } else { made }
     }
 
