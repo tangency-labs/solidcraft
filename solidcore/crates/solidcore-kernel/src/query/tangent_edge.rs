@@ -2029,8 +2029,14 @@ impl Pair {
         let Some(eu_r) = eu1::radial(b, eu0)? else {
             return Ok(None);
         };
-        let a = Use::new(k, b, eu0)?;
-        let c = Use::new(k, b, eu_r)?;
+        Self::of_uses(k, b, e, [eu0, eu_r]).map(Some)
+    }
+
+    /// The pair of two uses of edge `e`, of an edge of any number of faces, their signs read.
+    fn of_uses(k: &Kernel, b: &mut Brep, e: EdgeId, uses: [EdgeuseId; 2]) -> Result<Self> {
+        let [first, second] = uses;
+        let a = Use::new(k, b, first)?;
+        let c = Use::new(k, b, second)?;
         let degree = a.degree.saturating_add(c.degree);
         if degree > MAX_DEGREE {
             return Err(unsupported(
@@ -2073,7 +2079,7 @@ impl Pair {
                 "an edge whose faces' normals are not proved non-zero anywhere along it",
             ));
         }
-        Ok(Some(pair))
+        Ok(pair)
     }
 
     /// The values at `t`.
@@ -2293,9 +2299,40 @@ pub fn decide(
     if !(0.0..std::f64::consts::PI).contains(&max_angle) {
         return Err(invalid("a tangency angle in [0, pi)"));
     }
-    let Some(mut pair) = Pair::of(k, b, e)? else {
+    let Some(pair) = Pair::of(k, b, e)? else {
         return Ok(None);
     };
+    decide_pair(k, b, pair, max_angle, counts).map(Some)
+}
+
+/// [`tangent_all_along`] of two given uses of edge `e`, which may have more than two faces: the
+/// angle between the face use normals of those two.
+///
+/// # Errors
+///
+/// Those of [`tangent_all_along`].
+pub(crate) fn tangent_all_along_uses(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    uses: [EdgeuseId; 2],
+    max_angle: f64,
+) -> Result<Tangency> {
+    if !(0.0..std::f64::consts::PI).contains(&max_angle) {
+        return Err(invalid("a tangency angle in [0, pi)"));
+    }
+    let pair = Pair::of_uses(k, b, e, uses)?;
+    decide_pair(k, b, pair, max_angle, &mut Counts::default())
+}
+
+/// The decision of [`decide`] on a pair of uses.
+fn decide_pair(
+    k: &Kernel,
+    b: &Brep,
+    mut pair: Pair,
+    max_angle: f64,
+    counts: &mut Counts,
+) -> Result<Tangency> {
     let def_a_surf = pair.a.definition.take();
     let def_c_surf = pair.c.definition.take();
     let mut def_a = build_def(k, def_a_surf.as_ref())?;
@@ -2322,7 +2359,7 @@ pub fn decide(
                 })
         });
         if let Some(t) = sampled_tangency(k, &mut pair, max_angle, analytic)? {
-            return Ok(Some(t));
+            return Ok(t);
         }
     }
     let mut undecided: Option<Tangency> = None;
@@ -2420,7 +2457,7 @@ pub fn decide(
                     let pt = pair.node(mid)?;
                     if pt.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
                         counts.points = counts.points.saturating_add(pair.points);
-                        return Ok(Some(Tangency::NotTangent));
+                        return Ok(Tangency::NotTangent);
                     }
                 }
                 None
@@ -2444,7 +2481,7 @@ pub fn decide(
                                 let pt = pair.node(mid)?;
                                 if pt.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
                                     counts.points = counts.points.saturating_add(pair.points);
-                                    return Ok(Some(Tangency::NotTangent));
+                                    return Ok(Tangency::NotTangent);
                                 }
                                 let p_deriv = add3(cross(fat, fc), cross(fa, fct));
                                 let p_centred = add3(pt.p, scale(p_deriv, t - Ivl::from(mid)));
@@ -2491,7 +2528,7 @@ pub fn decide(
                         // the witness piece's points count too, its nodes with them
                         let points = pair.points.saturating_add(nodes.len());
                         counts.points = counts.points.saturating_add(points);
-                        return Ok(Some(Tangency::NotTangent));
+                        return Ok(Tangency::NotTangent);
                     }
                     let degree = (pair.nodes - 1) as f64;
                     // D^2 exact (D <= MAX_DEGREE), the product one rounding: gamma_2 covers it
@@ -2508,7 +2545,7 @@ pub fn decide(
                     .is_some_and(|angle| angle - margin > max_angle)
                 {
                     counts.points = counts.points.saturating_add(pair.points);
-                    return Ok(Some(Tangency::NotTangent));
+                    return Ok(Tangency::NotTangent);
                 }
                 pair.points += 1;
                 match (pair.a.f_box(t)?, pair.c.f_box(t)?) {
@@ -2599,7 +2636,7 @@ pub fn decide(
         }
         counts.points = counts.points.saturating_add(pair.points);
     }
-    Ok(Some(undecided.unwrap_or(Tangency::Tangent)))
+    Ok(undecided.unwrap_or(Tangency::Tangent))
 }
 
 /// The non-zero basis functions `N_{k-p..=k, p}` over `x` in span `k` and their first and

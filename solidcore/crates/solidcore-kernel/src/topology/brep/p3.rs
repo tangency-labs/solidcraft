@@ -151,6 +151,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p1::OffsetParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::query::tangent_edge::{self, Tangency};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1;
 use crate::topology::brep::p2::{self, NotifyArg, OldSurface};
@@ -6988,8 +6989,25 @@ fn turned_over(k: &Kernel, b: &mut Brep, face: FaceId, before: FaceSide) -> Resu
     Ok(false)
 }
 
-/// Where the faces of two edge uses of one edge run on into each other (flat or tangent across
-/// it), whether they face opposite ways; `None` where they meet at an angle.
+/// Whether the face of edge use `eu` is flat within its tolerance, all over its surface.
+fn flat_use(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<bool> {
+    let face = eu1::face(b, eu)?.ok_or(null_deref("edge use without face"))?;
+    let tolerance = face2::tolerance(b, face)?;
+    let Some(surface) = b.face(face)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let planar = crate::error::ignored(surface.is_planar(k, tolerance))?;
+    Ok(planar.is_some_and(|p| p.is_planar))
+}
+
+/// Where the faces of two edge uses of one edge run on into each other all along it (flat or
+/// tangent across it), whether they face opposite ways; `None` where they meet at an angle, or
+/// are not proved not to.
+///
+/// Which way each face leaves the edge is read at its middle. That is the whole proof for two flat
+/// faces, whose normals don't turn. Any others must also pass the whole-edge proof of their
+/// normals ([`tangent_edge::tangent_all_along_uses`]): a turn that is small at chosen points says
+/// nothing about the edge between them.
 fn smooth_joint(
     k: &Kernel,
     b: &mut Brep,
@@ -6997,21 +7015,35 @@ fn smooth_joint(
     first: EdgeuseId,
     second: EdgeuseId,
 ) -> Result<Option<bool>> {
-    let interval = b.edge(edge)?.interval;
-    let mut opposed = false;
-    for along in [0.25, 0.5, 0.75] {
-        let parameter = interval.min() + along * interval.length();
-        let (Some((u, m)), Some((v, n))) = (
-            joint_directions(k, b, first, parameter)?,
-            joint_directions(k, b, second, parameter)?,
-        ) else {
-            return Ok(None);
+    let parameter = b.edge(edge)?.interval.mid();
+    let (Some((u, m)), Some((v, n))) = (
+        joint_directions(k, b, first, parameter)?,
+        joint_directions(k, b, second, parameter)?,
+    ) else {
+        return Ok(None);
+    };
+    let turn = crate::error::ignored(u.angle_between(-v))?;
+    if turn.is_none_or(|angle| angle > SMOOTH_JOINT) {
+        return Ok(None);
+    }
+    let opposed = m.dot(n) < 0.0;
+    if !(flat_use(k, b, first)? && flat_use(k, b, second)?) {
+        // the proof compares face use normals: take the use of the second face that agrees
+        let partner = if opposed {
+            eu1::mate(b, second)?.ok_or(null_deref("edge use without mate"))?
+        } else {
+            second
         };
-        let turn = crate::error::ignored(u.angle_between(-v))?;
-        if turn.is_none_or(|angle| angle > SMOOTH_JOINT) {
+        let proof = crate::error::ignored(tangent_edge::tangent_all_along_uses(
+            k,
+            b,
+            edge,
+            [first, partner],
+            SMOOTH_JOINT,
+        ))?;
+        if proof != Some(Tangency::Tangent) {
             return Ok(None);
         }
-        opposed = m.dot(n) < 0.0;
     }
     Ok(Some(opposed))
 }
@@ -7518,6 +7550,87 @@ fn brep_curve_solve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two sheets that meet at an angle do not run on into each other, though they are flat to
+    /// one another at the points a quarter, half and three quarters along their edge. `A` is in
+    /// z = 0, `B` is `(t, s, s f(t))` with `f(t) = 32/3 (t - 1/4)(t - 1/2)(t - 3/4)`, so along
+    /// `s = 0` the normal of `B` is along `(0, -f(t), 1)`: at t = 0, `f = -1`, 45 degrees from
+    /// `A`'s. The Bezier coefficients of `f = 32/3 t^3 - 16 t^2 + 22/3 t - 1` are -1, 13/9,
+    /// -13/9 and 1.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn sheets_flat_to_each_other_only_at_points_of_their_edge_do_not_run_on() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{BSplineSurfaceForm, CanonicalSurfaceData};
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p4::stitch_faces;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+
+        let flat = BSplineSurface::create_bilinear_surface(
+            Point3::new(0.0, -1.0, 0.0),
+            Point3::new(1.0, -1.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let mut points = Vec::new();
+        for (t, f) in [
+            (0.0, -1.0),
+            (1.0 / 3.0, 13.0 / 9.0),
+            (2.0 / 3.0, -13.0 / 9.0),
+            (1.0, 1.0),
+        ] {
+            points.push(Point3::new(t, 0.0, 0.0));
+            points.push(Point3::new(t, 1.0, f));
+        }
+        let twisted = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 3,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[4, 4],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap();
+
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let faces = {
+            let mut state = ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let keys = |f| arena_identity(CacheObject::Face(f));
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &keys,
+            };
+            [flat, twisted].map(|surface| {
+                let domain = surface.natural_uv_domain();
+                let surface = Some(Surface::from(surface));
+                create_face_from_surface(&mut k, &mut b, surface, &domain, &mut fenv).unwrap()
+            })
+        };
+        b.refresh_cached_topology();
+        stitch_faces(&mut k, &mut b, 1e-6, None, false).unwrap();
+
+        let [first, second] = faces.map(|f| upward_edgeuses(&b, f).unwrap());
+        let edge_of = |b: &Brep, eu| eu1::edge(b, eu).unwrap().unwrap();
+        let (edge, first, second) = first
+            .iter()
+            .flat_map(|&x| second.iter().map(move |&y| (x, y)))
+            .find(|&(x, y)| edge_of(&b, x) == edge_of(&b, y))
+            .map(|(x, y)| (edge_of(&b, x), x, y))
+            .expect("the sewn edge");
+        assert_eq!(smooth_joint(&k, &mut b, edge, first, second).unwrap(), None);
+    }
 
     /// One ray of `orient_ray_votes`: its distinct face hits less the one at its start, odd
     /// inside, as upstream counts them; a limit root at the start does not stop it, a limit
