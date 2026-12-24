@@ -8,7 +8,14 @@
 //! A box or a cylinder made alone in its B-rep is convex and knows its own outside, so its
 //! closing glue takes the half its outside face use is in and fires no ray, where that ray
 //! would leave nothing else in the body: every length beyond the stitch's reach (80 times
-//! the tolerance), and a size the tolerance serves.
+//! the tolerance), and a size the tolerance serves. The stitch's end then reads the
+//! infinite region off the same face use, the B-rep being that one closed solid, and fires
+//! no ray either.
+//!
+//! A whole sphere or torus is one closed face, which splits the region it is made in as
+//! it is made. Made alone, its outside is the side its normal points away from its centre
+//! (a ring torus: from the middle of its tube there), and the split takes the half that
+//! face use is in with no ray.
 //! [`Kernel::work_counters`] counts each search (`infinite_region_searches`), the same on
 //! every machine.
 #![allow(
@@ -21,14 +28,18 @@
 use std::f64::consts::PI;
 
 use solidcore::geom::axis2_placement::Axis2Placement;
+use solidcore::heal::stitch;
 use solidcore::kernel::UpstreamFixes;
-use solidcore::mass::integrator::properties::brep_volume_default;
+use solidcore::mass::integrator::properties::{brep_area, brep_volume_default};
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::knots::Side;
-use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
+use solidcore::primitive::api_primitives::{
+    create_box, create_cone, create_cylinder, create_sphere, create_torus,
+};
 use solidcore::primitive::primitive_creation::p1::PrimitiveCreation;
+use solidcore::topology::brep::p1::SetRegionVoidType;
 use solidcore::topology::brep::{p1, p3};
-use solidcore::topology::Brep;
+use solidcore::topology::{edge, Brep};
 use solidcore::{Kernel, Result};
 
 fn kernel(solidcraft: bool) -> Kernel {
@@ -104,11 +115,12 @@ fn searches(
     n
 }
 
-/// A box or a cylinder made alone in its B-rep runs one search, the one at the stitch's
-/// end: the glue that closes its shell takes the infinite half of the region it splits
-/// from the solid's own outside. With a ray fired there too, there were two.
+/// A box or a cylinder made alone in its B-rep runs no search: the glue that closes its
+/// shell takes the infinite half of the region it splits from the solid's own outside, and
+/// the stitch's end reads it off the same face use. With a ray fired at the closing glue
+/// there were two searches, and one with a ray fired at the stitch's end alone.
 #[test]
-fn a_box_or_a_cylinder_made_alone_searches_for_its_infinite_region_once() {
+fn a_box_or_a_cylinder_made_alone_does_not_search_for_its_infinite_region() {
     for solidcraft in [true, false] {
         let p = Point3::new(10.0, 20.0, -1.0);
         let counts = (
@@ -127,7 +139,7 @@ fn a_box_or_a_cylinder_made_alone_searches_for_its_infinite_region_once() {
                 PI * 16.0 * 14.0,
             ),
         );
-        assert_eq!(counts, (1, 1), "SolidCraft's fixes: {solidcraft}");
+        assert_eq!(counts, (0, 0), "SolidCraft's fixes: {solidcraft}");
     }
 }
 
@@ -173,6 +185,181 @@ fn a_cone_searches_at_each_closure() {
     assert_eq!((pointed, frustum), (2, 2));
 }
 
+/// Which uses of `b`'s edges hold a UV trim curve, edge by edge.
+fn trimmed_uses(b: &Brep) -> Vec<bool> {
+    let mut held = Vec::new();
+    for e in p1::edges(b, None).unwrap() {
+        for eu in edge::edgeuses(b, e, None, None).unwrap() {
+            held.push(b.edgeuse(eu).unwrap().uv_trim_curve.is_some());
+        }
+    }
+    held
+}
+
+/// The region a ray search finds in `b`, which [`stitch::p2::find_and_set_infinite_region`]
+/// then makes the infinite one with its void flags: the region and the flags `b` already
+/// has where the infinite region was taken without a search. The search leaves no edge use
+/// with a UV trim it did not have: the seams already hold the trims a search gives them.
+fn assert_search_agrees(k: &mut Kernel, b: &Brep) {
+    let mut searched = b.clone_standing_for_self().unwrap();
+    let before = k.work_counters.infinite_region_searches();
+    stitch::p2::find_and_set_infinite_region(
+        k,
+        &mut searched,
+        None,
+        SetRegionVoidType::InfiniteRegionSwap,
+        None,
+    )
+    .unwrap();
+    assert_eq!(k.work_counters.infinite_region_searches(), before + 1);
+    assert_eq!(searched.infinite_region(), b.infinite_region());
+    assert_eq!(trimmed_uses(&searched), trimmed_uses(b));
+    for region in p1::regions(b, None).unwrap() {
+        assert_eq!(
+            searched.region(region).unwrap().is_void,
+            b.region(region).unwrap().is_void
+        );
+    }
+}
+
+/// Checks a whole sphere or torus `b`: two regions, the infinite one void and first on the
+/// list, the other not void, one face whose surface normal at its middle points away from
+/// `centre` of that point exactly where the face's face use in the infinite region has the
+/// surface's orientation; and the exact `volume` and `area`.
+fn assert_closed_solid(
+    k: &Kernel,
+    b: &mut Brep,
+    centre: impl Fn(Point3) -> Point3,
+    volume: f64,
+    area: f64,
+) {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    let regions = p1::regions(b, None).unwrap();
+    assert_eq!(regions.len(), 2);
+    let infinite = b.infinite_region().unwrap();
+    assert_eq!(regions[0], infinite);
+    assert_eq!(b.region(infinite).unwrap().is_void, 1);
+    assert_eq!(b.region(regions[1]).unwrap().is_void, 0);
+    let list = p1::faces(b, None).unwrap();
+    assert_eq!(list.len(), 1);
+    let face = b.face(list[0]).unwrap();
+    let surface = face.surface.as_ref().unwrap();
+    let uv = face.uv_domain.evaluate(0.5, 0.3);
+    let point = surface.evaluate_point(k, uv).unwrap();
+    let normal = surface
+        .evaluate_normal(k, uv, Side::Right, Side::Right)
+        .unwrap();
+    let outward = normal.dot(point - centre(point)) > 0.0;
+    let use_ = face.faceuse.unwrap();
+    let uses = [use_, b.faceuse(use_).unwrap().mate.unwrap()];
+    let outside = uses
+        .into_iter()
+        .find(|&u| {
+            let shell = b.faceuse(u).unwrap().shell.unwrap();
+            b.shell(shell).unwrap().region == Some(infinite)
+        })
+        .unwrap();
+    let same = b.faceuse(outside).unwrap().orientation == OrientType::Same;
+    assert_eq!(
+        same, outward,
+        "the infinite region's face use faces outward"
+    );
+    let measured = brep_volume_default(k, b, 1e-7).unwrap();
+    assert!(
+        (measured - volume).abs() <= 1e-6 * volume,
+        "volume {measured}, exact {volume}"
+    );
+    let measured = brep_area(k, b, 1e-7).unwrap();
+    assert!(
+        (measured - area).abs() <= 1e-6 * area,
+        "area {measured}, exact {area}"
+    );
+}
+
+/// A whole sphere or ring torus made alone splits its region with no search: its face
+/// takes the half its outside face use is in. The region is the one a search finds.
+#[test]
+fn a_sphere_or_a_torus_made_alone_does_not_search_for_its_infinite_region() {
+    for solidcraft in [true, false] {
+        let p = Point3::new(10.0, 20.0, -1.0);
+        let mut k = kernel(solidcraft);
+        k.work_counters.reset();
+        let mut b = create_sphere(&mut k, p, 3.0).unwrap();
+        assert_eq!(k.work_counters.infinite_region_searches(), 0);
+        let r: f64 = 3.0;
+        assert_closed_solid(
+            &k,
+            &mut b,
+            |_| p,
+            4.0 / 3.0 * PI * r * r * r,
+            4.0 * PI * r * r,
+        );
+        assert_search_agrees(&mut k, &b);
+
+        let (major, minor) = (6.0, 1.5);
+        k.work_counters.reset();
+        let mut b = create_torus(&mut k, p, major, minor).unwrap();
+        assert_eq!(k.work_counters.infinite_region_searches(), 0);
+        let tube = |q: Point3| {
+            let off = q - p;
+            let radial = Vec3::new(off.x, off.y, 0.0).unitize().unwrap();
+            p + radial * major
+        };
+        assert_closed_solid(
+            &k,
+            &mut b,
+            tube,
+            2.0 * PI * PI * major * minor * minor,
+            4.0 * PI * PI * major * minor,
+        );
+        assert_search_agrees(&mut k, &b);
+    }
+}
+
+/// A horn torus (tube touching its axis) gets no known outside: its split searches as
+/// upstream's does, once, and ends with its outside as the infinite region.
+#[test]
+fn a_horn_torus_searches_at_its_closure() {
+    let p = Point3::new(10.0, 20.0, -1.0);
+    let mut k = kernel(true);
+    k.work_counters.reset();
+    let b = create_torus(&mut k, p, 2.0, 2.0).unwrap();
+    assert_eq!(k.work_counters.infinite_region_searches(), 1);
+    assert_eq!(p1::regions(&b, None).unwrap().len(), 2);
+    assert_search_agrees(&mut k, &b);
+}
+
+/// A sphere added to a B-rep that already holds a box is not alone: the region its face
+/// splits need not be the one outside it, and the split searches as upstream's does.
+#[test]
+fn a_sphere_added_to_a_b_rep_that_holds_a_box_searches_at_its_closure() {
+    let mut k = kernel(true);
+    let mut b = p3::new_brep(&mut k, -1.0, -1.0).unwrap();
+    let frame = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+    let mut maker = PrimitiveCreation::new(b.infinite_region(), 0, true);
+    maker
+        .create_box(&mut k, &mut b, 8.0, 14.0, 3.0, &frame)
+        .unwrap();
+    let frame = Axis2Placement::new(Point3::new(100.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+    let mut maker = PrimitiveCreation::new(b.infinite_region(), 0, true);
+    k.work_counters.reset();
+    maker.create_sphere(&mut k, &mut b, 3.0, &frame).unwrap();
+    assert_eq!(k.work_counters.infinite_region_searches(), 1);
+    assert_eq!(p1::regions(&b, None).unwrap().len(), 3);
+}
+
+/// Every primitive made alone with its infinite region taken from its own outside ends
+/// with the region and void flags a ray search over the finished B-rep finds.
+#[test]
+fn the_infinite_region_taken_without_a_search_is_the_one_a_search_finds() {
+    let p = Point3::new(10.0, 20.0, -1.0);
+    let mut k = kernel(true);
+    let b = create_box(&mut k, p, 8.0, 14.0, 3.0).unwrap();
+    assert_search_agrees(&mut k, &b);
+    let b = create_cylinder(&mut k, p, 4.0, 14.0).unwrap();
+    assert_search_agrees(&mut k, &b);
+}
+
 /// A box added to a B-rep that already holds one is not alone: the region its closing
 /// glue splits need not be the one outside it, and the glue searches as upstream's does.
 #[test]
@@ -189,7 +376,7 @@ fn a_box_added_to_a_b_rep_that_holds_another_searches_at_its_closure() {
             .unwrap();
         counts.push(k.work_counters.infinite_region_searches());
     }
-    assert_eq!(counts, [1, 2]);
+    assert_eq!(counts, [0, 2]);
     assert_eq!(p1::regions(&b, None).unwrap().len(), 3);
     assert_eq!(p1::faces(&b, None).unwrap().len(), 12);
 }

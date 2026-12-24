@@ -686,6 +686,79 @@ impl FilletBrep {
         }
     }
 
+    /// Not upstream (solidcraft#37076): the edge between two fillets that meet at a slight
+    /// turn, where the intersector found no curve through both its ends. The fillets are
+    /// tangent to one smooth face, and so to each other, where the edge starts on it. Where that
+    /// face bends there (a flat top running on into a round), two curves of the fillets'
+    /// intersection cross at the start, and the trace leaves along the other one; the fillets
+    /// part so slowly beside it that a trace from the far end can miss it too. The edge is then
+    /// the curve on one fillet joining the two points, where it is proved to lie on the other
+    /// within `tol` ([`lifted_trim`]). `None` where it is not proved with either fillet first.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation or an unported callee: any other failure to draw or prove the curve is no
+    /// curve.
+    ///
+    /// [`lifted_trim`]: crate::blend::blend_corner::proved_trim::lifted_trim
+    fn line_on_both_fillets(
+        &self,
+        k: &Kernel,
+        [start, end]: [VertexId; 2],
+        [surface1, surface2]: [&Surface; 2],
+        tol: f64,
+    ) -> Result<Option<SrfSrfCurves>> {
+        for (swapped, on, across) in [(false, surface1, surface2), (true, surface2, surface1)] {
+            let (curve_3d, uv, lifted) =
+                match self.line_on_one_fillet(k, [start, end], on, across, tol) {
+                    Ok(Some(found)) => found,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Ok(None) | Err(_) => continue,
+                };
+            let (uv_curve1, uv_curve2) = if swapped { (lifted, uv) } else { (uv, lifted) };
+            return Ok(Some(SrfSrfCurves {
+                curve_3d: Some(curve_3d),
+                uv_curve1: Some(uv_curve1),
+                uv_curve2: Some(uv_curve2),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// [`Self::line_on_both_fillets`] drawn on the fillet surface `on`: the curve, its trim there
+    /// and its trim proved on `across`.
+    fn line_on_one_fillet(
+        &self,
+        k: &Kernel,
+        [start, end]: [VertexId; 2],
+        on: &Surface,
+        across: &Surface,
+        tol: f64,
+    ) -> Result<Option<(Curve, Curve, Curve)>> {
+        let drawn = super::p4::create_uv_curve(k, self, start, end, false, on, tol)?;
+        let Some(uv) = drawn.uv_curve1 else {
+            return Ok(None);
+        };
+        let curve = if let Some(curve) = drawn.curve_3d {
+            curve
+        } else {
+            let domain = on.natural_uv_domain_with_nurb(k)?;
+            on.lift_curve(k, &domain, &uv, &uv.natural_interval(), tol / 10.0, false)?
+                .curve
+        };
+        let span = curve.natural_interval();
+        for (t, vertex) in [(span.min(), start), (span.max(), end)] {
+            let off = curve
+                .evaluate_point(k, t)?
+                .distance(self.vertex_point(vertex)?);
+            if off.is_nan() || off > tol {
+                return Ok(None);
+            }
+        }
+        let lifted = crate::blend::blend_corner::proved_trim::lifted_trim(k, across, &curve, tol)?;
+        Ok(lifted.map(|lifted| (curve, uv, lifted)))
+    }
+
     /// `SmFilletEdge::CalcFilletIntFillet(crContext, pCorner)`: the edge where two
     /// fillet surfaces meet. Adds the edge's uses to their geometries' side edge uses;
     /// with both end vertices processed, trims the edge's 3D curve and both UV trim
@@ -713,7 +786,7 @@ impl FilletBrep {
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
         solvers: &[FilletSolver],
-        target: &Brep,
+        target: &mut Brep,
     ) -> Result<()> {
         self.calc_edge_fillet_int_fillet_with_error_info(
             k, e, corner, corners, solvers, target, None,
@@ -733,7 +806,7 @@ impl FilletBrep {
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
         solvers: &[FilletSolver],
-        target: &Brep,
+        target: &mut Brep,
         error_info: Option<&mut ErrorInfo<ExecutiveErrorObject>>,
     ) -> Result<()> {
         self.calc_edge_fillet_int_fillet_with_context_and_error_info(
@@ -764,7 +837,7 @@ impl FilletBrep {
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
         context: &impl super::p5::FilletEdgeContext,
-        target: &Brep,
+        target: &mut Brep,
         error_info: Option<&mut ErrorInfo<ExecutiveErrorObject>>,
     ) -> Result<()> {
         // locals: get filletSurface FilletGeoms
@@ -872,6 +945,19 @@ impl FilletBrep {
                     heading_side_only: false,
                 },
             );
+            let xsect = match xsect {
+                Err(err)
+                    if matches!(
+                        err.blend_failure(),
+                        Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+                    ) =>
+                {
+                    let surfaces = [fillet_surface1, fillet_surface2];
+                    self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
+                        .ok_or(err)
+                }
+                traced => traced,
+            };
             let (curve_3d, uv_curve1, uv_curve2) = match xsect {
                 Err(err) if err.is_unported_or_cancelled() => return Err(err),
                 Ok(SrfSrfCurves {
@@ -1099,6 +1185,7 @@ impl FilletBrep {
         let geom_type = geom.fillet_geom_type();
 
         let mut b3d_test = true;
+        let mut edge_ivl = None;
         let mut curve: &Curve;
         if geom_type == FilletGeomType::CornerFillet {
             curve = opt_ref_curve.ok_or_else(|| broken_link(OP_RECALC, NO_REF_CURVE))?;
@@ -1112,8 +1199,9 @@ impl FilletBrep {
                 .ok_or_else(|| invalid(OP_RECALC, "solver without first edge use"))?;
             let e = eu1::edge(target, eu0)?
                 .ok_or_else(|| invalid(OP_RECALC, "solver edge use without edge"))?;
-            curve = target
-                .edge(e)?
+            let edge = target.edge(e)?;
+            edge_ivl = Some(edge.interval);
+            curve = edge
                 .curve
                 .as_ref()
                 .ok_or_else(|| broken_link(OP_RECALC, SOLVER_EDGE_NO_CURVE))?;
@@ -1135,7 +1223,18 @@ impl FilletBrep {
         let mut domain2 = surf2.surface.natural_uv_domain_with_nurb(k)?;
         let tolerance = solver.solver().approx_tol_3d;
         let ang_tol = solver.solver().ang_tol_rad;
-        let scale = ivl.length();
+        // Not upstream (#16948): on an unbounded curve (the line of an edge read from a record)
+        // the length is the edge's, for a blend that rides an edge partway. Against the curve's
+        // own every two rail ends are one, and the piece is traced from the first of them past the
+        // others to the end of its surfaces. Other blends keep the curve's own: a round whose edge
+        // goes on tangentially into an edge that is not rounded is refused by that
+        // (`1207-fillet-bar-top-edge-after-boss-arc-round-partial-chain`), and with the edge's
+        // length it would end in a step there
+        let rides = solver.solver().ridden_edges.iter().any(|e| !e.is_empty());
+        let scale = match edge_ivl {
+            Some(on_edge) if rides && !ivl.is_bounded() => on_edge.length(),
+            _ => ivl.length(),
+        };
 
         let surf_closure1 = set_surface_closure(k, &offset_as_surface(&surf1), &domain1)?;
         let surf_closure2 = set_surface_closure(k, &offset_as_surface(&surf2), &domain2)?;
@@ -2536,7 +2635,14 @@ mod tests {
 
         // uses without fillet geometry
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(
             failure(&err),
@@ -2554,7 +2660,14 @@ mod tests {
 
         // neither end processed
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(code(&err), Some(SM_ERR), "{err:?}");
         assert_eq!(
@@ -2574,8 +2687,14 @@ mod tests {
         fb.fillet_vertex_mut(a)
             .unwrap()
             .set_status(FilStatus::Processed);
-        let r =
-            fb.calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new());
+        let r = fb.calc_edge_fillet_int_fillet(
+            &k,
+            e,
+            None,
+            CornerLookup::default(),
+            &[],
+            &mut Brep::new(),
+        );
         assert_ne!(
             r.as_ref().err().and_then(unit_of),
             Some("blend.fillet_geom_p5"),
@@ -2587,7 +2706,14 @@ mod tests {
             .unwrap()
             .set_status(FilStatus::Processed);
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(code(&err), Some(SM_ERR_NULL_POINTER), "{err:?}");
     }
@@ -2921,7 +3047,7 @@ mod tests {
             None,
             CornerLookup::default(),
             &solvers,
-            &Brep::new(),
+            &mut Brep::new(),
         )
         .unwrap();
 
