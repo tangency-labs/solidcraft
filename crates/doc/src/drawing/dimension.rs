@@ -1080,6 +1080,30 @@ impl Document {
         Some(EdgePoints { ends: own_ends(b, part.index), middle: solidcraft_kernel::edge_middle(&b.body, part.index).ok().flatten() })
     }
 
+    /// The axis that the one face or edge `reference` finds on `model` is round about, read off its
+    /// exact surface or curve: a point on it and its direction, in the design's frame. The face of a
+    /// cylinder, a cone or a torus has one, and so has a circle or an arc. `None` for any other, a
+    /// sphere's face among them, which is as round about every line through its centre, and when it
+    /// isn't found as one face or edge.
+    pub fn exact_axis(&self, model: &Model, reference: Reference<'_>) -> Option<(Vec3, Vec3)> {
+        let (part, _) = self.reference_shape(model, reference)?;
+        let state = model.state();
+        let b = state.bodies.get(part.body)?;
+        let (at, axis) = if part.edge {
+            let EdgeCurveKind::Circle { center, axis, .. } = b.body.edge_curve_kind(part.index) else { return None };
+            (center, axis)
+        } else {
+            match face_surface(&b.body, part.index)? {
+                FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
+                FaceSurface::Cone { apex, axis, .. } => (apex, axis),
+                FaceSurface::Torus { center, axis, .. } => (center, axis),
+                FaceSurface::Plane { .. } | FaceSurface::Sphere { .. } => return None,
+            }
+        };
+        let frame = self.body_frame_at(b, reference.path()).ok()?;
+        Some((apply_point(&frame, at), apply_vector(&frame, axis.vec())))
+    }
+
     /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
     /// on that body even when another body touches the same point (#25108). `ends` are the ends
     /// (0 its start, 1 its end) to try, in order.
