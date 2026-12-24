@@ -349,7 +349,7 @@ fn cancelling_save_on_finish_edit_undoes_pre_save_row_restoration() {
     settle(&mut f.app);
     f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
 
-    f.app.services.persist_design = Some(Box::new(|_path, _bytes| {
+    f.app.services.persist_design = Some(Box::new(|_path, _bytes, _| {
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = tx.send(Err("cancelled".into()));
         rx
@@ -525,7 +525,7 @@ fn command_finish_edit_waits_for_browser_persist_design_and_saves_restored_row()
 
     let saved_payloads: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>, std::sync::mpsc::Sender<Result<(), String>>)>>> = Default::default();
     let payloads_hook = saved_payloads.clone();
-    f.app.services.persist_design = Some(Box::new(move |path, bytes| {
+    f.app.services.persist_design = Some(Box::new(move |path, bytes, _| {
         let (tx, rx) = std::sync::mpsc::channel();
         payloads_hook.lock().unwrap().push((path, bytes, tx));
         rx
@@ -574,7 +574,7 @@ fn browser_finish_save_blocks_authoring_and_preserves_newer_edits_if_bypassed() 
 
     let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
     let tx = std::sync::Mutex::new(tx);
-    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes, _| {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         tx.lock().unwrap().send(done_tx).unwrap();
         done_rx
@@ -691,7 +691,7 @@ fn duplicate_finish_and_tab_switch_during_failed_browser_save_still_roll_back_ro
 
     let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
     let tx = std::sync::Mutex::new(tx);
-    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes, _| {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         tx.lock().unwrap().send(done_tx).unwrap();
         done_rx
@@ -762,7 +762,7 @@ fn host_save_completion_preserves_disk_needs_save_after_switching_to_original_ro
 
     let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
     let tx = std::sync::Mutex::new(tx);
-    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes, _| {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         tx.lock().unwrap().send(done_tx).unwrap();
         done_rx
@@ -794,7 +794,7 @@ fn finish_edit_waits_for_existing_manual_browser_save_before_restoring_row() {
 
     let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
     let tx = std::sync::Mutex::new(tx);
-    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes, _| {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         tx.lock().unwrap().send(done_tx).unwrap();
         done_rx
@@ -864,7 +864,7 @@ fn reentry_refuses_while_clean_part_has_pending_host_save() {
 
     let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
     let tx = std::sync::Mutex::new(tx);
-    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes, _| {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         tx.lock().unwrap().send(done_tx).unwrap();
         done_rx
@@ -1119,7 +1119,7 @@ fn finish_edit_waits_for_the_browser_to_save_an_already_open_part() {
     f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
 
     let (started, writes) = std::sync::mpsc::channel();
-    f.app.services.persist_design = Some(Box::new(move |path, bytes| {
+    f.app.services.persist_design = Some(Box::new(move |path, bytes, _| {
         let (done, result) = std::sync::mpsc::channel();
         started.send((path, bytes, done)).unwrap();
         result

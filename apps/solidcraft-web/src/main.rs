@@ -1329,7 +1329,12 @@ mod web {
             }
             match what {
                 "open" => {
-                    self.app.open_path_async(&path);
+                    // A design open here only comes to the front; any other opens as stored now.
+                    if solidcraft_ui_egui::documents::open_sessions(&self.app).iter().any(|s| s.path.as_deref() == Some(path.as_str())) {
+                        self.app.open_path_async(&path);
+                    } else {
+                        files::reopen(&self.files, &path);
+                    }
                     self.files.panel.set(false);
                 }
                 "insert" => {
@@ -1900,13 +1905,17 @@ mod web {
                                     SaveTarget::Download => Box::pin(std::future::ready(Some(format!("{}{name}", files::DOWNLOADS)))),
                                 }
                             })),
-                            persist_design: Some(Box::new(move |path, bytes| files::persist_design(&writer, path, bytes))),
+                            persist_design: Some(Box::new(move |path, bytes, overwrite| files::persist_design(&writer, path, bytes, overwrite))),
                             // A recent design on the disk, from an earlier session, opens by asking
-                            // the browser for its remembered file.
+                            // the browser for its remembered file. One in the browser's storage is
+                            // read again: another tab may have saved it.
                             can_restore: Some(Box::new(move |path: &str| {
-                                disk::parse(path).is_some_and(|(id, _)| restorable.disk_known.borrow().contains(id))
+                                (path.starts_with(files::OPFS) && vfs::exists(path))
+                                    || disk::parse(path).is_some_and(|(id, _)| restorable.disk_known.borrow().contains(id))
                             })),
-                            restore_file: Some(Box::new(move |path: &str| disk::restore(&restorer, path, None))),
+                            restore_file: Some(Box::new(move |path: &str| {
+                                if path.starts_with(files::OPFS) { files::reopen(&restorer, path) } else { disk::restore(&restorer, path, None) }
+                            })),
                             download_design: Some(Box::new(files::download)),
                             open_bytes: Some(Box::new(files::open_in_tab)),
                             easyprint_upload: Some(std::sync::Arc::new(crate::easyprint::upload)),
