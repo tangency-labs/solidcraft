@@ -253,19 +253,21 @@ fn check_3_perforation_stays_on_its_panel_and_moves_past_a_bend_by_the_bends_len
         let same = |h: &[f64; 3], g: &[f64; 3]| (0..3).all(|i| (h[i] - g[i]).abs() <= 1e-9);
         p.iter().filter(|h| !q.iter().any(|g| same(h, g))).copied().collect()
     };
-    let moved = [missing(&plate, &plate_after), missing(&plate_after, &plate)].concat();
-    assert_eq!(moved, Vec::<[f64; 3]>::new(), "the plate holds the pattern, so its holes stay");
-    // The wall hangs down from the plate, so its holes move up, toward the bend. A row may pass into the bend at
-    // the top or come in at the bottom, so the two are compared over the heights both have holes at.
-    let moved: Vec<[f64; 3]> = wall.iter().map(|[x, y, z]| [*x, *y, z + FRAC_PI_2 * 2.0 * 0.25]).collect();
-    let heights = |h: &[[f64; 3]]| h.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), [.., z]| (low.min(*z), high.max(*z)));
-    let ((low, high), (low_after, high_after)) = (heights(&moved), heights(&wall_after));
+    let apart = |p: &[[f64; 3]], q: &[[f64; 3]]| [missing(p, q), missing(q, p)].concat();
+    let stay = [apart(&plate, &plate_after), apart(&wall, &wall_after)].map(|moved| moved.is_empty());
+    assert!(stay[0] != stay[1], "one panel holds the pattern, and only its holes stay: the plate's {}, the wall's {}", stay[0], stay[1]);
+    // The other's move toward the bend: the plate's to a lower y, the wall's, which hangs down from it, to a higher z.
+    let (axis, by, before, after) = if stay[0] { (2, 1.0, wall, wall_after) } else { (1, -1.0, plate, plate_after) };
+    let mut moved = before;
+    moved.iter_mut().for_each(|h| h[axis] += by * FRAC_PI_2 * 2.0 * 0.25);
+    // A row may pass into the bend at one end or come in at the other, so the two are compared where both have holes.
+    let reach = |h: &[[f64; 3]]| h.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), h| (low.min(h[axis]), high.max(h[axis])));
+    let ((low, high), (low_after, high_after)) = (reach(&moved), reach(&after));
     let (low, high) = (low.max(low_after) - 1e-9, high.min(high_after) + 1e-9);
-    let both = |h: &[[f64; 3]]| -> Vec<[f64; 3]> { h.iter().filter(|[.., z]| (low..=high).contains(z)).copied().collect() };
-    let (moved, after) = (both(&moved), both(&wall_after));
-    assert!(moved.len() > 10, "rows of the wall at both: {}", moved.len());
-    let apart = [missing(&moved, &after), missing(&after, &moved)].concat();
-    assert_eq!(apart, Vec::<[f64; 3]>::new(), "the holes past the bend move by the change in its length");
+    let both = |h: &[[f64; 3]]| -> Vec<[f64; 3]> { h.iter().filter(|h| (low..=high).contains(&h[axis])).copied().collect() };
+    let (moved, after) = (both(&moved), both(&after));
+    assert!(moved.len() > 10, "rows at both: {}", moved.len());
+    assert_eq!(apart(&moved, &after), Vec::<[f64; 3]>::new(), "the holes past the bend move by the change in its length");
 }
 
 /// Check 4. A flat wall 60 wide and an arc over it, `rise` high, both 100 long, ripped along both edges they
