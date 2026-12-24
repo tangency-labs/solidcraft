@@ -38,6 +38,7 @@ pub mod procedural_sweep;
 pub mod reach;
 pub mod recognise;
 pub mod relief_field;
+pub mod rim_cut;
 pub mod ruled_strip;
 pub mod side;
 pub mod sphere;
