@@ -1621,6 +1621,13 @@ fn grouped_thread_faces<'a>(id: &str, params: &'a Value) -> Option<&'a [Value]> 
     (params.get("face").is_none() && (1..=1024).contains(&faces.len())).then_some(faces.as_slice())
 }
 
+/// The model the feature `id` is made on, which an edit's picks are read on. Where the history marker
+/// is further back, it is built up to the feature: in the model as the marker leaves it, a body made
+/// after the marker has no place, and a pick on it would stay in world coordinates (#29622).
+fn edit_input(s: &Session, id: u64) -> std::sync::Arc<solidcraft_doc::ModelState> {
+    crate::cmd::built_to(s, id).map_or_else(|| s.model.state_before(id), |built| built.model.state_before(id))
+}
+
 /// Normalize a grouped Thread's explicit body identities before the existing frame mapper.
 /// The records come from the command's input prefix, never from geometry or the final model.
 fn thread_body_picks(s: &Session, input: &solidcraft_doc::ModelState, faces: &[Value]) -> crate::Result<Vec<Value>> {
@@ -1884,7 +1891,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         // The existing transform or a later feature can have moved or removed this face.
         let (Some(feature), Some(inner)) = (edit_target(), params.get("params")) else { return Ok(None) };
         let mut out = params.clone();
-        out["params"] = transform_face_local(s, inner, Some(s.model.state_before(feature.id)))?;
+        out["params"] = transform_face_local(s, inner, Some(edit_input(s, feature.id)))?;
         if placed(s) {
             let read = read_vectors(s, TRANSFORM_FACE, &feature.kind, params, &s.active_component_frame());
             keep_vectors(&mut out["params"], read);
@@ -1928,7 +1935,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // An edit chooses its references before the feature it replaces. That feature's own result
     // (a shell's opened face, a hole's mouth) and later cuts and removals must not hide an owner,
     // or force its points into the active component's frame.
-    let pick_input = if id == "timeline.redefine" { edit_target().map(|feature| s.model.state_before(feature.id)) } else { None };
+    let pick_input = if id == "timeline.redefine" { edit_target().map(|feature| edit_input(s, feature.id)) } else { None };
     let world = match (placed && !active_only, &pick_input) {
         (true, Some(input)) => std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), input)?),
         (true, None) => s.world_state()?,
