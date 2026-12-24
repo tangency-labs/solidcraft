@@ -3380,11 +3380,11 @@ fn resolve_insert_pick(
 /// Whether the named origin's z points along `outward`, a world direction at the placement `at`.
 fn points_along(s: &Session, origin: &Value, at: Option<solidcraft_doc::Mat>, outward: Vec3, cmd: &str) -> bool {
     let Some(inv) = at.and_then(|m| solidcraft_doc::mat_inverse(&m)) else { return false };
-    let Some(want) = solidcraft_doc::apply_vector(&inv, outward).normalized() else { return false };
+    let want: [f64; 3] = solidcraft_doc::apply_vector(&inv, outward).into();
     super::joints::origin_param(s, Some(origin), cmd)
         .ok()
         .and_then(|o| solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &o).ok())
-        .is_some_and(|m| Vec3::new(m[2][0], m[2][1], m[2][2]).dot(want) > 1.0 - 1e-9)
+        .is_some_and(|m| solidcraft_kernel::points::same_direction([m[2][0], m[2][1], m[2][2]], want))
 }
 
 /// The centre of the circle `edge` lies on, when the whole loop of face `face` that holds it is
