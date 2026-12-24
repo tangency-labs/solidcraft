@@ -1925,6 +1925,9 @@ fn c2_edge_end_section(
         ops.solver()
             .setup_offset_extension(cx.k, &st.base_surfaces[1], &mut domain2)?;
     }
+    if let Some(section) = rolled_edge_section(ops, cx, st, end_param, &[domain1, domain2])? {
+        return Ok(Some(st.store.alloc(section)));
+    }
     // at a pole the guess is dropped where the section is solved (#7859: the section square to
     // an edge ending at a pole holds the meridian a quarter turn round, past a narrow face)
     let within = on_extended.then_some(&domain1);
@@ -1968,6 +1971,45 @@ fn c2_edge_end_section(
     }
     end_tsect.curve_parameter = -BIG_DOUBLE;
     Ok(Some(st.store.alloc(end_tsect)))
+}
+
+/// Not the fork's (#39429): the edge's section at `t` where a rail has rolled over a smooth far
+/// edge of its face, solved from that edge's nearest point on the face beyond
+/// ([`edge_section`]). The guess of the other sections ([`binormal_guess_point`]) steps in the
+/// parameters of the edge's own face, which name some other point of the surface beyond: from
+/// there the solve found no section, or the ball on the far side of a round, at some sizes and
+/// not at others. `None` where no rail has rolled, where one rides a sharp edge itself
+/// (`FilletSolver::rolled_edges`: that edge's nearest point is no start on its pipe), or where
+/// the section is not found.
+///
+/// # Errors
+///
+/// Those of the edge use's tangent and of [`edge_section`].
+fn rolled_edge_section(
+    ops: &mut dyn FilletSolverOps,
+    cx: &mut Cx<'_>,
+    st: &CalcState,
+    t: f64,
+    domains: &[Extent2d; 2],
+) -> Result<Option<TsectPnt>> {
+    let solver = ops.solver();
+    if solver.rolled_faces.iter().all(Option::is_none)
+        || solver.rolled_edges.iter().any(Option::is_some)
+    {
+        return Ok(None);
+    }
+    let Some(mut section) =
+        super::edge_section::edge_section(ops, cx.k, cx.target, &st.edge_curve, t, domains)?
+    else {
+        return Ok(None);
+    };
+    let eu0 = ops
+        .solver()
+        .edgeuse(0)?
+        .ok_or_else(|| invalid("no edge use 0"))?;
+    *section.crv_deriv_mut() = evaluate_binormal(cx.k, cx.target, eu0, t)?.tangent;
+    section.curve_parameter = -crate::math::BIG_DOUBLE;
+    Ok(Some(section))
 }
 
 /// Not the fork's (#2406): whether the corner at the edge's end (`at_end`, else its start)

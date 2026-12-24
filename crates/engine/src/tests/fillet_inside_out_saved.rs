@@ -93,3 +93,27 @@ fn an_edge_split_on_both_sides_that_0_70_0_and_0_71_0_rounded_opens_as_saved() {
         assert!(rel(volume(&mut s), want) < 1e-9, "{file}: {} vs {want}", volume(&mut s));
     }
 }
+
+/// #39429: `fillet-foot-ledge-0.71.0.sc`, saved by SolidCraft 0.71.0, is a block 30 x 14 x 8 with a wall
+/// 8 thick and 14 high on it, which leaves a step 6 wide. Its front edge has a radius of 4 (Front) and
+/// the wall's foot one of 4 (Foot). The foot's ball reaches past the 2 mm left flat and rolls on over the
+/// front round. 0.71.0 let it run on level instead, up to a ledge: 6709.5868 mm³.
+///
+/// By hand: the ball's centre is 4 from the wall, 2 past the front round's axis and 4 + 4 from it, so it
+/// is √60 - 4 above the step. The section is 224, less 16 (1 - π/4) for the front round, and the area the
+/// ball leaves between the wall, the step and the front round: 6697.1370 in all.
+///
+/// The design opens as saved, the note says it came out differently, and Undo shows the right foot.
+#[test]
+fn a_foot_round_0_71_0_ended_in_a_ledge_rolls_over_the_front_round() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-foot-ledge-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 6709.5868).abs() < 1e-3, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - 6709.5868).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(refusal(&s, "Foot"), None);
+    assert!((volume(&mut s) - 6697.1370).abs() < 1e-3, "built again: {}", volume(&mut s));
+}

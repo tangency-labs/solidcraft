@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-foot-ledge-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a step in front of a wall, its front edge and the wall's foot rounded, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |
