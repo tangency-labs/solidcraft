@@ -1024,9 +1024,10 @@ with its attributes on its edges, would this block still be needed?
 - **It's neither** if it only reads the user's input, a modeled body or a finished flat, or touches names,
   saving, text or the window.
 
-The review quotes the lines it goes by. A change that is flat first is made again on the masters, by the step it
-belongs to. Until step 59, a fix for a crash or for lost data can still land on the folding builder, and says
-that step 59 deletes it.
+The review quotes the lines it goes by. A new feature, or a step of this plan, that is flat first is made again
+on the masters, by the step it belongs to. A bug fix can still land on the folding builder until step 59: people
+are using it today. It says that step 59 deletes it, and its case goes into the test suite, so the masters have
+to pass it too. h0witzer's own changes that are flat first are drafts, and are made again on the masters.
 
 ### Taking a step
 
@@ -1040,12 +1041,13 @@ belongs to. Steps 52 and 53 came the same day, and 54 to 64 on 2026-12-24. None 
 
 **The engine comes first.** Steps 54 to 60, in order. Until step 56 passes its checks, no other step starts.
 Open changes are reviewed first (see "Flat first or surface first"). Those that aren't flat first still
-land, and so do fixes for crashes and lost data. After step 56 the one kind (22 to 28) goes on beside 57 and
-58, and all of it lands before step 59. Names and exports go on beside the engine too. Steps that would
-write more into the folding builder (5, 6, 7, 30, 33, 34, 37 and 38) wait for step 59 and are written for
-the new one, and so do 61 to 64.
+land, and so do bug fixes. After step 56 the one kind (22 to 28) goes on beside 57 and 58, and all of it
+lands before step 59. Names and exports go on beside the engine too. Steps that would write more into the
+folding builder (5, 6, 7, 30, 33, 34, 37 and 38) wait for step 59 and are written for the new one, and so do
+61 to 64.
 
-**What the rest waits on.** #20684, then #34206, unlock the cuts (5, 13, 36, 38). Step 36 comes before
+**What the rest waits on.** Step 58 cuts the masters in space, and #34206, which moves cuts into flat outlines,
+is made again there. That unlocks the cuts (5, 13, 38). Step 36 is open as #37193 and doesn't need it. It comes before
 3 and 4, so nobody loses a pocket before there is a way to keep it, and 4 unlocks 37. Step 22 unlocks
 the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 43, 49, 51, 52 and
 53 wait on nothing.
@@ -1092,8 +1094,9 @@ Two builders exist only from step 56 to step 59, and the new one takes only part
 ### Cuts (`sheet_surface_cuts.rs`)
 
 1. **Taken, open as #20684.** A hole or notch drawn under a bend is cut on through the bend.
-2. **Taken, open as #34206.** A 3D cut across a sharp bend moves off `Sheet.cuts` into the panels'
-   outlines. Needs 1. What it leaves on `Sheet.cuts` is steps 34 and 38.
+2. **Taken, made again in step 58.** A 3D cut across a sharp bend moves off `Sheet.cuts`. #34206 puts it into the
+   panels' outlines, which is flat first, so step 58 cuts the masters in space instead. What it leaves on
+   `Sheet.cuts` is steps 34 and 38.
 3. **Taken.** A countersink cut into a sheet is kept only where its faces carry a countersunk Hole's
    `csink` or `far_csink` role. Any other cone is shadowed through. Recognize still keeps the
    countersinks of the body it reads. Needs 2 and 36.
@@ -1251,7 +1254,7 @@ as "When a tool has moved" says.
 36. [#35112][35112] Secondary Operations: an explicit feature ends a body's sheet model.
     Features after it stay on the body, and the flat is taken from before it. It warns when a cut
     after it goes through the blank (not in the flat pattern) and when nothing after it needs it.
-    `altered_by` stays until step 50. Needs 2.
+    `altered_by` stays until step 50.
 37. [#35113][35113] The shadow's refusals go. The shadow is already the whole region of fibers that
     meet what a cut took, from both faces and every fold inside the thickness. It still refuses a
     leaning cut that reaches the sheet's outline (a formed tube coped into a plate's edge), walls
