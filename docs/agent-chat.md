@@ -406,19 +406,17 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **Installed agent:** your own entry for an installed agent, for example with other arguments.
 - **Custom command:** any other program that speaks ACP on stdin and stdout, such as
   `my-agent --acp`. SolidCraft starts it directly, not through a shell.
-- **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1`, LM Studio
-  `http://localhost:1234/v1`, Rapid-MLX `http://localhost:8000/v1`, OpenClaw
-  `http://localhost:18789/v1`, OpenAI, Mistral AI
-  `https://api.mistral.ai/v1`, Google Gemini `https://generativelanguage.googleapis.com/v1beta/openai`,
-  Mammouth AI `https://api.mammouth.ai/v1`,
-  OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
-  Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
-  `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
-  `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, Atlas Cloud
-  `https://api.atlascloud.ai/v1`, Atlara `https://api.atlara.ai/v1`, bf16.ai
-  `https://api.bf16.ai/v1`, Hopscotch `https://api.hopscotchlabs.ai/v1`, Verda
-  `https://inference.verda.com/v1`, OpenRouter
-  `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
+- **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1` first, then A to Z:
+  AI/ML API `https://api.aimlapi.com/v1`, Atlara `https://api.atlara.ai/v1`, Atlas Cloud
+  `https://api.atlascloud.ai/v1`, bf16.ai `https://api.bf16.ai/v1`, Cheaper Inference
+  `https://api.cheaperinference.com/v1`, DeepSeek `https://api.deepseek.com`, Google Gemini
+  `https://generativelanguage.googleapis.com/v1beta/openai`, Hopscotch `https://api.hopscotchlabs.ai/v1`,
+  LLMTR `https://llmtr.com/v1`, LM Studio `http://localhost:1234/v1`, Mammouth AI
+  `https://api.mammouth.ai/v1`, Mistral AI `https://api.mistral.ai/v1`, Morse
+  `https://inference.trymorse.ai/v1`, OpenAI, OpenClaw `http://localhost:18789/v1`, OpenCode Go
+  `https://opencode.ai/zen/go/v1`, OpenRouter `https://openrouter.ai/api/v1`, Qwen
+  `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Rapid-MLX `http://localhost:8000/v1`,
+  UnoRouter `https://api.unorouter.com/v1`, Verda `https://inference.verda.com/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
   reasoning after a tool call. Keep the base URL at `https://api.openai.com/v1` and choose a
