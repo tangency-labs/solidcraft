@@ -425,17 +425,19 @@ fn plane_and_axis_names_publish_the_cases_they_take() {
 }
 
 /// `sketch.blend_curve3d`: the schema requires both ends and takes text of the form
-/// `<curve>.start` or `<curve>.end`; strict refuses what the handler refuses, in its words; and a
-/// call the handler takes gets no issue.
+/// `<curve>.start` or `<curve>.end`, and `continuity` as `sketch.blend_curve` reads it (#34066);
+/// strict refuses what the handler refuses, in its words; and a call the handler takes gets no
+/// issue.
 #[test]
 fn blend_curve3d_reads_its_ends_as_its_handler_does() {
     use crate::schema::sketch_3d::{BlendCurve3dParams, CurveEnd};
-    assert_keys(input_schema_for::<BlendCurve3dParams>(), &["a", "b", "sketch"]);
+    assert_keys(input_schema_for::<BlendCurve3dParams>(), &["a", "b", "continuity", "sketch"]);
     let schema = input_schema_for::<BlendCurve3dParams>();
     let schema = schema.as_value();
     for (p, takes) in [
         (json!({"a": "w1.end", "b": "w2.start"}), true),
         (json!({"a": "w1.end", "b": "w2.start", "sketch": "Path"}), true),
+        (json!({"a": "w1.end", "b": "w2.start", "continuity": "g3"}), true),
         (json!({"a": "w1.end"}), false),
         (json!({"b": "w2.start"}), false),
         (json!({"a": 1, "b": "w2.start"}), false),
@@ -456,12 +458,17 @@ fn blend_curve3d_reads_its_ends_as_its_handler_does() {
         ("sketch.blend_curve3d", json!({"a": "w1", "b": "w2.start"})),
         ("sketch.blend_curve3d", json!({"a": "w1.end", "b": "w2.middle"})),
         ("sketch.blend_curve3d", json!({"a": "w1.end", "b": "w2.start", "sketch": true})),
+        ("sketch.blend_curve3d", json!({"a": "w1.end", "b": "w2.start", "continuity": "g5"})),
+        ("sketch.blend_curve3d", json!({"a": "w1.end", "b": "w2.start", "continuity": 2})),
     ]);
     let ends = |ids: &[String]| json!({"a": format!("{}.start", ids[0]), "b": format!("{}.end", ids[1])});
     let (mut off, ids) = three_d(ParamCheck::Off);
     let (mut strict, _) = three_d(ParamCheck::Strict);
     let p = ends(&ids);
     assert!(crate::schema::issues("sketch.blend_curve3d", &p).is_empty());
+    let mut g2 = p.clone();
+    g2["continuity"] = json!("g2");
+    assert!(crate::schema::issues("sketch.blend_curve3d", &g2).is_empty());
     let reply = off.execute("sketch.blend_curve3d", &p).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(strict.execute("sketch.blend_curve3d", &p).ok(), Some(reply.clone()));
     assert!(conforms(output_schema_for::<Curves3dResult>().as_value(), output_schema_for::<Curves3dResult>().as_value(), &reply), "{reply}");
