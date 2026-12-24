@@ -848,7 +848,7 @@ fn assert_edges_held(fill: &IsoFill, edges: &[IsoEdge]) {
     }
     for (e, c) in edges.iter().zip(covered) {
         let [a, b] = e.domain();
-        assert!((c - (b - a)).abs() < 1e-12, "the pieces cover {c} of [{a}, {b}]");
+        assert!((c - (b - a)).abs() < 1e-12 + 4.0 * f64::EPSILON * b.abs(), "the pieces cover {c} of [{a}, {b}]");
     }
 }
 
@@ -874,6 +874,30 @@ fn a_loop_of_edges_with_a_knot_a_rounding_error_off_their_middle_fills() {
             assert_eq!(t, intervals[edge % 2][1], "cut at the edge's own knot");
         }
     }
+}
+
+/// An edge whose parameter runs far from zero stores its middle knot to a unit in the last place
+/// of 100000, 1.5e-11, not of its length 0.6: the knot is some 1e-11 of the edge off the
+/// middle, more than the unit interval's own rounding, and still the edge's middle. A knot
+/// 1e-6 off the middle is another place on any edge, and stays.
+#[test]
+fn a_middle_knot_stored_coarsely_is_still_where_its_edge_is_cut() {
+    let far = [100_000.1, 100_000.4, 100_000.7];
+    let off = ((far[1] - far[0]) / (far[2] - far[0]) - 0.5f64).abs();
+    assert!(off > BREAK_TOL && off < 1e-10, "{off:e}");
+    let edges: Vec<IsoEdge> = (0..6).map(|k| bowl_edge(6, k, if k % 2 == 0 { far } else { [0.0, 0.5, 1.0] })).collect();
+    let fill = iso_fill(&edges, &mut bowl_beside(&edges), &spec()).unwrap();
+    // Read at a parameter near 100000 an edge's point is good to 1.5e-11 / 0.6 of its 10 mm.
+    assert_edges_held(&fill, &edges);
+    assert!(fill.achieved.normal_excess <= spec().angle_tol, "{:?}", fill.achieved);
+    for end in &fill.ends {
+        let SpokeEnd::Loop { edge, t } = end[0] else { panic!("a spoke starts on the loop") };
+        assert_eq!(t, edges[edge].knots[3], "cut at the edge's own knot");
+    }
+    let piece = SidePiece { edge: 0, range: [0.0, 1.0], at: [0.0, 1.0] };
+    let other = [bowl_edge(6, 0, [0.0, 0.5 + 1e-6, 1.0])];
+    assert_eq!(cut_tol(&piece), BREAK_TOL);
+    assert_eq!(edge_param(&other, &piece, 0.5), 0.5);
 }
 
 /// A side of two edges that join within a rounding of its middle is cut at the joint, with no

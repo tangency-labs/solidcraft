@@ -30,11 +30,12 @@
 //!   0.4 of an edge on `[0.1, 0.7]`, its middle, maps to 0.5000000000000001. Cut at 0.5 it would
 //!   leave a half with a knot a rounding error inside its own end. So wherever a curve is cut or
 //!   laid on a side, its knots within [`BREAK_TOL`] of the cut (of the unit interval, the
-//!   rounding that tolerance stands for) are first put exactly on it, and a cut beside one of
+//!   rounding that tolerance stands for; [`cut_tol`] at a side's middle, for a parameter
+//!   stored more coarsely than that) are first put exactly on it, and a cut beside one of
 //!   the edge's own knots is that knot in the edge's parameter ([`edge_param`]); a piece's ends
 //!   never move. Where more knots meet than the degree has room for, the ones too many go with
 //!   their control points, which are one point to the same rounding. The boundary is then the
-//!   edge's own curve, and its pcurve affine in the edge's parameter, within [`BREAK_TOL`] of the
+//!   edge's own curve, and its pcurve affine in the edge's parameter, within that rounding of the
 //!   parameter; with no knot beside a cut nothing is moved.
 //! - **Rational edges** (a circle's arc, as every conic is held) are boundary rows of a rational
 //!   patch: the fill works on homogeneous control points `(w·P, w)`. An edge's homogeneous points
@@ -379,6 +380,10 @@ fn breaks(s: &Space) -> Vec<f64> {
 /// mapping each side's parameter onto the unit interval.
 const BREAK_TOL: f64 = 1e-12;
 
+/// The most [`cut_tol`] is of a piece, however coarsely its parameter is stored: moving a knot
+/// so little moves the curve by that share of its length, well within a face's tolerance.
+const MOST_CUT_TOL: f64 = 1e-9;
+
 /// `c` with each knot within [`BREAK_TOL`] of one of `breaks` (increasing) moved onto it, and
 /// each within it of an end of the domain onto the end; the ends themselves never move. Knots
 /// that then repeat more often than the degree allows go with their control points (solidcore's
@@ -605,8 +610,18 @@ impl Piece {
     }
 }
 
+/// How near (on its side's `[0, 1]`) a knot of the side's piece `sp` is to a cut for it to be at the
+/// cut: [`BREAK_TOL`], or more where the edge's parameter runs far from zero for its length. Each
+/// knot there is stored to a unit in the last place of its own size, not of the length, so the
+/// middle knot of an edge on `[100000.1, 100000.7]` is some 1e-11 of the edge off its middle.
+fn cut_tol(sp: &SidePiece) -> f64 {
+    let ([g0, g1], [r0, r1]) = (sp.at, sp.range);
+    let stored = 8.0 * f64::EPSILON * r0.abs().max(r1.abs()) / (r1 - r0);
+    BREAK_TOL.max(stored.min(MOST_CUT_TOL) * (g1 - g0))
+}
+
 /// The parameter of its edge at the fraction `g` of a side, on the side's piece `sp`: its ends
-/// exactly, and one of the edge's own knots exactly where one is within [`BREAK_TOL`] of `g`. A
+/// exactly, and one of the edge's own knots exactly where one is within [`cut_tol`] of `g`. A
 /// face's edge that ended a rounding error off its curve's knot would have a span of that error.
 fn edge_param(edges: &[IsoEdge], sp: &SidePiece, g: f64) -> f64 {
     let ([g0, g1], [r0, r1]) = (sp.at, sp.range);
@@ -617,7 +632,7 @@ fn edge_param(edges: &[IsoEdge], sp: &SidePiece, g: f64) -> f64 {
         return r1;
     }
     let t = r0 + (r1 - r0) * (g - g0) / (g1 - g0);
-    let near = BREAK_TOL * (r1 - r0) / (g1 - g0);
+    let near = cut_tol(sp) * (r1 - r0) / (g1 - g0);
     let own = edges.get(sp.edge).map_or(&[][..], |e| e.knots.as_slice());
     let beside = own.iter().copied().filter(|k| *k > r0 && *k < r1 && (k - t).abs() <= near);
     beside.min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(t)
@@ -900,8 +915,13 @@ impl Quilt {
         let n = loop_sides.len();
         let scales = corner_scales(edges)?;
         let whole: Vec<Curve> = loop_sides.iter().map(|side| side_curve(edges, &scales, side)).collect::<SplineResult<_>>()?;
-        // About a centre each side is cut at its middle: its knots beside that are on it.
-        let whole = if ring || n <= 4 { whole } else { whole.iter().map(|c| snapped(c, &[0.5])).collect::<SplineResult<_>>()? };
+        // About a centre each side is cut at its middle: its knots beside that are on it, to the
+        // tolerance of the piece the middle is in (as [`edge_param`] has the cut).
+        let halved = |(c, side): (&Curve, &Vec<SidePiece>)| {
+            let tol = side.iter().find(|sp| sp.at[0] <= 0.5 && 0.5 <= sp.at[1]).map_or(BREAK_TOL, cut_tol);
+            snapped_within(c, &[0.5], tol)
+        };
+        let whole = if ring || n <= 4 { whole } else { whole.iter().zip(loop_sides).map(halved).collect::<SplineResult<_>>()? };
         let part = |k: usize, range: [f64; 2], reverse: bool| -> SplineResult<Curve> {
             let c = whole.get(k).ok_or_else(|| SplineError::Invalid("sides".into()))?;
             piece_on_unit(c.space.degree(), c.space.knots(), &c.points, range, reverse)
