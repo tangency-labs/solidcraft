@@ -480,6 +480,49 @@ fn a_kept_axis_lets_the_part_slide_and_turn_along_it() {
     assert!((min.z - 4.).abs() < 1e-6 && (max.z - 10.).abs() < 1e-6, "{min:?} {max:?}");
 }
 
+/// An imported part can keep a flat face as a B-spline. Cumulative snap takes it as the plane it is,
+/// facing out, as Align without it does (Codex on #39559). Each side of a 10 x 4 x 2 box is written
+/// again as the same plane in B-spline form, a bilinear patch through the corners of its domain.
+#[test]
+fn a_flat_face_kept_as_a_b_spline_is_matched_as_a_plane() {
+    use cad_geom::rigid_match::Reference;
+    use solidcraft_kernel::api::record::brep::Surface;
+    let size = Vec3::new(10., 4., 2.);
+    let solid = solidcraft_kernel::box_solid(Vec3::ZERO, size).unwrap();
+    let mut record = solid.record().clone();
+    for face in &mut record.faces {
+        let (o, u, v) = match &face.surface {
+            Surface::Plane { origin, u_axis, v_axis } => (Vec3::from(*origin), Vec3::from(*u_axis), Vec3::from(*v_axis)),
+            Surface::PlaneThrough { origin, u_point, v_point } => {
+                let o = Vec3::from(*origin);
+                (o, Vec3::from(*u_point) - o, Vec3::from(*v_point) - o)
+            }
+            other => panic!("a side of a box is a plane, not {other:?}"),
+        };
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let at = |a: f64, b: f64| <[f64; 3]>::from(o + u * a + v * b);
+        face.surface = Surface::Spline {
+            u_knots: vec![u0, u0, u1, u1],
+            v_knots: vec![v0, v0, v1, v1],
+            points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
+        };
+    }
+    let splines = solidcraft_kernel::Body::from_record(record).unwrap();
+    let mut out: Vec<[i32; 3]> = Vec::new();
+    for face in 0..splines.face_count() {
+        let Some(Reference::Plane(point, normal)) = crate::dialogs_align::cumulative::face_reference(&splines, face) else {
+            panic!("face {face} is no plane")
+        };
+        let (point, normal) = (Vec3::from(point), Vec3::from(normal));
+        // Along its normal a side of the box from 0 to `size` is at its size there, or at 0.
+        let reach = size.dot(normal).max(0.);
+        assert!((point.dot(normal) - reach).abs() < 1e-9, "face {face}: {point:?} {normal:?}");
+        out.push([normal.x, normal.y, normal.z].map(|n| n.round() as i32));
+    }
+    out.sort();
+    assert_eq!(out, [[-1, 0, 0], [0, -1, 0], [0, 0, -1], [0, 0, 1], [0, 1, 0], [1, 0, 0]]);
+}
+
 /// Turned on about U, the angles about all three axes change, and one can come back to where it
 /// began while the drag goes on: it is written too, not left as the last frame had it (review of
 /// #39559). What was typed stays where it still says the angle.

@@ -237,20 +237,12 @@ fn reference(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Reference> {
             let b = &owner.body;
             let middle = matches!(sel, Sel::Face { .. }).then(|| solidcraft_engine::doc::face_anchor::face_centroid(owner, &[*index])).flatten();
             kernel::guard("Align reference", || {
-                let line = |p: Vec3, v| Reference::Line(p.into(), solidcraft_engine::doc::construct::canonical_dir(v).into());
                 Ok(if matches!(sel, Sel::Edge { .. }) {
                     b.edge_line(*index)
                         .map(|e| line(e.start, e.direction))
                         .or_else(|| kernel::edge_circle(b, *index).map(|c| line(c.center, *c.axis)))
                 } else {
-                    match kernel::face_surface(b, *index) {
-                        Some(FaceSurface::Plane { point, normal }) => Some(Reference::Plane(point.into(), (*normal).into())),
-                        Some(FaceSurface::Cylinder { origin, axis, .. }) => Some(line(origin, *axis)),
-                        Some(FaceSurface::Cone { apex, axis, .. }) => Some(line(apex, *axis)),
-                        Some(FaceSurface::Torus { center, axis, .. }) => Some(line(center, *axis)),
-                        Some(FaceSurface::Sphere { center, .. }) => Some(Reference::Point(center.into())),
-                        _ => None,
-                    }
+                    face_reference(b, *index)
                 })
             })
             .ok()
@@ -259,6 +251,23 @@ fn reference(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Reference> {
             .map(|r| middle.map_or(r, |middle| r.through(middle.into())))
         }
         _ => crate::dialogs_move::sel_point(app, d, Some(sel)).map(|p| Reference::Point(p.into())),
+    }
+}
+
+fn line(p: Vec3, v: Vec3) -> Reference {
+    Reference::Line(p.into(), solidcraft_engine::doc::construct::canonical_dir(v).into())
+}
+
+/// What face `index` of `b` is matched by: its plane, axis or centre. A face of an imported part can
+/// be kept as a B-spline and still be flat: the kernel tells that exactly.
+pub(crate) fn face_reference(b: &kernel::Body, index: usize) -> Option<Reference> {
+    match kernel::face_surface(b, index) {
+        Some(FaceSurface::Plane { point, normal }) => Some(Reference::Plane(point.into(), (*normal).into())),
+        Some(FaceSurface::Cylinder { origin, axis, .. }) => Some(line(origin, *axis)),
+        Some(FaceSurface::Cone { apex, axis, .. }) => Some(line(apex, *axis)),
+        Some(FaceSurface::Torus { center, axis, .. }) => Some(line(center, *axis)),
+        Some(FaceSurface::Sphere { center, .. }) => Some(Reference::Point(center.into())),
+        _ => b.planar_face(index).map(|plane| Reference::Plane(plane.origin.into(), plane.normal().into())),
     }
 }
 
