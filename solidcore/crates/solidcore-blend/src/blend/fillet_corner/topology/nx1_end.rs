@@ -665,35 +665,43 @@ pub(crate) fn rail_passes_side_edge_end(
         Some(FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Linear)
     );
     if !constant || !constant_section || rail > 1 {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let tol = target.tolerance();
     // the solver's edge, its faces and offsets
     let [Some(u0), Some(u1)] = solver.edgeuses else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let Some(filleted) = eu1::edge(target, u0)? else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let (Some(f0), Some(f1)) = (eu1::face(target, u0)?, eu1::face(target, u1)?) else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let faces = [f0, f1];
     let mut offsets = [0.0; 2];
     for (offset, i) in offsets.iter_mut().zip(0..2) {
         let Some(slot) = solver.surface(i)? else {
+            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         };
         *offset = slot.surface.offset_distance();
     }
     let (Some(&s_face), Some(&offset)) = (faces.get(rail), offsets.get(rail)) else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     // E: from the corner's vertex to W, between S and P
     let Some(e) = eu1::edge(target, side)? else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     if e == filleted || edge::is_closed(target, e)? {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let (start, end) = (edge::start_vertex(target, e)?, edge::end_vertex(target, e)?);
@@ -705,13 +713,16 @@ pub(crate) fn rail_passes_side_edge_end(
         None
     };
     let Some(far) = far else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let e_faces = edge::faces(target, e, None)?;
     if e_faces.len() != 2 || !e_faces.contains(&s_face) {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let Some(&p_face) = e_faces.iter().find(|&&f| f != s_face) else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     // P a plane too, or a cylinder holding E's line (checked at R below): R, on E's line, is
@@ -726,20 +737,25 @@ pub(crate) fn rail_passes_side_edge_end(
     };
     // the rail in closed form, and E's line
     let Some(section) = planar_section(k, target, filleted, faces, offsets)? else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let Some(contact) = section.contact(rail, offset) else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let Some(e_curve) = edge::curve(target, e)?.cloned() else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     if e_curve.is_line(k, 3, CURVE_TOL)?.is_none() {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let origin = crate::topology::vertex::point(target, vertex)?;
     let w = crate::topology::vertex::point(target, far)?;
     let Ok(u) = (w - origin).unitize() else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     // R: where the rail's line, contact + s d, crosses E's line, origin + l u (both on S's
@@ -748,6 +764,7 @@ pub(crate) fn rail_passes_side_edge_end(
     let (a, b) = (d.dot(u), contact - origin);
     let det = 1.0 - a * a;
     if det.is_nan() || det <= DIR_TOL {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let l = (b.dot(u) - a * b.dot(d)) / det;
@@ -755,15 +772,18 @@ pub(crate) fn rail_passes_side_edge_end(
     let r = origin + u * l;
     let miss = (contact + d * s - r).length();
     if miss.is_nan() || miss > tol {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let past = l - (w - origin).dot(u);
     if past.is_nan() || past <= tol {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     // a cylindrical P holds E's line from W to R: every point of the segment on it
     if let Some(cylinder) = &p_cylinder {
         if !cylinder.holds_segment(w, r, tol) {
+            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         }
     }
@@ -781,11 +801,13 @@ pub(crate) fn rail_passes_side_edge_end(
             continue;
         };
         if !leaves_off_e(u, tn) {
+            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         }
         stops = true;
     }
     if !stops {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     // R on S
@@ -802,6 +824,7 @@ pub(crate) fn rail_passes_side_edge_end(
         &crate::surface::surface::p5::DropPointOptions::default(),
     )?;
     if !dropped.success {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let mut class = crate::intersect::point_class::PointClassification::<EntityRef>::new(tol);
@@ -825,6 +848,11 @@ pub(crate) fn rail_passes_side_edge_end(
         .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
         .fold(0.0_f64, f64::max);
     let closes = LOOP_GAP_ZONES * tol + crate::nurbs::math::gamma(16) * size;
+    eprintln!(
+        "probe rail {rail}: past {past:e}, closes {closes:e}, tol {tol:e}, fit {fit:e}, w {w:?}, r {r:?}, class {:?} {:?}",
+        class.point_class(),
+        class.object()
+    );
     // the edge of S that R is on within its tolerance, if any: which side of it R is on is
     // decided below, not by the tolerance
     let passing = match (class.point_class(), class.object()) {
@@ -840,6 +868,7 @@ pub(crate) fn rail_passes_side_edge_end(
         crate::nurbs::knots::Side::Left,
     )?;
     let Ok(across) = normal.cross(u).unitize() else {
+        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let frame = SegmentFrame {
@@ -851,11 +880,13 @@ pub(crate) fn rail_passes_side_edge_end(
     };
     for edge_id in crate::topology::face::p4::edges(target, s_face, None, false, None)? {
         if !edge_clear_of_segment(k, target, edge_id, far, &frame)? {
+            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         }
     }
     if let Some(n) = passing {
         if !runs_beyond_segment(target, n, far, &frame, contact)? {
+            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         }
     }
@@ -890,6 +921,7 @@ pub(crate) fn rail_passes_side_edge_end(
         }
         _ => None,
     };
+    eprintln!("probe rail {rail}: past the end, short {short:?}");
     Ok(Some(PastEnd {
         turned: TurnedBack {
             far,
@@ -951,17 +983,21 @@ fn short_top_end(
             continue;
         }
         if next.is_some() {
+            eprintln!("probe short_top_end declined at {}", line!());
             return Ok(None);
         }
         next = Some(n);
     }
     let Some(n) = next else {
+        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     };
     if !runs_beyond_segment(target, n, far, frame, contact)? {
+        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     if !arc_in_plane(k, target, p_face, frame, arc)? {
+        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     let radius = arc.from.distance(arc.centre);
@@ -970,10 +1006,12 @@ fn short_top_end(
     };
     // W', on the arc before its other end
     let Some(at) = on_arc(frame.w - arc.centre) else {
+        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     };
     let (back, whole) = (arc.from.distance(at), arc.from.distance(arc.to));
     if back.is_nan() || whole.is_nan() || back >= whole {
+        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     // the cap's edge is joined to N, and covers N at R
@@ -987,20 +1025,24 @@ fn short_top_end(
     let own = edge::tolerance(target, n)?;
     let near = distance(arc.from)?;
     if near.is_nan() || near > fit + own {
+        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     let covers = (2.0 * near).max(fit).max(own);
     let gap = at.distance(frame.w);
     if gap.is_nan() || gap > covers {
+        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     let (first, last) = (arc.from - arc.centre, at - arc.centre);
     for part in [0.25, 0.5, 0.75] {
         let Some(p) = on_arc(first + (last - first) * part) else {
+            eprintln!("probe short_top_end declined at {}", line!());
             return Ok(None);
         };
         let gap = distance(p)?;
         if gap.is_nan() || gap > covers {
+            eprintln!("probe short_top_end declined at {}", line!());
             return Ok(None);
         }
     }
@@ -1032,6 +1074,7 @@ fn arc_in_plane(
         &crate::surface::surface::p5::DropPointOptions::default(),
     )?;
     if !dropped.success {
+        eprintln!("probe arc_in_plane declined at {}", line!());
         return Ok(false);
     }
     let normal = surface.evaluate_normal(
@@ -1041,6 +1084,7 @@ fn arc_in_plane(
         crate::nurbs::knots::Side::Left,
     )?;
     let Ok(normal) = normal.unitize() else {
+        eprintln!("probe arc_in_plane declined at {}", line!());
         return Ok(false);
     };
     Ok(normal.cross(arc.axis).length() * arc.from.distance(arc.centre) <= frame.tol)

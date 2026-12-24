@@ -4886,6 +4886,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         while let Some(corner) = self.corners.get(index).copied() {
             k.check_cancelled(OP)?;
             if let Err(stage) = caught(access.faces_corner_geometry(k, corner, self))? {
+                eprintln!("probe corner geometry: {stage:?}");
                 self.corner_vertex_failure(
                     access,
                     corner,
