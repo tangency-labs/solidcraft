@@ -26,6 +26,7 @@
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
 //! | [`material_points`] | not upstream: points strictly inside a solid's material, one under each of its faces (a hollow body's too) |
+//! | [`area_samples`], [`AreaSamples`] | not upstream: points on every trimmed face about a spacing apart, each with the area it stands for |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
 //! | [`farthest_from_plane`], [`farthest_from_box`] | not upstream: the farthest of some points from a plane or a box, the least an extension from them runs to reach it |
 //! | [`face_reach_box`] | not upstream: a face's loose box grown by its tolerance, for ruling faces out of a closest-point search |
@@ -931,10 +932,84 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
 /// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
     let mut x = face_bounding_box(k, brep, face, false)?;
-    x.expand_absolute(
-        crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D),
-    );
+    x.expand_absolute(face_reach_tolerance(brep, face)?);
     Ok(x)
+}
+
+/// The margin used by [`face_reach_box`], shared with other conservative face bounds.
+///
+/// # Errors
+/// [`SolidError::NotFound`] for a dangling face id.
+pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
+    Ok(crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D))
+}
+
+/// A cylinder band from the built surface, enclosing its boundary witnesses too.
+/// Unproved curves or nonanalytic surfaces supply no bound.
+///
+/// # Errors
+/// Those of the topology queries and certified curve residual bound.
+pub fn face_cylinder_band(
+    brep: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
+    use crate::surface::implicit::{curve_off_bound, AnalyticSupport};
+    use cad_geom::interval::Interval as I;
+    let Some(surface) = crate::topology::face::surface(brep, face)? else {
+        return Ok(None);
+    };
+    let Some(support @ AnalyticSupport::Cylinder { placement, radius }) =
+        AnalyticSupport::of(surface)
+    else {
+        return Ok(None);
+    };
+    let array = |p: Vec3| [p.x, p.y, p.z];
+    let origin = array(placement.origin());
+    let axis = array(placement.x_axis().cross(placement.y_axis()));
+    let mut boundary = 0.0_f64;
+    for e in crate::topology::face::p4::edges(brep, face, None, false, None)? {
+        let Some(curve) = edge::curve(brep, e)? else {
+            return Ok(None);
+        };
+        let Some(form) = curve.b_spline_base() else {
+            return Ok(None);
+        };
+        let Some(bound) = curve_off_bound(form, &support.implicit())? else {
+            return Ok(None);
+        };
+        let tolerance = edge::tolerance(brep, e)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(bound).max(tolerance);
+    }
+    for vertex in crate::topology::face::p4::vertices(brep, face, None, false, None)? {
+        let p = array(crate::topology::vertex::point(brep, vertex)?);
+        let Some(d) = cad_geom::cylinder::box_axis_distances(origin, axis, p, p) else {
+            return Ok(None);
+        };
+        let off = d.sub(I::point(radius));
+        let tolerance = crate::topology::vertex::tolerance(brep, vertex)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(off.lo.abs()).max(off.hi.abs()).max(tolerance);
+    }
+    let reach = face_reach_tolerance(brep, face)?;
+    if !tol.is_finite() || tol < 0.0 || !reach.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let margin = I::point(tol).add(I::point(reach)).add(I::point(boundary));
+    let range = I::point(radius).add(I {
+        lo: -margin.hi,
+        hi: margin.hi,
+    });
+    Ok(range.is_finite().then_some(cad_geom::cylinder::RadiusBand {
+        origin,
+        axis,
+        range,
+    }))
 }
 
 /// Interior face point (`SmApiFaceInternalPoint`). The face's line classifications run
@@ -1005,6 +1080,132 @@ pub fn material_points(k: &Kernel, brep: &mut Brep, max: usize) -> Result<Vec<Po
         }
     }
     Ok(out)
+}
+
+/// Points on the faces of a body, each with the area of its face it stands for ([`area_samples`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AreaSamples {
+    /// The spacing the points were placed at: the one asked for, or coarser, so that there are
+    /// about as many points as asked for at most.
+    pub spacing: f64,
+    /// Each point with its face and the area of the face it stands for, face by face in the
+    /// body's face order.
+    pub points: Vec<(FaceId, Point3, f64)>,
+    /// The faces that gave no point: a face without an oriented use or a finite parameter box,
+    /// or one a line or a point of which the kernel could not classify or evaluate.
+    pub unsampled: Vec<FaceId>,
+}
+
+/// The most times [`area_samples`] coarsens its spacing to keep within the points asked for.
+const AREA_SPACING_ROUNDS: usize = 40;
+
+/// Points on every face of `brep`, about `spacing` apart, each with the area of its face it
+/// stands for (not upstream): each face is opened on its upward use
+/// ([`TrimmedFace`](crate::topology::face::p4::TrimmedFace)), its parameter box cut into pieces
+/// about `spacing` long on the surface either way, by the lengths
+/// [`TrimmedFace::parameter_lengths`](crate::topology::face::p4::TrimmedFace::parameter_lengths)
+/// estimates from samples (a sampling choice, not a bound), and the middle of each piece inside
+/// the trims taken with its area by the midpoint rule
+/// ([`TrimmedFace::area_samples`](crate::topology::face::p4::TrimmedFace::area_samples)). Where
+/// that cutting would give more than `max` pieces, the spacing grows until it gives at most
+/// `max`, or until it is as long as the longest face, where each face is one piece. A line
+/// across a face gives one point more than its share for each further span its trims cut it
+/// into, and every face that can be sampled gives at least one point. The points of its trims
+/// come too, standing for no area (outside the count of `max`), so that the edges where faces
+/// meet and the vertices are read. Every point is the surface's own,
+/// evaluated at its parameters, not a point of a mesh. A face that cannot be opened, cut or
+/// evaluated gives none and is listed in [`AreaSamples::unsampled`].
+///
+/// # Errors
+///
+/// [`QueryFailure::BrepWithoutFaces`]; unported dependencies, cancellation, preparation requests
+/// and port defects ([`crate::error::native_failure`]). A spacing that is not a length above zero
+/// is read as the longest face's length, and a `max` of zero as room for one piece a face: the
+/// callers refuse both first (solidcore-ops' `Body::area_samples`).
+pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Result<AreaSamples> {
+    use crate::topology::face::p4::TrimmedFace;
+    let faces = get_faces(brep)?;
+    // Each face's lengths across u and v, none for a face that cannot be opened or evaluated.
+    let mut lengths = Vec::new();
+    for &f in &faces {
+        k.check_cancelled(OP)?;
+        let measured = match face::upward_faceuse(brep, f)? {
+            Some(fu) => unsampled_or(
+                TrimmedFace::new(k, brep, f, fu).and_then(|face| face.parameter_lengths()),
+            )?,
+            None => None,
+        };
+        lengths.push(measured);
+    }
+    let pieces = |length: f64, h: f64| (length / h).ceil().max(1.0).min(f64::from(u32::MAX));
+    let total = |h: f64| -> f64 {
+        lengths
+            .iter()
+            .flatten()
+            .map(|[lu, lv]| pieces(*lu, h) * pieces(*lv, h))
+            .sum()
+    };
+    let most = max as f64;
+    // At a spacing as long as the longest face, every face is one piece: the spacing never needs
+    // to grow past it.
+    let longest = lengths
+        .iter()
+        .flatten()
+        .flatten()
+        .fold(0.0f64, |a, l| a.max(*l));
+    // A face lu by lv long needs at least lu lv / h² pieces: the spacing at which the faces' sum
+    // of those reaches `most` is where the search starts, never below the one asked for.
+    let least: f64 = lengths.iter().flatten().map(|[lu, lv]| lu * lv).sum();
+    // A spacing that is no length above zero asks for nothing finer than one piece a face.
+    let spacing = if spacing.is_finite() && spacing > 0.0 {
+        spacing
+    } else {
+        longest
+    };
+    let mut h = spacing.max((least / most).sqrt()).min(longest.max(spacing));
+    for _ in 0..AREA_SPACING_ROUNDS {
+        let n = total(h);
+        if n <= most || h >= longest {
+            break;
+        }
+        h = (h * (n / most).sqrt() * 1.02).min(longest);
+    }
+    let mut points = Vec::new();
+    let mut unsampled = Vec::new();
+    for (&f, measured) in faces.iter().zip(&lengths) {
+        k.check_cancelled(OP)?;
+        let made = match (measured, face::upward_faceuse(brep, f)?) {
+            (Some([lu, lv]), Some(fu)) => {
+                let counts = [pieces(*lu, h) as u32, pieces(*lv, h) as u32];
+                unsampled_or(
+                    TrimmedFace::new(k, brep, f, fu).and_then(|mut face| face.area_samples(counts)),
+                )?
+            }
+            _ => None,
+        };
+        match made {
+            Some(made) if !made.is_empty() => {
+                points.extend(made.into_iter().map(|(p, area)| (f, p, area)));
+            }
+            _ => unsampled.push(f),
+        }
+    }
+    Ok(AreaSamples {
+        spacing: h,
+        points,
+        unsampled,
+    })
+}
+
+/// A face's answer for [`area_samples`]: `None` (the face is unsampled) where the kernel cannot
+/// open, cut or evaluate it, its trims among them ([`SolidError::FaceTrimsUnavailable`]); the
+/// errors that are no answer about the face propagate ([`crate::error::native_failure`]):
+/// cancellation, an exhausted budget, an unported step, a port defect, a stale id.
+fn unsampled_or<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Err(SolidError::FaceTrimsUnavailable { .. }) => Ok(None),
+        r => crate::error::native_failure(r),
+    }
 }
 
 /// The first point of [`material_points`]' probe from `p` along `n` (either way) that lies in a
@@ -1236,14 +1437,45 @@ pub fn closest_to_points(
 ) -> Result<Vec<Result<MembersClosest>>> {
     let face_keys: Vec<FaceKey> = faces.iter().map(|f| (id, *f)).collect();
     let shape = Shape::new(k, &(id, &*brep), &[], &face_keys, &[], &[])?;
+    solve_each(k, brep, points.iter().map(|&point| (&shape, point)))
+}
+
+/// [`closest_to_members`] of each pair of `pairs`, its point against its one face (not upstream):
+/// the search objects, which read the whole B-rep, are made once for all the pairs, where a call
+/// a pair makes them again each time, so many faces of one body cost its size once and not once a
+/// face. Answers and errors are each pair's own, as in [`closest_to_points`].
+///
+/// # Errors
+///
+/// As [`closest_to_points`].
+pub fn closest_on_faces(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    pairs: &[(FaceId, Point3)],
+) -> Result<Vec<Result<MembersClosest>>> {
+    let mut shapes = Vec::new();
+    for &(face, point) in pairs {
+        k.check_cancelled(OP)?;
+        let shape = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[])?;
+        shapes.push((shape, point));
+    }
+    solve_each(k, brep, shapes.iter().map(|(shape, point)| (shape, *point)))
+}
+
+/// The closest points of each shape of `brep` and its point, over one set of search objects.
+fn solve_each<'s>(
+    k: &Kernel,
+    brep: &mut Brep,
+    probes: impl Iterator<Item = (&'s Shape, Point3)>,
+) -> Result<Vec<Result<MembersClosest>>> {
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
-    let k = &*k;
     let mut found = Vec::new();
-    for &point in points {
+    for (shape, point) in probes {
         let options = solve_options(k, SolutionRequested::Single);
-        let one = TopologySolver::shape_point_solve(k, &objects, &shape, point, options).and_then(
+        let one = TopologySolver::shape_point_solve(k, &objects, shape, point, options).and_then(
             |solutions| first_members_closest(k, &objects, &solutions, 0, Probe::Point(point)),
         );
         match one {
@@ -3291,6 +3523,49 @@ mod tests {
             let alone =
                 closest_to_members(&mut k, &mut b, id, &faces, &[], Probe::Point(point)).unwrap();
             assert_eq!(found, alone);
+        }
+    }
+
+    /// Each point is measured against its own face alone, all in one call; a stop is the call's
+    /// error, never one pair's.
+    #[test]
+    fn closest_on_faces_measures_each_point_against_its_own_face() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        // From (4, 6, 7) the six faces of the 1 x 2 x 3 box are nearest at the corner (1, 2, 3)
+        // or, on the three faces through the origin, at the corner of that face nearest it.
+        let far = Point3::new(4.0, 6.0, 7.0);
+        let pairs: Vec<_> = faces.iter().map(|f| (*f, far)).collect();
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let found = closest_on_faces(&mut k, &mut b, id, &pairs).unwrap();
+        let polls = count.polls().unwrap();
+        assert_eq!(found.len(), 6);
+        let mut squared: Vec<f64> = Vec::new();
+        for (face, found) in faces.iter().zip(found) {
+            let found = found.unwrap();
+            let alone =
+                closest_to_members(&mut k, &mut b, id, &[*face], &[], Probe::Point(far)).unwrap();
+            assert_eq!(found, alone);
+            squared.push(found.distance * found.distance);
+        }
+        // 9 + 16 + 16 at the corner; the far faces add 4^2 - 3^2, 6^2 - 4^2 and 7^2 - 4^2.
+        squared.sort_by(f64::total_cmp);
+        for (got, want) in squared.iter().zip([41.0, 41.0, 41.0, 48.0, 61.0, 74.0]) {
+            assert!((got - want).abs() <= 1e-8, "{squared:?}");
+        }
+        // A stop is the call's error, never one pair's.
+        for n in 1..=polls {
+            k.set_cancel_token(CancelToken::after_polls(n));
+            match closest_on_faces(&mut k, &mut b, id, &pairs) {
+                Err(e) => assert!(e.is_cancelled(), "poll {n}: {e}"),
+                Ok(found) => assert!(found.iter().all(Result::is_ok), "poll {n}: {found:?}"),
+            }
         }
     }
 
