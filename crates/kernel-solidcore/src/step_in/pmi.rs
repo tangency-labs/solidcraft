@@ -436,7 +436,9 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                 "PROPERTY_DEFINITION" if r.params.first().and_then(Param::as_str) == Some("semantic text") => {
                     notes.insert(*id);
                 }
-                "DRAUGHTING_MODEL_ITEM_ASSOCIATION" | "DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_PLACEHOLDER" => {
+                "DRAUGHTING_MODEL_ITEM_ASSOCIATION"
+                | "DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_EXTERNAL_IMAGE_PLACEMENT"
+                | "DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_PLACEHOLDER" => {
                     // In a combined record, the attributes are its usage's.
                     let p = e.record("ITEM_IDENTIFIED_REPRESENTATION_USAGE").unwrap_or(&r.params);
                     let ref_at = |at: usize| p.get(at).and_then(Param::as_ref_id);

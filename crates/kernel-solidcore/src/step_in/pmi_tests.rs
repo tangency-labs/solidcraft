@@ -529,7 +529,13 @@ fn what_the_reader_has_no_kind_for_is_listed() {
         "#315=DRAUGHTING_CALLOUT('F1',(#316));",
         "#315=(DRAUGHTING_CALLOUT((#316))GEOMETRICAL_TOLERANCE_CALLOUT()REPRESENTATION_ITEM('F1'));",
     );
-    for records in [on_annotations, combined, shared, subtype, dimension, subtypes] {
+    // A link can be written as a kind of its own, with the same first five values.
+    let kinds = ["WITH_PLACEHOLDER", "WITH_EXTERNAL_IMAGE_PLACEMENT"].map(|kind| {
+        let link = format!("#317=DRAUGHTING_MODEL_ITEM_ASSOCIATION_{kind}('','',#225,#319,#315,#316);");
+        records.replace("#317=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#225,#319,#315);", &link)
+    });
+    assert!(kinds.iter().all(|changed| *changed != records));
+    for records in [on_annotations, combined, shared, subtype, dimension, subtypes].into_iter().chain(kinds) {
         assert_eq!(edited(&[(END, &records)]), read, "{records}");
     }
     assert_eq!(
