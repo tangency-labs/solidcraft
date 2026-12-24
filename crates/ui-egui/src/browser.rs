@@ -4094,9 +4094,10 @@ pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
     apply_view(app, json!({ "view": name, "saved": true }));
 }
 
-/// Run `view.apply` and turn the viewport with it, animated. PMI the view keeps that is deleted by now
-/// is said: the view shows less than it was saved with.
-fn apply_view(app: &mut SolveApp, params: Value) {
+/// Run `view.apply` and turn the viewport with it, animated, and show the PMI the view keeps. PMI it keeps
+/// that is deleted by now is said: the view shows less than it was saved with.
+fn apply_view(app: &mut SolveApp, mut params: Value) {
+    params["pmi"] = json!(true);
     let Ok(reply) = app.run("view.apply", params) else { return };
     app.follow_view_request(true);
     if let Some(missing) = reply["pmi"]["missing"].as_array().filter(|missing| !missing.is_empty()) {

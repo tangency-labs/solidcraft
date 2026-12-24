@@ -1427,6 +1427,27 @@ fn an_annotations_folder_lists_the_planes_and_its_eyes_hide_them() {
     h.app.run("browser.visibility", json!({"tree_folders": [key], "visible": false})).unwrap();
     h.frames(3);
     assert!(dimensions().is_empty(), "the dimension is left out of the view");
+
+    // Restoring a view with none of a plane's PMI hides it all; Show Dimensions in the folder's menu
+    // brings the plane's dimensions back, and only them.
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/annotations"], "visible": true})).unwrap();
+    let show = |h: &mut Harness, kind: &str| {
+        let items = crate::model_annotations::folder_items(&h.app, 0);
+        let item = items.into_iter().find(|i| i.label == kind).unwrap_or_else(|| panic!("no {kind} in the menu"));
+        context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
+        h.frames(3);
+    };
+    show(&mut h, "Show Dimensions");
+    show(&mut h, "Show Datums");
+    assert_eq!(dimensions(), drawn);
+    let camera = json!({"target": [40, 20, 15], "yaw": 0, "pitch": 0, "distance": 200});
+    h.app.run("view.save", json!({"name": "Bare", "camera": camera, "pmi": []})).unwrap();
+    crate::browser::restore_saved_view(&mut h.app, "Bare");
+    h.frames(3);
+    assert!(dimensions().is_empty());
+    show(&mut h, "Show Dimensions");
+    assert_eq!(dimensions(), drawn, "Show Dimensions brings back what the view left out");
+    assert!(h.app.session.folder_hidden(&format!("c0/annotations/datums/{datum}")), "the datum stays left out");
 }
 
 /// A double-click on an annotation plane's row enters Annotate mode on it, and its row reads

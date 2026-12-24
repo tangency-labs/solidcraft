@@ -495,7 +495,7 @@ fn view_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ViewRenameParams>(), &["name", "view"]);
     assert_keys(input_schema_for::<ViewDeleteParams>(), &["view"]);
     assert_keys(input_schema_for::<ViewListParams>(), &[]);
-    assert_keys(input_schema_for::<ViewApplyParams>(), &["camera", "camera_only", "saved", "view"]);
+    assert_keys(input_schema_for::<ViewApplyParams>(), &["camera", "pmi", "saved", "view"]);
     assert_keys(input_schema_for::<RedefineSketchParams>(), &["author_path", "flip", "frame", "offset", "plane", "sketch"]);
 }
 
@@ -867,7 +867,7 @@ fn the_pmi_of_a_view_matches_the_schemas() {
     }
     matches(output_schema_for::<ViewListResult>(), &run("view.list", json!({})));
     run("annotation.datum.delete", json!({"datum": a["id"]}));
-    let applied = run("view.apply", json!({"view": "Datums", "saved": true, "camera_only": null}));
+    let applied = run("view.apply", json!({"view": "Datums", "saved": true, "pmi": true}));
     assert_eq!(applied["pmi"], json!({"shown": 1, "missing": [a]}));
     matches(output_schema_for::<ViewApplied>(), &applied);
     let refused = s.execute("view.save", &json!({"camera": CAMERA(), "pmi": "all"})).unwrap_err().to_string();

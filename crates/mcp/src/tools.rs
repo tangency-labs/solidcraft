@@ -4996,9 +4996,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
                 b.call("ui.view", json!({"view": "fit"}))?;
             }
         }
-        // A saved named view: its camera only. A picture never changes which PMI the design shows.
+        // A saved named view.
         (Some(v), None) => {
-            apply(b, json!({"view": v, "camera_only": true}))?;
+            apply(b, json!({"view": v}))?;
         }
         (None, None) => {}
     }

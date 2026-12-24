@@ -1175,8 +1175,9 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
-    /// With `tree_folders` of groups, Bodies folders, Sketches folders or the Canvases folder only:
-    /// also the groups inside them and every item in them, in one step. Default: false.
+    /// With `tree_folders` of groups, Bodies folders, Sketches folders, the Canvases folder or one
+    /// kind of PMI only: also the groups inside them and every item in them, in one step.
+    /// Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
@@ -2073,8 +2074,8 @@ pub fn apply_camera_schema() -> Value {
 
 /// Move the viewport (and the MCP screenshot) to a standard view, a named view or a camera. View
 /// state only: not saved with the design and not an undo step. Give `view` or `camera`, not both.
-/// A named view that keeps PMI also shows those items and hides the design's other PMI: that is saved
-/// with the design, and one undo step when it changes anything.
+/// With `pmi`, a named view that keeps PMI also shows those items and hides the design's other PMI:
+/// that is saved with the design, and one undo step when it changes anything.
 /// (A `view` that is not text is read as absent when a `camera` is given, as the handler does.)
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -2087,10 +2088,10 @@ pub struct ViewApplyKeys {
     /// Default: false.
     #[serde(default)]
     pub saved: Option<bool>,
-    /// Turn the camera only: the design's PMI shows as it does now, whatever the view keeps.
-    /// Default: false.
+    /// Also show the PMI the named view called `view` keeps, and hide the design's other PMI.
+    /// Default: false, the camera only.
     #[serde(default)]
-    pub camera_only: Option<bool>,
+    pub pmi: Option<bool>,
     /// A camera to turn to. Not with `view`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ApplyCamera")]
@@ -2104,8 +2105,7 @@ pub struct ViewApplied {
     #[schemars(with = "CameraParam")]
     #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
-    /// The PMI the named view showed; left out when it keeps the camera only, or `camera_only`
-    /// asked for that.
+    /// The PMI the named view showed; left out when it keeps none, or `pmi` did not ask for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<ViewPmiShown>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

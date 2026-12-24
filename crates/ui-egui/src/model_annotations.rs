@@ -456,12 +456,13 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
     .into_iter()
     .map(|(kind, show, hide)| {
         let key = kind_key(component, kind);
-        // As many keys as one call takes, the kind's own among them.
-        let mut keys: Vec<String> =
-            single.iter().filter(|k| k.strip_prefix(&key).is_some_and(|item| item.starts_with('/'))).take(9_999).cloned().collect();
-        let hidden = app.session.folder_hidden(&key) || !keys.is_empty();
-        keys.push(key);
-        Item::action("browser.visibility", if hidden { show } else { hide }, "eye").with(serde_json::json!({"tree_folders": keys, "visible": hidden}))
+        let single = single.iter().any(|k| k.strip_prefix(&key).is_some_and(|item| item.starts_with('/')));
+        let hidden = single || app.session.folder_hidden(&key);
+        let mut params = serde_json::json!({"tree_folders": [key], "visible": hidden});
+        if single {
+            params["contents"] = true.into();
+        }
+        Item::action("browser.visibility", if hidden { show } else { hide }, "eye").with(params)
     })
     .collect();
     items.push(Item::sep());

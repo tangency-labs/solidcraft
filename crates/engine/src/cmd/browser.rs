@@ -166,7 +166,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_APPLY_CONTRACT)
         .output(output_schema_for::<ViewApplied>)
         .params(
-        "view?: front|back|top|bottom|left|right|iso|home (frames the model; these names come first, in any letter case, so a saved view of the same name is not reached without saved: true) | a named view's name; saved?: bool (the design's named view, also when a standard view has its name); camera_only?: bool (leave the PMI of the design as it is); or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in, {front, top} or null for none (ui.camera and the view commands always give it, so a camera given back shows the view it was captured at; missing: the design's current frame; anything else is refused); the View angles readout shows these in degrees; up is refused here: the up axis comes from the design settings) | camera?: {eye: [x,y,z], target: [x,y,z], up?: [x,y,z], fov?, roll?} (world mm: looks from eye at target, the screen's up leaning to the world direction up, default +Z; not with yaw, pitch, distance or frame; the reply gives the angles) → camera, pmi?: {shown, missing?}. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step. A named view that keeps PMI also shows its items and hides the design's other datums, frames and dimensions, as browser.visibility and annotation.plane.edit do: saved with the design, one undo step if anything changes; missing lists the items that are deleted by now",
+        "view?: front|back|top|bottom|left|right|iso|home (frames the model; these names come first, in any letter case, so a saved view of the same name is not reached without saved: true) | a named view's name; saved?: bool (the design's named view, also when a standard view has its name); pmi?: bool (also show the PMI the named view keeps; default false: the camera only); or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in, {front, top} or null for none (ui.camera and the view commands always give it, so a camera given back shows the view it was captured at; missing: the design's current frame; anything else is refused); the View angles readout shows these in degrees; up is refused here: the up axis comes from the design settings) | camera?: {eye: [x,y,z], target: [x,y,z], up?: [x,y,z], fov?, roll?} (world mm: looks from eye at target, the screen's up leaning to the world direction up, default +Z; not with yaw, pitch, distance or frame; the reply gives the angles) → camera, pmi?: {shown, missing?}. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step. pmi: true shows the items the named view keeps and hides the design's other datums, frames and dimensions, as browser.visibility does: saved with the design, one undo step if anything changes; missing lists the items that are deleted by now",
     ),
     CommandSpec::new("view.frame", "Set View Orientation", crate::checked!("view.frame", view_frame))
         .icon("camera")
@@ -198,7 +198,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
          or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one item: c0/annotations/datums/<datum id>, c0/annotations/frames/<frame id>, c0/annotations/dimensions/<annotation plane id>/<dimension id>, c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
-         contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
+         contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders, the Canvases folder or one kind of PMI only, such as c0/g7, c0/bodies, o:4/sketches, c0/canvases or c0/annotations/dimensions|frames|datums: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
          A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
@@ -1391,7 +1391,10 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`contents` must be true or false")),
     };
     if contents && p.get("tree_folders").is_none() {
-        return Err(bad(cmd, "`contents` goes with `tree_folders` of groups, Bodies folders, Sketches folders or the Canvases folder"));
+        return Err(bad(
+            cmd,
+            "`contents` goes with `tree_folders` of groups, Bodies folders, Sketches folders, the Canvases folder or one kind of PMI",
+        ));
     }
     let isolate = flag(p, "isolate", cmd)?;
     if flag(p, "unisolate", cmd)? {
@@ -1432,6 +1435,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "at most 10000 component origins can be shown at once"));
             }
         }
+        // One pass over the hidden keys for all of them: a view can hide thousands of single items.
+        let mut named = HashSet::new();
         for k in &keys {
             if let Some(path) = crate::origins::folder_path(k) {
                 if visible {
@@ -1443,10 +1448,11 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 continue;
             }
-            s.visibility.hidden_folders.retain(|h| h != k);
-            if !visible {
-                s.visibility.hidden_folders.push(k.clone());
-            }
+            named.insert(k.as_str());
+        }
+        s.visibility.hidden_folders.retain(|h| !named.contains(h.as_str()));
+        if !visible {
+            s.visibility.hidden_folders.extend(keys.iter().filter(|k| named.remove(k.as_str())).cloned());
         }
         set_items_visible(s, &items, visible);
         let canvases = set_canvases_visible(s, &items, visible);
@@ -1891,6 +1897,11 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
             }
             continue;
         }
+        // One kind of PMI in an Annotations folder (#36554): the kind, and each item's own eye.
+        if let Some(own) = crate::view_pmi::keys_of_kind(s, key) {
+            groups.extend(std::iter::once(key.clone()).chain(own).filter(|k| seen.insert(k.clone())));
+            continue;
+        }
         let group = key
             .rsplit_once('/')
             .and_then(|(scope, last)| Some((scope, ObjectId::numbered(last.strip_prefix('g')?.parse::<u64>().ok()?))))
@@ -1899,7 +1910,7 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
             return Err(bad(
                 cmd,
                 format!(
-                    "`contents` takes the keys of existing groups, such as `c0/g7`, or of Bodies, Sketches or Canvases folders, such as `c0/bodies`, `c0/sketches` or `c0/canvases`; `{key}` is not one"
+                    "`contents` takes the keys of existing groups, such as `c0/g7`, of Bodies, Sketches or Canvases folders, such as `c0/bodies`, `c0/sketches` or `c0/canvases`, or of one kind of PMI, such as `c0/annotations/datums`; `{key}` is not one"
                 ),
             ));
         };
@@ -3122,9 +3133,9 @@ fn view_frame(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.apply";
-    let (saved, camera_only) = (flag(p, "saved", cmd)?, flag(p, "camera_only", cmd)?);
-    if saved && str_(p, "view").is_none() {
-        return Err(bad(cmd, "`saved` goes with `view`, a named view's name"));
+    let (saved, pmi) = (flag(p, "saved", cmd)?, flag(p, "pmi", cmd)?);
+    if (saved || pmi) && str_(p, "view").is_none() {
+        return Err(bad(cmd, format!("`{}` goes with `view`, a named view's name", if saved { "saved" } else { "pmi" })));
     }
     let mut kept = None;
     let cam = match (str_(p, "view"), p.get("camera")) {
@@ -3156,7 +3167,7 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 None => {
                     let v = s.doc.named_views.iter().find(|v| v.name == name).ok_or_else(|| bad(cmd, format!("no named view `{name}`")))?;
-                    kept = v.pmi.clone().filter(|_| !camera_only);
+                    kept = v.pmi.clone().filter(|_| pmi);
                     camera_of(v).in_frame(s.doc.view_frame)
                 }
             },
@@ -7357,25 +7368,25 @@ mod tests {
         assert_eq!(pmi_shown(&s), everything, "saving a view hides nothing");
 
         let steps = s.undo.len();
-        let applied = run(&mut s, "view.apply", json!({"view": "Hole"}));
+        let applied = run(&mut s, "view.apply", json!({"view": "Hole", "pmi": true}));
         assert_eq!(applied["pmi"], json!({"shown": 2}));
         assert_eq!(s.camera.map(|c| c.distance), Some(200.0));
         assert_eq!(pmi_shown(&s), json!([a, dimension]));
-        assert!(s.doc.annotations.planes[1].hidden, "a plane with none of the view's PMI is hidden as a whole");
+        assert!(!s.doc.annotations.planes[1].hidden, "the plane of what the view leaves out keeps its own eye");
         assert_eq!(s.undo.len(), steps + 1, "showing the view's PMI is one undo step");
-        run(&mut s, "view.apply", json!({"view": "Hole"}));
+        run(&mut s, "view.apply", json!({"view": "Hole", "pmi": true}));
         assert_eq!(s.undo.len(), steps + 1, "and none when nothing changes");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(pmi_shown(&s), everything);
         run(&mut s, "edit.redo", json!({}));
         assert_eq!(pmi_shown(&s), json!([a, dimension]));
-        run(&mut s, "view.apply", json!({"view": "Datums"}));
+        run(&mut s, "view.apply", json!({"view": "Datums", "pmi": true}));
         assert_eq!(pmi_shown(&s), json!([a, b]));
 
         // One datum, changed once: both views show it as it is now.
         run(&mut s, "annotation.datum.edit", json!({"datum": a["id"], "set": {"letters": "M"}}));
         for view in ["Hole", "Datums"] {
-            run(&mut s, "view.apply", json!({"view": view}));
+            run(&mut s, "view.apply", json!({"view": view, "pmi": true}));
             assert!(pmi_shown(&s).as_array().unwrap().contains(&a), "{view}");
             let (plane, datum) = s.doc.annotations.datum(a["id"].as_u64().unwrap()).unwrap();
             assert_eq!((datum.letters.as_str(), plane.hidden), ("M", false), "{view}");
@@ -7385,17 +7396,17 @@ mod tests {
         let before = s.doc.annotations.clone();
         run(&mut s, "view.delete", json!({"view": "Hole"}));
         assert_eq!(s.doc.annotations, before);
-        assert_eq!(run(&mut s, "view.apply", json!({"view": "Datums"}))["pmi"], json!({"shown": 2}));
+        assert_eq!(run(&mut s, "view.apply", json!({"view": "Datums", "pmi": true}))["pmi"], json!({"shown": 2}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.named_views.iter().find(|v| v.name == "Hole").and_then(|v| v.pmi.as_ref()).map(Vec::len), Some(2));
 
         // A deleted item is said and shows nothing; the view keeps the rest.
         run(&mut s, "annotation.datum.delete", json!({"datum": a["id"]}));
-        assert_eq!(run(&mut s, "view.apply", json!({"view": "Hole"}))["pmi"], json!({"shown": 1, "missing": [a]}));
+        assert_eq!(run(&mut s, "view.apply", json!({"view": "Hole", "pmi": true}))["pmi"], json!({"shown": 1, "missing": [a]}));
         assert_eq!(pmi_shown(&s), json!([dimension]));
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
-        assert_eq!(run(&mut s, "view.apply", json!({"view": "Hole"}))["pmi"], json!({"shown": 2}), "undone, it shows again");
+        assert_eq!(run(&mut s, "view.apply", json!({"view": "Hole", "pmi": true}))["pmi"], json!({"shown": 2}), "undone, it shows again");
     }
 
     /// A view's PMI is what shows when it is saved: hidden by its plane, the folder, its kind or its own
@@ -7404,7 +7415,7 @@ mod tests {
     fn a_view_keeps_the_pmi_that_shows_and_opens_what_hides_it() {
         let (mut s, [a, frame, dimension, b]) = pmi_session();
         let (front, top) = (s.doc.annotations.planes[0].id, s.doc.annotations.planes[1].id);
-        run(&mut s, "note.add", json!({"anchor": [0, 0, 30], "text": "Deburr", "plane": top}));
+        let note = run(&mut s, "note.add", json!({"anchor": [0, 0, 30], "text": "Deburr", "plane": top}))["note"].clone();
         let hide = |s: &mut Session, keys: Value| run(s, "browser.visibility", json!({"tree_folders": keys, "visible": false}));
         let dimension_key = format!("c0/annotations/dimensions/{front}/{}", dimension["id"].as_str().unwrap());
         let changed = hide(&mut s, json!([format!("c0/annotations/datums/{}", a["id"]), dimension_key]));
@@ -7417,20 +7428,67 @@ mod tests {
         hide(&mut s, json!(["c0/annotations", "c0/annotations/frames", format!("c0/annotations/frames/{}", frame["id"])]));
         run(&mut s, "annotation.plane.edit", json!({"plane": front, "set": {"hidden": true}}));
         assert_eq!(pmi_shown(&s), json!([]));
-        run(&mut s, "view.apply", json!({"view": "Flatness"}));
+        run(&mut s, "view.apply", json!({"view": "Flatness", "pmi": true}));
         assert_eq!(pmi_shown(&s), json!([frame, b]));
-        // The note keeps its plane shown: only the datum on it is hidden.
-        run(&mut s, "view.apply", json!({"view": "Form"}));
+        run(&mut s, "view.apply", json!({"view": "Form", "pmi": true}));
         assert_eq!(pmi_shown(&s), json!([frame]));
-        assert!(!s.doc.annotations.plane(top).unwrap().hidden);
-        run(&mut s, "view.apply", json!({"view": "Nothing"}));
+        run(&mut s, "view.apply", json!({"view": "Nothing", "pmi": true}));
         assert_eq!(pmi_shown(&s), json!([]));
-        assert!(s.doc.annotations.plane(front).unwrap().hidden && !s.doc.annotations.plane(top).unwrap().hidden);
-        // The camera alone, for a picture: no eye and no undo step.
+        assert!(s.doc.annotations.planes.iter().all(|p| !p.hidden), "what a view leaves out is hidden one by one");
+        // The camera alone, as every call without `pmi` asks for: no eye and no undo step.
         let (steps, visibility) = (s.undo.len(), s.visibility.clone());
-        let applied = run(&mut s, "view.apply", json!({"view": "Flatness", "camera_only": true}));
+        let applied = run(&mut s, "view.apply", json!({"view": "Flatness"}));
         assert!(applied.get("pmi").is_none(), "{applied}");
         assert_eq!((s.undo.len(), &s.visibility), (steps, &visibility));
+
+        // A plane or folder that hid a note is opened for the view's PMI; the note stays hidden, by an
+        // eye of its own.
+        for by_folder in [false, true] {
+            run(&mut s, "note.update", json!({"note": note, "hidden": false}));
+            run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations", "c0/annotations/notes"], "visible": true}));
+            if by_folder {
+                run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations"], "visible": false}));
+            }
+            run(&mut s, "annotation.plane.edit", json!({"plane": top, "set": {"hidden": !by_folder}}));
+            run(&mut s, "view.apply", json!({"view": "Flatness", "pmi": true}));
+            assert_eq!(pmi_shown(&s), json!([frame, b]));
+            assert_eq!((s.doc.notes[0].hidden, s.folder_hidden("c0/annotations/notes")), (!by_folder, by_folder));
+        }
+    }
+
+    /// What a view leaves out comes back by its kind (Show Dimensions in the Annotations folder's menu),
+    /// also when it is all a plane has, and however many items there are.
+    #[test]
+    fn showing_a_kind_of_pmi_with_its_contents_shows_every_item() {
+        let (mut s, [a, frame, dimension, b]) = pmi_session();
+        run(&mut s, "view.save", json!({"name": "Frame", "camera": PMI_CAMERA(), "pmi": [frame]}));
+        let contents = |s: &mut Session, kind: &str, visible: bool| {
+            let steps = s.undo.len();
+            run(s, "browser.visibility", json!({"tree_folders": [format!("c0/annotations/{kind}")], "contents": true, "visible": visible}));
+            assert_eq!(s.undo.len(), steps + 1);
+        };
+        run(&mut s, "view.apply", json!({"view": "Frame", "pmi": true}));
+        assert_eq!(pmi_shown(&s), json!([frame]));
+        contents(&mut s, "datums", true);
+        assert_eq!(pmi_shown(&s), json!([a, frame, b]), "the other plane's datum too, and no dimension");
+        contents(&mut s, "dimensions", true);
+        assert_eq!(pmi_shown(&s), json!([a, frame, dimension, b]));
+        contents(&mut s, "datums", false);
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/datums"], "visible": true}));
+        assert_eq!(pmi_shown(&s), json!([frame, dimension]), "without `contents` each item keeps its own state");
+        for key in ["c0/annotations", "c0/annotations/notes", "c0/annotations/welds", "c0/annotations/datums/5"] {
+            let why = s.execute("browser.visibility", &json!({"tree_folders": [key], "contents": true, "visible": true})).unwrap_err().to_string();
+            assert!(why.contains("`contents` takes the keys"), "{key}: {why}");
+        }
+
+        // More than the 10000 keys one call may list.
+        let datums = &mut s.doc_mut().annotations.planes[0].datums;
+        let one = datums[0].clone();
+        datums.extend((0..10_001).map(|i| solidcraft_doc::annotations::ModelDatum { id: 1_000_000 + i, ..one.clone() }));
+        run(&mut s, "view.apply", json!({"view": "Frame", "pmi": true}));
+        assert_eq!(pmi_shown(&s), json!([frame]));
+        contents(&mut s, "datums", true);
+        assert_eq!(pmi_shown(&s).as_array().map(Vec::len), Some(10_004));
     }
 
     /// The PMI a view keeps is saved, opened, renamed and updated with it. A view without it, as every
@@ -7454,11 +7512,11 @@ mod tests {
         let mut s = reopen(s, "views.solidcraft");
 
         let steps = s.undo.len();
-        assert!(run(&mut s, "view.apply", json!({"view": "Old"})).get("pmi").is_none());
+        assert!(run(&mut s, "view.apply", json!({"view": "Old", "pmi": true})).get("pmi").is_none());
         assert_eq!((pmi_shown(&s), s.undo.len()), (json!([a, frame, dimension, b]), steps));
         // `Front` is a standard view first; `saved` takes the design's own.
-        assert!(run(&mut s, "view.apply", json!({"view": "Front"})).get("pmi").is_none());
-        let applied = run(&mut s, "view.apply", json!({"view": "Front", "saved": true}));
+        assert!(run(&mut s, "view.apply", json!({"view": "Front", "pmi": true})).get("pmi").is_none());
+        let applied = run(&mut s, "view.apply", json!({"view": "Front", "saved": true, "pmi": true}));
         assert_eq!((&applied["pmi"], &applied["camera"]["yaw"]), (&json!({"shown": 1}), &json!(0.4)));
         assert_eq!(pmi_shown(&s), json!([dimension]));
         // What is hidden one by one is saved with the design too.
@@ -7491,7 +7549,10 @@ mod tests {
             assert!(why.contains(says), "{why}");
         }
         assert_eq!(s.doc.named_views, kept, "a refused save changes nothing");
-        assert!(s.execute("view.apply", &json!({"camera": nearer, "saved": true})).is_err());
+        for (key, says) in [("saved", "`saved` goes with `view`"), ("pmi", "`pmi` goes with `view`")] {
+            let why = s.execute("view.apply", &json!({"camera": nearer, key: true})).unwrap_err().to_string();
+            assert!(why.contains(says), "{why}");
+        }
     }
 
     /// A view keeps no section: when the one it was saved beside is gone, or another shows, it still
@@ -7509,7 +7570,7 @@ mod tests {
             }
             let section = s.section_state();
             run(&mut s, "view.apply", json!({"view": "top"}));
-            assert_eq!(run(&mut s, "view.apply", json!({"view": "Bore"}))["pmi"], json!({"shown": 1}));
+            assert_eq!(run(&mut s, "view.apply", json!({"view": "Bore", "pmi": true}))["pmi"], json!({"shown": 1}));
             assert_eq!(s.camera.map(|c| c.distance), Some(200.0));
             assert_eq!(pmi_shown(&s), json!([a]));
             assert!(s.section_state() == section, "the section on show stays as it is");

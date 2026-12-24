@@ -6,7 +6,7 @@
 //! person would with `browser.visibility` and `annotation.plane.edit`: saved with the design and undone
 //! in one step.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::Value;
 use solidcraft_doc::annotations::PmiRef;
@@ -43,6 +43,15 @@ pub(crate) fn is_item_key(kind: &str, key: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The keys of all PMI of one kind, given the kind's own key (`c0/annotations/datums`). None when `key`
+/// is not a kind of PMI's.
+pub(crate) fn keys_of_kind(s: &Session, key: &str) -> Option<Vec<String>> {
+    let (component, kind) = key.strip_prefix('c')?.split_once("/annotations/")?;
+    let component = component.parse::<u64>().ok().filter(|_| matches!(kind, "datums" | "frames" | "dimensions"))?;
+    let items = s.doc.annotations.planes.iter().filter(|p| p.component == component).flat_map(|p| p.pmi());
+    Some(items.filter(|item| kind_key(component, item) == key).map(|item| item_key(component, &item)).collect())
 }
 
 impl Session {
@@ -110,42 +119,52 @@ pub(crate) fn keep(s: &Session, asked: KeptPmi) -> Result<Option<Vec<PmiRef>>, S
 /// Shows the design's PMI that is in `kept` and hides the rest; the items of `kept` the design no
 /// longer has are returned.
 ///
-/// A plane with a kept item shows, and its other items are hidden one by one. A plane with none is
-/// hidden as a whole, unless a note stands on it: notes and weld symbols are not PMI, and only
-/// their own eyes and those above them decide about them.
+/// The rest is hidden one by one and never with its plane, so showing its kind with
+/// `browser.visibility {contents: true}` always brings it back. A folder or plane that hides a kept
+/// item is opened. Notes and weld symbols are not PMI: those it hid stay hidden by eyes of their own.
 pub(crate) fn restore(s: &mut Session, kept: &[PmiRef]) -> Vec<PmiRef> {
-    let mut missing: HashSet<&PmiRef> = kept.iter().collect();
-    let wanted = missing.clone();
-    let noted: HashSet<u64> = s.doc.notes.iter().filter_map(|n| n.plane).collect();
+    let wanted: HashSet<&PmiRef> = kept.iter().collect();
+    let mut missing = wanted.clone();
     let (mut shown, mut hidden) = (HashSet::new(), Vec::new());
-    let mut planes = Vec::new();
+    let (mut planes, mut opened) = (HashSet::new(), BTreeSet::new());
     for plane in &s.doc.annotations.planes {
         let (keep, rest): (Vec<PmiRef>, Vec<PmiRef>) = plane.pmi().partition(|item| wanted.contains(item));
+        if plane.hidden {
+            // One with nothing to show stays as it is.
+            if keep.is_empty() {
+                continue;
+            }
+            planes.insert(plane.id);
+        }
         for item in &keep {
             missing.remove(item);
-            shown.insert(format!("c{}/annotations", plane.component));
             shown.insert(kind_key(plane.component, item));
             shown.insert(item_key(plane.component, item));
         }
-        // An empty plane, or one hidden already, has nothing more to hide.
-        if keep.is_empty() && (rest.is_empty() || plane.hidden) {
-            continue;
+        let folder = format!("c{}/annotations", plane.component);
+        if !keep.is_empty() && s.folder_hidden(&folder) {
+            opened.insert(plane.component);
+            shown.insert(folder);
         }
-        let hide_plane = keep.is_empty() && !noted.contains(&plane.id);
-        if plane.hidden != hide_plane {
-            planes.push((plane.id, hide_plane));
-        }
-        if !hide_plane {
-            hidden.extend(rest.iter().map(|item| item_key(plane.component, item)));
-        }
+        hidden.extend(rest.iter().map(|item| item_key(plane.component, item)));
     }
     let missing: Vec<PmiRef> = kept.iter().filter(|item| missing.contains(item)).cloned().collect();
+    for component in opened {
+        if s.doc.notes.iter().any(|n| n.component == component) {
+            hidden.push(format!("c{component}/annotations/notes"));
+        }
+        // Weld symbols are in the design's own folder.
+        if component == 0 && !s.doc.welds.is_empty() {
+            hidden.push("c0/annotations/welds".into());
+        }
+    }
     if !planes.is_empty() {
-        let annotations = &mut s.doc_mut().annotations;
-        for (id, hide) in planes {
-            if let Some(plane) = annotations.plane_mut(id) {
-                plane.hidden = hide;
-            }
+        let doc = s.doc_mut();
+        for plane in doc.annotations.planes.iter_mut().filter(|p| planes.contains(&p.id)) {
+            plane.hidden = false;
+        }
+        for note in doc.notes.iter_mut().filter(|n| n.plane.is_some_and(|id| planes.contains(&id))) {
+            note.hidden = true;
         }
     }
     let folders = &mut s.visibility.hidden_folders;

@@ -149,15 +149,16 @@ show; **Show All Bodies** / **Hide All Bodies**, **Show All Sketches** / **Hide 
 view to go back to it.
 
 A view can also keep which PMI it shows: the dimensions, feature control frames and datums on the
-model's annotation planes. Show and hide them as you want to see them, using the eyes in the
-Annotations folder, then right-click the view and tick **Include PMI**. Restoring the view shows
-these items again and hides the other PMI, in one undo step. **Update to Current View** takes the
-camera and the PMI that show now.
+model's annotation planes. First show and hide them as you want to see them. In the Annotations folder,
+each plane, frame and datum has its own eye. Dimensions have no rows there: they show and hide with
+their plane, or all together with **Hide Dimensions** in the folder's menu. Then right-click the view and
+tick **Include PMI**. Restoring the view shows these items again and hides the other PMI, in one undo
+step. **Update to Current View** takes the camera and the PMI that show now.
 
 A view only points at its PMI. Two views can show the same dimension, a change to it shows in both,
-and deleting a view deletes no PMI. Notes, weld symbols and sections are not part of it. To show
-everything of a kind again, use **Show Dimensions**, **Show Frames** or **Show Datums** in the menu of the
-Annotations folder.
+and deleting a view deletes no PMI. Notes, weld symbols and sections are not part of it and stay as they
+are. To show again what a view left out, use **Show Dimensions**, **Show Frames** or **Show Datums** in the
+menu of the Annotations folder. A plane you hid with its own eye stays hidden until you show it there.
 
 ### Opening and closing rows
 
