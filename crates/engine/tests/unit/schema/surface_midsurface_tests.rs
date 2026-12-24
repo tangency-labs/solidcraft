@@ -1233,6 +1233,34 @@ fn a_rib_on_the_flush_side_of_a_stepped_wall_builds() {
     }
 }
 
+/// The same with a rib lower than the wall, sewn (the default): a floor 120 x 80 x 4, a wall 30
+/// high and 4 thick (y = 3.16 to 7.16) that is 10 thick from x = 36 to 74.4 (y = -2.84 to 7.16),
+/// and on the flush side at x = 110.4 a rib 2 thick, 20 long and 18 high. The sheets cut at the
+/// steps could not be sewn (status 1005), which failed the command: they are then built uncut.
+///
+/// The floor's two sheets are 120 x 80 = 9600 mm², the wall's, z = 2 to 34, 120 x 32 = 3840, and
+/// the rib's, y = 5.16 to 27.16 and z = 2 to 22, 440: 13880 together. Uncut, a floor sheet ends on
+/// one of the wall's halfway planes, y = 5.16 or 2.16, along all its length, so the area may be off
+/// by up to the 3 mm between them along 120 mm, 360 mm².
+#[test]
+fn a_stepped_wall_with_a_low_rib_is_sewn() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, -40, 0], "length": 120, "width": 80, "height": 4, "body_name": "P"})),
+        ("solid.box", json!({"corner": [0, 3.16, 4], "length": 36, "width": 4, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [36, -2.84, 4], "length": 38.4, "width": 10, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [74.4, 3.16, 4], "length": 45.6, "width": 4, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [110.4, 7.16, 4], "length": 2, "width": 20, "height": 18, "operation": "join", "targets": ["P"]})),
+    ]);
+    let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 11.5, "min_aspect": 0});
+    let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+    let state = s.model.state();
+    let mids: Vec<_> = state.bodies.iter().filter(|b| b.name.starts_with("Mid")).collect();
+    let [mid] = mids.as_slice() else { panic!("{} bodies: {reply}", mids.len()) };
+    assert_eq!(solidcraft_kernel::failing_check(&mid.body), Ok(solidcraft_kernel::Checked::Passed));
+    let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+    assert!((area - 13_880.0).abs() < 360.0 + 1e-6, "{area}, {reply}");
+}
+
 /// A floor 120 x 80 x 4 (y from -40) and a wall 31 high in 24 mm lengths, 3 thick from y = 0.07,
 /// but 8 thick in some of them, from y = 0.07 or from y = -4.93: flush on opposite sides. Its
 /// halfway plane is at y = 1.57 in a thin length, 4.07 or -0.93 in a thick one, and the floor's

@@ -3398,7 +3398,33 @@ type Carry = fn(Body, &[RoundEnd], &[Pair], usize, &[(usize, usize)], f64) -> (B
 /// [`sheets_with`], the round sheets' ends carried by `carry` ([`carry_ends`]; a test gives one
 /// that misses the plane, to see both sheets keep their own edges).
 fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> Result<Vec<Sheet>> {
-    Ok(make_sheets(body, pairs, build, Run::Build(carry))?.0.into_iter().map(|(_, s)| s).collect())
+    Ok(make_sheets(body, pairs, build, Run::Build(carry), true)?.0.into_iter().map(|(_, s)| s).collect())
+}
+
+/// The sheets of `pairs` ([`sheets_with`]) and the bodies made of them ([`surface_bodies`]), or
+/// why none could be. Sheets cut at a step ([`split_at_steps`]) that cannot be made bodies (the
+/// kernel refuses to sew them) are built uncut, and those are sewn: the cut never fails a build
+/// that does without it. Where that fails too, the first answer stands. Work that was stopped is
+/// not tried again.
+///
+/// # Errors
+/// Those of [`sheets_with`].
+pub fn sheets_and_bodies(body: &Body, pairs: &[Pair], build: &Build, sew: bool) -> Result<(Vec<Sheet>, Result<Vec<Body>>)> {
+    let made = |cut: bool| -> Result<(Vec<Sheet>, bool, Result<Vec<Body>>)> {
+        let (built, joining) = make_sheets(body, pairs, build, Run::Build(carry_ends), cut)?;
+        let sheets: Vec<Sheet> = built.into_iter().map(|(_, s)| s).collect();
+        let bodies = surface_bodies(&sheets, sew);
+        Ok((sheets, joining.cut, bodies))
+    };
+    let (sheets, cut, bodies) = made(true)?;
+    if !cut || !bodies.as_ref().is_err_and(|e| !stopped(e)) {
+        return Ok((sheets, bodies));
+    }
+    match made(false) {
+        Ok((uncut, _, Ok(sewn))) => Ok((uncut, Ok(sewn))),
+        Ok((_, _, Err(e))) | Err(e) if stopped(&e) => Err(e),
+        _ => Ok((sheets, bodies)),
+    }
 }
 
 /// How [`make_sheets`] runs.
@@ -3435,6 +3461,8 @@ struct FlatJoining {
     /// The flat pairs whose sheet is said not to be joined to another flat pair it meets, (owner,
     /// other, why), each once ([`unjoined`]): the build's note on the owner's sheet.
     unjoined: Vec<(usize, usize, &'static str)>,
+    /// Whether a sheet was cut at a step and made one again ([`split_at_steps`]).
+    cut: bool,
 }
 
 impl FlatJoining {
@@ -3474,8 +3502,9 @@ impl FlatJoining {
 }
 
 /// The sheets of `pairs`, each with its pair (an index into `pairs`), and what their flat joints
-/// did: the build ([`Run::Build`]) or the survey [`flat_joints`] reads ([`Run::Survey`]).
-fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(Vec<(usize, Sheet)>, FlatJoining)> {
+/// did: the build ([`Run::Build`]) or the survey [`flat_joints`] reads ([`Run::Survey`]). Without
+/// `cut` no sheet is cut at a step ([`split_at_steps`]).
+fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) -> Result<(Vec<(usize, Sheet)>, FlatJoining)> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     if body.is_mesh() {
         return Err(bad("a mesh body has no exact faces to join".into()));
@@ -3713,18 +3742,18 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
     // never fails a build that does without it. Each time round at least one more pair is left
     // whole, so this ends.
     let uncut = built;
-    let mut whole: HashSet<usize> = HashSet::new();
+    let mut whole: HashSet<usize> = if cut { HashSet::new() } else { (0..pairs.len()).collect() };
     let (mut built, mut joining) = loop {
         let mut built = uncut.clone();
         let split = split_at_steps(&q, pairs, &mut built, &whole, matching, body.size())?;
-        let cut: Vec<usize> = split.groups.iter().filter_map(|g| built.get(g.start).map(|(i, _)| *i)).collect();
+        let parted: Vec<usize> = split.groups.iter().filter_map(|g| built.get(g.start).map(|(i, _)| *i)).collect();
         // The joints, and the faces closing the walls ([`join_flat`]).
-        let FlatPass { original, joining, by_joint } =
+        let FlatPass { original, mut joining, by_joint } =
             match join_flat(body, &q, pairs, &mut built, &split, [tol, matching], matches!(run, Run::Survey)) {
-                Ok(pass) if cut.is_empty() || pass.joining.failed.is_empty() => pass,
-                Err(e) if cut.is_empty() || stopped(&e) => return Err(e),
+                Ok(pass) if parted.is_empty() || pass.joining.failed.is_empty() => pass,
+                Err(e) if parted.is_empty() || stopped(&e) => return Err(e),
                 _ => {
-                    whole.extend(cut);
+                    whole.extend(parted);
                     continue;
                 }
             };
@@ -3740,6 +3769,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
         }
         let refused = merge_pieces(&mut built, split.groups)?;
         if refused.is_empty() {
+            joining.cut = !parted.is_empty();
             break (built, joining);
         }
         whole.extend(refused);
@@ -4800,7 +4830,7 @@ fn join_flat(
 /// no joint is listed, made or not, from a survey that did not finish.
 pub fn flat_joints(body: &Body, analysis: &Analysis) -> Result<Vec<FlatJoint>> {
     let pairs = &analysis.pairs;
-    let (built, joining) = match make_sheets(body, pairs, &Build::default(), Run::Survey) {
+    let (built, joining) = match make_sheets(body, pairs, &Build::default(), Run::Survey, true) {
         Ok(made) => made,
         Err(e) if stopped(&e) => return Err(e),
         Err(e) => {
@@ -5396,7 +5426,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         _ if !sew => Ok(patches),
         many => {
             let refs: Vec<&Body> = many.iter().collect();
-            Ok(vec![stitch(&refs, 0.0).map_err(|e| bad(format!("sewing the sheets: {e}")))?])
+            Ok(vec![stitch(&refs, 0.0).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
         }
     }
 }
