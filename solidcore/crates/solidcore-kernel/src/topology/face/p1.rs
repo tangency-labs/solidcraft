@@ -310,6 +310,14 @@ pub struct SeamProblem {
     pub near_miss: SurfParamType,
 }
 
+impl SeamProblem {
+    /// No seam crossed, missing or nearly touched.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        [self.crossed, self.missing, self.near_miss] == [SurfParamType::Neither; 3]
+    }
+}
+
 /// `SmFace::HasSeamProblem(rCrvClassU, rCrvClassV, eCrossed, eMissing, eNearMiss,
 /// bTgtLoopsOnly)`: rebuilds the classifications and the problem.
 ///
@@ -2000,7 +2008,29 @@ pub fn shrink_geometry_with(
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
     trim: TrimOptions,
 ) -> Result<()> {
-    shrink_geometry_notifying(k, b, f, key_of, trim, &mut |b, op| face_notify(b, f, op))
+    shrink_geometry_notifying(k, b, f, key_of, SNAP, trim, &mut |b, op| {
+        face_notify(b, f, op)
+    })
+}
+
+/// Not upstream (tangency-labs/solidcraft#37278): [`shrink_geometry`] to the face's own domain
+/// exactly, but for a bound within rounding of a knot. [`shrink_geometry`] keeps the surface where
+/// it runs on past the face by less than a thousandth of the domain's diagonal, which measures an
+/// angle against a length on a cylinder: one 2 m long is kept up to 2 radians past its face.
+///
+/// # Errors
+///
+/// Those of [`shrink_geometry`].
+pub fn shrink_geometry_exactly(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    key_of: &dyn Fn(EntityRef) -> ObjectRef,
+) -> Result<()> {
+    let trim = TrimOptions::default();
+    shrink_geometry_notifying(k, b, f, key_of, 0.0, trim, &mut |b, op| {
+        face_notify(b, f, op)
+    })
 }
 
 /// Shrink with default native trim options and the caller's actual face notifications.
@@ -2015,17 +2045,23 @@ pub fn shrink_geometry_with_notifications(
     env: &mut crate::topology::edge::NotifyEnv<'_>,
 ) -> Result<()> {
     let key_of = env.key_of;
-    shrink_geometry_notifying(k, b, f, key_of, TrimOptions::default(), &mut |b, op| {
+    let trim = TrimOptions::default();
+    shrink_geometry_notifying(k, b, f, key_of, SNAP, trim, &mut |b, op| {
         let this = (env.key_of)(EntityRef::Face(f));
         fp3::notify(b, f, env, None, op, [Some(this), None, None])
     })
 }
 
+/// The share of the face domain's diagonal within which `ShrinkGeometry` keeps the surface's bound.
+const SNAP: f64 = 1.0 / 1000.0;
+
+/// The shrink; a bound of the surface within `snap` of the face domain's diagonal is kept.
 fn shrink_geometry_notifying(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
+    snap: f64,
     trim: TrimOptions,
     notify: &mut impl FnMut(&mut Brep, NotifyOperation) -> Result<()>,
 ) -> Result<()> {
@@ -2037,7 +2073,7 @@ fn shrink_geometry_notifying(
 
     // compute face domain from boundary curves
     let face_domain = calculate_uv_domain_from_uv_trim_curves(k, b, f, true, false, false)?.domain;
-    let tol = face_domain.size().length() / 1000.0;
+    let tol = face_domain.size().length() * snap;
 
     // get surface's current natural UVDomain
     let surf_domain = surface_deref(b, f)?.natural_uv_domain_with_nurb(k)?;
