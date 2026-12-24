@@ -2994,6 +2994,16 @@ mod native {
         assert!(session.undo.is_empty() && session.redo.is_empty());
     }
 
+    /// Any read entry, not only a listener, is refused the pairs `inspect.interference` would record.
+    #[test]
+    fn a_read_entry_may_not_declare_overlaps() {
+        let f = workspace_fixture("inspect.interference", r#"{"exclude_pairs":[["A","B","meant"]]}"#);
+        let mut session = Session::default();
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        assert!(error.to_string().contains("exclude_pairs records declared overlaps and needs an edit entry"), "{error}");
+        assert!(session.declared_overlaps.is_empty());
+    }
+
     #[test]
     fn nested_plugin_failure_restores_the_callers_session_token_and_authored_bytes() {
         let f = Fixture::new("call $box unreachable");
@@ -5466,8 +5476,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     assert!(host.transaction.as_ref().unwrap().undo.is_empty());
     assert_eq!((host.session.undo.len(), host.session.redo.len()), history);
     let exclusions = json!({"exclude_pairs": [["Block", "Block", "intentional"]]});
-    let refused = host.run_command("inspect.interference", &exclusions).unwrap_err().to_string();
-    assert!(refused.contains("exclude_pairs records declared overlaps and needs an edit entry"), "{refused}");
+    assert_eq!(host.read_refusal("inspect.interference", &exclusions).unwrap(), "exclude_pairs records declared overlaps and needs an edit entry");
+    assert_eq!(host.read_refusal("inspect.interference", &json!({"exclude_pairs": []})), None);
     let queried = host.run_command("inspect.classify_points", &json!({"body":"Block", "points":[[1,1,1], [0,1,1]]})).unwrap();
     assert_eq!(queried["results"][0]["class"], "inside");
     assert_eq!(queried["results"][1]["class"], "on");
@@ -6729,6 +6739,18 @@ mod exporters {
         let inspect = exporter_manifest(json!(["drawing.inspect"]));
         let error = parse_manifest(inspect.to_string().as_bytes(), "smp").unwrap_err().to_string();
         assert!(error.contains("drawing.inspect") && error.contains("reaches past it"), "{error}");
+        let overlaps = exporter_manifest(json!(["inspect.interference"]));
+        assert!(parse_manifest(overlaps.to_string().as_bytes(), "smp").is_err());
+    }
+
+    /// An exporter may use every other read outside the sensitive groups, as before: a list of the
+    /// allowed ones shut out these.
+    #[test]
+    fn exporters_keep_the_reads_they_had() {
+        for command in ["generator.code", "plugin.preview", "sketch.glyphs", "storage.get", "tab.window.list", "view.pick"] {
+            let parsed = parse_manifest(exporter_manifest(json!([command])).to_string().as_bytes(), "smp");
+            assert!(parsed.is_ok(), "{command}: {:?}", parsed.err().map(|e| e.to_string()));
+        }
     }
 
     #[test]

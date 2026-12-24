@@ -2321,10 +2321,11 @@ full drawing inspection, without an `open` field.
 
 `inspect.interference` is available to read entries when `exclude_pairs` is absent
 or an empty list. Other values are refused: “exclude_pairs records declared
-overlaps and needs an edit entry”. Edit entries retain the existing parameters;
-exclusions with a reason record intended overlaps for later session checks.
+overlaps and needs an edit entry”. Edit entries keep every parameter. The pairs they
+exclude count for the rest of that run and are not kept after it.
 The interference cache is derived session memo state, not saved design state.
 
-Exporters use an explicit list of design-only read commands. `drawing.list` reads
-design metadata and is allowed. `drawing.inspect` is refused because resolving
-fonts can read installed font files and reveal font availability and fallback names.
+An exporter may use any read command that is in no command group, with two exceptions.
+`drawing.inspect` is refused because resolving fonts can read installed font files and
+reveal font availability and fallback names. `inspect.interference` stays closed to
+exporters, as before.

@@ -1286,6 +1286,9 @@ impl PluginHost for SolidCraftHost {
             })
             .collect()
     }
+    fn read_refusal(&self, name: &str, params: &Value) -> Option<String> {
+        catalog_command(name)?.read_refusal.and_then(|rule| rule(params)).map(String::from)
+    }
     fn run_command(&mut self, name: &str, params: &Value) -> craft_plugin::Result<Value> {
         // A deviation sweep starts its own parallel work, outside the guest's fuel/deadline.
         // It remains a read command for explicit invocations, but never starts from a listener.
@@ -1299,11 +1302,6 @@ impl PluginHost for SolidCraftHost {
                 || catalog_command(name).is_none_or(|command| command.effect != Effect::Read))
         {
             return Err(HostError::PermissionDenied { permission: format!("edit command {name} from read entry") });
-        }
-        if self.session.plugin_state.listener_design.is_some()
-            && let Some(reason) = catalog_command(name).and_then(|command| command.read_refusal).and_then(|rule| rule(params))
-        {
-            return Err(HostError::PermissionDenied { permission: reason.into() });
         }
         // A workspace hook may not reach files: only the input readers, which are confined to
         // read-only folders, and no other grouped command, whatever its declared effect.
