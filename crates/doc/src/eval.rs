@@ -915,25 +915,37 @@ impl ModelBody {
     /// points leave them out, as [`ModelBody::whole_edge`] takes those pieces for one edge.
     ///
     /// Kept for the geometry: a body that replaced this one's (a configuration clone) keeps its
-    /// own table in the old one's place, so asking again reuses it. A table worked out while a
-    /// body another kernel holds gave no answer for a curve or surface is not kept, so a later
-    /// ask reads them again (#30729 review).
+    /// own table in the old one's place, so asking again reuses it, and proper rigid placements
+    /// share their definition's table. A table worked out while a body another kernel holds gave
+    /// no answer for a curve or surface, or while the crease query was transiently interrupted, is
+    /// not kept, so a later ask reads them again (#30729 review).
     pub fn running_on(&self) -> Arc<kernel::RunningOn> {
         if let Some(points) = self.kept_running_on() {
             return points;
         }
-        let points = Arc::new(kernel::RunningOn::of(&self.body));
+        let (body, cell) = self.running_on_cell();
+        let points = Arc::new(kernel::RunningOn::of(body));
         if points.complete() {
-            let mut kept = self.running_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            *kept = Some((self.body.clone(), points.clone()));
+            let mut kept = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *kept = Some((body.clone(), points.clone()));
         }
         points
     }
 
+    /// The body and cache cell [`ModelBody::running_on`] reads from: a proper rigid placement's
+    /// definition, or this body's own.
+    fn running_on_cell(&self) -> (&Body, &std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>) {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.running_on_cell(),
+            None => (&self.body, &self.running_on),
+        }
+    }
+
     /// The kept [`ModelBody::running_on`] table, when it is this geometry's.
     fn kept_running_on(&self) -> Option<Arc<kernel::RunningOn>> {
-        let kept = self.running_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.as_ref().filter(|(body, _)| placed_mesh::same_triangles(body, &self.body)).map(|(_, points)| points.clone())
+        let (body, cell) = self.running_on_cell();
+        let kept = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_ref().filter(|(kept_body, _)| placed_mesh::same_triangles(kept_body, body)).map(|(_, points)| points.clone())
     }
 
     /// Whether [`ModelBody::running_on`] has been worked out for this geometry yet (it reads the
