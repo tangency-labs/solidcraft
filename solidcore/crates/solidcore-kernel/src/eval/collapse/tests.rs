@@ -1694,74 +1694,70 @@ fn a_rational_net_past_both_ranges_stays_refused_by_the_certified_pole_query() {
     ));
 }
 
-/// The `i`-th derivative at `t` taken from every control point's differences: what
-/// [`derivative_at`] gave before it read the knot span at `t` alone.
-fn derivative_of_the_whole_net(
-    p: usize,
-    knots: &[f64],
-    pts: &[Hom],
-    i: usize,
-    t: f64,
-) -> Result<Hom, Off> {
-    if i > p {
-        return Ok(Hom::default());
-    }
-    let (mut pts, mut knots) = (pts.to_vec(), knots.to_vec());
-    for r in 0..i {
-        let q = p - r;
-        pts = (0..pts.len() - 1)
-            .map(|m| difference(q, pts[m], pts[m + 1], knots[m + q + 1] - knots[m + 1]))
-            .collect();
-        knots = knots[1..knots.len() - 1].to_vec();
-    }
-    de_boor(p - i, &knots, pts.len(), |j| pts.get(j).copied(), t)
-}
-
-/// [`derivative_at`] reads the control points of one knot span and gives, to the last bit, the
-/// value and the bound that differencing the whole net gives (#29650): every degree to 5 and
-/// order, on knots with repeats, at the knots, between them, at the ends and just past them,
-/// and refused where that is.
+/// A derivative read from the points of its parameter's span alone is the whole spline's to the
+/// last bit, value and rounding, and is refused where that is: inside spans, on simple and
+/// repeated knots, at both ends, just past them and out of range.
 #[test]
-fn a_derivative_from_one_knot_span_is_the_whole_nets() {
-    let bits = |r: Result<Hom, Off>| {
-        r.ok()
-            .map(|q| (q.h.map(f64::to_bits), q.ex.to_bits(), q.ew.to_bits()))
+fn a_derivative_from_its_own_span_is_the_whole_splines() {
+    let mut state = 1_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1_u64 << 53) as f64
     };
     let mut compared = 0;
-    for p in 1..=5usize {
-        // the inner knots, each as often as the degree allows in turn
-        let mut knots = vec![-0.7; p + 1];
-        for s in 0..12 {
-            let at = -0.3 + 0.37 * s as f64;
-            knots.extend(vec![at; 1 + s % p]);
-        }
-        knots.extend(vec![4.9; p + 1]);
-        let n = knots.len() - p - 1;
-        let pts: Vec<Hom> = (0..n)
-            .map(|m| {
-                let a = m as f64;
-                let w = 1.0 + 0.4 * det::sin(1.3 * a);
-                Hom {
-                    ex: 1e-16 * a,
-                    ew: 1e-17 * (a + 1.0),
-                    ..Hom::exact([w * det::cos(a), w * det::sin(0.7 * a), 40.0 * w * a, w])
+    for p in 1..=5_usize {
+        for inner in 0..12_usize {
+            // clamped knots, every third inner one repeated up to the degree
+            let mut knots = vec![-0.7; p + 1];
+            let mut at = -0.7;
+            let mut asked = vec![-0.7, -0.7 - 1e-10, -0.8];
+            for i in 0..inner {
+                at += 0.05 + next();
+                let times = if i % 3 == 2 { 1 + i % p } else { 1 };
+                knots.extend(vec![at; times]);
+                asked.extend([at, at - 0.01, at + 0.01]);
+            }
+            let end = at + 0.3;
+            knots.extend(vec![end; p + 1]);
+            asked.extend([end, end + 1e-10, end + 0.1, end - 0.1]);
+            let n = knots.len() - p - 1;
+            let pts: Vec<Hom> = (0..n)
+                .map(|_| {
+                    let w = 0.5 + next();
+                    Hom::exact([w * 100.0 * next(), -w * next(), w * 1e-3 * next(), w])
+                })
+                .collect();
+            for &t in &asked {
+                for i in 0..=MAX_PARTIAL_ORDER {
+                    let near = derivative_at(p, &knots, &pts, i, t);
+                    let whole = derivative_of(p, &knots, &pts, i, t);
+                    match (near, whole) {
+                        (Ok(a), Ok(b)) => {
+                            let bits =
+                                |q: Hom| (q.h.map(f64::to_bits), q.ex.to_bits(), q.ew.to_bits());
+                            assert_eq!(
+                                bits(a),
+                                bits(b),
+                                "degree {p}, {n} points, order {i} at {t}"
+                            );
+                            compared += 1;
+                        }
+                        (Err(_), Err(_)) => {}
+                        (a, b) => panic!(
+                            "degree {p}, order {i} at {t}: {:?}, {:?}",
+                            a.is_ok(),
+                            b.is_ok()
+                        ),
+                    }
                 }
-            })
-            .collect();
-        let mut at: Vec<f64> = knots
-            .windows(2)
-            .map(|k| 0.41 * k[0] + 0.59 * k[1])
-            .collect();
-        at.extend(&knots);
-        at.extend([-0.7 - 1e-10, 4.9 + 1e-10, -0.71, 5.0, f64::NAN]);
-        for i in 0..=MAX_PARTIAL_ORDER {
-            for &t in &at {
-                let one = bits(derivative_at(p, &knots, n, |m| pts.get(m).copied(), i, t));
-                let whole = bits(derivative_of_the_whole_net(p, &knots, &pts, i, t));
-                assert_eq!(one, whole, "degree {p}, order {i}, at {t}");
-                compared += usize::from(one.is_some());
             }
         }
     }
-    assert!(compared > 1000, "{compared}");
+    assert!(compared > 5000, "{compared} compared");
+    // of a long spline only the points of one span are read
+    let knots: Vec<f64> = (0..204).map(f64::from).collect();
+    let (first, count, own, at) = support(3, &knots, 200, 100.5);
+    assert_eq!((first, count, own.len(), at), (97, 4, 8, 100.5));
 }

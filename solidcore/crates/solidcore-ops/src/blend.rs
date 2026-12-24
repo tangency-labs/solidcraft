@@ -63,7 +63,8 @@ use solidcore::blend::chain_seams::{
     sphere_seam_turns_off_corners, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
-    faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
+    faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
+    wedge_at_middle,
 };
 use solidcore::blend::contact_crossings::{may_cross_seams, split_at_contact_crossings};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
@@ -5883,8 +5884,11 @@ fn crossing_in_turns(
     // the turns in the body's order, else the other way round: the result is the same either
     // way, but where the rounds only just cross, the later turn's blend can refuse one order
     // and build the other (a round 0.01 past the size at which the bands meet)
+    // (solidcraft#37439) or build it with a speck of an edge beside the crossing: then the other
+    // order is built too, and the body with fewer edges is the answer
     let forward: Vec<usize> = (0..turns).collect();
     let backward: Vec<usize> = (0..turns).rev().collect();
+    let mut held: Option<(Body, Vec<usize>)> = None;
     for sequence in [forward, backward] {
         let turned = Turned {
             places: &places,
@@ -5902,16 +5906,46 @@ fn crossing_in_turns(
             measured: false,
             alone: false,
         };
-        if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
-            body.take_from(&out);
-            return Ok(Some(Blended {
-                dropped: vec![false; edges.len()],
-                holes: Vec::new(),
-                made,
-            }));
+        let built = match in_turns(body, turned, &sequence) {
+            // the other order is only a comparison: out of work, the one already built stands
+            Err(Error::OutOfFuel { .. }) if held.is_some() => break,
+            built => built?,
+        };
+        let Some((out, made, _)) = built else {
+            continue;
+        };
+        if let Some((first, _)) = &held {
+            if out.counts()?[1] < first.counts()?[1] {
+                held = Some((out, made));
+            }
+        } else {
+            let specks = speck_edges(&out, each)? > speck_edges(body, each)?;
+            held = Some((out, made));
+            if !specks {
+                break;
+            }
         }
     }
-    Ok(None)
+    let Some((out, made)) = held else {
+        return Ok(None);
+    };
+    body.take_from(&out);
+    Ok(Some(Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
+}
+
+/// How many specks of an edge `body` has beside blends of the sizes `each`
+/// ([`solidcore::query::edge::speck_edges`]).
+///
+/// # Errors
+/// The kernel's errors from reading the body.
+fn speck_edges(body: &Body, each: &[f64]) -> Result<usize> {
+    read_body("speck_edges", body, |_, b| {
+        solidcore::query::edge::speck_edges(b, each)
+    })
 }
 
 /// (#26813) The rounds of `asked` built in two steps where their chain passes a vertex at
@@ -8830,6 +8864,37 @@ pub fn chamfer_first_faces_ordered(
     edges: &[usize],
     facing: [f64; 3],
 ) -> Result<Vec<(usize, bool)>> {
+    chamfer_first_faces_by(body, order, edges, facing, faces_along)
+}
+
+/// [`chamfer_first_faces_ordered`] for a direction that was carried from one frame to another:
+/// leans that differ by rounding alone are a tie (the kernel's
+/// [`solidcore::blend::chamfer_side::faces_along_steady`]), so an edge whose two faces lean alike
+/// takes the same one whatever the direction's last digits.
+///
+/// # Errors
+/// As [`chamfer_first_faces_ordered`].
+pub fn chamfer_first_faces_steady_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    facing: [f64; 3],
+) -> Result<Vec<(usize, bool)>> {
+    chamfer_first_faces_by(body, order, edges, facing, faces_along_steady)
+}
+
+/// How far an edge's two faces lean along a direction, as [`faces_along`] gives it.
+type LeansOf = fn(&Kernel, &mut Brep, EdgeId, Vec3) -> solidcore::Result<[(FaceId, f64); 2]>;
+
+/// The first faces of [`chamfer_first_faces_ordered`], each edge's two leans as `leans_of` gives
+/// them.
+fn chamfer_first_faces_by(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    facing: [f64; 3],
+    leans_of: LeansOf,
+) -> Result<Vec<(usize, bool)>> {
     if edges.is_empty() || !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0)
     {
         return Err(Error::Argument);
@@ -8845,7 +8910,7 @@ pub fn chamfer_first_faces_ordered(
         }
         let mut leans = Vec::new();
         for &e in &picked {
-            leans.push(faces_along(
+            leans.push(leans_of(
                 k,
                 b,
                 e,
