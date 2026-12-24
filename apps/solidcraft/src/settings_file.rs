@@ -1,9 +1,8 @@
-//! The settings file (`app.ron`, a RON map of strings) as our own runner reads and writes it.
+//! The settings file (`app.ron`, a RON map of strings) as the window runner (`own_runner`) reads and writes it.
 //!
 //! A save goes to a temporary file beside the settings, is synced and renamed over them, so the
 //! file always holds one whole save, the last one written (#4164): two windows saving at once each
 //! truncated and wrote the same file, and a shorter save left a longer one's tail behind it.
-//! eframe's runner (safe graphics mode) writes the same file with its own copy of this.
 
 use std::collections::HashMap;
 use std::io::Write as _;
