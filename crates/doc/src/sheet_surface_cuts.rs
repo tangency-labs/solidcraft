@@ -2057,7 +2057,7 @@ pub(crate) fn cut(
     }
     let built = out.build().map_err(|e| e.to_string())?;
     kept_bends(&read.stretches, now, &built, &out.regions)?;
-    let moved = ends_moved(sk, &out);
+    let moved = bends_off(sk, &out, read.bend_gone);
     if weigh {
         weighed(sk, &out, &built, now, read.shadowed, 0.0)?;
     } else if moved > 0.0 {
@@ -2066,12 +2066,14 @@ pub(crate) fn cut(
     Ok((out, built))
 }
 
-/// How far (mm³) the bends whose ends the cut of `sk` to `out` moved may weigh off the cut itself:
-/// 0 where it moved none. Where a bend ends is read off its panels' outlines again after a cut, and
-/// each panel's band stops within a few thousandths of a millimetre of what bounds it there, so each
-/// end moved may be off by that much of the bend's section. A bend that takes more than that, or
-/// leaves it behind, was read wrong (#36777), so such a cut is weighed whatever the checking asked for.
-fn ends_moved(sk: &SurfaceSheet, out: &SurfaceSheet) -> f64 {
+/// How far (mm³) the sheet `out` that a cut of `sk` was read into may weigh off the cut itself for
+/// what its bends' ends make of the panels: 0 where no bend's end moved and none went whole (`gone`).
+/// Where a bend ends is read off its panels' outlines again after a cut, and each panel's band stops
+/// within a few thousandths of a millimetre of what bounds it there, so each end may be off by that
+/// much of the bend's section. A bend's end that takes more than that, or leaves it behind, was read
+/// wrong (a wedge lost beside a tear relief's slit, a relief's slot filled again once its bend is gone,
+/// #36777), so such a cut is weighed whatever the checking asked for.
+fn bends_off(sk: &SurfaceSheet, out: &SurfaceSheet, gone: bool) -> f64 {
     const OFF: f64 = 4e-3;
     let t = sk.sheet.thickness;
     sk.sheet
@@ -2079,7 +2081,7 @@ fn ends_moved(sk: &SurfaceSheet, out: &SurfaceSheet) -> f64 {
         .iter()
         .zip(&out.sheet.joints)
         .filter_map(|(was, now)| match (&was.kind, &now.kind) {
-            (JointKind::Bend(a), JointKind::Bend(b)) if a.ends != b.ends || a.relief != b.relief => {
+            (JointKind::Bend(a), JointKind::Bend(b)) if gone || a.ends != b.ends || a.relief != b.relief => {
                 Some(OFF * t * (b.allowance(t, sk.sheet.k_factor).abs() + 2.0 * (b.setback(t).abs() + t)))
             }
             _ => None,
@@ -2209,6 +2211,8 @@ struct Read {
     claimed: BTreeSet<usize>,
     /// The stretches of bends its cuts across joints reach.
     stretches: Vec<Stretch>,
+    /// Whether the cut took a stretch of a bend whole, with no wall of its own there.
+    bend_gone: bool,
 }
 
 /// A piece of a panel a cut parted from it, holding none of its joints: it stays where it was, in
@@ -3050,6 +3054,7 @@ fn onto_panels(
             let anchor = holder(pieces, region).ok_or("leaves no panel of the sheet any material: not supported yet")?;
             let back = dev.placements.get(anchor).copied().flatten().ok_or("a panel of the sheet has no place in the flat")?.inverse();
             out.sheet.cuts.push(Cut { panel: anchor, region: back.region(region) });
+            taken.bend_gone = true;
         }
     }
     if strict {
