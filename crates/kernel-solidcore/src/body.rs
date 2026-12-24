@@ -322,11 +322,10 @@ pub struct Body {
     /// Bounding-box diagonal of the vertices, measured when the body was made; 0 means "not
     /// measured, walk the geometry". Every kernel tolerance is a fraction of it.
     pub(crate) size: f64,
-    /// The last volume measured for this record and the tolerance it was measured at, shared by
-    /// clones because they share the record.
+    /// The volume measured for this record, shared by clones because they share the record, and
+    /// how closely: 0 in full ([`Body::measured_volume`]), else [`ROUGH`]'s bits
+    /// ([`Body::rough_volume`]), which a full one replaces.
     pub(crate) volume: Option<std::sync::Arc<std::sync::Mutex<Option<(u64, f64)>>>>,
-    /// The volume to [`ROUGH`] ([`Body::rough_volume`]), kept as `volume` is.
-    pub(crate) rough: std::sync::Arc<std::sync::OnceLock<f64>>,
     /// SMLib mass properties measured on first use and shared by clones because they share the
     /// record; reset on rigid moves because the centroid moves and a turn turns the tensor
     /// ([`MassKept`]).
@@ -1138,7 +1137,6 @@ impl Body {
             outline: std::sync::Arc::default(),
             size,
             volume: Some(std::sync::Arc::new(std::sync::Mutex::new(None))),
-            rough: std::sync::Arc::default(),
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_kept: std::sync::Arc::default(),
@@ -3372,7 +3370,6 @@ impl Body {
             // exact bounds move.
             size: self.size,
             volume: self.volume.clone(),
-            rough: self.rough.clone(),
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_kept: std::sync::Arc::default(),
@@ -3422,7 +3419,6 @@ impl Body {
             outline: std::sync::Arc::default(),
             size: self.size,
             volume: self.volume.clone(),
-            rough: self.rough.clone(),
             mass: std::sync::Arc::default(),
             // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -3714,7 +3710,9 @@ impl Body {
             if let Some(cell) = &self.volume
                 && let Ok(mut vslot) = cell.lock()
             {
-                vslot.get_or_insert((0, volume));
+                if !matches!(*vslot, Some((0, _))) {
+                    *vslot = Some((0, volume));
+                }
             }
         }
     }
@@ -3818,7 +3816,7 @@ impl Body {
     pub(crate) fn measured_volume(&self) -> Result<f64> {
         if let Some(cell) = &self.volume
             && let Ok(cached) = cell.lock()
-            && let Some((_, volume)) = *cached
+            && let Some((0, volume)) = *cached
         {
             return Ok(volume);
         }
@@ -3831,21 +3829,18 @@ impl Body {
         Ok(volume)
     }
 
-    /// The body's volume to about [`ROUGH`] of it, for a check that needs no more: a volume
-    /// measured already ([`Body::measured_volume`]), else integrated that coarsely, once per
-    /// record. `None` for a mesh, or where the kernel cannot measure it.
+    /// The body's volume to about [`ROUGH`] of it, for a check that needs no more: the one
+    /// measured already, else integrated that coarsely, once per record. `None` for a mesh, or
+    /// where the kernel cannot measure it.
     pub(crate) fn rough_volume(&self) -> Option<f64> {
-        if let Some(cell) = &self.volume
-            && let Ok(cached) = cell.lock()
-            && let Some((_, volume)) = *cached
-        {
-            return Some(volume);
-        }
-        if let Some(&volume) = self.rough.get() {
+        let cell = self.volume.as_ref()?;
+        if let Some((_, volume)) = *cell.lock().ok()? {
             return Some(volume);
         }
         let volume = self.smlib().ok()?.volume(ROUGH).ok()?;
-        Some(*self.rough.get_or_init(|| volume))
+        // (measured in full meanwhile, that one stays)
+        cell.lock().ok()?.get_or_insert((ROUGH.to_bits(), volume));
+        Some(volume)
     }
 
     /// The volume a check of this body compares: a faceted solid's exactly

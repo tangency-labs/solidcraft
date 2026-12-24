@@ -98,7 +98,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     };
     if let Some(cell) = &b.volume
         && let Ok(mut vslot) = cell.lock()
-        && vslot.is_none()
+        && !matches!(*vslot, Some((0, _)))
     {
         *vslot = Some((0, volume));
     }
