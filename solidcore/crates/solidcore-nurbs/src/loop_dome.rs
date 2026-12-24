@@ -300,7 +300,8 @@ fn fit(
     let doubled: Vec<usize> = counts.iter().map(|c| 2 * c).collect();
     let all = sample(&doubled, point)?;
     let checked: Vec<([f64; 2], f64)> = all.iter().map(|p| plan.project(*p)).collect();
-    let rim: Vec<[f64; 2]> = checked.iter().step_by(2).map(|(q, _)| *q).collect();
+    let seen: Vec<([f64; 2], f64)> = checked.iter().step_by(2).copied().collect();
+    let rim: Vec<[f64; 2]> = seen.iter().map(|(q, _)| *q).collect();
     let Ok((net, miss)) = grid.dome(&rim, contact, level) else {
         return Ok(None);
     };
@@ -308,7 +309,7 @@ fn fit(
     let (net, scale) = match below {
         None => (net, height),
         Some(below) => {
-            let Ok(base) = grid.follow(below, &rim, level) else {
+            let Ok(base) = grid.follow(below, &seen, level) else {
                 return Ok(None);
             };
             let sum = net.iter().zip(&base).map(|(h, b)| h * height + b);
@@ -811,11 +812,12 @@ impl Grid {
     }
 
     /// The control heights of the surface that follows the heights `f` inside the loop `rim` and,
-    /// with `level`'s weights, along it and past it.
+    /// with `level`'s weights, past it. Along it, it is held to the loop's own heights, given with
+    /// its places: `f` may use up the tolerance there itself.
     fn follow(
         &self,
         f: &dyn Fn([f64; 2]) -> Option<f64>,
-        rim: &[[f64; 2]],
+        rim: &[([f64; 2], f64)],
         level: &Level,
     ) -> SplineResult<Vec<f64>> {
         let step = (self.u.step() * self.v.step()).sqrt();
@@ -824,12 +826,13 @@ impl Grid {
             let h = f(q).filter(|h| h.is_finite());
             h.ok_or_else(|| SplineError::Invalid("no height below a dome".into()))
         };
+        let loop_only: Vec<[f64; 2]> = rim.iter().map(|(q, _)| *q).collect();
         let mut net = self.equations(JUMPS[1])?;
         let (us, vs) = (self.u.lattice()?, self.v.lattice()?);
         for (v, bv) in &vs {
             for (u, bu) in &us {
                 let q = [*u, *v];
-                if inside_loop(q, rim) {
+                if inside_loop(q, &loop_only) {
                     net.add(&Row::new(bu, bv, &[[0, 0]]), height(q)?, share);
                 } else {
                     let bend = level.bend * crate::powi(step, 4);
@@ -837,14 +840,10 @@ impl Grid {
                 }
             }
         }
-        for (q, next) in rim.iter().zip(rim.iter().cycle().skip(1)) {
+        for ((q, z), (next, _)) in rim.iter().zip(rim.iter().cycle().skip(1)) {
             let length = (next[0] - q[0]).det_hypot(next[1] - q[1]);
             let [u, v] = self.at(*q, 0)?;
-            net.add(
-                &Row::new(&u, &v, &[[0, 0]]),
-                height(*q)?,
-                level.hold * step * length,
-            );
+            net.add(&Row::new(&u, &v, &[[0, 0]]), *z, level.hold * step * length);
         }
         net.solve()
     }

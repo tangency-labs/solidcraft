@@ -733,13 +733,10 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
             let mut dome = sheet.and_then(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact).ok());
             // A patch's crown is the dome over its loop's outline, added to the plain fill (#37458).
-            // Where the fill uses up the tolerance, one held to half of it leaves the dome the
-            // rest. A loop no dome is found for takes the fill's own bump.
-            for within in [tol, 0.5 * tol] {
-                if sheet.is_none() && dome.is_none() && crown != 0.0 {
-                    let plain = solidcraft_geom::fill::fill_loop(chain.len(), &mut point, within, 0.0).ok();
-                    dome = plain.and_then(|fill| dome_on_fill(&fill, chain.len(), &mut point, tol, crown, 1).ok());
-                }
+            // A loop no dome is found for takes the fill's own bump.
+            if sheet.is_none() && crown != 0.0 {
+                let plain = solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, 0.0).ok();
+                dome = plain.and_then(|fill| dome_on_fill(&fill, chain.len(), &mut point, tol, crown, 1).ok());
             }
             if let Some(dome) = dome {
                 let projection = Projection { origin: dome.origin, axes: dome.axes };

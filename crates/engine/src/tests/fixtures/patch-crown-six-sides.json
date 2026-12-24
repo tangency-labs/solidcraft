@@ -1,0 +1,11 @@
+[
+{"command": "sketch.create", "params": {"plane": {"origin": [0, 30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "H"}},
+{"command": "sketch.arc.three_point", "params": {"start": [-30, 51.961524227], "end": [30, 51.961524227], "through": [0, 60]}},
+{"command": "sketch.finish", "params": {}},
+{"command": "surface.extrude", "params": {"sketch": "H", "curves": ["a1"], "distance": 60, "body_name": "Floor"}},
+{"command": "sketch.create", "params": {"plane": "XY", "name": "Hole"}},
+{"command": "sketch.line", "params": {"points": [[-6.653982622, 4.973687309], [-6.808753074, -4.759614664], [-1.207612608, -8.219167961], [6.437741444, -5.250574757], [7.795618861, 2.870779817], [-0.410647015, 8.297253715]], "closed": true}},
+{"command": "sketch.finish", "params": {}},
+{"command": "surface.trim", "params": {"body": "Floor", "curves": {"sketch": "Hole"}, "keep": [[-28, -28, 53.065996646]]}},
+{"command": "surface.patch", "params": {"edges": [[-6.731367848, 0.107036322, 59.621210042], [-4.008182841, -6.489391313, 59.865970888], [2.615064418, -6.734871359, 59.942984895], [7.116680153, -1.18989747, 59.576445544], [3.692485923, 5.584016766, 59.88627178], [-3.532314819, 6.635470512, 59.895932683]], "body": "Floor", "continuity": "g2", "body_name": "Cover", "crown": 0.05}}
+]

@@ -112,3 +112,48 @@ fn a_crowned_patch_over_five_curved_edges_thickens_on_both_sides() {
     let slack = 2.0 * t * t * t / 3.0 * 4.0 * std::f64::consts::PI;
     assert!((both - 2.0 * area * t).abs() < slack, "{both} against {}", 2.0 * area * t);
 }
+
+/// A curvature-continuous patch with crown 0.05 on a six-sided opening in a cylinder of radius
+/// 60 (`patch-crown-six-sides.json`): six pieces about a centre. The crown climbed along the
+/// curves where they meet but was only level across them, which made a crease of some degrees
+/// there, and Thicken refused the face (#37458).
+///
+/// The walls on its two sides add up to `2 A t` within `2 t^3 / 3` times the integrated Gaussian
+/// curvature, under `4 pi` as above.
+#[test]
+fn a_crowned_patch_on_six_sides_thickens_on_both_sides() {
+    let mut s = Session::default();
+    let steps: Vec<Value> = serde_json::from_str(include_str!("fixtures/patch-crown-six-sides.json")).unwrap();
+    for step in steps {
+        run(&mut s, step["command"].as_str().unwrap(), step["params"].clone());
+    }
+    let area = area(&s, "Cover");
+    let t = 0.4;
+    let mut both = 0.0;
+    for wall in [t, -t] {
+        run(&mut s, "surface.thicken", json!({"bodies": ["Cover"], "thickness": wall, "operation": "new", "body_name": "Wall"}));
+        both += solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall").unwrap().body).unwrap().volume;
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let slack = 2.0 * t * t * t / 3.0 * 4.0 * std::f64::consts::PI;
+    assert!((both - 2.0 * area * t).abs() < slack, "{both} against {}", 2.0 * area * t);
+}
+
+/// The same design saved by 0.70.0, whose crown was the old bump, with the 0.4 mm wall on it
+/// (73.181804 mm^3): it opens as saved and says that it came out differently. Undo shows this
+/// build's wall, on the patch it makes now.
+#[test]
+fn a_wall_on_a_crowned_six_sided_patch_saved_by_0_70_0_opens_as_saved() {
+    let wall = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall").unwrap().body).unwrap().volume;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-crown-six-sides-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((wall(&s) - 73.181804).abs() < 1e-5, "0.70.0's own wall: {}", wall(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((wall(&s) - 73.181804).abs() < 1e-5, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    // The wall is its patch's area times 0.4 but for the patch's bend, under 2 % here.
+    let flat = 0.4 * area(&s, "Cover");
+    assert!((wall(&s) - flat).abs() < 0.02 * flat, "rebuilt: {} on {flat}", wall(&s));
+}
