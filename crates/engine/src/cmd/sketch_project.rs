@@ -1345,6 +1345,7 @@ fn add_link_unless_present(
         Some((author, frame)) => solidcraft_doc::project::capture_link_sketch_placements(&doc, author, &frame, &r.source)?,
         None => Vec::new(),
     };
+    let read_planes = edge_name.as_ref().and_then(|_| solidcraft_doc::project::unturned_planes(&doc, Some(id)));
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
     // the face is read in another order (#18711).
@@ -1357,6 +1358,7 @@ fn add_link_unless_present(
         l.edge_name = edge_name;
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
+        l.read_planes = read_planes;
     }
     Ok(Added::Link(link))
 }
@@ -1969,6 +1971,22 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if links.is_empty() {
             return Err(bad(cmd, "give `link` or `entities`"));
+        }
+        for l in &links {
+            let link_curves = sk.link_curves(l);
+            if let Some(why) = link_curves.iter().filter_map(|&ci| sk.curves.get(ci)).find_map(|c| sk.group_refusal(&c.id)) {
+                return Err(bad(cmd, why));
+            }
+            if let Some(open) = sk.open_group_now()
+                && let Some((_, inside)) = sk.open_contents()
+                && let Some(cid) =
+                    link_curves.iter().find(|&&ci| !inside.get(ci).copied().unwrap_or(false)).and_then(|&ci| sk.curves.get(ci)).map(|c| c.id.clone())
+            {
+                return Err(bad(
+                    cmd,
+                    format!("`{cid}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                ));
+            }
         }
         refresh(s, doc, id, sk);
         for l in &links {

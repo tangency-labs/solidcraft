@@ -706,6 +706,16 @@ not planned either. Tests:
 `a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`
 and its neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
 
+An end that is not planned, whose rail passes the far end of its side edge and rolls over a
+smooth edge there, wholly before the end face, ends on the edge between the face reached and
+the end face; the rollover after the trace finds that point. A straight side edge gives the
+rail a stand-in end on its line until then; a curved one gives none, so the rail's traced end
+stands in and the end rib waits for the rollover (`EndEdges::AwaitsRollover`). Where the
+rollover does not solve that end, the stand-in is dropped and the round is refused. Not built:
+a smooth edge that ends on the round's own edge, at the end's vertex, where the rail's face has
+no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
+`seam_beside_a_slanted_end`.
+
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
 *Figure 6. Corner events. Mitre: the rounds run on and are cut on their crossing, a crease on the
@@ -959,6 +969,16 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   ending at a corner whose every edge is picked never leaves (in turns that corner would be the
   mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
+- **A concave and a convex chamfer meeting across an earlier chamfer's flat.** The corner of one
+  concave and two convex edges, one of the convex ones chamfered before (a step's foot and the
+  floor's outer edge after the step's upright edge): the two picks end at the two vertices of the
+  floor's edge along that flat, each an End on its plane. The concave chamfer's fill stops there,
+  where the mitre of the three has it run on under the flat to the other chamfer. What is missing
+  is the tetrahedron between the floor and the three flats, a 3x3 solve per corner. It is planned
+  before the chamfers and joined on after them, only where the three flats meet strictly between
+  the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
+  #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
+  Mitre only.
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
@@ -1128,6 +1148,9 @@ not hold, or does not build, is refused as the run was before. Tests: `tangent_r
 `a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
+The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
+straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
+`tangent_rollover.rs` `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`.
 
 A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
 fillets, per the owner (2026-12-10, #2541, #30466). It is a per-fillet choice, the blend's

@@ -294,9 +294,10 @@ crate::dialog_descriptor::dialog_descriptors! {
             reverse: bool = false => *reverse,
         } => json!({"height": height, "shape": if *spherical { "spherical" } else { "elliptical" }, "reverse": reverse});
         Draft("solid.draft", "DRAFT", [("Faces", FACES, true), ("Neutral plane", PLANES | PLANAR_FACES, false)],
-            FeatureKind::Draft { angle, .. }) {
+            FeatureKind::Draft { angle, tangent, .. }) {
             angle: String = "5 deg".into() => shown_expr(angle, ValueKind::Angle),
-        } => json!({"angle": angle});
+            tangent: bool = false => *tangent,
+        } => if *tangent { json!({"angle": angle, "tangent": true}) } else { json!({"angle": angle}) };
         // A point picked as well puts the plane through it instead of at the distance.
         OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), ("Through point", selection::VERTICES | selection::POINTS | selection::SNAP_POINTS, false)],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { distance, .. } }) {
@@ -2772,7 +2773,7 @@ impl Dialog {
             Kind::Shell { thickness } => ("Thickness", ValueKind::Length, thickness),
             Kind::Dome { height, .. } => ("Height", ValueKind::Length, height),
             Kind::VertexChamfer { distance, .. } => ("Distance", ValueKind::Length, distance),
-            Kind::Draft { angle } => ("Angle", ValueKind::Angle, angle),
+            Kind::Draft { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Kind::PartingDraft { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Kind::Dogbone(c) => ("Diameter", ValueKind::Length, &mut c.diameter),
             Kind::Hole { diameter, opts, .. } => {
@@ -8298,7 +8299,7 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         .dialog
         .as_ref()
         .and_then(|d| d.picked_from_sketch)
-        .filter(|id| app.session.doc.feature(*id).is_some() && !app.session.visibility.hidden_sketches.contains(id));
+        .filter(|id| app.session.doc.feature(*id).is_some() && !app.session.sketch_hidden(*id, None));
     app.session.feature_edit_sketch = edited.or(started_from).or(picked_from);
 }
 

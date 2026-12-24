@@ -21,7 +21,8 @@ use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
 use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::{
-    narrowest_wedge_station, widest_wedge_bound, widest_wedge_station,
+    narrowest_wedge_station, widest_wedge_at_points, widest_wedge_bound, widest_wedge_station,
+    MAX_WEDGE_PIECES,
 };
 use crate::blend::fillet_executive::p2::FilletParametersAccess;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletErrorType};
@@ -31,11 +32,12 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::math::det;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+use crate::query::tangent_edge::{tangent_all_along, Tangency};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+use crate::topology::edgeuse::p3::{self as eu3, evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, EdgeId, EdgeuseId};
 use crate::{EntityRef, Kernel, Result, SolidError};
 
@@ -651,6 +653,119 @@ fn unanchored_chain_offsets_vary(
         }
     }
     Ok(r_min.is_finite() && r_max.is_finite() && r_max - r_min > tol)
+}
+
+/// Whether the walls of the closed rim made of `edges` at `on_chain` meet in creases: every
+/// edge that leaves one of the rim's vertices between two faces is proved to part them by more
+/// than the kernel's parallel angle somewhere along it ([`tangent_all_along`], the whole edge,
+/// not the vertex: a ruled loft's walls touch at the rim and part above it), and there is such
+/// an edge. A rim with one smooth join of two faces is not creased, nor is one the proof leaves
+/// undecided or cannot read. A seam of one face joins nothing and is passed over.
+///
+/// # Errors
+///
+/// Those of the topology reads and of building a pcurve; a cancellation.
+fn walls_meet_in_creases(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+) -> Result<bool> {
+    let rim: Vec<EdgeId> = on_chain
+        .iter()
+        .filter_map(|&i| edges.get(i).copied())
+        .collect();
+    let parallel = k.tolerances.ang_tol_deg * (crate::math::PI / 180.0);
+    let mut creased = false;
+    for &id in &rim {
+        let (start, end) = edge::start_end_vertices(b, id)?;
+        for v in [start, end].into_iter().flatten() {
+            for side in crate::topology::vertex::edges(b, v, None)? {
+                if rim.contains(&side) || edge::faces(b, side, None)?.len() < 2 {
+                    continue;
+                }
+                for eu in edge::edgeuses(b, side, None, None)? {
+                    if eu1::face(b, eu)?.is_some() && eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                        eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+                    }
+                }
+                match tangent_all_along(k, b, side, parallel) {
+                    Ok(Some(Tangency::NotTangent)) => creased = true,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(_) | Err(_) => return Ok(false),
+                }
+            }
+        }
+    }
+    Ok(creased)
+}
+
+/// A rim on one offset is noted where its setback falls under this part of the size asked.
+const NARROW_RIM: f64 = 0.9;
+
+/// How closely [`note_narrow_rim`] bounds a rim's least width, as a part of it.
+const NARROW_RIM_GAP: f64 = 1e-3;
+
+/// Note, for [`super::take_narrow_rim_chamfer`], how narrow the chamfer of `size` on the closed
+/// rim of `edges` at `on_chain` comes out with the one pair of offsets measured at `wedge`, the
+/// rim's narrowest. A setback of fixed offsets falls as the wedge opens, so the setbacks at an
+/// upper bound of each edge's wedge all along it ([`widest_wedge_bound`]) are the least any
+/// station has, on faces straight across the edge. The bound is asked to about
+/// [`NARROW_RIM_GAP`] of the width: one offset's width goes as `cot(w / 2)`, which a change `x`
+/// of `cos w` moves by `x / sin(w)^2` of itself.
+///
+/// Where no such bound is found (a trim curve that is no B-spline, a face with no net, the
+/// enclosure's pieces run out), the widest wedge is read at points along the edge instead
+/// ([`widest_wedge_at_points`]): the note is a warning, not a proof, and a narrow chamfer must
+/// not go without it for want of one. The width is then the least at those points.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn note_narrow_rim(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+    size: ChamferSize,
+    wedge: f64,
+) -> Result<()> {
+    // sizes the wedge does not take are refused by the preparation itself, further on
+    let Ok(measured) = ChamferDefinition::new(size, wedge) else {
+        return Ok(());
+    };
+    let Ok(offsets) = measured.offsets() else {
+        return Ok(());
+    };
+    let sine = det::sin(wedge);
+    let gap = NARROW_RIM_GAP * sine * sine;
+    for &other in on_chain {
+        let id = edges
+            .get(other)
+            .copied()
+            .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+        let open = match widest_wedge_bound(k, b, id, gap) {
+            Ok(bound) if bound.pieces <= MAX_WEDGE_PIECES && bound.wedge < crate::math::PI => {
+                bound.wedge
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => match widest_wedge_at_points(k, b, id) {
+                Ok(read) => read,
+                Err(e) if e.is_cancelled() => return Err(e),
+                // no point of the edge has a wedge to read, its middle, measured before this,
+                // included: nothing to say of it
+                Err(_) => continue,
+            },
+        };
+        // where the faces open flat the offsets leave no setback
+        let least = ChamferDefinition::of_offsets(offsets, open).map_or([0.0; 2], |c| c.setbacks());
+        for (width, asked) in least.into_iter().zip(measured.setbacks()) {
+            if width < NARROW_RIM * asked {
+                super::note_narrow_rim_chamfer(width, asked);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The wedge a chamfer of setbacks `setbacks` is measured at, on a chain measured at `narrowest`
@@ -1883,11 +1998,23 @@ impl FilletSession<'_> {
                     0.5 * target.tolerance(),
                 )?
             {
-                varying_chain = true;
-                wedge = wedges
-                    .get(index)
-                    .copied()
-                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                // Where the walls meet in creases it is counted as the chains below are, so a
+                // blend that fails with it held is tried once more on one offset, the narrowest
+                // wedge's, as before #30528: at the foot of a loft from a circle to a polygon
+                // the held bands do not close up there, whatever the size, and the one
+                // offset's do (#38005). A smooth rim stays held: one offset would build it
+                // narrower than asked, where it is refused with the size that fits.
+                let creased = walls_meet_in_creases(k, target, edges, &on_chain)?;
+                if creased {
+                    super::note_open_chain_stationwise();
+                }
+                if !(creased && super::open_chains_one_offset()) {
+                    varying_chain = true;
+                    wedge = wedges
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                }
             }
             // An open chain or a single edge (or a chain anchored by a planar edge) keeps one
             // offset for all of it, measured at one wedge: where the wedge varies along its
@@ -1927,9 +2054,10 @@ impl FilletSession<'_> {
                 // and a groove removed 0.2502 held so, where its setbacks held from the real
                 // edge remove about 0.32 to 0.36 (the case's derivation) and main's one offset
                 // 0.4438. A single open edge is held, and so is a closed chain, as one whose
-                // edges' measured wedges differ is above. So is one edge in pieces, split only
-                // where a surface beside it is (a cylinder's seam ends on it, #36895): each
-                // piece's run-on lies on the next one's own surfaces, and holds its setback there.
+                // edges' measured wedges differ is above. So is one edge in pieces, split where
+                // its curve is (a slanted rim at its highest point, #37799) or where a surface
+                // beside it is (a cylinder's seam ends on it, #36895): each piece's run-on lies
+                // on the next one's own surfaces, and holds its setback there.
                 if on_chain.len() > 1 && !closed {
                     let mut whole = Vec::new();
                     if let Some(&id) = on_chain.first().and_then(|&i| edges.get(i)) {
@@ -1997,6 +2125,19 @@ impl FilletSession<'_> {
                         .copied()
                         .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
                 }
+            }
+            // A closed rim the retry keeps on one offset, whichever of the two ways above would
+            // have held it (its edges' wedges differ, or agree and vary along each, as on a loft
+            // to a regular polygon over the circle's centre): how narrow that comes out, once
+            // for the rim.
+            if closed
+                && !conic
+                && equal_chamfer
+                && !varying_chain
+                && super::open_chains_one_offset()
+                && on_chain.first() == Some(&index)
+            {
+                note_narrow_rim(k, target, edges, &on_chain, size, wedge)?;
             }
             let stationwise = varying_chain && equal_chamfer && !planes(&index);
             measured.push((wedge, stationwise));
