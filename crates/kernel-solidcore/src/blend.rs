@@ -1733,14 +1733,18 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
 }
 
 /// A step of [`chamfer_sides_carrying_face`]'s turns: the chamfers of `edges`, `d1` along the face
-/// of each that leans along its `firsts`, a single one carried on past its flat face where SMLib
-/// refuses it ([`concave_overflow_round`]).
+/// of each that leans along its `firsts`. Where SMLib refuses them, a single one is carried on
+/// past its flat face ([`concave_overflow_round`]), several are filled past the walls' rims
+/// ([`filled_past_rim`]).
 fn chamfer_sides_each_carrying(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, firsts: &[Vec3]) -> Result<Body> {
     let chamfered = |on: &Body| crate::blend_smlib::chamfer_sides_each_along(on, edges, d1, side, firsts);
     match (chamfered(body), edges) {
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
             or_refused(e, || concave_overflow_round(body, *pick, chamfer_reach(d1, side), chamfered))
         }
+        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), _) => or_refused(e, || {
+            attempts::run_opt("app.chamfer_sides.filled_past_rim", || filled_past_rim(body, edges, chamfer_reach(d1, side), chamfered))
+        }),
         (plain, _) => plain,
     }
 }
@@ -3102,6 +3106,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A pocket's floor chamfered past its rim, picked with an edge beside a strip of floor: the
+    /// floor's edges are built together and clipped at the top, then the strip's edge alone.
+    ///
+    /// A 100 x 30 x 10 plate with a racetrack pocket 0.5 deep (straights 20 long, ends r 6) and,
+    /// apart from it, a pocket 2 deep with a slot through its floor that leaves strips 1 wide.
+    /// By hand, 2 along the floor and 1 up the wall: on the racetrack the section below the top,
+    /// s / 2 + z <= 1 and z <= h = 0.5, is 2 (h - h^2 / 2) = 0.75, over 2 x 20 of straights and
+    /// turned about the ends' axes, by Pappus 2 pi (6 x 0.75 - 2^2 (1 - (1 - h)^3) / 6); over the
+    /// strip the triangle 1 less what runs past it, 0.25, along 20: 15.
+    #[test]
+    fn a_two_distance_chamfer_past_a_pockets_rim_builds_with_an_edge_beside_a_strip() {
+        let (h, r) = (0.5, 6.0);
+        let cut = |b: &Body, tool: &Body| crate::boolean(b, tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 30.0, 10.0)).unwrap();
+        let track = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(20.0, 9.0), b: Vec2::new(40.0, 9.0) },
+                Seg2::Arc { center: Vec2::new(40.0, 15.0), radius: r, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+                Seg2::Line { a: Vec2::new(40.0, 21.0), b: Vec2::new(20.0, 21.0) },
+                Seg2::Arc { center: Vec2::new(20.0, 15.0), radius: r, start: std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+            ],
+        };
+        let floor = 10.0 - h;
+        let racetrack = crate::build::extrude(&Plane::XY, &[Region2 { outer: track, holes: vec![] }], floor, 11.0).unwrap().pop().unwrap();
+        let pocket = crate::box_solid(Vec3::new(60.0, 10.0, 8.0), Vec3::new(80.0, 20.0, 11.0)).unwrap();
+        let slot = crate::box_solid(Vec3::new(60.0, 11.0, -1.0), Vec3::new(80.0, 19.0, 9.0)).unwrap();
+        let body = cut(&cut(&cut(&plate, &racetrack), &pocket), &slot);
+        let picks = [
+            Vec3::new(30.0, 9.0, floor),
+            Vec3::new(46.0, 15.0, floor),
+            Vec3::new(30.0, 21.0, floor),
+            Vec3::new(14.0, 15.0, floor),
+            Vec3::new(70.0, 10.0, 8.0),
+        ];
+        let out = chamfer_sides_carrying_face(&body, &picks, 2.0, ChamferSide::Distance(1.0), false).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let section = 2.0 * (h - h * h / 2.0);
+        let turn = 2.0 * std::f64::consts::PI * (r * section - 4.0 * (1.0 - (1.0 - h).det_powi(3)) / 6.0);
+        let want = 2.0 * 20.0 * section + turn + 15.0;
+        let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
+        assert!((added - want).abs() < 1e-9 * want, "added {added}, want {want}");
     }
 
     /// A round likewise: rounded 5.29 its contact on the plate's front face stays short of x 32.5
