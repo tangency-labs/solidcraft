@@ -8517,7 +8517,8 @@ fn a_ball_dipped_twice_the_tolerance_into_a_swept_block_face_joins_it() {
 
 /// A 40 × 30 × 10 box and an r 5 cylinder lying along its top face, 50 long so that it runs
 /// past both ends, sunk d into it just past the zone tolerance (1e-5 per edge, so t = 2e-5 for
-/// two edges), its seam at five angles from its lowest line (solidcraft#21194's sweep). The
+/// two edges; d past 1e-5 is a depth of its own, `booleans.md` §5), its seam at five angles from
+/// its lowest line (solidcraft#21194's sweep). The
 /// cylinder meets the top face in two lines h = √(2 r d − d²) either side of y = 15 (0.0297
 /// apart at d = 2.2e-5), leaving it at asin(h / r) = 0.17°. Between them the plane and the
 /// cylinder's lowest strip part to d at the middle and close again, and the sector search,
@@ -8532,14 +8533,21 @@ fn a_ball_dipped_twice_the_tolerance_into_a_swept_block_face_joins_it() {
 /// between the lines, 2 r asin(h / r) wide; the union adds the cylinder less that groove.
 /// The faces cross at the small angle θ = asin(h / r), so each line is fixed along them only
 /// to the edge tolerance over sin θ (`booleans.md`, near-coincident strips): the areas are
-/// checked within 40 · 2 · 1e-5 / sin θ = 0.28 of the closed form, a quarter of the strip
-/// (1.15 to 1.19) a refused cut would leave.
+/// checked within 40 · 2 · 1e-5 / sin θ = 0.28 (0.38 at d = 1.1e-5) of the closed form, where a
+/// lost groove leaves the whole strip, 80 h = 1.15 to 1.19 (0.84 at d = 1.1e-5).
+///
+/// The counts, by hand: the lines split the top face in two and take the middle out of the
+/// box's two end edges there, with an arc across each gap. So the box's 6 faces, 12 edges and 8
+/// vertices become 7, 12 + 2 · 2 + 2 = 18 and 12, and the difference adds the floor. The union
+/// adds the wall and the two caps, two rims and the seam, and the seam's two ends. A seam on the
+/// lowest line splits the floor and both arcs of the difference; in the union it leaves the
+/// box's inside in two pieces and splits both arcs.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it() {
     all_fixes();
     let r: f64 = 5.0;
-    for d in [2.05e-5, 2.1e-5, 2.2e-5] {
+    for d in [1.1e-5, 1.5e-5, 1.9e-5, 1.99e-5, 2.05e-5, 2.1e-5, 2.2e-5] {
         let h = (2.0 * r * d - d * d).sqrt();
         let groove = (r * r * 2.0 * det::asin((d / (2.0 * r)).sqrt()) - (r - d) * h) * 40.0;
         let top = 40.0 * (30.0 - 2.0 * h);
@@ -8576,6 +8584,18 @@ fn a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it() {
                     volume(&got)
                 );
                 let (record, order) = got.to_record().unwrap();
+                let counts = (
+                    record.faces.len(),
+                    record.edges.len(),
+                    record.vertices.len(),
+                );
+                let want = match (op, seam == 0.0) {
+                    (BooleanOp::Union, false) => (7 + 3, 18 + 3, 12 + 2),
+                    (BooleanOp::Union, true) => (7 + 3, 18 + 3 + 3, 12 + 2 + 2),
+                    (_, false) => (7 + 1, 18, 12),
+                    (_, true) => (7 + 2, 18 + 3, 12 + 2),
+                };
+                assert_eq!(counts, want, "{case}: faces, edges, vertices");
                 let area_on = |on: &dyn Fn(&Surface) -> bool| -> f64 {
                     (0..record.faces.len())
                         .filter(|&f| on(&record.faces[f].surface))
