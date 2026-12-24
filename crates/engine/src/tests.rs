@@ -1575,6 +1575,59 @@ fn a_cut_that_splits_a_body_says_so_in_its_result() {
     }
 }
 
+/// #38045: a 50 × 50 × 10 block with a 16 × 12 pocket 4 deep whose floor is a freeform face, one
+/// corner of it 0.4 mm up, shelled 1 mm with its top open. A tray and a loose cup round the
+/// pocket come out, and with "Certify geometry" off, as in the app, the cup keeps that its
+/// floor's offset was sampled, not proved: it measures, and a cut takes it.
+///
+/// The tray is a 50 × 50 × 1 plate with 9 mm of wall 1 mm thick: 2500 + (2500 - 48²) 9 = 4264.
+///
+/// The cup is what lies above the floor's offset within 18 × 14, less the pocket. The floor is
+/// f = 6 + c x y, x and y from the pocket's corner opposite the raised one and c = 0.4 / (16 · 12),
+/// so the pocket holds 192 · 4 - 192 · 0.1 = 748.8. With g the floor's slope at a point, |H| = c
+/// its second derivative and W = √(1 + g²), the offset point is g / W to the side and 1 / W down,
+/// and as f is bilinear it lies exactly W + g·H·g / (2 W²) under f there. With G the slope of f
+/// over the offset point, |g - G| <= c |g|, that depth is 1 + G² / 2 to within
+/// 1.01 c G² + c G² / 2 + G⁴ / 8. G² is at most c² (17² + 13²) = 0.00199, so to within 6.8e-6, over
+/// 252 mm² less than 0.002 mm³. f's mean over 18 × 14 is its middle's, 6.1, and G²'s is
+/// c² (8² + 9² / 3 + 6² + 7² / 3), so the cup is 252 (10 - 6.1 + 1) - 748.8 + 126 of that,
+/// 486.0784. By symmetry it is the same for each corner.
+///
+/// A 1 × 1 hole down the middle takes 1 + G² / 2 of the floor: 1.0002, well within the same bound.
+#[test]
+fn a_cup_shelled_loose_round_an_edited_pocket_floor_measures_and_takes_a_cut() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let c: f64 = 0.4 / 192.0;
+        let cup = 252.0 * 4.9 - 748.8 + 126.0 * c * c * (64.0 + 27.0 + 36.0 + 49.0 / 3.0);
+        let hole = 1.0 + 0.5 * c * c * (64.0 + 36.0 + 1.0 / 6.0);
+        for corner in [[0, 0], [0, 1], [1, 0], [1, 1]] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-25, -25, 0], "length": 50, "width": 50, "height": 10, "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [-8, -6, 6], "length": 16, "width": 12, "height": 4, "operation": "cut", "targets": ["P"]}));
+            let moves = json!([{"at": corner, "by": [0, 0, 0.4]}]);
+            run(&mut s, "surface.edit_face", json!({"face": [0, 0, 6], "body": "P", "moves": moves, "freeform": true}));
+            let r = run(&mut s, "solid.shell", json!({"body": "P", "faces": [[24, 24, 10]], "thickness": 1}));
+            assert_eq!(r["note"], json!("`P` was split into 2 bodies: `P` (4,264 mm³) and `P (1)` (486 mm³)."), "{corner:?}: {r}");
+            let volumes = |s: &mut Session| {
+                let m = run(s, "inspect.measure", json!({}));
+                assert_eq!(m["body_count"], json!(2), "{corner:?}: {m}");
+                [0usize, 1].map(|i| m["bodies"][i]["volume_mm3"].as_f64().unwrap_or_else(|| panic!("{corner:?}: {m}")))
+            };
+            let [tray, loose] = volumes(&mut s);
+            assert!((tray - 4264.0).abs() < 1e-6, "{corner:?}: the tray is {tray}");
+            assert!((loose - cup).abs() < 2e-3, "{corner:?}: the cup is {loose}, not {cup}");
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-0.5, -0.5, 0], "length": 1, "width": 1, "height": 20, "operation": "cut", "targets": ["P (1)"]}),
+            );
+            let [tray, loose] = volumes(&mut s);
+            assert!((tray - 4264.0).abs() < 1e-6, "{corner:?}: the tray is {tray} after the cut");
+            assert!((loose - (cup - hole)).abs() < 2e-3, "{corner:?}: the cut cup is {loose}, not {}", cup - hole);
+        }
+    });
+}
+
 /// #29302, the issue's plate: a 20 × 20 × 2 plate with a 2 × 2 × 6 post joined at z 1, cut through
 /// the post by a slab at z 2.5 to 3. The plate's piece (800 + 2 × 2 × 0.5 = 802 mm³) keeps the
 /// name, not the post's top (2 × 2 × 4 = 16 mm³), and the reply and the timeline say so in that
@@ -2380,6 +2433,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod turned_ball_parts_saved;
 
+mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod barrel_join;
 mod bent_rod_saved;
@@ -2390,7 +2444,9 @@ mod bore_rim_box_side;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
+mod chamfer_foot_v_top_saved;
 mod chamfer_open_rim_saved;
+mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
@@ -2410,11 +2466,13 @@ mod fillet_cone_run_out_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
+mod fillet_reduce_failed;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
 mod g2_setback_corner_saved;
 mod gltf_import;
+mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
@@ -2426,12 +2484,14 @@ mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
 mod join_copies_saved;
+mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;
+mod leaning_common_saved;
 mod leaning_loft_shell_saved;
-mod leftover_wedge_at_hole_exit_saved;
+mod leg_foot_cut_saved;
 mod loft_ring;
 mod loft_spacing;
 mod match_surface_gap_saved;
@@ -2441,6 +2501,7 @@ mod mirror_planes;
 mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
+mod notch_rounds_ball_saved;
 mod nudge_slivers;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
@@ -2448,12 +2509,14 @@ mod offset_blunt_rounds_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
 mod offset_flanged_plate;
+mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
+mod patch_round_holes;
 mod path_scope;
 mod patterned_cut_saved;
 mod pin_tilted_past_side_join_refused_saved;
@@ -2466,13 +2529,17 @@ mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
+mod round_beside_seam_saved;
 mod round_both_pieces_saved;
+mod round_end_at_square_crease_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_lost_pocket_saved;
+mod short_pin_under_a_blend;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
@@ -2480,17 +2547,22 @@ mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
+mod stitch_mirrored_nose_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod sweep_into_itself;
+mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
 mod thickened_loft_steps_saved;
+mod thickened_slot_cover_saved;
 mod thin_lens_saved;
+mod thin_lofts_join_refused_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
+mod varying_round_curved_side_saved;
 mod window_round_saved;
 mod xz_plane;
 
@@ -4725,6 +4797,8 @@ fn hole_direction_rejects_malformed_vectors_without_changing_the_design() {
         assert!((volume(&mut s) - 12_000.0).abs() < 1e-6);
     }
 }
+
+mod leftover_wedge_at_hole_exit_saved;
 
 /// The default normal and the accepted numeric vector forms still make the same blind hole.
 #[test]
@@ -11965,6 +12039,165 @@ fn a_hole_in_a_placed_component_redefined_with_its_stored_to_point_keeps_the_pla
     assert!(rel(v0 - volume(&mut s), PI * 9.0 * 15.0) < 1e-6, "{}", v0 - volume(&mut s));
     let f = s.doc.feature(id.as_u64().unwrap()).unwrap();
     assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { to_ref: Some(_), .. }), "{:?}", f.kind);
+}
+
+/// #34482: in an inch design, hole/cylinder/cone reference-edge distances, reference-circle
+/// offsets, and hole `position` (`at`) expressions written as non-literal formulas (`3/8`, `1/2`,
+/// `1 - w`) must be evaluated in inches during both command execution and feature rebuild, not
+/// millimetres.
+#[cfg(feature = "solidcore")]
+#[test]
+fn hole_references_with_fractions_in_inch_design_build_in_inches() {
+    let cylinder_axes = |s: &Session, body_name: &str| -> Vec<[f64; 2]> {
+        let body = s.model.state().body(body_name).unwrap().body.clone();
+        body.record()
+            .faces
+            .iter()
+            .filter_map(|f| match &f.surface {
+                solidcraft_kernel::api::record::brep::Surface::Cylinder { frame, .. } => Some([frame.origin[0], frame.origin[1]]),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Exact #34482 repro: Single hole placed by two edge references ("3/8" and "1/2").
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [25.4, 12.7, 12.7],
+            "diameter": "0.25 in",
+            "depth": "0.25 in",
+            "references": [
+                {"edge": [25.4, 0, 12.7], "distance": "3/8"},
+                {"edge": [50.8, 12.7, 12.7], "distance": "1/2"}
+            ]
+        }),
+    );
+    let axes = cylinder_axes(&s, "Body1");
+    assert!(!axes.is_empty(), "expected a cylindrical hole face");
+    for [x, y] in &axes {
+        assert!((x - 38.1).abs() < 1e-6 && (y - 9.525).abs() < 1e-6, "expected hole axis at (38.1, 9.525), got ({x}, {y})");
+    }
+
+    // 2. Reference-circle offset with fractions ("1/4", "1/8") relative to the hole rim at (38.1, 9.525).
+    // Rim point is at (38.1 + 3.175, 9.525, 12.7) = (41.275, 9.525, 12.7).
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [25.4, 12.7, 12.7],
+            "diameter": "0.125 in",
+            "depth": "0.25 in",
+            "references": [
+                {"circle": [41.275, 9.525, 12.7], "offset": ["-1/2", "1/4"]}
+            ]
+        }),
+    );
+    let axes = cylinder_axes(&s, "Body1");
+    let shifted_ok = axes.iter().any(|&[x, y]| (x - 25.4).abs() < 1e-6 && (y - 15.875).abs() < 1e-6);
+    assert!(shifted_ok, "expected circle-offset hole at (25.4, 15.875), got {axes:?}");
+
+    // 3. Cylinder and Cone placed by edge references ("3/8", "1/2") in an inch design.
+    for (cmd, params, body_name) in [
+        (
+            "solid.cylinder",
+            json!({
+                "base": [25.4, 12.7, 12.7],
+                "axis": [0, 0, 1],
+                "radius": "0.1 in",
+                "height": "0.5 in",
+                "operation": "new",
+                "body_name": "Pin",
+                "references": [
+                    {"edge": [25.4, 0, 12.7], "distance": "3/8"},
+                    {"edge": [50.8, 12.7, 12.7], "distance": "1/2"}
+                ]
+            }),
+            "Pin",
+        ),
+        (
+            "solid.cone",
+            json!({
+                "base": [25.4, 12.7, 12.7],
+                "axis": [0, 0, 1],
+                "radius": "0.1 in",
+                "top_radius": "0.05 in",
+                "height": "0.5 in",
+                "operation": "new",
+                "body_name": "Tip",
+                "references": [
+                    {"edge": [25.4, 0, 12.7], "distance": "3/8"},
+                    {"edge": [50.8, 12.7, 12.7], "distance": "1/2"}
+                ]
+            }),
+            "Tip",
+        ),
+    ] {
+        let mut sc = Session::default();
+        run(&mut sc, "document.units", json!({"units": "in"}));
+        run(&mut sc, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]}));
+        run(&mut sc, cmd, params);
+        let b = sc.model.state().body(body_name).unwrap().body.clone();
+        let c = solidcraft_kernel::measure(&b).unwrap().centroid;
+        assert!((c.x - 38.1).abs() < 1e-5 && (c.y - 9.525).abs() < 1e-5, "{cmd}: expected centre (38.1, 9.525), got ({}, {})", c.x, c.y);
+    }
+
+    // 4. Hole placed by `position` expressions ("1/2", "3/8", "1/2") in an inch design.
+    let mut s2 = Session::default();
+    run(&mut s2, "document.units", json!({"units": "in"}));
+    run(&mut s2, "parameters.add", json!({"name": "w", "expression": "0.25 in"}));
+    run(&mut s2, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]}));
+    run(
+        &mut s2,
+        "solid.hole",
+        json!({
+            "position": ["1 - w", "3/8", "1/2"],
+            "diameter": "0.25 in",
+            "depth": "0.25 in"
+        }),
+    );
+    let axes2 = cylinder_axes(&s2, "Body1");
+    assert!(!axes2.is_empty(), "expected a cylindrical hole face from position expressions");
+    for [x, y] in &axes2 {
+        assert!((x - 19.05).abs() < 1e-6 && (y - 9.525).abs() < 1e-6, "expected hole axis at (19.05, 9.525), got ({x}, {y})");
+    }
+}
+
+/// #34482: `hole-reference-fraction-0.67.1.sc` was saved by pre-fix 0.67.1 from the inch design
+/// above, when the `"3/8"` and `"1/2"` reference distances were rebuilt as millimetres (hole axis
+/// at (50.3, 0.375)). Opened now, the saved model shows first, `settle_recheck(true)` says Body1
+/// came out differently while keeping it as saved, and Undo gives the inch-correct hole at
+/// (38.1, 9.525).
+#[cfg(feature = "solidcore")]
+#[test]
+fn hole_references_with_fractions_saved_by_0_67_1_says_it_came_out_differently() {
+    let hole_axis = |s: &Session| -> [f64; 2] {
+        let body = s.model.state().body("Body1").unwrap().body.clone();
+        body.record()
+            .faces
+            .iter()
+            .find_map(|f| match &f.surface {
+                solidcraft_kernel::api::record::brep::Surface::Cylinder { frame, .. } => Some([frame.origin[0], frame.origin[1]]),
+                _ => None,
+            })
+            .expect("cylindrical hole face")
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hole-reference-fraction-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = hole_axis(&opened);
+    assert!((saved[0] - 50.3).abs() < 1e-6 && (saved[1] - 0.375).abs() < 1e-6, "shown as 0.67.1 saved it: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    let kept = hole_axis(&opened);
+    assert!((kept[0] - saved[0]).abs() < 1e-6 && (kept[1] - saved[1]).abs() < 1e-6, "kept as saved: {kept:?}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = hole_axis(&opened);
+    assert!((rebuilt[0] - 38.1).abs() < 1e-6 && (rebuilt[1] - 9.525).abs() < 1e-6, "after Undo, hole sits at (38.1, 9.525): {rebuilt:?}");
 }
 
 /// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
