@@ -5,7 +5,9 @@
 //! This is the entity reading only, the writer's mirror: which SolidCraft annotation each record
 //! becomes is decided above the kernel (`solidcraft-io`'s `step_pmi`). A record this reader does
 //! not understand, or whose faces and edges did not come in, is listed in [`ReadPmi::not_read`]
-//! with why, and the rest is still read.
+//! with why, and the rest is still read. So is a tolerance with a condition [`PmiTolerance`] has
+//! no place for (free state, a value per unit length, a projected zone): read without it, it would
+//! ask for something else. Text notes and callouts that are only drawn are counted, one line each.
 //!
 //! Faces are found by the `ADVANCED_FACE` each imported face came from ([`ImportedBody::face_origin`];
 //! a file face cut into pieces on import is every piece). A `VERTEX_POINT` is the one imported
@@ -62,7 +64,7 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         }
     }
     for d in by_id.dimensions {
-        let what = "a dimension";
+        let what = &d.datum.as_ref().map_or_else(|| "a dimension".to_owned(), |label| format!("a dimension (datum {label})"));
         let measured = match &d.measured {
             PmiMeasured::Size { size, items } => map(items, what, &mut not_read).map(|items| PmiMeasured::Size { size: *size, items }),
             PmiMeasured::PatternSize { size, features } => features
@@ -279,6 +281,11 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
                 _ => Err("a centre of symmetry not derived from one face".into()),
             };
         }
+        // A group can name faces of its own beside its members': never only a part of it.
+        let members = related.get(&aspect).into_iter().flatten().any(|m| ex.get(*m).is_some_and(|m| !m.has("DATUM")));
+        if members && ex.get(aspect).is_some_and(|a| a.records.iter().any(|r| is_group(&r.name))) {
+            return Err(format!("#{aspect} is a group of other features, which are not read yet"));
+        }
         let list = usages.get(&aspect).ok_or_else(|| format!("#{aspect} names no face, edge or vertex"))?;
         list.iter()
             .map(|id| match ex.get(*id).map(Entity::name) {
@@ -293,34 +300,253 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
     let datum_label = |feature: u64| -> Option<String> {
         related.get(&feature)?.iter().find_map(|d| ex.get(*d).filter(|e| e.name() == "DATUM").map(|e| str_at(e, 4)))
     };
-    for (id, f) in named("DATUM_FEATURE") {
-        let label = datum_label(id).unwrap_or_else(|| str_at(f, 0));
-        match items(id) {
-            Ok(items) if !label.is_empty() => pmi.datums.push(PmiDatum { label, items }),
-            Ok(_) => not_read.push(format!("datum feature #{id}: it has no datum letters")),
+    for (id, f) in &ex.entities {
+        // Alone or as one record of several (a datum feature that is also a group). A dimension
+        // that establishes a datum is read with the dimensions.
+        if !f.has("DATUM_FEATURE") || is_dimension(f) {
+            continue;
+        }
+        let name = || f.record("SHAPE_ASPECT").unwrap_or(f.params()).first().and_then(Param::as_str).unwrap_or("").to_owned();
+        let label = datum_label(*id).unwrap_or_else(name);
+        match items(*id) {
+            _ if label.is_empty() => not_read.push(format!("datum feature #{id}: it has no datum letters")),
+            Ok(items) => pmi.datums.push(PmiDatum { label, items }),
             Err(why) => not_read.push(format!("datum {label}: {why}")),
         }
     }
+    for (id, t) in ex.entities.iter().filter(|(_, t)| is_datum_target(t)) {
+        // The target's number: its own attribute, after the four every shape aspect has.
+        let number = t.record("DATUM_TARGET").filter(|_| t.is_complex()).map_or(t.params().get(4), <[Param]>::first);
+        let target = datum_label(*id).unwrap_or_default() + number.and_then(Param::as_str).unwrap_or("");
+        not_read.push(format!("{}: datum targets are not brought in yet", record_words("datum target", &target, *id)));
+    }
 
+    for (id, e) in ex.entities.iter().filter(|(_, e)| is_dimension(e)) {
+        let datum = e.records.iter().any(|r| r.name.ends_with("_WITH_DATUM_FEATURE")).then(|| datum_label(*id)).flatten();
+        let what = datum.as_ref().map_or_else(|| format!("dimension #{id}"), |label| format!("dimension #{id} (datum {label})"));
+        match dimension(ex, *id, e, &items, &related, datum) {
+            Ok(d) => pmi.dimensions.push(d),
+            Err(why) => not_read.push(format!("{what}: {why}")),
+        }
+    }
+
+    let about = about_tolerances(ex);
+    for (id, e) in ex.entities.iter().filter(|(_, e)| is_tolerance(e)) {
+        match tolerance(ex, e, about.get(id), &items) {
+            Ok(t) => pmi.tolerances.push(t),
+            Err(why) => {
+                let name = e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params()).first().and_then(Param::as_str).unwrap_or("");
+                let name = if name.is_empty() { String::new() } else { format!("`{name}`") };
+                not_read.push(format!("{}: {why}", record_words("tolerance", &name, *id)));
+            }
+        }
+    }
+    not_read.extend(notes_and_drawings(ex));
+    (pmi, not_read)
+}
+
+/// Whether a shape aspect of this kind stands for other shape aspects.
+fn is_group(entity: &str) -> bool {
+    matches!(
+        entity,
+        "COMPOSITE_SHAPE_ASPECT" | "COMPOSITE_GROUP_SHAPE_ASPECT" | "ALL_AROUND_SHAPE_ASPECT" | "BETWEEN_SHAPE_ASPECT" | "CONTINUOUS_SHAPE_ASPECT"
+    )
+}
+
+fn is_datum_target(e: &Entity) -> bool {
+    e.has("DATUM_TARGET") || e.has("PLACED_DATUM_TARGET_FEATURE")
+}
+
+/// Whether `e` is a dimension of any kind, read or not.
+fn is_dimension(e: &Entity) -> bool {
+    e.records.iter().any(|r| {
+        matches!(
+            r.name.as_str(),
+            "DIMENSIONAL_SIZE"
+                | "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE"
+                | "DIMENSIONAL_SIZE_WITH_PATH"
+                | "ANGULAR_SIZE"
+                | "DIMENSIONAL_LOCATION"
+                | "DIMENSIONAL_LOCATION_WITH_DATUM_FEATURE"
+                | "DIMENSIONAL_LOCATION_WITH_PATH"
+                | "DIRECTED_DIMENSIONAL_LOCATION"
+                | "ANGULAR_LOCATION"
+        )
+    })
+}
+
+/// Whether `e` is a geometric tolerance, of a characteristic this reader knows or not.
+fn is_tolerance(e: &Entity) -> bool {
+    e.records.iter().any(|r| {
+        tolerance_kind(&r.name).is_some()
+            || r.name.starts_with("GEOMETRIC_TOLERANCE_WITH_")
+            || matches!(r.name.as_str(), "GEOMETRIC_TOLERANCE" | "MODIFIED_GEOMETRIC_TOLERANCE" | "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE")
+    })
+}
+
+/// One line counting the text notes, and one counting the callouts that are only drawn: linked to
+/// no datum, tolerance or dimension, which have lines of their own.
+fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
+    let mut notes: BTreeSet<u64> = BTreeSet::new();
+    // What each callout or drawn annotation presents, and the annotations that are a callout's.
+    let mut presents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut parts: BTreeSet<u64> = BTreeSet::new();
+    let mut drawings = Vec::new();
     for (id, e) in &ex.entities {
-        let size_with_datum = e.name() == "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE";
-        if !(matches!(e.name(), "DIMENSIONAL_SIZE" | "DIMENSIONAL_LOCATION" | "ANGULAR_LOCATION") || size_with_datum) {
+        for r in &e.records {
+            let ref_at = |at: usize| r.params.get(at).and_then(Param::as_ref_id);
+            match r.name.as_str() {
+                "PROPERTY_DEFINITION" if r.params.first().and_then(Param::as_str) == Some("semantic text") => {
+                    notes.insert(*id);
+                }
+                "DRAUGHTING_MODEL_ITEM_ASSOCIATION" | "DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_PLACEHOLDER" => {
+                    if let (Some(what), Some(drawing)) = (ref_at(2), ref_at(4)) {
+                        presents.entry(drawing).or_default().push(what);
+                    }
+                }
+                "DRAUGHTING_CALLOUT" => {
+                    parts.extend(r.params.iter().filter_map(Param::as_list).flatten().filter_map(Param::as_ref_id));
+                    drawings.push(*id);
+                }
+                "ANNOTATION_OCCURRENCE"
+                | "ANNOTATION_CURVE_OCCURRENCE"
+                | "ANNOTATION_FILL_AREA_OCCURRENCE"
+                | "ANNOTATION_SYMBOL_OCCURRENCE"
+                | "ANNOTATION_TEXT_OCCURRENCE"
+                | "ANNOTATION_PLACEHOLDER_OCCURRENCE"
+                | "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"
+                | "TESSELLATED_ANNOTATION_OCCURRENCE" => drawings.push(*id),
+                _ => {}
+            }
+        }
+    }
+    // A complex annotation has a record of each of its kinds.
+    drawings.dedup();
+    let mut drawn = 0;
+    for drawing in drawings.iter().filter(|d| !parts.contains(d)) {
+        let presented: Vec<(u64, &Entity)> = presents.get(drawing).into_iter().flatten().filter_map(|w| Some((*w, ex.get(*w)?))).collect();
+        if presented.iter().any(|(_, e)| is_tolerance(e) || is_dimension(e) || is_datum_target(e) || e.has("DATUM_FEATURE") || e.has("DATUM")) {
             continue;
         }
-        match dimension(ex, *id, e, &items, &related, size_with_datum.then(|| datum_label(*id)).flatten()) {
-            Ok(d) => pmi.dimensions.push(d),
-            Err(why) => not_read.push(format!("dimension #{id}: {why}")),
-        }
+        let texts: Vec<u64> = presented.iter().filter(|(_, e)| e.has("PROPERTY_DEFINITION")).map(|(id, _)| *id).collect();
+        drawn += usize::from(texts.is_empty());
+        notes.extend(texts);
     }
+    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let mut out = Vec::new();
+    if !notes.is_empty() {
+        out.push(format!("{}: notes are not brought in from STEP yet", count(notes.len(), "text note")));
+    }
+    if drawn > 0 {
+        out.push(format!("{}: only drawn, with no datum, tolerance or dimension to read", count(drawn, "callout")));
+    }
+    out
+}
 
+/// What the file's other records say of a tolerance.
+#[derive(Default)]
+struct About<'a> {
+    /// The names of its zones' forms.
+    forms: BTreeSet<&'a str>,
+    /// What of it SolidCraft has no place for, in plain words.
+    lost: BTreeSet<&'static str>,
+}
+
+/// What the zones, their definitions and the relationships between tolerances say of each
+/// tolerance, by its id.
+fn about_tolerances(ex: &Exchange) -> BTreeMap<u64, About<'_>> {
+    let mut about: BTreeMap<u64, About> = BTreeMap::new();
+    let mut zones: Vec<(u64, &[Param], bool)> = Vec::new();
+    let mut defined: BTreeMap<u64, BTreeSet<&'static str>> = BTreeMap::new();
     for (id, e) in &ex.entities {
-        let Some(kind) = e.records.iter().find_map(|r| tolerance_kind(&r.name)) else { continue };
-        match tolerance(ex, *id, e, kind, &items) {
-            Ok(t) => pmi.tolerances.push(t),
-            Err(why) => not_read.push(format!("tolerance #{id}: {why}")),
+        if let Some(p) = e.record("GEOMETRIC_TOLERANCE_RELATIONSHIP") {
+            let composite = p.first().and_then(Param::as_str) == Some("composite");
+            let why = if composite { "a frame of several rows" } else { "a link to another tolerance" };
+            for tolerance in p.iter().filter_map(Param::as_ref_id) {
+                about.entry(tolerance).or_default().lost.insert(why);
+            }
+        } else if let Some(why) = e.records.iter().find_map(|r| zone_definition(&r.name)) {
+            if let Some(zone) = e.record("TOLERANCE_ZONE_DEFINITION").unwrap_or(e.params()).first().and_then(Param::as_ref_id) {
+                defined.entry(zone).or_default().insert(why);
+            }
+        } else {
+            let directed = ["DIRECTED_TOLERANCE_ZONE", "ORIENTED_TOLERANCE_ZONE", "TOLERANCE_ZONE_WITH_DATUM"].iter().any(|k| e.has(k));
+            if directed || e.has("TOLERANCE_ZONE") {
+                // Its own attributes, after the four every shape aspect has.
+                let own = if e.is_complex() { e.record("TOLERANCE_ZONE") } else { e.params().get(4..) };
+                zones.push((*id, own.unwrap_or(&[]), directed));
+            }
         }
     }
-    (pmi, not_read)
+    for (zone, own, directed) in zones {
+        let form = own.get(1).and_then(Param::as_ref_id).and_then(|f| ex.get(f)).and_then(|f| f.params().first()).and_then(Param::as_str);
+        let form = form.unwrap_or("missing");
+        for tolerance in own.first().and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
+            let about = about.entry(tolerance).or_default();
+            about.forms.insert(form);
+            about.lost.extend(defined.get(&zone).into_iter().flatten());
+            if directed {
+                about.lost.insert("a zone with a direction");
+            }
+        }
+    }
+    about
+}
+
+fn zone_definition(entity: &str) -> Option<&'static str> {
+    match entity {
+        "PROJECTED_ZONE_DEFINITION" | "PROJECTED_ZONE_DEFINITION_WITH_OFFSET" => Some("a projected zone"),
+        "NON_UNIFORM_ZONE_DEFINITION" => Some("a zone of changing width"),
+        "RUNOUT_ZONE_DEFINITION" => Some("a zone with a direction"),
+        "TOLERANCE_ZONE_DEFINITION" => Some("a zone with its own boundaries"),
+        _ => None,
+    }
+}
+
+/// The zone a `TOLERANCE_ZONE_FORM` of this name stands for: a diameter, a sphere's diameter, or
+/// the space of one width between two of a kind, which a frame gives no sign for. None for the rest.
+fn zone_of(form: &str) -> Option<PmiZone> {
+    match form {
+        "cylindrical or circular" | "within a cylinder" | "within a circle" => Some(PmiZone::Diameter),
+        "spherical" | "within a sphere" => Some(PmiZone::SphericalDiameter),
+        "" | "unknown" => Some(PmiZone::Width),
+        _ if form.starts_with("between two ") && !form.contains("non-equidistant") => Some(PmiZone::Width),
+        _ => None,
+    }
+}
+
+/// The Ⓜ or Ⓛ among modifiers, and the others, which SolidCraft has no place for, in plain words.
+/// Files write them in a list, or one alone without it.
+fn modifiers(params: &[Param]) -> (Option<PmiMaterial>, Vec<String>) {
+    let (mut kept, mut lost) = (None, Vec::new());
+    for m in params.iter().flat_map(|p| p.as_list().unwrap_or(std::slice::from_ref(p))).filter(|m| **m != Param::Null) {
+        let word = match m {
+            Param::Typed(_, v) => v.first().and_then(Param::as_enum),
+            _ => m.as_enum(),
+        };
+        match word.and_then(material) {
+            Some(m) if kept.is_none_or(|had| had == m) => kept = Some(m),
+            // The first few say why; a hostile list has no end.
+            _ if lost.len() < 8 => lost.push(word.map_or_else(|| "a modifier with a value".to_owned(), |w| clip(w).to_lowercase().replace('_', " "))),
+            _ => {}
+        }
+    }
+    (kept, lost)
+}
+
+/// The start of a name from the file, for a message.
+fn clip(name: &str) -> String {
+    name.chars().take(60).collect()
+}
+
+/// Why a tolerance with the conditions `lost` is left out.
+fn cannot_keep(lost: &[String]) -> String {
+    format!("SolidCraft can't keep {} yet: {}", if lost.len() == 1 { "this condition" } else { "these conditions" }, lost.join(", "))
+}
+
+/// A record in a message: by its name, when it has one, and its id.
+fn record_words(kind: &str, name: &str, id: u64) -> String {
+    if name.is_empty() { format!("{kind} #{id}") } else { format!("{kind} {name} (#{id})") }
 }
 
 fn tolerance_kind(entity: &str) -> Option<PmiToleranceKind> {
@@ -414,7 +640,8 @@ fn dimension(
         Some("radius") => Ok(PmiSize::Radius),
         other => Err(format!("a size named `{}` (diameter and radius are read)", other.unwrap_or(""))),
     };
-    let measured = match e.name() {
+    let kind = if e.is_complex() { "" } else { e.name() };
+    let measured = match kind {
         "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE" => PmiMeasured::Size { size: size_of(p.get(5).and_then(Param::as_str))?, items: items(id)? },
         "DIMENSIONAL_SIZE" => {
             let size = size_of(p.get(1).and_then(Param::as_str))?;
@@ -426,11 +653,11 @@ fn dimension(
                 PmiMeasured::Size { size, items: items(aspect)? }
             }
         }
-        name => {
+        "DIMENSIONAL_LOCATION" | "ANGULAR_LOCATION" => {
             let (from, to) = (p.get(2).and_then(Param::as_ref_id), p.get(3).and_then(Param::as_ref_id));
             let (Some(from), Some(to)) = (from, to) else { return Err("a location without its two ends".into()) };
             let (from, to) = (items(from)?, items(to)?);
-            if name == "ANGULAR_LOCATION" {
+            if kind == "ANGULAR_LOCATION" {
                 PmiMeasured::Angle { from, to }
             } else if p.first().and_then(Param::as_str) == Some("linear distance") {
                 PmiMeasured::Distance { from, to }
@@ -438,6 +665,10 @@ fn dimension(
                 return Err(format!("a location named `{}` (linear distance is read)", p.first().and_then(Param::as_str).unwrap_or("")));
             }
         }
+        "ANGULAR_SIZE" => return Err("the angle of one feature is not read yet".into()),
+        "DIRECTED_DIMENSIONAL_LOCATION" => return Err("a distance measured from one side is not read yet".into()),
+        "DIMENSIONAL_SIZE_WITH_PATH" | "DIMENSIONAL_LOCATION_WITH_PATH" => return Err("a dimension along a path is not read yet".into()),
+        _ => return Err("a dimension of this kind is not read yet".into()),
     };
     let angle = matches!(measured, PmiMeasured::Angle { .. });
     // Its value and qualifier, from its characteristic representation.
@@ -495,28 +726,58 @@ fn dimension(
     Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum })
 }
 
-fn tolerance(ex: &Exchange, id: u64, e: &Entity, kind: PmiToleranceKind, items: &Items) -> std::result::Result<PmiTolerance, String> {
+fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, items: &Items) -> std::result::Result<PmiTolerance, String> {
+    let kind = e.records.iter().find_map(|r| tolerance_kind(&r.name)).ok_or("its characteristic is not one this reader knows")?;
     let gt = e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params());
-    let name = gt.first().and_then(Param::as_str).unwrap_or("").to_owned();
-    let magnitude = gt.get(2).and_then(Param::as_ref_id).ok_or("no magnitude")?;
-    let (value_mm, _, is_angle) = measure(ex, magnitude)?;
-    if is_angle {
-        return Err("its magnitude is not a length".into());
+    // What it asks for beyond a characteristic, a value, a zone's shape, Ⓜ or Ⓛ and datums: a
+    // tolerance without that would be another requirement.
+    let (material, mut lost) = modifiers(e.record("GEOMETRIC_TOLERANCE_WITH_MODIFIERS").unwrap_or(&[]));
+    for r in &e.records {
+        match r.name.as_str() {
+            "GEOMETRIC_TOLERANCE" | "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE" | "GEOMETRIC_TOLERANCE_WITH_MODIFIERS" => {}
+            "GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT" => lost.push("a value for each unit of area".into()),
+            "GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT" if e.has("GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT") => {}
+            "GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT" => lost.push("a value for each unit of length".into()),
+            "GEOMETRIC_TOLERANCE_WITH_MAXIMUM_TOLERANCE" => lost.push("a maximum value".into()),
+            "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE" => lost.push("an unequally divided zone".into()),
+            // A runout's own attribute, the angle it is measured at.
+            own if tolerance_kind(own) == Some(kind) => {
+                if r.params.get(if e.is_complex() { 0 } else { 5 }).is_some_and(|angle| *angle != Param::Null) {
+                    lost.push("an angle it is measured at".into());
+                }
+            }
+            other => lost.push(format!("its {} record", clip(other))),
+        }
     }
-    let aspect = gt.get(3).and_then(Param::as_ref_id).ok_or("no toleranced feature")?;
-    let toleranced = items(aspect)?;
+    let mut zone = None;
+    if let Some(about) = about {
+        lost.extend(about.lost.iter().map(|w| (*w).to_owned()));
+        for form in &about.forms {
+            match zone_of(form) {
+                Some(z) if zone.is_none_or(|had| had == z) => zone = Some(z),
+                Some(_) => lost.push("zones of two shapes".into()),
+                None => lost.push(format!("the zone form `{}`", clip(form))),
+            }
+        }
+    }
+    if !lost.is_empty() {
+        return Err(cannot_keep(&lost));
+    }
     // The datum system: a simple instance of a kind with datums carries it after the inherited
     // attributes; a complex one in its datum reference record.
-    let system = match e.record("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE") {
-        Some(p) => p.first(),
-        None if !e.is_complex() => e.params().get(4).filter(|p| p.as_list().is_some()),
+    let systems = match e.record("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE") {
+        Some(p) => Some(p.first().unwrap_or(&Param::Null)),
+        None if !e.is_complex() => e.params().get(4).filter(|p| **p != Param::Null),
         None => None,
     };
     let mut datums = Vec::new();
-    for system in system.and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
-        let system = ex.get(system).filter(|s| s.name() == "DATUM_SYSTEM").ok_or("a datum reference that is not a datum system")?;
-        for compartment in system.params().get(4).and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
-            let c = ex.get(compartment).ok_or("a missing datum compartment")?;
+    if let Some(systems) = systems {
+        let [system] = systems.as_list().unwrap_or(&[]) else { return Err("it does not name one datum system".into()) };
+        let system = system.as_ref_id().and_then(|s| ex.get(s)).filter(|s| s.name() == "DATUM_SYSTEM");
+        let system = system.ok_or("a datum reference that is not a datum system")?;
+        let compartments = system.params().get(4).and_then(Param::as_list).filter(|c| !c.is_empty()).ok_or("a datum system with no datums")?;
+        for compartment in compartments {
+            let c = compartment.as_ref_id().and_then(|c| ex.get(c)).ok_or("a missing datum compartment")?;
             let label = c
                 .params()
                 .get(4)
@@ -526,34 +787,21 @@ fn tolerance(ex: &Exchange, id: u64, e: &Entity, kind: PmiToleranceKind, items: 
                 .and_then(|d| d.params().get(4).and_then(Param::as_str))
                 .ok_or("a datum compartment of a common datum or no datum (one datum each is read)")?
                 .to_owned();
-            let modifier = c.params().get(5).and_then(Param::as_list).unwrap_or(&[]).iter().find_map(|m| match m {
-                Param::Typed(name, v) if name == "SIMPLE_DATUM_REFERENCE_MODIFIER" => v.first().and_then(Param::as_enum).and_then(material),
-                _ => None,
-            });
-            datums.push(PmiDatumRef { label, material: modifier });
+            let (material, lost) = modifiers(c.params().get(5..).unwrap_or(&[]));
+            if !lost.is_empty() {
+                return Err(cannot_keep(&lost.iter().map(|m| format!("{m} on datum {label}")).collect::<Vec<_>>()));
+            }
+            datums.push(PmiDatumRef { label, material });
         }
     }
-    let material = e
-        .record("GEOMETRIC_TOLERANCE_WITH_MODIFIERS")
-        .and_then(|p| p.first())
-        .and_then(Param::as_list)
-        .unwrap_or(&[])
-        .iter()
-        .find_map(|m| m.as_enum().and_then(material));
-    let zone = ex
-        .entities
-        .values()
-        .filter(|z| z.name() == "TOLERANCE_ZONE")
-        .find(|z| z.params().get(4).and_then(Param::as_list).is_some_and(|l| l.iter().any(|t| t.as_ref_id() == Some(id))))
-        .and_then(|z| z.params().get(5).and_then(Param::as_ref_id))
-        .and_then(|f| ex.get(f))
-        .and_then(|f| f.params().first().and_then(Param::as_str))
-        .map_or(PmiZone::Width, |form| match form {
-            "cylindrical or circular" => PmiZone::Diameter,
-            "spherical" => PmiZone::SphericalDiameter,
-            _ => PmiZone::Width,
-        });
-    Ok(PmiTolerance { kind, name, value_mm, zone, material, datums, items: toleranced })
+    let name = gt.first().and_then(Param::as_str).unwrap_or("").to_owned();
+    let magnitude = gt.get(2).and_then(Param::as_ref_id).ok_or("no magnitude")?;
+    let (value_mm, _, is_angle) = measure(ex, magnitude)?;
+    if is_angle {
+        return Err("its magnitude is not a length".into());
+    }
+    let aspect = gt.get(3).and_then(Param::as_ref_id).ok_or("no toleranced feature")?;
+    Ok(PmiTolerance { kind, name, value_mm, zone: zone.unwrap_or(PmiZone::Width), material, datums, items: items(aspect)? })
 }
 
 #[cfg(test)]
