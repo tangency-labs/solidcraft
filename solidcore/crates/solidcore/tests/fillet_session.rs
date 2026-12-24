@@ -824,3 +824,178 @@ fn a_session_run_step_by_step_reads_its_rounds_as_do_fillet_does() {
         "do_fillet {whole_counts:?}"
     );
 }
+
+// ---- SolidCraft #37670: a Mitre Turn whose rail runs past its side edge's end ---------
+//
+// A 37.5 x 12.5 x 22.5 box has its top front edge (y = 0, z = 22.5) chamfered `d` (the
+// chamfer's plane `z - y = 22.5 - d`). Then the chamfer's lower edge and the upright front-left
+// edge (x = 0, y = 0) under that edge's end are rounded together, R`r`. The two rounds meet at
+// a Mitre Turn at (0, 0, 22.5 - d). Its side edge is the chamfer's edge on the left face x = 0,
+// from that vertex to (0, d, 22.5). The upright round's rail on the left face lies at y = r.
+// Past R = d it runs past the side edge's end onto the top, and the mitre has no side face to
+// end on there. The corner's edges fail (the issue's bare status 1001,
+// "CalcFilletIntSideFace"). The session now also notes the two blends as a pair whose bands
+// cross past an end of the side edge (`bands_crossing_past_ends`). From that pair,
+// solidcore-ops builds the rounds one after the other (`crossing_in_turns`, #22798); its test,
+// `blend_crossing.rs`, checks the volumes against a closed form. The failure itself is left as
+// it was, so the other ways of building such rounds still run.
+
+/// The #37670 box: length (x), width (y), height (z).
+const TURN_BOX: [f64; 3] = [37.5, 12.5, 22.5];
+
+fn turn_kernel() -> Kernel {
+    Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    }
+}
+
+/// The edge nearest `q`, within 0.1.
+fn turn_pick(k: &Kernel, b: &solidcore::Brep, q: Point3) -> solidcore::topology::EdgeId {
+    b.edges()
+        .ids()
+        .filter_map(|e| {
+            edge_closest_point(k, b, e, q)
+                .ok()
+                .map(|c| (e, c.closest.distance))
+        })
+        .filter(|&(_, d)| d <= 0.1)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("edge")
+        .0
+}
+
+fn turn_volume(k: &Kernel, b: &mut solidcore::Brep) -> f64 {
+    let store = solidcore::geom::attribute::AttributeStore::default();
+    let attrs = solidcore::mass::integrator::properties::PropertyAttributes {
+        store: &store,
+        key_of: &|_| solidcore::geom::attribute::ObjectKey(0),
+    };
+    solidcore::mass::integrator::properties::brep_volume(k, b, 1e-7, &attrs).unwrap()
+}
+
+/// The box with its top front edge chamfered `d`, checked against `L W H - d^2 / 2 L`.
+fn turn_chamfered_box(k: &mut Kernel, d: f64) -> solidcore::Brep {
+    let [l, w, h] = TURN_BOX;
+    let mut b = create_box(k, Point3::ZERO, l, w, h).unwrap();
+    let top_front = turn_pick(k, &b, Point3::new(l / 2.0, 0.0, h));
+    solidcore::blend::fillet_executive::api::fillet_edges(k, &mut b, &[top_front], d, 0, 2, 0.0)
+        .unwrap();
+    let (got, want) = (turn_volume(k, &mut b), l * w * h - d * d / 2.0 * l);
+    assert!(
+        (got - want).abs() <= 1e-9 * want,
+        "d {d}: {got}, want {want}"
+    );
+    b
+}
+
+/// Points on the chamfer's lower edge and on the upright front-left edge.
+fn turn_rounded(d: f64) -> [Point3; 2] {
+    let [l, _, h] = TURN_BOX;
+    [
+        Point3::new(l / 2.0, 0.0, h - d),
+        Point3::new(0.0, 0.0, 10.0),
+    ]
+}
+
+/// The two edges at `at` rounded `r` together in one fillet session: what the session did,
+/// and the pairs it noted as bands that cross past their edges' ends.
+fn turn_session(
+    k: &mut Kernel,
+    b: &mut solidcore::Brep,
+    at: [Point3; 2],
+    r: f64,
+) -> (solidcore::Result<()>, Vec<solidcore::topology::EdgeId>) {
+    let edges = at.map(|q| turn_pick(k, b, q));
+    let circular = [solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Circular; 2];
+    let mut s = FilletSession::new(k, b).unwrap();
+    s.prepare_per_edge_constant_radius(k, &edges, &[r; 2], &circular, 1, 1.0)
+        .unwrap();
+    s.create_corners(k, None).unwrap();
+    let done = s.do_filleting(k, None);
+    (done, s.bands_crossing_past_ends().to_vec())
+}
+
+/// Past R = d the two rounds fail together and are noted as crossing past the side edge's
+/// end. The part is left as it was, and the rounds built one after the other, in either order,
+/// make one sound solid of one volume.
+#[test]
+fn a_mitre_turn_whose_rail_runs_past_its_side_edge_notes_its_rounds_as_crossing() {
+    let mut k = turn_kernel();
+    for (d, r) in [(2.0, 2.01), (2.0, 2.5), (2.0, 3.0), (1.0, 1.5), (3.0, 3.1)] {
+        let at = turn_rounded(d);
+        let mut b = turn_chamfered_box(&mut k, d);
+        let before = turn_volume(&k, &mut b);
+        let pair = at.map(|q| turn_pick(&k, &b, q));
+        let (done, crossing) = turn_session(&mut k, &mut b, at, r);
+        assert!(done.is_err(), "d {d}, R{r}: built together");
+        assert!(
+            crossing
+                .chunks(2)
+                .any(|c| c == pair || c.iter().rev().eq(pair.iter())),
+            "d {d}, R{r}: {pair:?} not in {crossing:?}"
+        );
+        let after = turn_volume(&k, &mut b);
+        assert!(
+            (after - before).abs() <= 1e-9 * before,
+            "d {d}, R{r}: the part changed, {before} to {after}"
+        );
+        let [first, second] = at;
+        let volumes: Vec<f64> = [[first, second], [second, first]]
+            .into_iter()
+            .map(|order| {
+                let mut b = turn_chamfered_box(&mut k, d);
+                for q in order {
+                    // the first round renumbers the edges: each is picked where it lies
+                    let edge = turn_pick(&k, &b, q);
+                    solidcore::blend::fillet_executive::api::fillet_edges(
+                        &mut k,
+                        &mut b,
+                        &[edge],
+                        r,
+                        1,
+                        2,
+                        0.0,
+                    )
+                    .unwrap_or_else(|e| panic!("d {d}, R{r}, {order:?}: {e:?}"));
+                }
+                let infinite = b.infinite_region();
+                let lumps = solidcore::topology::brep::p1::regions(&b, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|g| Some(*g) != infinite)
+                    .count();
+                assert_eq!(lumps, 1, "d {d}, R{r}, {order:?}: one lump");
+                let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+                assert!(
+                    check.lines().is_empty(),
+                    "d {d}, R{r}, {order:?}: {:?}",
+                    check.lines()
+                );
+                turn_volume(&k, &mut b)
+            })
+            .collect();
+        let (lo, hi) = volumes
+            .iter()
+            .fold((f64::INFINITY, 0.0_f64), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+        assert!(
+            hi - lo <= 1e-6 * hi,
+            "d {d}, R{r}: the orders differ, {volumes:?}"
+        );
+    }
+}
+
+/// At R <= d the upright round's rail stays on the side edge: the two rounds build together
+/// in one session, and no pair is noted.
+#[test]
+fn a_mitre_turn_whose_rail_stays_on_its_side_edge_builds_together() {
+    let mut k = turn_kernel();
+    for (d, r) in [(2.0, 1.0), (2.0, 2.0), (1.0, 0.9), (3.0, 2.5)] {
+        let mut b = turn_chamfered_box(&mut k, d);
+        let (done, crossing) = turn_session(&mut k, &mut b, turn_rounded(d), r);
+        assert!(done.is_ok(), "d {d}, R{r}: {done:?}");
+        assert!(crossing.is_empty(), "d {d}, R{r}: {crossing:?}");
+    }
+}
