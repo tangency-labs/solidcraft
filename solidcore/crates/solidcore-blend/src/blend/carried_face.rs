@@ -49,6 +49,17 @@ pub const SQUARE: f64 = 1e-9;
 /// plane runs at most √3 along the edge for each unit across it.
 pub const LEAN: f64 = 0.5;
 
+/// The highest step, as a part of a round's radius, that a round may end in where its flat face
+/// turns back just before the contact line ([`CarriedFace::cut_short`]).
+pub const STEP: f64 = 0.02;
+
+/// Whether a round of `radius` that is kept only up to `short` before its contact line on a flat
+/// face stands higher than [`STEP`] of the radius over the face there.
+fn ends_in_a_step(radius: f64, short: f64) -> bool {
+    let low = (1.0 - STEP) * radius;
+    short > 0.0 && short * short > radius * radius - low * low
+}
+
 /// Where a flat face runs on smoothly into faces that turn back behind its plane.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurnsBack {
@@ -100,9 +111,10 @@ pub struct CarriedFace {
     /// Where the other face, a plane, runs on smoothly into a face that turns back behind its
     /// plane (a round of the wall's top edge).
     pub other_turns: Option<TurnsBack>,
-    /// Whether the face itself turns back behind its plane before the round's contact line: the
-    /// round then rolls on over what it turns into, and what is kept over this face's outline ends
-    /// short of that, in a step. Such a face is the last resort.
+    /// Whether the face itself turns back behind its plane so far before the contact line of a
+    /// round of the radius asked that the round, kept only over this face's outline, ends there in
+    /// a step higher than [`STEP`] of its radius. The round itself rolls on over what the face turns
+    /// into (solidcraft#38441, #38792).
     pub cut_short: bool,
 }
 
@@ -534,8 +546,7 @@ fn turns_back(
 }
 
 /// The flat faces of the straight concave edge `e` that a round of radius `radius` can be
-/// carried on past, each with its slab: the face of the edge's blend edge use first, but one
-/// that turns away before the contact line ([`CarriedFace::cut_short`]) last. None
+/// carried on past, each with its slab: the face of the edge's blend edge use first. None
 /// where the construction does not apply: an edge that is not a straight line between two
 /// vertices, not between two faces, or not concave; a face of it that is not planar; an end
 /// of the edge without a planar face that ends the round for that face ([`end_trace`]); ends
@@ -619,7 +630,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         let off = normal.cross(along);
         let off = if off.dot(other) < 0.0 { -off } else { off };
         let cut_short = turns_back(k, b, (face, e), origin, [normal, off], tol)?
-            .is_some_and(|t| t.from < radius * half_tan);
+            .is_some_and(|t| ends_in_a_step(radius, radius * half_tan - t.from));
         let Some(outline) = slab_outline(length, at_start, at_end, need, reach)? else {
             continue;
         };
@@ -649,7 +660,6 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             cut_short,
         });
     }
-    out.sort_by_key(|c| c.cut_short);
     Ok(out)
 }
 
@@ -1370,6 +1380,14 @@ mod tests {
         assert_eq!(round_through(&[], 3.0, 0.0), None);
     }
 
+    /// A round of 10 is 0.2 high where it is 1.99 (the root of 10² - 9.8²) from its contact line.
+    #[test]
+    fn a_round_kept_short_of_its_contact_line_ends_in_a_step() {
+        assert!(!ends_in_a_step(10.0, -1.0) && !ends_in_a_step(10.0, 0.0));
+        assert!(!ends_in_a_step(10.0, 1.98));
+        assert!(ends_in_a_step(10.0, 2.0) && ends_in_a_step(10.0, 25.0));
+    }
+
     /// A step 10 long whose wall, from the floor at y = 20 up to y = 36, turns back at the top in
     /// a quarter round of 4: seen from the floor's concave edge the wall runs on into a face that
     /// starts 16 off and reaches 4 back. The floor runs into nothing smooth.
@@ -1392,6 +1410,14 @@ mod tests {
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         let mut b = create_taper_extrude(&mut k, &refs, 10.0, 0.0, 3, false).unwrap();
         let e = edge_at(&k, &b, Point3::new(20.0, 20.0, 5.0));
+        // the wall is flat for 16: a round of 16 ends on it, one of 20 stands 4 short of its contact
+        // line there, 0.404 high, and one of 21 is 0.604 high 5 short of it
+        for (radius, short) in [(16.0, false), (20.0, true), (21.0, true)] {
+            for c in carried_faces(&k, &mut b, e, radius).unwrap() {
+                let wall = c.along.cross(c.across).x > 0.5;
+                assert_eq!(c.cut_short, wall && short, "{radius}: {c:?}");
+            }
+        }
         let found = carried_faces(&k, &mut b, e, 6.0).unwrap();
         assert_eq!(found.len(), 2);
         for c in &found {

@@ -8921,8 +8921,8 @@ pub struct CarriedFace {
     pub other: Option<[f64; 2]>,
     /// Where that plane runs on smoothly into a face that turns back behind it.
     pub other_turns: Option<solidcore::blend::carried_face::TurnsBack>,
-    /// Whether this face itself turns back before the blend's contact line, so that what is kept
-    /// over its outline ends short of the blend: such faces come last.
+    /// Whether this face itself turns back so far before the contact line of a round of the radius
+    /// asked that the round, kept only over this face's outline, ends there in a step.
     pub cut_short: bool,
 }
 
@@ -9116,6 +9116,7 @@ pub fn raised_ordered(
             other_side: c.other_side,
             other: None,
             other_turns: None,
+            cut_short: c.cut_short,
         };
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
         Ok(raised

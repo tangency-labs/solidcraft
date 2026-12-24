@@ -368,8 +368,8 @@ fn a_sloped_step_s_foot_is_rounded_onto_the_round_above_it() {
 
 /// A block's front edge and the foot of a wall 4.209 behind it, both rounded by 2.315: the floor
 /// left between them is flat for 1.894, less than the foot's round is wide. That round is kept as
-/// far as the flat floor goes, with a step of 0.04 there, as in every version so far. It is neither
-/// refused nor swapped for one built with the wall carried on, which is further off.
+/// far as the flat floor goes, with a step of 0.04 there, as in every version so far: under 2 % of
+/// the radius, so it is neither refused nor built with the wall carried on, which is further off.
 #[test]
 fn a_foot_s_round_on_a_strip_beside_a_rounded_edge_ends_with_the_strip() {
     let (w, h, r) = (4.209_f64, 5.578_f64, 2.315_f64);
@@ -389,4 +389,22 @@ fn a_foot_s_round_on_a_strip_beside_a_rounded_edge_ends_with_the_strip() {
     let expected = 30.0 * (200.0 + (20.0 - w) * h - r * r * (1.0 - PI / 4.0) + foot);
     let built = volume(&mut s);
     assert!((built - expected).abs() < 1e-3, "{built} against {expected}");
+}
+
+/// #38792: the low step of [`low_step`] with a hole of radius 0.6, 1.448 behind its wall. The round at
+/// the foot can't be built with the floor carried on, for another reason than a filled hole. With the
+/// wall carried on it ended where the flat wall does, and 72.312 mm³ of the 8539.113 were missing with
+/// no message. It is refused, and the part stays as it was.
+#[test]
+fn a_low_step_s_foot_round_is_not_cut_short_beside_a_wider_hole() {
+    let mut s = low_step(None);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 0.6, "height": 80, "base": [17, 9.562, -20], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}),
+    );
+    let before = volume(&mut s);
+    let made = s.execute("solid.fillet", &json!({"edges": [[15, 8.114, 10], [15, 8.114, 17.728]], "radius": 7.307}));
+    assert!(made.is_err(), "built with {} mm³", volume(&mut s));
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
 }

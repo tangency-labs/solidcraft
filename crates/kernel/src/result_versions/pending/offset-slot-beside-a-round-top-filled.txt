@@ -1,1 +1,1 @@
-offset: a round or chamfer put back by a face move, as in the fillet: one that would fill a slot or hole beside the round of the wall's top edge is refused (#PRNUM)
+offset: a round put back by a face move, as in the fillet: one that would end in a step where its flat face turns back, or fill a slot or hole beside the round of a wall's top edge, is refused (#PRNUM)

@@ -1,1 +1,1 @@
-blend: a round or chamfer built with the floor carried on is refused where it would fill a slot or hole beside the round of the wall's top edge, instead of filling it (#PRNUM)
+blend: a round whose flat face turns back before its contact line rolls on over what the face turns into or is refused, instead of ending there in a step, and one that would fill a slot or hole beside the round of a wall's top edge is refused (#PRNUM)
