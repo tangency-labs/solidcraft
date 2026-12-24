@@ -5,6 +5,7 @@
 //! one 36 mm away. A round is now refused only for crossed faces it makes.
 
 use solidcraft_derive::json;
+use solidcraft_kernel::FaceKind;
 
 use super::run;
 use crate::Session;
@@ -130,7 +131,13 @@ fn a_cylinder_groove_lost_by_0_71_0_says_it_came_out_differently() {
     assert_eq!(part(&opened).0, 6, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
     let (faces, volume) = part(&opened);
-    // The block's sides and bottom, the top's two halves and the groove's floor.
+    // The block's sides and bottom, the top's two halves and the groove's floor. The groove adds
+    // its two lines and, at either end, an arc and one more piece of the block's edge to the 12
+    // edges, and 4 corners to the 8.
     assert_eq!(faces, 8);
+    let body = &opened.model.state().bodies[0].body;
+    assert_eq!((body.edge_count(), body.vertex_count()), (18, 12));
+    let floors = solidcraft_kernel::face_kinds(body).into_iter().filter(|kind| *kind == FaceKind::Cylinder).count();
+    assert_eq!(floors, 1);
     assert!((volume - 12_000.0).abs() < 1e-3, "{volume}");
 }
