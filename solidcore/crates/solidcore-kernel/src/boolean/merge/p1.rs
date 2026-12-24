@@ -722,6 +722,34 @@ fn find_brep_region_of_other_face_inner(
         })
     };
     let mut fallback: Option<RegionId> = None;
+    // Where `other_face` is a proved shallow strip, band or skew-cylinder lens of a wall of
+    // `brep`, classify its witness point against `brep` (matching `strip_region` in
+    // `merge/p4.rs`) so kept strips/lenses copied into `brep` find their region even when
+    // every mated edge is near-tangent and within tolerance.
+    if let Some(other_face) = eu::faceuse_face(other, other_faceuse)? {
+        if let Some(witness) =
+            crate::boolean::wall_strips::strip_witness(k, other, other_face, brep)?
+        {
+            let query = BrepQuery::of_brep(brep);
+            if let Some(pc) = ignore_failure(classify_point_editing_disabled(
+                k,
+                &query,
+                brep,
+                witness,
+                crate::math::EFF_ZERO,
+                true,
+            ))? {
+                if pc.point_class() == PointClassType::Region {
+                    if let Some(EntityRef::Region(r)) = pc.object() {
+                        if is_eligible(brep, r)? {
+                            return Ok(Some(r));
+                        }
+                        fallback.get_or_insert(r);
+                    }
+                }
+            }
+        }
+    }
     // On the constrained path, check every mated edge whose faces leave the edge at a clear
     // angle (>= 10 deg, read at the edge alone) before stepping off any near-tangent edge. A
     // short edge in a grazing tangency neck narrower than the edge tolerance can otherwise
@@ -1916,6 +1944,15 @@ pub struct TemporaryBrepTransform {
 }
 
 impl TemporaryBrepTransform {
+    /// Magnitude of the world-coordinate origin shift applied to the operands, or `0.0`
+    /// when no shift was applied.
+    #[must_use]
+    pub fn shift_scale(&self) -> f64 {
+        self.inverse
+            .as_ref()
+            .map_or(0.0, |xfm| xfm.origin().max_dimension())
+    }
+
     /// The inverse placement that maps points from the temporarily shifted frame back to the
     /// caller's model frame, if a shift was applied.
     #[must_use]
@@ -2009,11 +2046,23 @@ pub fn temporary_brep_transform(
     let bbox1 = qbrep::calculate_bounding_box(primary_kernel, brep, BoundingBoxOptions::default())?;
     let bbox2 = qbrep::calculate_bounding_box(other_kernel, other, BoundingBoxOptions::default())?;
     let bbox = bbox1.union(&bbox2);
+    Ok(TemporaryBrepShift {
+        shift: temporary_shift_of_box(&bbox),
+    })
+}
 
-    // when bbox is very large - translate its center to the origin
+/// The translation [`temporary_brep_transform`] picks for operands whose boxes' union is
+/// `bbox`: `-center` when the box's center is farther from the origin than the
+/// `MIN_SHIFT_CENTER_LENGTH_SQ` threshold (upstream: "when bbox is very large - translate its
+/// center to the origin"), else `None`.
+///
+/// Not upstream as a function of its own (#33598): a caller that merges many operands into
+/// one body (the offset construction's arrangement) moves them all once by the same rule, so
+/// that no merge in between has to move the whole accumulated body to the origin and back.
+#[must_use]
+pub fn temporary_shift_of_box(bbox: &crate::geom::extent3d::Extent3d) -> Option<Vec3> {
     let center = bbox.evaluate(0.5, 0.5, 0.5);
-    let shift = (center.length_squared() > MIN_SHIFT_CENTER_LENGTH_SQ).then(|| -center);
-    Ok(TemporaryBrepShift { shift })
+    (center.length_squared() > MIN_SHIFT_CENTER_LENGTH_SQ).then(|| -center)
 }
 
 /// The translation [`temporary_brep_transform`] decided on (`m_bNeedsTranslation`,
