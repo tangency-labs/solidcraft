@@ -2926,7 +2926,7 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
         let (weight, order, angle) = match end {
             LoftEnd::Free => continue,
-            LoftEnd::Square { weight, order } => (weight, order, 0.0),
+            LoftEnd::Square { weight, order, .. } => (weight, order, 0.0),
             LoftEnd::Drafted {
                 angle,
                 weight,
@@ -2941,7 +2941,17 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
             return Err(Error::Argument);
         }
         *to = if angle == 0.0 {
-            SkinEnd::Square { weight, order }
+            SkinEnd::Square {
+                weight,
+                order,
+                by_control_points: matches!(
+                    end,
+                    LoftEnd::Square {
+                        by_control_points: true,
+                        ..
+                    }
+                ),
+            }
         } else {
             SkinEnd::Drafted {
                 angle,
@@ -3305,6 +3315,11 @@ pub enum LoftEnd {
         weight: f64,
         /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
         order: usize,
+        /// Between two circles, the speeds are measured between their arcs' control points, as
+        /// before tangency-labs/solidcraft#38055, which creases the wall at the arcs' ends: for
+        /// a caller that keeps the shape of a loft it made then. `false` measures between the
+        /// circles' points, and about one axis the wall is a surface of revolution.
+        by_control_points: bool,
     },
     /// Along the section's drafted extrusion: as [`LoftEnd::Square`], each line of the section
     /// leaving along the plane through it that leans `angle` (radians) from square, outward
@@ -5192,6 +5207,75 @@ mod tests {
             assert!((got - open).abs() < 0.01, "{degrees}: {got} for {open}");
             let got = volume(&step(degrees));
             assert!((got - 6104.0).abs() < 0.01, "{degrees}: {got}");
+        }
+    }
+
+    /// The plate 60 by 30 with a V-groove 15 deep and 30 wide at its mouth, its flat floor `floor`
+    /// wide at each of the sections at z = 0, 30 and 60, turned by `degrees` in its sketches, every
+    /// corner then rounded to `decimals` places, as a person types it.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test turns its input, within rounding"
+    )]
+    fn typed_groove(floor: [f64; 3], degrees: f64, decimals: i32) -> Vec<Vec<Curve>> {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let scale = (0..decimals).fold(1.0, |scale, _| scale * 10.0);
+        [0.0, 30.0, 60.0]
+            .into_iter()
+            .zip(floor)
+            .map(|(z, width)| {
+                let f = width / 2.0;
+                let corners = [
+                    [-30.0, -15.0],
+                    [30.0, -15.0],
+                    [30.0, 15.0],
+                    [15.0, 15.0],
+                    [f, 0.0],
+                    [-f, 0.0],
+                    [-15.0, 15.0],
+                    [-30.0, 15.0],
+                ]
+                .map(|[x, y]: [f64; 2]| {
+                    let typed = |value: f64| (value * scale).round() / scale;
+                    [typed(cos * x - sin * y), typed(sin * x + cos * y), z]
+                });
+                corners
+                    .iter()
+                    .zip(corners.iter().cycle().skip(1))
+                    .map(|(a, b)| Curve::Line { start: *a, end: *b })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Rounded corners leave the floor's direction a little different from section to section (at
+    /// 17 degrees and 4 places by 1e-5 radians), but its width is still the parabola through 10,
+    /// 0.5 and 0.5, -0.69 at its least, and both sides of the groove leave it upwards: they cross.
+    #[test]
+    fn a_loft_of_a_groove_typed_as_rounded_numbers_is_refused_when_its_sides_cross() {
+        for degrees in [17.0, 33.0] {
+            for decimals in [2, 3, 4, 6] {
+                let message = loft(&typed_groove([10.0, 0.5, 0.5], degrees, decimals), 2, true)
+                    .expect_err("the groove's sides cross")
+                    .to_string();
+                assert!(
+                    message.contains("walls cross"),
+                    "{degrees} {decimals}: {message}"
+                );
+            }
+        }
+    }
+
+    /// The floor narrows through 10, 2.6 and 0.01: about 9.62 t² - 19.61 t + 10, which stays above
+    /// 0 up to t = 1, so nothing turns round. The section's area is 1800 - 15 (30 + w)/2 =
+    /// 1575 - 7.5 w, and with the mean of w 3.40 the volume is 60 (1575 - 25.5) = 92 969.
+    #[test]
+    fn a_loft_of_a_groove_narrowing_to_nearly_nothing_builds() {
+        for (degrees, decimals) in [(0.0, 4), (17.0, 4), (33.0, 3)] {
+            let body = loft(&typed_groove([10.0, 2.6, 0.01], degrees, decimals), 2, true)
+                .expect("the sides stay apart");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - 92_969.0).abs() < 30.0, "{degrees}: {got}");
         }
     }
 

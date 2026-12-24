@@ -2628,6 +2628,43 @@ fn moving_a_star_point_and_splitting_round_it() {
     );
 }
 
+/// Several squares split at once are read on the cage as picked, before any is split. On five
+/// kites of 4 × 4 squares: two squares of the star point's rings split them once, as one does; two
+/// squares on either side of a join (chart 0's side t = 0 is chart 4's s = 0) are both split,
+/// though either one's line crosses the join through the other's middle; and the order of the
+/// picks, or one picked twice, changes nothing.
+#[test]
+fn squares_split_together_are_the_ones_picked() {
+    let base = TSpline::polygon_cage(5, [40.0, 30.0], 4, 3).unwrap();
+    let split = |picks: &[(usize, [f64; 2])]| base.split_squares_report(picks).unwrap();
+    let same = |a: &TSpline, b: &TSpline| {
+        assert_eq!(a.chart_defs(), b.chart_defs());
+        assert_eq!(a.homogeneous(), b.homogeneous());
+    };
+    let (one, _) = split(&[(0, [0.5, 0.5])]);
+    let (rings, report) = split(&[(0, [0.5, 0.5]), (0, [1.5, 0.5]), (2, [0.5, 1.5])]);
+    same(&one, &rings);
+    assert_eq!(report.round_star.len(), 1, "one ring split");
+
+    let across = [(0, [3.5, 0.5]), (4, [0.5, 3.5])];
+    let (both, report) = split(&across);
+    assert!(report.round_star.is_empty());
+    for (chart, [s, t]) in across {
+        let quarters = both
+            .cage_squares()
+            .unwrap()
+            .into_iter()
+            .filter(|q| q.chart == chart && (q.at[0] - s).abs() < 0.5 && (q.at[1] - t).abs() < 0.5)
+            .count();
+        assert_eq!(quarters, 4, "the square of chart {chart}");
+    }
+    let (again, _) = split(&[across[1], across[0], across[1]]);
+    same(&both, &again);
+
+    let (mixed, _) = split(&[(0, [0.5, 0.5]), across[0], (1, [1.5, 0.5]), across[1]]);
+    assert_eq!(mixed.star_points()[0].spacing, 0.5);
+}
+
 /// The n-gon's charts with the given lines and their joins (a test cage that may break rule (Z)),
 /// and their number of points.
 fn kites(n: usize, lines: &[f64]) -> (Vec<ChartDef>, Vec<Join>, usize) {

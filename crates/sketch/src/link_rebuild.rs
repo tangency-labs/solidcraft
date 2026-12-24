@@ -11,7 +11,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
 use super::{LCurve, Layout, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
-use crate::model::{ConstraintKind, Result, Sketch};
+use crate::model::{ConstraintKind, CurveKind, Result, Sketch};
 
 /// Positions closer than this, relative to their distance from the origin, are one place.
 const TOL: f64 = 1e-6;
@@ -808,11 +808,17 @@ impl Sketch {
         let mut curve_flags: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         let mut reversed = BTreeSet::new();
         let mut unknown_direction = BTreeSet::new();
+        let mut turned = Vec::new();
         for (k, (j, dir)) in &identities {
             if let (Some(new), Some(old)) = (self.curves.get(first_curve + j), curves.get(*k).and_then(|c| self.curves.get(*c))) {
                 curve_ids.insert(new.id.clone(), old.id.clone());
                 curve_flags.insert(new.id.clone(), (old.construction, old.centerline));
                 match dir {
+                    // A line read back from its other end keeps the way it ran: what turns about it
+                    // (a plane at an angle, #38476) or was offset from it stays on its side.
+                    Some(true) if matches!(new.kind, CurveKind::Line { .. }) => {
+                        turned.push(first_curve + j);
+                    }
                     Some(true) => {
                         reversed.insert(old.id.clone());
                     }
@@ -821,6 +827,11 @@ impl Sketch {
                         unknown_direction.insert(old.id.clone());
                     }
                 }
+            }
+        }
+        for i in turned {
+            if let Some(CurveKind::Line { a, b }) = self.curves.get_mut(i).map(|c| &mut c.kind) {
+                std::mem::swap(a, b);
             }
         }
         // The halves of a circle that is one curve now: the first half's id names the circle.
