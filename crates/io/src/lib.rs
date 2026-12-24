@@ -171,6 +171,7 @@ pub mod safe_zip;
 pub mod sdf;
 mod sketch2d;
 mod step_pmi;
+pub mod step_xml;
 mod svg;
 mod svg_out;
 /// Explicit development-test seams; absent from ordinary production builds.

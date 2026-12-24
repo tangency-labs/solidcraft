@@ -1,0 +1,937 @@
+//! STEP XML (`.stpx`): the product structure of an assembly as AP242 Domain Model XML
+//! (ISO/TS 10303-4442), which names the files its parts' geometry is in. This module reads the XML
+//! into plain values and nothing else: it opens no file, builds no body and works out no placement.
+//! The caller finds the files and places the parts.
+//!
+//! AP242 Edition 3 is read; the other schemas are told apart by name ([`Schema`]) and refused. How
+//! the elements are used is taken from the MBx-IF recommended practices "AP242 Domain Model XML
+//! Product & Assembly Structure" 4.0; the section numbers below are that document's.
+//!
+//! What the reader makes of a file:
+//! - a [`Part`] for each view of a part that is placed in an assembly or stands at the top (5.1);
+//! - a [`Usage`] for each `NextAssemblyOccurrenceUsage` (7.1), with its [`Placement`] as the file
+//!   writes it (7.3) and the unit of length that holds there (6.1, 7.3.1);
+//! - a [`File`] for each file a part's geometry is in (6.1.1, 9.1, 11.1, 11.2);
+//! - and what it did not take: a count by type ([`Read::skipped`]) and a sentence for each thing the
+//!   user should know of ([`Read::warnings`]). Something the reader doesn't know never fails the
+//!   file (4.2.2).
+//!
+//! The file is untrusted. The XML is read by [`tree`]; here the assembly is checked to hold no part
+//! inside itself, to nest no deeper than [`MAX_LEVELS`] and to place no more than
+//! [`MAX_PLACEMENTS`] parts, counted with every repetition of a subassembly.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+mod schema;
+mod tree;
+
+pub use schema::Schema;
+use tree::Tree;
+
+/// Deepest nesting of assemblies.
+pub const MAX_LEVELS: usize = 40;
+/// Most parts placed, each repetition of a subassembly counted with all that is in it.
+pub const MAX_PLACEMENTS: usize = 100_000;
+/// Longest name kept, in characters.
+const MAX_NAME: usize = 500;
+
+/// Why a file is not read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("this is an XML file but not STEP XML: its root element is `{0}`, and STEP XML has `Uos` with an AP242 schema")]
+    NotStepXml(String),
+    #[error("this is STEP data in XML by ISO 10303-28, which SolidCraft does not read; it reads STEP XML of AP242 Edition 3")]
+    Part28,
+    #[error("this STEP XML file is written by {0}, which SolidCraft does not read yet; it reads AP242 Edition 3")]
+    Edition(Schema),
+    #[error("this STEP XML file names a schema SolidCraft does not know (`{0}`); it reads AP242 Edition 3")]
+    UnknownSchema(String),
+    #[error("the STEP XML file has a document type definition (DOCTYPE), which SolidCraft does not read")]
+    DocType,
+    #[error("the STEP XML file refers to the entity `&{0};`, which SolidCraft does not read")]
+    Entity(String),
+    #[error("the STEP XML file is not well-formed at byte {at}: {why}")]
+    Syntax { at: u64, why: String },
+    #[error("the STEP XML file ends before its last element is closed: it is cut off")]
+    Truncated,
+    #[error("the STEP XML file has more elements than SolidCraft reads")]
+    TooManyElements,
+    #[error("the STEP XML file nests its elements more than {0} deep")]
+    TooDeep(usize),
+    #[error("the assembly contains itself: {0}")]
+    Cycle(String),
+    #[error("the assembly nests more than {MAX_LEVELS} levels deep")]
+    TooManyLevels,
+    #[error("the assembly places more than {MAX_PLACEMENTS} parts")]
+    TooManyPlacements,
+    #[error("the STEP XML file gives positions in `{0}`, a unit of length SolidCraft does not know")]
+    UnknownUnit(String),
+    #[error("the STEP XML file names no assembly and no part with a geometry file")]
+    Nothing,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<Error> for crate::IoError {
+    fn from(e: Error) -> Self {
+        crate::IoError::Invalid(e.to_string())
+    }
+}
+
+/// An assembly as a STEP XML file has it: plain values, in the file's own units.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Structure {
+    pub schema: Schema,
+    pub header: Header,
+    pub parts: Vec<Part>,
+    pub files: Vec<File>,
+    /// The parts, by index, that are placed in no other: the file's top assemblies and loose parts.
+    pub tops: Vec<usize>,
+}
+
+/// The file's `Header` (4.1.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Header {
+    pub name: Option<String>,
+    pub time_stamp: Option<String>,
+    pub originating_system: Option<String>,
+    pub preprocessor_version: Option<String>,
+}
+
+/// A part or an assembly, once however often it is placed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Part {
+    /// Its number: the `Id` of the `Part`.
+    pub number: Option<String>,
+    pub name: Option<String>,
+    /// The `Id` of the `PartVersion`.
+    pub version: Option<String>,
+    /// The files, by index, its own shape is in. More than one when the model is split.
+    pub geometry: Vec<usize>,
+    /// Files that hold the same shape another way (a simplified form, another format).
+    pub alternatives: Vec<usize>,
+    /// The parts placed in it.
+    pub children: Vec<Usage>,
+}
+
+impl Part {
+    /// What to call it: its name, else its number.
+    pub fn label(&self) -> &str {
+        self.name.as_deref().or(self.number.as_deref()).unwrap_or("unnamed part")
+    }
+}
+
+/// One placement of a part in an assembly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Usage {
+    /// The part placed, by index.
+    pub part: usize,
+    /// The occurrence's own name (`bolt.1`).
+    pub name: Option<String>,
+    pub placement: Placement,
+}
+
+/// Where a part sits in its assembly, as the file writes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+    /// The part's coordinates are the assembly's.
+    Same,
+    /// A `CartesianTransformation`: where the part's x, y and z axes point in the assembly, in that
+    /// order, and where its origin is (7.3.1: the matrix is written axis by axis,
+    /// `xx xy xz yx yy yz zx zy zz`).
+    Axes { axes: [[f64; 3]; 3], origin: [f64; 3], unit: LengthUnit },
+    /// Two frames that coincide: `from` in the part, `to` in the assembly (7.3.2).
+    Frames { from: Frame, to: Frame },
+}
+
+/// An `AxisPlacement` in its own coordinate space (6.1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub position: [f64; 3],
+    /// Its z direction; (0, 0, 1) when the file gives none.
+    pub axis: Option<[f64; 3]>,
+    /// Its x direction; (1, 0, 0) when the file gives none.
+    pub ref_direction: Option<[f64; 3]>,
+    pub unit: LengthUnit,
+}
+
+/// A unit of length (4.6.1, Annex E): its name, the prefix before it, and its millimetres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LengthUnit {
+    pub name: &'static str,
+    pub prefix: Option<&'static str>,
+    pub mm: f64,
+}
+
+impl LengthUnit {
+    pub const MILLIMETRE: Self = Self { name: "metre", prefix: Some("milli"), mm: 1.0 };
+
+    /// The unit `name` with `prefix` before it (any case); `None` when either is not known.
+    pub fn of(name: &str, prefix: Option<&str>) -> Option<Self> {
+        const UNITS: &[(&str, f64)] =
+            &[("metre", 1000.0), ("inch", 25.4), ("foot", 304.8), ("yard", 914.4), ("mile", 1_609_344.0), ("thou", 0.0254), ("mil", 0.0254)];
+        const PREFIXES: &[(&str, f64)] = &[
+            ("exa", 1e18),
+            ("peta", 1e15),
+            ("tera", 1e12),
+            ("giga", 1e9),
+            ("mega", 1e6),
+            ("kilo", 1e3),
+            ("hecto", 1e2),
+            ("deca", 1e1),
+            ("deci", 1e-1),
+            ("centi", 1e-2),
+            ("milli", 1e-3),
+            ("micro", 1e-6),
+            ("nano", 1e-9),
+            ("pico", 1e-12),
+            ("femto", 1e-15),
+            ("atto", 1e-18),
+        ];
+        let name = if name.eq_ignore_ascii_case("meter") { "metre" } else { name };
+        let (name, mm) = UNITS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+        let Some(prefix) = prefix else { return Some(Self { name, prefix: None, mm: *mm }) };
+        let (prefix, times) = PREFIXES.iter().find(|(p, _)| p.eq_ignore_ascii_case(prefix))?;
+        Some(Self { name, prefix: Some(prefix), mm: mm * times })
+    }
+}
+
+/// A file a part's geometry is in (`DigitalFile`, 9.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct File {
+    /// Its path as the file writes it: relative to the XML file, with `/` or `\` between folders.
+    /// Not checked in any way.
+    pub path: String,
+    /// The format the file is said to have (`ISO 10303-242`, `ISO 14306 JT`).
+    pub format: Option<String>,
+}
+
+/// What [`read`] makes of a file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Read {
+    pub structure: Structure,
+    /// How many objects of each type the reader has no use for.
+    pub skipped: BTreeMap<String, usize>,
+    /// What was left out or taken for granted, a sentence each.
+    pub warnings: Vec<String>,
+}
+
+/// Whether `bytes` are XML, by their start: a STEP file in its text form never starts with `<`.
+pub fn is_xml(bytes: &[u8]) -> bool {
+    let (text, skip) = match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => (rest, 1),
+        [0xFF, 0xFE, rest @ ..] => (rest, 2),
+        [0xFE, 0xFF, _, rest @ ..] => (rest, 2),
+        rest => (rest, 1),
+    };
+    text.iter().step_by(skip).find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
+}
+
+/// Read a STEP XML file's product structure.
+///
+/// # Errors
+/// [`Error`]: another schema, XML that is broken or asks for what is not read, or an assembly that
+/// can't be one.
+pub fn read(bytes: &[u8]) -> Result<Read> {
+    let tree = Tree::read(&decoded(bytes))?;
+    Reading::new(&tree).run()
+}
+
+/// The file's text, in the encoding its byte order mark or its XML declaration names; UTF-8 without.
+fn decoded(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    let named = || {
+        let start = bytes.get(..bytes.len().min(200)).unwrap_or_default();
+        let declaration = String::from_utf8_lossy(start.split(|b| *b == b'>').next().unwrap_or_default()).into_owned();
+        let (_, value) = declaration.strip_prefix("<?xml")?.split_once("encoding")?;
+        let value = value.trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        encoding_rs::Encoding::for_label(value.get(1..)?.split(quote).next()?.as_bytes())
+    };
+    // A byte order mark wins over the declaration.
+    named().unwrap_or(encoding_rs::UTF_8).decode(bytes).0
+}
+
+/// A string that says there is no value (4.2.1), or none at all.
+fn is_unset(value: &str) -> bool {
+    matches!(value.trim(), "" | "/NULL" | "/ANY" | "/UNSET")
+}
+
+/// A name or an identifier as the file gives it, cut to [`MAX_NAME`]; `None` when it says nothing.
+fn stated(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    (!is_unset(value)).then(|| value.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect())
+}
+
+/// `1 part` or `3 parts`.
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// `N` finite numbers with space or commas between them, as the file writes a vector or a matrix.
+fn numbers<const N: usize>(text: &str) -> Option<[f64; N]> {
+    let mut out = [0.0; N];
+    let mut given = text.split(|c: char| c == ',' || c.is_whitespace()).filter(|n| !n.is_empty());
+    for slot in &mut out {
+        *slot = given.next()?.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    }
+    given.next().is_none().then_some(out)
+}
+
+/// A view of a part, found in the first pass.
+struct View {
+    node: usize,
+    version: usize,
+    part: usize,
+}
+
+struct Reading<'a> {
+    tree: &'a Tree,
+    by_uid: HashMap<&'a str, usize>,
+    /// The unit positions are in where their coordinate space names none.
+    default_unit: Option<LengthUnit>,
+    /// Positions read as millimetres because the file names no unit for them.
+    unitless: usize,
+    /// Axis placements whose reference direction has no length.
+    no_direction: usize,
+    skipped: BTreeMap<String, usize>,
+    warnings: Vec<String>,
+}
+
+impl<'a> Reading<'a> {
+    fn new(tree: &'a Tree) -> Self {
+        let mut by_uid = HashMap::new();
+        for node in tree.all() {
+            if let Some(uid) = tree.uid(node) {
+                by_uid.entry(uid).or_insert(node);
+            }
+        }
+        Self {
+            tree,
+            by_uid,
+            default_unit: None,
+            unitless: 0,
+            no_direction: 0,
+            skipped: tree.passed.clone(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn run(mut self) -> Result<Read> {
+        let tree = self.tree;
+        let objects: Vec<usize> = tree.each(0, "DataContainer").flat_map(|c| tree.children(c)).collect();
+        for context in objects.iter().filter(|o| tree.name(**o) == "ExchangeContext") {
+            if let Some(unit) = tree.child(*context, "DefaultUnit").and_then(|u| self.referred(u)) {
+                self.default_unit = self.default_unit.or(self.length_unit(unit)?);
+            }
+        }
+        for shape in objects.iter().flat_map(|o| tree.each(*o, "Representations")).flat_map(|r| tree.each(r, "Representation")) {
+            if !is_geometric_model(self.kind(shape)) {
+                self.skip(self.kind(shape));
+            }
+        }
+        let views = self.views(&objects);
+        let usages = self.usages(&views)?;
+        let placed = nesting(&usages, |view| self.label(views.get(view)))?;
+        let shapes = self.shapes(&views);
+        let tops = self.tops(&views, &usages, &shapes);
+        if tops.iter().filter_map(|t| placed.get(*t)).fold(0usize, |sum, n| sum.saturating_add(*n)) > MAX_PLACEMENTS {
+            return Err(Error::TooManyPlacements);
+        }
+        // Any search the tree broke off has given up part of the file.
+        if tree.is_exhausted() {
+            return Err(Error::TooManyElements);
+        }
+        if tops.is_empty() {
+            return Err(Error::Nothing);
+        }
+        self.say_what_was_assumed();
+        let structure = self.structure(&views, &usages, &shapes, &tops);
+        Ok(Read { structure, skipped: self.skipped, warnings: self.warnings })
+    }
+
+    fn say_what_was_assumed(&mut self) {
+        if self.unitless > 0 {
+            let positions = counted(self.unitless, "position", "positions");
+            self.warnings.push(format!("the file names no unit of length for {positions}: read as millimetres"));
+        }
+        if self.no_direction > 0 {
+            let frames = counted(self.no_direction, "axis placement gives", "axis placements give");
+            self.warnings.push(format!("{frames} a reference direction of no length: read as if none was given"));
+        }
+    }
+
+    /// One more object of type `kind` the reader has no use for.
+    fn skip(&mut self, kind: &str) {
+        tree::count(&mut self.skipped, kind);
+    }
+
+    /// The element `node` refers to.
+    fn referred(&self, node: usize) -> Option<usize> {
+        self.by_uid.get(self.tree.uid_ref(node)?).copied()
+    }
+
+    /// The object at `node`: the one it refers to, or the element itself when it is written there.
+    fn object(&self, node: usize) -> Option<usize> {
+        if self.tree.uid_ref(node).is_some() { self.referred(node) } else { Some(node) }
+    }
+
+    /// The type of an object: what `xsi:type` says, else the element's name.
+    fn kind(&self, node: usize) -> &'a str {
+        self.tree.kind(node).unwrap_or_else(|| self.tree.name(node))
+    }
+
+    /// An identifier (4.6.6): the value of `<Id id="…"/>`, or that of one `Identifier` in it. Of
+    /// several, the one for exchange, then the one that identifies the object, then the first.
+    fn id(&self, node: usize) -> Option<String> {
+        self.identifier(self.tree.child(node, "Id")?)
+    }
+
+    /// The identifier written in `holder` (an `Id`, the `Source` of a file).
+    fn identifier(&self, holder: usize) -> Option<String> {
+        let tree = self.tree;
+        if let Some(own) = stated(tree.id(holder)) {
+            return Some(own);
+        }
+        let set = tree.child(holder, "IdentifierSet").unwrap_or(holder);
+        let role = |i: usize| match tree.role(i).and_then(|r| self.by_uid.get(r)).and_then(|class| self.id(*class)) {
+            Some(role) if role.eq_ignore_ascii_case("exchange identification information") => 0,
+            Some(role) if role.eq_ignore_ascii_case("identification information") => 1,
+            _ => 2,
+        };
+        let given = tree.each(set, "Identifier").filter(|i| stated(tree.id(*i)).is_some());
+        given.min_by_key(|i| role(*i)).and_then(|i| stated(tree.id(i))).or_else(|| stated(tree.text(tree.child(holder, "IdentifierString")?)))
+    }
+
+    /// The text of a `Name` (4.6.7): the plain one, or the first of those given by language.
+    fn name(&self, node: usize) -> Option<String> {
+        let tree = self.tree;
+        let name = tree.child(node, "Name")?;
+        let holder = tree.child(name, "Descriptor").and_then(|d| tree.child(d, "Text")).unwrap_or(name);
+        let text = tree.child(holder, "CharacterString").into_iter().chain(tree.each(holder, "LocalizedString"));
+        text.filter_map(|t| stated(tree.text(t))).next()
+    }
+
+    /// The class an element names: the words in it, or the identifier of the `Class` it refers to.
+    fn class(&self, node: usize) -> Option<String> {
+        let tree = self.tree;
+        let words = ["ClassString", "ProxyString"].iter().find_map(|name| tree.child(node, name)).and_then(|c| stated(tree.text(c)));
+        words.or_else(|| self.id(self.referred(tree.child(node, "Class")?)?))
+    }
+
+    /// Whether one of the classifications of `node` is `class` (4.6.5).
+    fn classified(&self, node: usize, class: &str) -> bool {
+        let tree = self.tree;
+        tree.each(node, "ClassifiedAs")
+            .flat_map(|c| tree.each(c, "Classification"))
+            .filter_map(|c| self.object(c))
+            .filter_map(|c| tree.child(c, "Class").and_then(|named| self.class(named)))
+            .any(|c| c.eq_ignore_ascii_case(class))
+    }
+
+    /// What to call the part of a view in a message.
+    fn label(&self, view: Option<&View>) -> String {
+        view.and_then(|v| self.name(v.part).or_else(|| self.id(v.part))).unwrap_or_else(|| "unnamed part".into())
+    }
+
+    /// The unit of length `node` (a `Unit`) is; `None` for a unit of something else.
+    fn length_unit(&self, node: usize) -> Result<Option<LengthUnit>> {
+        let tree = self.tree;
+        let word = |name: &str| tree.child(node, name).and_then(|c| self.class(c));
+        if tree.name(node) != "Unit" || word("Quantity").is_some_and(|q| !q.eq_ignore_ascii_case("length")) {
+            return Ok(None);
+        }
+        let (name, prefix) = (word("Name").unwrap_or_default(), word("Prefix"));
+        let known = LengthUnit::of(&name, prefix.as_deref());
+        known.map(Some).ok_or_else(|| Error::UnknownUnit(prefix.unwrap_or_default() + &name))
+    }
+
+    /// The unit of length of the coordinate space around `node`, else the file's default (7.3.1).
+    fn unit_around(&self, node: Option<usize>) -> Result<Option<LengthUnit>> {
+        let tree = self.tree;
+        if let Some(units) = node.and_then(|n| tree.around(n, "RepresentationContext")).and_then(|c| tree.child(c, "Units")) {
+            for unit in tree.each(units, "Unit").filter_map(|u| self.object(u)) {
+                if let Some(unit) = self.length_unit(unit)? {
+                    return Ok(Some(unit));
+                }
+            }
+        }
+        Ok(self.default_unit)
+    }
+
+    /// The views of the file's parts, in the order of the file.
+    fn views(&mut self, objects: &[usize]) -> Vec<View> {
+        let tree = self.tree;
+        let mut views = Vec::new();
+        for part in objects.iter().copied().filter(|o| tree.name(*o) == "Part") {
+            for version in tree.each(part, "Versions").flat_map(|v| tree.each(v, "PartVersion")) {
+                for node in tree.each(version, "Views").flat_map(|v| tree.each(v, "PartView")) {
+                    views.push(View { node, version, part });
+                }
+            }
+        }
+        views
+    }
+
+    /// The parts placed in each view, by the index of their view.
+    fn usages(&mut self, views: &[View]) -> Result<Vec<Vec<Usage>>> {
+        let tree = self.tree;
+        let view_of: HashMap<usize, usize> = views.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
+        let (mut lost, mut special, mut unplaced) = (0, 0, 0);
+        let mut out = Vec::with_capacity(views.len());
+        let mut used = HashSet::new();
+        for view in views {
+            let mut children = Vec::new();
+            for usage in tree.each(view.node, "ViewOccurrenceRelationship") {
+                if self.kind(usage) != "NextAssemblyOccurrenceUsage" {
+                    self.skip(self.kind(usage));
+                    continue;
+                }
+                let occurrence = tree.child(usage, "Related").and_then(|r| self.referred(r)).filter(|o| tree.name(*o) == "Occurrence");
+                let Some(occurrence) = occurrence else {
+                    lost += 1;
+                    continue;
+                };
+                used.insert(occurrence);
+                // Another part that may take the place of one that is placed too (7.5.3).
+                if self.classified(usage, "alternative") {
+                    self.skip("alternative NextAssemblyOccurrenceUsage");
+                    continue;
+                }
+                match self.kind(occurrence) {
+                    "SingleOccurrence" | "Occurrence" => {}
+                    // A place of its own for a part deep in a subassembly (7.2): the part is shown
+                    // where the subassembly has it.
+                    "SpecifiedOccurrence" => {
+                        special += 1;
+                        continue;
+                    }
+                    other => {
+                        self.skip(other);
+                        continue;
+                    }
+                }
+                let Some(child) = tree.around(occurrence, "PartView").and_then(|v| view_of.get(&v).copied()) else {
+                    lost += 1;
+                    continue;
+                };
+                let name = self.id(occurrence);
+                let placement = match tree.child(usage, "Placement") {
+                    Some(given) => self.placement(given, view, views.get(child))?,
+                    None => {
+                        unplaced += 1;
+                        Some(Placement::Same)
+                    }
+                };
+                match placement {
+                    Some(placement) => children.push(Usage { part: child, name, placement }),
+                    None => {
+                        let (what, whole) = (name.unwrap_or_else(|| self.label(views.get(child))), self.label(Some(view)));
+                        self.warnings.push(format!("`{what}` was left out of `{whole}`: its position can't be read or is not a rigid one"));
+                    }
+                }
+            }
+            out.push(children);
+        }
+        let free = tree.all().filter(|n| tree.name(*n) == "Occurrence" && !used.contains(n) && self.kind(*n) != "SpecifiedOccurrence").count();
+        if lost > 0 {
+            let placements = counted(lost, "placement names a part", "placements name parts");
+            self.warnings.push(format!("{placements} the file does not contain: left out"));
+        }
+        if special > 0 {
+            let positions = counted(special, "position", "positions");
+            self.warnings.push(format!("{positions} given for one use of a subassembly only: the parts are where the subassembly has them"));
+        }
+        if unplaced > 0 {
+            let placements = counted(unplaced, "placement has", "placements have");
+            self.warnings.push(format!("{placements} no position: put at the origin of the assembly"));
+        }
+        if free > 0 {
+            let occurrences = counted(free, "occurrence is placed", "occurrences are placed");
+            self.warnings.push(format!("{occurrences} in no assembly: left out"));
+        }
+        Ok(out)
+    }
+
+    /// Where a `Placement` puts `child` in the assembly `view`; `None` when it can't be read, or is
+    /// scaled or mirrored, which a placement must not be (7.3, 7.7).
+    fn placement(&mut self, given: usize, view: &View, child: Option<&View>) -> Result<Option<Placement>> {
+        let tree = self.tree;
+        let shape = |v: &View| tree.child(v.node, "DefiningGeometry").and_then(|g| self.referred(g));
+        if let Some(matrix) = tree.child(given, "CartesianTransformation").and_then(|t| self.object(t)) {
+            let unit = self.unit_around(shape(view))?;
+            return Ok(self.axes(matrix, unit));
+        }
+        // One for each shape of the part: that of its own shape, else the first.
+        let own = child.and_then(shape);
+        let relations: Vec<usize> = ["RepresentationRelationship", "GeometricRepresentationRelationship"]
+            .iter()
+            .flat_map(|name| tree.each(given, name))
+            .filter_map(|r| self.object(r))
+            .collect();
+        let of_own = relations.iter().find(|r| own.is_some() && tree.child(**r, "Related").and_then(|s| self.referred(s)) == own);
+        let Some(relation) = of_own.or(relations.first()).copied() else { return Ok(None) };
+        if self.classified(relation, "mirroring") {
+            return Ok(None);
+        }
+        Ok(match self.kind(relation) {
+            "GeometricRepresentationRelationshipWithSameCoordinateSpace" => Some(Placement::Same),
+            "GeometricRepresentationRelationshipWithCartesianTransformation" => {
+                let unit = self.unit_around(Some(relation))?;
+                tree.child(relation, "Transformation").and_then(|t| self.object(t)).and_then(|t| self.axes(t, unit))
+            }
+            "GeometricRepresentationRelationshipWithPlacementTransformation" => {
+                let from = self.frame(tree.child(relation, "Origin"))?;
+                let to = self.frame(tree.child(relation, "Target"))?;
+                from.zip(to).map(|(from, to)| Placement::Frames { from, to })
+            }
+            _ => None,
+        })
+    }
+
+    /// The numbers of a `CartesianTransformation` (7.3.1).
+    fn axes(&mut self, node: usize, unit: Option<LengthUnit>) -> Option<Placement> {
+        let tree = self.tree;
+        let text = |name: &str| tree.child(node, name).and_then(|n| tree.text(n));
+        let scale = text("Scale").map_or(Some(1.0), |s| s.parse::<f64>().ok())?;
+        if (scale - 1.0).abs() > 1e-9 {
+            return None;
+        }
+        let [xx, xy, xz, yx, yy, yz, zx, zy, zz] = numbers(text("RotationMatrix")?)?;
+        let origin = numbers(text("TranslationVector")?)?;
+        let unit = self.unit_of(origin, unit);
+        Some(Placement::Axes { axes: [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]], origin, unit })
+    }
+
+    /// The `AxisPlacement` that `given` refers to.
+    fn frame(&mut self, given: Option<usize>) -> Result<Option<Frame>> {
+        let tree = self.tree;
+        let Some(node) = given.and_then(|g| self.object(g)).filter(|n| self.kind(*n) == "AxisPlacement") else { return Ok(None) };
+        let unit = self.unit_around(Some(node))?;
+        let Some(position) = tree.child(node, "Position").and_then(|p| tree.text(p)).and_then(numbers) else { return Ok(None) };
+        let mut directions = [None; 2];
+        for (slot, name) in directions.iter_mut().zip(["Axis", "RefDirection"]) {
+            let Some(text) = tree.child(node, name).and_then(|d| tree.text(d)) else { continue };
+            let Some(direction) = numbers::<3>(text) else { return Ok(None) };
+            if direction.iter().all(|c| *c == 0.0) {
+                self.no_direction += 1;
+            } else {
+                *slot = Some(direction);
+            }
+        }
+        let [axis, ref_direction] = directions;
+        Ok(Some(Frame { position, axis, ref_direction, unit: self.unit_of(position, unit) }))
+    }
+
+    /// `unit`, or millimetres where the file names none; counted when `position` depends on it.
+    fn unit_of(&mut self, position: [f64; 3], unit: Option<LengthUnit>) -> LengthUnit {
+        if unit.is_none() && position.iter().any(|c| *c != 0.0) {
+            self.unitless += 1;
+        }
+        unit.unwrap_or(LengthUnit::MILLIMETRE)
+    }
+
+    /// The files of each view's shape.
+    fn shapes(&mut self, views: &[View]) -> Vec<Shape> {
+        let tree = self.tree;
+        // A relationship that places a part in an assembly is no part of the assembly's own shape.
+        let placing: HashSet<usize> = tree
+            .all()
+            .filter(|n| tree.name(*n) == "Placement")
+            .flat_map(|p| tree.children(p))
+            .filter_map(|r| self.referred(r))
+            .collect();
+        let mut out = Vec::with_capacity(views.len());
+        for view in views {
+            let defining: Vec<usize> = tree.each(view.node, "DefiningGeometry").collect();
+            let auxiliary: Vec<usize> =
+                tree.each(view.node, "AuxiliaryGeometry").flat_map(|a| tree.each(a, "GeometricModel")).collect();
+            let defining = self.files_of(&defining, &placing);
+            let auxiliary = self.files_of(&auxiliary, &placing);
+            let documents = self.documents(view);
+            // Without a geometric model, the documents a part must conform to hold its shape (11.1).
+            let (geometry, others) = if defining.is_empty() {
+                (documents.into_iter().filter(|d| !auxiliary.contains(d)).collect(), auxiliary)
+            } else {
+                (defining, auxiliary.into_iter().chain(documents).collect())
+            };
+            let mut shape = Shape { geometry: distinct(geometry), alternatives: distinct(others) };
+            shape.alternatives.retain(|f| !shape.geometry.contains(f));
+            out.push(shape);
+        }
+        out
+    }
+
+    /// The files the geometric models `given` refers to are in: each model's own file, and those of
+    /// the models it is made of in the same place (geometry of an assembly, 11.1; a split model).
+    fn files_of(&self, given: &[usize], placing: &HashSet<usize>) -> Vec<usize> {
+        let tree = self.tree;
+        let mut open: Vec<usize> = given.iter().rev().filter_map(|g| self.referred(*g)).collect();
+        let (mut seen, mut files) = (HashSet::new(), Vec::new());
+        while let Some(model) = open.pop() {
+            if !seen.insert(model) {
+                continue;
+            }
+            files.extend(tree.child(model, "ExternalFile").and_then(|f| self.object(f)).filter(|f| tree.name(*f) == "File"));
+            let parts = tree.each(model, "RepresentationRelationship").filter(|r| {
+                matches!(
+                    self.kind(*r),
+                    "GeometricRepresentationRelationshipWithSameCoordinateSpace" | "GeneralGeometricRepresentationRelationship"
+                ) && !placing.contains(r)
+                    && !self.classified(*r, "mirroring")
+            });
+            let related: Vec<usize> = parts.filter_map(|r| tree.child(r, "Related").and_then(|m| self.referred(m))).collect();
+            open.extend(related.into_iter().rev());
+        }
+        files
+    }
+
+    /// The files of the documents a view must conform to (11.1, 11.2), without those that are no
+    /// model of it (a drawing, a manual).
+    fn documents(&mut self, view: &View) -> Vec<usize> {
+        const NO_MODEL: &[&str] =
+            &["catalogue", "manual", "specification", "NC data", "FE data", "sample data", "process plan", "check plan", "drawing"];
+        let tree = self.tree;
+        let mut files = Vec::new();
+        for assignment in tree.each(view.node, "DocumentAssignment") {
+            let mandatory = tree.child(assignment, "Role").and_then(|r| self.class(r)).is_none_or(|r| r.eq_ignore_ascii_case("mandatory"));
+            let document = tree.child(assignment, "AssignedDocument").and_then(|d| self.referred(d));
+            let Some(document) = document.filter(|_| mandatory) else {
+                self.skip(self.kind(assignment));
+                continue;
+            };
+            let versions = |d: usize| tree.each(d, "Versions").flat_map(|v| tree.each(v, "DocumentVersion")).collect::<Vec<_>>();
+            let definitions = |v: usize| tree.each(v, "Views").flat_map(|w| tree.each(w, "DocumentDefinition")).collect::<Vec<_>>();
+            let definitions = match tree.name(document) {
+                "File" => {
+                    files.push(document);
+                    Vec::new()
+                }
+                "Document" => versions(document).into_iter().flat_map(definitions).collect(),
+                "DocumentVersion" => definitions(document),
+                "DocumentDefinition" => vec![document],
+                _ => Vec::new(),
+            };
+            let listed = definitions.into_iter().flat_map(|d| tree.each(d, "Files")).flat_map(|f| tree.each(f, "DigitalFile"));
+            files.extend(listed.filter_map(|f| self.object(f)).filter(|f| tree.name(*f) == "File"));
+        }
+        files.retain(|file| {
+            let kind = tree.child(*file, "FileType").and_then(|t| self.class(t)).unwrap_or_default();
+            let model = !NO_MODEL.iter().any(|n| n.eq_ignore_ascii_case(&kind));
+            if !model {
+                tree::count(&mut self.skipped, &format!("DigitalFile of type {kind}"));
+            }
+            model
+        });
+        files
+    }
+
+    /// The views that stand at the top, by index: one for each part placed nowhere, the newest version
+    /// with something in it, and of its views the one of mechanical design (5.1.6).
+    fn tops(&mut self, views: &[View], usages: &[Vec<Usage>], shapes: &[Shape]) -> Vec<usize> {
+        let tree = self.tree;
+        let used: HashSet<usize> = usages.iter().flatten().map(|u| u.part).collect();
+        let has_content = |i: usize| usages.get(i).is_some_and(|u| !u.is_empty()) || shapes.get(i).is_some_and(|s| !s.is_empty());
+        let mechanical = |v: &View| {
+            let context = tree.child(v.node, "InitialContext").and_then(|c| self.referred(c));
+            let domain = context.and_then(|c| tree.child(c, "ApplicationDomain")).and_then(|d| self.class(d));
+            domain.is_some_and(|d| d.eq_ignore_ascii_case("mechanical design"))
+        };
+        let (mut tops, mut more, mut bare) = (Vec::new(), 0, 0);
+        let mut first = 0;
+        for part in views.chunk_by(|a, b| a.part == b.part) {
+            let own = first..first + part.len();
+            first = own.end;
+            let free = own.clone().filter(|i| !used.contains(i)).count();
+            if free < part.len() {
+                more += free;
+                continue;
+            }
+            let filled: Vec<(usize, &View)> = own.zip(part).filter(|(i, _)| has_content(*i)).collect();
+            let Some((_, newest)) = filled.last() else {
+                bare += 1;
+                continue;
+            };
+            let of_newest = || filled.iter().filter(|(_, v)| v.version == newest.version);
+            tops.extend(of_newest().find(|(_, v)| mechanical(v)).or_else(|| of_newest().next()).map(|(i, _)| *i));
+            more += free - 1;
+        }
+        if more > 0 {
+            self.warnings.push(format!("{} of parts not read", counted(more, "more version or view", "more versions or views")));
+        }
+        if bare > 0 {
+            let parts = counted(bare, "part has", "parts have");
+            self.warnings.push(format!("{parts} no geometry and no place in an assembly: left out"));
+        }
+        tops
+    }
+
+    /// The parts under `tops`, with the files they name.
+    fn structure(&self, views: &[View], usages: &[Vec<Usage>], shapes: &[Shape], tops: &[usize]) -> Structure {
+        let tree = self.tree;
+        let header = tree.child(0, "Header");
+        let line = |name: &str| header.and_then(|h| tree.child(h, name)).and_then(|n| stated(tree.text(n)));
+        let mut out = Structure {
+            schema: tree.schema,
+            header: Header {
+                name: line("Name"),
+                time_stamp: line("TimeStamp"),
+                originating_system: line("OriginatingSystem"),
+                preprocessor_version: line("PreprocessorVersion"),
+            },
+            ..Default::default()
+        };
+        // Views in the order they are reached, and where each went.
+        let mut order: Vec<usize> = Vec::new();
+        let mut index: HashMap<usize, usize> = HashMap::new();
+        let mut reach = |view: usize, order: &mut Vec<usize>| {
+            *index.entry(view).or_insert_with(|| {
+                order.push(view);
+                order.len() - 1
+            })
+        };
+        out.tops = tops.iter().map(|t| reach(*t, &mut order)).collect();
+        let mut file_of: HashMap<usize, usize> = HashMap::new();
+        let mut next = 0;
+        while let Some(at) = order.get(next).copied() {
+            next += 1;
+            let mut part = Part::default();
+            if let Some(view) = views.get(at) {
+                part.number = self.id(view.part);
+                part.name = self.name(view.part);
+                part.version = self.id(view.version);
+            }
+            for usage in usages.get(at).into_iter().flatten() {
+                part.children.push(Usage { part: reach(usage.part, &mut order), ..usage.clone() });
+            }
+            if let Some(shape) = shapes.get(at) {
+                let mut listed = |nodes: &[usize]| -> Vec<usize> {
+                    let place = |node: &usize| {
+                        *file_of.entry(*node).or_insert_with(|| {
+                            out.files.push(self.file(*node));
+                            out.files.len() - 1
+                        })
+                    };
+                    nodes.iter().map(place).collect()
+                };
+                part.geometry = listed(&shape.geometry);
+                part.alternatives = listed(&shape.alternatives);
+            }
+            out.parts.push(part);
+        }
+        out
+    }
+
+    /// Where a `DigitalFile` is (9.1): its first location's folder and name, else its identifier.
+    fn file(&self, node: usize) -> File {
+        let tree = self.tree;
+        let format = tree.child(node, "FileFormat").and_then(|f| self.object(f)).and_then(|f| tree.child(f, "DataFormat"));
+        let format = format.and_then(|f| self.class(f));
+        let item = tree.child(node, "Locations").and_then(|l| tree.child(l, "ExternalItem")).and_then(|i| self.object(i));
+        let mut folder = item.and_then(|i| tree.child(i, "Source")).and_then(|s| self.identifier(s));
+        let mut name = item.and_then(|i| self.id(i));
+        if item.is_none()
+            && let Some(location) = tree.child(node, "FileLocations").and_then(|l| tree.child(l, "FileLocationIdentification"))
+        {
+            let line = |name: &str| tree.child(location, name).and_then(|n| stated(tree.text(n)));
+            (folder, name) = (line("SourceId"), line("ExternalId"));
+            if name.is_none() && folder.is_some() {
+                // Then the source is the whole path.
+                return File { path: folder.unwrap_or_default(), format };
+            }
+        }
+        let name = name.or_else(|| self.id(node)).unwrap_or_default();
+        File { path: joined(folder.as_deref().unwrap_or("."), &name), format }
+    }
+}
+
+/// The path of the file `name` in `folder`. A folder that already ends with the name is the path.
+fn joined(folder: &str, name: &str) -> String {
+    let inner = folder.trim_end_matches(['/', '\\']);
+    let last = inner.rsplit(['/', '\\']).next().unwrap_or_default();
+    match inner {
+        "." => name.to_string(),
+        inner if last == name => inner.to_string(),
+        inner => format!("{inner}/{name}"),
+    }
+}
+
+/// Whether a representation of type `kind` is a geometric model or stands for one in a file (6.1.1).
+fn is_geometric_model(kind: &str) -> bool {
+    matches!(kind, "Representation" | "GeometricModel" | "ComposedGeometricModel" | "ExternalGeometricModel")
+        || (kind.starts_with("External") && kind.ends_with("ShapeRepresentation"))
+}
+
+/// The files, by element, of a view's shape.
+#[derive(Default)]
+struct Shape {
+    geometry: Vec<usize>,
+    alternatives: Vec<usize>,
+}
+
+impl Shape {
+    fn is_empty(&self) -> bool {
+        self.geometry.is_empty() && self.alternatives.is_empty()
+    }
+}
+
+/// `nodes`, each once, in order.
+fn distinct(nodes: Vec<usize>) -> Vec<usize> {
+    let mut seen = HashSet::new();
+    nodes.into_iter().filter(|n| seen.insert(*n)).collect()
+}
+
+/// How many parts are placed below each view, each repetition counted. An error for an assembly that
+/// contains itself, nests too deep or places too many parts.
+fn nesting(usages: &[Vec<Usage>], label: impl Fn(usize) -> String) -> Result<Vec<usize>> {
+    // For each view done, the levels below it and the parts placed below it.
+    let mut done: Vec<Option<(usize, usize)>> = vec![None; usages.len()];
+    let mut on_path = vec![false; usages.len()];
+    for start in 0..usages.len() {
+        let mut path = vec![(start, 0)];
+        while let Some((view, next)) = path.last_mut() {
+            let view = *view;
+            if done.get(view).is_none_or(Option::is_some) {
+                path.pop();
+                continue;
+            }
+            let children = usages.get(view).map_or(&[][..], Vec::as_slice);
+            if let Some(child) = children.get(*next).map(|u| u.part) {
+                *next += 1;
+                if let Some(here) = on_path.get_mut(view) {
+                    *here = true;
+                }
+                if on_path.get(child) == Some(&true) {
+                    let from = path.iter().position(|(v, _)| *v == child).unwrap_or(0);
+                    let mut chain: Vec<String> = path.iter().skip(from).take(12).map(|(v, _)| label(*v)).collect();
+                    if path.len() - from > chain.len() {
+                        chain.push("…".into());
+                    }
+                    chain.push(label(child));
+                    return Err(Error::Cycle(chain.join(" › ")));
+                }
+                path.push((child, 0));
+                continue;
+            }
+            let below = children.iter().filter_map(|u| done.get(u.part).copied().flatten());
+            let (levels, placed) =
+                below.fold((0, 0usize), |(levels, placed), (l, p)| (levels.max(l + 1), placed.saturating_add(p).saturating_add(1)));
+            if levels > MAX_LEVELS {
+                return Err(Error::TooManyLevels);
+            }
+            if placed > MAX_PLACEMENTS {
+                return Err(Error::TooManyPlacements);
+            }
+            if let Some(slot) = done.get_mut(view) {
+                *slot = Some((levels, placed));
+            }
+            if let Some(here) = on_path.get_mut(view) {
+                *here = false;
+            }
+            path.pop();
+        }
+    }
+    Ok(done.into_iter().map(|d| d.map_or(0, |(_, placed)| placed)).collect())
+}
+
+#[cfg(test)]
+mod tests;
