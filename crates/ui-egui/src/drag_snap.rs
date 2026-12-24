@@ -486,7 +486,8 @@ pub fn moving_points<'a>(sk: &Sketch, entities: impl IntoIterator<Item = &'a str
                 spline.nodes.iter().filter_map(|node| sk.point_index(&node.point)).collect()
             } else {
                 match sk.curve_index(entity).and_then(|c| sk.curves.get(c)) {
-                    // Only lines slide whole; a circle or arc grabbed on its edge changes its radius.
+                    // Only lines slide whole; a circle or arc grabbed on its edge changes its radius (or,
+                    // with the radius held, moves its centre, which is not snapped here).
                     Some(c) if matches!(c.kind, CurveKind::Line { .. }) => c.kind.point_ids(),
                     _ => Vec::new(),
                 }

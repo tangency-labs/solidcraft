@@ -385,14 +385,28 @@ fn region_shells(b: &Brep, r: RegionId) -> Result<Vec<ShellId>> {
 /// with the shell's face-use list after a `Remove` / `PostInsert` (upstream relinks
 /// the neighbours); lists whose members derive their links from the list are left so.
 fn sync_faceuse_links(b: &mut Brep, s: ShellId) -> Result<()> {
-    let members = b.shell(s)?.get_faceuses()?;
-    let mut literal = false;
-    for &fu in &members {
-        literal |= b.faceuse(fu)?.sibling_links.is_some();
+    let sh = b.shell(s)?;
+    if !sh.is_faceuse_shell() {
+        return Ok(());
     }
+    let literal = match &sh.members {
+        ShellMembers::Empty => return Ok(()),
+        ShellMembers::Faceuses(ids) => {
+            let mut lit = false;
+            for &fu in ids {
+                lit |= b.faceuse(fu)?.sibling_links.is_some();
+            }
+            lit
+        }
+        _ => {
+            let _ = sh.get_faceuses()?;
+            return Ok(());
+        }
+    };
     if !literal {
         return Ok(());
     }
+    let members = b.shell(s)?.get_faceuses()?;
     let mut previous = members.last().copied();
     for (&member, &next) in members.iter().zip(members.iter().cycle().skip(1)) {
         b.faceuse_mut(member)?.sibling_links = Some((Some(next), previous));

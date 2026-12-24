@@ -594,6 +594,86 @@ fn a_biarc_span_is_determined_when_only_its_guide_lengths_can_move() {
     assert!(spline.handle_curves().all(|id| !report.curve_determined[sk.curve_index(id).unwrap()]));
 }
 
+/// A free text group and a movable Biarc, driven by p -> 2p + (20, 10). Only
+/// the axis and independent Biarc points are constrained; the outlines and derived
+/// joints/centres must be published by the solve.
+fn biarc_and_text_group_to_scale(height: f64) -> (Sketch, Vec<(usize, Vec2)>) {
+    let mut sk = text_sketch("AB", Vec2::ZERO, height);
+    let text_curve = sk.curves[0].id.clone();
+    let made = sk.make_group(&[text_curve], GroupScale::Free, None, None).unwrap();
+    let spline = sk.add_biarc_spline(&[(v(-20., -20.), Vec2::X), (v(0., -10.), Vec2::X)], None, false).unwrap();
+    assert!(sk.sync_group_texts());
+    sk.validate_groups().unwrap();
+    sk.validate_biarc_splines().unwrap();
+    let geometry = sk
+        .curves
+        .iter()
+        .flat_map(|c| c.kind.point_ids())
+        .filter(|p| *p != 0)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|p| (p, sk.points[p].pos))
+        .collect();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let (a, b) = sk.curves[axis].kind.ends().unwrap();
+    let mut independent = vec![a, b];
+    for node in &spline.nodes {
+        independent.push(sk.point_index(&node.point).unwrap());
+        independent.push(sk.point_index(&node.handle.as_ref().unwrap().point).unwrap());
+    }
+    for p in independent {
+        let target = sk.add_point(sk.points[p].pos * 2.0 + v(20., 10.), None).unwrap();
+        sk.points[target].fixed = true;
+        sk.add_constraint(ConstraintKind::Coincident { p, q: target }, None).unwrap();
+    }
+    (sk, geometry)
+}
+
+#[test]
+fn a_biarc_and_closed_group_text_publish_the_same_solved_pose() {
+    let (mut sk, geometry) = biarc_and_text_group_to_scale(10.0);
+    let before = sk.clone();
+    let report = solve(&mut sk);
+    assert!(report.ok(), "{report:?}");
+    assert!(report.failing.is_empty(), "{report:?}");
+    // Every curve point follows the same transform, including the text outlines
+    // and the Biarc's derived geometry; the sketch origin stays fixed.
+    for (i, point) in geometry {
+        let expected = point * 2.0 + v(20., 10.);
+        assert!(sk.points[i].pos.dist(expected) < 1e-7, "point {}: {:?} != {expected:?}", sk.points[i].id, sk.points[i].pos);
+    }
+    assert_eq!(sk.points[0], before.points[0]);
+    let LinkSource::Text { at, height, angle, .. } = &sk.links[0].source else { panic!("text link") };
+    assert!(at.dist(v(20., 10.)) < 1e-7, "text source anchor: {at:?}");
+    assert!((height - 20.0).abs() < 1e-7, "text source height: {height}");
+    assert!(angle.abs() < 1e-7, "positive scaling keeps the text angle: {angle}");
+    assert_eq!(sk.points.iter().map(|p| &p.id).collect::<Vec<_>>(), before.points.iter().map(|p| &p.id).collect::<Vec<_>>());
+    assert_eq!(sk.curves.iter().map(|c| &c.id).collect::<Vec<_>>(), before.curves.iter().map(|c| &c.id).collect::<Vec<_>>());
+    assert_eq!(sk.constraints, before.constraints);
+    assert_eq!(sk.groups, before.groups);
+    assert_eq!(sk.biarc_splines, before.biarc_splines);
+    sk.validate_groups().unwrap();
+    sk.validate_biarc_splines().unwrap();
+}
+
+#[test]
+fn a_rejected_text_pose_keeps_the_moving_biarc_and_whole_sketch() {
+    // 60,000 is a valid initial text height. The same feasible doubling would
+    // make it 120,000, outside the strict 1e-6 < height < 1e5 text limit.
+    let (mut sk, _) = biarc_and_text_group_to_scale(60_000.0);
+    let before = sk.clone();
+    let report = solve(&mut sk);
+    assert_eq!(report.status, SolveStatus::Failed, "{report:?}");
+    // This is a text-publication refusal, not conflicting numerical constraints
+    // or a singular Biarc: ACCEPT is 1e-6 in the solver.
+    assert!(report.max_residual < 1e-6, "{report:?}");
+    assert!(report.failing.is_empty(), "satisfied constraints must not be blamed: {report:?}");
+    assert!(report.folded.is_empty(), "{report:?}");
+    assert_eq!(sk, before, "rejecting the text must retain all points, curves, text sources, IDs, groups and constraints");
+    sk.validate_groups().unwrap();
+    sk.validate_biarc_splines().unwrap();
+}
+
 #[test]
 fn fully_constrained_rectangle() {
     let mut sk = Sketch::new();
@@ -6037,6 +6117,123 @@ fn an_out_of_range_group_scale_changes_nothing() {
     let before: Vec<f64> = sk.groups.iter().map(|b| b.length).collect();
     assert!(sk.scale_group_lengths(&[first, second], 100_000.0).is_err());
     assert_eq!(sk.groups.iter().map(|b| b.length).collect::<Vec<_>>(), before);
+}
+
+/// Text in a sketch group (#34470): picking part of a text pulls in every curve of its link,
+/// placing or turning the group moves and rotates the text and syncs `LinkSource::Text`, a free
+/// group scales the text's height with its outlines, and ungrouping leaves moved/resized editable
+/// text behind with its points locked again.
+#[test]
+fn a_group_of_text_moves_turns_scales_and_ungroups() {
+    let mut sk = text_sketch("AB", v(0.0, 0.0), 10.0);
+    let total_curves = sk.curves.len();
+    assert!(total_curves > 2);
+    let partial = vec![sk.curves[0].id.clone(), sk.curves[1].id.clone()];
+    let made = sk.make_group(&partial, GroupScale::Fixed, None, Some("Logo".into())).unwrap();
+    assert_eq!(sk.groups[0].curves.len(), total_curves, "every curve of the text joins");
+    assert_eq!(sk.groups[0].texts.len(), 1);
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 3, "rigid text group has 3 DOF: {rep:?}");
+
+    // Move the group's origin by (20, 10) and turn its axis 90 degrees.
+    let origin = sk.point_index(&made.origin).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let p0 = sk.point(origin).unwrap();
+    let target = sk.add_point(p0 + v(20.0, 10.0), None).unwrap();
+    sk.points[target].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: origin, q: target }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Vertical { l: axis }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "placed and turned text group solves: {rep:?}");
+    let LinkSource::Text { at, height, angle, .. } = &sk.links[0].source else { panic!("text link") };
+    assert!((height - 10.0).abs() < 1e-6, "fixed group keeps text height: {height}");
+    assert!((angle.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-4, "axis turned 90 deg: {angle}");
+    assert!(at.dist(v(20.0, 10.0)) < 1e-4 || at.y.abs() > 1.0, "text anchor moved with group: {at:?}");
+
+    // Free group: scaling the axis to 2x doubles the text height, and ungrouping preserves the
+    // moved/resized editable text and re-locks its points.
+    let mut sk = text_sketch("AB", v(0.0, 0.0), 10.0);
+    let partial = vec![sk.curves[0].id.clone()];
+    let made = sk.make_group(&partial, GroupScale::Free, None, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 4, "free text group has 4 DOF: {rep:?}");
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let orig_len = sk.groups[0].length;
+    sk.add_constraint(ConstraintKind::Length { l: axis, value: orig_len * 2.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "scaled free text group solves: {rep:?}");
+    let LinkSource::Text { height, .. } = &sk.links[0].source else { panic!("text link") };
+    assert!((height - 20.0).abs() < 1e-4, "free scale doubled text height: {height}");
+    sk.ungroup(&made.group).unwrap();
+    assert!(sk.groups.is_empty());
+    assert_eq!(sk.links.len(), 1, "ungroup keeps the text link editable");
+    let LinkSource::Text { height, .. } = &sk.links[0].source else { panic!("text link") };
+    assert!((height - 20.0).abs() < 1e-4, "ungroup keeps scaled height: {height}");
+    let first_pt = sk.curves[0].kind.point_ids()[0];
+    assert!(sk.point_locked(first_pt), "standalone text points lock again after ungroup");
+}
+
+/// Text on a path joins a group only with its path curve, and Edit Group Contents tracks text
+/// while leaving out path-bound text whose path is outside the open group.
+#[test]
+fn text_on_a_path_joins_a_group_only_with_its_path_and_edit_contents_tracks_text() {
+    let mut sk = Sketch::new();
+    let path_idx = sk.add_line(v(0.0, 0.0), v(40.0, 0.0), None, None, None).unwrap();
+    let path_id = sk.curves[path_idx].id.clone();
+    let style = TextStyle { path: Some(path_id.clone()), ..Default::default() };
+    let source =
+        LinkSource::Text { text: "HI".into(), at: v(0.0, 0.0), height: 8.0, angle: 0.0, font: None, color: None, style, exprs: Default::default() };
+    let link = sk.add_link(LinkKind::Text, source, &text_geometry("HI", v(0.0, 0.0), 8.0, 0.0).unwrap()).unwrap();
+    let text_curve = sk.curves[sk.link_curves(&link)[0]].id.clone();
+
+    let err = sk.make_group(std::slice::from_ref(&text_curve), GroupScale::Fixed, None, None).unwrap_err();
+    assert!(err.to_string().contains(&path_id), "refused without its path: {err}");
+
+    sk.make_group(&[text_curve.clone(), path_id.clone()], GroupScale::Fixed, None, None).unwrap();
+    assert_eq!(sk.groups[0].texts.len(), 1);
+    assert!(sk.groups[0].curves.contains(&path_id));
+    assert!(sk.validate_groups().is_ok());
+
+    // Open a separate group, add text whose path is outside it, and verify close leaves that text out.
+    let mut sk = Sketch::new();
+    let base = sk.add_line(v(0.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let outside_path = sk.add_line(v(0.0, 30.0), v(40.0, 30.0), None, None, None).unwrap();
+    let base_id = sk.curves[base].id.clone();
+    let outside_id = sk.curves[outside_path].id.clone();
+    let made = sk.make_group(std::slice::from_ref(&base_id), GroupScale::Fixed, None, None).unwrap();
+    sk.open_group(&made.group).unwrap();
+    let style = TextStyle { path: Some(outside_id), ..Default::default() };
+    let source =
+        LinkSource::Text { text: "OK".into(), at: v(0.0, 30.0), height: 6.0, angle: 0.0, font: None, color: None, style, exprs: Default::default() };
+    let link = sk.add_link(LinkKind::Text, source, &text_geometry("OK", v(0.0, 30.0), 6.0, 0.0).unwrap()).unwrap();
+    let outside_text_curve = sk.curves[sk.link_curves(&link)[0]].id.clone();
+    let closed = sk.close_group(&made.group).unwrap();
+    assert!(!closed.left_out.is_empty(), "path-bound text with outside path stays out: {closed:?}");
+    assert!(sk.groups[0].texts.is_empty());
+    assert!(!sk.groups[0].curves.contains(&outside_text_curve));
+    assert!(sk.validate_groups().is_ok());
+}
+
+/// Saved `GroupText` entries round-trip through JSON and reject non-finite or bad data.
+#[test]
+fn group_text_round_trips_and_refuses_bad_saved_data() {
+    let mut sk = text_sketch("AB", v(0.0, 0.0), 10.0);
+    sk.make_group(std::slice::from_ref(&sk.curves[0].id.clone()), GroupScale::Fixed, None, Some("Title".into())).unwrap();
+    let saved = serde_json::to_string(&sk).unwrap();
+    let back: Sketch = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.groups, sk.groups);
+    assert!(back.validate_groups().is_ok());
+
+    for bad in [
+        |g: &mut SketchGroup| g.texts[0].height = 0.0,
+        |g: &mut SketchGroup| g.texts[0].height = f64::NAN,
+        |g: &mut SketchGroup| g.texts[0].at = [f64::INFINITY, 0.0],
+        |g: &mut SketchGroup| g.texts[0].link = "missing".into(),
+    ] {
+        let mut broken = back.clone();
+        bad(&mut broken.groups[0]);
+        assert!(broken.validate_groups().is_err(), "invalid GroupText must be refused");
+    }
 }
 
 /// An outline that folds back on itself for a few micrometres (an imported SVG's coast, #22630):

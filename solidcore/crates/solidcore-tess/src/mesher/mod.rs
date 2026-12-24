@@ -53,6 +53,7 @@ pub(crate) mod division;
 pub(crate) mod edges;
 pub(crate) mod grid;
 pub(crate) mod guided;
+mod knots;
 pub(crate) mod motorcycle;
 pub(crate) mod pieces;
 pub(crate) mod poles;
@@ -1205,6 +1206,37 @@ pub(crate) fn prepare(
     })
 }
 
+/// How far the node of `edge` at `t` may stand off the edge's curve for its vertices' own
+/// tolerances. An end node is the vertex's point, which the record lets stand off the curve's end
+/// by the vertex's tolerance (a repaired import whose curve stops short of its corner); a line's
+/// nodes run straight between its two vertices, so both tolerances reach along it in proportion.
+/// A curve's inner nodes lie on the curve: nothing is added.
+fn vertex_reach(b: &brep::Brep, edge: &brep::Edge, t: f64) -> f64 {
+    let tolerance = |end: usize| {
+        edge.vertices
+            .get(end)
+            .and_then(|&v| b.vertices.get(v as usize))
+            .map_or(0.0, |v| v.tolerance)
+            .max(0.0)
+    };
+    let [t0, t1] = edge.interval;
+    if matches!(edge.curve, Curve::Line { .. }) {
+        // An empty interval is all start: its quotient is no number.
+        let s = if t1 > t0 {
+            ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        tolerance(0) * (1.0 - s) + tolerance(1) * s
+    } else if t <= t0 {
+        tolerance(0)
+    } else if t >= t1 {
+        tolerance(1)
+    } else {
+        0.0
+    }
+}
+
 /// Face `fi`'s boundary, loop by loop: the shared edge nodes (each edge's last node is the next
 /// edge's first) and their parameters on the face's surface, from each edge use's exact pcurve
 /// at the node's curve parameter. A seam edge's two uses on one face have their own pcurves, so
@@ -1223,8 +1255,8 @@ pub(crate) fn prepare(
 /// constraints into the triangulation: a pass whose parameters agree with the first pass's to
 /// that rounding (1e-9 relative) takes the first's. Farther apart they are two places of the
 /// surface (a seam's two sides, a closed spline's ends). A pcurve that does not cover its edge's
-/// interval, or puts a node farther off the edge than the tolerances allow, is an error naming
-/// the face and edge: the record is wrong there.
+/// interval, or puts a node farther off the edge than the tolerances allow ([`vertex_reach`]
+/// included), is an error naming the face and edge: the record is wrong there.
 #[allow(clippy::too_many_arguments)] // a boundary's face, geometry and meshing purpose
 fn boundary(
     b: &brep::Brep,
@@ -1377,7 +1409,7 @@ fn boundary(
                         format!("node {k}: the surface does not evaluate at {q:?}"),
                     )
                 })?;
-                if !(on.dist(*p) <= accept) {
+                if !(on.dist(*p) <= accept + vertex_reach(b, edge, *t)) {
                     return Err(fail(
                         oe.edge,
                         format!(
@@ -4564,6 +4596,7 @@ fn plan_face_split(
             h,
             turn: rules.turn,
             scale: speed,
+            strays: None,
         };
         let fill = cdt::Fill {
             seeds: &seeds,
@@ -4751,12 +4784,19 @@ fn plan_face_split(
             s.derivs(u, v).map(crate::vec::k3)
                 .map(|(p, su, sv)| (p, su.cross(sv).normalized()))
         };
+        // A ball has nothing between its points that their middle does not show.
+        let knot_lines = ball.is_none().then(|| knots::KnotLines::of(s));
+        let strays = |side: [[f64; 2]; 2], ends: [Vec3; 2]| {
+            let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).map(|d| d.0);
+            knot_lines.as_ref()?.strays(at, side, ends, tol)
+        };
         let sag = cdt::Sag {
             eval: &eval,
             tol,
             h,
             turn: rules.turn,
             scale: fast,
+            strays: Some(&strays),
         };
         let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, refine)
             .ok_or_else(|| fail("boundary crosses itself"))?;
@@ -4847,6 +4887,7 @@ fn plan_face_split(
             project: &project,
             off: &off,
             middle_off: &middle_off,
+            strays: &strays,
         };
         // Shaped whole: the fans kept as they are, the rings split in the face where they must,
         // the face's own boundary sides on their edges.
@@ -5363,6 +5404,7 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
                     h: f.h,
                     turn: f.rules.turn,
                     scale: f.speed,
+                    strays: None,
                 };
                 cdt::triangulate(
                     &luv,

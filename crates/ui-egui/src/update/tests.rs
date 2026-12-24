@@ -2304,31 +2304,22 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
     assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "{log:?}");
 }
 
-/// Real programs that look like SolidCraft's: a standalone Rust sleeper named `solidcraft-cli`
-/// (a CLI, as an MCP client starts it) and `solidcraft` (a window), in a folder that stands for
-/// the installation. Its single-threaded main avoids host multicall dispatch and test workers.
-/// The update finds both, closes the CLI and leaves the window running.
+/// Real programs that look like SolidCraft's: copies of a sleeper named `solidcraft-cli` (a CLI,
+/// as an MCP client starts it) and `solidcraft` (a window), in a folder that stands for the
+/// installation. The update finds both, closes the CLI and leaves the window running.
 #[cfg(unix)]
 #[test]
 fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone() {
     let install = scratch();
-    let source = install.0.join("wait.rs");
-    let sleep = install.0.join("wait-program");
-    std::fs::write(&source, "fn main() { std::thread::sleep(std::time::Duration::from_secs(600)); }\n").unwrap();
-    let compiled = std::process::Command::new("rustc")
-        .args(["--crate-name", "solidcraft_update_process_fixture", "--edition=2024"])
-        .arg(&source)
-        .arg("-o")
-        .arg(&sleep)
-        .output()
-        .expect("rustc is required to build the update process fixture");
-    assert!(
-        compiled.status.success(),
-        "rustc failed to build the update process fixture ({}):\n{}\n{}",
-        compiled.status,
-        String::from_utf8_lossy(&compiled.stdout),
-        String::from_utf8_lossy(&compiled.stderr)
-    );
+    let build = scratch();
+    // A program of our own that only sleeps, built here (whoever runs this has rustc). A copy of the
+    // system's `sleep` does not run everywhere: macOS kills it at launch, and on Ubuntu 26.04 it is
+    // one program for many commands, which goes by its own name and so ends at once when renamed.
+    let source = build.0.join("sleeper.rs");
+    std::fs::write(&source, "fn main() { let s = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(0); std::thread::sleep(std::time::Duration::from_secs(s)); }").unwrap();
+    let sleep = build.0.join("sleeper");
+    let out = std::process::Command::new("rustc").arg("-o").arg(&sleep).arg(&source).output().unwrap();
+    assert!(out.status.success(), "rustc: {}", String::from_utf8_lossy(&out.stderr));
     for name in ["solidcraft-cli", "solidcraft"] {
         std::fs::copy(&sleep, install.0.join(name)).unwrap();
     }

@@ -8,7 +8,7 @@ use solidcore_record::curve_query::{
     Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
 };
 use solidcore_record::projection::PlanarSpline;
-use solidcore_record::{Plane, Seg2, Vec2};
+use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::curves::{BezierChain, EllipseArc, RationalCurveRef, RimError, RimPiece};
 use solidcraft_kernel_api::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 
@@ -137,6 +137,11 @@ impl Curves for Solidcore {
             CurveOrder::Velocity => eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first }),
             CurveOrder::Jet => eval.jet(t).map(|j| CurveAt::Jet { point: j.point, tangent: j.tangent, curvature: j.curvature }),
         })
+    }
+
+    fn curve_derivatives(&self, curve: &Curve, t: f64, order: usize, below: bool) -> Result<Option<Vec<Vec3>>, CurveRefused> {
+        let eval = ExactCurve::read(curve).map_err(|e| CurveRefused(e.to_string()))?;
+        Ok(eval.derivatives(t, order, below))
     }
 
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused> {

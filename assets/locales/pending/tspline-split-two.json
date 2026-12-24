@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.tspline.split_crosswise": "Split Crosswise",
+    "ui.tspline.split_lengthwise": "Split Lengthwise"
+  },
+  "ja": {
+    "ui.tspline.split_crosswise": "横断方向に分割",
+    "ui.tspline.split_lengthwise": "長さ方向に分割"
+  },
+  "zh": {
+    "ui.tspline.split_crosswise": "横向拆分",
+    "ui.tspline.split_lengthwise": "纵向拆分"
+  },
+  "de": {
+    "ui.tspline.split_crosswise": "Quer teilen",
+    "ui.tspline.split_lengthwise": "Längs teilen"
+  },
+  "ko": {
+    "ui.tspline.split_crosswise": "가로 방향으로 분할",
+    "ui.tspline.split_lengthwise": "길이 방향으로 분할"
+  },
+  "ar": {
+    "ui.tspline.split_crosswise": "تقسيم عرضي",
+    "ui.tspline.split_lengthwise": "تقسيم طولي"
+  },
+  "he": {
+    "ui.tspline.split_crosswise": "פיצול לרוחב",
+    "ui.tspline.split_lengthwise": "פיצול לאורך"
+  },
+  "vi": {
+    "ui.tspline.split_crosswise": "Chia theo chiều ngang",
+    "ui.tspline.split_lengthwise": "Chia theo chiều dọc"
+  }
+}

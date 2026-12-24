@@ -324,8 +324,8 @@ fn layout_biarc(sk: &Sketch, hold: &Hold, biarc: BiarcLayout) -> Layout {
         .enumerate()
         .map(|(i, c)| match c.kind {
             CurveKind::Circle { .. } | CurveKind::Ellipse { .. }
-                if c.link.is_none()
-                    && !c.fixed
+                if !c.fixed
+                    && (c.link.is_none() || sk.is_closed_group_text_curve(i))
                     && !hold.radii.contains(&i)
                     && !sk.offset_circle_follows_source(i)
                     && open.as_ref().is_none_or(|inside| inside.get(i).copied().unwrap_or(false)) =>
@@ -3600,11 +3600,22 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
     }
     let to: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
     let from: Vec<Vec2> = stored.points.iter().map(|p| p.pos).collect();
-    let moving: Vec<usize> =
-        sk.points.iter().enumerate().filter(|(i, p)| (p.fixed || p.link.is_some()) && from.get(*i) != to.get(*i)).map(|(i, _)| i).collect();
+    let moving: Vec<usize> = sk
+        .points
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let locked = match p.link.as_deref() {
+                Some(_) => !sk.is_closed_group_text_point(*i),
+                None => p.fixed,
+            };
+            locked && from.get(*i) != to.get(*i)
+        })
+        .map(|(i, _)| i)
+        .collect();
     // Linked circles keep their radius as a constant: it is walked with the points.
-    let radius = |c: &crate::model::Curve| match c.kind {
-        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() => Some(r),
+    let radius = |i: usize, c: &crate::model::Curve| match c.kind {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() && !sk.is_closed_group_text_curve(i) => Some(r),
         _ => None,
     };
     let radii: Vec<(usize, f64, f64)> = sk
@@ -3612,7 +3623,7 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         .iter()
         .zip(&stored.curves)
         .enumerate()
-        .filter_map(|(i, (c, s))| Some((i, radius(s)?, radius(c)?)))
+        .filter_map(|(i, (c, s))| Some((i, radius(i, s)?, radius(i, c)?)))
         .filter(|(_, a, b)| a != b)
         .collect();
     if moving.is_empty() && radii.is_empty() {
@@ -5985,30 +5996,41 @@ fn solve_inner(
         None
     };
     let mut status = SolveStatus::Failed;
+    // A rejected text pose does not make satisfied numerical constraints fail.
+    let mut text_sync_rejected = false;
     if max_residual < ACCEPT {
-        let published = if lay.biarc.plans.is_empty() {
-            write_solution(sk, &lay, &x, periodic_positions.as_deref())
+        let (published, texts_synced) = if lay.biarc.plans.is_empty() {
+            let result = write_solution(sk, &lay, &x, periodic_positions.as_deref());
+            let texts_synced = result.is_ok() && sk.sync_group_texts();
+            (result, texts_synced)
         } else {
             // Derived geometry is published together with the independent trial coordinates.
-            // Keep the whole prior pose if a span became singular or could not change kind.
+            // Keep the whole prior pose if a span or a text pose cannot be published.
             let mut candidate = sk.clone();
             let result = write_solution(&mut candidate, &lay, &x, periodic_positions.as_deref());
-            if result.is_ok() {
+            let texts_synced = result.is_ok() && candidate.sync_group_texts();
+            if texts_synced {
                 *sk = candidate;
             }
-            result
+            (result, texts_synced)
         };
-        if published.is_ok() {
+        text_sync_rejected = published.is_ok() && !texts_synced;
+        if texts_synced {
             status = SolveStatus::Solved;
-        } else {
+        } else if published.is_err() {
             max_residual = f64::MAX;
         }
     }
     if status == SolveStatus::Failed {
-        for id in named {
-            if !failing.contains(&id) {
-                failing.push(id);
+        if !text_sync_rejected {
+            for id in named {
+                if !failing.contains(&id) {
+                    failing.push(id);
+                }
             }
+        }
+        if lay.biarc.plans.is_empty() {
+            write_coordinates(sk, &lay, &x0, None);
         }
         for (ci, a_before, b_before, reversed) in orientation_before.into_iter().rev() {
             if let Some(curve) = sk.curves.get_mut(ci)
@@ -6089,6 +6111,11 @@ fn solve_inner(
 }
 
 fn write_solution(sk: &mut Sketch, lay: &Layout, x: &[f64], periodic: Option<&[Vec2]>) -> crate::model::Result<()> {
+    write_coordinates(sk, lay, x, periodic);
+    sk.place_biarc_plan(&lay.biarc.plans)
+}
+
+fn write_coordinates(sk: &mut Sketch, lay: &Layout, x: &[f64], periodic: Option<&[Vec2]>) {
     for (i, p) in sk.points.iter_mut().enumerate() {
         if let Some(position) = periodic.and_then(|positions| positions.get(i)) {
             p.pos = *position;
@@ -6103,7 +6130,6 @@ fn write_solution(sk: &mut Sketch, lay: &Layout, x: &[f64], periodic: Option<&[V
             *r = x.get(v).copied().unwrap_or(*r).abs().max(1e-9);
         }
     }
-    sk.place_biarc_plan(&lay.biarc.plans)
 }
 
 /// Geometry can also be finalized by feasible cursor motion, without another solve.
