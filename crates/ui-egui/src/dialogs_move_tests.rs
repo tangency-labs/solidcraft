@@ -2093,13 +2093,61 @@ fn move_coordinates_independent_handles_focus_only_a_parallel_field() {
         let mut d = h.app.dialog.take().unwrap();
         set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
         d.extra.insert("move_handles".into(), json!(2));
-        assert_eq!(handle_value_field(&d, Handle::Axis(0)), (angle == 90).then_some(1));
-        assert_eq!(handle_value_field(&d, Handle::Ring(1)), (angle == 90).then_some(3));
-        assert_eq!(handle_value_field(&d, Handle::Ring(2)), Some(5));
+        assert_eq!(handle_value_field(&h.app, &d, Handle::Axis(0)), (angle == 90).then_some(1));
+        assert_eq!(handle_value_field(&h.app, &d, Handle::Ring(1)), (angle == 90).then_some(3));
+        assert_eq!(handle_value_field(&h.app, &d, Handle::Ring(2)), Some(5));
         coordinates::drag(&h.app, &mut d, Drag { handle: Handle::Axis(0), change: Change::Translate(Vec3::X * 6.), started: true, done: true });
         let m = motion(&h.app, &d).unwrap();
         assert!((apply_point(&m, Vec3::ZERO) - Vec3::X * 6.).len() < 1e-8);
     }
+}
+
+#[test]
+fn move_coordinates_follow_part_arrow_moves_along_y_in_the_original_fields() {
+    use coordinates::*;
+    use gizmo::Handle;
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
+    let Kind::Move { rz, .. } = &mut d.kind else { panic!() };
+    *rz = "90 deg".into();
+    assert!((super::triad(&h.app, &d).unwrap().frame[0] - Vec3::X).len() < 1e-8);
+    d.extra.insert("move_handles".into(), json!(3));
+    let u = super::triad(&h.app, &d).unwrap().frame[0];
+    assert!((u - Vec3::Y).len() < 1e-8);
+    assert_eq!(handle_value_field(&h.app, &d, Handle::Axis(0)), Some(1));
+    coordinates::drag(&h.app, &mut d, Drag { handle: Handle::Axis(0), change: Change::Translate(u * 10.), started: true, done: true });
+    let Kind::Move { x, y, z, .. } = &d.kind else { panic!() };
+    let uvw = [x, y, z].map(|v| len(&h.app, v).unwrap());
+    assert!((Vec3::from(uvw) - Vec3::Y * 10.).len() < 1e-8);
+    assert!((apply_point(&motion(&h.app, &d).unwrap(), Vec3::ZERO) - Vec3::Y * 10.).len() < 1e-8);
+}
+
+#[test]
+fn move_coordinates_follow_part_ring_turns_about_the_rotated_u_axis() {
+    use coordinates::*;
+    use gizmo::Handle;
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
+    d.extra.insert("move_handles".into(), json!(3));
+    let turn = |axis, degrees: f64, started, done| Drag {
+        handle: Handle::Ring(axis),
+        change: Change::Rotate { axis, angle: degrees.to_radians() },
+        started,
+        done,
+    };
+    coordinates::drag(&h.app, &mut d, turn(2, 90., true, true));
+    assert_eq!(handle_value_field(&h.app, &d, Handle::Ring(0)), Some(4));
+    coordinates::drag(&h.app, &mut d, turn(0, 30., true, false));
+    coordinates::drag(&h.app, &mut d, turn(0, 90., false, true));
+    // W sent U to +Y. Turning about that axis sends W to +X and leaves U on +Y.
+    let m = motion(&h.app, &d).unwrap();
+    assert!((apply_vector(&m, Vec3::Z) - Vec3::X).len() < 1e-8);
+    assert!((apply_vector(&m, Vec3::X) - Vec3::Y).len() < 1e-8);
+    assert!((super::triad(&h.app, &d).unwrap().frame[2] - Vec3::X).len() < 1e-8);
 }
 
 #[test]

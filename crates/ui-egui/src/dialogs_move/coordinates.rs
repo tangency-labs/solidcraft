@@ -9,6 +9,8 @@ use cad_geom::polyline::{polyline_fraction_at, polyline_point_at};
 const MODE: &str = "move_coordinates";
 const PIVOT: &str = "move_anchor";
 const HANDLES: &str = "move_handles";
+const FOLLOW_PART: usize = 3;
+const PART: &str = "move_part_frame";
 const BASIS: &str = "move_basis";
 const SOURCE: &str = "move_source";
 const SELECTION: &str = "move_subject";
@@ -41,7 +43,7 @@ fn read(d: &Dialog, key: &str) -> Option<Mat> {
 }
 
 pub(super) fn clear(d: &mut Dialog) {
-    for k in [MODE, PIVOT, HANDLES, BASIS, SOURCE, SELECTION, PICKS, WAIT, DRAG, LAST, DELTA, REVISION] {
+    for k in [MODE, PIVOT, HANDLES, PART, BASIS, SOURCE, SELECTION, PICKS, WAIT, DRAG, LAST, DELTA, REVISION] {
         d.extra.remove(k);
     }
 }
@@ -317,6 +319,14 @@ pub(super) fn set(app: &mut SolveApp, d: &mut Dialog, mode: usize, anchor: usize
         return;
     };
     d.extra.remove(WAIT);
+    // A picked pivot may belong to another part. Keep the moving part's
+    // starting axes separate from the point it turns around.
+    d.extra.remove(PART);
+    if anchor == CUSTOM
+        && let Some(part) = source(app, d, ORIGIN_PIVOT)
+    {
+        d.extra.insert(PART.into(), json!(part));
+    }
     d.extra.insert(BASIS.into(), json!(frame));
     d.extra.insert(SOURCE.into(), json!(origin));
     show_delta(app, d, &origin, &inv, &delta);
@@ -404,7 +414,7 @@ pub(crate) fn options(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         return;
     }
     let mut handles = index(d, HANDLES);
-    let choices = [tr!("move.coordinates"), tr!("move.pivot_axes"), tr!("render.environment.world")];
+    let choices = [tr!("move.coordinates"), tr!("move.pivot_axes"), tr!("render.environment.world"), tr!("move.follow_part")];
     render(host, [Field::choice("move_handles", tr!("move.handles"), &mut handles, &choices).with_help(tr!("move.handles_help"))]);
     if handles != index(d, HANDLES) {
         d.extra.insert(HANDLES.into(), json!(handles));
@@ -446,21 +456,25 @@ pub(super) fn waiting(d: &Dialog) -> bool {
     active(d) && d.extra.contains_key(WAIT)
 }
 
-fn handles(d: &Dialog) -> Option<Mat> {
+fn handles(d: &Dialog, motion: impl FnOnce() -> Option<Mat>) -> Option<Mat> {
     match index(d, HANDLES) {
         1 => read(d, SOURCE),
         2 => Some(IDENTITY),
+        FOLLOW_PART => {
+            let part = read(d, if index(d, PIVOT) == CUSTOM { PART } else { SOURCE })?;
+            affine::then(&part, &motion()?).ok()
+        }
         _ => read(d, BASIS),
     }
 }
 
 /// Only focus a single coordinate when a handle is parallel to its axis.
 /// With independently oriented handles an oblique drag can change several.
-pub(super) fn handle_axis(d: &Dialog, axis: usize) -> Option<usize> {
+pub(super) fn handle_axis(app: &SolveApp, d: &Dialog, axis: usize) -> Option<usize> {
     if !active(d) || index(d, HANDLES) == 0 {
         return Some(axis);
     }
-    let direction = row(*handles(d)?.get(axis)?);
+    let direction = row(*handles(d, || motion(app, d).ok())?.get(axis)?);
     read(d, BASIS)?[..3].iter().position(|&v| affine::directions_parallel(direction.into(), row(v).into(), 1e-8))
 }
 
@@ -473,9 +487,10 @@ pub(super) fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
     if waiting(d) {
         return None;
     }
-    let pose = affine::then(&read(d, SOURCE)?, &motion(app, d).ok()?).ok()?;
+    let delta = motion(app, d).ok()?;
+    let pose = affine::then(&read(d, SOURCE)?, &delta).ok()?;
     let mut t = gizmo::Triad::world(row(pose[3]), true, true);
-    let [u, v, w, _] = handles(d)?;
+    let [u, v, w, _] = handles(d, || Some(delta))?;
     t.frame = [u, v, w].map(row);
     Some(t)
 }
@@ -486,7 +501,7 @@ pub(super) fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     if waiting(d) {
         return;
     }
-    let (Some(basis), Some(origin), Some(axes)) = (read(d, BASIS), read(d, SOURCE), handles(d)) else { return };
+    let (Some(basis), Some(origin)) = (read(d, BASIS), read(d, SOURCE)) else { return };
     let Some(inv) = mat_inverse(&basis) else { return };
     if g.started || !d.extra.contains_key(DRAG) {
         let Ok(start) = motion(app, d) else { return };
@@ -497,6 +512,8 @@ pub(super) fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     let change = match g.change {
         Change::Translate(t) => affine::translation(t.into()).ok(),
         Change::Rotate { axis, angle } => {
+            // A ring reports the whole turn since press, in the frame at press.
+            let Some(axes) = handles(d, || Some(start)) else { return };
             let Some(&v) = axes[..3].get(axis) else { return };
             affine::rotation(row(world[3]).into(), row(v).into(), angle).ok()
         }
