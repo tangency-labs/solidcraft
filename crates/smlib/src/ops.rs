@@ -70,6 +70,10 @@ pub enum Overflow {
     /// with the face beyond, swallowing the edge.
     #[default]
     RollPast,
+    /// As [`Overflow::KeepEdges`], and a concave round whose contact line leaves its face partway
+    /// across a sharp edge and comes back across it rolls on that edge between the two
+    /// ([`solidcore_ops::EdgeOverflow::RideEdges`], #16948).
+    RideEdges,
 }
 
 thread_local! {
@@ -84,6 +88,8 @@ pub struct OverflowScope {
     before: Overflow,
     /// [`solidcore_ops::edges_kept`] when the scope was made.
     kept_at: u64,
+    /// [`solidcore_ops::edge_rides_left`] when the scope was made.
+    rides_at: u64,
     /// [`solidcore_ops::chamfers_cut_past`] when the scope was made.
     cut_at: u64,
 }
@@ -95,6 +101,14 @@ impl OverflowScope {
     #[must_use]
     pub fn kept_edges(&self) -> bool {
         solidcore_ops::edges_kept() != self.kept_at
+    }
+
+    /// Whether a round made on this thread since the scope was made was judged as running off
+    /// its face where [`Overflow::RideEdges`] may roll it on an edge
+    /// ([`solidcore_ops::edge_rides_left`]). Where none was, asking for it changes nothing.
+    #[must_use]
+    pub fn left_a_ride(&self) -> bool {
+        solidcore_ops::edge_rides_left() != self.rides_at
     }
 
     /// Whether a chamfer made on this thread since the scope was made was to keep edges, was
@@ -114,7 +128,12 @@ impl Drop for OverflowScope {
 
 /// This thread's blends take `overflow` until the returned scope is dropped.
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
-    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept(), cut_at: solidcore_ops::chamfers_cut_past() }
+    OverflowScope {
+        before: OVERFLOW.with(|o| o.replace(overflow)),
+        kept_at: solidcore_ops::edges_kept(),
+        rides_at: solidcore_ops::edge_rides_left(),
+        cut_at: solidcore_ops::chamfers_cut_past(),
+    }
 }
 
 /// The [`Overflow`] this thread's blends take now.
@@ -300,6 +319,12 @@ impl Brep {
         let r = core::boolean::boolean_tagged(self.core(), other.core(), op).map(|r| r.map(Brep::made_core));
         trace::maybe("boolean_tagged", &[self, other], &r, || json!({"op": op.word()}));
         r
+    }
+
+    /// The first of `points` that shows `result` is not `self` and `other` combined by `op` (`None`:
+    /// the result is empty), as [`solidcore_ops::boolean::refuting_point`] finds it.
+    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
+        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
     }
 
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
