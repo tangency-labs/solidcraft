@@ -1,6 +1,7 @@
 //! A one-face sheet on a surface's whole natural box ([`sheet_on`]), the kernel's one
 //! arena-notify `CreateFaceFromSurface` wrapper, a face on a box of a surface's parameters
-//! ([`face_on`]), a sheet with its faces merged where they are one face ([`merged_faces`]),
+//! ([`face_on`]), an analytic surface made whole where it closes ([`closed_whole`]), a sheet
+//! with its faces merged where they are one face ([`merged_faces`]),
 //! a sheet turned over ([`turn_over_shell`], [`turn_over_sheet`]), a sheet of several faces
 //! taken as the pieces of one surface and made again from it ([`one_surface`], [`sheet_of`]),
 //! a planar face rebuilt as the Coons spline of its edges ([`face_spline_sheet`]), and any face
@@ -28,7 +29,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::USE_DEFAULT;
 use crate::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{det, Point3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -38,6 +39,8 @@ use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use crate::nurbs::srf_tool::p3::join;
 use crate::primitive::api_curve_ops::make_curves_compatible;
+use crate::surface::cylinder_circle::Cylinder;
+use crate::surface::relief_field::CylinderPatch;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::Surface;
 use crate::surface::surface::SurfaceKind;
@@ -92,6 +95,118 @@ pub fn face_on(k: &mut Kernel, b: &mut Brep, surface: Surface, bx: &Extent2d) ->
         this_face: &this_face,
     };
     create_face_from_surface(k, b, Some(surface), bx, &mut fenv)
+}
+
+/// `surface`, of which a face spans the box `span` of its NURBS parameters, made whole in each
+/// direction in which it closes, for Untrim's full outer boundary (tangency-labs/solidcraft#34053).
+/// Only a cylinder, cone, sphere or torus (an analytic surface of revolution, whose analytic
+/// domain is a sweep angle by a generator parameter and whose largest analytic domain is its own
+/// natural bounds) is grown; any other kind is `None`.
+///
+/// Each direction of the span's analytic (STEP) box is tried, on a copy, at the surface's largest
+/// analytic domain there ([`Surface::max_analytic_domain`], `AdjustSTEPUVDomain` making the NURB
+/// over it). It is kept so where the copy closes on itself ([`Surface::is_closed`]: a full turn,
+/// which then starts where the span starts, so the seam lies on the face's own boundary) or where
+/// both its sides are proved points within `tol` ([`Surface::side_diameter`]'s upper bound: a
+/// sphere's poles); every other direction keeps the span (a cylinder's or cone's height: an apex
+/// is a point on one side only). A spindle torus (major radius not above its minor one) keeps
+/// its tube's span: its whole tube crosses the axis and the surface would run through itself.
+/// The result is the same analytic surface, its placement and radii unchanged, over that box: a
+/// face on its whole natural box ([`face_on`]) closes on its seam. `None` where no direction
+/// grows.
+///
+/// # Errors
+///
+/// Those of the conversions, the domain queries, `AdjustSTEPUVDomain` and the closure and
+/// diameter queries.
+pub fn closed_whole(
+    k: &Kernel,
+    surface: &Surface,
+    span: &Extent2d,
+    tol: f64,
+) -> Result<Option<Surface>> {
+    use crate::math::INFINITE_PARAMETER;
+    use crate::surface::extend::round_the_axis;
+    use crate::surface::implicit::AnalyticSupport;
+    let tube_too = match AnalyticSupport::of(surface) {
+        Some(
+            AnalyticSupport::Cylinder { .. }
+            | AnalyticSupport::Cone { .. }
+            | AnalyticSupport::Sphere { .. },
+        ) => true,
+        Some(AnalyticSupport::Torus {
+            major_radius,
+            minor_radius,
+            ..
+        }) => major_radius > minor_radius,
+        Some(AnalyticSupport::Plane { .. }) | None => return Ok(None),
+    };
+    // the sweep's NURBS direction: u unless the surface swaps them
+    let Some(sweep_is_u) = round_the_axis(surface, BoxSide::UMin) else {
+        return Ok(None);
+    };
+    // the span in the analytic parameters (angle, generator), each converted monotonically
+    let mut step = Extent2d::new();
+    for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        step.add_point(surface.convert_uv_from_nurbs_to_step(k, span.evaluate(i, j))?);
+    }
+    let most = surface.max_analytic_domain(k)?;
+    let mut whole = step;
+    let mut grew = false;
+    // the analytic u is the sweep, v the generator; each one's NURBS direction and sides
+    for analytic_u in [true, false] {
+        if !analytic_u && !tube_too {
+            continue;
+        }
+        let (from, to) = interval(&most, analytic_u);
+        let (a, b) = interval(&step, analytic_u);
+        let bounded = from.abs() < INFINITE_PARAMETER && to.abs() < INFINITE_PARAMETER;
+        if !bounded || (from >= a && to <= b) {
+            continue;
+        }
+        let asked = with_interval(&step, analytic_u, from, to);
+        let mut grown = surface.copy(k)?;
+        grown.adjust_step_uv_domain(k, &asked)?;
+        let dom = grown.natural_uv_domain_with_nurb(k)?;
+        let nurbs_u = analytic_u == sweep_is_u;
+        let (param, lo, hi) = if nurbs_u {
+            (SurfParamType::U, BoxSide::UMin, BoxSide::UMax)
+        } else {
+            (SurfParamType::V, BoxSide::VMin, BoxSide::VMax)
+        };
+        if grown.is_closed(k, &dom, param, None, false)?.0 {
+            // the full turn from where the span starts
+            whole = with_interval(&whole, analytic_u, a, a + (to - from));
+            grew = true;
+        } else if grown.side_diameter(k, &dom, lo)?.upper <= tol
+            && grown.side_diameter(k, &dom, hi)?.upper <= tol
+        {
+            whole = with_interval(&whole, analytic_u, from, to);
+            grew = true;
+        }
+    }
+    if !grew {
+        return Ok(None);
+    }
+    let mut grown = surface.copy(k)?;
+    grown.adjust_step_uv_domain(k, &whole)?;
+    Ok(Some(grown))
+}
+
+/// `bx`'s interval in u (`u`) or v.
+fn interval(bx: &Extent2d, u: bool) -> (f64, f64) {
+    let i = if u { bx.u_interval() } else { bx.v_interval() };
+    (i.min(), i.max())
+}
+
+/// `bx` with its interval in u (`u`) or v made `from..to`.
+fn with_interval(bx: &Extent2d, u: bool, from: f64, to: f64) -> Extent2d {
+    let (lo, hi) = (bx.min(), bx.max());
+    if u {
+        Extent2d::from_bounds(from, lo.y, to, hi.y)
+    } else {
+        Extent2d::from_bounds(lo.x, from, hi.x, to)
+    }
 }
 
 const OP_SIDE: &str = "topology::brep::sheet::first_side";
@@ -494,6 +609,123 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
 /// read for a fold ([`face_spline_sheet`]).
 const CORNER_IN: f64 = 1e-4;
 
+/// The edges round the first loop of face `f` of `b` as its upward use runs it, each as a B-spline
+/// copy of its curve over its interval (`CreateTrimmedNURBSCurve`), end to end.
+fn loop_sides(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Vec<BSplineCurve>> {
+    let fu = fp2::upward_faceuse(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a face without its upward use"))?;
+    let lu = eu1::faceuse_loopuses(b, fu, false, None)?
+        .first()
+        .copied()
+        .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a face without its loop"))?;
+    let mut sides = Vec::new();
+    for eu in loopuse::edgeuses(b, lu, None, None)? {
+        let e = eu1::edge(b, eu)?
+            .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "an edge use without its edge"))?;
+        let c = create_trimmed_nurbs_curve(k, b, e)?
+            .ok_or_else(|| not_rebuilt("an edge with no B-spline form"))?;
+        let CurveKind::BSpline(c) = c.into_kind() else {
+            return Err(not_rebuilt("an edge with no B-spline form"));
+        };
+        // as the loop runs
+        sides.push(if eu1::orientation(b, eu)? == OrientType::Same {
+            c
+        } else {
+            reversed(c)?
+        });
+    }
+    Ok(sides)
+}
+
+/// Face `f` of `b`, bounded by two circles and two rulings of the cylinder `on`, as its patch: the
+/// first parameter along the loop's first edge and the second along the next, as its upward use
+/// runs it, so the natural normal is the face's and the sheet of it that starts at v min lists its
+/// edges in the face's order (as [`face_spline_sheet`]'s does). `None` for a face with holes, of
+/// other than four edges, or not between two circles and two rulings within `b`'s tolerance.
+///
+/// # Errors
+///
+/// `Unsupported` for an edge with no B-spline form; those of the curves.
+pub fn cylinder_patch(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    on: &Cylinder,
+) -> Result<Option<CylinderPatch>> {
+    /// The points looked at along an edge: an arc between two of them is under half a turn.
+    const POINTS: u32 = 16;
+    if loops(b, f, false, None)?.len() != 1 {
+        return Ok(None);
+    }
+    let sides = loop_sides(k, b, f)?;
+    if sides.len() != 4 {
+        return Ok(None);
+    }
+    let tol = b.tolerance();
+    let mut round = Vec::new();
+    let mut along = Vec::new();
+    let mut corner = None;
+    for side in &sides {
+        let net = side
+            .gw_nurb()
+            .ok_or_else(|| not_rebuilt("an edge with no B-spline form"))?;
+        let (lo, hi) = net.param_bounds();
+        let mut points = Vec::new();
+        for i in 0..=POINTS {
+            let t = f64::from(i) / f64::from(POINTS);
+            points.push(net.eval(lo + (hi - lo) * t, Side::Left)?);
+        }
+        let (Some(&start), Some(&end)) = (points.first(), points.last()) else {
+            return Ok(None);
+        };
+        corner = corner.or(Some(start));
+        let height = on.height(start);
+        if points.iter().all(|&p| on.on_circle(p, height, tol)) {
+            let turn = |(&p, &q): (&Point3, &Point3)| {
+                let (x, y) = on.frame_at(p);
+                det::atan2(
+                    q.dot(y) - on.centre_at(q).dot(y),
+                    q.dot(x) - on.centre_at(q).dot(x),
+                )
+            };
+            along.push(None);
+            round.push(Some(
+                points
+                    .iter()
+                    .zip(points.iter().skip(1))
+                    .map(turn)
+                    .sum::<f64>(),
+            ));
+        } else if on.is_ruling(start, end, tol)
+            && points
+                .iter()
+                .all(|&p| on.on_circle(p, on.height(p), tol) && on.is_ruling(start, p, tol))
+        {
+            round.push(None);
+            along.push(Some(on.height(end) - height));
+        } else {
+            return Ok(None);
+        }
+    }
+    let (Some(corner), [r0, r1, r2, r3], [a0, a1, a2, a3]) =
+        (corner, round.as_slice(), along.as_slice())
+    else {
+        return Ok(None);
+    };
+    let (sweep, rise, round_first) = match ((r0, a1, r2, a3), (a0, r1, a2, r3)) {
+        ((Some(sweep), Some(rise), Some(_), Some(_)), _) => (*sweep, *rise, true),
+        (_, (Some(rise), Some(sweep), Some(_), Some(_))) => (*sweep, *rise, false),
+        _ => return Ok(None),
+    };
+    Ok(Some(CylinderPatch {
+        on: *on,
+        corner,
+        sweep,
+        rise,
+        round_first,
+    }))
+}
+
 /// Face `f` of `b`, when its surface is a plane, rebuilt as a one-face sheet on the bilinear
 /// Coons patch of its edges: a spline surface whose whole box is the face. The edges are taken
 /// round the face's one loop as its upward use runs it, each as a B-spline copy of its curve
@@ -523,28 +755,7 @@ pub fn face_spline_sheet(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<B
     if loops(b, f, false, None)?.len() != 1 {
         return Err(not_rebuilt("a planar face with holes"));
     }
-    let fu = fp2::upward_faceuse(b, f)?
-        .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a face without its upward use"))?;
-    let lu = eu1::faceuse_loopuses(b, fu, false, None)?
-        .first()
-        .copied()
-        .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a face without its loop"))?;
-    let mut sides = Vec::new();
-    for eu in loopuse::edgeuses(b, lu, None, None)? {
-        let e = eu1::edge(b, eu)?
-            .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "an edge use without its edge"))?;
-        let c = create_trimmed_nurbs_curve(k, b, e)?
-            .ok_or_else(|| not_rebuilt("an edge with no B-spline form"))?;
-        let CurveKind::BSpline(c) = c.into_kind() else {
-            return Err(not_rebuilt("an edge with no B-spline form"));
-        };
-        // as the loop runs
-        sides.push(if eu1::orientation(b, eu)? == OrientType::Same {
-            c
-        } else {
-            reversed(c)?
-        });
-    }
+    let sides = loop_sides(k, b, f)?;
     if !(3..=4).contains(&sides.len()) {
         return Err(not_rebuilt(
             "a planar face of other than three or four edges",
@@ -1138,5 +1349,59 @@ mod tests {
         assert_eq!(mapped(&m, tiny_bottom), Some(bottom));
         assert_eq!(mapped(&m, tiny_top), Some(top));
         assert_eq!(mapped(&m, seam), None);
+    }
+
+    /// solidcraft#13619: a least-squares fit of a smooth grid (`lst_sq_approx` of
+    /// z = 3 sin(x/12) cos(y/9) on 30 × 20 points 2 mm apart, a 7 × 6 bicubic net) makes a sheet
+    /// of one face on its whole box, four edges round it, and the body check passes it with no
+    /// finding at all, as `surface.from_net` and every net edit build their sheets.
+    #[test]
+    fn a_least_squares_fit_makes_a_valid_one_face_sheet() {
+        use crate::math::det;
+        use crate::nurbs::crv_fit::p1::ParamMethod;
+        use crate::topology::brep::{validity_allowing_kinks, KinkedValidity};
+        let grid: Vec<Vec<crate::math::Vec3>> = (0..30)
+            .map(|i| {
+                (0..20)
+                    .map(|j| {
+                        let (x, y) = (2.0 * f64::from(i), 2.0 * f64::from(j));
+                        crate::math::Vec3::new(x, y, 3.0 * det::sin(x / 12.0) * det::cos(y / 9.0))
+                    })
+                    .collect()
+            })
+            .collect();
+        let fit = crate::nurbs::srf_fit::lst_sq_approx(&grid, 6, 5, 3, 3, ParamMethod::ChordLength)
+            .expect("the fit");
+        let mut k = Kernel::default();
+        let (mut b, _) =
+            sheet_on(&mut k, of(&fit), 1e-6).expect("a sheet on the fit (#13619: 1001)");
+        assert_eq!((b.face_list().len(), b.edge_list().len()), (1, 4));
+        assert_eq!(
+            validity_allowing_kinks(&mut k, &mut b).unwrap(),
+            KinkedValidity::Valid(Vec::new())
+        );
+    }
+
+    /// A net with a crease (degree 1, an interior knot) makes a valid sheet but for kink
+    /// findings, which the check allows by their typed codes; nothing else is found.
+    #[test]
+    fn a_creased_sheet_is_valid_but_for_its_kinks() {
+        use crate::topology::brep::{validity_allowing_kinks, KinkedValidity};
+        let mut k = Kernel::default();
+        let (mut b, _) = sheet_on(&mut k, of(&crease()), 1e-6).expect("a creased sheet");
+        match validity_allowing_kinks(&mut k, &mut b).unwrap() {
+            KinkedValidity::Valid(kinks) => {
+                // the crease is found (a check that dropped kink findings would pass an empty
+                // list), and every finding is a kink
+                assert!(!kinks.is_empty(), "the crease makes no kink finding");
+                assert!(
+                    kinks
+                        .iter()
+                        .all(|f| crate::geom::assert_array::labels::KINKS.contains(&f.code)),
+                    "{kinks:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
