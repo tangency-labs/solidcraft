@@ -1708,8 +1708,11 @@ fn sector_classify(
             let on_radial = ang3 <= ang2 + EFF_ZERO && ang3 < 0.5 * PI / 180.0;
             // (not upstream, #37415) A plane and a curved face that leaves it flush are one within
             // rounding far past these steps, so their gap here shows nothing; where the curved
-            // face's edges prove it leaves the plane, the side it leaves to decides.
-            if (on_sector || on_radial) && !lamina_edge {
+            // face's edges prove it leaves the plane, the side it leaves to decides, in an
+            // operation that is done again without that where its result does not stand
+            // ([`crate::kernel::AddedCrossings::further`]).
+            let further = k.contact_readings().adds_further();
+            if further && (on_sector || on_radial) && !lamina_edge {
                 let (partner, known) = if on_sector {
                     (sector_eu, &mut other_than_sector)
                 } else {
@@ -1725,6 +1728,7 @@ fn sector_classify(
                         [s1.binormal, s2.binormal, bin3],
                         s1.tangent,
                     )? {
+                        k.contact_readings().crossings().note_further();
                         return Ok(Some(if inside {
                             RadialSectorClass::Inside
                         } else {
