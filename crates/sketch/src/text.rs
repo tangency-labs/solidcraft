@@ -1742,9 +1742,9 @@ mod tests {
         assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
     }
 
-    /// A block 12 high whose left side starts with a handle turned back on it: its radius there is
-    /// 3/2 |h0|^3 / |h0 x h1| = 1.5 0.03905^3 / 0.206 = 0.00043, about a third of its limit (the box
-    /// diagonal, 12.2, over 10000). The contour ends 4e-7 from where it began, as a font's rounded
+    /// A block 12 high whose left side starts with a handle turned back on it: just past the turn its
+    /// radius is 0.00048, under its limit of 0.0012 (the box diagonal, 12.2, over 10000), and the
+    /// kernel refuses it as drawn. The contour ends 4e-7 from where it began, as a font's rounded
     /// steps leave it, so a line that long closes it there. The curve before that line meets the
     /// side all the same, so it is none that the corner has to stay clear of.
     #[test]
@@ -1759,7 +1759,7 @@ mod tests {
                 noise: 12.0 / 500.0,
                 map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
             };
-            ob.cubic(v(-0.025, 0.03), v(-0.2, -8.0), v(-2.0, -12.0));
+            ob.cubic(v(-0.05, 0.06), v(-0.2, -8.0), v(-2.0, -12.0));
             ob.line(v(3.0, -12.0));
             ob.line(v(3.0, -1.0));
             ob.cubic(v(2.0, 0.3), v(1.0, 0.2), v(0.0, gap));
