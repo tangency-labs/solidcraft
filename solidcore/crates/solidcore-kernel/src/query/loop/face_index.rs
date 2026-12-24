@@ -115,7 +115,7 @@ impl FaceWalkIndex {
             }
             let edge_uses = eu1::loopuse_edgeuses(b, lu).ok()?;
             let first = trims.len();
-            let mut hulls = Vec::with_capacity(edge_uses.len());
+            let mut hulls = Vec::new();
             for &eu in &edge_uses {
                 eu1::uv_trim_curve(b, eu).ok()?.0?;
                 let edge = b.edge(edge_of(b, eu).ok()?).ok()?;
@@ -211,14 +211,14 @@ impl FaceWalkIndex {
         near.extend(self.curves.near_point(point, reach));
         near.sort_unstable();
         near.dedup();
-        let mut rest = near.as_slice();
+        let mut rest = near.into_iter().peekable();
         self.loops
             .iter()
             .map(|l| {
                 let end = l.first + l.edge_uses.len();
-                let (own, others) = rest.split_at(rest.partition_point(|&i| i < end));
-                rest = others;
-                let positions = own.iter().map(|&i| i - l.first).collect();
+                let positions = std::iter::from_fn(|| rest.next_if(|&i| i < end))
+                    .map(|i| i - l.first)
+                    .collect();
                 (l.id, l.edge_uses.as_slice(), positions)
             })
             .collect()
