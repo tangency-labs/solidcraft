@@ -1544,7 +1544,9 @@ impl Recheck {
                     KeptDesign { doc: (*on.doc).clone(), model: on.model, said, first }
                 });
                 let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
-                Rebuilt { model, realigned, differs, refused, new, hardware, to_check, kept }
+                let (taken, of) = kept.as_ref().map_or_else(|| (design.clone(), &model), |kept| (Arc::new(kept.doc.clone()), &kept.model));
+                let ahead = solidcraft_doc::progress::watch(watched.clone(), || taken_ahead(taken, of));
+                Rebuilt { model, realigned, differs, refused, new, hardware, to_check, kept, ahead }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
             let state = rebuilt.as_ref().map(|r| r.kept.as_ref().map_or(&r.model, |kept| &kept.model).state());
@@ -1745,7 +1747,7 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let Rebuilt { model: rebuilt, realigned, differs, refused, new, hardware, to_check, kept } = match recheck.rebuilt(wait) {
+        let Rebuilt { model: rebuilt, realigned, differs, refused, new, hardware, to_check, kept, ahead } = match recheck.rebuilt(wait) {
             None => {
                 self.recheck = Some(recheck);
                 return Vec::new();
