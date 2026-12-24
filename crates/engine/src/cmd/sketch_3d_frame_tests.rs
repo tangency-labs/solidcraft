@@ -1151,6 +1151,11 @@ fn a_3d_arc_is_dimensioned_by_its_diameter_and_its_length() {
     let l = run(&mut s, "sketch.dimension", json!({"entities": [arc], "type": "arc_length", "value": 40}));
     assert_eq!(l["type"], "arc_length", "{l}");
     assert!((l["measured"].as_f64().unwrap() - 40.0).abs() < 1e-6, "{l}");
+    // An arc whose diameter is over the limit now takes one within it.
+    let wide = json!({"start": [-6e5, 0, 0], "through": [0, 6e5, 0], "end": [6e5, 0, 0]});
+    let wide = run(&mut s, "sketch.arc3d", wide)["curves"][0].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [wide], "type": "diameter", "value": 1e6}));
+    assert!((d["measured"].as_f64().unwrap() - 1e6).abs() < 1e-3, "{d}");
 }
 
 #[test]
