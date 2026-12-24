@@ -1,7 +1,7 @@
 //! Shells of a ruled loft from a circle to a slot, open at both ends, that 0.71.0 builds and main
 //! refused (tangency-labs/solidcraft#38881).
 #![allow(clippy::disallowed_methods)] // closed-form oracles, not ops geometry
-#![allow(clippy::unwrap_used, clippy::panic)] // test helpers
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // test helpers
 
 mod common;
 
@@ -87,10 +87,7 @@ fn at(c: &LoftCurve, u: f64) -> ([f64; 2], [f64; 2]) {
     }
     let (h, w) = (d[p], d[p][3]);
     let point = [h[0] / w, h[1] / w];
-    (
-        point,
-        [0, 1].map(|i| (slope[i] - point[i] * slope[3]) / w),
-    )
+    (point, [0, 1].map(|i| (slope[i] - point[i] * slope[3]) / w))
 }
 
 /// The area inside the wall's outside and inside at the height `z`, from the middles of `n` equal
