@@ -16643,6 +16643,35 @@ fn a_tab_lying_on_a_wall_saved_by_0_69_0_says_it_came_out_differently() {
     assert!((volume(&mut s) - want).abs() < 0.01, "rebuilt: {} vs {want}", volume(&mut s));
 }
 
+/// SolidCraft 0.70.0 saved both designs from the box above with no gap: one with a 10 mm flange on
+/// the top of the lapped wall, one with such a flange on the opposite wall too. Built again, each
+/// flange is still on its own wall: it reaches 7.5 mm out from it (x = 105 and x = -5), and adds its
+/// 75 mm bend, pi/2 x 2.5 x 3.75 x 75 mm3 (its leg is as long as the wall is cut back for it). The
+/// joined wall's top had lost its number, and its flange went to the opposite wall.
+#[test]
+fn a_flange_on_a_lapped_wall_saved_by_0_70_0_stays_on_that_wall() {
+    let bend = PI / 2.0 * 2.5 * 3.75 * 75.0;
+    let boxed = exact_volume(&lapped_box(0.0));
+    let one: &[u8] = include_bytes!("../tests/fixtures/sheet-lap-flange-one-0.70.0.sc");
+    let both: &[u8] = include_bytes!("../tests/fixtures/sheet-lap-flange-both-0.70.0.sc");
+    for (name, file, x, flanges) in [("one", one, [-5.0, 112.5], 1.0), ("both", both, [-12.5, 112.5], 2.0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lap.sc");
+        std::fs::write(&path, file).unwrap();
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        let mut rebuilt = Session::new(opened.doc.clone());
+        for (how, s) in [("as saved", &mut opened), ("built again", &mut rebuilt)] {
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name} {how}: {:?}", s.model.results);
+            let read = run(s, "inspect.measure", json!({}));
+            let end = |side: &str| read["bodies"][0]["bbox"][side][0].as_f64().unwrap();
+            assert!((end("min") - x[0]).abs() < 1e-6 && (end("max") - x[1]).abs() < 1e-6, "{name} {how}: x from {} to {}", end("min"), end("max"));
+            let added = volume(s) - boxed;
+            assert!((added - flanges * bend).abs() < 0.01, "{name} {how}: the flanges add {added}");
+        }
+    }
+}
+
 /// A Combine that keeps only the sliver of a plate lying past the end of an edge flange's bend, a
 /// tear relief beside it, keeps that sliver (#37295). Nothing of the plate is left beyond the
 /// bend's band, and trimming the sliver as an overhang the bend would sever (#34871) took the last
