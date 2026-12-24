@@ -159,6 +159,13 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         None => coil_expr(p, "turns", cmd)?,
     };
     let (height, pitch) = (coil_expr(p, "height", cmd)?, coil_expr(p, "pitch", cmd)?);
+    // Each one given is read here: with all three given, a height that can't be read would be
+    // dropped without a word.
+    for (value, kind, what) in [(&turns, Kind::Unitless, "revolutions"), (&height, Kind::Length, "height"), (&pitch, Kind::Length, "pitch")] {
+        if let Some(value) = value {
+            check_expr(s, value, kind, cmd, what)?;
+        }
+    }
     // The height as typed and which of the three were given, kept with the feature so an edit
     // reopens the coil as it was sized (#31021); the overall measure works the height out below.
     let (typed_height, has_turns, has_pitch) = (height.clone(), turns.is_some(), pitch.is_some());

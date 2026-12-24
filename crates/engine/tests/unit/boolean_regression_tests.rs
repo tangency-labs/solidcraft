@@ -7635,6 +7635,45 @@ fn half_disc_cut_beside_split_5e6() {
     check_half_disc_cut_beside_split(5e-6);
 }
 
+/// #38458: a 90 degree bend and a straight pipe of the same radius that start on one circle, some meters
+/// from the origin. The pipes touch where the curve they cross in runs into that circle. Rounding put the
+/// curve's end up to 1.3e-3 mm beside where the curve arrived, a kink the check refused (the first two
+/// pairs), or the curve stopped 6e-5 mm before the circle and the loop stayed open (the last). The volumes
+/// are from the pipes' own, `π² r² c / 2` (bend) and `π r² h`, and what they share: at each height `z` the
+/// part of the bend's disc `ρ <= c + w` beyond `x = c - w`, `w² = r² - z²`, integrated over `z`.
+#[test]
+fn two_pipes_parting_from_one_circle_far_from_the_origin_are_combined() {
+    let pi = std::f64::consts::PI;
+    for (c, r, height, shift, shared) in [
+        (4.166, 2.701, 8.56, [-1884.8511, -1347.7167, -62.4102], 103.653602146),
+        (4.645, 2.612, 9.162, [3174.7588, 1254.9954, -3542.6472], 99.461555850),
+        (7.921, 4.488, 17.023, [-893.3901, -985.9278, 608.6991], 502.935570952),
+    ] {
+        let (bend, pipe) = (pi * pi * r * r * c / 2.0, pi * r * r * height);
+        for (operation, volume) in [("join", bend + pipe - shared), ("cut", bend - shared), ("intersect", shared)] {
+            let mut s = crate::session();
+            let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
+            run("sketch.create", json!({"plane": "XZ", "name": "sT"}));
+            run("sketch.circle.center", json!({"center": [c, 0], "radius": r}));
+            run("sketch.finish", json!({}));
+            run("solid.revolve", json!({"sketch": "sT", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "T"}));
+            run(
+                "solid.cylinder",
+                json!({
+                    "base": [c, 0, 0], "radius": r, "height": height, "axis": [0, 1, 0],
+                    "operation": "new", "body_name": "A"
+                }),
+            );
+            run("solid.move", json!({"bodies": ["T", "A"], "translate": shift}));
+            run("solid.combine", json!({"operation": operation, "target": "T", "tools": ["A"]}));
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+            assert!((measured - volume).abs() < 2e-5 * volume, "{operation} {c}: {measured} is not {volume}");
+        }
+    }
+}
+
 /// `solid.living_hinge` `target_features` dynamically tracks upstream body count changes, refuses
 /// silent fallback to all bodies when the referenced feature is suppressed, and survives save/reload.
 #[test]
@@ -8207,41 +8246,39 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
 
-/// #38458: a 90 degree bend and a straight pipe of the same radius that start on one circle, some meters
-/// from the origin. The pipes touch where the curve they cross in runs into that circle. Rounding put the
-/// curve's end up to 1.3e-3 mm beside where the curve arrived, a kink the check refused (the first two
-/// pairs), or the curve stopped 6e-5 mm before the circle and the loop stayed open (the last). The volumes
-/// are from the pipes' own, `π² r² c / 2` (bend) and `π r² h`, and what they share: at each height `z` the
-/// part of the bend's disc `ρ <= c + w` beyond `x = c - w`, `w² = r² - z²`, integrated over `z`.
+/// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
+/// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
+/// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it
+/// opens with the shape it was saved with, rebuilds to it, and the same Combine builds in a new
+/// design with nothing measured.
 #[test]
-fn two_pipes_parting_from_one_circle_far_from_the_origin_are_combined() {
-    let pi = std::f64::consts::PI;
-    for (c, r, height, shift, shared) in [
-        (4.166, 2.701, 8.56, [-1884.8511, -1347.7167, -62.4102], 103.653602146),
-        (4.645, 2.612, 9.162, [3174.7588, 1254.9954, -3542.6472], 99.461555850),
-        (7.921, 4.488, 17.023, [-893.3901, -985.9278, 608.6991], 502.935570952),
-    ] {
-        let (bend, pipe) = (pi * pi * r * r * c / 2.0, pi * r * r * height);
-        for (operation, volume) in [("join", bend + pipe - shared), ("cut", bend - shared), ("intersect", shared)] {
-            let mut s = crate::session();
-            let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
-            run("sketch.create", json!({"plane": "XZ", "name": "sT"}));
-            run("sketch.circle.center", json!({"center": [c, 0], "radius": r}));
-            run("sketch.finish", json!({}));
-            run("solid.revolve", json!({"sketch": "sT", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "T"}));
-            run(
-                "solid.cylinder",
-                json!({
-                    "base": [c, 0, 0], "radius": r, "height": height, "axis": [0, 1, 0],
-                    "operation": "new", "body_name": "A"
-                }),
-            );
-            run("solid.move", json!({"bodies": ["T", "A"], "translate": shift}));
-            run("solid.combine", json!({"operation": operation, "target": "T", "tools": ["A"]}));
-            let state = s.model.state();
-            assert_eq!(state.bodies.len(), 1);
-            let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
-            assert!((measured - volume).abs() < 2e-5 * volume, "{operation} {c}: {measured} is not {volume}");
-        }
+fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The prism's base (a parallelogram, given by two sides) by the 9.187 mm the box reaches up it.
+    let expected = (4.177784_f64 * 1.69846 + 19.558786 * 7.951541) * 9.187;
+    let path = crates.join("src/tests/fixtures/combine-imported-part-0.69.0.sc");
+    let (_, saved) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the bodies 0.69.0 made");
+    let volumes: Vec<f64> = saved.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+    assert!(volumes.iter().any(|v| (v - expected).abs() < 1e-5 * expected), "the saved Combine: {volumes:?}");
+    let mut opened = crate::session();
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.rechecking(), "the saved bodies are compared with a rebuild: {reply}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!opened.rechecking() && !said.contains("differently"), "{said}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let mut new = crate::session();
+    let part = crates.join("../kernel-solidcore/tests/fixtures/edges-off-their-faces.step");
+    new.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    new.execute(
+        "solid.box",
+        &json!({"corner": [-13.952, -6.0, -8.0], "length": 24.129, "width": 33.257, "height": 17.187, "operation": "new", "body_name": "Tool"}),
+    )
+    .unwrap();
+    new.execute("solid.combine", &json!({"target": "Tool", "tools": ["Part"], "operation": "intersect"})).unwrap();
+    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+        let made = volume(s, "Tool");
+        assert!((made - expected).abs() < 1e-5 * expected, "{what}: {made} for {expected}");
     }
 }

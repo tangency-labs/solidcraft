@@ -438,6 +438,42 @@ pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: 
     })
 }
 
+/// As [`locate_projected_edge`], for the edge of a fillet or chamfer: also by the name its wall had
+/// before it became part of another face (see [`recover_edge_of_merged_face`]).
+pub(crate) fn locate_rounded_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_projected_edge(b, name, near).or_else(|miss| recover_edge_of_merged_face(b, name, near).ok_or(miss))
+}
+
+/// A saved edge whose wall has since become part of another face (#37119). A round wall built up
+/// by several joined extrudes is one face: 0.18.2 could name it after a later extrude
+/// (`F4:side:a1`), where builds now name it after the first and keep the later names as aliases.
+/// [`locate_edge`] doesn't read aliases, as the face is more than the one named. The edge is found
+/// only when all of these hold: no face answers exactly to the lost name; exactly one edge lies
+/// between a face holding that name as an alias and a face answering exactly to the other name;
+/// and the saved point lies on that edge, clear of its ends. Where the lost name lists the faces
+/// around it, they must still bound the merged face. Two such edges, and the name stays lost.
+fn recover_edge_of_merged_face(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let parts = split_top_level_bars(strip_edge_number(name));
+    let [x, y] = parts.as_slice() else { return None };
+    let faces = naming::names(b);
+    let answers = |f: usize, n: &str| crate::history_names::matches(&faces, f, n).is_some_and(exactly);
+    let gone = |n: &str| (0..faces.faces.len()).all(|f| !answers(f, n));
+    // Which of the two names is the lost one, and which face still answers to the other.
+    let (lost, kept) = match (gone(x), gone(y)) {
+        (true, false) => (*x, *y),
+        (false, true) => (*y, *x),
+        _ => return None,
+    };
+    let fits = |merged: u32, other: u32| crate::history_names::merged_from(&faces, merged as usize, lost) && answers(other as usize, kept);
+    let topology = b.body.topology();
+    let mut between = (0..topology.edge_count()).filter(|&e| topology.edge_face_pair(e).is_some_and(|[p, q]| fits(p, q) || fits(q, p)));
+    let edge = between.next().filter(|_| between.next().is_none())?;
+    (exact_edge_through(b, near) == Some(edge)).then_some(EdgeHit { edge, point: near, verified: false, on_point: true })
+}
+
 /// The number of face `name` names on body `b` by position (`<body>:face:<k>`): a body past the
 /// naming depth limit names its faces so (see `naming::names`). `None` for any other name.
 fn positional_face(b: &ModelBody, name: &str) -> Option<usize> {

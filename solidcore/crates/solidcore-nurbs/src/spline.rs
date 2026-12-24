@@ -186,7 +186,14 @@ pub(crate) fn insert_row<P: Blend>(p: usize, knots: &[f64], ctrl: &[P], u: f64) 
         return Err(SplineError::TooLarge("too many knots".into()));
     }
     check_knots(knots)?;
-    let k = find_span(knots, p, n, u).ok_or_else(|| SplineError::Invalid(format!("knot {u} is outside the domain")))?;
+    let outside = || SplineError::Invalid(format!("knot {u} is outside the domain"));
+    let (Some(&lo), Some(&hi)) = (knots.get(p), knots.get(n)) else {
+        return Err(outside());
+    };
+    if !(lo <= u && u <= hi) {
+        return Err(outside());
+    }
+    let k = find_span(knots, p, n, u).ok_or_else(outside)?;
     let kn = |i: usize| knots.get(i).copied().unwrap_or(0.0);
     let pt = |i: usize| ctrl.get(i).copied().unwrap_or(P::ZERO);
     let mut q = Vec::with_capacity(n + 1);
@@ -231,6 +238,13 @@ pub fn insert_to_multiplicity(p: usize, knots: &[f64], ctrl: &[HPoint], us: &[f6
     if !in_order {
         let (mut k, mut c) = (knots.to_vec(), ctrl.to_vec());
         for &u in us {
+            if c.len() > p && k.len() == c.len() + p + 1 && check_knots(&k).is_ok() {
+                if let (Some(&lo), Some(&hi)) = (k.get(p), k.get(c.len())) {
+                    if !(lo <= u && u <= hi) {
+                        return Err(SplineError::Invalid(format!("knot {u} is outside the domain")));
+                    }
+                }
+            }
             while k.iter().filter(|x| **x == u).count() < times {
                 (k, c) = insert_knot(p, &k, &c, u)?;
             }
@@ -1239,6 +1253,53 @@ pub(crate) mod tests {
             let off = curve(2, &open, &heavy, u).dist(curve(2, &kn, &pts, u));
             assert!(off < 1e-9, "{off:e} off the curve at {u}");
         }
+    }
+
+    #[test]
+    fn insert_knot_rejects_domain_rounding_slack_outside_domain() {
+        let p = 2;
+        let ctrl3 = [
+            HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(1.0, 2.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(2.0, 0.0, 0.0), 1.0),
+        ];
+        let ctrl5 = [
+            HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(1.0, 1.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(2.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(3.0, 1.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(4.0, 0.0, 0.0), 1.0),
+        ];
+        let cases: &[(&[f64], &[HPoint])] = &[
+            (&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &ctrl3),
+            (&[-2.5, -2.5, -2.5, 10.0, 10.0, 10.0], &ctrl3),
+            (&[-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &ctrl5),
+        ];
+        for &(knots, ctrl) in cases {
+            let n = ctrl.len();
+            let (lo, hi) = (knots[p], knots[n]);
+            let slack = lo.abs().max(hi.abs()).max(1.0) * f64::EPSILON;
+            for u in [lo - slack, lo - 4.0 * slack, hi + slack, hi + 4.0 * slack] {
+                assert!(find_span(knots, p, n, u).is_some(), "expected {u} inside find_span slack for {knots:?}");
+                assert!(insert_knot(p, knots, ctrl, u).is_err(), "insert_knot must reject {u} for {knots:?}");
+                assert!(insert_to_multiplicity(p, knots, ctrl, &[u], 2).is_err(), "insert_to_multiplicity must reject {u} for {knots:?}");
+                assert!(insert_to_multiplicity(p, knots, ctrl, &[u], 0).is_err(), "insert_to_multiplicity(times=0) must reject {u} for {knots:?}");
+            }
+            for u in [lo, hi] {
+                let (nk, nq) = insert_knot(p, knots, ctrl, u).unwrap();
+                check_knots(&nk).unwrap();
+                assert_eq!(nq.len(), n + 1);
+            }
+        }
+        let unclamped = [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert!(insert_to_multiplicity(p, &unclamped, &ctrl5, &[0.0], 1).is_err());
+        assert!(insert_to_multiplicity(p, &unclamped, &ctrl5, &[5.0], 1).is_err());
+        assert!(insert_to_multiplicity(p, &unclamped, &ctrl5, &[0.0], 0).is_err());
+        let s = random_surface(7, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], [2, 2]);
+        assert!(s.insert_knot(Dir::S, -f64::EPSILON).is_err());
+        assert!(s.insert_knot(Dir::T, 1.0 + f64::EPSILON).is_err());
+        assert!(s.insert_knot(Dir::S, 0.0).is_ok());
+        assert!(s.insert_knot(Dir::T, 1.0).is_ok());
     }
 
     pub(crate) fn random_surface(seed: u64, ku: Vec<f64>, kv: Vec<f64>, degree: [usize; 2]) -> NurbsSurface {
