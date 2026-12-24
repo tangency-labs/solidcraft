@@ -20,16 +20,19 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, sized_tolerances, CarriedTolerance,
+    matched_tolerances, sized_tolerances, CoarserTolerance,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, well_off_tol3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{
+    brep_zone_tol_3d, skin_reach_3d, well_off_tol3d, zone_tol3d, SmallTopoType,
+};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -102,12 +105,12 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// elsewhere tolerances only grow. Without it, the validity check of [`finished`] refuses a
 /// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
-/// Last, a tolerance `carried` in by an operand is made one the result's own allows
-/// ([`CarriedTolerance::cover`]).
-fn after_boolean(k: &mut Kernel, r: &mut Brep, carried: CarriedTolerance) -> KernelResult<()> {
+/// Last, a tolerance the `coarser` operand's allows is made one the result's own allows
+/// ([`CoarserTolerance::cover`]).
+fn after_boolean(k: &mut Kernel, r: &mut Brep, coarser: CoarserTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
-    carried.cover(k, r)?;
+    coarser.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
     Ok(())
 }
@@ -305,7 +308,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             .next_back()
             .map_or(0, |f| f.index().saturating_add(1));
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let carried = CarriedTolerance::of([&ca, &cb])?;
+        let coarser = CoarserTolerance::of([&ca, &cb]);
         let held = if op == BooleanOp::Union {
             Held::of(k, &[&ca, &cb], expect)?
         } else {
@@ -323,9 +326,9 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             expect,
             contract,
             primary_orig_slots,
-            carried,
+            coarser,
         )
-        .map(|d| held.refute(k, d));
+        .and_then(|d| held.refute(k, d));
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -524,11 +527,11 @@ fn union_pair(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let coarser = CoarserTolerance::of([&a, &b]);
     let mut r = sm::boolean_union(k, a, b)?;
-    after_boolean(k, &mut r, carried)?;
+    after_boolean(k, &mut r, coarser)?;
     let done = finished(k, r, expect, contract)?;
-    Ok(held.refute(k, done))
+    held.refute(k, done)
 }
 
 fn union_pair_constrained(
@@ -541,11 +544,11 @@ fn union_pair_constrained(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let coarser = CoarserTolerance::of([&a, &b]);
     let mut r = sm::boolean_union_constrained(k, a, b)?;
-    after_boolean(k, &mut r, carried)?;
+    after_boolean(k, &mut r, coarser)?;
     let done = finished(k, r, expect, contract)?;
-    Ok(held.refute(k, done))
+    held.refute(k, done)
 }
 
 /// Intersect copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
@@ -625,7 +628,7 @@ fn intersect_pair(
         .next_back()
         .map_or(0, |f| f.index().saturating_add(1));
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let coarser = CoarserTolerance::of([&a, &b]);
     let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
     finish_or_refute_empty(
         k,
@@ -634,7 +637,7 @@ fn intersect_pair(
         expect,
         contract,
         primary_orig_slots,
-        carried,
+        coarser,
     )
 }
 
@@ -650,7 +653,7 @@ fn finish_or_refute_empty(
     expect: Expect,
     contract: Contract,
     primary_orig_slots: u32,
-    carried: CarriedTolerance,
+    coarser: CoarserTolerance,
 ) -> KernelResult<Done> {
     let (mut r, empty_crossing) = match res {
         Ok(r) => r,
@@ -670,7 +673,7 @@ fn finish_or_refute_empty(
         }
         Err(e) => return Err(e),
     };
-    after_boolean(k, &mut r, carried)?;
+    after_boolean(k, &mut r, coarser)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
         Ok((b, outward)) => Ok(match witnesses.tool_missed(k, &b, primary_orig_slots) {
             Some(at) => Done::Refused(Error::ToolMissed { at }),
@@ -917,6 +920,11 @@ impl Witnesses {
 /// from any face (#20515's run-on of a round across an arched pocket). A lost operand keeps
 /// points clear of the other operand, as the tube's far end was; a cylinder whose seam, with
 /// both its vertices, lies on the other operand keeps the far side of its rims (#37969).
+///
+/// Nor does a vertex alone prove a loss where it lies outside the result by no more than a skin
+/// ([`skin_reach_3d`]). The boolean takes a wall that parts from another by so little as lying on
+/// it, and drops the skin between them: a coil inside a rod, 2e-5 past its wall, joins to the rod,
+/// its volume right to that skin. There the whole boundary is asked ([`Held::holds_all`]).
 #[derive(Default)]
 struct Held {
     /// Each point ([`held_points`]), its 3D zone tolerance, and the operand it is of.
@@ -950,12 +958,59 @@ impl Held {
         })
     }
 
+    /// Whether the vertex `at` (tolerance `tol`), located in `result`'s void, is no proof by itself
+    /// that material was lost: it lies within a skin of the result's boundary.
+    fn in_doubt(k: &Kernel, result: &Brep, at: [f64; 3], tol: f64) -> bool {
+        matches!(
+            locate_points_with_tolerances(k, result, &[(at, skin_reach_3d(tol))]).first(),
+            Some(Ok(Located::OnBoundary))
+        )
+    }
+
+    /// Whether `result` holds every operand to within a skin, asked of the whole boundaries
+    /// ([`boundary_points`]): no point of an operand's lies in the result's void, and none of the
+    /// result's lies in an operand's material, where a union has no boundary (the walls of a notch
+    /// a lost bar crosses, though each edge of the bar has its middle in the block). A point that
+    /// cannot be made or located is no such proof.
+    ///
+    /// # Errors
+    /// A cancellation or a spent work budget.
+    fn holds_all(&self, k: &Kernel, result: &Brep) -> KernelResult<bool> {
+        for b in &self.operands {
+            let skin = skin_reach_3d(brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
+            for (of, against, material) in [(b, result, true), (result, b, false)] {
+                let points = match boundary_points(k, of, against, skin_reach_3d(skin)) {
+                    Ok(points) => points,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => return Ok(false),
+                };
+                let points: Vec<([f64; 3], f64)> =
+                    points.iter().map(|p| ([p.x, p.y, p.z], skin)).collect();
+                let right = locate_points_with_tolerances(k, against, &points)
+                    .into_iter()
+                    .all(|l| match l {
+                        Ok(Located::OnBoundary) => true,
+                        Ok(Located::InRegion { material: m, .. }) => m == Some(material),
+                        Err(_) => false,
+                    });
+                if !right {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a point of an
-    /// operand, clear of the other operands' boundaries, in its void, or on nothing but faces
-    /// with void on both sides (#37969: a whole cylinder kept so, with the volume of the other).
-    fn refute(&self, k: &Kernel, done: Done) -> Done {
+    /// operand, clear of the other operands' boundaries, on nothing but faces with void on both
+    /// sides (#37969: a whole cylinder kept so, with the volume of the other), or in its void,
+    /// unless that point is [`Held::in_doubt`] and the result [`Held::holds_all`].
+    ///
+    /// # Errors
+    /// Those of [`Held::holds_all`].
+    fn refute(&self, k: &Kernel, done: Done) -> KernelResult<Done> {
         let Done::Body(result, outward) = done else {
-            return done;
+            return Ok(done);
         };
         let points: Vec<([f64; 3], f64)> =
             self.points.iter().map(|&(p, tol, _)| (p, tol)).collect();
@@ -963,27 +1018,30 @@ impl Held {
         let at: Vec<_> = points.iter().map(|&(p, tol)| (p.into(), tol)).collect();
         // a read that fails is no evidence
         let hollow = sm::held_between_voids_only(k, &result, &at).unwrap_or_default();
-        let lost = self
-            .points
-            .iter()
-            .zip(located)
-            .enumerate()
-            .find(|(i, (&(at, tol, of), l))| {
-                let left_out = match l {
-                    Ok(Located::InRegion {
-                        material: Some(false),
-                        ..
-                    }) => true,
-                    Ok(Located::OnBoundary) => hollow.get(*i) == Some(&true),
-                    _ => false,
-                };
-                left_out && !self.on_another(k, at, tol, of)
-            })
-            .map(|(_, held)| held);
-        match lost {
-            Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
-            None => Done::Body(result, outward),
+        let mut doubted = None;
+        for (i, (&(at, tol, of), l)) in self.points.iter().zip(located).enumerate() {
+            let between_voids = match l {
+                Ok(Located::InRegion {
+                    material: Some(false),
+                    ..
+                }) => false,
+                Ok(Located::OnBoundary) if hollow.get(i) == Some(&true) => true,
+                _ => continue,
+            };
+            if self.on_another(k, at, tol, of) {
+                continue;
+            }
+            if between_voids || !Self::in_doubt(k, &result, at, tol) {
+                return Ok(Done::Refused(Error::UnionLostMaterial { at }));
+            }
+            doubted = doubted.or(Some(at));
         }
+        Ok(match doubted {
+            Some(at) if !self.holds_all(k, &result)? => {
+                Done::Refused(Error::UnionLostMaterial { at })
+            }
+            _ => Done::Body(result, outward),
+        })
     }
 }
 
@@ -1144,7 +1202,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                     }
                 }
                 let done = finished(k, r, expect, contract)?;
-                Ok(kept.refute(k, done))
+                kept.refute(k, done)
             }
             None => Ok(Done::Empty),
         }?;
@@ -1169,7 +1227,7 @@ fn union_step(
 ) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let coarser = CoarserTolerance::of([&a, &b]);
     let mut r = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
         Apart::NotProved(a, b) => {
@@ -1177,7 +1235,7 @@ fn union_step(
             sm::boolean_union_constrained(k, *a, *b)?
         }
     };
-    after_boolean(k, &mut r, carried)?;
+    after_boolean(k, &mut r, coarser)?;
     Ok(r)
 }
 
@@ -1921,7 +1979,7 @@ mod tests {
         }
     }
 
-    /// Only a tolerance its own body allows is carried in: a cube at 0.00002 with edges 0.08 wide
+    /// A tolerance neither operand's allows is not covered: a cube at 0.00002 with edges 0.08 wide
     /// fails the check by itself, and so does a box cut by it.
     #[test]
     fn edges_wider_than_their_own_body_allows_still_fail_the_check() {
@@ -2316,5 +2374,45 @@ mod tests {
             crate::PointClass::OnBoundary
         );
         assert_eq!(tool.classify_point(at).unwrap(), crate::PointClass::Outside);
+    }
+
+    /// #38320: a round bar beside a block's face, its seam `past` outside it, against a union that
+    /// is the block alone. In a whole block only the skin is missing, and the union stands up to
+    /// 3e-5; a bar 0.03 out is lost. Across a slot that is not at the bar's middle, the bar's piece
+    /// in the slot is lost however thin the skin, though the middle of every edge of the bar lies
+    /// in the block.
+    #[test]
+    fn a_union_that_drops_a_bar_stands_only_where_a_skin_is_all_it_lost() {
+        all_fixes();
+        let block = || make_box([0.0; 3], [5.0, 12.0, 40.0]).unwrap();
+        let slot = make_box([3.0, -1.0, 14.85], [3.0, 14.0, 2.68]).unwrap();
+        let narrow = make_box([3.0, -1.0, 9.2], [3.0, 14.0, 0.05]).unwrap();
+        let cut = |tool: Body| {
+            boolean(block(), tool, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let slotted = cut(slot);
+        let narrowly = cut(narrow);
+        for (name, union, past, stands) in [
+            ("whole", &block(), 2e-5, true),
+            ("whole", &block(), 2.5e-5, true),
+            ("whole", &block(), 3e-2, false),
+            ("slotted", &slotted, 2e-5, false),
+            ("slotted", &slotted, 2.5e-5, false),
+            ("narrowly slotted", &narrowly, 2.5e-5, false),
+        ] {
+            let bar = make_cylinder([4.0 + past, 6.0, 1.0], 1.0, 38.0).unwrap();
+            let kept = session::run("held", |k| {
+                let (a, b) = (union.lock(), bar.lock());
+                let held = Held::of(k, &[&a, &b], Expect::SOLID)?;
+                let result = brep_copy(k, &a)?;
+                let done = held.refute(k, Done::Body(Box::new(result), None))?;
+                Ok(Some(matches!(done, Done::Body(..))))
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(kept, stands, "{name}, {past} past");
+        }
     }
 }

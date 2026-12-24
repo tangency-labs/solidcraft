@@ -470,7 +470,13 @@ pub(crate) fn open_menu(app: &mut SolveApp, at: egui::Pos2) -> bool {
 /// kind (a layout's turn or corner becomes one), `none` takes the mark away. The preview lays the
 /// rim out again; where it is refused, the marks go back ([`settle`]).
 pub(crate) fn set_mark(app: &mut SolveApp, m: Marker, word: &str) {
-    let Some(Kind::Tspline(k)) = app.dialog.as_mut().map(|d| &mut d.kind) else { return };
+    if let Some(Kind::Tspline(k)) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        mark_as(k, m, word);
+    }
+}
+
+/// [`set_mark`] on the form itself.
+fn mark_as(k: &mut Tspline, m: Marker, word: &str) {
     let before = k.marks.clone();
     let there = k.marks.iter().position(|(at, _)| same_place(*at, m.at));
     match (there, word) {
@@ -574,6 +580,16 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter
     }
     let hover = hovered.and_then(|n| markers.get(n).copied());
     let Kind::Tspline(k) = &mut d.kind else { return };
+    // A plain click on a turn the layout chose pins it as a mark, as the same click does before the
+    // preview has shown its turns. The drag's handle takes the press, so the view's own click never
+    // comes to [`click`].
+    let clicked = k.drag.filter(|g| drag.is_none() && !escaped && g.from.origin == Origin::Turn && ui.input(|i| i.pointer.primary_clicked()));
+    if let Some(g) = clicked {
+        k.drag = None;
+        k.hover = hover;
+        mark_as(k, g.from, "corner");
+        return;
+    }
     k.drag = drag;
     k.hover = hover;
     let Some(g) = moved.filter(|_| !refused) else { return };
