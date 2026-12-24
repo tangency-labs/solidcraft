@@ -8226,5 +8226,5 @@ fn a_notch_beside_a_half_torus_seam_is_cut_by_the_app() {
     let body = &state.body("P").unwrap().body;
     assert!(body.validity().is_empty(), "{:?}", body.validity());
     let got = volume(&s, "P");
-    assert!((got - 1233.699_718).abs() < 1e-4, "{got}");
+    assert!((got - 1233.699718).abs() < 1e-4, "{got}");
 }
