@@ -5649,6 +5649,7 @@ fn blend_routes(
                 SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             } else if square_runs {
                 let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
                 let asked = Asked {
                     order,
                     edges,
@@ -5663,7 +5664,10 @@ fn blend_routes(
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
-                    Ok(None) | Err(_) => crate::session::note_back(note),
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
                 }
             }
             Err(refused)
@@ -7148,7 +7152,8 @@ fn square_walls(
         )?
         .map(blended));
     };
-    if each.iter().any(|&r| r != size) {
+    // a run built as a blend of its own is not held to what `square_only` asks
+    if square_only || each.iter().any(|&r| r != size) {
         return Ok(None);
     }
     let Some(places) = native_places(body, order, edges)? else {
