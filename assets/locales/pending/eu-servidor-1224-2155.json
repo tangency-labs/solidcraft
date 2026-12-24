@@ -7,7 +7,7 @@
     "forms.add_face.take_back": "Desegin azken puntua",
     "forms.cage.cage": "Kaiola",
     "forms.cage.edit": "Editatu",
-    "forms.cage.none_on_fitted_faces": "Forma honek estalki bat, ertz tolestu bat edo gainazal doituaz egindako mozketa-horma estrusionatu bat du. Kontrol-punturik ez da horien euskarri, beraz editatu gainazalean.",
+    "forms.cage.none_on_fitted_faces": "Forma honek estalki bat, ertz kolapsatu bat edo gainazal doituaz egindako mozketa-horma estrusionatu bat du. Kontrol-punturik ez da horien euskarri, beraz editatu gainazalean.",
     "forms.cage.none_on_surface_grid": "Forma-gainazal baten puntuak jadanik bere aurpegian daude, beraz ez dago kaiolarik haren ondoan.",
     "forms.cage.surface": "Gainazala",
     "forms.prototype.add_face": "Gehitu aurpegia",
