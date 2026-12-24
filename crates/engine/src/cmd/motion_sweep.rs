@@ -113,6 +113,7 @@ struct Swept {
     /// The last value clear of contact (or where a loop or limit stopped it), and what stopped
     /// it; `None`: it reached `to`.
     stop: Option<(f64, Stop)>,
+    last_checked: f64,
     samples: Vec<SweepSample>,
     nearest: BTreeMap<String, Nearest>,
     touching: Vec<[String; 2]>,
@@ -128,6 +129,18 @@ struct Swept {
     gap_accuracy: GapAccuracy,
     /// The design where it stopped.
     doc: Arc<Document>,
+}
+
+impl Swept {
+    fn limit_stop(&self) -> Option<(f64, Stop)> {
+        if self.ran_out.is_some() {
+            // A contact can be known farther along the sweep even when
+            // refinement ran out of work. Its last clear value is not a limit.
+            let clear = self.stop.as_ref().map_or(self.last_checked, |(value, _)| *value);
+            return Some((clear, Stop::Other(Why::Budget)));
+        }
+        self.stop.clone()
+    }
 }
 
 /// The joint a command sweeps: its id, name and kind (a rigid joint is refused).
@@ -368,17 +381,17 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
         // searched a turn up, then down to a turn below where that stopped: a span of at most a
         // turn, each side checked (a motion link can make the way down differ from the way up).
         let up = side(c + range)?;
-        let up_stop = up.as_ref().and_then(|u| u.stop.clone());
+        let up_stop = up.as_ref().and_then(Swept::limit_stop);
         let down = side(if angle { up_stop.as_ref().map_or(c, |(u, _)| *u) - turn } else { c - range })?;
         for sweep in up.iter().chain(&down) {
             accuracy.include(sweep.gap_accuracy);
         }
-        let down = down.and_then(|d| d.stop);
+        let down = down.as_ref().and_then(Swept::limit_stop);
         let turned = |v: f64| (Some(v), Stop::Other(Why::Turn));
         let (min, max) = match (angle, up_stop, down) {
             (true, None, None) => (turned(c - turn / 2.0), turned(c + turn / 2.0)),
-            (true, None, Some((d, by))) => ((Some(d), by), turned(d + turn)),
-            (true, Some((u, by)), None) => (turned(u - turn), (Some(u), by)),
+            (true, None, Some((d, by))) if by != Stop::Other(Why::Budget) => ((Some(d), by), turned(d + turn)),
+            (true, Some((u, by)), None) if by != Stop::Other(Why::Budget) => (turned(u - turn), (Some(u), by)),
             (_, up, down) => {
                 let found = |stop: Option<(f64, Stop)>| stop.map_or((None, Stop::Other(Why::Range)), |(v, by)| (Some(v), by));
                 (found(down), found(up))
@@ -961,6 +974,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     }
     Ok(Swept {
         stop,
+        last_checked: lo_v,
         samples,
         nearest,
         touching: touching_names,
@@ -1001,6 +1015,7 @@ fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, m
     gap_accuracy.error = gap_accuracy.error.max(geometry.gap_precision());
     Swept {
         stop: Some((from, Stop::Other(Why::Budget))),
+        last_checked: from,
         samples: Vec::new(),
         nearest: BTreeMap::new(),
         touching: Vec::new(),
@@ -1011,5 +1026,23 @@ fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, m
         pairs: geometry.pair_count(),
         gap_accuracy,
         doc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_contact_found_beyond_an_unfinished_limit_is_not_a_limit_at_the_clear_value() {
+        let s = Session::default();
+        let geometry = ContactGeometry::of_sets(&s, &[]).unwrap();
+        let mut sweep = unchecked(0.0, Some("work"), &geometry, GapAccuracy::default(), s.doc.clone());
+        let contact = Stop::Contact { a: "Moving".into(), b: "Fixed".into(), at: [0.0, 0.0, 10.0], a_part: Box::default(), b_part: Box::default() };
+        sweep.stop = Some((0.0, contact.clone()));
+        assert_eq!(sweep.limit_stop(), Some((0.0, Stop::Other(Why::Budget))));
+        sweep.ran_out = None;
+        sweep.stop = Some((-1.99, contact.clone()));
+        assert_eq!(sweep.limit_stop(), Some((-1.99, contact)));
     }
 }
