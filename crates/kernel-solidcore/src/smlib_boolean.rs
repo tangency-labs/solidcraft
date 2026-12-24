@@ -53,10 +53,41 @@ mod smlib {
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
     /// a spherical face still fails, once more with the latitudes on it found the other way
-    /// ([`settled`]).
+    /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
+    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        let contacts = || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)));
-        settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]))
+        let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
+        let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
+        let contacts =
+            || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r));
+        let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
+        if lost(&made) { Err(lost_material()) } else { made }
+    }
+
+    /// Whether `body` is a B-rep with a spherical face.
+    fn has_ball_face(body: &Body) -> bool {
+        !body.is_mesh() && body.kernel_record().faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Sphere { .. }))
+    }
+
+    /// How much smaller than its largest piece, as a share of it, a union may measure and still
+    /// hold it: far above what the volumes are integrated to (1e-8) and what an edge moved within
+    /// the bodies' tolerances takes away, far below a face or a piece gone missing.
+    const LOST: f64 = 1e-4;
+
+    /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
+    /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
+    /// union that cannot be measured says nothing here, nor do sheets, which have no volume.
+    fn lost_a_piece(body: &Body, pieces: &[&Body]) -> bool {
+        let Ok(volume) = body.measured_volume() else { return false };
+        let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
+        volume < largest * (1.0 - LOST)
+    }
+
+    /// The refusal of a union that [`lost_a_piece`].
+    fn lost_material() -> KernelError {
+        KernelError::Failed(
+            "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
+        )
     }
 
     /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
@@ -64,9 +95,7 @@ mod smlib {
     /// ([`solidcore_ops::session::settling_latitudes`], #37283).
     fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
         let mut attempt = attempt;
-        let ball =
-            |b: &&Body| !b.is_mesh() && b.kernel_record().faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Sphere { .. }));
-        if operands.iter().any(ball) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
+        if operands.iter().any(|b| has_ball_face(b)) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
     }
 
     /// Whether the feature takes the answer of a boolean of `operands`: a body the full check
@@ -244,8 +273,11 @@ mod smlib {
     /// the result's history is over `bodies` in order. At least one body. Tried again as
     /// [`boolean`] is.
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
-        let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)));
-        settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies))
+        let guarded = bodies.iter().any(|b| has_ball_face(b));
+        let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
+        let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
+        let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
+        if lost(&made) { Err(lost_material()) } else { made }
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
