@@ -5612,11 +5612,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
-    if let FeatureKind::Rib { whole_curves, .. } = &old.kind
+    if let FeatureKind::Rib { whole_curves, copies_keep_side, .. } = &old.kind
         && (cid == "solid.rib" || cid == "solid.web")
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+        parameters.entry("copies_keep_side").or_insert_with(|| json!(copies_keep_side));
     }
     if let FeatureKind::SurfaceExtrude { whole_curves, .. } = &old.kind
         && cid == "surface.extrude"
@@ -6259,6 +6260,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. })
     | (FeatureKind::Wedge { turn: before, .. }, FeatureKind::Wedge { turn: after, .. }) = (&old.kind, &mut new.kind)
     {
+        *after = *before;
+    }
+    // So does a scale by different factors: they stay along the directions it was made with.
+    if let (FeatureKind::Scale { turn: before, .. }, FeatureKind::Scale { factors: Some(_), turn: after, .. }) = (&old.kind, &mut new.kind) {
         *after = *before;
     }
     // A reversed plane stays turned over the way it was saved (#30164): one seen from behind

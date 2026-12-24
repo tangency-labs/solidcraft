@@ -1927,9 +1927,10 @@ impl FilletSession<'_> {
                 // and a groove removed 0.2502 held so, where its setbacks held from the real
                 // edge remove about 0.32 to 0.36 (the case's derivation) and main's one offset
                 // 0.4438. A single open edge is held, and so is a closed chain, as one whose
-                // edges' measured wedges differ is above. So is one edge in pieces, split only
-                // where a surface beside it is (a cylinder's seam ends on it, #36895): each
-                // piece's run-on lies on the next one's own surfaces, and holds its setback there.
+                // edges' measured wedges differ is above. So is one edge in pieces, split where
+                // its curve is (a slanted rim at its highest point, #37799) or where a surface
+                // beside it is (a cylinder's seam ends on it, #36895): each piece's run-on lies
+                // on the next one's own surfaces, and holds its setback there.
                 if on_chain.len() > 1 && !closed {
                     let mut whole = Vec::new();
                     if let Some(&id) = on_chain.first().and_then(|&i| edges.get(i)) {
