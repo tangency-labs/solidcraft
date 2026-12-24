@@ -553,7 +553,7 @@ impl TorusForm {
         } else {
             None
         };
-        let Some(implicit) = read.or(strict.map(|found| found.implicit)) else {
+        let Some(implicit) = read.or_else(|| strict.map(|found| found.implicit)) else {
             return Ok(None);
         };
         let Implicit::Torus {
