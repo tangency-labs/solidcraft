@@ -1268,14 +1268,44 @@ fn each_pcurve(
     Ok(out)
 }
 
-/// A producer's own pcurve on the use's interval (within 10⁻⁹ of its magnitude, the schema's
-/// slack for a linear remap's rounding). Its structure is checked by the caller, as a record.
+/// Whether a pcurve on `[a, b]` is on its edge's interval `[t0, t1]`: within 10⁻⁹ of its
+/// magnitude, the schema's slack for a linear remap's rounding.
+#[must_use]
+pub fn on_edge_interval([a, b]: [f64; 2], [t0, t1]: [f64; 2]) -> bool {
+    let slack = 1e-9 * t0.abs().max(t1.abs()).max(1.0);
+    (a - t0).abs() <= slack && (b - t1).abs() <= slack
+}
+
+/// How many times `tolerance` the pcurve `made` on `surface` runs from `edge` at the same
+/// parameter, at the most, from samples in every knot span: a pcurve can lie on its edge and still
+/// run ahead of it in one short span. Infinite where neither can be evaluated.
+#[must_use]
+pub fn widest_gap(surface: &SurfaceEval, edge: &CurveEval, made: &Curve2, tolerance: f64) -> f64 {
+    const STEPS: i32 = 8;
+    let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) = made;
+    let gap = |t: f64| {
+        let on = surface.point(eval(made, t)?)?;
+        Some((edge.point(t)? - on).length())
+    };
+    let widest = knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .filter(|(a, b)| a < b)
+        .flat_map(|(&a, &b)| {
+            (0..=STEPS).map(move |i| a + (b - a) * (f64::from(i) / f64::from(STEPS)))
+        })
+        .filter_map(gap)
+        .reduce(f64::max);
+    widest.map_or(f64::INFINITY, |gap| gap / tolerance.max(f64::MIN_POSITIVE))
+}
+
+/// A producer's own pcurve on the use's interval ([`on_edge_interval`]). Its structure is checked by
+/// the caller, as a record.
 fn own_pcurve(c: &Curve2, [t0, t1]: [f64; 2]) -> Result<Curve2> {
     let [a, b] = c
         .interval()
         .ok_or_else(|| Error::Invalid("given pcurve: no interval".into()))?;
-    let slack = 1e-9 * t0.abs().max(t1.abs()).max(1.0);
-    if (a - t0).abs() > slack || (b - t1).abs() > slack {
+    if !on_edge_interval([a, b], [t0, t1]) {
         return Err(Error::Invalid(format!(
             "given pcurve on [{a}, {b}], its edge on [{t0}, {t1}]"
         )));

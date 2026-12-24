@@ -977,6 +977,15 @@ fn first_length(lengths: &[f64], at_least: f64) -> f64 {
 const LENGTHS: [f64; 23] =
     [3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0, 80.0, 90.0, 100.0, 120.0];
 
+/// The lengths a screw or bolt with a head is listed in (mm): [`LENGTHS`], then on in the steps
+/// ISO 4762 and ISO 4014 take to 300, with their 110 (#33242). One ladder for every head, as
+/// [`LENGTHS`] was: a size's own standard may stop sooner. Default lengths still come from
+/// [`LENGTHS`].
+const SCREW_LENGTHS: [f64; 35] = [
+    3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0,
+    130.0, 140.0, 150.0, 160.0, 180.0, 200.0, 220.0, 240.0, 260.0, 280.0, 300.0,
+];
+
 /// Millimetres per inch.
 const INCH: f64 = 25.4;
 
@@ -1035,7 +1044,8 @@ const WASHER_USS: [(&str, f64, f64, f64); 9] = [
 ];
 
 /// Standard lengths for inch cap screws (inches).
-const INCH_LENGTHS: [f64; 19] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 7.0, 8.0];
+const INCH_LENGTHS: [f64; 23] =
+    [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
 
 fn inch_lengths() -> Vec<f64> {
     INCH_LENGTHS.iter().map(|l| l * INCH).collect()
@@ -2301,15 +2311,8 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
 /// A family's standard lengths (mm), for the families that have one.
 fn family_lengths(id: &str) -> Option<Vec<f64>> {
     match id {
-        "socket_head_cap_screw"
-        | "button_head_cap_screw"
-        | "countersunk_socket_screw"
-        | "pan_head_screw"
-        | "hex_bolt"
-        | "set_screw"
-        | "dowel_pin"
-        | "set_screw_cone"
-        | "set_screw_dog" => Some(LENGTHS.to_vec()),
+        "socket_head_cap_screw" | "button_head_cap_screw" | "countersunk_socket_screw" | "hex_bolt" => Some(SCREW_LENGTHS.to_vec()),
+        "pan_head_screw" | "set_screw" | "dowel_pin" | "set_screw_cone" | "set_screw_dog" => Some(LENGTHS.to_vec()),
         "shoulder_screw" => Some(SHOULDER_LENGTHS.to_vec()),
         "hex_bolt_gost" => Some(GOST_BOLT_LENGTHS.to_vec()),
         "socket_head_cap_screw_gost" => Some(GOST_SCREW_LENGTHS.to_vec()),
@@ -4322,6 +4325,28 @@ mod tests {
     #[test]
     fn dimensions_follow_the_standard_tables() {
         let l = run(&mut Session::default(), "parts.library", json!({"family": "socket_head_cap_screw"}));
+        // #33242: the Length list of every screw and bolt with a head runs on to 300 mm, with 110
+        // and 150 on the way (it stopped at 120); set screws and pins keep theirs; an inch cap
+        // screw's runs to 12 in (it stopped at 8).
+        let lengths = |family: &str| -> Vec<f64> {
+            let l = run(&mut Session::default(), "parts.library", json!({"family": family}));
+            l["lengths"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default()
+        };
+        for family in ["socket_head_cap_screw", "button_head_cap_screw", "countersunk_socket_screw", "hex_bolt"] {
+            let list = lengths(family);
+            assert_eq!((list.first().copied(), list.last().copied()), (Some(3.0), Some(300.0)), "{family} {list:?}");
+            assert!([110.0, 120.0, 130.0, 150.0, 200.0].iter().all(|l| list.contains(l)), "{family} {list:?}");
+            assert!(list.windows(2).all(|w| w[0] < w[1]), "{family} {list:?}");
+        }
+        assert_eq!(lengths("set_screw").last().copied(), Some(120.0));
+        let inch = lengths("hex_cap_screw_inch");
+        assert!(inch.last().is_some_and(|l| (l - 12.0 * 25.4).abs() < 1e-9) && inch.windows(2).all(|w| w[0] < w[1]), "{inch:?}");
+        for (family, name) in [("button_head_cap_screw", "BHCS M10x150"), ("hex_bolt", "Hex Bolt M10x150")] {
+            let out = run(&mut Session::default(), "parts.insert", json!({"family": family, "size": "M10", "length": 150}));
+            assert_eq!(out["name"], name, "{family}");
+        }
+        let long = run(&mut Session::default(), "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M10", "length": 150}));
+        assert_eq!(long["name"], "SHCS M10x150");
         let m6 = l["sizes"].as_array().and_then(|a| a.iter().find(|x| x["size"] == "M6")).cloned().unwrap_or_default();
         assert_eq!((m6["head_diameter"].as_f64(), m6["head_height"].as_f64(), m6["socket"].as_f64()), (Some(10.0), Some(6.0), Some(5.0)));
         // An M6 x 20 cap screw: head Ø10 x 6, shank 20 long.
@@ -4396,7 +4421,7 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(inch, ["hex_cap_screw_inch", "hex_nut_inch", "washer_sae", "washer_uss"]);
         let lengths: Vec<f64> = l["lengths"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
-        assert_eq!((lengths.first().copied(), lengths.last().copied(), lengths.len()), (Some(0.5 * IN), Some(8.0 * IN), 19));
+        assert_eq!((lengths.first().copied(), lengths.last().copied(), lengths.len()), (Some(0.5 * IN), Some(12.0 * IN), 23));
         // A 1/2-13 x 2 cap screw: 3/4 across flats, head 0.312 high, shank 2 in long, no thread mark.
         let mut s = Session::default();
         let out = run(&mut s, "parts.insert", json!({"family": "hex_cap_screw_inch", "size": "1/2-13 UNC", "length": 2.0 * IN}));

@@ -1848,6 +1848,48 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
+/// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
+/// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the
+/// flat just clips one end of the hole and 0.147 of 2.936 mm³ where it misses it. It is the ball
+/// less the hole through its middle, (4/3) π (R² − r²)^(3/2), less the flat's cap, π h² (3R − h) / 3,
+/// whichever way the axes are turned (the 0.2 mm³ where the hole and the first flat overlap are
+/// within the tolerance here).
+#[test]
+fn a_ball_with_a_through_hole_and_a_flat_whose_axes_are_turned_imports_whole() {
+    use std::f64::consts::PI;
+    let whole = |ball: f64, hole: f64, flat: f64| {
+        let (inner, h) = (ball * ball - hole * hole, ball - flat);
+        4.0 / 3.0 * PI * inner * inner.sqrt() - PI * h * h * (3.0 * ball - h) / 3.0
+    };
+    let read = |text: &str, whole: f64, what: &str| {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned")), "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(imp.bodies[0].closed && rel(m.volume, whole) < 1e-4, "{what}: {} vs {whole}", m.volume);
+    };
+    let clipped = include_str!("../../../../tests/step-regressions/ball_through_hole_and_flat_axes_turned.step");
+    read(clipped, whole(25.0, 7.5, 9.214), "the flat clips the hole");
+    let beside = include_str!("../../../../tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step");
+    let volume = whole(1.0, 0.3, 0.481);
+    read(beside, volume, "the flat misses the hole");
+    let (axis, x_axis) = (
+        "#115=DIRECTION('',(-0.5790056249621937,-0.22803613785108062,-0.7827847763568876));",
+        "#116=DIRECTION('',(0.26209627724066037,-0.9611894115803594,0.08614207173262904));",
+    );
+    assert!(beside.contains(axis) && beside.contains(x_axis));
+    for k in 0..24 {
+        // Axes all round the ball, each with an x axis square to it.
+        let (s, c) = (0.13 + 0.117 * f64::from(k)).det_sin_cos();
+        let (t, u) = (2.4 * f64::from(k)).det_sin_cos();
+        let turned = beside
+            .replace(axis, &format!("#115=DIRECTION('',({:?},{:?},{c:?}));", s * u, s * t))
+            .replace(x_axis, &format!("#116=DIRECTION('',({:?},{:?},{:?}));", c * u, c * t, -s));
+        read(&turned, volume, &format!("axes {k}"));
+    }
+}
+
 /// A ball of radius 5 squashed to 3/5 along its axis, a revolved ellipse, cut flat by planes
 /// parallel to the axis and written with no seam (#34324). The seam it gets lies on a quarter line
 /// of the revolution, the first that the cuts leave clear: they are put across the first, the
@@ -7596,6 +7638,25 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     kept.sort_unstable();
     assert_eq!(kept[..2], [15, 20], "{kept:?}");
     assert!(kept[2] > 1000, "the cavity's face: {kept:?}");
+}
+
+/// A ring of an elliptic tube (half-axes 1 and 0.6 mm, 3 mm from the axis) as two half-turn
+/// faces on one closed rational spline surface, each closed round the tube on a seam it uses
+/// twice. The seam runs half a turn round the tube from where the spline starts, once below and
+/// once above it. 0.69.1 read a trim one period off the spline's knots, and the ring came in
+/// closed with 32.3996 or 30.8401 mm³. By Pappus it has 2π · 3 · π · 1 · 0.6 mm³.
+#[test]
+fn an_elliptic_ring_whose_seam_is_opposite_its_splines_start_keeps_its_volume() {
+    let want = 3.6 * std::f64::consts::PI * std::f64::consts::PI;
+    for text in [
+        include_str!("../../../../tests/step-regressions/elliptic_ring_seam_opposite_spline_start.step"),
+        include_str!("../../../../tests/step-regressions/elliptic_ring_seam_opposite_spline_start_above.step"),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
 }
 
 /// A sector of a cylinder (radius 5, height 10) about z, `sweep` radians from `start` on the

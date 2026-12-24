@@ -637,6 +637,12 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   sides are straight and do not coincide, the faces next to it are made to meet on its middle line
   (`centre_closed_strip`), so each lies at most half the width off the ridge they share. A strip
   with a curved side is deleted without that.
+  A gap within ten times the edges' tolerance is left, and the corner's tolerance grows over it.
+  Where a sharp inward shell of a solid is then refused because a merged vertex reaches another
+  one (`BooleanFailure::MergedVertexReaches`), it is offset once more with every gap past the
+  edges' own tolerance closed (`LoopGaps::PastTolerance`, `run_shell_offset`); where that makes no
+  solid, the first refusal stands. Test: the engine's
+  `a_shell_beside_a_slight_turn_builds_at_every_wall`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
 with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
@@ -1208,6 +1214,13 @@ local operation.
   that face is fitted densely, which on spline patches of 20 and more knots a side takes many
   minutes. Only where the fit ends above the tolerance is that net written, and a later offset of
   the face can then be refused.
+- A face extended by a rounding width (its neighbour smooth across the edge, so the reach between
+  their offsets is rounding) leaves its net an end span whose control points coincide. A net that
+  the check's internal pole test refuses is made again without such ends
+  (`domain_without_sliver_ends`, `p1.rs`). The nets a writer makes of the skin behind a symmetric
+  thicken are not, and an edge's fit can still get a break a rounding beside its end there, a span
+  the check refuses (tests 14 and 15): a symmetric thicken of a sheet of several smooth faces, such
+  as a T-spline with a star point, can be refused where the one-way one builds.
 
 ## 10. If you're stuck
 
