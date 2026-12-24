@@ -152,7 +152,7 @@ use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
 use crate::topology::face::p2 as face_p2;
-use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 use crate::topology::{vertex, Vertexuse};
 use crate::EntityRef;
 
@@ -270,6 +270,21 @@ pub struct RolloverSideEdge {
     pub rollover_corner_eu: Option<EdgeuseId>,
     /// `rpRolloverCornerV`.
     pub rollover_corner_v: Option<VertexId>,
+    /// Not upstream (#38009), read only: on a sheet, the use of the rail's original face on the
+    /// side where the fillet's own convexity is judged, so the side edges are judged there too.
+    /// `None` on a solid.
+    pub sheet_side: Option<FaceuseId>,
+}
+
+impl RolloverSideEdge {
+    /// Whether `side_edge` is convex, judged on [`Self::sheet_side`] where there is one.
+    fn is_side_edge_convex(&self, k: &Kernel, b: &mut Brep, side_edge: EdgeId) -> Result<bool> {
+        let tangential = self.is_tangential_side_edge;
+        match self.sheet_side {
+            Some(side) => super::p1::sheet_side_edge_convexity(k, b, side_edge, side, tangential),
+            None => test_side_edge_convexity(k, b, side_edge, tangential),
+        }
+    }
 }
 
 // ---- function-object adapters ---------------------------------------------------------
@@ -2222,12 +2237,17 @@ impl FilletSolver {
                         }
 
                         // when rail endPoint is before start of edge - set m_bExtendAfter
+                        // Not upstream (tangency-labs/solidcraft#33549): before it by more
+                        // than the solver's tolerance, as a distance (as #17594 judges a
+                        // point on the axis), not by a cosine past an absolute 1e-12: a ball
+                        // corner's rail ends lie square to the edge at its end, and rounding
+                        // put one 2e-11 before it, which turned the round on 67.5 degrees
+                        // past its end and left the corner open
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.min())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) < -EFF_ZERO {
+                        if vector.dot(tangent) < -center_tol {
                             s.extend_after = true;
                         }
                     }
@@ -2256,12 +2276,13 @@ impl FilletSolver {
                         }
 
                         // when rail EndPoint is beyond edge end - set m_bExtendAfter = TRUE
+                        // (not upstream, tangency-labs/solidcraft#33549: beyond it by more
+                        // than the solver's tolerance, as above)
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.max())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) > EFF_ZERO {
+                        if vector.dot(tangent) > center_tol {
                             s.extend_after = true;
                         }
                     }
@@ -2278,7 +2299,8 @@ impl FilletSolver {
         } else {
             (360.0 - angle_span) / 4.0
         };
-        if angle_span < 350.0 {
+        // (a round that runs on to the one facing it closes the gap however short it is)
+        if angle_span < 350.0 || s.extend_to_facing_end {
             if s.extend_after {
                 angle_span += extension_angle;
             }
@@ -2298,7 +2320,10 @@ impl FilletSolver {
         let move_seam = if e0_curve.is_closed(k, &edge::interval(b, e0)?, 0.0)? {
             false
         } else {
-            angle_span > 360.0 - EFF_ZERO
+            // (not of a round run on to the one facing it: its seam is in the middle of the gap
+            // between them, off the edge already, and moved it would part the round)
+            s.runs_all_round = angle_span > 360.0 - EFF_ZERO && s.extend_to_facing_end;
+            angle_span > 360.0 - EFF_ZERO && !s.extend_to_facing_end
         };
 
         if move_seam {
@@ -4037,8 +4062,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             )?;
             io.is_tangential_side_edge = tangent;
             io.opposite_normals = opposite;
-            let convex_side_edge =
-                test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+            let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
 
             // Same convexity: the fillet crashes into the adjoining face (trim it);
             // otherwise it hangs over a cliff.
@@ -4195,8 +4219,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
         )?;
         io.is_tangential_side_edge = tangent;
         io.opposite_normals = opposite;
-        let convex_side_edge =
-            test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+        let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
 
         // Cliff or crash (comment above).
         if convex_fillet == convex_side_edge && !rolls_over_tangent_edge(io) {
