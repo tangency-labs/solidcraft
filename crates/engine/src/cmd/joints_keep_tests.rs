@@ -99,6 +99,26 @@ fn a_pending_move_the_joints_will_not_keep_is_said_by_the_move_and_the_capture()
     let identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
     let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "base_transform": identity, "translate": [3, 0, 0], "capture": false}));
     assert!(r["pending"] == json!(true) && r.get("warning").is_none(), "{r}");
+
+    // Nor is a move that leaves the part where the design has it: none at all, or a pending one taken back.
+    let (mut s, a, b) = held([0.0, 0.0, 1.0]);
+    let from = at(&s, b);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 0], "capture": false}));
+    assert!(r.get("warning").is_none(), "{r}");
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 25], "capture": false}));
+    assert!(r["warning"].is_string(), "{r}");
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, -25], "capture": false}));
+    assert!(r.get("warning").is_none(), "{r}");
+    let r = run(&mut s, "component.capture_position", json!({}));
+    assert!(r.get("reverted").is_none() && near(at(&s, b), shifted(from, [0.0; 3])), "{r}");
+
+    // A grounded part stays where it is placed, whatever joint holds it to another grounded one.
+    run(&mut s, "occurrence.ground", json!({"occurrence": b, "grounded": true}));
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 25], "capture": false, "move_grounded": true}));
+    assert!(r["pending"] == json!(true) && r.get("warning").is_none(), "{r}");
+    let r = run(&mut s, "component.capture_position", json!({}));
+    assert!(r.get("reverted").is_none() && r.get("warning").is_none(), "{r}");
+    assert!(near(at(&s, b), shifted(from, [0.0, 0.0, 25.0])) && near(at(&s, a), [0.0; 3]), "{:?} {:?}", at(&s, a), at(&s, b));
 }
 
 const VECTORS: [[f64; 3]; 3] = [[0.0, 0.0, 25.0], [10.0, 0.0, 0.0], [3.0, -4.0, 5.0]];

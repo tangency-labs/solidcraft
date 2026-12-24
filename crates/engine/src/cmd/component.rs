@@ -1815,12 +1815,14 @@ fn place_occurrence(
         }
         repin_after_move(s, id);
     } else {
+        let (doc_transform, grounded) =
+            s.doc.occurrences.iter().find(|o| o.id == id).map_or((solidcraft_doc::IDENTITY, false), |o| (o.transform, o.grounded));
         // Where a drag or a dialog shows the part at each step (`base_transform`) needs no word; a
-        // move asked for once does, as nothing else tells that it will not hold.
-        if p.get("base_transform").is_none() {
+        // move asked for once does, as nothing else tells that it will not hold. The solve keeps a
+        // grounded part where it is placed, and has nothing to put back where the design has the part.
+        if p.get("base_transform").is_none() && !grounded && !same_placement(&next, &doc_transform) {
             warning = held_by_joints(s, p, id, cmd);
         }
-        let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(solidcraft_doc::IDENTITY);
         let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
         let base_opt = p.get("base_transform").map(base_transform).transpose().map_err(|message| bad(cmd, message))?;
         s.set_pending_move(id, next);
@@ -1956,6 +1958,11 @@ fn held_by_joints(s: &Session, p: &Value, id: u64, cmd: &str) -> Option<String> 
     ))
 }
 
+/// Whether two placements are the same to what the joints' solve keeps.
+fn same_placement(a: &Mat, b: &Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-6)
+}
+
 /// Solves the joints after Capture Position made the placements of `ids` theirs, and gives the names of
 /// the occurrences the joints moved from there, with a warning when there are any.
 fn put_back_by_joints(s: &mut Session, ids: &BTreeSet<u64>) -> (Vec<String>, Option<String>) {
@@ -1964,9 +1971,7 @@ fn put_back_by_joints(s: &mut Session, ids: &BTreeSet<u64>) -> (Vec<String>, Opt
     }
     let captured: BTreeMap<u64, Mat> = s.doc.occurrences.iter().filter(|o| ids.contains(&o.id)).map(|o| (o.id, o.transform)).collect();
     s.refresh();
-    let moved = |o: &&solidcraft_doc::Occurrence| {
-        captured.get(&o.id).is_some_and(|was| was.iter().flatten().zip(o.transform.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-6))
-    };
+    let moved = |o: &&solidcraft_doc::Occurrence| captured.get(&o.id).is_some_and(|was| !same_placement(was, &o.transform));
     let reverted: Vec<String> = s.doc.occurrences.iter().filter(moved).map(|o| o.name.clone()).collect();
     let warning = (!reverted.is_empty()).then(|| {
         "The joints put the occurrences in `reverted` back where they hold them: their move was not kept. To move them, change the joint \
