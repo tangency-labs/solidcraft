@@ -99,11 +99,12 @@ pub fn outline_gap(sk: &Sketch, open: &[usize], untied: &[UntiedEnd], most: f64)
         }
     }
     ends.sort_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)));
+    let along_x = |a: Vec2, b: Vec2| a.dist(Vec2::new(b.x, a.y));
     let third_near = |i: usize, j: usize, apart: f64| {
         [i, j].into_iter().any(|k| {
             let Some(&(_, at, _)) = ends.get(k) else { return false };
             let near = |&(m, end): &(usize, &(usize, Vec2, f64))| m != i && m != j && end.1.dist(at) < 3.0 * apart;
-            let level = |(_, end): &(usize, &(usize, Vec2, f64))| (end.1.x - at.x).abs() < 3.0 * apart;
+            let level = |(_, end): &(usize, &(usize, Vec2, f64))| along_x(end.1, at) < 3.0 * apart;
             ends.iter().enumerate().skip(k + 1).take(AHEAD).take_while(level).any(|end| near(&end))
                 || ends.iter().enumerate().take(k).rev().take(AHEAD).take_while(level).any(|end| near(&end))
         })
@@ -112,7 +113,7 @@ pub fn outline_gap(sk: &Sketch, open: &[usize], untied: &[UntiedEnd], most: f64)
     for (i, &(p, a, wide)) in ends.iter().enumerate() {
         for (j, &(q, b, wide_b)) in ends.iter().enumerate().skip(i + 1).take(AHEAD) {
             let least = best.map_or(wide, |(_, _, d)| d.min(wide));
-            if b.x - a.x >= least {
+            if along_x(a, b) >= least {
                 break;
             }
             let apart = a.dist(b);
