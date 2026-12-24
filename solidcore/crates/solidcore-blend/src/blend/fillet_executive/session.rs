@@ -129,22 +129,73 @@ mod two_offsets;
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// How many open chains (or single edges) this thread has chamfered station by station
-    /// ([`open_chains_held_stationwise`]).
+    /// How many chains (or single edges) this thread has chamfered station by station that
+    /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
+    static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
 }
 
-/// How many open chains or single edges this thread has chamfered station by station (T-7073),
-/// a count that only grows. A caller whose blend failed with the count moved knows the station
-/// solve was in it, and may try the blend again with one offset for those chains
-/// ([`with_open_chains_one_offset`]).
+/// Where this thread has chamfered a closed rim with one offset
+/// ([`with_open_chains_one_offset`]) narrower than 9/10 of the size asked: `[width, asked]` of
+/// the narrowest against its size, forgetting it. `width` is the least setback from the edge
+/// along a face anywhere round the rim, taken at an enclosed upper bound of the wedge between
+/// the faces, so no station of an edge so enclosed is narrower; on an edge that cannot be
+/// enclosed it is the least at points along it. It reads the faces as flat across the edge, so
+/// it is approximate where a face bends there.
+#[must_use]
+pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
+    NARROW_RIM_CHAMFER.with(std::cell::Cell::take)
+}
+
+/// `f`, with what it notes for [`take_narrow_rim_chamfer`] kept only where it succeeds: a
+/// failed attempt's chamfer is not in the result.
+///
+/// # Errors
+///
+/// Those of `f`.
+pub fn noting_narrow_rims<T, E>(
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let earlier = take_narrow_rim_chamfer();
+    let made = f();
+    if made.is_err() {
+        NARROW_RIM_CHAMFER.with(|c| c.set(earlier));
+    } else if let Some([width, asked]) = earlier {
+        note_narrow_rim_chamfer(width, asked);
+    }
+    made
+}
+
+/// `f`, with nothing it notes for [`take_narrow_rim_chamfer`] kept, and what was noted before
+/// kept: for a trial whose body is thrown away.
+pub fn not_noting_narrow_rims<T>(f: impl FnOnce() -> T) -> T {
+    let earlier = take_narrow_rim_chamfer();
+    let made = f();
+    NARROW_RIM_CHAMFER.with(|c| c.set(earlier));
+    made
+}
+
+/// Note a chamfer `width` wide where `asked` was asked, keeping the narrowest against its size.
+fn note_narrow_rim_chamfer(width: f64, asked: f64) {
+    NARROW_RIM_CHAMFER.with(|c| {
+        if c.get().is_none_or(|[w, a]| width * a < w * asked) {
+            c.set(Some([width, asked]));
+        }
+    });
+}
+
+/// How many open chains, single edges or creased closed rims without a planar edge this thread
+/// has chamfered station by station (T-7073, #38005), a count that only grows. A caller whose
+/// blend failed with the count moved knows the station solve was in it, and may try the blend
+/// again with one offset for those chains ([`with_open_chains_one_offset`]).
 #[must_use]
 pub fn open_chains_held_stationwise() -> u64 {
     OPEN_CHAINS_STATIONWISE.with(std::cell::Cell::get)
 }
 
-/// `f`, with the open chains and single edges whose wedge varies chamfered with one offset for
-/// the chain, as before T-7073, not station by station.
+/// `f`, with the chains and single edges [`open_chains_held_stationwise`] counts chamfered with
+/// one offset for the chain, as before T-7073 and #30528, not station by station.
 pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -162,7 +213,7 @@ fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
 }
 
-/// Count one open chain taken station by station ([`open_chains_held_stationwise`]).
+/// Count one chain taken station by station ([`open_chains_held_stationwise`]).
 fn note_open_chain_stationwise() {
     OPEN_CHAINS_STATIONWISE.with(|c| c.set(c.get().wrapping_add(1)));
 }
@@ -4291,6 +4342,23 @@ impl<'target> FilletSession<'target> {
         self.executive.concave_overflow_trim = on;
     }
 
+    /// Not upstream (#16948): whether a concave round whose rail leaves its face partway across
+    /// a sharp convex edge and comes back across it rides that edge between the two crossings
+    /// (`fillet_solver/p5/edge_ride.rs`), instead of being refused as running off its face. Off
+    /// by default: a caller turns it on to build again a round that was refused
+    /// ([`Self::left_an_edge_ride`]), so every round that builds without it keeps its result.
+    /// Set it before [`Self::do_filleting`].
+    pub fn set_ride_edges(&mut self, on: bool) {
+        self.executive.ride_edges = on;
+    }
+
+    /// Whether a rail of this session could ride a sharp edge partway ([`Self::set_ride_edges`])
+    /// and was judged as running off its face, the ride being off.
+    #[must_use]
+    pub fn left_an_edge_ride(&self) -> bool {
+        self.executive.left_edge_ride
+    }
+
     /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
     /// (`true`: the ball touches the edge and stays tangent to the other face,
     /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed
@@ -4341,11 +4409,13 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
-    /// (a rail's run off its face handed to the walls beyond it), whatever the session's
-    /// outcome.
+    /// (a rail's run off its face handed to the walls beyond it), or rode a sharp edge partway
+    /// where that is on ([`Self::set_ride_edges`], #16948), whatever the session's
+    /// outcome: a blend that took either and failed is built again with the trim off, and gets
+    /// main's refusal.
     #[must_use]
     pub fn took_concave_overflow_trim(&self) -> bool {
-        self.executive.took_concave_overflow_trim
+        self.executive.took_concave_overflow_trim || self.executive.took_edge_ride
     }
 
     /// Whether a rail of this session's blends crosses a gap in its face that the blend ends at,
@@ -4522,6 +4592,16 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn fit_open_limit(&self) -> Option<f64> {
         self.executive.fit_open_limit()
+    }
+
+    /// Not the fork's: where the blend built has a round carried on behind a notch to the one
+    /// facing it, the largest radius that builds without that, which the round would have been
+    /// refused with, and the middle of its edge as it was: for a caller that finds the result
+    /// unusable. `None` where no round was carried on.
+    #[must_use]
+    pub fn size_carried_past(&self) -> Option<(f64, Option<crate::math::Point3>)> {
+        let held = self.executive.held_end.as_ref()?;
+        Some((held.refusal.fit, held.at))
     }
 
     /// Not the fork's: whether the blends were refused for taking polygon faces whole
@@ -5021,6 +5101,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
         // the rails' rollover follows the corners' edges, not in a cliff overflow (#2406)
         let rolls_over = executive.options.classification && !cliff_overflow;
         let mut open_ends = Vec::new();
+        let mut end_not_found = false;
         let mut note_open_end = |eu, vertex, end_face, section| -> Result<()> {
             // GetFilletSolverOfEdgeuse(pFilEdgeuse), then NoteOpenEnd
             let solver = executive
@@ -5065,6 +5146,17 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 }
                 return Ok(());
             }
+            // Not the fork's (#38477): the rollover did not solve the rail's end this End
+            // waited for: the traced end that stood in for it is none, and the rib fails
+            for &(waiting, rail_end) in &executive.awaiting_rollover {
+                if executive.rollover_adjusting && waiting == FilletObject::Corner(id) {
+                    let end = pseudo.fillet_vertex_mut(rail_end)?;
+                    if end.stands_in || !end.is_processed() {
+                        end.set_status(crate::blend::fillet_geom::p1::FilStatus::NoIntRailEu);
+                        end_not_found = true;
+                    }
+                }
+            }
             // Not the fork's (#24779): the rims of the concave overflow trim (not the
             // Roll-over's pass), whose walls continued trim the blends over them
             let concave_rims: Vec<EdgeId> = if cliff_overflow
@@ -5097,24 +5189,43 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                     executive.options.global_merge = true;
                     None
                 }
+                // Not the fork's (#38477): built in the adjusted corner's pass, the rail's
+                // traced end standing in until the rollover finds its end. With no rollover
+                // to come the rib is computed now, and fails for its missing end
+                crate::blend::blend_corner::end::EndEdges::AwaitsRollover(rail_end) => {
+                    if rolls_over
+                        && !executive.rollover_adjusting
+                        && crate::blend::blend_corner::end::place_at_traced_end(
+                            k, target, pseudo, corner, rail_end,
+                        )?
+                    {
+                        pseudo.fillet_vertex_mut(rail_end)?.set_stands_in();
+                        executive
+                            .awaiting_rollover
+                            .push((FilletObject::Corner(id), rail_end));
+                        return Ok(());
+                    }
+                    None
+                }
                 crate::blend::blend_corner::end::EndEdges::Refused(refusal) => Some(refusal),
             };
+            let fit_edge = |refusal: &crate::blend::blend_corner::end::EndRefusal| {
+                refusal
+                    .edge
+                    .map(|e| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e)))
+            };
+            if let Some(held) = corner.refusal_carried_past.take() {
+                let edge = fit_edge(&held);
+                // the edge's middle; one that cannot be read leaves the size without a point
+                let at = held.edge.and_then(|e| {
+                    let rec = target.edge(e).ok()?;
+                    let t = rec.interval.evaluate(0.5);
+                    rec.curve.as_ref()?.evaluate_point(k, t).ok()
+                });
+                executive.hold_end(held, edge, at);
+            }
             if let Some(refusal) = refusal {
-                executive.error.note_error(
-                    crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
-                    Some(&refusal.comment),
-                );
-                // the refusal's typed reason, for an application to answer (not the fork's)
-                if refusal.reason.is_some() {
-                    executive.error.no_room = refusal.reason;
-                }
-                executive.note_fit_radius(
-                    refusal.fit,
-                    refusal
-                        .edge
-                        .map(|e| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))),
-                    crate::blend::fillet_executive::p3::FitKind::Radius,
-                );
+                executive.note_end_refusal(&refusal, fit_edge(&refusal));
                 return Err(SolidError::blend(
                     "SmBlendCorner::CalcEndEdgeGeom",
                     crate::error::blend::BlendFailure::CornerRefused,
@@ -5198,6 +5309,13 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             }
             built => {
                 if built.is_ok() {
+                    // (#38477) no rib is kept without the end it waited for
+                    if end_not_found {
+                        return Err(SolidError::blend(
+                            "SmBlendCorner::CalcEndEdgeGeom",
+                            crate::error::blend::BlendFailure::CornerRefused,
+                        ));
+                    }
                     if let Some(corner) = corners.get_mut(id.0 as usize) {
                         if corner.end_cap.is_some() {
                             corner.split_smooth_end_at_step_face(k, target, pseudo, id)?;
@@ -7871,6 +7989,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
     }
     fn trims_concave_overflow(&self) -> bool {
         self.executive.concave_overflow_trim
+    }
+    fn rides_edges(&self) -> bool {
+        self.executive.ride_edges
     }
     fn runs_on_past_gaps(&self) -> bool {
         self.executive.options.run_on_past_gaps
@@ -12103,6 +12224,34 @@ impl CornerAdjustmentAccess<FilletObject> for SessionObjects<'_> {
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
+        // Not the fork's: where the crease of the Mitre turn that ends on its end face leaves a
+        // round before that face, the round's rail ends there, placed from the rails' crossing
+        // and the other, which runs on alone, is traced as far as it then goes
+        let runs_on = crate::blend::blend_corner::end_face_mitre::place_run_on(
+            k,
+            pseudo,
+            corner,
+            &SweptSessionSolvers {
+                solvers: solvers.as_slice(),
+                executive: None,
+            },
+        )?;
+        if let Some((solver, reach)) = runs_on {
+            let base = solvers
+                .get_mut(solver.0 as usize)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| invalid("corner solver is not live"))?
+                .base_mut();
+            if base.trace_reach_along < reach {
+                // (the directions are kept where an oblique side edge set them already)
+                let along = if base.trace_reach_along > 0.0 {
+                    base.trace_along
+                } else {
+                    [[true; 2]; 2]
+                };
+                base.set_trace_reach_along(reach, along);
+            }
+        }
         let mut context = SessionNx2Adjust {
             k,
             target,
