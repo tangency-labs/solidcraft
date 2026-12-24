@@ -62,7 +62,7 @@
 //!   that ends on its seam keeps its vertices, and the trims moved onto them
 //!   (`sm_FixUVTrimCurves`), in its domain.
 //! - **Not upstream: a vertex near a pole that does not hold it (#34987).** `ComputeUVSector`
-//!   takes a vertex for the pole only when the pole is within the vertex's tolerance
+//!   takes a vertex for the pole only when the pole is within the vertex's tolerance of its foot
 //!   ([`is_clear_of_pole`]).
 //! - **`IsKindOf(SmFilletVertex_TYPE)`** in `HasVertexFaceGap` is always false for a
 //!   vertex use (`SmFilletVertex` derives from `SmVertex`) and is dropped.
@@ -1191,8 +1191,9 @@ fn is_singularity(
     }
 }
 
-/// Not upstream (#34987): whether the vertex at `point` lies farther than its `tolerance`
-/// from every pole `surface` has in the singular direction `direction`. [`is_singularity`]
+/// Not upstream (#34987): whether a vertex of `tolerance` whose foot on `surface` is at `uv`
+/// has that foot farther than `tolerance` from every pole the surface has in the singular
+/// direction `direction`. [`is_singularity`]
 /// also takes a point for the pole when its circle round the pole is under
 /// [`ZONE_TOL_3D`] of the surface's length: on a cone with a slant of 25, up to 4e-5 from the
 /// apex. A vertex there that does not hold the apex has a definite angle, and the sector of
@@ -1202,7 +1203,7 @@ fn is_clear_of_pole(
     k: &Kernel,
     surface: &Surface,
     direction: SurfParamType,
-    point: Point3,
+    uv: Point2,
     tolerance: f64,
 ) -> Result<bool> {
     let sides = match direction {
@@ -1217,12 +1218,15 @@ fn is_clear_of_pole(
     let Some(poles) = found.pole_points else {
         return Ok(false);
     };
+    let Some(foot) = ignored(surface.evaluate_point(k, uv))? else {
+        return Ok(false);
+    };
     let mut poles = sides
         .iter()
         .filter(|&&(side, _)| u64::from(found.singular) & side != 0)
         .filter_map(|&(_, i)| poles.get(i))
         .peekable();
-    Ok(poles.peek().is_some() && poles.all(|pole| point.distance(*pole) > tolerance))
+    Ok(poles.peek().is_some() && poles.all(|pole| foot.distance(*pole) > tolerance))
 }
 
 /// `pSurface->IsOnSeam(uv, NULL, &eSeamDir, ...)` (virtual: the plane override, the
@@ -1937,17 +1941,14 @@ fn uv_sector_in<B: SectorBrep>(
                 end_tan = -end_tan;
             }
 
-            let (vertex_pnt, vertex_tol) = {
-                let r = b.vertex(v)?;
-                (r.point, r.tolerance)
-            };
+            let vertex_tol = b.vertex(v)?.tolerance;
             let surface = or_give_up!(b.surface(f))?;
 
             // IsBegVertexUV on a Surface Singularity
             let (near_pole, singular_dir) =
                 is_singularity(k, surface, io.beg_edge_uv_point, APPROX_TOL_3D)?;
-            let on_pole =
-                near_pole && !is_clear_of_pole(k, surface, singular_dir, vertex_pnt, vertex_tol)?;
+            let on_pole = near_pole
+                && !is_clear_of_pole(k, surface, singular_dir, io.beg_edge_uv_point, vertex_tol)?;
             io.vertex_on_pole = on_pole;
             if on_pole {
                 // Find DegenParam for BegEdge and EndEdge (statuses ignored)
@@ -2384,11 +2385,12 @@ mod tests {
         let (near, direction) = is_singularity(&k, &surface, uv, APPROX_TOL_3D).unwrap();
         assert!(near && direction == SurfParamType::U, "{direction:?}");
         let clear =
-            |direction, point, tol| is_clear_of_pole(&k, &surface, direction, point, tol).unwrap();
-        assert!(clear(direction, beside, 1e-5));
-        assert!(!clear(direction, beside, 3e-5));
-        assert!(!clear(direction, apex, 1e-5));
-        assert!(!clear(SurfParamType::V, beside, 1e-5));
+            |direction, uv, tol| is_clear_of_pole(&k, &surface, direction, uv, tol).unwrap();
+        let on_apex = Point2::new(uv.x, domain.max().y);
+        assert!(clear(direction, uv, 1e-5));
+        assert!(!clear(direction, uv, 3e-5));
+        assert!(!clear(direction, on_apex, 1e-5));
+        assert!(!clear(SurfParamType::V, uv, 1e-5));
     }
 
     #[test]
