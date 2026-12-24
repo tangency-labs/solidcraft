@@ -2863,9 +2863,14 @@ fn a_stepped_block_s_chamfers_past_an_earlier_chamfer_are_all_reported_as_made()
 
 /// A stop anywhere in the second call of
 /// [`a_stepped_block_s_foot_chamfer_runs_on_past_an_earlier_chamfer_to_the_mitre`] leaves the block
-/// as it came in, with the first chamfer only. The fill is joined on last, so a stop at one of the
-/// last polls falls after the chamfers themselves are made. The polls are counted on a second run,
-/// when what the first left to reuse is there.
+/// as it came in, with the first chamfer only.
+///
+/// The fill is joined on last, by fourteen kernel calls, each polled at least as it starts and as
+/// it ends, so the last ten polls of a call that closes the corner fall after the chamfers
+/// themselves are made. How many polls that call makes is not the same each time: what one run
+/// worked out saves the next ones some. So the last poll is taken from the run itself: one that
+/// ends before its stop closes the corner and says how many polls it made, and the next is
+/// stopped at the last of those.
 #[test]
 fn a_stop_while_a_stepped_block_s_corner_is_filled_leaves_the_block_unchanged() {
     use solidcore_ops::cancel::{self, CancelToken};
@@ -2882,28 +2887,39 @@ fn a_stop_while_a_stepped_block_s_corner_is_filled_leaves_the_block_unchanged() 
         let after = (b.volume(1e-12).unwrap().to_bits(), b.counts().unwrap());
         (made.map(|_| ()), before, after)
     };
-    let mut polls = 0;
-    let mut whole = None;
-    for _ in 0..2 {
-        let counted = CancelToken::after_polls(u64::MAX);
-        let (made, _, after) = run(&counted);
-        made.unwrap();
-        polls = counted.polls().unwrap();
-        whole = Some(after);
-    }
-    assert!(polls > 10, "{polls} polls");
-    let last = polls - 9;
-    let mut stopped_late = 0;
-    for at in (0..30).map(|i| 1 + polls * i / 30).chain(last..=polls) {
-        let (made, before, after) = run(&CancelToken::after_polls(at));
+    let want = 21012.0 + 2.0 / 3.0;
+    // stopped at poll `at`, the block unchanged: `None`; ended before it, the corner closed: the
+    // polls made
+    let ended_before = |at: u64| {
+        let token = CancelToken::after_polls(at);
+        let (made, before, after) = run(&token);
         match made {
             Err(Error::Cancelled) => {
-                assert_eq!(after, before, "stopped at poll {at} of {polls}: changed");
-                stopped_late += usize::from(at >= last);
+                assert_eq!(after, before, "stopped at poll {at}: changed");
+                None
             }
-            Ok(()) => assert_eq!(Some(after), whole, "poll {at} of {polls}"),
-            Err(e) => panic!("poll {at} of {polls}: {e:?}"),
+            Ok(()) => {
+                let polls = token.polls().unwrap();
+                assert!(polls < at, "the stop at poll {at} of {polls} was lost");
+                let v = f64::from_bits(after.0);
+                assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+                assert_eq!(after.1, [11, 27, 18], "{polls} polls");
+                Some(polls)
+            }
+            Err(e) => panic!("stopped at poll {at}: {e:?}"),
         }
+    };
+    let mut at = u64::MAX;
+    let mut stops = 0;
+    while stops < 10 {
+        // each turn's `at` is below the one before
+        (at, stops) = match ended_before(at) {
+            Some(polls) => (polls, 0),
+            None => (at - 1, stops + 1),
+        };
     }
-    assert!(stopped_late > 0, "no stop among the last of {polls} polls");
+    // and over the whole call, the chamfers included
+    for i in 0..30 {
+        ended_before(1 + at * i / 30);
+    }
 }
