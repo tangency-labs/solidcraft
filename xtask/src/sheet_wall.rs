@@ -14,8 +14,11 @@
 //! - **Shapes.** Neither asks what kind of surface a panel is ([`SHAPE_WORDS`]). A route for one shape is
 //!   how sheet metal came to have fifteen, and none for a free-form panel. A shape that fails is fixed in
 //!   the routine every shape goes through, or refused.
+//! - **Names.** Neither renames a dependency, so a kernel call is always written `solidcraft_kernel::…`
+//!   and the two lists above see it.
 //!
-//! Tests are not read: they have to make spheres and tubes to build.
+//! A crate's `tests` folder is not read: those tests have to make spheres and tubes to build. A test
+//! module inside `src` is read like the rest of the file, so a test that makes a shape goes in `tests`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -67,10 +70,17 @@ pub const SHAPE_WORDS: &[&str] = &[
     "surface_kind",
     "revolution",
     "record",
+    "face_plane",
+    "face_exact",
+    "edge_exact",
+    "edge_curve",
+    "principal_curvature",
+    "straying",
 ];
 
-/// The names `cone` and `Cone`, which are part of too many others to look for inside a name.
-const SHAPE_NAMES: &[&str] = &["cone", "cones", "Cone", "Surface", "Curve"];
+/// The same, for names that are part of too many others to look for inside a name (`edge_lines` are the
+/// points along an edge of any curve; `edge_line` is the line, if it is one).
+const SHAPE_NAMES: &[&str] = &["cone", "cones", "Cone", "Surface", "Curve", "edge_line", "EdgeLine", "FaceExact", "EdgeExact"];
 
 /// The violations in the workspace at `root`, whose crates are `crates`.
 pub fn check(crates: &[Crate], root: &Path) -> Result<Vec<String>, String> {
@@ -85,6 +95,23 @@ pub fn check(crates: &[Crate], root: &Path) -> Result<Vec<String>, String> {
     }
     out.sort();
     Ok(out)
+}
+
+/// The dependencies a crate of [`WALL`] renames (`k = { package = "solidcraft-kernel" }`), from `cargo
+/// metadata`'s `meta`. [`source`] looks for the kernel by its own name, and would not see `k::thicken`.
+pub fn renamed(meta: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in meta["packages"].as_array().into_iter().flatten() {
+        let Some(krate) = p["name"].as_str().filter(|n| WALL.iter().any(|(w, _)| w == n)) else { continue };
+        for d in p["dependencies"].as_array().into_iter().flatten() {
+            if let (Some(name), Some(key)) = (d["name"].as_str(), d["rename"].as_str()) {
+                out.push(format!("{krate} renames its {name} dependency to `{key}`: use it under its own name, so the kernel calls it makes can be read (#6748, xtask/src/sheet_wall.rs)"));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The `.rs` files under `dir`, any depth.
@@ -260,10 +287,24 @@ mod tests {
             "fn f(b: B) { b.faces(0.1)[0].plane_normal; }",
             "fn f(s: S) -> bool { matches!(s, Surface::Plane { .. }) }",
             "fn f(b: B) { b.try_record(); }",
+            "fn f(b: &solidcraft_kernel::Body) -> bool { b.face_plane(0).is_some() }",
+            "fn f(b: &solidcraft_kernel::Body) { b.edge_curve(0).map(|e| e.kind()); }",
+            "fn f(b: &solidcraft_kernel::Body) -> bool { b.edge_line(0).is_some() }",
         ] {
             assert!(!source("a.rs", bad).unwrap().is_empty(), "{bad}");
         }
         let words = "// a cylinder, a sphere and a cone\n/// a torus\nfn f() -> &'static str { \"a planar panel\" }";
         assert_eq!(source("a.rs", words).unwrap(), Vec::<String>::new(), "comments and messages may name them");
+        let points = "fn f(b: &solidcraft_kernel::Body) { b.edge_lines(); }";
+        assert_eq!(source("a.rs", points).unwrap(), Vec::<String>::new(), "the points along an edge are of any curve");
+    }
+
+    #[test]
+    fn a_renamed_dependency_fails_in_the_two_crates_and_nowhere_else() {
+        let deps = serde_json::json!([{"name": KERNEL, "rename": "k"}, {"name": "cad-geom"}]);
+        let meta = serde_json::json!({"packages": [{"name": SOLID, "dependencies": deps}, {"name": FLAT, "dependencies": deps}]});
+        let got = renamed(&meta);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with(SOLID) && got[0].contains("renames its solidcraft-kernel dependency to `k`"), "{got:?}");
     }
 }

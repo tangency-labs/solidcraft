@@ -557,6 +557,7 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     violations.extend(kernel_modules::check(&solidcore_paths::scan(&root(), &kernel_modules::idents(), &[])?));
     // A sheet metal part's solid is built from its masters, never from its flat (#6748).
     violations.extend(sheet_wall::check(&crates, &root())?);
+    violations.extend(sheet_wall::renamed(&meta));
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());
