@@ -223,10 +223,10 @@ impl ToolbarCustom {
         if version < 3 {
             self.migrate_render_tabs();
         }
-        // The model panel changed its name. Preserve explicit removals, pins and menu order.
+        // Accept the preview key, but prefer edits made in a release that still uses GD&T.
         for orders in [&mut self.panels, &mut self.menus] {
-            if let Some(ids) = orders.remove(&key("ANNOTATE", "GD&T")) {
-                orders.entry(key("ANNOTATE", "PMI")).or_insert(ids);
+            if let Some(ids) = orders.remove(&key("ANNOTATE", "PMI")) {
+                orders.entry(key("ANNOTATE", "GD&T")).or_insert(ids);
             }
         }
         let defaults = ui_kit::app_bar_items::Layout::default_for(self.quick_access.iter().map(String::as_str));
@@ -885,7 +885,7 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                                 if cmds.is_empty() {
                                     continue;
                                 }
-                                ui_kit::section(ui, panel, app.tr_label(panel), true, |ui| {
+                                ui_kit::section(ui, panel, app.tr_label(crate::workspace::panel_label(&tab, panel)), true, |ui| {
                                     let shown = buttons(app, &tab, panel, &cmds, n);
                                     for c in &cmds {
                                         let mut on = shown.iter().any(|b| b.id == c.id) || pinned_on(app, &tab, c.id).is_some();
@@ -1124,12 +1124,22 @@ mod migration_tests {
             "panels": {"DESIGN/ANNOTATE/GD&T": [], "DESIGN/DRAWING ANNOTATE/GD&T": ["drawing.gdt"]},
             "menus": {"DESIGN/ANNOTATE/GD&T": ["annotation.datum.add", "annotation.frame.add"]}
         }));
-        assert!(custom.panels["DESIGN/ANNOTATE/PMI"].is_empty());
+        assert!(custom.panels["DESIGN/ANNOTATE/GD&T"].is_empty());
         assert_eq!(custom.panels["DESIGN/DRAWING ANNOTATE/GD&T"], ["drawing.gdt"]);
-        assert_eq!(custom.menus["DESIGN/ANNOTATE/PMI"], ["annotation.datum.add", "annotation.frame.add"]);
+        assert_eq!(custom.menus["DESIGN/ANNOTATE/GD&T"], ["annotation.datum.add", "annotation.frame.add"]);
         let mut reloaded = ToolbarCustom::default();
-        reloaded.load(&custom.prefs());
+        let mut saved = custom.prefs();
+        reloaded.load(&saved);
         assert_eq!(custom, reloaded);
+        // An older build edits pins while a preview entry remains. Only the preview has a menu.
+        saved["panels"]["DESIGN/ANNOTATE/PMI"] = json!([]);
+        saved["panels"]["DESIGN/ANNOTATE/GD&T"] = json!(["annotation.datum.add"]);
+        saved["menus"] = json!({"DESIGN/ANNOTATE/PMI": []});
+        reloaded.load(&saved);
+        let saved = reloaded.prefs();
+        assert_eq!(saved["panels"]["DESIGN/ANNOTATE/GD&T"], json!(["annotation.datum.add"]));
+        assert_eq!(saved["menus"]["DESIGN/ANNOTATE/GD&T"], json!([]));
+        assert!(saved["panels"].get("DESIGN/ANNOTATE/PMI").is_none());
     }
 
     #[test]
