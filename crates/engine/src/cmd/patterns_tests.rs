@@ -8170,6 +8170,8 @@ fn a_refused_copy_of_an_import_says_what_to_pick() {
         if insert == "file.insert_mesh" {
             continue;
         }
+        // The file came in as a component of its own.
+        run(&mut s, "component.activate", json!({"component": "block"}));
         run(&mut s, "solid.cylinder", json!({"base": [10, 10, 0], "diameter": 6, "height": 10, "operation": "cut", "name": "Hole"}));
         let along = |what: &str, of: &str, spacing: i64| {
             let mut params = json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": spacing});
