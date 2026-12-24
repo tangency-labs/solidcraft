@@ -142,8 +142,8 @@ use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{OperandObject, SolutionType};
 use crate::geom::tol::{
-    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, is_degenerate_curve, is_zero,
-    is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, zone_tol_3d_of_curve,
+    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, contact_reach, is_degenerate_curve,
+    is_zero, is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, zone_tol_3d_of_curve,
     SmallTopoType, ANG_TOL_DEG, ZONE_TOL_3D,
 };
 use crate::geom::vector3d::asin as sm_asin;
@@ -2364,7 +2364,12 @@ fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<b
         ] {
             let anal_pt = s.evaluate_point(k, uv)?;
             let nurb_pt = p.base().evaluate_point(uv)?;
-            let scaled_zero = EFF_ZERO * (1.0 + anal_pt.max_dimension());
+            // Not upstream (solidcraft#32209): both points are sums from the plane's origin, so a
+            // point near zero on a plane whose origin is far from it carries the rounding of
+            // those sums, more than its own size shows.
+            let origin = p.position().origin();
+            let size = origin.max_dimension() + anal_pt.distance(origin);
+            let scaled_zero = contact_reach(EFF_ZERO * (1.0 + anal_pt.max_dimension()), size);
             rtn &= r.report(
                 PLANE_TYPE,
                 5,
@@ -3023,7 +3028,21 @@ fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>)
         // m_vCurvePoint = Point on line, m_vCurveVec = Line Tangent
         let (dist, _) = line_point_distance(lin.line_point, lin.line_tangent, curve_point);
         let (parallel, off) = parallel_angle(angle_or_zero(lin.line_tangent, curve_vec));
-        rtn &= r.report(CLASS, 11, 0, is_zero_to_tol(dist, EFF_ZERO), EFF_ZERO, dist)?;
+        // Not upstream (WR-511, #34632): coordinate-aware zero matching Test #8 above,
+        // where upstream's unscaled EFF_ZERO (1e-12) is under 1 ULP at 30 m coordinates.
+        let point_tol = EFF_ZERO
+            * (1.0
+                + curve_point
+                    .max_dimension()
+                    .max(lin.line_point.max_dimension()));
+        rtn &= r.report(
+            CLASS,
+            11,
+            0,
+            is_zero_to_tol(dist, point_tol),
+            EFF_ZERO,
+            dist,
+        )?;
         rtn &= r.report(CLASS, 12, 0, parallel, EFF_ZERO_RAD, off)?;
     } else if planar.is_planar {
         // m_vCurvePoint = Point on Plane, m_vCurveVec = Plane Normal
@@ -5567,6 +5586,39 @@ mod tests {
                 8,
                 "Origin",
                 "m_vOrigin is a point on m_pGenCurve",
+            )],
+        );
+    }
+
+    #[test]
+    fn extrusion_planar_curve_point_tolerance_scales_with_coordinates() {
+        let k = Kernel::default();
+        let shift = 30_000.0;
+        let pts = vec![
+            CPoint::new(shift, shift, shift, NOW),
+            CPoint::new(shift + 100.0, shift + 100.0, shift, NOW),
+            CPoint::new(shift + 200.0, shift, shift, NOW),
+        ];
+        let arc = NlCurve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(arc, 3, false));
+        let origin = gen.evaluate_point(&k, 0.3).unwrap();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 200.0);
+        let mut ext =
+            SurfOfExtrusion::new(&k, gen, origin, Vec3::new(0.0, 0.0, 1.0), d, false).unwrap();
+        let cp = ext.curve_point();
+        // A 1-ULP offset at 30_000 (~3.64e-12 > EFF_ZERO = 1e-12) must still pass Test #9.
+        ext.set_curve_point(cp + Vec3::new(0.0, 0.0, 3.7e-12));
+        assert_clean(&Surface::from(ext.clone()));
+        // A genuinely stale cached curve_point far off the plane still fails Test #9.
+        ext.set_curve_point(cp + Vec3::new(0.0, 0.0, 0.1));
+        expect(
+            &Surface::from(ext),
+            0,
+            &[(
+                SURF_OF_EXTRUSION_TYPE,
+                9,
+                "Planar",
+                "m_vCurvePoint is on plane",
             )],
         );
     }

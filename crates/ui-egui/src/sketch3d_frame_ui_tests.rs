@@ -1220,6 +1220,32 @@ fn tab_steps_the_3d_line_tools_drawing_plane_and_clicks_land_on_it() {
     assert_eq!(plane_name(&h), Some("XY"));
 }
 
+/// The drawing plane's name beside the cursor is not under the tool at the cursor, and stays 10
+/// right of and 14 above the point while that preference is off (#37389).
+#[test]
+fn the_tool_at_the_cursor_does_not_cover_the_drawing_plane_hint() {
+    let (mut h, _) = line3d_in_an_empty_sketch(json!("XY"));
+    assert!(!h.app.ui.tool_cursor, "off by default");
+    let pos = off_centre(&h, -80.0, 40.0);
+    let hint_at = |h: &mut crate::scenario::Harness| {
+        h.step(&json!({"move": [pos.x, pos.y]})).unwrap();
+        h.frames(2);
+        crate::scenario::rect_of("viewport:snap_hint").expect("the plane hint is drawn")
+    };
+    // Nothing to snap to: the point is on the drawing plane, under the pointer.
+    let plain = hint_at(&mut h);
+    assert!(plain.left_bottom().distance(pos + egui::vec2(10.0, -14.0)) < 0.5, "{plain:?} by {pos:?}");
+
+    h.app.ui.tool_cursor = true;
+    let moved = hint_at(&mut h);
+    let badge = crate::scenario::rect_of("viewport:tool_cursor").expect("the badge is drawn");
+    assert!(plain.intersects(badge), "the badge {badge:?} is where the hint {plain:?} was");
+    assert!(!moved.intersects(badge), "the badge {badge:?} covers the hint {moved:?}");
+
+    h.app.ui.tool_cursor = false;
+    assert_eq!(hint_at(&mut h), plain);
+}
+
 /// #24156: Tab is the 3D Line tool's key only. In a flat sketch, and for the Line tool of a 3D
 /// sketch, there is no drawing plane to step and the tool's hint stays.
 #[test]
