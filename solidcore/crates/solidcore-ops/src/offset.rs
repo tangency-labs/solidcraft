@@ -575,7 +575,17 @@ fn shell_brep_full(
     distance: f64,
     open: &[FaceId],
 ) -> solidcore::Result<Brep> {
-    shell_brep_full_with_walls(k, b, distance, open).map(|(made, _)| made)
+    shell_brep_full_with_walls(k, b, distance, open).map(|s| s.made)
+}
+
+/// What [`shell_brep_full_with_walls`] makes.
+struct Shelled {
+    made: Brep,
+    /// The walls it left thicker than asked.
+    walls: Vec<ThickWall>,
+    /// Whether booleans put it together shell by shell ([`shell_by_shell`]): it may then touch
+    /// itself along an edge, as a boolean's result may ([`Expect::touching`]).
+    by_shell: bool,
 }
 
 /// [`shell_brep_full`], with the walls it left thicker than asked ([`ThickWall`]).
@@ -584,14 +594,16 @@ fn shell_brep_full_with_walls(
     b: &Brep,
     distance: f64,
     open: &[FaceId],
-) -> solidcore::Result<(Brep, Vec<ThickWall>)> {
+) -> solidcore::Result<Shelled> {
     let options = ShellOptions {
         offset: offset_options(distance),
         create_offset_solid: true,
         merge_sheet_side_walls: true,
     };
     // (solidcraft#32524) a solid with closed cavities, shell by shell: its cavities stay empty
-    let (made, walls) = match shell_by_shell(k, b, options, open)? {
+    let apart = shell_by_shell(k, b, options, open)?;
+    let by_shell = apart.is_some();
+    let (made, walls) = match apart {
         Some(made) => made,
         // (a feature narrower than twice an inward wall stays solid: `thin_features`)
         None => shell_brep_with_walls(k, b, options, open)?,
@@ -601,7 +613,11 @@ fn shell_brep_full_with_walls(
         outside: [w.outside.x, w.outside.y, w.outside.z],
         thickness: w.thickness,
     });
-    Ok((made, walls.collect()))
+    Ok(Shelled {
+        made,
+        walls: walls.collect(),
+        by_shell,
+    })
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid because the feature's
@@ -807,16 +823,22 @@ pub fn shell_with_walls(
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
         match shell_brep_full_with_walls(k, b, thickness, &open) {
-            Ok((made, _)) if closed_inset && made.regions().iter().count() <= regions => {
+            Ok(s) if closed_inset && s.made.regions().iter().count() <= regions => {
                 Ok(Err(Error::Internal(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok((made, walls)) => {
-                thick = walls;
+            Ok(s) => {
+                thick = s.walls;
+                // (solidcraft#38713) a hollow that meets a pocket along an edge still does
+                let expect = if s.by_shell {
+                    expect.touching()
+                } else {
+                    expect
+                };
                 match contract {
-                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
-                    Contract::Closed => replace_closed(k, b, made, expect),
+                    Contract::Proved => replace_keeping(k, b, s.made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, s.made, expect),
                 }
             }
             Err(e) => Ok(Err(status(e, &in_order(order)))),
