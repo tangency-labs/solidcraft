@@ -513,6 +513,40 @@ struct Faces {
     /// Not upstream (#21931): each face of the other body that [`resolve_tangent_patches`]
     /// kept, with its partner face in the primary, for [`kept_patch_region`].
     kept_patches: Vec<(FaceId, FaceId)>,
+    /// Not upstream (solidcraft#38793): the faces, of the operand the flag names (`true` the
+    /// other), whose class a sector stepped off a common edge gave ([`edge::RadialSector`]'s
+    /// `stepped`).
+    stepped: BTreeSet<(bool, FaceId)>,
+    /// Not upstream (solidcraft#38793): a face [`classify_remaining`] found no class for.
+    unplaced: bool,
+}
+
+/// Not upstream (solidcraft#38793): which readings of the common edges place a face in
+/// [`classify_edge_faces`].
+///
+/// A wall that passes another by about the tolerance crosses it at a hair's angle: a bar 1e-5
+/// past a block's face, its wall and the face parting by no more than that over a strip 0.016
+/// wide. There the faces are read stepped off the edge, and the reading can name either side. The
+/// wall ran on over a groove, where the bar hangs free; read as inside the block at the strip,
+/// all of it was deleted, and the join gave the block alone. Where the groove's wall crosses the
+/// bar's at a clear angle the sector says so, but the wall had its class by then. So where a face
+/// placed by a stepped reading has a clear one that says otherwise, with a point to prove it
+/// ([`sector_conflict`]), the common edges are read once more: first the clear readings, each for
+/// the whole of its faces, then the rest without the stepped ones. The faces with neither (the
+/// strip of the block's face under the bar) are placed by their inside
+/// ([`side_of_nearest_wall`]).
+///
+/// Only where the intersection loop is closed: the common edges of an open one do not cut the
+/// walls through, so no reading of an edge stands for the whole of its faces, and the cut is
+/// refused ([`open_loop_evidence`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readings {
+    /// Every reading, in the order of the edges.
+    All,
+    /// Only a sector the faces decide at the edge.
+    Clear,
+    /// Every reading but a side given by a stepped sector.
+    NoSteppedSide,
 }
 
 /// Not upstream (#17118): a face found coincident at a common edge with a face of the other
@@ -1650,6 +1684,7 @@ fn classify_edge_faces(
     other_edge: EdgeId,
     reverse: bool,
     faces: &mut Faces,
+    readings: Readings,
 ) -> Result<bool> {
     let edgeuses = if reverse {
         edge::edgeuses(other, other_edge, None, None)?
@@ -1683,7 +1718,9 @@ fn classify_edge_faces(
         // edge within the tolerance of the other wall, reads either side; where the strip's
         // distance from that wall is proved within the tolerance it takes the class of the
         // material just inside the wall (`strip_region`).
-        let strip = if reverse {
+        let strip = if readings == Readings::Clear {
+            None
+        } else if reverse {
             strip_region(
                 kernels.other(),
                 kernels.primary,
@@ -1765,6 +1802,11 @@ fn classify_edge_faces(
                 None,
             ))?
         };
+        if readings == Readings::Clear
+            && !sector.is_some_and(|s| !s.stepped && s.coincident_faceuse.is_none())
+        {
+            continue;
+        }
         let Some(sector) = sector else {
             // A missing sector alone does not prove that a union or a closed cut
             // is invalid. Only an open difference needs this early cut refusal.
@@ -1966,6 +2008,9 @@ fn classify_edge_faces(
                 }
             }
         } else if let Some(found) = sector.radial_edgeuse {
+            if sector.stepped && readings == Readings::NoSteppedSide {
+                continue;
+            }
             // Not upstream (#21822): the sector holds the faces of the mate only, not those of
             // an edge beside it (`edges_beside`), which lie in the same place: at a knife the
             // sector of its bottom faces put the bin's wall above the knife in the insert's
@@ -2034,6 +2079,11 @@ fn classify_edge_faces(
                 } else {
                     faces.primary_sets.push(collected.clone());
                 }
+            }
+            if sector.stepped {
+                faces
+                    .stepped
+                    .extend(collected.iter().map(|&f| (reverse, f)));
             }
             let opposite = if reverse { &*primary } else { &*other };
             let r = linked(
@@ -2128,11 +2178,12 @@ fn open_loop_evidence(
     state: &ManifoldState,
     operation: BooleanOperation,
     faces: &Faces,
+    only: Option<&BTreeSet<(bool, FaceId)>>,
 ) -> Result<Option<SectorConflict>> {
     let (Ok(saved_primary), Ok(saved_other)) = (primary.snapshot(), other.snapshot()) else {
         return Ok(None);
     };
-    let found = sector_conflict(kernels, primary, other, state, operation, faces);
+    let found = sector_conflict(kernels, primary, other, state, operation, faces, only);
     primary.restore(saved_primary);
     other.restore(saved_other);
     match found {
@@ -2168,6 +2219,7 @@ struct SectorConflict {
 /// stepped off the edge, clear of every tolerance band, that the other operand puts on the
 /// other side. A sector not found, one through coincident faces, one into a region whose side
 /// is undecided, or one without a witness is no evidence. Union, difference and intersection.
+/// With `only`, the faces in it alone (each with whether it is the other operand's).
 ///
 /// # Errors
 ///
@@ -2179,6 +2231,7 @@ fn sector_conflict(
     state: &ManifoldState,
     operation: BooleanOperation,
     faces: &Faces,
+    only: Option<&BTreeSet<(bool, FaceId)>>,
 ) -> Result<Option<SectorConflict>> {
     if !matches!(
         operation,
@@ -2235,6 +2288,9 @@ fn sector_conflict(
                 let Some(face) = eu::face(source, edgeuse)? else {
                     continue;
                 };
+                if only.is_some_and(|only| !only.contains(&(in_other, face))) {
+                    continue;
+                }
                 let Some(recorded) = class_of(in_other, face) else {
                     continue;
                 };
@@ -2583,6 +2639,146 @@ fn touches_tangentially(
     Ok(true)
 }
 
+/// Not upstream (solidcraft#38793): the region of `opposite` that the inside of face `f` of
+/// `source` lies in, read on whichever side of the nearest wall it lies, however near. The common
+/// edges cut `f` from the rest of its wall, so all of its inside lies on one side of
+/// `opposite`'s boundary; within the tolerance of a wall a classification finds the wall, not a
+/// region. The points are an internal one and those of a 5 x 5 grid of the face's parameters
+/// inside its trims. One in a region is in it. One on a face is dropped onto that face's surface
+/// and lies in the region on the side of its gap, where that is more than rounding
+/// ([`GAP_ROUNDING`]). `None` where no point tells or two tell different regions.
+///
+/// # Errors
+///
+/// A cancellation or an unported step of the classifications and evaluations.
+fn side_of_nearest_wall(
+    source_k: &Kernel,
+    opposite_k: &Kernel,
+    query: &BrepQuery<'_>,
+    source: &Brep,
+    f: FaceId,
+    opposite: &mut Brep,
+) -> Result<Option<RegionId>> {
+    use crate::geom::global_solver::SolverOperation;
+    use crate::intersect::point_class::PointClassification;
+    use crate::nurbs::knots::Side;
+    use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let Some(surface) = source.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let uv_domain = source.face(f)?.uv_domain;
+    let tau = source.face(f)?.tolerance;
+    let mut scratch = source.clone_sharing_surface_caches();
+    let mut points: Vec<Point3> = Vec::new();
+    points.extend(ignored(face::calculate_an_internal_point(
+        source_k,
+        &mut scratch,
+        f,
+    ))?);
+    for iu in 0..5u32 {
+        for iv in 0..5u32 {
+            let (fu, fv) = ((f64::from(iu) + 0.5) / 5.0, (f64::from(iv) + 0.5) / 5.0);
+            let Some(point) =
+                ignored(surface.evaluate_point(source_k, uv_domain.evaluate(fu, fv)))?
+            else {
+                continue;
+            };
+            let mut pc = PointClassification::new(tau);
+            let on_face = ignored(point_3d_classify_at(
+                source_k,
+                &mut scratch,
+                f,
+                point,
+                tau,
+                true,
+                &mut pc,
+                Point3dClassifyOptions::default(),
+            ))?
+            .flatten()
+            .is_some()
+                && pc.point_class() == PointClassType::Face;
+            if on_face {
+                points.push(point);
+            }
+        }
+    }
+    let mut found: Option<RegionId> = None;
+    for point in points {
+        let Some(located) = ignored(p1::classify_point_editing_disabled(
+            opposite_k,
+            query,
+            opposite,
+            point,
+            crate::math::EFF_ZERO,
+            true,
+        ))?
+        else {
+            continue;
+        };
+        let region = match located.object() {
+            Some(EntityRef::Region(r)) => Some(r),
+            Some(EntityRef::Face(g)) => {
+                let Some(wall) = opposite.face(g)?.surface.as_ref() else {
+                    continue;
+                };
+                let domain = wall.natural_uv_domain_with_nurb(opposite_k)?;
+                let Some(drop) = ignored(wall.drop_point::<NoObject>(
+                    opposite_k,
+                    point,
+                    &domain,
+                    &DropPointOptions {
+                        operation: SolverOperation::Normalize,
+                        ..DropPointOptions::default()
+                    },
+                ))?
+                .filter(|d| d.success) else {
+                    continue;
+                };
+                let (Some(on_wall), Some(normal)) = (
+                    ignored(wall.evaluate_point(opposite_k, drop.result_uv))?,
+                    ignored(wall.evaluate_normal(
+                        opposite_k,
+                        drop.result_uv,
+                        Side::Left,
+                        Side::Left,
+                    ))?,
+                ) else {
+                    continue;
+                };
+                let gap = (point - on_wall).dot(normal.unitize_or_z());
+                if gap.is_nan() || gap.abs() <= GAP_ROUNDING * (1.0 + point.length()) {
+                    continue;
+                }
+                // the face use whose normal is the surface's bounds the region on that side
+                let mut side = None;
+                let (fu_a, fu_b) = face::faceuses(opposite, g)?;
+                for fu in [fu_a, fu_b].into_iter().flatten() {
+                    if (eu::faceuse_orientation(opposite, fu)? == OrientType::Same) == (gap > 0.0) {
+                        side = eu::faceuse_region(opposite, fu)?;
+                    }
+                }
+                side
+            }
+            _ => None,
+        };
+        let Some(region) = region else {
+            continue;
+        };
+        if found.is_some_and(|known| known != region) {
+            return Ok(None);
+        }
+        found = Some(region);
+    }
+    Ok(found)
+}
+
+/// The gap between a point and its drop onto a wall, per unit of the point's distance from the
+/// origin (the operands lie about it), that rounding can make of a point on the wall
+/// ([`side_of_nearest_wall`]): a drop ends within about 1e-12.
+const GAP_ROUNDING: f64 = 1e-10;
+
 /// Not upstream: whether face `f` of `source`, which [`classify_remaining`] could not place
 /// in a region of `opposite` (every edge point it tried lies on `opposite`'s boundary), lies
 /// on a face of `opposite` over its whole extent, the two a coincident pair that `operation`
@@ -2846,6 +3042,7 @@ fn classify_remaining(
     operation: BooleanOperation,
     marks: (MarkType, MarkType),
     faces: &mut Faces,
+    misread: bool,
 ) -> Result<[Vec<FaceId>; 2]> {
     let mut candidates: [Vec<FaceId>; 2] = Default::default();
     for (pending, reverse) in candidates.iter_mut().zip([false, true]) {
@@ -2968,6 +3165,9 @@ fn classify_remaining(
             {
                 region = p1::face_inside_region(opposite_k, &query, opposite, source, f)?;
             }
+            if region.is_none() && misread {
+                region = side_of_nearest_wall(source_k, opposite_k, &query, source, f, opposite)?;
+            }
             let Some(region) = region else {
                 // Not upstream: a face whose every edge point lies on `opposite`'s boundary
                 // and whose inside lies on a face of `opposite` within the tolerance, the two
@@ -2990,6 +3190,8 @@ fn classify_remaining(
                     } else {
                         faces.delete.extend(collected);
                     }
+                } else {
+                    faces.unplaced |= misread;
                 }
                 continue;
             };
@@ -4098,6 +4300,9 @@ fn editing_stages(
     let other_adjacent_solids = adjacent_solid_regions(other, true, intersector)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
     let mut settled = false;
+    // Not upstream (solidcraft#38793): what a clear sector says against a stepped one's class; the
+    // common edges are then read again, the clear ones first ([`Readings`])
+    let mut misread: Option<SectorConflict> = None;
     for _ in 0..10 {
         for &f in faces.keep.iter().chain(&faces.delete) {
             if let Some(of) = intersector.face_mate(f) {
@@ -4109,6 +4314,7 @@ fn editing_stages(
         faces.delete.clear();
         faces.other_delete.clear();
         faces.tangent_patches.clear();
+        faces.stepped.clear();
         mark_common(
             kernels,
             primary,
@@ -4147,39 +4353,55 @@ fn editing_stages(
             .copied()
             .zip(state.other_edges.iter().copied())
             .collect();
-        for (e, oe) in edge_pairs {
-            if !classify_edge_faces(
-                kernels,
-                primary,
-                other,
-                attributes,
-                state,
-                intersector,
-                operation,
-                marks,
-                e,
-                oe,
-                false,
-                faces,
-            )? || !classify_edge_faces(
-                kernels,
-                primary,
-                other,
-                attributes,
-                state,
-                intersector,
-                operation,
-                marks,
-                e,
-                oe,
-                true,
-                faces,
-            )? {
-                done = false;
-                break;
+        let passes: &[Readings] = if misread.is_some() {
+            &[Readings::Clear, Readings::NoSteppedSide]
+        } else {
+            &[Readings::All]
+        };
+        'passes: for &readings in passes {
+            for &(e, oe) in &edge_pairs {
+                for reverse in [false, true] {
+                    if !classify_edge_faces(
+                        kernels,
+                        primary,
+                        other,
+                        attributes,
+                        state,
+                        intersector,
+                        operation,
+                        marks,
+                        e,
+                        oe,
+                        reverse,
+                        faces,
+                        readings,
+                    )? {
+                        done = false;
+                        break 'passes;
+                    }
+                }
             }
         }
         if done {
+            if misread.is_none()
+                && solid_operands
+                && manifold
+                && state.intersection_loop_closed
+                && !faces.stepped.is_empty()
+            {
+                misread = open_loop_evidence(
+                    kernels,
+                    primary,
+                    other,
+                    state,
+                    operation,
+                    faces,
+                    Some(&faces.stepped),
+                )?;
+                if misread.is_some() {
+                    continue;
+                }
+            }
             settled = true;
             break;
         }
@@ -4191,13 +4413,28 @@ fn editing_stages(
     // `result_empty` lets ops still give `EmptyRefuted` priority where an operand vertex proves
     // material).
     // Passes that never settled leave the common edges unsure, and give no evidence.
-    let open_loop = if state.intersection_loop_closed || !settled {
+    let mut open_loop = if !settled {
+        // (a misread face is one all the same)
+        misread
+    } else if state.intersection_loop_closed && misread.is_none() {
         None
     } else {
-        open_loop_evidence(kernels, primary, other, state, operation, faces)?
+        open_loop_evidence(kernels, primary, other, state, operation, faces, None)?
     };
     resolve_tangent_patches(kernels, state, faces, marks);
-    let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
+    let candidates = classify_remaining(
+        kernels,
+        primary,
+        other,
+        state,
+        operation,
+        marks,
+        faces,
+        misread.is_some(),
+    )?;
+    if faces.unplaced {
+        open_loop = open_loop.or(misread);
+    }
     if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
         decide_live_faces(kernels, primary, other, operation, faces, &candidates)?;
     }

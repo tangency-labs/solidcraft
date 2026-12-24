@@ -769,6 +769,10 @@ pub struct RadialSector {
     /// faces, not a face found to coincide with the classified face. The surface gate
     /// `faces_coincide` (WR-755) does not apply to it.
     pub zero_sector: bool,
+    /// Not upstream: the sector was read from the faces stepped off the edge, no point of the
+    /// edge having the faces of every candidate at a clear angle. Near tangent such a reading can
+    /// name either side (solidcraft#38793).
+    pub stepped: bool,
 }
 
 /// An error a caller treats as a failed status: unported dependencies and
@@ -880,6 +884,7 @@ pub fn find_radial_sector_between(
         return Ok(out);
     }
 
+    out.stepped = true;
     // for 10 points along the edge until one classifies uniquely
     for ii in 0u32..10 {
         let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };

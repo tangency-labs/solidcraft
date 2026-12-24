@@ -5880,9 +5880,12 @@ fn crossing_in_turns(
     }
     // the turns in the body's order, else the other way round: the result is the same either
     // way, but where the rounds only just cross, the later turn's blend can refuse one order
-    // and build the other (a round 0.01 past the size at which the bands meet)
+    // and build the other (a round 0.01 past the size at which the bands meet), or leave a
+    // vertex on a smooth edge ([`smooth_edge_vertices`]) that the other order does not: a
+    // result with more of them than `body` is taken only where the other order has no fewer
     let forward: Vec<usize> = (0..turns).collect();
     let backward: Vec<usize> = (0..turns).rev().collect();
+    let mut best: Option<(usize, Body, Vec<usize>)> = None;
     for sequence in [forward, backward] {
         let turned = Turned {
             places: &places,
@@ -5901,15 +5904,46 @@ fn crossing_in_turns(
             alone: false,
         };
         if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
-            body.take_from(&out);
-            return Ok(Some(Blended {
-                dropped: vec![false; edges.len()],
-                holes: Vec::new(),
-                made,
-            }));
+            let left = smooth_edge_vertices(&out)?;
+            if best.as_ref().is_none_or(|(fewest, ..)| left < *fewest) {
+                best = Some((left, out, made));
+            }
+            if left <= smooth_edge_vertices(body)? {
+                break;
+            }
         }
     }
-    Ok(None)
+    let Some((_, out, made)) = best else {
+        return Ok(None);
+    };
+    body.take_from(&out);
+    Ok(Some(Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
+}
+
+/// How many vertices of `body` only part an edge in two: the vertex has two edges, both
+/// between the same two faces. A smooth crossing of two surfaces has none that its faces need.
+///
+/// # Errors
+/// The kernel's from the walk.
+fn smooth_edge_vertices(body: &Body) -> Result<usize> {
+    read_body("blend_in_turns", body, |_, b| {
+        let mut n = 0_usize;
+        for &v in b.vertex_list() {
+            let edges = vertex::edges(b, v, None)?;
+            let [one, two] = edges.as_slice() else {
+                continue;
+            };
+            let (one, two) = (edge::faces(b, *one, None)?, edge::faces(b, *two, None)?);
+            if one.len() == 2 && two.len() == 2 && one.iter().all(|f| two.contains(f)) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    })
 }
 
 /// (#26813) The rounds of `asked` built in two steps where their chain passes a vertex at

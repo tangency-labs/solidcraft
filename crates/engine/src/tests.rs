@@ -2381,6 +2381,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 mod turned_ball_parts_saved;
 
 mod ball_corner_delete_saved;
+mod bar_across_groove;
 mod barrel_join;
 mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;

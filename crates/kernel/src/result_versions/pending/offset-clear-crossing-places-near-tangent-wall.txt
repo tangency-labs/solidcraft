@@ -1,0 +1,1 @@
+offset: a wall that passes another within the tolerance takes its side from where the two parts cross at a clear angle, so a bar a hair past a block's face keeps its piece in a groove (#38793)
