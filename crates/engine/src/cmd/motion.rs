@@ -157,7 +157,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<StudyExported>)
-        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed), warnings?: [string] (samples a contact or a closed loop holds short of the keys, and keys beyond a joint's limits: a CSV file does not say)"),
+        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed), warnings?: [string] (samples a contact or a closed loop holds short of the keys, and samples that ask for a value beyond a joint's limits: a CSV file does not say)"),
     CommandSpec::new("motion.export_animation", "Export Motion Animation", crate::checked!("motion.export_animation", animation::export))
         .icon("export")
         .noundo()
@@ -2054,6 +2054,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // were: a CSV file has no column that says it.
     let mut held: Option<(f64, String)> = None;
     let mut held_samples = 0;
+    // The samples that ask a keyed value for more than its limits allow, per (joint, index): how
+    // many, and the first. Judged sample by sample, since a configuration or a parameter key
+    // changes the keys and the limits partway.
+    let mut limited: BTreeMap<(u64, usize), (usize, String)> = BTreeMap::new();
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -2061,6 +2065,13 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             m = resolve_study(&t, &raw, cmd)?;
         }
         let want = values_at(&t, &m, step, cmd)?;
+        for (id, index) in keyed(&m) {
+            let Some(joint) = t.doc.assembly.joints.iter().find(|j| j.id == id && !j.suppressed) else { continue };
+            let Some(value) = want.iter().find(|(j, _)| *j == id).and_then(|(_, q)| q.get(index)) else { continue };
+            let Some(past) = super::limit_warnings::beyond(joint, index, *value) else { continue };
+            let said = || format!("joint `{}` ({}), the first at step {}: {}", joint.name, past.name, (step * 1000.0).round() / 1000.0, past.phrase());
+            limited.entry((id, index)).or_insert_with(|| (0, said())).0 += 1;
+        }
         let (r, sol) = drive_with_contact(&mut t, &want, &keyed(&m))?;
         // The keyed joints that can move nothing (a picked face gone, a suppressed joint), as
         // `motion.play` names them: their samples stand still, and the reply says why.
@@ -2098,7 +2109,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             (step * 1000.0).round() / 1000.0
         ));
     }
-    warnings.extend(study_limit_warnings(&t, &m.keys));
+    warnings.extend(
+        limited.into_values().map(|(n, said)| format!("{n} of {samples} samples ask for a value beyond the limits of {said}; it is held at the limit")),
+    );
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096) {
         let count = rows.len();
         let text = if path.to_ascii_lowercase().ends_with(".csv") {

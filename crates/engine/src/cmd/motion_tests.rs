@@ -1050,7 +1050,20 @@ fn a_motion_export_says_which_samples_a_contact_or_a_limit_holds_short() {
     let warnings = e["warnings"].as_array().cloned().unwrap_or_default();
     assert_eq!(warnings.len(), 1, "{e}");
     let text = warnings[0].as_str().unwrap_or_default();
-    assert!(text.starts_with("key on joint `Rail`") && text.contains("beyond the joint's limits"), "{text}");
+    assert!(text.starts_with("2 of 5 samples ask for a value beyond the limits of joint `Rail`"), "{text}");
+    assert!(text.contains("the first at step 75: ") && text.ends_with("; it is held at the limit"), "{text}");
+    // A parameter key lowers the value partway, after it was held: the earlier samples still count.
+    run(&mut s, "parameters.add", json!({"name": "far", "expression": "30 mm"}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"study": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [50, "far"], [100, 10]]}],
+            "params": [{"step": 60, "name": "far", "value": "10 mm"}]}),
+    );
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 5}));
+    let text = e["warnings"][0].as_str().unwrap_or_default();
+    assert!(text.starts_with("1 of 5 samples ask for a value beyond the limits of joint `Rail`"), "{e}");
+    assert!(text.contains("the first at step 50: 30 mm"), "{e}");
 }
 
 #[test]

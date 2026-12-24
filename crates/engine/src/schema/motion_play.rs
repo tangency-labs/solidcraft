@@ -239,7 +239,7 @@ pub struct StudyExported {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmoved: Vec<UnmovedJoint>,
     /// Rows the export could not give, and why; samples that a contact or a closed loop holds short
-    /// of the study's keys; and keys that ask for a value beyond a joint's limits.
+    /// of the study's keys; and samples that ask for a value beyond a joint's limits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
