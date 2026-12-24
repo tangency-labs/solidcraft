@@ -20140,11 +20140,20 @@ fn plate_with_a_flush_side(a: f64, m: u32, p: Option<f64>) -> Body {
             [power(i, 1), y, 0.0, 1.0]
         })
         .collect();
-    let end = points[points.len() - 1];
     let degree = points.len() - 1;
+    plate_over_a_spline(points, degree, 4.0, 3.0)
+}
+
+/// A plate `thick` thick from z = 0 up to y = `top`, whose lower side is the spline of `degree`
+/// over `points`, its knots 1 apart, from x = 0 to the last point's.
+fn plate_over_a_spline(points: Vec<[f64; 4]>, degree: usize, top: f64, thick: f64) -> Body {
+    let [start, end] = [points[0], points[points.len() - 1]].map(|[x, y, z, _]| [x, y, z]);
     let mut knots = vec![0.0; degree + 1];
-    knots.extend(vec![1.0; degree + 1]);
+    let spans = u32::try_from(points.len() - degree).unwrap();
+    knots.extend((1..spans).map(f64::from));
+    knots.extend(vec![f64::from(spans); degree + 1]);
     let line = |start, end| Curve::Line { start, end };
+    let above = |p: [f64; 3]| [p[0], top, 0.0];
     let plate = extrude(
         &[
             Curve::Nurbs {
@@ -20152,12 +20161,12 @@ fn plate_with_a_flush_side(a: f64, m: u32, p: Option<f64>) -> Body {
                 points,
                 knots,
             },
-            line([end[0], end[1], 0.0], [9.0, 4.0, 0.0]),
-            line([9.0, 4.0, 0.0], [0.0, 4.0, 0.0]),
-            line([0.0, 4.0, 0.0], [0.0, 0.0, 0.0]),
+            line(end, above(end)),
+            line(above(end), above(start)),
+            line(above(start), start),
         ],
         [0.0, 0.0, 1.0],
-        3.0,
+        thick,
         0.0,
         DraftCorner::Curvature,
         true,
@@ -20238,13 +20247,14 @@ fn a_shallow_dip_or_bulge_that_starts_flush_is_on_its_own_side() {
         // 3 n edges and 2 n vertices. The cut keeps five corners; the intersection is the dip
         // (two corners) or what follows the bulge (three). The join of the dipping plate is
         // the box's six faces, one with a rectangular hole (four edges), the plate's four
-        // sides above y = 0 and two caps; the bulging plate only touches the box along x = 0
-        // there, so its join's counts are left open.
+        // sides above y = 0 and two caps. The cut of the bulging plate may have its side's cap
+        // edges in two pieces, where the side leaves the flat by less than rounding.
         let counts = |op| match op {
-            BooleanOp::Subtract => Some([7, 15, 10]),
+            BooleanOp::Subtract if a > 0.0 => Some([7, 15, 10]),
+            BooleanOp::Subtract => None,
             BooleanOp::Intersect if a > 0.0 => Some([4, 6, 4]),
             BooleanOp::Intersect => Some([5, 9, 6]),
-            BooleanOp::Union => (a > 0.0).then_some([12, 27, 18]),
+            BooleanOp::Union => Some([12, 27, 18]),
         };
         let made = |op| {
             let plate = plate_with_a_flush_side(a, m, Some(p));
@@ -20257,6 +20267,8 @@ fn a_shallow_dip_or_bulge_that_starts_flush_is_on_its_own_side() {
             assert!(report.is_valid(), "{name}, {op:?}: {}", report.text);
             if let Some(want) = counts(op) {
                 assert_eq!(b.counts().unwrap(), want, "{name}, {op:?}");
+            } else {
+                assert_eq!(b.counts().unwrap()[0], 7, "{name}, {op:?}: faces");
             }
             // the exact side's points that stay on the result: the intersection keeps those
             // below y = 0, the cut and the join those above
@@ -20271,13 +20283,23 @@ fn a_shallow_dip_or_bulge_that_starts_flush_is_on_its_own_side() {
         };
         let cut = made(BooleanOp::Subtract);
         let common = made(BooleanOp::Intersect);
-        let joined = made(BooleanOp::Union);
-        for (what, got, want) in [
+        let mut results = vec![
             ("cut", cut, plate_volume - overlap),
             ("intersect", common, overlap),
-            ("join", joined, plate_volume + tool_volume - overlap),
             ("cut and intersect", cut + common, plate_volume),
-        ] {
+        ];
+        if a > 0.0 {
+            let joined = made(BooleanOp::Union);
+            results.push(("join", joined, plate_volume + tool_volume - overlap));
+        } else {
+            // the bulging plate stands on the box along the line x = 0, y = 0 and then rises from
+            // it: two parts of the join meet in that line alone, which no solid holds
+            let plate = plate_with_a_flush_side(a, m, Some(p));
+            let tool = make_box([-1.0, -2.0, -1.0], [11.0, 2.0, 5.0]).unwrap();
+            let joined = settled_boolean(&plate, &tool, BooleanOp::Union);
+            assert!(joined.is_err(), "{name}: joined where the two only touch");
+        }
+        for (what, got, want) in results {
             assert!(
                 (got - want).abs() < 2e-5,
                 "{name}, {what}: {got}, not {want}"
@@ -20307,5 +20329,87 @@ fn a_side_that_only_touches_the_tool_stays_whole() {
             "{a}: {} not {want}",
             volume(&cut)
         );
+    }
+}
+
+/// The three plates of tangency-labs/solidcraft#37415: over splines that start flush with y = 0,
+/// each with a box whose flat top is y = 0. The parts of the plates on either side of y = 0 are
+/// the integrals of the splines' positive and negative parts, by Gauss's rule over 1500 pieces of
+/// each span with the splines evaluated by de Boor's rule, not by the kernel. The first spline
+/// dips by 0.019, rises to 0.54 and dips again before it ends flat on y = 0, the second rises by
+/// 0.0016 and dips by 0.24, the third dips by 0.0019, rises to 0.16 and ends 0.0011 below.
+#[test]
+fn plates_over_splines_that_start_flush_with_a_box_are_cut_joined_and_overlapped_whole() {
+    all_fixes();
+    type Case = (usize, &'static [f64], [[f64; 3]; 2], [f64; 3]);
+    let cases: [Case; 3] = [
+        (
+            3,
+            &[
+                0.0,
+                0.0,
+                0.0,
+                -0.064_382_309_562_892_74,
+                0.823_730_348_696_277_5,
+                0.0,
+                -0.152_061_375_391_586_93,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            [[-1.0, -3.0, 0.5], [12.0, 3.0, 1.0]],
+            [58.649_925, 0.140_291, 94.649_925],
+        ),
+        (
+            4,
+            &[
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.013_304_569_940_812_864,
+                -0.441_928_821_148_314_55,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            [[-1.0, -3.0, -1.0], [10.0, 3.0, 4.0]],
+            [47.997_740, 0.828_603, 167.997_740],
+        ),
+        (
+            5,
+            &[
+                0.0, 0.0, 0.0, 0.0, -0.0038, 0.0, 0.0, 0.0, 0.0034, 0.3087, 0.0, 0.0318, 0.0,
+                -0.0011,
+            ],
+            [[-1.0, -5.0, -1.0], [15.0, 5.0, 4.0]],
+            [77.330_278, 0.007_862, 377.330_278],
+        ),
+    ];
+    for (degree, heights, [corner, size], volumes) in cases {
+        let points = (0u32..)
+            .zip(heights)
+            .map(|(x, &y)| [f64::from(x), y, 0.0, 1.0])
+            .collect();
+        let plate = plate_over_a_spline(points, degree, 3.0, 2.0);
+        let tool = make_box(corner, size).unwrap();
+        let ops = [BooleanOp::Subtract, BooleanOp::Intersect, BooleanOp::Union];
+        for (op, want) in ops.into_iter().zip(volumes) {
+            let b = settled_boolean(&plate, &tool, op)
+                .unwrap_or_else(|e| panic!("degree {degree}, {op:?}: {e:?}"))
+                .unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "degree {degree}, {op:?}: {}",
+                report.text
+            );
+            let got = volume(&b);
+            assert!(
+                (got - want).abs() < 2e-6,
+                "degree {degree}, {op:?}: {got}, not {want}"
+            );
+        }
     }
 }
