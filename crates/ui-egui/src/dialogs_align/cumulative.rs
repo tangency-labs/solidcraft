@@ -11,7 +11,6 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Mat;
-use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::kernel::{self, FaceSurface};
 
 #[derive(Clone, Debug)]
@@ -528,7 +527,7 @@ pub(super) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag, step: f64) {
         Change::Translate(by) => {
             for (i, text) in m.slide.iter_mut().enumerate() {
                 let (Some(axis), Some(from), Some(was)) = (m.free.frame.get(i), slide.get(i), slide_texts.get(i)) else { continue };
-                let along = by.dot(Vec3::from(*axis));
+                let along = cad_geom::vector::distance_along(by.into(), [0.; 3], *axis);
                 if m.free.slides.get(i) != Some(&true) || !crate::canvas::handle_moves_axis(g.handle, i) || along == 0. {
                     text.clone_from(was);
                 } else if crate::tool_modifiers::manipulator_free() {
