@@ -7990,6 +7990,46 @@ fn a_cut_whose_tool_corner_is_a_hair_above_the_face_it_ends_in_builds() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A block on a slab, over the curvature-continuous round of one top edge and the round of the
+/// one beside it, joined either way round. Where the block's bottom plane meets the first round
+/// the whole intersection curve is a run a few thousandths long beside an edge, ending at its
+/// vertex. Kept as a run of its own (#35538) it made the join refused; 0.71.0 builds it. The
+/// block touches the slab, or goes 1e-7 into it, so the volume is the two bodies' together, less
+/// at most 1e-7 over the 50 x 80 they share.
+#[test]
+fn a_block_over_the_rounds_of_a_slab_s_top_edges_joins() {
+    let mut wrong = Vec::new();
+    // the slab, its two radii, how far the block goes in, its corner in x and end in y, its height
+    for (slab, radii, depth, x, y, high) in [
+        ([1000.0, 800.0, 200.0], [50.0, 20.0], 0.0, 4.444858583623579, 821.9712602266618, 300.0),
+        ([100.0, 80.0, 20.0], [6.74, 1.18], 1e-7, 0.22903455273995124, 75.26560867815229, 30.0),
+    ] {
+        let [l, w, h] = slab;
+        for (target, tool) in [("A", "B"), ("B", "A")] {
+            let mut s = crate::session();
+            for (command, params) in [
+                ("solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "body_name": "A"})),
+                ("solid.fillet", json!({"edges": [[l / 2.0, w, h]], "radius": radii[0], "type": "curvature", "body": "A"})),
+                ("solid.fillet", json!({"edges": [[0, w * 0.4, h]], "radius": radii[1], "body": "A"})),
+                ("solid.box", json!({"corner": [x, -h, h - depth], "length": l / 2.0 - x, "width": y + h, "height": high, "body_name": "B"})),
+            ] {
+                s.execute(command, &params).unwrap();
+            }
+            let both = volume(&s, "A") + volume(&s, "B");
+            if let Err(e) = s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": "join"})) {
+                wrong.push(format!("{slab:?}, {tool} joined to {target}: {e}"));
+                continue;
+            }
+            let joined = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+            let shared = depth * l / 2.0 * w;
+            if s.model.state().bodies.len() != 1 || (joined - both).abs() > shared + 1e-9 * both {
+                wrong.push(format!("{slab:?}, {tool} joined to {target}: {joined} mm³, the two bodies have {both}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// #29630: a cylinder along X whose lowest line passes within 0.0001 mm of a triangular prism's
 /// sloping bottom face. At Ø15.1 the slit it leaves there ends in a tip of radius
 /// 7.55 * 0.0002 / 4.7862 = 3.15e-4 mm, and the cut was refused ("Bad CurveCusp"); 0.01 mm either
