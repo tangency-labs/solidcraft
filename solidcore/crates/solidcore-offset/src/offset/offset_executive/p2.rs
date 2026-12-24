@@ -3350,6 +3350,7 @@ impl OffsetExecutive {
                     self.offset_distance().abs(),
                     self.approximation_tol_3d(),
                     &result,
+                    None,
                 )?
                 .is_some()
             {

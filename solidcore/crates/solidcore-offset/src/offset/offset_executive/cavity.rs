@@ -38,6 +38,7 @@ use crate::query::api_queries::{
     face_parameters_at_point,
 };
 use crate::query::brep::BrepClassifier;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
 use crate::topology::edgeuse::p1 as eu;
@@ -387,6 +388,12 @@ const SAMPLED_WALLS: usize = 32;
 /// edge's gap and a solve's slack together stay well inside it.
 const CLEAR: f64 = 10.0;
 
+/// (not upstream, solidcraft#36836) Where [`points_along_rounds`] takes its points across a face's
+/// UV box, each way.
+const ALONG: [f64; 11] = [
+    0.02, 0.04, 0.08, 0.15, 0.3, 0.5, 0.7, 0.85, 0.92, 0.96, 0.98,
+];
+
 const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 
 /// (not upstream, solidcraft#32440) A point that `cavity`, the regions an inset of `body` by
@@ -413,6 +420,9 @@ const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 /// each other, is dropped. The queries run on a copy of `body`, so the trims they make lazily
 /// stay off the input.
 ///
+/// `tried`, where the caller knows the places to look at, takes the place of the points of the
+/// walls; they pass the same rules.
+///
 /// # Errors
 ///
 /// Those of the copy, the topology queries and the cancel token. A face query, normal, solve
@@ -424,6 +434,7 @@ pub(super) fn solid_where_hollow(
     wall: f64,
     fit: f64,
     cavity: &Brep,
+    tried: Option<Vec<Point3>>,
 ) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
     let walls: Vec<FaceId> = bp1::faces(&body, None)?
@@ -437,7 +448,10 @@ pub(super) fn solid_where_hollow(
     if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
         return Ok(None);
     }
-    let points = stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?;
+    let points = match tried {
+        Some(points) => points,
+        None => stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?,
+    };
     let points = clear_of_walls(kernel, &mut body, &walls, points, wall + margin, margin)?;
     let mut in_body = BrepClassifier::of_brep(&body);
     let mut in_cavity = BrepClassifier::of_brep(cavity);
@@ -527,6 +541,59 @@ fn stepped_points(
             };
             if let Some(on) = ignored(surface.evaluate_point(kernel, uv))? {
                 points.push(on - normal.value * step);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// (not upstream, solidcraft#36836) Points of `body` a wall behind its curved walls, for
+/// [`solid_where_hollow`], close together towards the edges of each. Where a round ends flush with
+/// the inset of the face across, as it does under a wall of half the width, the hollow between the
+/// two is a wedge that starts at nothing, and the points of [`stepped_points`] miss a narrow one.
+///
+/// # Errors
+///
+/// Those of the copy, the topology queries and the cancel token; a point whose evaluation fails
+/// is left out.
+pub(super) fn points_along_rounds(
+    kernel: &Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Vec<Point3>> {
+    let mut body = body.clone_standing_for_self()?;
+    let step = wall + 2.0 * CLEAR * largest_tolerance(&body)?;
+    let mut points = Vec::new();
+    for f in bp1::faces(&body, None)? {
+        kernel.check_cancelled(OP_SOLID)?;
+        let flat = matches!(
+            body.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        );
+        let Some(out) = face::outer_faceuse(&body, f)?.filter(|_| !flat && !open.contains(&f))
+        else {
+            continue;
+        };
+        let domain = body.face(f)?.uv_domain;
+        let (lo, hi) = (domain.min(), domain.max());
+        for a in ALONG {
+            for b in ALONG {
+                let uv = Point2::new(lo.x + (hi.x - lo.x) * a, lo.y + (hi.y - lo.y) * b);
+                if ignored(face_classify_uv(kernel, &mut body, f, uv))?
+                    != Some(PointClassType::Face)
+                {
+                    continue;
+                }
+                let Some(normal) = ignored(face_normal_at_uv(kernel, &body, f, uv, out))? else {
+                    continue;
+                };
+                let Some(surface) = body.face(f)?.surface.as_ref() else {
+                    continue;
+                };
+                if let Some(on) = ignored(surface.evaluate_point(kernel, uv))? {
+                    points.push(on - normal.value * step);
+                }
             }
         }
     }

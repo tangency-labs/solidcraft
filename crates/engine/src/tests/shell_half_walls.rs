@@ -108,3 +108,22 @@ fn a_shell_under_a_round_beside_a_wall_of_half_the_width_is_whole() {
         assert!((got - 5752.821).abs() < 1e-2, "{got}");
     }
 }
+
+/// A 21 x 27 x 22 block with a pocket of 17 x 10 x 10 from the bottom, its edge at (4, 25) rounded by
+/// 0.5, shelled by 2 with the top open. The hollow between the round's inset and that of the side
+/// x = 0, half the 4 there away, is a wedge from nothing to 0.05 wide, and it stayed solid without a
+/// word: 4994.5365 left. The shell is right or refused.
+///
+/// By hand: the body is 12474 - 1700 + 10 * 0.25 * (1 - pi / 4) = 10774.5365. The hollow is
+/// 17 * 23 * 20 - 17 * 12 * 10 = 5780, plus the wedge beside the round of radius 2.5, 0.0838.
+#[test]
+fn a_shell_keeps_the_thin_hollow_beside_a_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 21, "width": 27, "height": 22}));
+    run(&mut s, "solid.box", json!({"corner": [4, 15, 0], "length": 17, "width": 10, "height": 10, "operation": "cut"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[4, 25, 5]], "radius": 0.5}));
+    if s.execute("solid.shell", &json!({"faces": [[10, 10, 22]], "thickness": 2})).is_ok() {
+        let got = volume(&mut s);
+        assert!((got - 4994.4527).abs() < 1e-3, "{got}");
+    }
+}

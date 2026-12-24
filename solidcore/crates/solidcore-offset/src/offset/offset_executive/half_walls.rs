@@ -25,6 +25,7 @@
 
 use std::collections::BTreeSet;
 
+use super::cavity::{points_along_rounds, solid_where_hollow};
 use super::consumed::{faces_on_planes, match_plane, plane, Plane};
 use super::p2::{faces_meeting_across, local_operation_simple, ShellOptions};
 use crate::error::Result;
@@ -101,7 +102,12 @@ pub(super) fn cavity(
     for moved in [smaller, larger] {
         kernel.check_cancelled("offset::offset_executive::half_walls")?;
         let made = tried(cavity_moving(
-            kernel, source, options, &openings, &moved, hair,
+            kernel,
+            source,
+            options,
+            (open, &openings),
+            &moved,
+            hair,
         ))?;
         if let Some(cavity) = made.flatten() {
             return Ok(Some(cavity));
@@ -111,12 +117,13 @@ pub(super) fn cavity(
 }
 
 /// [`cavity`] with the planar faces `moved` moved `hair` into the material; `None` where a face
-/// of it lies on the inset of one of them.
+/// of it lies on the inset of one of them, or the hollow beside a round is missing. The faces
+/// `opened` of `source` are left open, on the planes `openings`.
 fn cavity_moving(
     kernel: &mut Kernel,
     source: &Brep,
     options: ShellOptions,
-    openings: &[Plane],
+    (opened, openings): (&[FaceId], &[Plane]),
     moved: &BTreeSet<FaceId>,
     hair: f64,
 ) -> Result<Option<Brep>> {
@@ -148,6 +155,16 @@ fn cavity_moving(
     let solid =
         bp1::num_faces(&made) > 0 && crate::query::api_queries::brep_is_manifold_solid(&made)?;
     if !solid || touches(kernel, &mut made, &insets, hair)? {
+        return Ok(None);
+    }
+    // a thin wedge beside a round can be lost with every face of it, and nothing is left over
+    // then for the merge to tell by
+    let wall = -options.offset.distance;
+    let rounds = points_along_rounds(kernel, source, opened, wall)?;
+    let fit = source.tolerance();
+    if !rounds.is_empty()
+        && solid_where_hollow(kernel, source, opened, wall, fit, &made, Some(rounds))?.is_some()
+    {
         return Ok(None);
     }
     Ok(Some(made))
