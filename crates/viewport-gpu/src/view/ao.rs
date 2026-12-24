@@ -133,7 +133,10 @@ fn maps(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u32; 2]) -
             .create_view(&Default::default())
     };
     let drawn_and_read = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    let depth = view("sc_ao_depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    // Never read, but wgpu makes a depth buffer that is only drawn to a renderbuffer on OpenGL, and
+    // some drivers keep it attached when the scene's depth texture takes its place: the view then
+    // stays empty (#39089).
+    let depth = view("sc_ao_depth", wgpu::TextureFormat::Depth32Float, drawn_and_read);
     let values = view("sc_ao_values", wgpu::TextureFormat::R32Uint, drawn_and_read);
     let normals = view("sc_ao_normals", NORMAL_FORMAT, drawn_and_read);
     let raw = view("sc_ao_raw", TERM_FORMAT, drawn_and_read);

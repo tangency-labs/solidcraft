@@ -10990,6 +10990,29 @@ mod glass_tests {
         assert!(!windows.is_empty() || !cfg!(target_os = "linux"), "llvmpipe's OpenGL multisamples every window format");
     }
 
+    /// Ambient occlusion draws its own depth map before the scene. On OpenGL ES (Android's emulator)
+    /// that map stayed attached when the scene's depth texture took its place, and the view came out
+    /// empty (#39089). Drawn as the app draws: offscreen, into a window with one sample and no depth.
+    #[test]
+    fn opengl_draws_the_model_with_ambient_occlusion_on() {
+        let Some((adapter, device, queue)) = opengl_window_device() else { return };
+        let window = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::with_window_target(&device, GpuTarget { depth, ..window }, window, None);
+        for (key, ao_radius) in [(1, 0.0), (2, 1.0), (3, 1.0)] {
+            let mut scene = GpuScene::default();
+            let blue = scene.color([40, 80, 220, 255]);
+            for [x, y] in [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]] {
+                scene.tri([x, y, 0.0], [0.0, 0.0, 1.0], blue);
+            }
+            let frame = Frame { key, ao_radius, ..test_frame(scene, 1.0) };
+            let picture = render_frame(&mut renderer, &device, &queue, &frame, false);
+            let drawn = picture.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0].saturating_add(40)).count();
+            // The square covers half the 64 x 64 view each way.
+            assert!((900..=1150).contains(&drawn), "{}: radius {ao_radius} draws {drawn} pixels of the square", adapter.get_info().name);
+        }
+    }
+
     /// Two see-through squares, one at z = 5 (near) and one at z = -5, in `near` and `far`
     /// colours, given near first or far first.
     fn two_layers(near: [u8; 4], far: [u8; 4], near_first: bool) -> GpuScene {
