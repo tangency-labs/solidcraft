@@ -2290,7 +2290,8 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
 }
 
 /// The plane that holds the whole of a picked edge or sketch curve, proved on its exact curves
-/// ([`kernel::datum::plane_of_curves`]). Its origin is the centre of a circle, arc or ellipse.
+/// ([`kernel::datum::plane_of_curves`]). Its origin is the centre of a circle, arc or ellipse; a
+/// curve drawn on its sketch's plane keeps that plane's directions, so it faces as the sketch does.
 fn plane_on_curve(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     let curves: Vec<Curve> = match g {
         GeoRef::Edge { at, name } => {
@@ -2312,15 +2313,20 @@ fn plane_on_curve(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     }
     let found = kernel::datum::plane_of_curves(&curves)?
         .ok_or_else(|| bad("the curve does not lie in one plane, or runs straight: pick a flat, bent curve"))?;
+    let drawn_on = match g {
+        GeoRef::SketchCurve { sketch, curve } => {
+            ctx.st.sketch(*sketch).filter(|ss| !ss.sketch.wires.iter().any(|wire| wire.id == *curve)).map(|ss| ss.plane)
+        }
+        _ => None,
+    };
+    let facing = drawn_on.unwrap_or(found);
     let centre = |c: &Curve| match c {
         Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. } => Some(frame.origin),
         _ => None,
     };
     // A round sketch curve comes in pieces, which share their centre.
-    match curves.first().and_then(centre) {
-        Some(at) if curves.iter().all(|c| centre(c) == Some(at)) => Ok(kernel::datum::plane_through_point(&found, at.into())?),
-        _ => Ok(found),
-    }
+    let shared = curves.first().and_then(centre).filter(|at| curves.iter().all(|c| centre(c) == Some(*at)));
+    Plane::new(shared.map_or(found.origin, Vec3::from), facing.x, facing.y).ok_or_else(|| bad("degenerate plane"))
 }
 
 /// The plane sketch `id` lies on as `st` has it, with its origin moved to the middle of its

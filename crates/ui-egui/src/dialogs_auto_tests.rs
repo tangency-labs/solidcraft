@@ -61,6 +61,7 @@ fn the_plane_window_changes_to_plane_through_curve_and_reopens_as_it() {
     assert!(h.app.dialog.is_none(), "OK builds it");
     let (id, _, made) = solidcraft_engine::view::construction_planes(&h.app.session).pop().unwrap();
     assert!((made.origin - cad_values::Vec3::new(30.0, 40.0, 0.0)).len() < 1e-6, "{made:?}");
+    assert!((made.normal() - cad_values::Vec3::Z).len() < 1e-9, "it faces as its sketch does: {made:?}");
     h.app.edit_feature(id);
     h.settle();
     let d = h.app.dialog.as_ref().unwrap();
