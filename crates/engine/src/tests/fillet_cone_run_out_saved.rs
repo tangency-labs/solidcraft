@@ -114,3 +114,37 @@ fn a_shell_over_a_slight_dip_saved_by_0_70_0_rebuilds() {
     let rebuilt = volume(&mut s);
     assert!((rebuilt - 7077.83597).abs() < 1e-3, "rebuilt: {rebuilt}");
 }
+
+/// solidcraft#36213: a box with an edge rounded at a dip in the radius that stands exactly on the
+/// hollow's end wall (38.67 = 40 - 1.33 and so on), then shelled. The wall cuts a sliver off the
+/// ball's zone at the dip; the sliver was kept as the hollow and the part came back solid, without
+/// a message. Each is hollow (a box's hollow is over half of the part here) or refused.
+#[test]
+fn a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid() {
+    type Row<'a> = ([f64; 3], &'a [(f64, f64)], [f64; 2], f64, bool);
+    let rows: [Row; 6] = [
+        ([60.0, 40.0, 25.0], &[(38.67, 1.99)], [2.0, 2.0], 1.33, false),
+        ([60.0, 40.0, 25.0], &[(2.83, 2.995), (37.17, 2.98)], [3.0, 3.0], 2.83, false),
+        ([60.0, 40.0, 25.0], &[(2.29, 2.946), (37.71, 2.914)], [3.0, 2.93], 2.29, true),
+        ([30.0, 80.0, 20.0], &[(2.383, 1.98), (78.73, 1.98)], [2.0, 2.0], 1.27, true),
+        ([30.0, 80.0, 20.0], &[(77.62, 2.98)], [3.0, 3.0], 2.38, false),
+        ([24.0, 15.0, 18.0], &[(1.1, 1.9661)], [2.0, 1.81], 1.1, true),
+    ];
+    for ([x, y, z], dips, [first, last], wall, open) in rows {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": x, "width": y, "height": z, "corner": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+        let mid: Vec<_> = dips.iter().map(|&(at, radius)| json!([at / y, radius])).collect();
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, y / 2.0, z]], "radius": first, "type": "variable", "radius2": last, "start": [0, 0, z], "mid": mid, "smooth": false}),
+        );
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        let part = volume(&mut s);
+        let faces = if open { json!([[x * 0.4, y / 2.0, 0]]) } else { json!([]) };
+        if s.execute("solid.shell", &json!({"body": "Part", "faces": faces, "thickness": wall})).is_ok() {
+            let left = volume(&mut s);
+            assert!(left < 0.5 * part, "{dips:?}, wall {wall}: left solid, {left} of {part}");
+        }
+    }
+}
