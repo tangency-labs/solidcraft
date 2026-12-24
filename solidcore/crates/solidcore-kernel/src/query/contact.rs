@@ -53,7 +53,8 @@ use crate::kernel::Kernel;
 use crate::mass::integrator::properties::{no_unsure_region, region_material};
 use crate::math::{Point3, Transform, Vec3};
 use crate::query::api_queries::{
-    brep_ray_box, edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
+    brep_ray_box, curve_closest_point, edge_closest_point, face_bounding_box, face_classify_uv,
+    surface_closest_point,
 };
 use crate::query::brep::{BrepClassifier, BrepQuery};
 use crate::query::distance_bound::{plane_distance_lower_bound, BezierPatches, Piece};
@@ -742,26 +743,62 @@ fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result
     })
 }
 
-/// A point of body `b` for face `fp` at `uv`: the surface's point when the face classifies
-/// `uv` decisively inside it; when it classifies it on the face's boundary (within its
-/// tolerance, either side), the nearest point of the face's edges to the surface's point,
-/// which is on the body whichever side `uv` was; `None` outside or not decided.
+/// A point of body `b` for face `fp` at `uv`: evaluate the surface at a decisively
+/// interior point or project a boundary classification onto the permitted trim or edge.
 fn on_face(
     k: &Kernel,
     b: &mut Brep,
     fp: &FacePieces,
     uv: Point2,
-    allow_edges: bool,
+    projection: Projection,
 ) -> Result<Option<Point3>> {
     match face_classify_uv(k, b, fp.face, uv) {
         Ok(PointClassType::Face) => Ok(Some(fp.surface.evaluate_point(k, uv)?)),
-        Ok(PointClassType::Edge | PointClassType::Vertex) if allow_edges => {
+        Ok(PointClassType::Edge | PointClassType::Vertex)
+            if matches!(projection, Projection::ToTrim | Projection::ToPlanarTrim) =>
+        {
+            nearest_trim_point(k, b, fp, uv)
+        }
+        Ok(PointClassType::Edge | PointClassType::Vertex)
+            if matches!(projection, Projection::AtTrim) =>
+        {
             let x = fp.surface.evaluate_point(k, uv)?;
             nearest_edge_point(k, b, fp.face, x)
         }
         Err(e) if e.is_cancelled() => Err(e),
         _ => Ok(None),
     }
+}
+
+/// Lift a point of the face's own trimming curve. The parameter-space foot
+/// chooses the seed. Evaluating the face at that foot gives the boundary witness.
+fn nearest_trim_point(k: &Kernel, b: &Brep, fp: &FacePieces, uv: Point2) -> Result<Option<Point3>> {
+    let Some(fu) = b.face(fp.face)?.faceuse else {
+        return Ok(None);
+    };
+    let seed = fp.surface.evaluate_point(k, uv)?;
+    let mut best = None;
+    let mut nearest = f64::INFINITY;
+    for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+        for eu in loopuse::edgeuses(b, lu, None, None)? {
+            k.check_cancelled(SOLID_GAP)?;
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                continue;
+            };
+            let foot = match curve_closest_point(k, trim, Point3::new(uv.x, uv.y, 0.0)) {
+                Ok(foot) => foot.closest.point,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            let point = fp.surface.evaluate_point(k, Point2::new(foot.x, foot.y))?;
+            let distance = distance_up(seed, point);
+            if distance < nearest {
+                nearest = distance;
+                best = Some(point);
+            }
+        }
+    }
+    Ok(best)
 }
 
 /// The nearest point to `x` of face `f`'s edges (each solved on its edge, so on the body);
@@ -805,10 +842,8 @@ enum Projection {
     ToTrim,
 }
 
-/// The closest point of `fp`'s surface to `x`, kept when its face classifies it decisively
-/// inside. For a planar gap witness, an off-face projection can move to the nearest trim
-/// edge. The distance normal to the plane is constant along its trim, so minimising the
-/// distance to `x` there also finds the nearest point to the projection.
+/// Project `x` onto `fp`'s surface and check the face. With trim projection
+/// enabled, an off-face parameter seeds a witness on a trimming curve.
 fn closest_on(
     k: &Kernel,
     b: &mut Brep,
@@ -824,14 +859,14 @@ fn closest_on(
     let Some(&uv) = c.uvs.first() else {
         return Ok(None);
     };
-    let on = on_face(k, b, fp, uv, !matches!(projection, Projection::Interior))?;
+    let on = on_face(k, b, fp, uv, projection)?;
     let p = if on.is_none()
         && (matches!(projection, Projection::ToTrim)
             || matches!(projection, Projection::ToPlanarTrim)
                 && matches!(fp.surface.kind(), SurfaceKind::Plane(_)))
     {
         k.check_cancelled(OP)?;
-        nearest_edge_point(k, b, fp.face, x)?
+        nearest_trim_point(k, b, fp, uv)?
     } else {
         on
     };
@@ -1011,8 +1046,12 @@ fn witness_from(
 ) -> Result<()> {
     let (_, ua) = x.centre();
     let (_, ub) = y.centre();
-    let mut pa_pt = on_face(k, a, fa, Point2::new(ua[0], ua[1]), true)?;
-    let mut pb_pt = on_face(k, b, fb, Point2::new(ub[0], ub[1]), true)?;
+    let seed_projection = match projection {
+        Projection::Interior => Projection::AtTrim,
+        other => other,
+    };
+    let mut pa_pt = on_face(k, a, fa, Point2::new(ua[0], ua[1]), seed_projection)?;
+    let mut pb_pt = on_face(k, b, fb, Point2::new(ub[0], ub[1]), seed_projection)?;
     for _ in 0..PROJECTIONS {
         if let Some(p) = pa_pt {
             if let Some((q, _)) = closest_on(k, b, fb, p, projection)? {
@@ -1065,7 +1104,13 @@ enum Containment {
 /// classification's tolerance from `outer`'s boundary
 /// ([`crate::query::distance_bound::face_distance_lower_bound`] over `outer`'s faces) and
 /// classified outside `outer`. An unclassified shell leaves containment undecided.
-fn point_in(k: &Kernel, inner: &mut Brep, p_inner: &Prepared, outer: &Brep) -> Result<Containment> {
+fn point_in(
+    k: &Kernel,
+    inner: &mut Brep,
+    p_inner: &Prepared,
+    outer: &Brep,
+    projection: Projection,
+) -> Result<Containment> {
     use crate::query::distance_bound::face_distance_lower_bound;
     let tol = brep_zone_tol_3d(k, outer, SmallTopoType::NormalSize);
     let clear = 2.0 * tol;
@@ -1089,7 +1134,7 @@ fn point_in(k: &Kernel, inner: &mut Brep, p_inner: &Prepared, outer: &Brep) -> R
             for piece in &fp.pieces {
                 k.check_cancelled(OP)?;
                 let (_, uv) = piece.centre();
-                let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]), true)? else {
+                let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]), projection)? else {
                     continue;
                 };
                 let mut far = true;
@@ -1186,7 +1231,10 @@ pub fn meets_prepared(
         }
     } else {
         // the boundaries are more than tol apart: they meet only if one encloses the other
-        match (point_in(k, b, &pb, a)?, point_in(k, a, pa, b)?) {
+        match (
+            point_in(k, b, &pb, a, Projection::AtTrim)?,
+            point_in(k, a, pa, b, Projection::AtTrim)?,
+        ) {
             (Containment::Inside(_), _) | (_, Containment::Inside(_)) => Verdict::Yes,
             (Containment::Outside, Containment::Outside) => Verdict::No,
             _ => Verdict::Undecided,
@@ -1349,11 +1397,11 @@ pub fn solid_gap(
     )?;
     let lower = lower.max(floor);
     if floor == 0.0 && lower > 0.0 {
-        let ab = point_in(k, a, &pa, b)?;
+        let ab = point_in(k, a, &pa, b, Projection::ToTrim)?;
         if let Containment::Inside(p) = ab {
             return Ok(solid_overlap(p));
         }
-        let ba = point_in(k, b, &pb, a)?;
+        let ba = point_in(k, b, &pb, a, Projection::ToTrim)?;
         if let Containment::Inside(p) = ba {
             return Ok(solid_overlap(p));
         }
@@ -3587,6 +3635,38 @@ fn analytic_separating_cylinder_certifies_disjoint(
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cone};
+
+    #[test]
+    fn a_gap_witness_lifts_the_trim_instead_of_the_stored_edge() {
+        let mut k = Kernel::default();
+        let mut body = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let prep = Prepared::new(&k, &body, Point3::ZERO).unwrap();
+        let bottom = prep.faces.iter().find(|f| {
+            matches!(f.surface.kind(), SurfaceKind::Plane(p) if p.position().z_axis().z.abs() == 1.0 && p.position().origin().z == 0.0)
+        }).unwrap();
+        prepare_planar_trims(&k, &mut body, bottom.face).unwrap();
+        let mut shift = Axis2Placement::IDENTITY;
+        // The 3D edge curve can be stored a small distance from its trim.
+        shift.translate(Vec3::new(1e-8, 0.0, 0.0));
+        for id in body.edge_list().to_vec() {
+            body.edge_mut(id)
+                .unwrap()
+                .curve
+                .as_mut()
+                .unwrap()
+                .transform(&k, &shift, None)
+                .unwrap();
+        }
+        let query = Point3::new(15.0, 5.0, 0.0);
+        let foot = surface_closest_point(&k, &bottom.surface, query).unwrap();
+        let witness = nearest_trim_point(&k, &body, bottom, foot.uvs[0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            witness.distance(Point3::new(10.0, 5.0, 0.0)) < 1e-10,
+            "{witness:?}"
+        );
+    }
 
     #[test]
     fn a_trim_curve_charges_for_extracting_its_bezier_spans() {
