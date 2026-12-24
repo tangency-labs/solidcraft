@@ -1846,6 +1846,429 @@ fn a_hole_that_comes_back_out_is_refused_with_its_wall_in_two_faces_too() {
     }
 }
 
+/// solidcraft#37123: a 70 x 70 x 9 plate with a hole of radius 3 about (-1.8, 3.3) running into a
+/// rectangular one, x 0 to 7 and y 0 to `to`, shelled with the top open. The hole's wall reaches
+/// y 6.3, past the slot's side y = 6. Inset by 4.1 some of the side x = 0 is left (the circle of
+/// radius 7.1 crosses x = -4.1 at y = 10.02, under the corner at 10.1) and the circle crosses
+/// y = 10.1 at x = -3.84 and 0.24, both past that corner: the piece of the hole's wall above the
+/// side is not made, and was left out without a word, so it is refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_is_refused() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let part = |to: f64| {
+        let plate = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, 9.0]).unwrap();
+        let hole = make_cylinder([-1.8, 3.3, -1.0], 3.0, 11.0).unwrap();
+        let slot = make_box([0.0, 0.0, -1.0], [7.0, to, 11.0]).unwrap();
+        cut(cut(plate, hole), slot)
+    };
+    let open = |b: &Body| {
+        face(b, &order(b), |x| {
+            (x.min.z - 9.0).abs() < 1e-6 && (x.max.z - 9.0).abs() < 1e-6
+        })
+    };
+
+    let b = part(6.0);
+    let before = volume(&b);
+    let made = shell(&b, &order(&b), &[open(&b)], -4.1);
+    let said = format!("{made:?}");
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
+
+    // With the slot's side at y = 6.5, moved to 10.6, the circle (up to 10.4) stays under it
+    // and the part is built: the cavity is 4.9 high on the 61.8 square less the 15.2 x 14.7
+    // rectangle and the part of the disc left of x = -4.1.
+    let b = part(6.5);
+    let holes = 15.2 * 14.7 + disc_segment(7.1, 2.3);
+    let want = volume(&b) - 4.9 * (61.8 * 61.8 - holes);
+    shells_to(&b, &[open(&b)], 4.1, want, "the side past the hole's wall");
+}
+
+/// solidcraft#37123, the side past the corner round: the slot x 0 to 7 ends in an arc of radius
+/// 25 about (3.5, 30.75) that bulges into it, from y = 6 at its corners, and a hole of radius 2
+/// about (-1.8, 4.8) runs into the side x = 0. Inset by 3, the hole's circle of radius 5 crosses
+/// x = -3 at y = 4.8 + sqrt(25 - 1.44) = 9.65, under the corner with the arc, now of radius 22,
+/// at 30.75 - sqrt(484 - 42.25) = 9.73. The circle's centre is sqrt(28.09 + 673.4025) = 26.49
+/// from the arc's, so it reaches 26.49 - 5 = 21.49 from it, 0.51 past the arc: a second piece
+/// of the hole's wall, which is not made.
+#[test]
+fn a_hole_that_comes_back_out_past_a_round_side_is_refused() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, 9.0]).unwrap();
+    let hole = make_cylinder([-1.8, 4.8, -1.0], 2.0, 11.0).unwrap();
+    let block = make_box([0.0, 0.0, -1.0], [7.0, 8.0, 11.0]).unwrap();
+    let round = make_cylinder([3.5, 30.75, -2.0], 25.0, 13.0).unwrap();
+    let b = cut(cut(plate, hole), cut(block, round));
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 9.0).abs() < 1e-6 && (x.max.z - 9.0).abs() < 1e-6
+    });
+
+    let before = volume(&b);
+    let made = shell(&b, &order(&b), &[top], -3.0);
+    let said = format!("{made:?}");
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
+}
+
+/// solidcraft#37123, the hole through two neighbouring sides: a 60 x 50 x 15 plate with a
+/// rectangular hole, x 20 to 40 and y 15 to 35, and a round one of radius 6 about (25, 30), which
+/// crosses the sides x = 20 and y = 35 and leaves the corner between them standing. Its wall is in
+/// two faces that do not meet, one past each side. Shelled t with the top open, the cavity is
+/// 15 - t high on the plate's section inset by t, (60 - 2t) x (50 - 2t), less the square of side
+/// 20 + 2t and the parts of the disc of radius 6 + t past its left and top: the centre stays
+/// 5 + t from both, and the two parts do not overlap, the corner being further than 6 + t from
+/// the centre. Before the shell the same two parts, 5 from the centre of radius 6, are off the
+/// plate's section. So the volume is 15 (2600 - 2 s(6, 5)) - (15 - t) ((60 - 2t)(50 - 2t) -
+/// (20 + 2t)^2 - 2 s(6 + t, 5 + t)), with s(r, h) the part of a disc past a line h from its
+/// centre: 3476.105, 6801.609, 13000.990 and 18598.432 for walls of 0.5, 1, 2 and 3.
+///
+/// With the round hole of radius 4.1 about (18.5, 31) instead, it crosses the side x = 20 and
+/// reaches y = 35.1, but left of x = 19.4, off the side y = 35: no edge leads to the piece of its
+/// wall past that side, and a wall of 4 is refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_hole_through_two_neighbouring_sides_is_shelled() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let part = |at: [f64; 2], r: f64| {
+        let plate = make_box([0.0; 3], [60.0, 50.0, 15.0]).unwrap();
+        let slot = make_box([20.0, 15.0, -1.0], [20.0, 20.0, 17.0]).unwrap();
+        let hole = make_cylinder([at[0], at[1], -1.0], r, 17.0).unwrap();
+        cut(cut(plate, slot), hole)
+    };
+    let open = |b: &Body| {
+        face(b, &order(b), |x| {
+            (x.min.z - 15.0).abs() < 1e-6 && (x.max.z - 15.0).abs() < 1e-6
+        })
+    };
+
+    for t in [0.5, 1.0, 2.0, 3.0] {
+        let b = part([25.0, 30.0], 6.0);
+        let section = (60.0 - 2.0 * t) * (50.0 - 2.0 * t)
+            - (20.0 + 2.0 * t) * (20.0 + 2.0 * t)
+            - 2.0 * disc_segment(6.0 + t, 5.0 + t);
+        let want = 15.0 * (2600.0 - 2.0 * disc_segment(6.0, 5.0)) - (15.0 - t) * section;
+        shells_to(&b, &[open(&b)], t, want, "a hole through two sides");
+    }
+
+    let b = part([18.5, 31.0], 4.1);
+    let before = volume(&b);
+    let made = shell(&b, &order(&b), &[open(&b)], -4.0);
+    let said = format!("{made:?}");
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
+}
+
+/// solidcraft#37123, the piece past the side is the plate's wall already: a plate x -35 to 35,
+/// y -35 to `edge`, 9 high, a rectangular hole x 0 to 5.8 and y 0 to 13.27, and a round one of
+/// radius 2.06 about (-0.66, 11.24) through its side x = 0. Shelled 3 with the top open, the
+/// circle of radius 5.06 reaches y = 16.30, past the side y = 13.27 moved to 16.27. With the
+/// plate to y = 18.17 its wall starts at 15.17, so nothing is missing. The cavity is 6 high on the
+/// 64 x 47.17 section, less the 11.8 x 18.17 of the rectangle left in it and the part of the disc
+/// left of x = -3 and under y = 15.17: its segment 2.34 from the centre less the corner above
+/// 3.93 from it, under(u) - under(2.34) - 3.93 (u - 2.34) with u = sqrt(r^2 - 3.93^2) and
+/// under(x) = (x sqrt(r^2 - x^2) + r^2 asin(x / r)) / 2. Outside, the part is 9 high on the plate
+/// less 5.8 x 13.27 and the disc but for its segment past x = 0: 15996.469.
+///
+/// With the plate to y = 19.29 its wall starts at 16.29, over the top of the arc only, so the
+/// piece is missing on both sides of that and the shell stays refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_piece_of_a_hole_inside_the_plates_wall_is_no_reason_to_refuse() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let part = |edge: f64| {
+        let plate = make_box([-35.0, -35.0, 0.0], [70.0, edge + 35.0, 9.0]).unwrap();
+        let slot = make_box([0.0, 0.0, -1.0], [5.8, 13.27, 11.0]).unwrap();
+        let hole = make_cylinder([-0.66, 11.24, -1.0], 2.06, 11.0).unwrap();
+        cut(cut(plate, slot), hole)
+    };
+    let open = |b: &Body| {
+        face(b, &order(b), |x| {
+            (x.min.z - 9.0).abs() < 1e-6 && (x.max.z - 9.0).abs() < 1e-6
+        })
+    };
+
+    let r: f64 = 5.06;
+    let under = |x: f64| 0.5 * (x * (r * r - x * x).sqrt() + r * r * det::asin(x / r));
+    let u = (r * r - 3.93 * 3.93).sqrt();
+    let corner = under(u) - under(2.34) - 3.93 * (u - 2.34);
+    let cavity = 64.0 * 47.17 - 11.8 * 18.17 - (disc_segment(r, 2.34) - corner);
+    let outside = 70.0 * 53.17 - 5.8 * 13.27 - (PI * 2.06 * 2.06 - disc_segment(2.06, 0.66));
+    let b = part(18.17);
+    shells_to(
+        &b,
+        &[open(&b)],
+        3.0,
+        9.0 * outside - 6.0 * cavity,
+        "a piece past the side inside the plate's wall",
+    );
+
+    let b = part(19.29);
+    let before = volume(&b);
+    let made = shell(&b, &order(&b), &[open(&b)], -3.0);
+    let said = format!("{made:?}");
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
+}
+
+/// solidcraft#37123, the piece past the side is inside a second hole's wall: a 70 x 70 x 9 plate,
+/// a rectangular hole x 0 to 8.281 and y 0 to 5.4, and round ones of radius 2.7 about
+/// (-1.52, 3.04), through its side x = 0, and 2.876 about (-3.61, 10.5). Shelled 4.59 with the
+/// top open, the first circle, of radius 7.29, passes the side y = 5.4 moved to 9.99 between
+/// x = -3.72 and 0.68, all within the second's 7.466. The volume is the plate's section less the
+/// rectangle and the two discs, 9 high, less 4.41 times the 60.82 square less the rectangle grown
+/// by 4.59 (17.461 x 14.58) and the two grown discs, each area the integral over x of the length
+/// covered at x, taken between the outlines' ends and crossings: 28769.114.
+#[test]
+fn a_piece_of_a_hole_inside_a_second_holes_wall_is_no_reason_to_refuse() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, 9.0]).unwrap();
+    let slot = make_box([0.0, 0.0, -1.0], [8.281, 5.4, 11.0]).unwrap();
+    let first = make_cylinder([-1.52, 3.04, -1.0], 2.7, 11.0).unwrap();
+    let second = make_cylinder([-3.61, 10.5, -1.0], 2.876, 11.0).unwrap();
+    let b = cut(cut(cut(plate, slot), first), second);
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 9.0).abs() < 1e-6 && (x.max.z - 9.0).abs() < 1e-6
+    });
+    shells_to(
+        &b,
+        &[top],
+        4.59,
+        28_769.114_355_05,
+        "a piece past the side inside a second hole's wall",
+    );
+}
+
+/// solidcraft#37123, the piece past the side is partly inside another side's wall and the rest is
+/// reached from there: a 60 x 50 plate, 20.954 high, rectangular holes x 19.764 to 29.093, y
+/// 17.254 to 21.41 and x 13.295 to 29.093, y 17.254 to 20.733, and a round one of radius 6.767
+/// about (25.672, 15.699). Shelled 3.565 with the top open, the circle of radius 10.332 passes the
+/// side x = 19.764 moved to 16.199 from y = 11.574 to 19.824. The second rectangle's side
+/// y = 17.254 holds it from 13.689 up, and the round hole meets that side in an edge.
+///
+/// The plate's section less the two rectangles and the disc, 20.954 high, less 17.389 times the
+/// cavity's: the 52.87 x 42.87 section less the rectangles grown by 3.565 and the grown disc, and
+/// with the corner of the first one past x = 30.222 and outside that disc given back (1.818; its
+/// own corner is inside the round hole, so no side ends there). Each area is the integral over x
+/// of the length covered at x, taken between the outlines' ends and crossings: 27053.009.
+#[test]
+fn a_piece_of_a_hole_reached_from_another_side_is_no_reason_to_refuse() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([0.0; 3], [60.0, 50.0, 20.954]).unwrap();
+    let first = make_box([19.764, 17.254, -1.0], [9.329, 4.156, 23.0]).unwrap();
+    let second = make_box([13.295, 17.254, -1.0], [15.798, 3.479, 23.0]).unwrap();
+    let hole = make_cylinder([25.672, 15.699, -1.0], 6.767, 23.0).unwrap();
+    let b = cut(cut(cut(plate, first), second), hole);
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 20.954).abs() < 1e-6 && (x.max.z - 20.954).abs() < 1e-6
+    });
+    shells_to(
+        &b,
+        &[top],
+        3.565,
+        27_053.008_886_28,
+        "a piece past the side reached from another side",
+    );
+}
+
+/// solidcraft#37123, the piece past the side is inside a blind hole's wall: a 70 x 70 plate, 14.1
+/// high, a rectangular hole x 0 to 11.241 and y 0 to 10.829, a round one of radius 2 about
+/// (-1.64, 9.06) through its side x = 0, and one of radius 2.8 about (-4.71, 19.62), 6.78 deep from
+/// the top. Shelled 4.3 with the top open, the circle of radius 6.3 passes the side y = 10.829 moved
+/// to 15.129 between x = -3.33 and 0.05, all within 6.55 of the blind hole's axis and so within its
+/// 7.1. The blind hole ends at 7.32, so its wall reaches down to 3.02, below the cavity's floor at
+/// 4.3.
+///
+/// The plate's section less the rectangle and the first disc but for its segment past x = 0 is
+/// 4900 - 121.728789 - (12.566371 - 0.560189) = 4766.265029, 14.1 high, less 6.78 of the blind
+/// hole's 24.630086. The cavity is 9.8 high on the 61.4 square, 3769.96, less what the rectangle
+/// grown by 4.3 (19.841 x 19.429 = 385.490789) and the two grown discs hold together: 561.532748,
+/// the integral over x of the length covered at x, taken between the outlines' ends and
+/// crossings. 67204.336909 - 166.991985 - 9.8 x 3208.427252 = 35594.758.
+///
+/// The same part upside down, with the bottom open, has the same volume. With the blind hole 5
+/// deep instead, its wall ends at 9.1 - 4.3 = 4.8: under that the piece is missing, from 4.3 up, so
+/// the shell stays refused.
+#[test]
+fn a_piece_of_a_hole_inside_a_blind_holes_wall_is_judged_from_the_cavitys_floor() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let part = |depth: f64, down: bool| {
+        let plate = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, 14.1]).unwrap();
+        let slot = make_box([0.0, 0.0, -1.0], [11.241, 10.829, 17.0]).unwrap();
+        let hole = make_cylinder([-1.64, 9.06, -1.0], 2.0, 17.0).unwrap();
+        let from = if down { -1.0 } else { 14.1 - depth };
+        let blind = make_cylinder([-4.71, 19.62, from], 2.8, depth + 1.0).unwrap();
+        cut(cut(cut(plate, slot), hole), blind)
+    };
+    let open = |b: &Body, z: f64| {
+        face(b, &order(b), |x| {
+            (x.min.z - z).abs() < 1e-6 && (x.max.z - z).abs() < 1e-6
+        })
+    };
+
+    let want = 35_594.757_859_95;
+    let b = part(6.78, false);
+    let top = open(&b, 14.1);
+    shells_to(&b, &[top], 4.3, want, "a deep enough blind hole");
+    let b = part(6.78, true);
+    let bottom = open(&b, 0.0);
+    shells_to(&b, &[bottom], 4.3, want, "the same upside down");
+
+    for (down, z) in [(false, 14.1), (true, 0.0)] {
+        let b = part(5.0, down);
+        let before = volume(&b);
+        let made = shell(&b, &order(&b), &[open(&b, z)], -4.3);
+        let said = format!("{made:?}");
+        assert!(said.contains("ComesApartAroundHole"), "{down}: {said}");
+        assert!(rel(volume(&b), before) < 1e-12, "changed");
+    }
+}
+
+/// solidcraft#37123, a hole right through a plate beside a blind pocket with a step: a 60 x 50 plate,
+/// 19.403 high, rectangular pockets x 18.354 to 22.655, y 16.972 to 24.794 and x 14.099 to 22.655,
+/// y 16.972 to 23.638, both with their floor at 8.898, and a round hole of radius 4.47 about
+/// (22.615, 21.553). Shelled 1.146 with the top open, the circle of radius 5.616 passes the first
+/// pocket's side x = 18.354 moved to 17.208 from y = 20.03 to 23.08, inside the second pocket. That
+/// stands from the moved floor at 7.752 up, as the side does; under it the circle is whole.
+///
+/// Under the floor the plate's section is 3000 less the disc of 4.47, above it 3000 less what the
+/// pockets and the disc hold together, 95.684672. The cavity starts at 1.146, on the 57.708 x 47.708
+/// section less the disc of 5.616 up to 7.752, and less what the pockets grown by 1.146 and that
+/// disc hold together, 145.468417, from there. Both areas are the integral over x of the length
+/// covered at x, taken between the outlines' ends and crossings. The volume is 56645.288610 -
+/// 47914.551761 = 8730.736849. The same part upside down, with the bottom open, has the same volume.
+#[test]
+fn a_piece_of_a_hole_beside_a_blind_pocket_is_judged_from_the_pockets_floor() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for down in [false, true] {
+        let pocket = |x: f64, to: f64| {
+            let from = if down { -1.0 } else { 8.898 };
+            make_box([x, 16.972, from], [22.655 - x, to - 16.972, 11.505]).unwrap()
+        };
+        let plate = make_box([0.0; 3], [60.0, 50.0, 19.403]).unwrap();
+        let hole = make_cylinder([22.615, 21.553, -1.0], 4.47, 22.0).unwrap();
+        let pocketed = cut(cut(plate, pocket(18.354, 24.794)), pocket(14.099, 23.638));
+        let b = cut(pocketed, hole);
+        let z = if down { 0.0 } else { 19.403 };
+        let open = face(&b, &order(&b), |x| {
+            (x.min.z - z).abs() < 1e-6 && (x.max.z - z).abs() < 1e-6
+        });
+        let what = format!("a hole beside a stepped blind pocket, upside down {down}");
+        shells_to(&b, &[open], 1.146, 8_730.736_848_78, &what);
+    }
+}
+
+/// solidcraft#37123, the piece past the side is inside another pocket: a plate x -35 to 35, y -35 to
+/// 13.94, 7.7 high, with rectangular holes x 0 to 9.044, y 0 to 10.08 and x -6.12 to 0.5, y 5.6 to
+/// 10.67, and a round one of radius 2.32 about (-1.08, 8.38). Shelled 2.5 with the top open, the
+/// circle of radius 4.82 passes the second's side x = 0.5 moved to 3 from y = 5.81 to 10.95. The
+/// first pocket holds that up to y = 10.08 and its side's wall holds the rest, up to 12.58.
+///
+/// The holes' section is 9.044 x 10.08 + 6.62 x 5.07 less the 0.5 x 4.48 they share, and the part of
+/// the disc past y = 10.67, 2.29 from its centre; past x = 0.5 it is inside the first (it leaves
+/// x = 0.5 at 10.079). The cavity is 5.2 high on the 65 x 43.94 section, which ends at y = 11.44,
+/// less the two grown by 2.5 up to there, 14.044 x 13.94 + 11.62 x 8.34 less the 5.5 x 8.34 they
+/// share; the grown disc is inside them. 7.7 (3425.8 - 122.501815) - 5.2 (2856.1 - 246.81416) =
+/// 11867.110.
+#[test]
+fn a_piece_of_a_hole_inside_another_pocket_is_no_reason_to_refuse() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([-35.0, -35.0, 0.0], [70.0, 48.94, 7.7]).unwrap();
+    let first = make_box([0.0, 0.0, -1.0], [9.044, 10.08, 10.0]).unwrap();
+    let second = make_box([-6.12, 5.6, -1.0], [6.62, 5.07, 10.0]).unwrap();
+    let hole = make_cylinder([-1.08, 8.38, -1.0], 2.32, 10.0).unwrap();
+    let b = cut(cut(cut(plate, first), second), hole);
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 7.7).abs() < 1e-6 && (x.max.z - 7.7).abs() < 1e-6
+    });
+    let holes = 9.044 * 10.08 + 6.62 * 5.07 - 0.5 * 4.48 + disc_segment(2.32, 2.29);
+    let grown = 14.044 * 13.94 + 11.62 * 8.34 - 5.5 * 8.34;
+    let want = 7.7 * (70.0 * 48.94 - holes) - 5.2 * (65.0 * 43.94 - grown);
+    assert!((want - 11_867.110).abs() < 1e-3, "{want}");
+    shells_to(&b, &[top], 2.5, want, "a piece inside another pocket");
+}
+
+/// solidcraft#37123, the piece past the side runs over the corner of another pocket's wall: a plate
+/// x -35 to 35, y -35 to 22.02, 15.8 high, with rectangular holes x 0 to 4.47, y 0 to 11.4 and
+/// x -7.6 to 0.302, y 2 to 12.34, and a round one of radius 3.7 about (-2.57, 8.85). Shelled 5.097
+/// with the top open, the circle of radius 8.797 passes the second's side x = 0.302 moved to 5.399
+/// from y = 5.12 to 12.58, out to x = 6.227. The wall of the first's side x = 4.47 holds that up to
+/// y = 11.4, where the side ends; above, it is in the square between the corner (4.47, 11.4) and
+/// the point (9.567, 16.497) where the two moved sides meet.
+///
+/// The holes' section is 4.47 x 11.4 + 7.902 x 10.34 less the 0.302 x 9.4 they share, and the part
+/// of the disc past y = 12.34, 3.49 from its centre; past x = 0.302 it is inside the first (up to
+/// 11.18). The cavity is 10.703 high on the 59.806 x 46.826 section, which ends at y = 16.923, less
+/// the two grown by 5.097 up to there, 14.664 x 21.594 + 18.096 x 20.02 less the 10.496 x 19.594 they
+/// share; the grown disc is inside them. 15.8 (3991.4 - 130.171940) - 10.703 (2800.475756 -
+/// 473.277712) = 36099.403.
+#[test]
+fn a_piece_of_a_hole_at_the_corner_of_another_pockets_wall_is_no_reason_to_refuse() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([-35.0, -35.0, 0.0], [70.0, 57.02, 15.8]).unwrap();
+    let first = make_box([0.0, 0.0, -1.0], [4.47, 11.4, 18.0]).unwrap();
+    let second = make_box([-7.6, 2.0, -1.0], [7.902, 10.34, 18.0]).unwrap();
+    let hole = make_cylinder([-2.57, 8.85, -1.0], 3.7, 18.0).unwrap();
+    let b = cut(cut(cut(plate, first), second), hole);
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 15.8).abs() < 1e-6 && (x.max.z - 15.8).abs() < 1e-6
+    });
+    let holes = 4.47 * 11.4 + 7.902 * 10.34 - 0.302 * 9.4 + disc_segment(3.7, 3.49);
+    let grown = 14.664 * 21.594 + 18.096 * 20.02 - 10.496 * 19.594;
+    let want = 15.8 * (70.0 * 57.02 - holes) - 10.703 * (59.806 * 46.826 - grown);
+    assert!((want - 36_099.403).abs() < 1e-3, "{want}");
+    shells_to(&b, &[top], 5.097, want, "a piece at a pocket's corner");
+}
+
 /// solidcraft#31827: the pointed cone grown by t, its rim kept sharp, ends at its apex on the
 /// sphere of radius t about it. From 100 high the body was built without that rounding and
 /// too small by its volume (6.95 on the 50 x 110 cone). Closed form: the sharp cone with its
