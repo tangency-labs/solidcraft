@@ -201,6 +201,101 @@ fn ordinary_round_features_far_from_the_origin_still_build() {
     }
 }
 
+/// #32254: half a disc of radius r = 15, its straight side `gap` from an axis, turned a full turn
+/// about it. The half disc's area is pi r^2 / 2 and its centroid lies gap + 4 r / (3 pi) from the
+/// axis, so by Pappus its volume is 4 pi r^3 / 3 + pi^2 r^2 gap, wherever it is made. At
+/// (100000, -200000, 50000) the 0.00002 row was refused by the check (SmFace tests 29, 31 and
+/// 36 on the wall round the axis); the others built. At (25000, 0, 0) the 0.00002 row is the
+/// other way round: its wall fails "Face crosses Seam" as the cylinder written, and passes as
+/// the cylinder the reader finds in its NURBS form.
+#[test]
+fn a_half_disc_revolved_close_to_a_far_axis_is_a_checked_solid() {
+    let r = 15.0;
+    for at in [[0.0; 3], [1000.0; 3], [25000.0, 0.0, 0.0], [100000.0, -200000.0, 50000.0]] {
+        for gap in [0.00002, 0.00003, 0.0001] {
+            let script = json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": {"origin": at, "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -0.0, -1.0]}, "name": "sk0"}},
+                {"command": "sketch.arc.center_point", "params": {"center": [gap, -r], "start": [gap, -2.0 * r], "end": [gap, 0.0]}},
+                {"command": "sketch.line", "params": {"points": [[gap, 0.0], [gap, -2.0 * r]]}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "solid.revolve", "params": {"sketch": "sk0", "axis": {"origin": at, "dir": [0.0, 0.0, 1.0]}, "angle": "360.0 deg", "operation": "new", "name": "A", "body_name": "A"}}
+            ]});
+            let s = replay(&script.to_string());
+            let state = s.model.state();
+            let body = &state.body("A").unwrap().body;
+            assert!(body.validity().is_empty(), "gap {gap} at {at:?}: {:?}", body.validity());
+            let pi = std::f64::consts::PI;
+            let want = 4.0 * pi * r * r * r / 3.0 + pi * pi * r * r * gap;
+            let got = solidcraft_kernel::measure(body).unwrap().volume;
+            assert!((got - want).abs() <= 1e-10 * want, "gap {gap} at {at:?}: volume {got}, want {want}");
+        }
+    }
+}
+
+/// #32254: a hole of radius r = 0.0001 through a 6 x 6 x 6.8 box at (4997, 29997, 0), far from
+/// the origin. Its volume is 6 x 6 x 6.8 - pi r^2 x 6.8 = 244.8 - pi x 1e-8 x 6.8. The check
+/// refused it ("Edge/Surface gap" of 0.000015) while the reader ran its seam tests on the body it
+/// returned instead of on a copy.
+#[test]
+fn a_very_thin_hole_far_from_the_origin_is_a_checked_solid() {
+    let script = json!({"commands": [
+        {"command": "solid.box", "params": {"corner": [4997.0, 29997.0, 0.0], "length": 6.0, "width": 6.0, "height": 6.8, "operation": "new", "body_name": "A"}},
+        {"command": "solid.cylinder", "params": {"base": [5000.0, 30000.0, -1.0], "radius": 0.0001, "height": 8.8, "operation": "cut", "targets": ["A"]}}
+    ]});
+    let s = replay(&script.to_string());
+    let state = s.model.state();
+    let body = &state.body("A").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let want = 244.8 - std::f64::consts::PI * 1e-8 * 6.8;
+    let got = solidcraft_kernel::measure(body).unwrap().volume;
+    // the hole takes 2.1e-7 away, about ninety times this bound
+    assert!((got - want).abs() <= 1e-11 * want, "volume {got}, want {want}");
+}
+
+/// `half-disc-revolve-far-refused-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// half disc above, r = 15 and 0.00002 from its axis at (100000, -200000, 50000), with the
+/// revolve refused, so the file holds the step and no body. It builds when opened, with the
+/// volume 4 pi r^3 / 3 + pi^2 r^2 gap.
+#[test]
+fn a_half_disc_revolve_refused_by_0_69_0_builds_when_opened() {
+    let (r, gap, pi) = (15.0, 0.00002, std::f64::consts::PI);
+    let want = 4.0 * pi * r * r * r / 3.0 + pi * pi * r * r * gap;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-disc-revolve-far-refused-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    opened.settle_recheck(true);
+    let got = volume(&opened, "A");
+    assert!((got - want).abs() <= 1e-9 * want, "volume {got}, want {want}");
+    let state = opened.model.state();
+    let body = &state.body("A").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// `thin-wall-revolve-far-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a
+/// rectangle from r = 0.0005 to R = 5.0005 and h = 6.8 high, turned a full turn about an axis at
+/// x = 100000. Its volume is pi (R^2 - r^2) h = pi (R - r) (R + r) h = pi 5 x 5.001 x 6.8.
+/// The wall round the axis passes the check as its NURBS form, not as the cylinder written, so
+/// reading it as that cylinder refused the design when it was rebuilt (#32254).
+#[test]
+fn a_thin_wall_far_from_the_origin_saved_by_0_69_0_rebuilds() {
+    let want = std::f64::consts::PI * 5.0 * 5.001 * 6.8;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thin-wall-revolve-far-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let checked = |s: &Session, what: &str| {
+        let got = volume(s, "A");
+        assert!((got - want).abs() <= 1e-9 * want, "{what}: volume {got}, want {want}");
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+    };
+    checked(&opened, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "the same wall: {said:?}");
+    checked(&opened, "rebuilt");
+}
+
 /// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
 /// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
 /// is thicker than the face curves"), though the post, narrower than two walls, stays solid on
@@ -7791,6 +7886,71 @@ fn feature_body_selection_split_tool_body_features() {
     assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
 }
 
+/// #35136: a tool whose corner C stands a hair above the part's top face z = 0, where the
+/// tool's end face cuts it. Toward +y the tool's top falls 1e-3 per unit from C; toward -y it
+/// is an arc of radius 9.9 that falls 2e-3 per unit there. With C 1e-7 up, the arc crosses the
+/// top face 5e-5 from C: more than the vertices' tolerance of 1e-5, less than the 1e-4 within
+/// which the boolean makes the two points one vertex, so the end face's line has no piece of
+/// its own between them. Kept as one, it made the cut refused. The heights go from just
+/// below the face to past the intersection tolerance of 2e-5. The volume is the closed
+/// form's within that tolerance over the cut's length times the part's width, on the two
+/// edges C's walls cross the top face in.
+#[test]
+fn a_cut_whose_tool_corner_is_a_hair_above_the_face_it_ends_in_builds() {
+    const LENGTH: f64 = 14.4;
+    const WIDTH: f64 = 0.301;
+    const HEIGHT: f64 = 3.0;
+    const CUT: f64 = 7.0;
+    const YC: f64 = 0.17003;
+    const STEEP: f64 = 2e-3;
+    const RADIUS: f64 = 9.9;
+    // the arc's centre from C, and its area under z = 0 from y = 0 to where it crosses it
+    let unit = 1.0_f64.det_hypot(STEEP);
+    let (cy, dz) = (YC + RADIUS * STEEP / unit, -RADIUS / unit);
+    let expected = |h: f64, fall: f64| {
+        let cz = h + dz;
+        let crossing = YC.min(cy - (RADIUS * RADIUS - cz * cz).sqrt());
+        let half_disc = |u: f64| (u * (RADIUS * RADIUS - u * u).sqrt() + RADIUS * RADIUS * (u / RADIUS).det_asin()) / 2.0;
+        let under_arc = -(cz * crossing + half_disc(crossing - cy) - half_disc(-cy));
+        let under_line = |y: f64| fall / 2.0 * (y - YC) * (y - YC) - h * (y - YC);
+        let line_crossing = YC.max(YC + h / fall);
+        let under_line = if line_crossing < WIDTH { under_line(WIDTH) - under_line(line_crossing) } else { 0.0 };
+        LENGTH * WIDTH * HEIGHT - CUT * (WIDTH * HEIGHT - under_arc - under_line)
+    };
+    assert!((expected(1e-7, 1e-3) - 6.683042).abs() < 1e-6, "{}", expected(1e-7, 1e-3));
+    let mut wrong = Vec::new();
+    let heights = [0.0, 1e-9, -1e-9, 1e-8, 5e-8, 1e-7, 2e-7, 3e-7, 5e-7, 1e-6, 3e-6, 1e-5, 1.5e-5, 1.9e-5, 3e-5, 1e-4];
+    // and the other wall's crossing 2.5e-5 past C
+    for (h, fall) in heights.map(|h| (h, 1e-3)).into_iter().chain([(5e-7, 2e-2)]) {
+        let mut s = crate::session();
+        // the section with C at 1e-7, moved to C at h
+        let at = |y: f64, z: f64| [y, z - 1e-7 + h];
+        let (corner, end) = (at(YC, 1e-7), at(-0.6238739848427551, -0.033476875030983066));
+        let mut built = Ok(());
+        for (command, params) in [
+            (
+                "solid.box",
+                json!({"corner": [0, 0, -HEIGHT], "length": LENGTH, "width": WIDTH, "height": HEIGHT, "operation": "new", "body_name": "A"}),
+            ),
+            ("sketch.create", json!({"plane": {"origin": [-13.6, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "T"})),
+            ("sketch.line", json!({"points": [end, [end[0], -3.5], [0.8, -3.5], at(0.8, 1e-7 - fall * (0.8 - YC)), corner]})),
+            ("sketch.arc.three_point", json!({"start": corner, "through": at(-0.2272580005204009, -0.008769980318987791), "end": end})),
+            ("solid.extrude", json!({"sketch": "T", "distance": 13.6 + CUT, "operation": "cut", "targets": ["A"]})),
+        ] {
+            built = built.and_then(|()| s.execute(command, &params).map(drop));
+        }
+        if let Err(e) = built {
+            wrong.push(format!("C at {h:e}, falling {fall}: {e}"));
+            continue;
+        }
+        let (got, want) = (volume(&s, "A"), expected(h, fall));
+        if (got - want).abs() > 2.0 * 2e-5 * WIDTH * CUT {
+            wrong.push(format!("C at {h:e}, falling {fall}: {got} mm³, the closed form gives {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// #29630: a cylinder along X whose lowest line passes within 0.0001 mm of a triangular prism's
 /// sloping bottom face. At Ø15.1 the slit it leaves there ends in a tip of radius
 /// 7.55 * 0.0002 / 4.7862 = 3.15e-4 mm, and the cut was refused ("Bad CurveCusp"); 0.01 mm either
@@ -7973,6 +8133,158 @@ fn a_spline_side_combines_whichever_way_its_contact_reads() {
     }
 }
 
+/// #37283: two balls of radius 6 at the origin, A turned about Z, Y and Z again, each with the
+/// quarter a tall box takes beyond its corner on the Z axis cut away, then joined. A box turned
+/// `q` degrees takes the longitudes `q..q + 90`, so the join lacks only the longitudes both
+/// cuts take, `w` degrees of them: a wedge of the ball whose volume is `w / 360` of it.
+/// - quarters at 60 and 160 degrees: 60..150 and 160..250 do not meet, so the whole ball,
+///   4/3 pi 6^3 = 288 pi = 904.778684.
+/// - quarters at 45 and 120 degrees: 45..135 and 120..210 share 15 degrees, so
+///   288 pi (1 - 15 / 360) = 276 pi = 867.079572.
+/// - quarters at 75 and 160 degrees: 75..165 and 160..250 share 5 degrees, so
+///   288 pi (1 - 5 / 360) = 284 pi = 892.212314. These two build with the latitude taken from the
+///   height alone away from the poles.
+/// - quarters at 60 and 160, and 45 and 135 degrees, with other turns: the whole ball. These two
+///   build at the second try, with every latitude from the distance to the axis.
+#[test]
+fn turned_balls_cut_through_their_poles_join() {
+    for (turns, quarters, want) in [
+        ([90, 90, 40], [60, 160], 288.0),
+        ([210, 90, 200], [45, 120], 276.0),
+        ([300, 90, 150], [75, 160], 284.0),
+        ([300, 30, 150], [75, 160], 284.0),
+        ([240, 90, 150], [60, 160], 288.0),
+        ([300, 50, 200], [45, 135], 288.0),
+    ] {
+        let want = want * std::f64::consts::PI;
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{turns:?} {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": 6, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [[0, 0, 1], [0, 1, 0], [0, 0, 1]].into_iter().zip(turns) {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for ((body, tool), angle) in [("A", "QA"), ("B", "QB")].into_iter().zip(quarters) {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{turns:?}");
+        for b in &state.bodies {
+            assert!(b.body.validity().is_empty(), "{turns:?}: {:?}", b.body.validity());
+        }
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{turns:?}: {got} expected {want}");
+    }
+}
+
+/// #37283: two balls of radius 120 at the origin, each turned from its own half circle and with a
+/// wedge of longitudes taken off by a prism along Z, then joined. A is turned about X and loses
+/// 270..360 degrees, B is turned about Z and loses 210..276.46618394499177, so the join lacks the
+/// longitudes both lose, 270..276.46618394499177: it is 4/3 pi 120^3 (1 - 6.46618394499177 / 360) =
+/// 7108219.1316. With the latitude taken from the height alone the join passed every check and had
+/// no positive volume; with every latitude from the distance to the axis it is right.
+#[test]
+fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
+    let (r, lost) = (120.0_f64, 6.466_183_944_991_77);
+    let mut s = crate::session();
+    let mut run = |command: &str, params: Value| {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let b_x = [-0.536_923_575_407_261_2, -0.843_630_887_397_968_1, 0.0];
+    for (name, x_dir, y_dir, axis, from, wide) in
+        [("A", [0.0, half, -half], [1.0, 0.0, 0.0], "X", 270.0, 90.0), ("B", b_x, [0.0, 0.0, 1.0], "Z", 210.0, 60.0 + lost)]
+    {
+        run("sketch.create", json!({"name": format!("P{name}"), "plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": y_dir}}));
+        run("sketch.arc.three_point", json!({"start": [0, -r], "end": [0, r], "through": [r, 0]}));
+        run("sketch.line", json!({"points": [[0, r], [0, -r]], "infer": false}));
+        run("sketch.finish", json!({}));
+        run("solid.revolve", json!({"sketch": format!("P{name}"), "axis": axis, "angle": "360 deg", "operation": "new", "body_name": name}));
+        let mut points = vec![[0.0, 0.0]];
+        points.extend((0..=2).map(|k| {
+            let a = (from + wide * f64::from(k) / 2.0_f64).to_radians();
+            [1200.0 * cad_geom::det::cos(a), 1200.0 * cad_geom::det::sin(a)]
+        }));
+        points.push([0.0, 0.0]);
+        run("sketch.create", json!({"name": format!("W{name}"), "plane": {"origin": [0, 0, -600], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run("sketch.line", json!({"points": points, "infer": false}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", json!({"sketch": format!("W{name}"), "distance": 1600, "operation": "cut", "targets": [name]}));
+    }
+    run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r) * (1.0 - lost / 360.0);
+    let got = volume(&s, "A");
+    assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
+}
+
+/// The joins of #38360: balls of one size and centre, turned against each other, each with a
+/// wedge cut out through the poles, the wedges with nothing in common, so together they are the
+/// whole ball, 4/3 pi r^3. The joined body passed every check and held almost nothing (1e-8 mm3).
+/// A join can't hold less than its largest piece, so it is the whole ball, or it is refused.
+#[test]
+fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
+    for (case, script, r) in [
+        ("two pieces", include_str!("../../../../examples/regressions/ball_pieces_join_1.json"), 120.0_f64),
+        ("two pieces turned otherwise", include_str!("../../../../examples/regressions/ball_pieces_join_2.json"), 120.0),
+        ("three pieces", include_str!("../../../../examples/regressions/ball_pieces_join_3.json"), 6.0),
+    ] {
+        let script: Value = serde_json::from_str(script).unwrap();
+        let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
+        let mut s = crate::session();
+        for c in pieces {
+            s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+        if let Err(e) = s.execute(join["command"].as_str().unwrap(), &join["params"]) {
+            println!("{case}: refused: {e}");
+            continue;
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}");
+        let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
+/// Joins that hold exactly their largest piece, or all of them, stay joins: a ball inside a
+/// block (the block, 40^3) and inside a larger ball (4/3 pi 10^3), and a half ball standing on a
+/// block's top (40^3 + 2/3 pi 10^3).
+#[test]
+fn a_ball_inside_or_on_another_piece_joins() {
+    let ball = |r: f64| 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+    let block = json!({"corner": [-20, -20, -20], "length": 40, "width": 40, "height": 40, "operation": "new", "body_name": "A"});
+    let sphere = |r: f64, z: f64, name: &str| json!({"center": [0, 0, z], "radius": r, "operation": "new", "body_name": name});
+    for (case, target, tool, half, want) in [
+        ("inside a block", ("solid.box", block.clone()), sphere(5.0, 0.0, "B"), false, 64000.0),
+        ("inside a ball", ("solid.sphere", sphere(10.0, 0.0, "A")), sphere(5.0, 0.0, "B"), false, ball(10.0)),
+        ("standing on a block", ("solid.box", block), sphere(10.0, 20.0, "B"), true, 64000.0 + ball(10.0) / 2.0),
+    ] {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        };
+        run(target.0, target.1);
+        run("solid.sphere", tool);
+        if half {
+            run("solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 15, "operation": "new", "body_name": "C"}));
+            run("solid.combine", json!({"target": "B", "tools": ["C"], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        assert_eq!(s.model.state().bodies.len(), 1, "{case}");
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
 /// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
 /// the volume of the one body left, and whether it is valid.
 fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {
@@ -8053,6 +8365,43 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(left > 0.0 && off > 0.0);
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
+}
+
+/// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
+/// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
+/// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it
+/// opens with the shape it was saved with, rebuilds to it, and the same Combine builds in a new
+/// design with nothing measured.
+#[test]
+fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The prism's base (a parallelogram, given by two sides) by the 9.187 mm the box reaches up it.
+    let expected = (4.177784_f64 * 1.69846 + 19.558786 * 7.951541) * 9.187;
+    let path = crates.join("src/tests/fixtures/combine-imported-part-0.69.0.sc");
+    let (_, saved) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the bodies 0.69.0 made");
+    let volumes: Vec<f64> = saved.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+    assert!(volumes.iter().any(|v| (v - expected).abs() < 1e-5 * expected), "the saved Combine: {volumes:?}");
+    let mut opened = crate::session();
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.rechecking(), "the saved bodies are compared with a rebuild: {reply}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!opened.rechecking() && !said.contains("differently"), "{said}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let mut new = crate::session();
+    let part = crates.join("../kernel-solidcore/tests/fixtures/edges-off-their-faces.step");
+    new.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    new.execute(
+        "solid.box",
+        &json!({"corner": [-13.952, -6.0, -8.0], "length": 24.129, "width": 33.257, "height": 17.187, "operation": "new", "body_name": "Tool"}),
+    )
+    .unwrap();
+    new.execute("solid.combine", &json!({"target": "Tool", "tools": ["Part"], "operation": "intersect"})).unwrap();
+    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+        let made = volume(s, "Tool");
+        assert!((made - expected).abs() < 1e-5 * expected, "{what}: {made} for {expected}");
+    }
 }
 
 /// #37500: the walls of the test above, with the check after each step and with the check at the
