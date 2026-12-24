@@ -34,24 +34,29 @@
 //! [`NodeEnds::Straight`], the default, it is noted, so a caller whose operation is refused can
 //! try the other.
 //!
-//! A trace can also turn sideways in its very last step (solidcraft#38458). Two pipes of one
-//! radius that start on one circle and then part touch where their crossing curve runs into that
-//! circle: every point of the circle there is on both surfaces, so the end's place along it is
-//! known only to rounding, and far from the origin the curve arrived 1.3e-3 mm beside the end
-//! found for it. No other crossing curve ends there and the crawl is one step long, so the above
-//! leaves it. Where such a curve fails the check, [`straight_end`] runs one span to the same end
-//! from a station further back, under the same measurement and the same check. A curve that
-//! passes the check is left as it is.
+//! A trace can also miss a node on the side of both faces by its last step (solidcraft#38458). Two
+//! pipes of one radius that start on one circle and then part touch where their crossing curve
+//! runs into that circle: every point of the circle there is on both surfaces, so where along it
+//! the curve ends is known only to rounding. Far from the origin the curve arrived 1.3e-3 mm
+//! beside the end found for it and turned sideways onto it in one step, a kink the check refuses;
+//! or it stopped 6e-5 mm before the circle, and the loop stayed open. No other crossing curve ends
+//! there (the circle is a touching curve), so the above leaves both. [`settled_end`] runs one span,
+//! from a station further back and arriving in the direction the trace had, to the end the trace
+//! turned onto, or to the side it stopped short of ([`side_ahead`]), under the same measurement and
+//! check. Any other end is left as it is.
 //!
 //! Upstream: none.
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::assert_array::ObjectKey;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::{Kernel, NodeEnds};
+use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+use crate::nurbs::knots::Side;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
@@ -59,8 +64,12 @@ use crate::surface::surface::Surface;
 /// end as the marcher's crawl into a node (as the trace refit's floor, `TRACE_SPAN_SHARE`).
 const CRAWL_SHARE: f64 = 1e-3;
 
-/// How many stations before the last long span's end [`straight_end`] tries to start from.
+/// How many stations before the last long span's end [`settled_end`] tries to start from.
 const STATIONS_BACK: usize = 6;
+
+/// The sine of the angle between two surfaces' normals under which [`side_ahead`] reads a trace's
+/// end as beside a point where they touch.
+const TOUCHING: f64 = 1e-3;
 
 /// The points along the new span at which [`end_at_nodes`] measures it.
 const SAMPLES: usize = 16;
@@ -110,6 +119,15 @@ impl Pieces {
             self.points.first().copied()
         } else {
             self.points.last().copied()
+        }
+    }
+
+    /// The curve's end parameter, its first where `start`.
+    fn end_knot(&self, start: bool) -> Option<f64> {
+        if start {
+            self.knots.first().copied()
+        } else {
+            self.knots.last().copied()
         }
     }
 }
@@ -190,7 +208,9 @@ fn point_and_tangent(k: &Kernel, c: &Curve, t: f64, start: bool) -> Result<(Poin
 /// `p` with its run at the end `start` names (from knot index `m` on, for the end, or up to it,
 /// for the start) replaced by one span from the station at that knot, with tangent `d0` (per unit
 /// parameter), to the curve's end point `end`; `flat` names a component of the end's derivative
-/// that is zero (a UV curve ending on its surface's singular parameter line).
+/// that is zero (a UV curve ending on its surface's singular parameter line). The span ends at
+/// parameter `t_end` with the derivative `arriving`, a parabola's where that is `None`.
+#[allow(clippy::too_many_arguments)] // the span's two ends
 fn with_end_span(
     p: &Pieces,
     m: usize,
@@ -198,6 +218,8 @@ fn with_end_span(
     d0: Vec3,
     end: Point3,
     flat: Option<usize>,
+    t_end: f64,
+    arriving: Option<Vec3>,
 ) -> Option<Pieces> {
     // the end's derivative with the component `flat` names zeroed: a UV curve leaving a
     // surface's singular parameter line runs off it along the other parameter alone (a pole's
@@ -210,26 +232,23 @@ fn with_end_span(
         }
         d
     };
-    let n = p.knots.len();
     if start {
         // the run is spans 0 .. m: kept from knot m on
-        let t_end = *p.knots.first()?;
         let t0 = *p.knots.get(m)?;
         let h = t0 - t_end;
         let p0 = *p.points.get(3 * m)?;
         // the span runs from `end` (at t_end) to `p0` (at t0), arriving with d0
-        let d_end = flatten((p0 - end) * (2.0 / h) - d0);
+        let d_end = flatten(arriving.unwrap_or_else(|| (p0 - end) * (2.0 / h) - d0));
         let mut knots = vec![t_end];
         knots.extend_from_slice(p.knots.get(m..)?);
         let mut points = vec![end, end + d_end * (h / 3.0), p0 - d0 * (h / 3.0)];
         points.extend_from_slice(p.points.get(3 * m..)?);
         Some(Pieces { knots, points })
     } else {
-        let t_end = *p.knots.get(n - 1)?;
         let t0 = *p.knots.get(m)?;
         let h = t_end - t0;
         let p0 = *p.points.get(3 * m)?;
-        let d_end = flatten((end - p0) * (2.0 / h) - d0);
+        let d_end = flatten(arriving.unwrap_or_else(|| (end - p0) * (2.0 / h) - d0));
         let mut knots = p.knots.get(..=m)?.to_vec();
         knots.push(t_end);
         let mut points = p.points.get(..=3 * m)?.to_vec();
@@ -419,7 +438,12 @@ fn new_end(
     let Some(m) = crawl_start(&p3.knots, start, 2) else {
         return Ok(None);
     };
-    let Some(end3) = p3.end(start) else {
+    let (Some(end3), Some(e1), Some(e2), Some(t)) = (
+        p3.end(start),
+        q1.end(start),
+        q2.end(start),
+        p3.end_knot(start),
+    ) else {
         return Ok(None);
     };
     // a node: another crossing curve's end meets this one
@@ -429,32 +453,131 @@ fn new_end(
     {
         return Ok(None);
     }
+    let to = Target {
+        t,
+        ends: [end3, e1, e2],
+        arriving: None,
+    };
     let pieces = [&p3, &q1, &q2];
+    let curves = (c3, u1, u2);
     span_from(
-        k,
-        srf1,
-        srf2,
-        tol_3d,
-        (c3, u1, u2),
-        pieces,
-        ends,
-        ii,
-        start,
-        m,
+        k, srf1, srf2, tol_3d, curves, pieces, ends, ii, start, m, &to,
     )
 }
 
-/// The end of crossing curve `ii` that `start` names where the trace turned sideways in its last
-/// steps, so that the check refuses one of the three curves as traced: its curves with one span to
-/// the same end from the nearest station, of the last long span's end and the [`STATIONS_BACK`]
-/// before it, whose span holds ([`span_from`]). `None` where the end has no short step, where the
-/// curves pass the check as they are, or where no station's span holds.
-#[allow(clippy::too_many_arguments)] // the intersector's curve arrays
-fn straight_end(
+/// Where a new end span runs to: its end parameter, the end points of the 3D and the two UV curves
+/// there, and the derivatives they arrive with (`None`: a parabola's).
+struct Target {
+    t: f64,
+    ends: [Point3; 3],
+    arriving: Option<[Vec3; 3]>,
+}
+
+/// Whether the UV point `p` lies inside `dom`, off every side by more than its rounding.
+fn off_the_sides(p: Point3, dom: &Extent2d) -> bool {
+    let off = 2.0 * EFF_ZERO * (1.0 + dom.max_dimension());
+    let (lo, hi) = (dom.min(), dom.max());
+    p.x > lo.x + off && p.x < hi.x - off && p.y > lo.y + off && p.y < hi.y - off
+}
+
+/// The point at which the line from `p` along `d` first meets a side of `dom`, and the step to it
+/// in units of `d`.
+fn first_side(p: Point3, d: Vec3, dom: &Extent2d) -> Option<(Point3, f64)> {
+    let (lo, hi) = (dom.min(), dom.max());
+    let mut first: Option<(Point3, f64)> = None;
+    for (axis, at, rate, low, high) in [(0, p.x, d.x, lo.x, hi.x), (1, p.y, d.y, lo.y, hi.y)] {
+        let side = if rate > 0.0 { high } else { low };
+        let step = (side - at) / rate;
+        if !(step.is_finite() && step > 0.0) || first.is_some_and(|(_, s)| s <= step) {
+            continue;
+        }
+        let q = p + d * step;
+        let q = if axis == 0 {
+            Point3::new(side, q.y, 0.0)
+        } else {
+            Point3::new(q.x, side, 0.0)
+        };
+        first = Some((q, step));
+    }
+    first
+}
+
+/// Where a trace that stopped just short of a side of both domains, beside a point where the
+/// surfaces touch there, meets it: `ends`, its 3D and UV end points, at the parameter `t`, went on
+/// along `along`, the derivatives it arrived with. The end lies inside both domains; each UV line
+/// meets its domain's side within `reach` of parameter; the two surfaces' points there are within
+/// `tol_3d` of each other; and the surfaces' normals at the end are parallel within
+/// [`TOUCHING`]. `None` anywhere else: an end inside the domains is then where the trace had
+/// another reason to stop.
+#[allow(clippy::too_many_arguments)] // the two surfaces' data
+fn side_ahead(
     k: &Kernel,
     srf1: &Surface,
     srf2: &Surface,
     tol_3d: f64,
+    uv_domains: &[Extent2d; 2],
+    ends: [Point3; 3],
+    along: [Vec3; 3],
+    t: f64,
+    start: bool,
+    reach: f64,
+) -> Result<Option<Target>> {
+    let ([_, e1, e2], [_, d1, d2]) = (ends, along);
+    let [dom1, dom2] = uv_domains;
+    if !(off_the_sides(e1, dom1) && off_the_sides(e2, dom2)) {
+        return Ok(None);
+    }
+    // out of the curve
+    let out = if start { -1.0 } else { 1.0 };
+    let (Some((s1, step1)), Some((s2, step2))) = (
+        first_side(e1, d1 * out, dom1),
+        first_side(e2, d2 * out, dom2),
+    ) else {
+        return Ok(None);
+    };
+    if step1 > reach || step2 > reach {
+        return Ok(None);
+    }
+    let uv = |p: Point3| Point2::new(p.x, p.y);
+    let normal =
+        |srf: &Surface, p: Point3| soft(srf.evaluate_normal(k, uv(p), Side::Left, Side::Left));
+    let (Some(n1), Some(n2)) = (normal(srf1, e1)?, normal(srf2, e2)?) else {
+        return Ok(None);
+    };
+    let sine = n1.cross(n2).length() / (n1.length() * n2.length());
+    // (a sine that is not a number does not say that they touch)
+    if !(sine <= TOUCHING) {
+        return Ok(None);
+    }
+    let (Some(p1), Some(p2)) = (
+        soft(srf1.evaluate_point(k, uv(s1)))?,
+        soft(srf2.evaluate_point(k, uv(s2)))?,
+    ) else {
+        return Ok(None);
+    };
+    if !(p1.distance(p2) <= tol_3d) {
+        return Ok(None);
+    }
+    Ok(Some(Target {
+        t: t + out * step1.max(step2),
+        ends: [p1, s1, s2],
+        arriving: Some(along),
+    }))
+}
+
+/// The end of crossing curve `ii` that `start` names where the trace missed a node on the side of
+/// both faces by its last step: it turned sideways in its last short steps, so that the check
+/// refuses one of the three curves as traced, or it stopped short of the side ([`side_ahead`]).
+/// The curves then run one span to the end, arriving as the trace did before those steps, from the
+/// nearest of the [`STATIONS_BACK`] stations before the last long span's end whose span holds
+/// ([`span_from`]). `None` where the end is neither, and where no station's span holds.
+#[allow(clippy::too_many_arguments)] // the intersector's curve arrays
+fn settled_end(
+    k: &Kernel,
+    srf1: &Surface,
+    srf2: &Surface,
+    tol_3d: f64,
+    uv_domains: &[Extent2d; 2],
     (c3, u1, u2): (&Curve, &Curve, &Curve),
     ends: &[End],
     ii: usize,
@@ -466,27 +589,74 @@ fn straight_end(
     if p3.knots != q1.knots || p3.knots != q2.knots {
         return Ok(None);
     }
-    let Some(m) = crawl_start(&p3.knots, start, 1) else {
+    let (Some(m), Some(t)) = (crawl_start(&p3.knots, start, 0), p3.end_knot(start)) else {
         return Ok(None);
     };
-    if passes(k, c3, None)? && passes(k, u1, Some(srf1))? && passes(k, u2, Some(srf2))? {
+    let (Some(&t0), Some(&first), Some(&last)) =
+        (p3.knots.get(m), p3.knots.first(), p3.knots.last())
+    else {
+        return Ok(None);
+    };
+    let (Some(e3), Some(e1), Some(e2)) = (p3.end(start), q1.end(start), q2.end(start)) else {
+        return Ok(None);
+    };
+    let short_steps = t0 != t;
+    if !short_steps && !(off_the_sides(e1, &uv_domains[0]) && off_the_sides(e2, &uv_domains[1])) {
         return Ok(None);
     }
-    let last = p3.knots.len() - 1;
-    for back in 0..=STATIONS_BACK {
+    // the direction the last long span arrives in
+    let arrives = |c: &Curve| point_and_tangent(k, c, t0, start).map(|(_, d)| d);
+    let along = [arrives(c3)?, arrives(u1)?, arrives(u2)?];
+    let reach = CRAWL_SHARE * (last - first);
+    let ahead = side_ahead(
+        k,
+        srf1,
+        srf2,
+        tol_3d,
+        uv_domains,
+        [e3, e1, e2],
+        along,
+        t,
+        start,
+        reach,
+    )?;
+    let to = match ahead {
+        Some(to) => to,
+        None if !short_steps => return Ok(None),
+        None => {
+            if passes(k, c3, None)? && passes(k, u1, Some(srf1))? && passes(k, u2, Some(srf2))? {
+                return Ok(None);
+            }
+            Target {
+                t,
+                ends: [e3, e1, e2],
+                arriving: Some(along),
+            }
+        }
+    };
+    let top = p3.knots.len() - 1;
+    for back in 1..=STATIONS_BACK {
         // (a long span is kept beside the new one)
         let station = if start {
-            Some(m + back).filter(|&m| m < last)
+            Some(m + back).filter(|&m| m < top)
         } else {
             m.checked_sub(back).filter(|&m| m > 0)
         };
         let Some(station) = station else {
             break;
         };
-        let pieces = [&p3, &q1, &q2];
-        let curves = (c3, u1, u2);
         let made = span_from(
-            k, srf1, srf2, tol_3d, curves, pieces, ends, ii, start, station,
+            k,
+            srf1,
+            srf2,
+            tol_3d,
+            (c3, u1, u2),
+            [&p3, &q1, &q2],
+            ends,
+            ii,
+            start,
+            station,
+            &to,
         );
         if let Some(made) = soft(made)?.flatten() {
             return Ok(Some(made));
@@ -496,7 +666,7 @@ fn straight_end(
 }
 
 /// The three curves of crossing curve `ii` (`pieces`: as [`Pieces`], on the same knots) with the
-/// run at the end `start` names, from the station at knot `m` on, made one span, and the deviation
+/// run at the end `start` names, from the station at knot `m` on, made one span to `to`, and the deviation
 /// measured on it; `None` where the span leaves a surface by more than `tol_3d`, where the check
 /// refuses a curve, or where it turns a pair of ends the caller keeps ([`NodeEnds::Paired`]).
 #[allow(clippy::too_many_arguments)] // the intersector's curve arrays
@@ -511,10 +681,10 @@ fn span_from(
     ii: usize,
     start: bool,
     m: usize,
+    to: &Target,
 ) -> Result<Option<(Curve, Curve, Curve, f64)>> {
-    let (Some(end3), Some(e1), Some(e2)) = (p3.end(start), q1.end(start), q2.end(start)) else {
-        return Ok(None);
-    };
+    let [end3, e1, e2] = to.ends;
+    let [a3, a1, a2] = to.arriving.map_or([None; 3], |a| a.map(Some));
     let Some(&t0) = p3.knots.get(m) else {
         return Ok(None);
     };
@@ -525,9 +695,9 @@ fn span_from(
     let (e1, flat1) = branch_end(k, srf1, e1, station1, same)?;
     let (e2, flat2) = branch_end(k, srf2, e2, station2, same)?;
     let (Some(n3), Some(n1), Some(n2)) = (
-        with_end_span(p3, m, start, d3, end3, None),
-        with_end_span(q1, m, start, d1, e1, flat1),
-        with_end_span(q2, m, start, d2, e2, flat2),
+        with_end_span(p3, m, start, d3, end3, None, to.t, a3),
+        with_end_span(q1, m, start, d1, e1, flat1, to.t, a1),
+        with_end_span(q2, m, start, d2, e2, flat2, to.t, a2),
     ) else {
         return Ok(None);
     };
@@ -585,6 +755,7 @@ pub(crate) fn end_at_nodes(
     srf1: &Surface,
     srf2: &Surface,
     tol_3d: f64,
+    uv_domains: [Extent2d; 2],
     curves_3d: &mut [Curve],
     uv1_curves: &mut [Curve],
     uv2_curves: &mut [Curve],
@@ -629,10 +800,9 @@ pub(crate) fn end_at_nodes(
             let mut made =
                 soft(new_end(k, srf1, srf2, tol_3d, curves, &ends, ii, start))?.flatten();
             if made.is_none() {
-                made = soft(straight_end(
-                    k, srf1, srf2, tol_3d, curves, &ends, ii, start,
-                ))?
-                .flatten();
+                let made_end =
+                    settled_end(k, srf1, srf2, tol_3d, &uv_domains, curves, &ends, ii, start);
+                made = soft(made_end)?.flatten();
             }
             let Some((c3n, u1n, u2n, worst)) = made else {
                 continue;
