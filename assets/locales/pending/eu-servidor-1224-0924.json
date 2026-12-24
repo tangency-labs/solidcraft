@@ -11,7 +11,7 @@
     "ui.agent_chat_delete_notes": "Ezabatu gordetako oharrak ({count})",
     "ui.agent_chat_notes_deleted": "Gordetako oharrak ezabatu dira. Gorde diseinua haien fitxategitik kentzeko.",
     "ui.agent_chat_save_notes": "Gorde oharrak",
-    "ui.agent_chat_save_notes_tip": "Gorde ohar bat diseinuan Laguntzaileak aldatzen duen bakoitzean: ordua, zure eskaera eta aldatu dituen eeragiketak eta parametroak. Oharrak diseinu-fitxategian gordetzen dira eta partekatzean harekin joaten dira.",
+    "ui.agent_chat_save_notes_tip": "Gorde ohar bat diseinuan Laguntzaileak aldatzen duen bakoitzean: ordua, zure eskaera eta aldatu dituen eragiketak eta parametroak. Oharrak diseinu-fitxategian gordetzen dira eta partekatzean harekin joaten dira.",
     "ui.draft_tangent_tip": "Bete azpisartuneak plano neutroraino pareta tangenteekin. Tira planoarekiko perpendikularki, zilindro batean zehar, eraztun baten ardatzean zehar edo esfera baten edozein norabidetan. Erabili 0° silueta lortzeko edo 90° baino beheragoko konizitatea.",
     "ui.drawing_auto_mark.hide_line": "Ezkutatu zentro-lerroa",
     "ui.drawing_auto_mark.hide_mark": "Ezkutatu zentro-marka",
