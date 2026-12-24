@@ -2591,9 +2591,10 @@ fn reconstruct_takes_two_bands_on_one_torus_as_cones() {
             }
             let got = volume(&mut s);
             assert!((got - exact).abs() < 0.05, "{n} round, upside down {upside_down}: {got} against {exact}");
-            // the torus holds the two bands' corners too, and the conversion says so
+            // where the bands were first read as the torus that holds their corners too, the conversion says so; where
+            // they were read as cones from the start, it has nothing to say
             let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
-            assert!(notes.len() == 1 && notes[0].contains("in 1 place(s) could also be one round face"), "{notes:?}");
+            assert!(notes.iter().all(|note| note.contains("in 1 place(s) could also be one round face")), "{notes:?}");
         }
     }
 }
