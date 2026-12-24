@@ -1365,12 +1365,15 @@ enum Contact {
 }
 
 /// Where the rounds of `edges` touch `body` in `rounded`, its fillet: read from the fillet's history
-/// (which faces are rounds, and which the body's own) and solidcore's exact test of a smooth edge
-/// ([`edges_within`]). A round that runs over the far edge of its face onto a face smooth with it
-/// touches that one, and one that meets the round of an edge it shares no vertex with touches it (two
-/// rounds as wide as half the face between them); the rounds of edges that run on into each other
-/// always join smoothly, which says nothing. An edge the test leaves undecided counts as smooth.
-/// `None` where it cannot be read.
+/// (a face that comes from no face of the body is a round) and solidcore's exact test of a smooth
+/// edge ([`edges_within`]). A round that runs over the far edge of its face onto a face smooth with
+/// it touches that one, and one that meets the round of an edge it shares no vertex with touches it
+/// (two rounds as wide as half the face between them); the rounds of edges that run on into each
+/// other always join smoothly, which says nothing.
+///
+/// The history does not say which edge a round that took both faces beside it is of (it names
+/// another edge, or none): with one edge picked every round is that edge's, with more such a round
+/// is on no known side. What is left undecided counts as touching. `None` where it cannot be read.
 fn contact(body: &Body, edges: &[Vec3], rounded: &Body) -> Result<Option<Contact>> {
     match read_contact(body, edges, rounded) {
         Err(e) if cancelled() || matches!(e, KernelError::Stopped(_)) => Err(e),
@@ -1383,50 +1386,61 @@ fn read_contact(body: &Body, edges: &[Vec3], rounded: &Body) -> Result<Option<Co
     use crate::history::FaceOrigin;
     let (was, now) = (Faces::of(body)?, Faces::of(rounded)?);
     let Some(history) = rounded.history().filter(|h| h.faces.len() == now.rec.faces.len()) else { return Ok(None) };
-    let origins = |f: u32| history.faces.get(f as usize).map(|f| f.origins.as_slice()).unwrap_or_default();
-    // The edges a face of the result is the round of; none for a face of the body.
-    let rounds = |f: u32| -> BTreeSet<usize> {
-        let edge = |o: &FaceOrigin| if let FaceOrigin::Edge { operand: 0, edge } = o { Some(*edge) } else { None };
-        origins(f).iter().filter_map(edge).collect()
-    };
+    let picked: BTreeSet<usize> = crate::blend_smlib::picked_edges(body, edges)?.0.into_iter().collect();
+    // Per face of the result, the edges it is the round of; `None` for a face of the body.
+    let rounds: Vec<Option<BTreeSet<usize>>> = history
+        .faces
+        .iter()
+        .map(|f| {
+            if f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. })) {
+                return None;
+            }
+            if picked.len() == 1 {
+                return Some(picked.clone());
+            }
+            let edge = |o: &FaceOrigin| if let FaceOrigin::Edge { operand: 0, edge } = o { Some(*edge) } else { None };
+            Some(f.origins.iter().filter_map(edge).collect())
+        })
+        .collect();
+    if rounds.iter().all(Option::is_none) {
+        return Ok(None);
+    }
     let ends = |e: usize| was.rec.edges.get(e).map(|x| x.vertices);
     let apart = |e: usize, f: usize| matches!((ends(e), ends(f)), (Some(a), Some(b)) if e != f && !a.iter().any(|v| b.contains(v)));
-    let of: Vec<BTreeSet<usize>> = (0..now.rec.faces.len()).map(|f| u32::try_from(f).map(rounds).unwrap_or_default()).collect();
     // Each edge of the result beside a round, with the round's edges and what it would touch there.
-    let mut beside: Vec<(usize, &BTreeSet<usize>, FaceOrigin)> = Vec::new();
+    let mut beside: Vec<(usize, &BTreeSet<usize>, Option<FaceOrigin>)> = Vec::new();
     for e in 0..now.rec.edges.len() {
-        let faces: Vec<u32> = now.faces_of(e).into_iter().collect();
+        let faces: Vec<usize> = now.faces_of(e).into_iter().filter_map(|f| usize::try_from(f).ok()).collect();
         let [a, b] = faces.as_slice() else { continue };
         for (round, other) in [(*a, *b), (*b, *a)] {
-            let (Some(own), Some(others)) = (of.get(round as usize), of.get(other as usize)) else { continue };
-            let touches = !own.is_empty() && own.iter().all(|&e| others.iter().all(|&f| apart(e, f)));
-            // a face of several origins is one face
-            if let Some(face) = origins(other).iter().min().filter(|_| touches) {
-                beside.push((e, own, *face));
+            let Some(Some(own)) = rounds.get(round) else { continue };
+            let touches = match rounds.get(other) {
+                Some(Some(others)) => own.iter().all(|&e| others.iter().all(|&f| apart(e, f))),
+                _ => true,
+            };
+            if touches {
+                // a face of several origins is one face
+                beside.push((e, own, history.faces.get(other).and_then(|f| f.origins.iter().min().copied())));
             }
         }
     }
     let asked: Vec<usize> = beside.iter().map(|(e, ..)| *e).collect::<BTreeSet<_>>().into_iter().collect();
     let smooth: BTreeSet<usize> =
         asked.iter().zip(edges_within(rounded, &asked, TANGENT)?).filter(|(_, s)| *s != Some(false)).map(|(e, _)| *e).collect();
-    let mut touched: std::collections::BTreeMap<usize, BTreeSet<FaceOrigin>> = std::collections::BTreeMap::new();
+    if smooth.is_empty() {
+        return Ok(Some(Contact::Off));
+    }
+    let mut touched: std::collections::BTreeMap<usize, BTreeSet<Option<FaceOrigin>>> = std::collections::BTreeMap::new();
     for (_, own, face) in beside.iter().filter(|(e, ..)| smooth.contains(e)) {
         for &edge in *own {
             touched.entry(edge).or_default().insert(*face);
         }
     }
-    let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
     // an edge a larger round took whole has no round to look at
-    let mut left = picked.iter().filter(|&&e| of.iter().any(|own| own.contains(&e))).peekable();
-    Ok(if left.peek().is_none() {
-        None
-    } else if touched.is_empty() {
-        Some(Contact::Off)
-    } else if left.all(|e| touched.get(e).is_some_and(|faces| faces.len() > 1)) {
-        Some(Contact::BothSides)
-    } else {
-        Some(Contact::Partly)
-    })
+    let left: Vec<usize> = picked.iter().copied().filter(|e| rounds.iter().flatten().any(|own| own.contains(e))).collect();
+    let known = !left.is_empty() && rounds.iter().flatten().all(|own| !own.is_empty());
+    let both = known && left.iter().all(|e| touched.get(e).is_some_and(|faces| faces.len() > 1));
+    Ok(Some(if both { Contact::BothSides } else { Contact::Partly }))
 }
 
 /// [`fillet_max`] for an equal-distance chamfer of these edges: the largest distance below

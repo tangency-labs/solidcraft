@@ -674,13 +674,14 @@ fn a_reduced_round_stays_on_the_faces_beside_its_edge_where_the_widest_leaves_a_
     // a wider block at its end, the fronts in one plane
     let wide = box_solid(Vec3::new(32.0, 0.0, 0.0), Vec3::new(37.0, 8.0, 3.5)).unwrap();
     let stepped = boolean(&strip(32.0, 4.0, 3.5), &wide, BoolOp::Union).unwrap().unwrap();
-    let opposite = [edge, Vec3::new(8.0, 7.0, 0.0)];
+    // both edges of the top, 7 wide: a round has half of it
+    let top = [edge, Vec3::new(8.0, 7.0, 5.0)];
     for (name, body, edges, asked, largest, length) in [
         ("plain", &plain, &[edge][..], 40.0, 4.99, 32.0),
         ("standing", &strip(32.0, 5.0, 7.0), &[Vec3::new(8.0, 0.0, 7.0)][..], 40.0, 4.99, 32.0),
         ("bored", &bored, &[edge][..], 40.0, 4.99, 32.0),
         ("stepped", &stepped, &[Vec3::new(8.0, 0.0, 3.5)][..], 30.0, 3.49, 37.0),
-        ("opposite edges", &plain, &opposite[..], 40.0, 4.99, 64.0),
+        ("both top edges", &plain, &top[..], 40.0, 3.49, 64.0),
     ] {
         let named = fillet(body, edges, asked).err().and_then(|e| named_fit(&e.to_string()));
         for hint in [None, named] {
