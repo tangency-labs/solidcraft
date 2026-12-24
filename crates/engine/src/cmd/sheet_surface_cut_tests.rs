@@ -3257,7 +3257,12 @@ fn two_sides_moved_together_keep_the_names_they_get_moved_apart() {
         }
         run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
         let state = s.model.state();
-        let mut names = solidcraft_doc::naming::face_names(state.bodies.iter().find(|b| b.name == "Plate").unwrap()).to_vec();
+        // The flange's own faces are named by its number, which counts the moves before it.
+        let flange = format!("F{}:", 3 + moves.len());
+        let mut names: Vec<String> = solidcraft_doc::naming::face_names(state.bodies.iter().find(|b| b.name == "Plate").unwrap())
+            .iter()
+            .map(|n| n.replace(&flange, "flange:"))
+            .collect();
         names.sort();
         names
     };
