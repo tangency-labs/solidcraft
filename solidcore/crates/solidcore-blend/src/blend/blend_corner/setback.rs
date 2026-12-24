@@ -2310,7 +2310,8 @@ fn trial_certifies(
 /// certificate's rounding bound (`Probe::rounding_margin`, #2243), so that the corner built
 /// afresh there, as the caller builds it or a caller asking that setback would, is certified
 /// too. None up to twice them: refused as [`BlendRefusal::SetbackUncertified`], naming none;
-/// where the rails' reach (`Growth::rail_bound`) held the growth, refused as
+/// where the rails' reach (`Growth::rail_bound`) held the growth, and no spring curve or corner's
+/// piece did (that refusal goes first), refused as
 /// [`BlendRefusal::SetbackUncertifiedWithinRails`] naming that reach. One asked for that
 /// certifies only grown: refused, naming the setback that builds, held at its `most` (or
 /// none, where that one does not fit with its ease). Returns the blends' ends where the
