@@ -6239,7 +6239,7 @@ mod tests {
             )
             .unwrap(),
         );
-        for past in [1e-7, 1e-6, 4e-6] {
+        for past in [1e-7_f64, 1e-6, 4e-6] {
             let d = 8.5 + past;
             let short = past * (8.0 - past) / (2.0 * d);
             let y = (short * (25.0 - short)).sqrt();
