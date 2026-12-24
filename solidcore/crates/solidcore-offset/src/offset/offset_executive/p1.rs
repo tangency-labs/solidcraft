@@ -5888,20 +5888,26 @@ fn iso_between_vertices(
 /// passes a vertex gap up to half its tolerance: `v + 2 b`. An edge (vertex) on several replaced
 /// faces takes the largest of their bounds, over its tolerance from before any raise here
 /// (`kept_edges`, `kept_vertices`: entity -> (tolerance before, largest bound)). Tolerances
-/// only grow.
+/// only grow, and not past what the check accepts
+/// ([`raise_leaves_a_limit`](crate::topology::edgeuse::p3::raise_leaves_a_limit); #37063: an
+/// imported cube's edges at 4.997e-5, 3e-8 under it, for a net's bound of 3e-8): such an edge
+/// or vertex keeps its tolerance, and the check measures its gap.
 fn raise_kept_trims_by_net_bounds(
     brep: &mut Brep,
     kept_edges: &BTreeMap<EdgeId, (f64, f64)>,
     kept_vertices: &BTreeMap<VertexId, (f64, f64)>,
 ) -> Result<()> {
+    use crate::topology::edgeuse::p3::raise_leaves_a_limit;
     for (&e, &(before, bound)) in kept_edges {
-        if bound.is_finite() && bound > 0.0 {
-            edge::set_tolerance(brep, e, before + bound, true, false)?;
+        let raised = before + bound;
+        if bound.is_finite() && bound > 0.0 && !raise_leaves_a_limit(brep, before, raised) {
+            edge::set_tolerance(brep, e, raised, true, false)?;
         }
     }
     for (&v, &(before, bound)) in kept_vertices {
-        if bound.is_finite() && bound > 0.0 {
-            vertex::set_tolerance(brep, v, before + 2.0 * bound, true, true)?;
+        let raised = before + 2.0 * bound;
+        if bound.is_finite() && bound > 0.0 && !raise_leaves_a_limit(brep, before, raised) {
+            vertex::set_tolerance(brep, v, raised, true, true)?;
         }
     }
     Ok(())

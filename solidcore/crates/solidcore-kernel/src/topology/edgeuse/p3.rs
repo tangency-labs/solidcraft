@@ -3164,6 +3164,15 @@ fn sampled_trim_raise_distance(
     if !raise_leaves_a_limit(b, tol, 2.0 * distance) {
         return Ok(Some(distance));
     }
+    // (#37063: a raise past what the B-rep check accepts leaves a body it refuses, where it
+    // takes the zone as it is if the gaps it measures are within it: kept on the samples there)
+    if within_edge_tolerance_limit(b, tol)
+        && !within_edge_tolerance_limit(b, 2.0 * distance)
+        && lowered_covers_rounding(b, e, seen, tol)?
+        && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| gap <= tol)
+    {
+        return Ok(Some(0.0));
+    }
     // (kept on the samples where they fit the zone twice over; else the proof decides, which
     // keeps the zone where the trim's bound itself fits it: an edge read from a file with a
     // tolerance between its gap and twice that was raised past what the record holds)
