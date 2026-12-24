@@ -497,6 +497,86 @@ impl RunOut {
         Ok(at_ends)
     }
 
+    /// Whether the slab `s`'s face has an opening of its own (or a boss) within the blend, clear
+    /// of the edge (tangency-labs/solidcraft#38494, review): a hole in the wall just above the
+    /// floor. Only a backing made of that face shows where such an opening is, so the face is to
+    /// back the fill, whatever else it closes.
+    ///
+    /// Read off the edges of `b` that lie in the face's plane, those of any face in it. Edges joined
+    /// to one that has a vertex on the blended edge's line are the face's outline and the
+    /// openings that cut the edge. Any other that comes within the blend's reach of the line,
+    /// between the picks' ends, bounds an opening of its own. An edge is read at 65 places, and
+    /// what lies between them is taken in by a hundredth of the length they show: a circle's bulge
+    /// past a chord is a five-thousandth of its circumference.
+    ///
+    /// # Errors
+    /// Those of the topology walks and of evaluating the edges.
+    pub fn opening_clear_of_edge(&self, k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
+        const STEPS: u32 = 64;
+        let Some((_, normal)) = s.x.cross(s.y).length_and_unit() else {
+            return Ok(false);
+        };
+        let along = self.x.cross(self.y);
+        let [from, to] = self.picks;
+        let near = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(self.tolerance);
+        // each edge in the plane: its vertices, and whether it comes within the blend
+        let mut edges: Vec<([Option<VertexId>; 2], bool)> = Vec::new();
+        let mut outline: Vec<VertexId> = Vec::new();
+        for &e in b.edge_list() {
+            let held = b.edge(e)?;
+            let Some(curve) = held.curve.as_ref() else {
+                continue;
+            };
+            let mut points = Vec::new();
+            for i in 0..=STEPS {
+                let t = held.interval.evaluate(f64::from(i) / f64::from(STEPS));
+                let p = curve.evaluate_point(k, t)? - self.origin;
+                if p.dot(normal).abs() > near {
+                    break;
+                }
+                points.push(p);
+            }
+            if points.len() <= STEPS as usize {
+                continue; // it leaves the plane
+            }
+            let shown: f64 = points
+                .iter()
+                .zip(points.iter().skip(1))
+                .map(|(p, q)| (*q - *p).length())
+                .sum();
+            let past = near + 0.01 * shown;
+            let within = points.iter().any(|p| {
+                let t = p.dot(along);
+                p.cross(along).length() < self.reach + past && t > from - past && t < to + past
+            });
+            let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+            for v in ends.into_iter().flatten() {
+                let p = vertex::point(b, v)? - self.origin;
+                if p.cross(along).length() <= near && !outline.contains(&v) {
+                    outline.push(v);
+                }
+            }
+            edges.push((ends, within));
+        }
+        // the edges joined to the line's, vertex by vertex
+        let mut next = 0;
+        while let Some(&v) = outline.get(next) {
+            next += 1;
+            for (ends, _) in &edges {
+                if ends.contains(&Some(v)) {
+                    for w in ends.iter().flatten() {
+                        if !outline.contains(w) {
+                            outline.push(*w);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(edges
+            .iter()
+            .any(|(ends, within)| *within && !ends.iter().flatten().any(|v| outline.contains(v))))
+    }
+
     /// Whether each of a concave edge's two faces, moved out to back the fill, would close an
     /// opening the edge ends on (tangency-labs/solidcraft#38494), in the order of
     /// [`RunOut::backs`]. A hole drilled square into one face, beside the other and cutting into
@@ -510,14 +590,15 @@ impl RunOut {
     /// the edge by more than the tolerance and by less than the blend's reach. A ceiling at the
     /// reach or higher is clear of the fill. An end on a flat wall is not judged: it runs along
     /// both faces' normals, and does not say which way the opening was cut. All of it is read
-    /// from the exact surfaces and edges.
+    /// from the exact surfaces and edges. A face with an opening of its own beside the edge
+    /// ([`RunOut::opening_clear_of_edge`]) is `false` too: the fill would cover that one without it.
     ///
     /// # Errors
     /// Those of the topology walks and of reading the surfaces, the normals and the vertices.
     pub fn backs_close_an_opening(&self, k: &Kernel, b: &mut Brep) -> Result<[bool; 2]> {
         let mut closes = [false; 2];
-        let normals: Vec<Vec3> = self
-            .backing_slabs()
+        let slabs = self.backing_slabs();
+        let normals: Vec<Vec3> = slabs
             .iter()
             .filter_map(|s| s.x.cross(s.y).length_and_unit().map(|(_, n)| n))
             .collect();
@@ -555,6 +636,9 @@ impl RunOut {
                     }
                 }
             }
+        }
+        for (closed, s) in closes.iter_mut().zip(&slabs) {
+            *closed = *closed && !self.opening_clear_of_edge(k, b, s)?;
         }
         Ok(closes)
     }

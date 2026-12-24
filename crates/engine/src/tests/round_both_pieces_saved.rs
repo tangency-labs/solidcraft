@@ -72,6 +72,34 @@ fn a_round_that_covered_a_hole_past_it_in_0_70_0_keeps_it_open_when_rebuilt() {
     assert!((volume(&mut s) - 39906.1922).abs() < 1e-3, "rebuilt with the hole open: {}", volume(&mut s));
 }
 
+/// #38494, review: the part with that hole in the floor and one in the wall as well, of radius 0.6 with
+/// its axis 0.8 above the floor, so 0.2 clear of the edge. Both pieces of the foot are blended.
+///
+/// By hand, with both holes open: 39900.2421 for a round of 1.6, 39908.7862 for one of 2, and
+/// 39940.2038 for a chamfer of 2. The larger two are right or refused, as before. A round of 1.6
+/// that covered the wall's hole held 39900.7183. It leaves that hole open, and may cover the floor
+/// hole's top as 0.70.0 did (39900.4992).
+#[test]
+fn a_blend_over_a_hole_in_the_floor_never_covers_one_in_the_wall() {
+    for (command, size, by_hand, most) in [
+        ("solid.fillet", json!({"radius": 1.6}), 39900.2421, 39900.4992),
+        ("solid.fillet", json!({"radius": 2}), 39908.7862, 39908.7862),
+        ("solid.chamfer", json!({"distance": 2}), 39940.2038, 39940.2038),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -40, -12], "length": 30, "width": 65, "height": 12, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 25, "height": 22, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 3.4, "base": [8, -0.9, -3], "axis": [0, 0, 1], "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 0.6, "height": 6, "base": [22, 5, 0.8], "axis": [0, -1, 0], "operation": "cut"}));
+        let mut params = size.clone();
+        params["edges"] = json!([[3.782_055_053, 0, 0], [19.217_944_947, 0, 0]]);
+        if s.execute(command, &params).is_ok() {
+            let built = volume(&mut s);
+            assert!(built > by_hand - 1e-3 && built < most + 1e-3, "{command} {size}: {built} against {by_hand}");
+        }
+    }
+}
+
 /// The same part with the hole's axis 1.002 from the wall, so 0.002 clear of it: the foot is one
 /// edge, and the round runs over the hole's mouth and keeps the hole open, as in 0.70.0.
 ///
