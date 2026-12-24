@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Mesh;
+pub mod cage_check;
 pub mod edit;
 pub mod fitting;
 pub mod hierarchy;

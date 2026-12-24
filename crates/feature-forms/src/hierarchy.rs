@@ -636,6 +636,18 @@ impl Hierarchy {
         }
         Ok(layout)
     }
+    /// The logical faces before dissolved seams merge them and a boundary collapse turns a quad
+    /// into a triangle, `None` when there is neither: the leaves as refined, each with the corners
+    /// of finer neighbours on its sides. The cage check counts a point's edges here, so the ends
+    /// of a dissolved edge and the tip of a collapsed side are no T-points. These faces leave a
+    /// quad cap out, but every side of a cap is a whole side of the face beside it, so no edge
+    /// is missing (and a collapse needs a Form without caps).
+    pub fn unmerged_faces(&self) -> Result<Option<Vec<Vec<usize>>>> {
+        if self.dissolved_edges.is_empty() && !self.has_boundary_collapse() {
+            return Ok(None);
+        }
+        Ok(Some(self.raw_layout()?.faces))
+    }
     fn skin_layout(&self) -> Result<Layout> {
         topology::dissolved_layout(self.raw_layout()?, &self.dissolved_edges)
     }

@@ -463,6 +463,8 @@ fn show_check_button(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
     show_check_button(app, ui);
     show_details(app, ui);
+    ui.separator();
+    cage_check::show(app, ui);
 }
 fn show_details(app: &SolveApp, ui: &mut egui::Ui) {
     ui.add(egui::Label::new(tr!(app, "forms.diagnostics.sample_limit")).wrap());

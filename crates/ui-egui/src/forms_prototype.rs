@@ -14,6 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_transform;
+mod cage_check;
 mod combine_preview;
 mod context;
 mod controls;
@@ -128,6 +129,7 @@ struct RepairEntry {
 pub struct State {
     repair_offer: Option<(u64, String)>,
     repair_entry: Option<RepairEntry>,
+    cage_check: cage_check::State,
     combination: combine_preview::State,
     show_combination: bool,
     context: context::State,
@@ -191,6 +193,7 @@ impl Default for State {
         Self {
             repair_offer: None,
             repair_entry: None,
+            cage_check: Default::default(),
             combination: Default::default(),
             show_combination: true,
             context: Default::default(),
