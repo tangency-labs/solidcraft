@@ -201,6 +201,29 @@ fn ordinary_round_features_far_from_the_origin_still_build() {
     }
 }
 
+/// #38873: a ball of radius 1 and an upright pin whose side touches the ball's equator from inside,
+/// 50 m from the origin. The pins' cylinders read back as written met the ball in a curve with a
+/// cusp or lost an edge at the touching point, and Intersect was refused; as the cylinders found in
+/// their NURBS forms, 1e-12 away, they build. The volume is the area the two circles share at each
+/// height, added up numerically outside the kernel.
+#[test]
+fn a_pin_touching_a_ball_from_inside_far_from_the_origin_is_intersected() {
+    for (radius, x, y, by_hand) in [(0.24989148784183918, 0.530406815575, 0.5304068155727872, 0.241312), (0.445186, 0.535908, 0.143596, 0.929729)] {
+        let script = json!({"commands": [
+            {"command": "solid.sphere", "params": {"center": [50000, 0, 50000], "radius": 1, "operation": "new", "body_name": "P"}},
+            {"command": "solid.cylinder", "params": {"base": [50000.0 + x, y, 49998.5], "axis": [0, 0, 1], "radius": radius, "height": 3, "operation": "new", "body_name": "T"}},
+            {"command": "solid.combine", "params": {"target": "T", "tools": ["P"], "operation": "intersect"}}
+        ]});
+        let mut s = crate::session();
+        if let Err(e) = s.run_script(&script) {
+            panic!("pin of radius {radius}: {e}");
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "pin of radius {radius}");
+        let got = volume(&s, "T");
+        assert!((got - by_hand).abs() <= 1e-6, "pin of radius {radius}: volume {got}, by hand {by_hand}");
+    }
+}
+
 /// #32254: half a disc of radius r = 15, its straight side `gap` from an axis, turned a full turn
 /// about it. The half disc's area is pi r^2 / 2 and its centroid lies gap + 4 r / (3 pi) from the
 /// axis, so by Pappus its volume is 4 pi r^3 / 3 + pi^2 r^2 gap, wherever it is made. At

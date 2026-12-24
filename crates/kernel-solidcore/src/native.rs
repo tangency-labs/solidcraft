@@ -401,6 +401,15 @@ pub(crate) fn smlib_operand_to_consume(body: &Body) -> Result<(std::sync::Arc<so
     operand_ordered(body, body.smlib_to_consume()?)
 }
 
+/// [`smlib_operand_to_consume`] with each cylinder face on the cylinder found in its form, for a
+/// boolean refused with the ones written ([`Body::smlib_import_cylinders_as_found`]).
+pub(crate) fn smlib_operand_cylinders_as_found(
+    body: &Body,
+) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
+    let brep = body.smlib_import_cylinders_as_found().map_err(|e| crate::smlib_error("SMLib", e))?;
+    operand_ordered(body, std::sync::Arc::new(brep))
+}
+
 /// A disposable operand for a screw cut, numbered against the original stock record.
 pub(crate) fn smlib_screw_cut_operand(
     body: &Body,
