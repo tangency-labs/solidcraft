@@ -43,6 +43,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use crate::math::det;
+use core::cell::Cell;
 use core::cmp::Ordering;
 
 use super::certificate::{
@@ -80,21 +81,47 @@ enum Tried {
     Proved(Proved),
     /// A span ran out of levels: finer ones may prove it, from here on.
     Unproved(Box<Unproved>),
-    /// Not proved, and finer levels in this frame would end the same.
-    Refused,
+    /// Not proved, and finer levels in this frame would end the same. With the span it failed on,
+    /// where one did.
+    Refused(Option<usize>),
+}
+
+impl Tried {
+    /// The span the net is not proved on in this frame, by its place among the net's spans.
+    fn doubt(&self) -> Option<usize> {
+        match self {
+            Self::Proved(_) => None,
+            Self::Unproved(at) => Some(at.doubt),
+            Self::Refused(span) => *span,
+        }
+    }
 }
 
 /// Where a frame ran out of levels: the spans before the one it could not prove are proved
 /// there, and the same numbers prove them again to the same bounds.
 struct Unproved {
-    /// How many spans are proved, in the order they are taken.
+    /// How many spans are proved, in the order they are taken ([`in_turn`]).
     spans: usize,
+    /// The span taken first in this frame.
+    first: Option<usize>,
+    /// The span that ran out, by its place among the net's.
+    doubt: usize,
     /// The largest distance of those.
     achieved: f64,
     /// The varying thumbweight's enclosures so far.
     vary: GnVarying,
     /// Where the next span's levels ended.
     at: SpanRanOut,
+}
+
+/// The `count` spans of a net in the order they are proved: `first` before the others, which go
+/// as they lie. A net is proved where all of its spans are, each on its own, so the order changes
+/// how soon one that is not proved is come to and nothing else.
+fn in_turn(count: usize, first: Option<usize>) -> impl Iterator<Item = usize> {
+    let first = first.filter(|&i| i < count);
+    first
+        .into_iter()
+        .chain((0..count).filter(move |&i| Some(i) != first))
 }
 
 /// A homogeneous control point `(w P, w)`.
@@ -613,12 +640,14 @@ pub fn recertify_with_thumbweight(k: &Kernel, pb: &ProceduralBlend) -> Result<Pr
     crate::profile::profile_scope!(k, "blend::certificate::recertify");
     let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
-    let at = match recertify_in_frame(k, &local, pb.bound(), shift, reach, None)? {
+    let tried = recertify_in_frame(k, &local, pb.bound(), shift, reach, None, None)?;
+    let doubt = tried.doubt();
+    let at = match tried {
         Tried::Proved(proved) => return Ok(proved),
         Tried::Unproved(at) => Some(at),
-        Tried::Refused => None,
+        Tried::Refused(_) => None,
     };
-    recertify_near_tangent(k, pb, (local, shift, at), reach)?.ok_or_else(|| {
+    recertify_near_tangent(k, pb, (local, shift, at), doubt, reach)?.ok_or_else(|| {
         SolidError::invalid_input(OP, "the net is not within its bound of its definition")
     })
 }
@@ -630,10 +659,14 @@ const DEEPER_LEVELS: u32 = 4;
 /// [`recertify_in_frame`] of a blend its own frame (`own`: the blend there, the move's
 /// rounding, and where it ran out of levels) does not prove (tangency-labs/solidcraft#37447):
 /// where it lies, then in the own placement of each support that is a cylinder, cone, sphere or
-/// torus; and where none of these proves it, in each of them again with [`DEEPER_LEVELS`] more levels. `None` where none proves
-/// it. A distance is the same in every frame, so a proof in one is a proof. The further levels
-/// go on from where the frame ran out ([`Unproved`]), and a frame that ended for any other
-/// reason is not tried with them (#38239).
+/// torus; and where none of these proves it, in each of them again with [`DEEPER_LEVELS`] more
+/// levels. `None` where none proves it. A distance is the same in every frame, so a proof in one
+/// is a proof. The further levels go on from where the frame ran out ([`Unproved`]), and a frame
+/// that ended for any other reason is not tried with them (#38239).
+///
+/// Each frame starts at the span the one before it failed on (`doubt`: the own frame's): a net
+/// too close to its bound there in one frame mostly is in the next, whose other spans are then
+/// not proved for nothing (#38239).
 ///
 /// Between two faces nearly tangent to each other the stations' derivatives are large, and the
 /// width of the faces' enclosures with them, a width that differs from frame to frame and falls
@@ -650,20 +683,24 @@ fn recertify_near_tangent(
     k: &Kernel,
     pb: &ProceduralBlend,
     own: (ProceduralBlend, f64, Option<Box<Unproved>>),
+    doubt: Option<usize>,
     reach: f64,
 ) -> Result<Option<Proved>> {
     let passes = |e: &SolidError| e.is_cancelled() || e.is_out_of_fuel();
+    let doubted = Cell::new(doubt);
     let tried_in = |frame: &ProceduralBlend, shift: f64, from: Option<&Unproved>| {
-        let made = recertify_in_frame(k, frame, pb.bound(), shift, reach, from);
-        match made {
-            Err(e) if passes(&e) => Err(e),
-            made => Ok(made.unwrap_or(Tried::Refused)),
-        }
+        let made = recertify_in_frame(k, frame, pb.bound(), shift, reach, from, doubted.get());
+        let tried = match made {
+            Err(e) if passes(&e) => return Err(e),
+            made => made.unwrap_or(Tried::Refused(None)),
+        };
+        doubted.set(tried.doubt().or(doubted.get()));
+        Ok(tried)
     };
     let here = match tried_in(pb, 0.0, None)? {
         Tried::Proved(proved) => return Ok(Some(proved)),
         Tried::Unproved(at) => Some(at),
-        Tried::Refused => None,
+        Tried::Refused(_) => None,
     };
     // the frames finer levels may still prove it in, and where each ran out of them
     let mut frames = Vec::new();
@@ -691,7 +728,7 @@ fn recertify_near_tangent(
         match tried_in(&frame, shift, None)? {
             Tried::Proved(proved) => return Ok(Some(proved)),
             Tried::Unproved(at) => frames.push((frame, shift, at)),
-            Tried::Refused => {}
+            Tried::Refused(_) => {}
         }
     }
     if let Some(at) = here {
@@ -759,7 +796,8 @@ fn motion_rounding(k: &Kernel, pb: &ProceduralBlend, place: &Axis2Placement) -> 
 pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<f64>> {
     let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
-    let Tried::Proved((achieved, _)) = recertify_in_frame(k, &local, ceiling, shift, reach, None)?
+    let Tried::Proved((achieved, _)) =
+        recertify_in_frame(k, &local, ceiling, shift, reach, None, None)?
     else {
         return Ok(None);
     };
@@ -779,7 +817,8 @@ pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<
 /// its net's distance from its rows taken as at least `shift` more; `reach` is the blend's
 /// farthest control point from the origin before moving to its own frame.
 /// `from` is where this same blend in this same frame ran out of levels: it goes on from there,
-/// with [`DEEPER_LEVELS`] more ([`SpanReuse::deeper`]).
+/// with [`DEEPER_LEVELS`] more ([`SpanReuse::deeper`]). `doubt` is the span to prove first
+/// ([`in_turn`]), where `from` does not say.
 #[allow(clippy::too_many_lines)]
 fn recertify_in_frame(
     k: &Kernel,
@@ -788,6 +827,7 @@ fn recertify_in_frame(
     shift: f64,
     reach: f64,
     from: Option<&Unproved>,
+    doubt: Option<usize>,
 ) -> Result<Tried> {
     // a round between a plane and a wall pushed out of it, built in closed form on the
     // profile: its own certificate, the build's (`wall_plane`); any other net, or one it
@@ -910,7 +950,17 @@ fn recertify_in_frame(
         s.dedup();
         s
     };
-    for (nth, span) in spans.into_iter().enumerate().skip(proved_before) {
+    // as they lie where the spans are not each on its own: an equal area thumbweight's range is
+    // met over them, and a blend by its definition keeps what they solve
+    let first = match from {
+        Some(from) => from.first,
+        None => doubt.filter(|_| !equal_area && !any_defs),
+    };
+    let turns = in_turn(spans.len(), first).enumerate().skip(proved_before);
+    for (nth, place) in turns {
+        let Some(&span) = spans.get(place) else {
+            continue;
+        };
         k.check_cancelled(OP)?;
         let (Some(Some(a)), Some(Some(b))) = (stations.get(span), stations.get(span + 1)) else {
             return Err(SolidError::blend(
@@ -1037,7 +1087,7 @@ fn recertify_in_frame(
             target = target.min(bound - delta_out.unwrap_or(0.0) - floor);
         }
         if target.partial_cmp(&0.0) != Some(Ordering::Greater) {
-            return Ok(Tried::Refused);
+            return Ok(Tried::Refused(Some(place)));
         }
         // to the target: the bound was proved before, and the levels' halving guess must
         // not stop this run a level short of it where its rounding differs from that run's
@@ -1089,11 +1139,13 @@ fn recertify_in_frame(
             return Ok(match reuse.ran_out {
                 Some(at) => Tried::Unproved(Box::new(Unproved {
                     spans: nth,
+                    first,
+                    doubt: place,
                     achieved,
                     vary,
                     at,
                 })),
-                None => Tried::Refused,
+                None => Tried::Refused(Some(place)),
             });
         }
         achieved = achieved.max(total);
