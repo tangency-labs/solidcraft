@@ -19409,3 +19409,58 @@ fn crossing_cylinders_that_nearly_touch_are_cut_right_however_they_are_turned() 
         }
     }
 }
+
+/// solidcraft#38848: a ball and a cylinder that passes its wall by 2.6e-7 and 2.1e-7 mm from
+/// inside, away from the ball's seam. Near the place some of the curves they meet in run at less
+/// than 10 degrees from end to end, and a step off such an edge reads either side: the
+/// intersection came out as the whole cylinder once the curves were right. The common volume is
+/// `2 sqrt(R^2 - r^2)` summed over the cylinder's disc.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn a_ball_and_a_cylinder_that_nearly_touch_are_cut_right_however_they_are_turned() {
+    all_fixes();
+    for (wide, [x, y], thin, common) in [
+        (
+            4.061240360391915,
+            [2.605851901037832, 1.1017365127947427],
+            1.232055671292772,
+            25.622986,
+        ),
+        (
+            17.42550208202952,
+            [6.485997417612586, 2.7422357249198304],
+            10.383626174702455,
+            9324.891483,
+        ),
+    ] {
+        let ball = 4.0 / 3.0 * PI * wide.powi(3);
+        let rod = PI * thin * thin * 3.0 * wide;
+        for (op, want) in [
+            (BooleanOp::Intersect, common),
+            (BooleanOp::Subtract, ball - common),
+            (BooleanOp::Union, ball + rod - common),
+        ] {
+            for turn in [0.0, 0.35, 0.45, 0.6131, 0.9, 2.0, 3.7547] {
+                let case = format!("{op:?}, radius {wide}, turn {turn}");
+                let a = make_sphere([0.0; 3], wide).unwrap();
+                let b =
+                    solidcore_ops::make_cylinder([x, y, -1.5 * wide], thin, 3.0 * wide).unwrap();
+                b.transform(
+                    &solidcore_ops::affine::rotation([x, y, 0.0], [0.0, 0.0, 1.0], turn).unwrap(),
+                )
+                .unwrap();
+                let result = boolean(a, b, op)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"))
+                    .unwrap_or_else(|| panic!("{case}: nothing left"));
+                let report = result.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {}", report.text);
+                assert_eq!(result.solid_count().unwrap(), 1, "{case}");
+                let volume = result.volume(1e-6).unwrap();
+                assert!(
+                    (volume - want).abs() < 1e-5 * want,
+                    "{case}: {volume} mm3, want {want}"
+                );
+            }
+        }
+    }
+}

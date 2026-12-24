@@ -203,6 +203,14 @@ offset is no side. A ball of radius 40 dipped 2e-5 into a cone's base was put on
 it at some positions, by rounding, and the cut refused. The sector's region gives the class:
 `region_keep` reads its void flag.
 
+A third thing differs (#38848): a face whose side only a step off its first common edge would read
+is put off (`classify_edge_faces`, `boolean/merge/p4.rs`), and another of its common edges, met
+later in the same order, classifies it if its binormals decide there. The edges put off are read
+with steps, as before, for the faces that no other edge classified. Beside a near miss a whole edge
+can run under 10°: where a cylinder passes a ball's wall by 2.6e-7 from inside, one such edge put
+the cylinder's outside in the ball, and the intersection was the whole cylinder. Coincident faces
+are not put off.
+
 A sector whose faces coincide is the coincident case of §5.
 
 **Two edges at one place.** An operand can hold two edges between the same two vertices, each with
