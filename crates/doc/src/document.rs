@@ -8102,6 +8102,11 @@ pub struct Document {
     /// be done, so a later open does it; ignored by equality.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pieces_named_before: bool,
+    /// The build that saved this design stores the name of a join's piece with each new step, but left older steps
+    /// of some designs without one and asked nothing (#38829): such a step's pieces may have the wrong names in the
+    /// saved model too. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub pieces_never_asked: bool,
     /// The joins that keep pieces which only touch in one body because an older build saved them so
     /// (#37253), by feature id: set with their [`Feature::touching`] as the design opens, and
     /// taken out when that is changed. One the user asked for one body is not among them. It changes no
@@ -8947,6 +8952,7 @@ impl Document {
             load_warnings: Vec::new(),
             faces_renumbered: false,
             pieces_named_before: false,
+            pieces_never_asked: false,
             joins_saved_as_one: Default::default(),
             body_name_log: BodyNameLog::default(),
             newer_file: None,
@@ -9436,6 +9442,7 @@ impl Document {
             load_warnings,
             faces_renumbered: _,
             pieces_named_before: _,
+            pieces_never_asked: _,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
