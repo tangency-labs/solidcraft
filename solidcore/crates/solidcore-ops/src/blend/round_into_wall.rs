@@ -175,8 +175,12 @@ pub(super) fn blend_into_walls(
             }
         }
         // (T-7242) a blend refused for no room on its face is built here only where a wall
-        // leans over that face: a refusal beside walls square to it stands
-        if leaning_only && !columns.iter().any(WallColumn::leans) {
+        // leans over that face: a refusal beside walls square to it, or round ones, stands
+        let round = |c: &WallColumn| {
+            let mut pieces = c.half_spaces.iter().flat_map(|h| &h.pieces);
+            pieces.any(|p| matches!(p, WallPiece::Arc { .. }))
+        };
+        if leaning_only && !columns.iter().any(|c| c.leans() && !round(c)) {
             return Ok(Ok(None));
         }
         let mut mids = Vec::with_capacity(picked.len());
