@@ -323,6 +323,7 @@ pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
+pub use eval::pattern_row_shown;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::resolve_sketch_pattern_rows;
