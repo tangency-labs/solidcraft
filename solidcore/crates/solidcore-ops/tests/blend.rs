@@ -12069,30 +12069,35 @@ fn a_corner_round_three_quarters_of_the_rims_rests_on_the_walls_under_them() {
 /// left between it and the corner taken with it, so the round is refused for breaking through; one
 /// that ends 1.5 short of it lies in the ball, and the round takes off what it takes without the
 /// slot, as does r 4.5 beside the longer slot.
+///
+/// The same at 15 degrees with r 6, where a slot only 0.1 high is met by a hundredth of the ball's
+/// way along the walls: the point its deepest section reaches there, the ball's centre at z = 5.808,
+/// is (25 + a, 15 + a, z), a = (18 - 5.808) tan 15 - 6 / cos 15 + 6 cos 15 / sqrt(2 + 2 sin^2 15)
+/// and z = 5.808 + 12 sin 15 / sqrt(2 + 2 sin^2 15).
 #[test]
 fn a_round_into_a_slot_behind_its_mitre_s_lower_end_is_refused() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
     use solidcore_ops::RoomReason;
     rig_fixes();
-    let (big_r, draft) = (8.0, 5.0);
-    let (rim, walls) = leaning_box_edges(draft, false);
-    let rounded = rounded_together(&leaning_box(draft, false), &[(&rim, big_r)], "the rim");
-    let open = [24.268, 14.268, 6.725];
-    let slotted = |end: f64| {
+    let big_r = 8.0;
+    let slotted = |draft: f64, open: [f64; 3], past: f64, high: f64| {
+        let (rim, _) = leaning_box_edges(draft, false);
+        let rounded = rounded_together(&leaning_box(draft, false), &[(&rim, big_r)], "the rim");
         let slot = make_box(
-            [-60.0, open[1] - 0.15, open[2] - 0.125],
-            [end + 60.0, 0.3, 0.25],
+            [-60.0, open[1] - 0.15, open[2] - high / 2.0],
+            [open[0] + past + 60.0, 0.3, high],
         )
         .unwrap();
-        let body = boolean(rounded.copy().unwrap(), slot, BooleanOp::Subtract)
+        let body = boolean(rounded, slot, BooleanOp::Subtract)
             .unwrap()
             .unwrap();
         assert!(body.check(CheckLevel::All).unwrap().is_valid());
         body
     };
     // the corner edge at (25, 15) and its mitre, rounded `r`: the volume taken off
-    let round = |body: &Body, r: f64| -> Result<f64, Error> {
+    let round = |body: &Body, draft: f64, r: f64| -> Result<f64, Error> {
         let b = body.copy().unwrap();
+        let (_, walls) = leaning_box_edges(draft, false);
         let chain = tangent_chain(&b, None, &[edge_at(&b, walls[1])], &[], PI / 90.0)
             .unwrap()
             .members;
@@ -12102,14 +12107,22 @@ fn a_round_into_a_slot_behind_its_mitre_s_lower_end_is_refused() {
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         Ok(body.volume(1e-10).unwrap() - b.volume(1e-10).unwrap())
     };
-    let (long, short) = (slotted(open[0] + 0.25), slotted(open[0] - 1.5));
-    match round(&long, 5.9) {
-        Err(Error::TooLarge { why, .. }) => assert_eq!(why, Some(RoomReason::BreaksThrough)),
-        other => panic!("{other:?}"),
+    let low = [24.268, 14.268, 6.725];
+    let lean = 15.0_f64.to_radians();
+    let deep = 6.0 / (2.0 + 2.0 * det::sin(lean).powi(2)).sqrt();
+    let a = (18.0 - 5.808) * det::tan(lean) - 6.0 / det::cos(lean) + deep * det::cos(lean);
+    let thin = [25.0 + a, 15.0 + a, 5.808 + 2.0 * deep * det::sin(lean)];
+    let (long, short) = (slotted(5.0, low, 0.25, 0.25), slotted(5.0, low, -1.5, 0.25));
+    let sliver = slotted(15.0, thin, 0.25, 0.1);
+    for (body, draft, r) in [(&long, 5.0, 5.9), (&sliver, 15.0, 6.0)] {
+        match round(body, draft, r) {
+            Err(Error::TooLarge { why, .. }) => assert_eq!(why, Some(RoomReason::BreaksThrough)),
+            other => panic!("{draft} deg: {other:?}"),
+        }
     }
     for (body, r) in [(&short, 5.9), (&long, 4.5)] {
-        let taken = round(body, r).unwrap_or_else(|e| panic!("r {r}: {e:?}"));
-        let (want, error) = unreached(draft, big_r, r);
+        let taken = round(body, 5.0, r).unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let (want, error) = unreached(5.0, big_r, r);
         let bound = 2e-10 * body.volume(1e-10).unwrap() + error;
         assert!(
             (taken - want).abs() < bound,
