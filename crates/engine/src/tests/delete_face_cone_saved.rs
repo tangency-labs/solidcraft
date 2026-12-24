@@ -65,3 +65,29 @@ fn a_blind_holes_cone_0_69_0_ran_through_the_underside_is_trimmed_when_opened() 
     assert!(rel(volume(&mut s), trimmed) < 1e-6, "the rebuild: {} vs {trimmed}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// #38543: `delete-face-boss-round-a-hole-refused-0.70.0.sc`, saved by SolidCraft 0.70.0
+/// (`solidcraft-cli run --allow-errors --save`): a 100 x 100 x 8 plate with a boss of radius 16 and
+/// height 4 at (50, 50), a hole of radius 10 through both at (`X`, 50), and a Delete Face on the
+/// boss's side and top. That built with the hole beside the boss, at X = 80. Then X was set to 50,
+/// where the hole runs through the boss: 0.70.0 refused the Delete Face and saved the part with its
+/// boss, 80000 + 4 · 256π - 12 · 100π. Opened, that is shown at once. The rebuild takes the boss off
+/// and keeps the hole, 80000 - 800π, says the plate came out differently and keeps the saved one,
+/// and Undo shows the rebuild.
+#[test]
+fn a_boss_round_a_hole_0_70_0_would_not_delete_comes_off_when_opened() {
+    use std::f64::consts::PI;
+    let bossed = 80000.0 + 1024.0 * PI - 1200.0 * PI;
+    let plain = 80000.0 - 800.0 * PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-boss-round-a-hole-refused-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "0.70.0 refused the Delete Face");
+    assert!(rel(volume(&mut s), bossed) < 1e-6, "shown as 0.70.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!(rel(volume(&mut s), bossed) < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), plain) < 1e-6, "the rebuild: {} vs {plain}", volume(&mut s));
+}
