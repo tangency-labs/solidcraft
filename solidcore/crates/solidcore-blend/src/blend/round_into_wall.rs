@@ -991,7 +991,7 @@ pub fn on_picked(
     edges: &[Vec<Point3>],
     tolerance: f64,
 ) -> Result<Vec<bool>> {
-    let mut boxes = Vec::with_capacity(picked.len());
+    let mut boxes = Vec::new();
     for &e in picked {
         boxes.push((e, edge_bounding_box(k, b, e, false)?));
     }
