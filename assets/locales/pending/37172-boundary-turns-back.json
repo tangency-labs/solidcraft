@@ -1,0 +1,34 @@
+{
+  "en": {
+    "diagnostic.boundary_side_eased": "Boundary Surface: the tangent across {side} is shortened to strength {strength}, because at full length the surface would turn back over itself there",
+    "diagnostic.boundary_side_turns_back": "Boundary Surface: the surface turns back over itself near {side}, so Stitch refuses it: try another tangent strength or continuity there"
+  },
+  "ar": {
+    "diagnostic.boundary_side_eased": "سطح حدودي: قُصِّر المماس عبر {side} إلى الشدة {strength}، لأن السطح بالطول الكامل كان سينطوي على نفسه هناك",
+    "diagnostic.boundary_side_turns_back": "سطح حدودي: ينطوي السطح على نفسه قرب {side}، لذلك ترفضه الخياطة: جرّب شدة مماس أو استمرارية أخرى هناك"
+  },
+  "de": {
+    "diagnostic.boundary_side_eased": "Begrenzungsfläche: Die Tangente über {side} ist auf die Stärke {strength} verkürzt, weil die Fläche dort bei voller Länge auf sich selbst zurücklaufen würde",
+    "diagnostic.boundary_side_turns_back": "Begrenzungsfläche: Die Fläche läuft nahe {side} auf sich selbst zurück, deshalb lehnt „Vernähen“ sie ab: Versuchen Sie dort eine andere Tangentenstärke oder Stetigkeit"
+  },
+  "he": {
+    "diagnostic.boundary_side_eased": "משטח גבולות: המשיק לרוחב {side} קוצר לעוצמה {strength}, כי באורך מלא המשטח היה מתקפל על עצמו שם",
+    "diagnostic.boundary_side_turns_back": "משטח גבולות: המשטח מתקפל על עצמו ליד {side}, ולכן התפירה דוחה אותו: נסו שם עוצמת משיק או רציפות אחרת"
+  },
+  "ja": {
+    "diagnostic.boundary_side_eased": "境界サーフェス: {side} を横切る接線を強さ {strength} に短縮しました。元の長さではサーフェスがそこで折り返してしまうためです",
+    "diagnostic.boundary_side_turns_back": "境界サーフェス: サーフェスが {side} の近くで折り返しているため、ステッチできません。そこで別の接線の強さまたは連続性を試してください"
+  },
+  "ko": {
+    "diagnostic.boundary_side_eased": "바운더리 서피스: {side}을(를) 가로지르는 접선을 강도 {strength}(으)로 줄였습니다. 원래 길이에서는 서피스가 그곳에서 되접히기 때문입니다",
+    "diagnostic.boundary_side_turns_back": "바운더리 서피스: 서피스가 {side} 근처에서 되접혀 재봉할 수 없습니다. 그곳에 다른 접선 강도나 연속성을 사용해 보세요"
+  },
+  "vi": {
+    "diagnostic.boundary_side_eased": "Tạo mặt từ biên dạng (Boundary Surface): tiếp tuyến qua {side} được rút ngắn còn độ mạnh {strength}, vì ở độ dài đầy đủ mặt cong sẽ gập ngược lên chính nó tại đó",
+    "diagnostic.boundary_side_turns_back": "Tạo mặt từ biên dạng (Boundary Surface): mặt cong gập ngược lên chính nó gần {side}, nên lệnh Khâu mặt cong (Stitch) từ chối nó: hãy thử độ mạnh tiếp tuyến hoặc độ liên tục khác tại đó"
+  },
+  "zh": {
+    "diagnostic.boundary_side_eased": "边界曲面：{side} 处的横向切线已缩短到强度 {strength}，因为按完整长度曲面会在该处折回自身",
+    "diagnostic.boundary_side_turns_back": "边界曲面：曲面在 {side} 附近折回自身，因此无法缝合：请在该处尝试其他切线强度或连续性"
+  }
+}

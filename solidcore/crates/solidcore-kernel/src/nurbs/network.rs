@@ -170,6 +170,11 @@
 //!   above do not stop: across two curves the part of the section's derivative along `D` at
 //!   `φ = 0` is `|D| (σ + 2 (1 − σ) v) ≥ σ |D|`, and two conditions stay inside Fritsch and
 //!   Carlson's square.
+//! - A surface whose control net doubles back on itself beside a conditioned side is a surface no
+//!   body can be stitched from, though it was built: the tangent is as long as the step across,
+//!   and the side may bend more tightly than that. A side at strength 1 is then built with a
+//!   shorter tangent, at which the net does not double back; the `turns` module has the condition
+//!   and its proof. A network whose net does not double back is not touched.
 //! - The three surfaces are brought into one space ([`embed`]: Bézier degree elevation and knot
 //!   insertion) and summed.
 //! - A side may collapse to a point ([`PointCurve`]: the apex of a three-sided patch, where the
@@ -242,6 +247,9 @@ use crate::offset::construction::bernstein::{
 use crate::query::api_queries::point_distance;
 
 pub mod sources;
+mod turns;
+
+pub use turns::SideNote;
 
 const OP: &str = "nurbs::network";
 
@@ -2575,6 +2583,25 @@ pub fn network_surface(
     Ok(network_surface_with_sides(k, u, v, tol)?.map(|(s, _)| s))
 }
 
+/// [`network_surface_with_sides`] with what a caller may want to say of its conditioned sides
+/// ([`SideNote`]): a tangent that was shortened because the full one turned the surface back over
+/// itself, or a surface that turns back whatever its length.
+///
+/// # Errors
+///
+/// As [`network_surface`].
+#[allow(clippy::type_complexity)] // the surface, its sides and its notes, or a refusal
+pub fn network_surface_noted(
+    k: &Kernel,
+    u: Vec<NetworkCurve>,
+    v: Vec<NetworkCurve>,
+    tol: Tolerances,
+) -> Result<
+    std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>,
+> {
+    surface_within(k, u, v, tol, FOLD_EXTRA_CELLS)
+}
+
 /// [`network_surface`] with the curves at the surface's sides, as the network placed them
 /// ([`NetworkSides`]): which curves a caller proves the sides on, and whether the surface is
 /// closed round.
@@ -2588,7 +2615,7 @@ pub fn network_surface_with_sides(
     v: Vec<NetworkCurve>,
     tol: Tolerances,
 ) -> Result<std::result::Result<(BSplineSurface, NetworkSides), NetworkSurfaceRefusal>> {
-    surface_within(k, u, v, tol, FOLD_EXTRA_CELLS)
+    Ok(network_surface_noted(k, u, v, tol)?.map(|(s, sides, _)| (s, sides)))
 }
 
 /// The curves at the sides of a network surface, after the network has ordered, oriented and
@@ -2617,14 +2644,17 @@ pub struct NetworkSides {
     pub v_ends: Option<[CurveId; 2]>,
 }
 
-/// [`network_surface_with_sides`] with `extra` cells of the fold check's work ([`check_folds`]).
+/// [`network_surface_noted`] with `extra` cells of the fold check's work ([`check_folds`]).
+#[allow(clippy::type_complexity)] // the surface, its sides and its notes, or a refusal
 fn surface_within(
     k: &Kernel,
     u: Vec<NetworkCurve>,
     v: Vec<NetworkCurve>,
     tol: Tolerances,
     extra: usize,
-) -> Result<std::result::Result<(BSplineSurface, NetworkSides), NetworkSurfaceRefusal>> {
+) -> Result<
+    std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>,
+> {
     match build(k, u, v, tol, extra).map_err(|e| fit_failed(e, None)) {
         Ok(s) => Ok(Ok(s)),
         Err(Stop::Refused(r)) => Ok(Err(r)),
@@ -2638,7 +2668,7 @@ fn build(
     v: Vec<NetworkCurve>,
     tol: Tolerances,
     extra: usize,
-) -> Step<(BSplineSurface, NetworkSides)> {
+) -> Step<(BSplineSurface, NetworkSides, Vec<SideNote>)> {
     if !(tol.cross > 0.0 && tol.cross.is_finite() && tol.fit > 0.0 && tol.fit.is_finite()) {
         return Err(Stop::Failed(bad("the tolerances must be positive")));
     }
@@ -3038,12 +3068,12 @@ fn build(
             }
         }
     }
-    if made.checks.is_empty() {
-        return Ok((surface(&made.su, &made.sv, &made.net)?, sides));
+    if !made.checks.is_empty() {
+        let mut at_one = || at_strengths(k, &mut us, &mut vs, &network, tol, &|_, _| 1.0);
+        check_folds(k, &made, &mut at_one, extra)?;
     }
-    let mut at_one = || at_strength_one(k, &mut us, &mut vs, &network, tol);
-    check_folds(k, &made, &mut at_one, extra)?;
-    Ok((surface(&made.su, &made.sv, &made.net)?, sides))
+    let (made, notes) = turns::settle(k, &made, &mut us, &mut vs, &network, tol, extra)?;
+    Ok((made, sides, notes))
 }
 
 /// What [`build`] finds before the strengths enter: the crossings, the network parameters, the
@@ -3078,22 +3108,27 @@ pub struct Made {
     sv: Space,
     net: Vec<Vec<Vec3>>,
     checks: Vec<FoldCheck>,
+    /// The parts a loft of curves in one direction is skinned from ([`turns::settle`]).
+    loft: Option<turns::Loft>,
 }
 
-/// [`construct`] with every tangent strength set to 1, then put back: the surface the fold
-/// check compares with ([`check_folds`]).
-fn at_strength_one<'a>(
+/// [`construct`] with the tangent strength of every conditioned curve set to what `strength` says
+/// for it and its own, then put back: every one at 1 is the surface the fold check compares with
+/// ([`check_folds`]), others are the shorter tangents [`turns::settle`] tries.
+fn at_strengths<'a>(
     kernel: &Kernel,
     us: &mut [Track<'a>],
     vs: &mut [Track<'a>],
     network: &Network,
     tol: Tolerances,
+    strength: &dyn Fn(CurveId, f64) -> f64,
 ) -> Step<Made> {
     let mut given = Vec::new();
     for t in us.iter_mut().chain(vs.iter_mut()) {
+        let id = t.id;
         if let Some(c) = t.condition.as_mut() {
             given.push(c.strength);
-            c.strength = 1.0;
+            c.strength = strength(id, c.strength);
         }
     }
     let made = construct(kernel, us, vs, network, tol);
@@ -3422,6 +3457,12 @@ fn construct<'a>(
             sv: v_op_space,
             net: pu,
             checks: folds,
+            loft: Some(turns::Loft {
+                across_v,
+                u_ctrl,
+                der_index,
+                meet: *meet,
+            }),
         });
     };
 
@@ -3700,6 +3741,7 @@ fn construct<'a>(
             sv: v_space,
             net,
             checks: folds,
+            loft: None,
         });
     }
 
@@ -3810,6 +3852,7 @@ fn construct<'a>(
         sv: fv,
         net,
         checks: folds,
+        loft: None,
     })
 }
 
@@ -4593,6 +4636,7 @@ fn end_frame(us: &mut [Track], up: &[Placement], i: usize, x: f64) -> Step<Frame
 
 /// A conditioned end whose tangent strength is above 1, for the fold check on the built
 /// surface ([`check_folds`]).
+#[derive(Clone, Copy, Debug)]
 struct FoldCheck {
     curve: CurveId,
     strength: f64,
