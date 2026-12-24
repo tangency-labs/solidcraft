@@ -972,6 +972,7 @@ pub struct ApiBackend {
     cmds: Option<Sender<Cmd>>,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    calls: Arc<AtomicU64>,
     live_note: Arc<std::sync::Mutex<Option<String>>>,
     mcp: Option<ProcessHandle>,
 }
@@ -992,6 +993,8 @@ impl ApiBackend {
             None => None,
         };
         let handle = mcp.as_ref().map(AgentProcess::handle);
+        let calls = Arc::new(AtomicU64::new(0));
+        let worker_calls = calls.clone();
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (ev_tx, events) = channel::<Event>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1014,6 +1017,7 @@ impl ApiBackend {
                 events: ev_tx,
                 wake,
                 cancel: stop,
+                calls: worker_calls,
                 no_reasoning: Default::default(),
                 no_stream_options: Default::default(),
                 no_cache_control: Default::default(),
@@ -1024,7 +1028,7 @@ impl ApiBackend {
         // No thread for the conversation (#26214): the start fails with the system's reason. The
         // refused work is dropped with the MCP server it was given, which ends that server.
         conversation.map_err(|e| e.to_string())?;
-        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, live_note, mcp: handle })
+        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, calls, live_note, mcp: handle })
     }
 }
 
@@ -1078,6 +1082,9 @@ impl ChatBackend for ApiBackend {
     }
     fn answer_permission(&mut self, _key: u64, _option: Option<&str>) {}
     fn authenticate(&mut self, _method: &str) {}
+    fn tool_call(&self) -> Option<u64> {
+        Some(self.calls.load(Ordering::SeqCst))
+    }
     fn pid(&self) -> Option<u32> {
         self.mcp.as_ref().and_then(ProcessHandle::pid)
     }
@@ -1124,6 +1131,8 @@ struct Worker {
     events: Sender<Event>,
     wake: Arc<dyn Fn() + Send + Sync>,
     cancel: Arc<AtomicBool>,
+    /// The tool calls sent so far ([`ChatBackend::tool_call`]).
+    calls: Arc<AtomicU64>,
     /// Set once the endpoint refused tools together with a reasoning effort: later requests ask for none.
     no_reasoning: std::cell::Cell<bool>,
     /// Set once an OpenAI-compatible endpoint refused `stream_options`: later requests omit it.
@@ -1227,6 +1236,10 @@ impl Worker {
         let Some(m) = self.mcp.as_ref() else { return Err("no SolidCraft tools in this session".into()) };
         self.next += 1;
         let id = self.next;
+        if method == "tools/call" {
+            // Before the call goes out: what it asks of the app comes later.
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
         m.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         let mut deadline = std::time::Instant::now() + limit;
         let mut given_up = None;
@@ -4711,6 +4724,7 @@ mod tests {
             events,
             wake: Arc::new(|| {}),
             cancel: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicU64::new(0)),
             no_reasoning: Default::default(),
             no_stream_options: Default::default(),
             no_cache_control: Default::default(),

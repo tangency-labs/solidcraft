@@ -564,10 +564,14 @@ fn without_limits(params: &Value) -> Value {
     p
 }
 
-/// Whether the request only takes the design back to a checkpoint: how a stopped script or batch
-/// undoes its steps.
-pub fn goes_back(method: &str, params: &Value) -> bool {
-    method == "engine.execute" && command_of(params).and_then(resolve) == Some("edit.restore_checkpoint")
+/// The checkpoint a request takes the design back to, or forgets, when that is all it does: how a
+/// stopped script or batch undoes its steps.
+pub fn goes_back(method: &str, params: &Value) -> Option<u64> {
+    if method != "engine.execute" || command_of(params).and_then(resolve) != Some("edit.restore_checkpoint") {
+        return None;
+    }
+    let p = params.get("params")?.as_object()?;
+    p.keys().all(|k| k == "checkpoint" || k == "forget").then(|| p.get("checkpoint")?.as_u64())?
 }
 
 /// Keys of a request (not of a command's params) that limit the folders it may use.

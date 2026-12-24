@@ -424,6 +424,95 @@ struct Turn {
     heard: f64,
     /// The first running step from this turn's latest plan update.
     current_stage: Option<String>,
+    /// The tool call that can undo its own steps, while it runs.
+    call: Option<Undoable>,
+}
+
+/// A tool call of several steps (a script, a batch) by the checkpoint it began with: what may be
+/// undone without a question when the user stops it (#39579).
+#[derive(Clone, Debug)]
+struct Undoable {
+    /// Which call ([`backend::ChatBackend::tool_call`]).
+    call: u64,
+    checkpoint: u64,
+    /// The design as the call's latest request left it (`Session::design_revision`).
+    revision: u64,
+    /// Its requests that changed the design.
+    steps: usize,
+    /// Something else changed the design since the checkpoint.
+    changed_meanwhile: bool,
+    /// Its way back was let through after Stop.
+    going_back: bool,
+}
+
+impl Undoable {
+    /// Let the request with these `params` take the design back, or forget the checkpoint. Not
+    /// when anyone else changed the design since: that change would go too. `expected_revision`
+    /// has the engine look once more as it runs.
+    fn go_back(&mut self, session: &mut solidcraft_engine::Session, params: &mut Value) -> bool {
+        if params["params"]["forget"] == true {
+            return true;
+        }
+        self.changed_meanwhile |= session.design_revision() != self.revision;
+        if self.changed_meanwhile {
+            return false;
+        }
+        params["params"]["expected_revision"] = json!(self.revision);
+        self.going_back = true;
+        true
+    }
+}
+
+/// Before a request of the chat's own tools runs on `session`: the call it is part of, that
+/// session's newest checkpoint and whether it holds the one the call began with.
+fn before_step(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) -> Option<(u64, Option<u64>, bool)> {
+    let call = chat.backend.as_ref()?.tool_call()?;
+    let undoable = chat.turn.as_mut()?.call.as_mut();
+    let mut held = false;
+    if let Some(c) = undoable
+        && session.checkpoints().any(|id| id == c.checkpoint)
+    {
+        held = true;
+        let now = session.design_revision();
+        c.changed_meanwhile |= now != c.revision;
+        c.revision = now;
+    }
+    Some((call, session.checkpoints().next_back(), held))
+}
+
+/// After it ran: the first checkpoint a call takes is the one it can go back to, and each request
+/// of its that changed the design is a step. The call is over once that checkpoint is used up.
+fn after_step(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, before: Option<(u64, Option<u64>, bool)>) {
+    let Some((call, newest, held)) = before else { return };
+    let Some(turn) = chat.turn.as_mut() else { return };
+    let now = session.design_revision();
+    let fresh = session.checkpoints().next_back().filter(|id| Some(*id) > newest);
+    match turn.call.as_mut() {
+        Some(c) if held && !session.checkpoints().any(|id| id == c.checkpoint) => {
+            let undone = c.steps;
+            let told = c.going_back && undone > 0;
+            turn.call = None;
+            if told {
+                let text = if undone == 1 {
+                    tr!("ui.agent_chat_stopped_undone_one").to_string()
+                } else {
+                    tr!("ui.agent_chat_stopped_undone", n = &undone.to_string())
+                };
+                chat.notice(text, false);
+            }
+        }
+        Some(c) if c.call == call => {
+            if held && c.revision != now {
+                c.steps += 1;
+                c.revision = now;
+            }
+        }
+        _ => {
+            if let Some(checkpoint) = fresh {
+                turn.call = Some(Undoable { call, checkpoint, revision: now, steps: 0, changed_meanwhile: false, going_back: false });
+            }
+        }
+    }
 }
 
 /// A message on its way to the agent: the prompt (quotes written out, the selection after the
@@ -2263,7 +2352,9 @@ pub(crate) fn with_tool_request_on<T>(
     });
     let before =
         chat.turn.as_ref().filter(|_| own).map(|t| (session.doc.clone(), session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
+    let step = if own { before_step(chat, session) } else { None };
     let result = run(session);
+    after_step(chat, session, step);
     if let Some((doc, document, start, start_undo)) = before
         && let Some(turn) = chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
@@ -2327,7 +2418,9 @@ pub(crate) fn with_tool_request<T>(
         .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone(), t.target_tab));
     let previous_turn = std::mem::replace(&mut app.agent_chat.active_tool_turn, any_turn);
     let previous = std::mem::replace(&mut app.agent_chat.following_document, own);
+    let step = if own { before_step(&mut app.agent_chat, &mut app.session) } else { None };
     let result = run(app);
+    after_step(&mut app.agent_chat, &mut app.session, step);
     app.agent_chat.following_document = previous;
     app.agent_chat.active_tool_turn = previous_turn;
     if let Some((doc, document, start, start_undo, target_tab)) = before
@@ -3592,6 +3685,7 @@ fn start_turn_with_on(
         edit_requested: requests_edit(&text),
         request: request.clone(),
         made_features: HashSet::new(),
+        call: None,
         made_params: HashSet::new(),
         began: now,
         heard: now,
@@ -4116,6 +4210,11 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
         chat.turn_warning = Some(warning.clone());
         chat.notice(warning, false);
     }
+    // Stopped in the middle of a script or batch that did not go back: say that its steps stay.
+    if let Some(c) = turn.call.as_ref().filter(|c| c.steps > 0 && (chat.stopped || chat.steering)) {
+        let text = if c.changed_meanwhile { tr!("ui.agent_chat_stopped_kept_changed") } else { tr!("ui.agent_chat_stopped_kept") };
+        chat.notice(text.to_string(), false);
+    }
     if steps > 0 {
         chat.push(change_item(session, &turn, steps));
     }
@@ -4510,13 +4609,16 @@ fn pump_tools_for(
             gate::Verdict::Run { change: true } if edits_ask && !always => gate::Verdict::Ask(gate::describe(&req.method, &req.params)),
             v => v,
         };
-        // Stopped, but the call it was on still has to go back (#39579): undoing its steps runs
-        // without a question, and nothing else of it changes the design. Only for an endpoint's
-        // model, whose loop is ours and asks for nothing more after Stop.
-        let endpoint = matches!(chat.running_kind, Some(agents::Kind::Api | agents::Kind::Anthropic));
+        // Stopped, but the call it was on still has to go back (#39579): taking the design back to
+        // the checkpoint that call began with runs without a question, as long as nobody else
+        // changed the design since, and nothing else changes it any more. Only for a backend that
+        // knows which call it is on: an agent program's requests are judged as ever.
+        let own_call = chat.backend.as_ref().and_then(|b| b.tool_call());
         let verdict = match verdict {
-            gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if endpoint && (chat.stopped || chat.steering) => {
-                if !gate::goes_back(&req.method, &req.params) {
+            gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if own_call.is_some() && (chat.stopped || chat.steering) => {
+                let checkpoint = gate::goes_back(&req.method, &req.params);
+                let call = turn.call.as_mut().filter(|c| Some(c.call) == own_call && Some(c.checkpoint) == checkpoint);
+                if !call.is_some_and(|c| c.go_back(session, &mut req.params)) {
                     refuse(req, format!("{} the user stopped the message", solidcraft_control::NOT_RUN));
                     continue;
                 }

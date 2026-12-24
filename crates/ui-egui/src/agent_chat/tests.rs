@@ -548,46 +548,184 @@ fn files_ask_an_endpoint_but_not_an_agent_program() {
     }
 }
 
-/// #39579: after Stop (or Send now) the script an endpoint's model was running still undoes its
-/// steps, without a question in any mode, and none of its later steps changes the design or asks.
-/// An agent program is judged as before.
-#[test]
-fn a_stopped_script_goes_back_and_changes_nothing_more() {
-    for mode in [agents::Mode::Ask, agents::Mode::Edits, agents::Mode::All] {
-        for steering in [false, true] {
-            let (mut app, tx) = app_in_a_turn();
-            app.agent_chat.running_kind = Some(agents::Kind::Api);
-            app.preferences.ai_permissions = agents::Mode::All;
-            let before = app.session.doc.clone();
-            let checkpoint = ask(&tx, "engine.execute", json!({"command": "edit.checkpoint", "params": {}}));
-            let step = ask(&tx, "engine.execute", boxed(0.0));
-            frame(&mut app);
-            let checkpoint = checkpoint.try_recv().unwrap()["result"]["checkpoint"].clone();
-            assert!(checkpoint.is_u64(), "{checkpoint}");
-            assert_eq!(step.try_recv().unwrap()["ok"], true);
-            assert_eq!(app.session.doc.features.len(), before.features.len() + 1);
+/// A backend that sends its tool calls itself, as an endpoint's does; it is on this call.
+struct OwnCalls(Arc<std::sync::atomic::AtomicU64>);
 
+impl ChatBackend for OwnCalls {
+    fn poll(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+    fn prompt(&mut self, _: &[PromptPart]) {}
+    fn cancel(&mut self) {}
+    fn new_session(&mut self) {}
+    fn answer_permission(&mut self, _: u64, _: Option<&str>) {}
+    fn authenticate(&mut self, _: &str) {}
+    fn tool_call(&self) -> Option<u64> {
+        Some(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn shutdown(&mut self, _: bool) {}
+}
+
+/// What one request of the chat's tools answers.
+fn answered(app: &mut SolveApp, tx: &Sender<ControlRequest>, command: Value) -> Value {
+    let reply = ask(tx, "engine.execute", command);
+    frame(app);
+    reply.try_recv().unwrap_or_else(|_| json!({"waiting": app.agent_chat.waiting()}))
+}
+
+fn restore(checkpoint: &Value) -> Value {
+    json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": checkpoint}})
+}
+
+/// A message whose endpoint runs a script that took its checkpoint and made `steps` boxes; the
+/// number of the call it is on, and that checkpoint.
+fn app_in_a_script(steps: usize) -> (SolveApp, Sender<ControlRequest>, Arc<std::sync::atomic::AtomicU64>, Value) {
+    let (mut app, tx) = app_in_a_turn();
+    let call = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    app.agent_chat.backend = Some(Box::new(OwnCalls(call.clone())));
+    app.agent_chat.running_kind = Some(agents::Kind::Api);
+    app.preferences.ai_permissions = agents::Mode::All;
+    let taken = answered(&mut app, &tx, json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
+    assert!(taken.is_u64(), "{taken}");
+    for i in 0..steps {
+        assert_eq!(answered(&mut app, &tx, boxed(20.0 * i as f64))["ok"], true);
+    }
+    assert_eq!(app.session.doc.features.len(), steps);
+    (app, tx, call, taken)
+}
+
+fn notices(app: &SolveApp) -> Vec<&str> {
+    app.agent_chat.items.iter().filter_map(|i| if let Item::Notice { text, .. } = i { Some(text.as_str()) } else { None }).collect()
+}
+
+/// #39579: after Stop (or Send now) the script an endpoint's model was running undoes its steps,
+/// without a question in any mode, "ask for everything" too, and the chat says how many.
+#[test]
+fn a_stopped_script_goes_back_and_the_chat_says_so() {
+    for mode in [agents::Mode::Ask, agents::Mode::Edits, agents::Mode::All] {
+        for (steps, steering, said) in [(1, false, "Stopped, 1 step undone"), (3, true, "Stopped, 3 steps undone")] {
+            let (mut app, tx, _, taken) = app_in_a_script(steps);
             app.preferences.ai_permissions = mode;
             cancel(&mut app);
             app.agent_chat.steering = steering;
             app.agent_chat.stopped = !steering;
-            let next = ask(&tx, "engine.execute", boxed(20.0));
-            let back = ask(&tx, "engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": checkpoint}}));
-            frame(&mut app);
-            let next = next.try_recv().unwrap();
-            assert!(next["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{mode:?}: {next}");
-            assert_eq!(back.try_recv().unwrap()["ok"], true, "{mode:?}");
+            let back = answered(&mut app, &tx, restore(&taken));
+            assert_eq!(back["ok"], true, "{mode:?}: {back}");
             assert_eq!(app.agent_chat.waiting(), 0, "{mode:?}: nothing asks after Stop");
-            assert_eq!(app.session.doc.features.len(), before.features.len(), "{mode:?}: the step is undone");
+            assert!(app.session.doc.features.is_empty(), "{mode:?}: the steps are undone");
+            assert_eq!(notices(&app), [said], "{mode:?}");
+            end_turn(&mut app);
+            assert_eq!(notices(&app), [said], "{mode:?}: said once");
         }
     }
+}
+
+/// Between Stop and the end of the message nothing but the running call's own way back changes the
+/// design or asks: no command, no batch, no other checkpoint, and not that one for a later call.
+#[test]
+fn a_stopped_script_can_run_nothing_else() {
+    for mode in [agents::Mode::Ask, agents::Mode::Edits, agents::Mode::All] {
+        let (mut app, tx, call, taken) = app_in_a_script(1);
+        // One the script takes itself as it goes is not the one it began with.
+        let later = answered(&mut app, &tx, json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
+        assert_ne!(later, taken);
+        app.preferences.ai_permissions = mode;
+        cancel(&mut app);
+        let design = app.session.doc.clone();
+        let mut kept = restore(&taken);
+        kept["params"]["keep"] = json!(true);
+        for command in [
+            boxed(40.0),
+            json!({"command": "edit.undo"}),
+            json!({"command": "file.save_as", "params": {"path": "/home/u/Documents/part.sc"}}),
+            restore(&later),
+            restore(&json!(taken.as_u64().unwrap() + 1000)),
+            kept,
+        ] {
+            let refused = answered(&mut app, &tx, command.clone());
+            assert!(refused["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{mode:?} {command}: {refused}");
+        }
+        let batch = ask(&tx, "engine.batch", json!({"commands": [boxed(60.0), restore(&taken)]}));
+        frame(&mut app);
+        assert_eq!(batch.try_recv().unwrap()["ok"], false, "{mode:?}");
+        call.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], false, "{mode:?}: another call");
+        call.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(Arc::ptr_eq(&app.session.doc, &design), "{mode:?}: the design is as it was");
+        assert_eq!(app.agent_chat.waiting(), 0, "{mode:?}: nothing asks after Stop");
+        assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], true, "{mode:?}: its own way back is still open");
+    }
+}
+
+/// A checkpoint of the user's own, taken before the script, is not the script's to go back to.
+#[test]
+fn a_stopped_script_cannot_go_back_to_the_users_checkpoint() {
+    let (mut app, tx) = app_in_a_turn();
+    let users = app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].clone();
+    app.agent_chat.backend = Some(Box::new(OwnCalls(Arc::new(std::sync::atomic::AtomicU64::new(1)))));
+    app.agent_chat.running_kind = Some(agents::Kind::Api);
+    app.preferences.ai_permissions = agents::Mode::All;
+    assert_eq!(answered(&mut app, &tx, boxed(0.0))["ok"], true);
+    cancel(&mut app);
+    assert_eq!(answered(&mut app, &tx, restore(&users))["ok"], false);
+    assert_eq!(app.session.doc.features.len(), 1);
+}
+
+/// The user changed the design while the script ran, before its last step or after it: going back
+/// would take that change too, so the steps stay and the chat says why.
+#[test]
+fn a_stopped_script_leaves_its_steps_when_the_user_changed_the_design() {
+    for before_its_last_step in [true, false] {
+        let (mut app, tx, _, taken) = app_in_a_script(1);
+        app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+        if before_its_last_step {
+            assert_eq!(answered(&mut app, &tx, boxed(40.0))["ok"], true);
+        }
+        let features = app.session.doc.features.len();
+        cancel(&mut app);
+        let back = answered(&mut app, &tx, restore(&taken));
+        assert_eq!(back["ok"], false, "{back}");
+        assert_eq!(app.session.doc.features.len(), features, "the user's box and the steps stay");
+        end_turn(&mut app);
+        assert_eq!(notices(&app), ["Stopped. You changed the design in the meantime, so the steps already done stay in it."]);
+    }
+    // Changed after the way back was let through and before it ran: the engine refuses it.
+    let (mut app, tx, _, taken) = app_in_a_script(1);
+    cancel(&mut app);
+    let back = ask(&tx, "engine.execute", restore(&taken));
+    pump_tools(&mut app);
+    app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+    frame(&mut app);
+    let back = back.try_recv().unwrap();
+    assert!(back["ok"] == false && back["error"].as_str().is_some_and(|e| e.contains("design revision moved")), "{back}");
+    assert_eq!(app.session.doc.features.len(), 2);
+    end_turn(&mut app);
+    assert_eq!(notices(&app), ["Stopped. You changed the design in the meantime, so the steps already done stay in it."]);
+}
+
+/// A script that ended by itself says nothing when the message is stopped later, one that never
+/// went back says that its steps stay, and an agent program's requests are judged as ever.
+#[test]
+fn stop_speaks_only_of_the_script_that_was_running() {
+    let (mut app, tx, _, taken) = app_in_a_script(1);
+    let forget = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": taken, "forget": true}});
+    assert_eq!(answered(&mut app, &tx, forget)["ok"], true);
+    cancel(&mut app);
+    end_turn(&mut app);
+    assert_eq!(notices(&app), Vec::<&str>::new());
+    assert_eq!(app.session.doc.features.len(), 1);
+
+    let (mut app, _tx, _, _) = app_in_a_script(1);
+    cancel(&mut app);
+    end_turn(&mut app);
+    assert_eq!(notices(&app), ["Stopped. The steps already done couldn't be undone and stay in the design."]);
+
     let (mut app, tx) = app_in_a_turn();
     app.agent_chat.running_kind = Some(agents::Kind::Acp);
     app.preferences.ai_permissions = agents::Mode::Ask;
     cancel(&mut app);
-    let _back = ask(&tx, "engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 1}}));
-    frame(&mut app);
-    assert_eq!(app.agent_chat.waiting(), 1, "an agent program's own request still asks");
+    let asked = answered(&mut app, &tx, restore(&json!(1)));
+    assert_eq!(asked["waiting"], 1, "an agent program's own request still asks: {asked}");
 }
 
 /// Everything the agent changed in one message undoes as one step, and the conversation offers
