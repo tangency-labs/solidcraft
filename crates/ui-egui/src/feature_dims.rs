@@ -25,12 +25,14 @@
 //! straight out, an angle about its vertex.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::thread::LocalKey;
 
 use cad_values::Vec3;
 use egui::{Align2, Color32, CursorIcon, Painter, Pos2, Rect, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::expr::Kind;
-use solidcraft_engine::doc::{Direction, FeatureKind};
+use solidcraft_engine::doc::{Direction, FeatureKind, ModelState};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 
@@ -58,6 +60,9 @@ const ARC_PX: f64 = 40.0;
 /// menu a selection opens sits to the right of the pointer), and the step between rows.
 const LIST_PX: f32 = 22.0;
 const ROW_PX: f32 = 18.0;
+/// The least a drag gives a value that must stay above zero ([`above_zero`]) when nothing snaps it
+/// to a step: millimetres, or degrees for an angle.
+const LEAST_FREE: f64 = 0.01;
 /// The widest the box to type a value in grows (screen points).
 const EDIT_W: f32 = 220.0;
 
@@ -186,6 +191,8 @@ struct Drag {
     live: f64,
     /// The last move was free of the step (Ctrl/Cmd), so the value keeps its full precision.
     free: bool,
+    /// The feature cannot have the value at zero or below ([`above_zero`]): the drag stops short.
+    positive: bool,
 }
 
 /// The box a click opened to type a value in.
@@ -234,19 +241,42 @@ impl Hit {
     }
 }
 
+/// What was found in one built model, by key; dropped once another model is built.
+type PerModel<K, V> = RefCell<(std::sync::Weak<ModelState>, BTreeMap<K, V>)>;
+
+/// What `kept` holds for `key`, found in this same model `st`.
+fn known<K: Ord, V: Clone>(kept: &'static LocalKey<PerModel<K, V>>, st: &std::sync::Arc<ModelState>, key: &K) -> Option<V> {
+    kept.with(|c| {
+        let c = c.borrow();
+        if std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(st)) { c.1.get(key).cloned() } else { None }
+    })
+}
+
+/// Keep `value` for `key`, found in model `st`.
+fn keep<K: Ord, V>(kept: &'static LocalKey<PerModel<K, V>>, st: &std::sync::Arc<ModelState>, key: K, value: V) {
+    kept.with(|c| {
+        let mut c = c.borrow_mut();
+        if !std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(st)) {
+            *c = (std::sync::Arc::downgrade(st), BTreeMap::new());
+        }
+        c.1.insert(key, value);
+    });
+}
+
 thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     static EDIT: RefCell<Option<Edit>> = const { RefCell::new(None) };
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
-    /// The value whose handle the pointer is over, lit in the accent colour.
-    static HOVER: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// Where each hole enters the model ([`hole_entry`]), for the model it was found in.
+    /// The value whose handle the pointer is over, lit in the accent colour, with the view the
+    /// pointer is in and the frame it was seen there ([`remember_hover`]).
+    static HOVER: RefCell<Option<(Rect, u64, String)>> = const { RefCell::new(None) };
     /// Which points of a sketch a dimension moves ([`moving_points`]), by sketch and parameter,
     /// for the model they were found in.
-    static MOVES: RefCell<(std::sync::Weak<solidcraft_engine::doc::ModelState>, std::collections::BTreeMap<(u64, String), Option<Vec<bool>>>)> =
-        const { RefCell::new((std::sync::Weak::new(), std::collections::BTreeMap::new())) };
-    static ENTRIES: RefCell<(std::sync::Weak<solidcraft_engine::doc::ModelState>, std::collections::BTreeMap<u64, Option<f64>>)> =
-        const { RefCell::new((std::sync::Weak::new(), std::collections::BTreeMap::new())) };
+    static MOVES: PerModel<(u64, String), Option<Vec<bool>>> = const { RefCell::new((std::sync::Weak::new(), BTreeMap::new())) };
+    /// Where each hole enters the model ([`hole_entry`]), for the model it was found in.
+    static ENTRIES: PerModel<u64, Option<f64>> = const { RefCell::new((std::sync::Weak::new(), BTreeMap::new())) };
+    /// The first flat face each chamfer made ([`chamfer_face`]): its body and number.
+    static CHAMFERS: PerModel<u64, Option<(String, usize)>> = const { RefCell::new((std::sync::Weak::new(), BTreeMap::new())) };
     /// A click on a face or edge whose body's face names are not worked out yet, with the
     /// selection it made: its values show once they are ([`show_waiting`]).
     static WAITING: RefCell<Option<(solidcraft_engine::Sel, Vec<solidcraft_engine::Sel>)>> = const { RefCell::new(None) };
@@ -260,6 +290,20 @@ fn remember(view: Rect, frame: u64, shown: Vec<Shown>, pulls: Vec<Pull>) {
         d.retain(|x| x.view != view && x.frame.saturating_add(1) >= frame);
         if !shown.is_empty() || !pulls.is_empty() {
             d.push(Drawn { view, frame, shown, pulls });
+        }
+    });
+}
+
+/// Keep which handle the pointer is over in the view `view` (none: it is over none there). Every
+/// view of a split layout draws in turn, so one the pointer is not in leaves another's alone,
+/// unless that one is gone: it was last seen before the frame before.
+fn remember_hover(view: Rect, frame: u64, name: Option<String>) {
+    HOVER.with(|h| {
+        let mut h = h.borrow_mut();
+        if let Some(name) = name {
+            *h = Some((view, frame, name));
+        } else if h.as_ref().is_some_and(|(v, seen, _)| *v == view || seen.saturating_add(1) < frame) {
+            *h = None;
         }
     });
 }
@@ -286,6 +330,19 @@ fn along(o: Vec3, d: Vec3, base: Vec3, dir: Vec3) -> Option<f64> {
 /// `value` on the dimension step, or as it is when `free` or the step is not a step.
 fn snapped(value: f64, step: f64, free: bool) -> f64 {
     if free || !step.is_finite() || step <= 0.0 { value } else { (value / step).round() * step }
+}
+
+/// Does feature `id` refuse its values at zero and below: a fillet, a chamfer and a hole (whose
+/// depth is all that shows, [`inputs`])? An extrude's Distance goes negative, to its other side.
+fn above_zero(app: &SolveApp, id: u64) -> bool {
+    let kind = app.session.doc.feature(id).map(|f| &f.kind);
+    matches!(kind, Some(FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Hole { .. }))
+}
+
+/// The least a drag gives a value that must stay above zero: one step, or [`LEAST_FREE`] when it
+/// is free of the step.
+fn least(step: f64, free: bool) -> f64 {
+    if free || !step.is_finite() || step <= 0.0 { LEAST_FREE } else { step }
 }
 
 /// How many parameters a bare name may pass through before a drag gives up on finding a number.
@@ -345,7 +402,8 @@ pub(crate) fn live(name: &str) -> Option<f64> {
 
 /// Is the value of parameter `name` dragged, or its handle under the pointer? It is drawn lit.
 pub(crate) fn lit(name: &str) -> bool {
-    DRAG.with(|d| d.borrow().as_ref().map(|d| d.shown == name)).unwrap_or_else(|| HOVER.with(|h| h.borrow().as_deref() == Some(name)))
+    DRAG.with(|d| d.borrow().as_ref().map(|d| d.shown == name))
+        .unwrap_or_else(|| HOVER.with(|h| h.borrow().as_ref().is_some_and(|(_, _, n)| n == name)))
 }
 
 /// Millimetres a screen point at model point `at`, for marks of a fixed size on the screen.
@@ -449,41 +507,75 @@ fn extrude_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<
     lines
 }
 
+/// Whether the face names of every body of `st` that can have them are worked out, so what is
+/// found from them is the whole answer.
+fn all_named(app: &SolveApp, st: &ModelState) -> bool {
+    !st.bodies.iter().any(|b| !b.body.is_mesh() && crate::timeline::names_missing(app, b))
+}
+
+/// The bodies whose face names the values shown wait for: a hole's depth line and a chamfer's
+/// dimensions are found from the faces the feature made, on any body, also when it was picked in
+/// the timeline and no face is. [`crate::timeline::name_followed`] has them worked out.
+pub(crate) fn unnamed_bodies(app: &SolveApp) -> Vec<String> {
+    let Some((id, f)) = target(app).and_then(|id| Some((id, app.session.doc.feature(id)?))) else { return Vec::new() };
+    let st = crate::open_meshing::still_world(app);
+    let waits = match &f.kind {
+        FeatureKind::Hole { depth: Some(_), points: None, from_position: false, .. } => known(&ENTRIES, &st, &id).is_none(),
+        FeatureKind::Chamfer { .. } => known(&CHAMFERS, &st, &id).is_none(),
+        _ => false,
+    };
+    if !waits {
+        return Vec::new();
+    }
+    st.bodies.iter().filter(|b| !b.body.is_mesh() && crate::timeline::names_missing(app, b)).map(|b| b.name.clone()).collect()
+}
+
 /// How far along the axis through `p` in direction `dir` hole `id` enters the model, from `p`:
-/// of the circular edges of the faces the hole made, the one furthest against `dir`. A hole's
-/// position is where it was placed, and the hole starts on the face its axis enters, which a
-/// later change (a taller extrude under it) moves; the built model shows where. Found once per
-/// built model.
+/// of the hole's mouths, the one furthest against `dir`. A mouth is a circle between a face the
+/// hole made and a flat face it did not make that faces the drill; a hole into a slanted or a
+/// curved face has none, and gives `None`. A hole's position is where it was placed, and the hole
+/// starts on the face its axis enters, which a later change (a taller extrude under it) moves;
+/// the built model shows where. Found once per built model, when its face names are known.
 fn hole_entry(app: &SolveApp, id: u64, p: Vec3, dir: Vec3) -> Option<f64> {
     let st = crate::open_meshing::still_world(app);
-    let known = ENTRIES.with(|c| {
-        let c = c.borrow();
-        if std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) { c.1.get(&id).copied() } else { None }
-    });
-    if let Some(found) = known {
+    if let Some(found) = known(&ENTRIES, &st, &id) {
         return found;
+    }
+    if !all_named(app, &st) {
+        return None;
     }
     let mut entry: Option<f64> = None;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-        for face in 0..b.body.face_count() {
-            if crate::context_menu::face_feature(app, b, face) != Some(id) {
-                continue;
-            }
+        let q = solidcraft_engine::kernel::query::Query::of(&b.body);
+        let made = |face: usize| crate::timeline::followed_face_feature(app, b, face) == Some(id);
+        let faces_drill = |face: usize| b.body.planar_face(face).is_some_and(|pl| cad_geom::vector::dot(arr(pl.normal()), arr(dir)) < 0.0);
+        for face in (0..b.body.face_count()).filter(|f| made(*f)) {
             for edge in solidcraft_engine::kernel::face_edge_indices(&b.body, face) {
                 let Some(circle) = solidcraft_engine::kernel::edge_circle(&b.body, edge) else { continue };
+                if !q.edge_faces(edge).into_iter().any(|g| !made(g) && faces_drill(g)) {
+                    continue;
+                }
                 let at = cad_geom::vector::distance_along(arr(circle.center), arr(p), arr(dir));
                 entry = Some(entry.map_or(at, |e| e.min(at)));
             }
         }
     }
-    ENTRIES.with(|c| {
-        let mut c = c.borrow_mut();
-        if !std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) {
-            *c = (std::sync::Arc::downgrade(&st), std::collections::BTreeMap::new());
-        }
-        c.1.insert(id, entry);
-    });
+    keep(&ENTRIES, &st, id, entry);
     entry
+}
+
+/// Where a hole drilled at one position of the design was placed; `None` for any other feature, a
+/// hole at sketch points, one placed in a component's frame and any hole in an assembly, where a
+/// component may have moved since.
+fn hole_place(doc: &solidcraft_engine::doc::Document, kind: &FeatureKind) -> Option<Vec3> {
+    let FeatureKind::Hole { position, at, points: None, position_in_component: false, .. } = kind else { return None };
+    if solidcraft_engine::doc::drawing::template::is_assembly(doc) {
+        return None;
+    }
+    match at {
+        Some(at) => doc.eval_point(at).ok(),
+        None => Some(position.0),
+    }
 }
 
 /// A hole's depth as a dimension line along it, from where it starts down to its depth, standing
@@ -492,19 +584,9 @@ fn hole_entry(app: &SolveApp, id: u64, p: Vec3, dir: Vec3) -> Option<f64> {
 fn hole_line(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Option<(&'static str, Line)> {
     let doc = &app.session.doc;
     let f = doc.feature(id)?;
-    let FeatureKind::Hole { position, at, direction, points: None, position_in_component: false, diameter, depth: Some(_), from_position, .. } =
-        &f.kind
-    else {
-        return None;
-    };
-    if solidcraft_engine::doc::drawing::template::is_assembly(doc) {
-        return None;
-    }
+    let FeatureKind::Hole { direction, diameter, depth: Some(_), from_position, .. } = &f.kind else { return None };
+    let placed = hole_place(doc, &f.kind)?;
     values.iter().find(|v| v.label == "Depth")?;
-    let placed = match at {
-        Some(at) => doc.eval_point(at).ok()?,
-        None => position.0,
-    };
     let dir = cad_geom::vector::unit(arr(doc.eval_point(direction).ok()?))?;
     let dir = Vec3::new(dir[0], dir[1], dir[2]);
     // A hole measured from its position starts there, in the air or not; any other starts where
@@ -539,6 +621,24 @@ fn vec3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
 
+/// The first flat face chamfer `id` made in `st`, as its body and number. Found once per built
+/// model, when its face names are known.
+fn chamfer_face(app: &SolveApp, st: &std::sync::Arc<ModelState>, id: u64) -> Option<(String, usize)> {
+    if let Some(found) = known(&CHAMFERS, st, &id) {
+        return found;
+    }
+    if !all_named(app, st) {
+        return None;
+    }
+    let found = st.bodies.iter().filter(|b| !b.body.is_mesh()).find_map(|b| {
+        (0..b.body.face_count())
+            .find(|f| crate::timeline::followed_face_feature(app, b, *f) == Some(id) && b.body.planar_face(*f).is_some())
+            .map(|f| (b.name.clone(), f))
+    });
+    keep(&CHAMFERS, st, id, found.clone());
+    found
+}
+
 /// A chamfer's values drawn as on a drawing, in the section square to the chamfered edge through
 /// a face of the chamfer (the one picked, else the first it made): each distance runs along its
 /// face from the sharp corner the chamfer cut away to where the chamfer starts, and an angle is
@@ -556,17 +656,11 @@ fn chamfer_marks(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> (Vec
     let picked = app.session.selection.iter().find_map(|s| match s {
         solidcraft_engine::Sel::Face { body, index, point } => {
             let b = st.body(body)?;
-            (crate::context_menu::face_feature(app, b, *index) == Some(id)).then(|| (body.clone(), *index, *point))
+            (crate::timeline::followed_face_feature(app, b, *index) == Some(id)).then(|| (body.clone(), *index, *point))
         }
         _ => None,
     });
-    let first = || {
-        st.bodies.iter().filter(|b| !b.body.is_mesh()).find_map(|b| {
-            (0..b.body.face_count())
-                .find(|f| crate::context_menu::face_feature(app, b, *f) == Some(id) && b.body.planar_face(*f).is_some())
-                .map(|f| (b.name.clone(), f, None))
-        })
-    };
+    let first = || chamfer_face(app, &st, id).map(|(b, f)| (b, f, None));
     let Some((body, face, at)) = picked.map(|(b, f, p)| (b, f, Some(p))).or_else(first) else { return none };
     let Some(b) = st.body(&body) else { return none };
     let Some(chamfer) = b.body.planar_face(face) else { return none };
@@ -655,11 +749,16 @@ fn pulls(app: &SolveApp, proj: &Proj, id: u64, values: &[Input], lines: &[(&'sta
     let doc = &app.session.doc;
     let hole = doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Hole { .. }));
     let fillet = doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Fillet { .. }));
+    // With a radius per edge the fillet's own radius rounds nothing, so there is no value to pull.
+    let own_radii = doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty()));
+    if own_radii {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for s in &app.session.selection {
         let solidcraft_engine::Sel::Face { body, index, point } = s else { continue };
         let Some(b) = st.body(body) else { continue };
-        if crate::context_menu::face_feature(app, b, *index) != Some(id) {
+        if crate::timeline::followed_face_feature(app, b, *index) != Some(id) {
             continue;
         }
         let found = if hole {
@@ -719,11 +818,7 @@ fn pulls(app: &SolveApp, proj: &Proj, id: u64, values: &[Input], lines: &[(&'sta
 fn moving_points(app: &SolveApp, sketch: u64, name: &str) -> Option<Vec<bool>> {
     let st = crate::open_meshing::still_world(app);
     let key = (sketch, name.to_string());
-    let known = MOVES.with(|c| {
-        let c = c.borrow();
-        if std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) { c.1.get(&key).cloned() } else { None }
-    });
-    if let Some(found) = known {
+    if let Some(found) = known(&MOVES, &st, &key) {
         return found;
     }
     let found = (|| {
@@ -748,13 +843,7 @@ fn moving_points(app: &SolveApp, sketch: u64, name: &str) -> Option<Vec<bool>> {
                 .collect(),
         )
     })();
-    MOVES.with(|c| {
-        let mut c = c.borrow_mut();
-        if !std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) {
-            *c = (std::sync::Arc::downgrade(&st), std::collections::BTreeMap::new());
-        }
-        c.1.insert(key, found.clone());
-    });
+    keep(&MOVES, &st, key, found.clone());
     found
 }
 
@@ -787,7 +876,7 @@ fn side_pulls(app: &SolveApp, proj: &Proj, id: u64, taken: &[Pull]) -> Vec<Pull>
     for s in &app.session.selection {
         let solidcraft_engine::Sel::Face { body, index, point } = s else { continue };
         let Some(b) = st.body(body) else { continue };
-        if crate::context_menu::face_feature(app, b, *index) != Some(id) {
+        if crate::timeline::followed_face_feature(app, b, *index) != Some(id) {
             continue;
         }
         let along = |g: &Grip| match g.way {
@@ -838,9 +927,9 @@ fn side_pulls(app: &SolveApp, proj: &Proj, id: u64, taken: &[Pull]) -> Vec<Pull>
 }
 
 /// Where the values without a line are listed: a face of the feature that is picked, else the
-/// first face, edge or point the feature was given, else the middle of its profile. Asked at every
-/// frame, it works out no face names: a picked face counts once they are known
-/// ([`crate::timeline::name_followed`]).
+/// first face, edge or point the feature was given (a hole's position), else the middle of its
+/// profile. Asked at every frame, it works out no face names: a picked face counts once they are
+/// known ([`crate::timeline::name_followed`]).
 fn list_anchor(app: &SolveApp, id: u64) -> Option<Vec3> {
     let picked = app.session.selection.iter().find_map(|s| match s {
         solidcraft_engine::Sel::Face { body, index, point } => {
@@ -856,7 +945,12 @@ fn list_anchor(app: &SolveApp, id: u64) -> Option<Vec3> {
     if picked.is_some() {
         return picked;
     }
-    let kind = serde_json::to_value(&app.session.doc.feature(id)?.kind).ok()?;
+    let feature = &app.session.doc.feature(id)?.kind;
+    // A hole whose depth has no line ([`hole_entry`]) lists it where the hole was placed.
+    if let Some(at) = hole_place(&app.session.doc, feature) {
+        return Some(at);
+    }
+    let kind = serde_json::to_value(feature).ok()?;
     let point = |v: &Value| -> Option<Vec3> {
         let a = v.as_array()?;
         match a.as_slice() {
@@ -1036,7 +1130,11 @@ pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     if busy(app) || (target(app).is_none() && app.viewport.edit_dimensions.is_none()) {
         return false;
     }
-    let (shown, expression, value, kind, way) = match hit(press) {
+    let under = hit(press);
+    // A sketch dimension keeps its own rules, also when a side face's arrow drags it.
+    let own = matches!(&under, Some(Hit::Value(..))) || matches!(&under, Some(Hit::Pull(p)) if !p.sketch);
+    let positive = own && target(app).is_some_and(|id| above_zero(app, id));
+    let (shown, expression, value, kind, way) = match under {
         Some(Hit::Value(s, true)) => {
             let way = match (&s.line, &s.arc) {
                 (Some(line), _) => Way::Along { base: line.base + line.off, dir: line.dir, per: line.per },
@@ -1063,7 +1161,9 @@ pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     };
     let step = if matches!(kind, Kind::Angle) { app.preferences.dimension_step_deg } else { app.preferences.dimension_step_mm };
     EDIT.with(|e| *e.borrow_mut() = None);
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { shown, target, kind, way, start: value, press, from, turned: 0.0, step, live: value, free: false }));
+    DRAG.with(|d| {
+        *d.borrow_mut() = Some(Drag { shown, target, kind, way, start: value, press, from, turned: 0.0, step, live: value, free: false, positive })
+    });
     true
 }
 
@@ -1072,7 +1172,8 @@ pub(crate) fn dragging() -> bool {
 }
 
 /// Follow the pointer along the dimension line, or round its vertex (shown at once; kept when the
-/// drag ends). Ctrl/Cmd drags free of the dimension step.
+/// drag ends). Ctrl/Cmd drags free of the dimension step. A value the feature cannot have at zero
+/// stops short of it ([`least`]), so the round, chamfer or hole never drops out of the part.
 pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
     DRAG.with(|d| {
         let mut d = d.borrow_mut();
@@ -1096,6 +1197,7 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
         };
         if let Some(moved) = moved {
             let v = snapped(d.start + moved, d.step, free);
+            let v = if d.positive { v.max(least(d.step, free)) } else { v };
             if v.is_finite() {
                 d.live = v;
                 d.free = free;
@@ -1337,7 +1439,7 @@ pub(crate) fn set_text(text: &str) {
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj, hover: Option<Pos2>) {
     let (view, frame) = (painter.clip_rect(), ui.ctx().cumulative_frame_nr());
     let under = hover.and_then(hit);
-    HOVER.with(|h| *h.borrow_mut() = under.as_ref().filter(|u| u.name().1).map(|u| u.name().0));
+    remember_hover(view, frame, under.as_ref().map(Hit::name).filter(|(_, handle)| *handle).map(|(name, _)| name));
     // A shown sketch dimension's handle takes the pointer even with no feature picked.
     let handle = under.as_ref().is_some_and(|u| u.name().1);
     let Some((feature, shown, pulls)) = layout(app, painter, proj) else {
@@ -1519,6 +1621,24 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every view of a split layout draws in turn: one the pointer is not in leaves the handle
+    /// lit in another alone; its own view, or its view being gone, puts it out.
+    #[test]
+    fn a_view_the_pointer_is_not_in_keeps_the_lit_handle() {
+        let left = Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0));
+        let right = left.translate(vec2(10.0, 0.0));
+        remember_hover(left, 1, Some("d1".into()));
+        remember_hover(right, 1, None);
+        assert!(lit("d1"), "the other view leaves it lit");
+        remember_hover(left, 2, None);
+        assert!(!lit("d1"), "the pointer left it");
+        remember_hover(left, 3, Some("d1".into()));
+        remember_hover(right, 4, None);
+        assert!(lit("d1"));
+        remember_hover(right, 5, None);
+        assert!(!lit("d1"), "its view is gone");
+    }
 
     #[test]
     fn a_drag_snaps_to_the_step_unless_free() {
