@@ -137,6 +137,31 @@ fn a_pin_joined_through_a_sleeve_it_clears_saved_by_0_70_0_says_it_came_out_diff
     }
 }
 
+/// An edit made before the rebuild of the hexagonal pin's design ended. The sleeve made thinner
+/// (radius 7) stays that way, though it still lies in the saved A, which has it 8: A is shown as
+/// rebuilt, which is said. A box beside them changes nothing of A, which is kept as saved, and the
+/// rebuild's own sleeve is not shown beside it.
+#[test]
+fn an_edit_of_the_sleeve_saved_in_the_pins_body_stays() {
+    let pinned = 4000.0 + 29.0 * 37.5 * 3f64.sqrt();
+    let sleeve = |radius: f64| PI * (radius * radius - 5.05 * 5.05) * 20.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hex-pin-through-sleeve-0.70.0.sc");
+    let thinner = ("timeline.edit", json!({"feature": "Cylinder1", "set": {"radius": 7}}));
+    let beside = ("solid.box", json!({"corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}));
+    for ((command, params), want, told) in
+        [(thinner, [sleeve(7.0), pinned], "A is shown as rebuilt"), (beside, [125.0, pinned + sleeve(8.0)], "The body as it was saved is kept")]
+    {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!(s.rechecking(), "{command}: the rebuild has not ended");
+        run(&mut s, command, params);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently") && said.contains(told), "{command}: {said}");
+        let got = volumes(&mut s);
+        assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-9), "{command}: {got:?} against {want:?}");
+    }
+}
+
 /// Where the hub and the rim of a spoked wheel are: the name each has and how far up it was moved.
 fn hub_and_rim(s: &Session) -> [(String, f64); 2] {
     let state = s.model.state();
