@@ -46,14 +46,14 @@ fn a_plate_a_tube_a_ball_and_a_ring_go_through_the_same_lines() {
     whole(&solid(&masters(plate, Joint::Seam)).unwrap(), 2400.0 * T, "a plate");
     // A closed tube, 28 mm inside and 30 mm outside, 100 mm long. It is whole: nothing slits it.
     let tube = open(&solidcraft_kernel::cylinder(O, Vec3::new(0.0, 0.0, 1.0), 28.0, 100.0).unwrap(), |c| !(1.0..99.0).contains(&c.z));
-    whole(&solid(&masters(tube, Joint::Seam)).unwrap(), PI * (30.0f64.powi(2) - 28.0f64.powi(2)) * 100.0, "a closed tube");
+    whole(&solid(&masters(tube, Joint::Seam)).unwrap(), PI * (30.0 * 30.0 - 28.0 * 28.0) * 100.0, "a closed tube");
     // A ball's shell from 58 mm to 60 mm, which has no flat at all.
     let ball = solidcraft_kernel::sphere(O, 58.0).unwrap().as_closed_surface().unwrap();
-    whole(&solid(&masters(ball, Joint::Seam)).unwrap(), 4.0 / 3.0 * PI * (60.0f64.powi(3) - 58.0f64.powi(3)), "a closed ball");
+    whole(&solid(&masters(ball, Joint::Seam)).unwrap(), 4.0 / 3.0 * PI * (60.0 * 60.0 * 60.0 - 58.0 * 58.0 * 58.0), "a closed ball");
     // A ring 40 mm to its middle, its section's radius 10 mm inside and 12 mm outside: the section's area
     // by the way its middle goes round, 2π 40.
     let ring = solidcraft_kernel::torus(O, 40.0, 10.0).unwrap().as_closed_surface().unwrap();
-    whole(&solid(&masters(ring, Joint::Seam)).unwrap(), PI * (12.0f64.powi(2) - 10.0f64.powi(2)) * 2.0 * PI * 40.0, "a closed ring");
+    whole(&solid(&masters(ring, Joint::Seam)).unwrap(), PI * (12.0 * 12.0 - 10.0 * 10.0) * 2.0 * PI * 40.0, "a closed ring");
 }
 
 /// What this builder doesn't make yet it refuses, naming the two panels.

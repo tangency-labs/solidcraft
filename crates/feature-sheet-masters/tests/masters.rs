@@ -49,7 +49,7 @@ fn a_rip_parts_panels_of_any_shape_and_a_bend_holds_them() {
     let edges = balls.edges(1e-3).unwrap();
     let circle: f64 = shared(&balls).into_keys().map(|e| edges[e].length).sum();
     assert_eq!(balls.face_count(), 2, "two panels");
-    let want = std::f64::consts::TAU * (60.0f64.powi(2) - 35.0f64.powi(2)).sqrt();
+    let want = std::f64::consts::TAU * (60.0f64 * 60.0 - 35.0 * 35.0).sqrt();
     assert!((circle - want).abs() < 1e-2, "the circle they share, once: {circle}, not {want}");
     let made = |joint| Masters::new(balls.clone(), 2.0, names(&balls), &all(&balls, joint)).unwrap();
     assert_eq!(made(Joint::Rip { gap: 1.0 }).pieces(), [vec![0], vec![1]]);
