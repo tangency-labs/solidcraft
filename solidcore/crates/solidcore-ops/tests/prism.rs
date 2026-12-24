@@ -4294,6 +4294,60 @@ fn a_sliver_narrower_than_the_tolerance_leaves_no_face_behind() {
     );
 }
 
+/// Two arcs that meet in a corner and, at the other, a step apart. The step can stay open, and the
+/// 2D boolean then loses the whole panel or keeps it whole: such a result is refused, never
+/// returned. Each circle of radius 5 stands 4 off the chord, which is 6 long.
+#[test]
+fn a_planar_boolean_that_loses_a_face_is_refused() {
+    let panel = rectangle(v(0.0, 0.0), v(100.0, 40.0));
+    let whole = 4000.0;
+    let half = det::atan2(3.0, 4.0);
+    let lens = 25.0 * (2.0 * half - 0.96);
+    for d in [2e-7, 3e-6, 9e-6, 5e-5, 1e-3] {
+        let arc = |x: f64, start: f64| Seg2::Arc {
+            center: v(x, 20.0),
+            radius: 5.0,
+            start,
+            sweep: 2.0 * half,
+        };
+        let hole = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    arc(46.0, -half),
+                    Seg2::Line {
+                        a: v(50.0, 23.0),
+                        b: v(50.0 + d, 23.0),
+                    },
+                    arc(54.0 + d, PI - half),
+                    Seg2::Line {
+                        a: v(50.0 + d, 17.0),
+                        b: v(50.0, 17.0),
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        for (op, exact) in [
+            (BooleanOp::Subtract, whole - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Union, whole),
+        ] {
+            if let Ok(made) = planar_regions_boolean(
+                std::slice::from_ref(&panel),
+                std::slice::from_ref(&hole),
+                op,
+                1e-7,
+            ) {
+                let made = made.iter().map(area).sum::<f64>();
+                assert!(
+                    (made - exact).abs() < 10.0 * d,
+                    "{op:?} step {d}: {made} vs {exact}"
+                );
+            }
+        }
+    }
+}
+
 /// #31849: an outline with a step shorter than the tolerance bodies are built to (1e-5 mm) comes
 /// out of the region round it, however long the step is and whatever stands on either side of it.
 /// The step had no edge in the outline's face, so the outline cut into the region came apart at

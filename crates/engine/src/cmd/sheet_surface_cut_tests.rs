@@ -2909,6 +2909,33 @@ fn slanted_holes_near_the_bend_line_keep_the_bend() {
     }
 }
 
+/// #31849: slanted holes whose outline crosses a bend line on a run of pieces a ten-thousandth of a
+/// millimetre long. The flat cut lost the whole bend there, once the wall too, 4971 mm^3 for a hole
+/// of 37. Each is cut right or refused with the sheet as it was. The volumes are summed over the
+/// fibres as in the test above.
+#[test]
+fn a_slanted_hole_never_takes_the_bend_with_it() {
+    for (height, base, radius, axis, hole) in [
+        (20, [60.0, 46.0, 8.0], 1.5, [-0.594_687_301_590_615_8, 0.594_687_301_590_615_9, -0.541_012_039_287_245_3], 36.9662),
+        (20, [60.0, 45.99, 8.0], 1.6, [-0.582_589_5, 0.603_289_1, -0.544_639], 40.1513),
+        (40, [60.0, 46.06, 6.04], 1.66, [-0.373_667_2, 0.647_210_6, -0.664_448_1], 32.9176),
+        (20, [60.0, 45.0, 4.0], 1.46, [0.504_257_7, 0.504_257_7, -0.701_033_7], 27.0174),
+        (20, [60.0, 45.0, 4.0], 1.25, [0.490_842_4, 0.490_842_4, -0.719_824_6], 20.2105),
+    ] {
+        let mut s = session();
+        rule(&mut s, "S2", 2.0, 0.5, 2.0, 2.0);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [120, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 2]], "angle": "90 deg", "height": height}));
+        let before = exact_volume(&s);
+        let made = s.execute("solid.cylinder", &json!({"base": base, "radius": radius, "height": 60, "axis": axis, "operation": "cut"}));
+        let (took, want) = (before - exact_volume(&s), if made.is_ok() { hole } else { 0.0 });
+        assert!((took - want).abs() < 0.1, "{base:?} along {axis:?}: {took} vs {want}, {made:?}");
+    }
+}
+
 /// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet
 /// of the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then
 /// a circle of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter
