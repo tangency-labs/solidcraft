@@ -69,6 +69,11 @@ A fill is an object of its sheet. A click where it is painted selects it and sho
 Edit Fill in the right-click menu and a double-click on the fill or on its Browser row open it
 too. Delete takes the fill away and leaves the sketch.
 
+**Pick another shape** on that card gives the fill another closed shape of its sketch at the next
+click, in one undo step, with the same pattern and line width. A shape that another fill has is
+refused. Esc, a right-click or the button again keeps the shape it has. A fill whose shape is no
+longer in the sketch is mended the same way.
+
 ## Import and use patterns
 
 `drawing.pattern.import` stores independent definitions inside the drawing.

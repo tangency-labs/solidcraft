@@ -437,8 +437,14 @@ pub(crate) fn placing_revision_tag(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::RevisionTag(None))
 }
 
+/// Whether a click on the sheet is the Hatch tool's: it fills, or picks another shape for the selected
+/// fill.
 pub(crate) fn placing_fill(app: &SolveApp) -> bool {
-    app.drawing_workspace.options == Some(Tool::Fill(None))
+    match app.drawing_workspace.options {
+        Some(Tool::Fill(None)) => true,
+        Some(Tool::Fill(Some(_))) => fill::picking(app),
+        _ => false,
+    }
 }
 
 pub(crate) fn placing_image(app: &SolveApp) -> bool {
@@ -462,10 +468,11 @@ pub(crate) fn placing_balloon(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Balloon(None))
 }
 
-/// Drops the picks of the tool in hand, Dimension's, Balloon's or Center Line's, and keeps the tool:
-/// the first Esc, as in a sketch. Whether there were any.
+/// Drops the picks of the tool in hand, Dimension's, Balloon's or Center Line's, or the picking of
+/// another shape for a fill, and keeps the tool or card: the first Esc, as in a sketch. Whether there
+/// were any.
 pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
-    dimension::clear_picks(app) || balloon::clear_picks(app) || centre_line::clear_picks(app)
+    dimension::clear_picks(app) || balloon::clear_picks(app) || centre_line::clear_picks(app) || fill::stop_picking(app)
 }
 
 /// Whether a command works on a drawing's sheet: the drawing's own commands, and the design
@@ -612,10 +619,11 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 
 /// Finish, from a placing tool's card or a right-click on the sheet (D08): the tool in hand keeps
 /// what it made and is put away. Center Line with a line or circle started keeps it and stays in
-/// hand for the next one ([`centre_line::finish_set`]). Only Cancel (Escape, the card's close
-/// button) drops picks. Whether a panel closed.
+/// hand for the next one ([`centre_line::finish_set`]). A fill whose shape is being picked again keeps
+/// the one it has, and its card. Only Cancel (Escape, the card's close button) drops picks. Whether a
+/// panel closed.
 pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
-    if placing_centre_line(app) && centre_line::finish_set(app) {
+    if (placing_centre_line(app) && centre_line::finish_set(app)) || fill::stop_picking(app) {
         return false;
     }
     close_panel(app)

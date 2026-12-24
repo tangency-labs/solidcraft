@@ -1,12 +1,13 @@
 //! The Hatch tool (#19046): the closed shape of a sketch under the pointer lights up, on the sheet's own
 //! sketches and on its views', and a click fills it with the card's paint. A shape filled already takes
 //! the paint instead of a second fill over the first. A selected fill shows the same card, to change
-//! its paint. Every click and every OK is one `drawing.sketch.fill` or `drawing.fill.edit`.
+//! its paint, and its button takes the next click for another shape of the fill's sketch. Every click
+//! and every OK is one `drawing.sketch.fill` or `drawing.fill.edit`.
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::hatch::Pattern;
 use solidcraft_engine::doc::drawing::{Drawing, FillPaint};
-use solidcraft_engine::doc::ids;
+use solidcraft_engine::doc::{WholeProfileBoundary, ids};
 use solidcraft_engine::drawing_scene::{self, FillTarget, NO_FILL_REGION, SketchState, UNCERTIFIED_FILL_REGION};
 use solidcraft_engine::geom::paper::line::LineKind;
 use solidcraft_engine::geom::paper::{Group, Item, ObjectKind, Scene};
@@ -85,7 +86,9 @@ pub(super) struct Draft {
     filled_from: Option<FillPaint>,
     choice: Choice,
     pen: String,
-    /// The shape under the pointer while filling.
+    /// The next click gives the fill another shape of its sketch.
+    picking: bool,
+    /// The shape under the pointer while filling or `picking`.
     under: Option<Under>,
     /// Whether the fill's shape is gone from its sketch, as read at a revision.
     lost: Option<(u64, bool)>,
@@ -120,6 +123,19 @@ fn refusal(why: String) -> String {
     }
 }
 
+/// Whether the next click gives the selected fill another shape.
+pub(super) fn picking(app: &SolveApp) -> bool {
+    app.drawing_workspace.fill.as_ref().is_some_and(|draft| draft.picking)
+}
+
+/// Keeps the selected fill's shape after all, with its card open. Whether another was being picked.
+pub(super) fn stop_picking(app: &mut SolveApp) -> bool {
+    let Some(draft) = app.drawing_workspace.fill.as_mut().filter(|draft| draft.picking) else { return false };
+    draft.picking = false;
+    draft.under = None;
+    true
+}
+
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64>) {
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return };
     let paint = selected.and_then(|id| drawing.sheet_fill(id)).map(|fill| fill.paint.clone());
@@ -134,6 +150,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     });
     let thin = thin_line_mm(app, &drawing);
     let note = match selected {
+        Some(_) if draft.picking => Some(tr!("ui.drawing_fill_tool.pick_shape").to_string()),
         Some(fill) => shape_lost(app, &mut draft, fill).then(|| tr!("ui.drawing_fill_tool.lost").to_string()),
         None if has_sketch(app, &drawing) => Some(tr!("ui.drawing_fill_tool.pick").to_string()),
         None => Some(tr!("ui.drawing_fill_tool.no_sketch", command = tr!("cmd.drawing.sheet_sketch"))),
@@ -144,20 +161,28 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     let mut row = choices.iter().position(|(choice, _)| *choice == draft.choice).unwrap_or_default();
     let refused = if row == 0 { None } else { typed_pen(&draft.pen, thin).err() };
     let width = format!("{thin} mm");
+    let mut change_shape = false;
     let rows = crate::drawing_fill_tool_panel::Rows {
         note: note.as_deref(),
         pattern: &mut row,
         patterns: &names,
         pen: (choices.get(row).is_some_and(|(choice, _)| *choice != Choice::Solid)).then_some((&mut draft.pen, width.as_str())),
+        shape: selected.is_some().then_some(&mut change_shape),
         refused: refused.as_deref(),
     };
     let answer = crate::drawing_fill_tool_panel::card(app, ctx, selected.is_none(), rows);
     if let Some((choice, _)) = choices.get(row) {
         draft.choice = *choice;
     }
+    if change_shape {
+        draft.picking = !draft.picking;
+        draft.under = None;
+    }
     let (choice, pen) = (draft.choice, typed_pen(&draft.pen, thin));
     app.drawing_workspace.fill = Some(draft);
     match (answer, selected, paint) {
+        // The first Esc only keeps the fill's shape; the next closes the card.
+        (Some(Action::Cancel), ..) if app.esc_handled && stop_picking(app) => {}
         // While filling, Finish: each fill was made at its click.
         (Some(Action::Cancel), ..) | (Some(Action::Ok), None, _) => {
             close_panel(app);
@@ -205,8 +230,24 @@ fn lit(target: &FillTarget, size_mm: Vec2) -> Marks {
     Marks::of(&Scene::new(size_mm, vec![shape]), 0, PREVIEW_TOLERANCE_MM)
 }
 
+/// A fill's shape as `drawing.sketch.fill` and `drawing.fill.edit` take it.
+fn boundary_param(boundary: &WholeProfileBoundary) -> Value {
+    json!({"outer": boundary.outer, "holes": boundary.holes})
+}
+
+/// Gives fill `fill` the shape `boundary` of its sketch, unless another fill has it.
+fn change_shape(app: &mut SolveApp, drawing: &Drawing, fill: u64, sketch: u64, boundary: &WholeProfileBoundary) -> Result<(), String> {
+    if drawing.fills.iter().any(|other| other.id != fill && other.sketch == sketch && other.boundary == *boundary) {
+        return Err(tr!("ui.drawing_fill_tool.taken").to_string());
+    }
+    app.run("drawing.fill.edit", json!({"fill": ids::encode(fill), "boundary": boundary_param(boundary)}))?;
+    stop_picking(app);
+    Ok(())
+}
+
 /// While filling: lights the closed shape at paper point `point` of a sheet of `size_mm`, among its drawn
-/// `sketches`, and fills it on a click.
+/// `sketches`, and fills it on a click. While another shape is picked for the selected fill ([`picking`]),
+/// only its own sketch's shapes, and a click gives it the shape.
 pub(crate) fn on_sheet(
     app: &mut SolveApp,
     painter: &egui::Painter,
@@ -218,6 +259,11 @@ pub(crate) fn on_sheet(
 ) {
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return };
     let mut draft = app.drawing_workspace.fill.take().unwrap_or_default();
+    let edited = draft.fill;
+    let sketches = match edited.and_then(|id| drawing.sheet_fill(id)) {
+        Some(fill) => sketches.iter().position(|state| state.sketch == fill.sketch).and_then(|at| sketches.get(at..=at)).unwrap_or_default(),
+        None => sketches,
+    };
     let now = (app.session.revision, drawing_scene::drawn_serial(&app.session));
     if draft.under.as_ref().is_none_or(|under| under.point != point || under.at != now) {
         let before = draft.under.take().and_then(|under| under.found.ok());
@@ -241,6 +287,13 @@ pub(crate) fn on_sheet(
             Some(Under { found: Err(why), .. }) => Err(refusal(why.clone())),
             None => Err(refusal(NO_FILL_REGION.into())),
         };
+        if let Some(fill) = edited {
+            app.drawing_workspace.fill = Some(draft);
+            if let Err(why) = taken.and_then(|(sketch, boundary)| change_shape(app, &drawing, fill, sketch, &boundary)) {
+                app.set_status(why, true);
+            }
+            return;
+        }
         let pen = if draft.choice == Choice::Solid { Ok(0.0) } else { typed_pen(&draft.pen, thin_line_mm(app, &drawing)) };
         let filled = match (taken, pen) {
             (Ok((sketch, boundary)), Ok(pen)) => {
@@ -248,10 +301,7 @@ pub(crate) fn on_sheet(
                 let there = drawing.fills.iter().find(|fill| fill.sketch == sketch && fill.boundary == boundary);
                 let (command, params) = match there {
                     Some(fill) => ("drawing.fill.edit", json!({"fill": ids::encode(fill.id), "paint": paint})),
-                    None => (
-                        "drawing.sketch.fill",
-                        json!({"sketch": ids::encode(sketch), "boundary": {"outer": boundary.outer, "holes": boundary.holes}, "paint": paint}),
-                    ),
+                    None => ("drawing.sketch.fill", json!({"sketch": ids::encode(sketch), "boundary": boundary_param(&boundary), "paint": paint})),
                 };
                 app.run(command, params).map(|_| ())
             }

@@ -22,6 +22,9 @@ pub(crate) struct Rows<'a> {
     /// The width of the pattern's lines as typed, with the width an empty field stands for; none for
     /// a solid fill.
     pub(crate) pen: Option<(&'a mut String, &'a str)>,
+    /// Set when a placed fill's button is pressed, to pick another shape for it or to stop picking;
+    /// none while filling.
+    pub(crate) shape: Option<&'a mut bool>,
     /// Why the width typed is refused, if it is: OK waits, and the card says why.
     pub(crate) refused: Option<&'a str>,
 }
@@ -30,7 +33,7 @@ pub(crate) struct Rows<'a> {
 /// OK.
 pub(crate) fn card(app: &mut SolveApp, ctx: &egui::Context, placing: bool, rows: Rows<'_>) -> Option<Action> {
     let title = tr!("cmd.drawing.hatch");
-    let Rows { note, pattern, patterns, pen, refused } = rows;
+    let Rows { note, pattern, patterns, pen, shape, refused } = rows;
     let body = |_: &mut SolveApp, body: &mut crate::dialogs::tool_body::DesktopToolBody<'_>| {
         let mut fields = Vec::new();
         if let Some(note) = note {
@@ -39,6 +42,9 @@ pub(crate) fn card(app: &mut SolveApp, ctx: &egui::Context, placing: bool, rows:
         fields.push(Field::choice("drawing:fill:pattern", tr!("ui.drawing_fill_tool.pattern"), pattern, patterns).target("drawing:fill:pattern"));
         if let Some((pen, width)) = pen {
             fields.push(Field::text("drawing:fill:pen", tr!("ui.drawing_fill_tool.pen"), pen, width).target("drawing:fill:pen"));
+        }
+        if let Some(shape) = shape {
+            fields.push(Field::action("drawing:fill:shape", tr!("ui.drawing_fill_tool.change_shape"), true, shape).target("drawing:fill:shape"));
         }
         if let Some(why) = refused {
             fields.push(Field::error_status("refused", why));

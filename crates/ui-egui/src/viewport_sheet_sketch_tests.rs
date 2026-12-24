@@ -718,6 +718,69 @@ fn a_placed_fill_is_picked_edited_and_deleted() {
     }
 }
 
+/// Pick another shape on a fill's card gives the fill the closed shape clicked next, of its own sketch, in
+/// one undo step and with its paint kept. Esc, a right-click and the button again keep the shape and the
+/// card. A shape another fill has is refused. A fill that lost its shape is mended the same way.
+#[test]
+fn a_fill_takes_another_shape_of_its_sketch() {
+    for place in PLACES {
+        let mut h = sketching(place);
+        for x in [0, 30, 60] {
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 20]})).unwrap();
+        }
+        let sketch = h.app.session.active_sheet_sketch.as_ref().unwrap().sketch;
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.hatch"));
+        h.frames_after_preview(4);
+        let [first, second, third] = [11.0, 41.0, 71.0].map(|x| on_page(&mut h, x, 7.0));
+        let beside = on_page(&mut h, 25.0, 7.0);
+        h.run(&json!([{"click": first}, {"frames": 60}, {"click": third}, {"frames": 60}, {"key": "Escape"}, {"frames": 60}])).unwrap();
+        let shapes = |h: &Harness| -> Vec<_> { h.app.session.drawing("test").unwrap().fills.iter().map(|fill| fill.boundary.clone()).collect() };
+        let (was, before) = (fills(&h), shapes(&h));
+        assert_eq!(was.len(), 2, "{place:?}");
+        let steps = h.app.session.undo.len();
+        let button = tr!("ui.drawing_fill_tool.change_shape");
+        let press = |h: &mut Harness| {
+            h.step(&json!({"widget": button})).unwrap();
+            h.frames(3);
+        };
+        let picking = |h: &Harness| crate::drawing_workspace::placing_fill(&h.app);
+
+        h.run(&json!([{"click": first}, {"frames": 60}])).unwrap();
+        for keeps in [json!([{"key": "Escape"}, {"frames": 3}]), json!([{"click": second, "button": "right"}, {"frames": 3}])] {
+            press(&mut h);
+            assert!(picking(&h) && h.widget(tr!("ui.drawing_fill_tool.pick_shape")).is_some(), "{place:?}");
+            h.run(&keeps).unwrap();
+            assert!(!picking(&h) && h.widget(button).is_some(), "{place:?}: {keeps}: the card stays");
+        }
+        press(&mut h);
+        press(&mut h);
+        assert!(!picking(&h), "{place:?}: the button again keeps the shape");
+        press(&mut h);
+        for (at, why) in [(beside, tr!("ui.drawing_fill_tool.no_shape")), (third, tr!("ui.drawing_fill_tool.taken"))] {
+            h.run(&json!([{"click": at}, {"frames": 60}])).unwrap();
+            let said = h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+            assert_eq!((said.as_str(), picking(&h)), (why, true), "{place:?}");
+        }
+        assert_eq!((shapes(&h), h.app.session.undo.len()), (before.clone(), steps), "{place:?}: nothing changed yet");
+
+        h.run(&json!([{"click": second}, {"frames": 60}])).unwrap();
+        let now = shapes(&h);
+        assert_eq!((fills(&h), h.app.session.undo.len()), (was.clone(), steps + 1), "{place:?}: the same fill and paint, one step");
+        assert!(!before.contains(&now[0]) && now[1] == before[1] && !picking(&h), "{place:?}");
+
+        h.app.run("drawing.sketch.edit", json!({"sketch": ids::encode(sketch)})).unwrap();
+        h.app.run("sketch.delete", json!({"entities": [now[0].outer[0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames_after_preview(4);
+        h.run(&json!([{"click": second}, {"frames": 60}])).unwrap();
+        assert!(h.widget(tr!("ui.drawing_fill_tool.lost")).is_some(), "{place:?}: the card says the shape is gone");
+        press(&mut h);
+        h.run(&json!([{"click": first}, {"frames": 60}])).unwrap();
+        assert_eq!(shapes(&h), before, "{place:?}: mended with the first shape");
+        assert!(h.widget(tr!("ui.drawing_fill_tool.lost")).is_none(), "{place:?}");
+    }
+}
+
 /// The Hatch card says when the sheet has no sketch to fill, and a line width it can't read holds the
 /// click back in the card's words.
 #[test]
