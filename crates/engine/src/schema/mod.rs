@@ -75,6 +75,7 @@ pub mod config;
 pub mod construct;
 pub mod control_net;
 pub mod delete;
+pub mod design_notes;
 pub mod diagnostics;
 pub mod documents;
 pub mod dogbone;
