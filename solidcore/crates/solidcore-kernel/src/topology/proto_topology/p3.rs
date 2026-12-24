@@ -159,10 +159,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{circle_coplanar_circle_intersect_in_contact, CircleCircle};
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
-use crate::geom::tol::{
-    coincidence_reach_3d, contact_tol_3d, xsect_tol3d, xsect_tol_3d_from_zones, zone_tol3d,
-    USE_DEFAULT,
-};
+use crate::geom::tol::{coincidence_reach_3d, contact_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
 use crate::intersect::curve_class::p5::ExtractOptions;
 use crate::intersect::curve_class::{ClassificationInit, CurveClassification, CurveInterval};
 use crate::intersect::point_class::{
@@ -370,6 +367,17 @@ pub trait BrepGlue<O> {
     /// Those of `topology::brep::p4::delete_edge`; [`SolidError::InvalidInput`] for a
     /// handle that names no edge of `brep`.
     fn delete_edge(&mut self, k: &mut Kernel, brep: O, edge: O) -> Result<()>;
+
+    /// Not upstream (tangency-labs/solidcraft#37090): remove a degenerate closed pinch
+    /// edge from its loops without merging adjacent faces or deleting its vertex
+    /// (`topology::brep::p3::collapse_closed_edge`).
+    ///
+    /// # Errors
+    ///
+    /// Those of `topology::brep::p3::collapse_closed_edge`.
+    fn collapse_closed_edge(&mut self, k: &mut Kernel, brep: O, edge: O) -> Result<()> {
+        self.delete_edge(k, brep, edge)
+    }
 }
 
 /// What the manager's topology intersector (`m_pTI`) provides to
@@ -709,7 +717,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         needed: bool,
     ) -> Result<(Option<ProtoEdgeId>, bool)> {
         let cc_curve = classification1.curve();
-        let this_ivl = ci1.interval;
+        let mut this_ivl = ci1.interval;
         let tol = ti_approx_tol_3d;
 
         // DD3: Check for overlapping PEs (the status is ignored upstream; passed on as the
@@ -741,8 +749,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let mut start_failed: Option<SolidError> = None;
         let mut end_failed: Option<SolidError> = None;
         if can_imprint(ci1.start.point_class()) && can_imprint(ci2.start.point_class()) {
+            let prev_apart = self.apart_vertex_crossings;
             // (the curve the interval lies on, and its parameter at this end)
-            let crossing = classification1.curve().map(|c| (c, ci1.interval.min()));
+            let mut crossing = classification1.curve().map(|c| (c, ci1.interval.min()));
             let crossing_domain = crossing_curve_domain(
                 geometry,
                 classification1.curve(),
@@ -753,8 +762,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &ci2.start,
             )?;
             let along = [
-                runs_along_seam(geometry, &ci1.start, &ci1.mid, &ci2.start, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.start, &ci2.mid, &ci1.start, &ci1.mid)?,
+                runs_along_edge_at_crossing(geometry, &ci1.start, &ci1.mid, &ci2.start, &ci2.mid)?,
+                runs_along_edge_at_crossing(geometry, &ci2.start, &ci2.mid, &ci1.start, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing_in(
                 k,
@@ -767,6 +776,63 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             ))? {
                 Ok(r) => start_pv = r.0,
                 Err(e) => start_failed = Some(e),
+            }
+            // Not upstream (tangency-labs/solidcraft#37090): when two independently snapped
+            // vertices lie farther apart than their tolerance, check whether the curve actually
+            // crosses two incident non-seam boundary edges at one point between them.
+            if start_pv.is_none()
+                && self.apart_vertex_crossings > prev_apart
+                && can_imprint(ci1.mid.point_class())
+                && can_imprint(ci2.mid.point_class())
+                && ci1.mid.point_class() != PointClassType::Vertex
+                && ci2.mid.point_class() != PointClassType::Vertex
+            {
+                if let Some(t_m) = unsnap_apart_vertex_crossing(
+                    k,
+                    &*geometry,
+                    cc_curve,
+                    &this_ivl,
+                    classification1.face(),
+                    classification2.face(),
+                    &mut ci1.start,
+                    &mut ci2.start,
+                    false,
+                )? {
+                    ci1.interval = Extent1d::from_min_max(t_m, ci1.interval.max());
+                    ci2.interval = Extent1d::from_min_max(t_m, ci2.interval.max());
+                    this_ivl = ci1.interval;
+                    self.apart_vertex_crossings = self.apart_vertex_crossings.saturating_sub(1);
+                    crossing = classification1.curve().map(|c| (c, t_m));
+                    let retry_domain = crossing_curve_domain(
+                        geometry,
+                        classification1.curve(),
+                        t_m,
+                        classification1,
+                        classification2,
+                        &ci1.start,
+                        &ci2.start,
+                    )?;
+                    let retry_along = [
+                        runs_along_edge_at_crossing(
+                            geometry, &ci1.start, &ci1.mid, &ci2.start, &ci2.mid,
+                        )?,
+                        runs_along_edge_at_crossing(
+                            geometry, &ci2.start, &ci2.mid, &ci1.start, &ci1.mid,
+                        )?,
+                    ];
+                    match split_soft(self.find_or_create_proto_vertex_crossing_in(
+                        k,
+                        geometry,
+                        &mut ci1.start,
+                        &mut ci2.start,
+                        crossing,
+                        retry_domain,
+                        retry_along,
+                    ))? {
+                        Ok(r) => start_pv = r.0,
+                        Err(e) => start_failed = Some(e),
+                    }
+                }
             }
             // not upstream (WR-410, #1059): a later crossing with a smaller gap over sine
             // moves the vertex only where certified (`add_crossing`)
@@ -784,8 +850,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         if can_imprint(ci1.end.point_class()) && can_imprint(ci2.end.point_class()) {
+            let prev_apart = self.apart_vertex_crossings;
             // (the curve the interval lies on, and its parameter at this end)
-            let crossing = classification1.curve().map(|c| (c, ci1.interval.max()));
+            let mut crossing = classification1.curve().map(|c| (c, ci1.interval.max()));
             let crossing_domain = crossing_curve_domain(
                 geometry,
                 classification1.curve(),
@@ -796,8 +863,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &ci2.end,
             )?;
             let along = [
-                runs_along_seam(geometry, &ci1.end, &ci1.mid, &ci2.end, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.end, &ci2.mid, &ci1.end, &ci1.mid)?,
+                runs_along_edge_at_crossing(geometry, &ci1.end, &ci1.mid, &ci2.end, &ci2.mid)?,
+                runs_along_edge_at_crossing(geometry, &ci2.end, &ci2.mid, &ci1.end, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing_in(
                 k,
@@ -810,6 +877,60 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             ))? {
                 Ok(r) => end_pv = r.0,
                 Err(e) => end_failed = Some(e),
+            }
+            if end_pv.is_none()
+                && self.apart_vertex_crossings > prev_apart
+                && can_imprint(ci1.mid.point_class())
+                && can_imprint(ci2.mid.point_class())
+                && ci1.mid.point_class() != PointClassType::Vertex
+                && ci2.mid.point_class() != PointClassType::Vertex
+            {
+                if let Some(t_m) = unsnap_apart_vertex_crossing(
+                    k,
+                    &*geometry,
+                    cc_curve,
+                    &this_ivl,
+                    classification1.face(),
+                    classification2.face(),
+                    &mut ci1.end,
+                    &mut ci2.end,
+                    true,
+                )? {
+                    ci1.interval = Extent1d::from_min_max(ci1.interval.min(), t_m);
+                    ci2.interval = Extent1d::from_min_max(ci2.interval.min(), t_m);
+                    this_ivl = ci1.interval;
+                    self.apart_vertex_crossings = self.apart_vertex_crossings.saturating_sub(1);
+                    crossing = classification1.curve().map(|c| (c, t_m));
+                    let retry_domain = crossing_curve_domain(
+                        geometry,
+                        classification1.curve(),
+                        t_m,
+                        classification1,
+                        classification2,
+                        &ci1.end,
+                        &ci2.end,
+                    )?;
+                    let retry_along = [
+                        runs_along_edge_at_crossing(
+                            geometry, &ci1.end, &ci1.mid, &ci2.end, &ci2.mid,
+                        )?,
+                        runs_along_edge_at_crossing(
+                            geometry, &ci2.end, &ci2.mid, &ci1.end, &ci1.mid,
+                        )?,
+                    ];
+                    match split_soft(self.find_or_create_proto_vertex_crossing_in(
+                        k,
+                        geometry,
+                        &mut ci1.end,
+                        &mut ci2.end,
+                        crossing,
+                        retry_domain,
+                        retry_along,
+                    ))? {
+                        Ok(r) => end_pv = r.0,
+                        Err(e) => end_failed = Some(e),
+                    }
+                }
             }
             // not upstream (WR-410, #1059): a later crossing with a smaller gap over sine
             // moves the vertex only where certified (`add_crossing`)
@@ -2120,106 +2241,146 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let mut deleted_v1: Vec<Option<O>> = vec![None; num_vds];
             let mut deleted_v2: Vec<Option<O>> = vec![None; num_vds];
 
-            for jj in 1..num_vds {
-                let vd2 = vds
-                    .get(jj)
-                    .copied()
-                    .flatten()
-                    .ok_or(dangling("vertex definition is null"))?;
-
-                // If there is no Edge connecting the two Vertices, then Glue them.
-                let final_of = |s: &Self, vd: VertexDefId, which: i32| -> Result<Option<O>> {
-                    Ok(s.vertex_def(vd)
-                        .ok_or(dangling("vertex definition is deleted"))?
-                        .final_vertex(which))
-                };
-                let in_deleted = |list: &[Option<O>], v: O| list.contains(&Some(v));
-
-                let Some(b1v1) = final_of(self, vd1, 1)? else {
-                    continue;
-                };
-                if in_deleted(&deleted_v1, b1v1) {
-                    continue;
-                }
-                let Some(b1v2) = final_of(self, vd2, 1)? else {
-                    continue;
-                };
-                if in_deleted(&deleted_v1, b1v2) {
-                    continue;
-                }
-                let Some(b2v1) = final_of(self, vd1, 2)? else {
-                    continue;
-                };
-                if in_deleted(&deleted_v2, b2v1) {
-                    continue;
-                }
-                let Some(b2v2) = final_of(self, vd2, 2)? else {
-                    continue;
-                };
-                if in_deleted(&deleted_v2, b2v2) {
-                    continue;
-                }
-
-                let mut dist1 = BIG_DOUBLE;
-                let mut dist2 = BIG_DOUBLE;
-                let mut xs1 = xsect_tol3d(k, USE_DEFAULT);
-                let mut xs2 = xsect_tol3d(k, USE_DEFAULT);
-                let mut was_deleted1 = false;
-                let mut was_deleted2 = false;
-
-                if in_deleted(&deleted_v1, b1v2) {
-                    self.vd_meta_mut(vd2)
-                        .ok_or(dangling("vertex definition is deleted"))?
-                        .set_final_vertex(1, None);
-                    was_deleted1 = true;
-                } else {
-                    dist1 = vertex_distance(brep, b1v1, b1v2)?;
-                    xs1 = xsect_tol(brep, b1v1, b1v2)?;
-                }
-                if in_deleted(&deleted_v2, b2v2) {
-                    self.vd_meta_mut(vd2)
-                        .ok_or(dangling("vertex definition is deleted"))?
-                        .set_final_vertex(2, None);
-                    was_deleted2 = true;
-                } else {
-                    dist2 = vertex_distance(brep, b2v1, b2v2)?;
-                    xs2 = xsect_tol(brep, b2v1, b2v2)?;
-                }
-
-                let edges1 = brep.vertex_common_edges(b1v1, b1v2)?;
-                let edges2 = brep.vertex_common_edges(b2v1, b2v2)?;
-
-                // Brep 1 then Brep 2.
-                for which in [1, 2] {
-                    let (v1, v2, dist, xs, edges, deleted_v, deleted_e) = if which == 1 {
-                        (
-                            b1v1,
-                            b1v2,
-                            dist1,
-                            xs1,
-                            &edges1,
-                            &mut deleted_v1,
-                            &mut deleted_edges1,
-                        )
-                    } else {
-                        (
-                            b2v1,
-                            b2v2,
-                            dist2,
-                            xs2,
-                            &edges2,
-                            &mut deleted_v2,
-                            &mut deleted_edges2,
-                        )
+            // Not upstream (tangency-labs/solidcraft#37090): compute the connected component
+            // of `vd1` under the pre-glue `dist <= xs` relation in each B-rep (capped at
+            // `2 * xs` from `vd1`), and visit `vd1`'s closer hops first. Moving `vd1` during
+            // an earlier glue otherwise leaves a third vertex of the same proto vertex (within
+            // `xs` of the intermediate vertex before the move) unglued beside it.
+            let mut chain_span: [Vec<Option<f64>>; 2] = [vec![None; num_vds], vec![None; num_vds]];
+            let mut hop_depth: [Vec<usize>; 2] =
+                [vec![usize::MAX; num_vds], vec![usize::MAX; num_vds]];
+            for (side_idx, which) in [1_i32, 2_i32].into_iter().enumerate() {
+                let mut snaps: Vec<Option<(O, Point3)>> = Vec::with_capacity(num_vds);
+                for slot in &vds {
+                    let entry = match slot
+                        .and_then(|vd| self.vertex_def(vd).and_then(|d| d.final_vertex(which)))
+                    {
+                        Some(v) => Some((v, brep.vertex_point(v)?)),
+                        None => None,
                     };
-                    let flag = if which == 1 {
-                        &mut was_deleted1
-                    } else {
-                        &mut was_deleted2
+                    snaps.push(entry);
+                }
+                if let Some((v0, p0)) = snaps.first().copied().flatten() {
+                    if let Some(slot) = hop_depth.get_mut(side_idx).and_then(|row| row.get_mut(0)) {
+                        *slot = 0;
+                    }
+                    let mut queue = std::collections::VecDeque::new();
+                    queue.push_back(0_usize);
+                    while let Some(cur) = queue.pop_front() {
+                        let Some((vc, pc)) = snaps.get(cur).copied().flatten() else {
+                            continue;
+                        };
+                        let cur_depth = hop_depth
+                            .get(side_idx)
+                            .and_then(|row| row.get(cur))
+                            .copied()
+                            .unwrap_or(usize::MAX);
+                        let next_depth = cur_depth.saturating_add(1);
+                        for (cand, snap) in snaps.iter().enumerate() {
+                            if hop_depth
+                                .get(side_idx)
+                                .and_then(|row| row.get(cand))
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                != usize::MAX
+                            {
+                                continue;
+                            }
+                            let Some((vn, pn)) = *snap else {
+                                continue;
+                            };
+                            let pair_xs = xsect_tol(brep, vc, vn)?;
+                            let round_slack = EFF_ZERO * (1.0 + pc.length().max(pn.length()));
+                            if pc.distance(pn) <= pair_xs + round_slack {
+                                let span_from_0 = p0.distance(pn);
+                                let root_xs = xsect_tol(brep, v0, vn)?;
+                                let root_slack = EFF_ZERO * (1.0 + p0.length().max(pn.length()));
+                                if span_from_0 <= 2.0 * root_xs + root_slack {
+                                    if let Some(slot) = hop_depth
+                                        .get_mut(side_idx)
+                                        .and_then(|row| row.get_mut(cand))
+                                    {
+                                        *slot = next_depth;
+                                    }
+                                    if let Some(slot) = chain_span
+                                        .get_mut(side_idx)
+                                        .and_then(|row| row.get_mut(cand))
+                                    {
+                                        *slot = Some(span_from_0);
+                                    }
+                                    queue.push_back(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let final_of = |s: &Self, vd: VertexDefId, which: i32| -> Result<Option<O>> {
+                Ok(s.vertex_def(vd)
+                    .ok_or(dangling("vertex definition is deleted"))?
+                    .final_vertex(which))
+            };
+            let in_deleted = |list: &[Option<O>], v: O| list.contains(&Some(v));
+            let mut was_deleted: [Vec<bool>; 2] = [vec![false; num_vds], vec![false; num_vds]];
+
+            // Process Brep 1 then Brep 2, each in its own BFS hop order so intermediate
+            // vertices along a `<= xs` chain are squeezed before farther ones.
+            for (side_idx, which) in [1_i32, 2_i32].into_iter().enumerate() {
+                let mut side_order: Vec<usize> = (1..num_vds).collect();
+                side_order.sort_by_key(|&j| {
+                    let depth = hop_depth
+                        .get(side_idx)
+                        .and_then(|row| row.get(j))
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    (depth, j)
+                });
+                for jj in side_order {
+                    let vd2 = vds
+                        .get(jj)
+                        .copied()
+                        .flatten()
+                        .ok_or(dangling("vertex definition is null"))?;
+                    let Some(v1) = final_of(self, vd1, which)? else {
+                        continue;
                     };
-                    if dist > xs {
+                    let (deleted_v, deleted_e) = if which == 1 {
+                        (&mut deleted_v1, &mut deleted_edges1)
+                    } else {
+                        (&mut deleted_v2, &mut deleted_edges2)
+                    };
+                    if in_deleted(deleted_v, v1) {
                         continue;
                     }
+                    let Some(v2) = final_of(self, vd2, which)? else {
+                        continue;
+                    };
+                    if in_deleted(deleted_v, v2) {
+                        self.vd_meta_mut(vd2)
+                            .ok_or(dangling("vertex definition is deleted"))?
+                            .set_final_vertex(which, None);
+                        if let Some(flag) = was_deleted
+                            .get_mut(side_idx)
+                            .and_then(|row| row.get_mut(jj))
+                        {
+                            *flag = true;
+                        }
+                        continue;
+                    }
+                    let dist = vertex_distance(brep, v1, v2)?;
+                    let xs = xsect_tol(brep, v1, v2)?;
+                    let p1 = brep.vertex_point(v1)?;
+                    let p2 = brep.vertex_point(v2)?;
+                    let dist_slack = EFF_ZERO * (1.0 + p1.length().max(p2.length()));
+                    let chained_span = chain_span
+                        .get(side_idx)
+                        .and_then(|row| row.get(jj))
+                        .copied()
+                        .flatten();
+                    if chained_span.is_none() && dist > xs + dist_slack {
+                        continue;
+                    }
+                    let edges = brep.vertex_common_edges(v1, v2)?;
                     // Not upstream (#18274): the vertex that stays is
                     // the first definition's, unless only the other is the operand's own
                     // vertex at the end of a seam edge (its definition found it on that
@@ -2253,10 +2414,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         if v1 != v2 {
                             brep.glue_vertices(k, self.which_brep(which), keep, gone, None)?;
                             merge_away(self, deleted_v)?;
-                            *flag = true;
+                            if let Some(flag) = was_deleted
+                                .get_mut(side_idx)
+                                .and_then(|row| row.get_mut(jj))
+                            {
+                                *flag = true;
+                            }
                         }
                     } else {
-                        for &edge in edges {
+                        for &edge in &edges {
                             // UB-241 (SolidCraft fix, tangency-labs/smlib da8d05e): stop
                             // before the GlueVertices path; the delete branch runs as
                             // upstream.
@@ -2266,10 +2432,18 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             let ivl = brep
                                 .edge_interval(edge)
                                 .ok_or(dangling("edge is unknown"))?;
-                            let len = curve_of(brep, curve_handle)?
-                                .approximate_length(k, &ivl, 5, false)?
-                                .0;
-                            if len < xs {
+                            let curve = curve_of(brep, curve_handle)?;
+                            let len = curve.approximate_length(k, &ivl, 5, false)?.0;
+                            let c0 = curve.evaluate_point(k, ivl.min())?;
+                            let c1 = curve.evaluate_point(k, ivl.max())?;
+                            let end_slack = min2(
+                                p1.distance(c0) + p2.distance(c1),
+                                p1.distance(c1) + p2.distance(c0),
+                            )
+                            .min(xs);
+                            let squeeze_limit =
+                                (max2(xs, chained_span.unwrap_or(0.0)) + end_slack) * 1.05;
+                            if len < squeeze_limit {
                                 if merged && brep.edge_other_vertex(edge, Some(keep))? != Some(keep)
                                 {
                                     break;
@@ -2284,6 +2458,19 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                     .filter(|m| m.class_kind() == ClassObjectKind::Vertex);
                                 let other_vtx = brep.edge_other_vertex(edge, Some(keep))?;
                                 let squeezed_vertex = other_vtx != Some(keep);
+                                let closed_pinch = if squeezed_vertex {
+                                    false
+                                } else {
+                                    is_closed_pinch_edge(&*brep, edge)?
+                                };
+                                if !squeezed_vertex && !closed_pinch {
+                                    // Never delete a closed edge that separates two distinct
+                                    // multi-edge faces: `delete_edge` would merge one face's
+                                    // boundary onto the other face's surface.
+                                    if separates_multi_edge_faces(&*brep, edge)? {
+                                        continue;
+                                    }
+                                }
                                 let stat = if squeezed_vertex {
                                     // deletes `gone`
                                     let r = brep.brep_squeeze_edge(
@@ -2294,6 +2481,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                     );
                                     merge_away(self, deleted_v)?;
                                     r
+                                } else if closed_pinch {
+                                    brep.collapse_closed_edge(k, self.which_brep(which), edge)
                                 } else {
                                     // Can't call SqueezeEdge() on a closed loop edge; deleting it
                                     // removes no vertex unless an earlier edge already squeezed one.
@@ -2303,7 +2492,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                 match stat {
                                     Ok(()) => {
                                         if squeezed_vertex {
-                                            *flag = true;
+                                            if let Some(flag) = was_deleted
+                                                .get_mut(side_idx)
+                                                .and_then(|row| row.get_mut(jj))
+                                            {
+                                                *flag = true;
+                                            }
                                             if let Some(m) = vertex_mate {
                                                 mates.remove_relationship(gone, m)?;
                                             }
@@ -2356,19 +2550,130 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                         None,
                                     )?;
                                     merge_away(self, deleted_v)?;
-                                    *flag = true;
+                                    if let Some(flag) = was_deleted
+                                        .get_mut(side_idx)
+                                        .and_then(|row| row.get_mut(jj))
+                                    {
+                                        *flag = true;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-
-                if was_deleted1 || was_deleted2 {
-                    self.pv_remove_vertex_def(pv, vd2)?;
-                    if let Some(slot) = vds.get_mut(jj) {
-                        *slot = None;
+                // Not upstream (tangency-labs/solidcraft#37090): after merging this proto
+                // vertex's vertices on side `which` onto the survivor `keep`, remove any
+                // short closed 1-edge loop remaining at `keep` (e.g. a self-loop edge
+                // imprinted between two definitions of this proto vertex, or a degenerate
+                // 1-edge face left after squeezing the other sides of a tiny face).
+                if let Some(keep) = final_of(self, vd1, which)? {
+                    let deleted_v = if which == 1 { &deleted_v1 } else { &deleted_v2 };
+                    if !in_deleted(deleted_v, keep) {
+                        let deleted_e = if which == 1 {
+                            &mut deleted_edges1
+                        } else {
+                            &mut deleted_edges2
+                        };
+                        let keep_pt = brep.vertex_point(keep)?;
+                        let keep_tol = brep.topology_tolerance(keep).unwrap_or(0.0);
+                        let max_span = chain_span
+                            .get(side_idx)
+                            .into_iter()
+                            .flat_map(|row| row.iter())
+                            .flatten()
+                            .copied()
+                            .fold(0.0_f64, max2);
+                        let loop_edges = brep.vertex_common_edges(keep, keep)?;
+                        for edge in loop_edges {
+                            if deleted_e.contains(&edge)
+                                || brep.edge_other_vertex(edge, Some(keep))? != Some(keep)
+                            {
+                                continue;
+                            }
+                            let closed_pinch = is_closed_pinch_edge(&*brep, edge)?;
+                            if !closed_pinch && separates_multi_edge_faces(&*brep, edge)? {
+                                continue;
+                            }
+                            let Some(curve_handle) = brep.edge_curve(edge) else {
+                                continue;
+                            };
+                            let Some(ivl) = brep.edge_interval(edge) else {
+                                continue;
+                            };
+                            let curve = curve_of(brep, curve_handle)?;
+                            let len = curve.approximate_length(k, &ivl, 5, false)?.0;
+                            let c0 = curve.evaluate_point(k, ivl.min())?;
+                            let c1 = curve.evaluate_point(k, ivl.max())?;
+                            let end_slack =
+                                (keep_pt.distance(c0) + keep_pt.distance(c1)).min(2.0 * keep_tol);
+                            let loop_limit = (max2(2.0 * keep_tol, max_span) + end_slack) * 1.05;
+                            if len >= loop_limit {
+                                continue;
+                            }
+                            let edge_mate = mates
+                                .other_mate(edge)
+                                .filter(|m| m.class_kind() == ClassObjectKind::Edge);
+                            let stat = if closed_pinch {
+                                brep.collapse_closed_edge(k, self.which_brep(which), edge)
+                            } else {
+                                brep.delete_edge(k, self.which_brep(which), edge)
+                            };
+                            deleted_e.push(edge);
+                            match stat {
+                                Ok(()) => {
+                                    if let Some(m) = edge_mate {
+                                        mates.remove_relationship(edge, m)?;
+                                    }
+                                    if let Some(ed) =
+                                        self.find_edge_definition_from_edge(Some(edge), which)?
+                                    {
+                                        let d = self
+                                            .ed_meta_mut(ed)
+                                            .ok_or(dangling("edge definition is deleted"))?;
+                                        if which == 1 {
+                                            if curve_handle == d.xsect_curve_3d() {
+                                                d.set_xsect_curve_3d(None);
+                                            }
+                                        } else {
+                                            d.set_xsect_curve_3d(None);
+                                        }
+                                        d.set_xsect_curve_uv(1, None);
+                                        d.set_xsect_curve_uv(2, None);
+                                        self.remove_edge_definition(ed, false)?;
+                                        deleted_curves.extend(
+                                            self.ed_meta_mut(ed)
+                                                .ok_or(dangling("edge definition is deleted"))?
+                                                .destruct(),
+                                        );
+                                        deleted_curves.extend(self.delete_edge_definition(ed));
+                                    }
+                                }
+                                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                                Err(e) => ret = Err(e),
+                            }
+                        }
                     }
-                    self.delete_vertex_definition(vd2);
+                }
+            }
+            for jj in 1..num_vds {
+                let d0 = was_deleted
+                    .first()
+                    .and_then(|row| row.get(jj))
+                    .copied()
+                    .unwrap_or(false);
+                let d1 = was_deleted
+                    .get(1)
+                    .and_then(|row| row.get(jj))
+                    .copied()
+                    .unwrap_or(false);
+                if d0 || d1 {
+                    if let Some(vd2) = vds.get(jj).copied().flatten() {
+                        self.pv_remove_vertex_def(pv, vd2)?;
+                        if let Some(slot) = vds.get_mut(jj) {
+                            *slot = None;
+                        }
+                        self.delete_vertex_definition(vd2);
+                    }
                 }
             }
 
@@ -3180,6 +3485,56 @@ fn xsect_tol<O: Copy>(brep: &impl ProtoBrep<O>, v1: O, v2: O) -> Result<f64> {
     Ok(t1 + t2)
 }
 
+/// Not upstream (tangency-labs/solidcraft#37090): whether `edge` is a closed non-wire edge
+/// whose edge uses all sit strictly between two OTHER edges in their loops (a pinch edge
+/// inside multi-edge loops, removable by `collapse_closed_edge` without merging faces).
+fn is_closed_pinch_edge<O: Copy>(brep: &impl ClassGeometry<O>, edge: O) -> Result<bool> {
+    let Some((b, EntityRef::Edge(eid))) = brep.topology_entity(edge) else {
+        return Ok(false);
+    };
+    if crate::topology::vertexuse::edge_is_wire(b, eid)? {
+        return Ok(false);
+    }
+    let v1 = crate::topology::edge::vertex(b, eid)?;
+    let v2 = crate::topology::edge::other_vertex(b, eid, v1)?;
+    if v1.is_none() || v1 != v2 {
+        return Ok(false);
+    }
+    let eus = crate::topology::edge::edgeuses(b, eid, None, None)?;
+    if eus.is_empty() {
+        return Ok(false);
+    }
+    for eu in eus {
+        let cw = crate::topology::edgeuse::p1::cw_edgeuse(b, eu)?;
+        let ccw = crate::topology::edgeuse::p1::ccw_edgeuse(b, eu)?;
+        let (Some(cw), Some(ccw)) = (cw, ccw) else {
+            return Ok(false);
+        };
+        if crate::topology::edgeuse::p1::edge(b, cw)? == Some(eid)
+            || crate::topology::edgeuse::p1::edge(b, ccw)? == Some(eid)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream (tangency-labs/solidcraft#37090): whether `edge` separates two distinct
+/// faces that each have more than one edge.
+fn separates_multi_edge_faces<O: Copy>(brep: &impl ClassGeometry<O>, edge: O) -> Result<bool> {
+    let Some((b, EntityRef::Edge(eid))) = brep.topology_entity(edge) else {
+        return Ok(false);
+    };
+    let fs = crate::topology::edge::faces(b, eid, None)?;
+    match fs.as_slice() {
+        [f0, f1] if f0 != f1 => Ok(crate::topology::face::p4::edges(b, *f0, None, false, None)?
+            .len()
+            > 1
+            && crate::topology::face::p4::edges(b, *f1, None, false, None)?.len() > 1),
+        _ => Ok(false),
+    }
+}
+
 /// `sDeletedVertices[jj] = vertex`.
 fn set_slot<O: Copy>(list: &mut [Option<O>], index: usize, vertex: O) {
     if let Some(slot) = list.get_mut(index) {
@@ -3947,6 +4302,217 @@ fn runs_along_seam<O: ClassObject>(
         first.is_some() && !rest.is_empty() && rest.iter().all(|f| f == first)
     });
     Ok(if one_face { along } else { Along::No })
+}
+
+/// Not upstream (tangency-labs/solidcraft#37090): extends [`runs_along_seam`] to a two-face
+/// edge when the interval runs along it (`mid == end == edge`) up to a crossing edge of the
+/// other B-rep (`other_end == Edge`, `other_mid != Edge`). Returning [`Along::Outside`] lets
+/// [`crossing_region`] drop this edge's parallel self-crossing only when the other edge proves
+/// a finite crossing reach short of `limit`.
+fn runs_along_edge_at_crossing<O: ClassObject>(
+    geometry: &impl ProtoBrep<O>,
+    end: &PointClassification<O>,
+    mid: &PointClassification<O>,
+    other_end: &PointClassification<O>,
+    other_mid: &PointClassification<O>,
+) -> Result<Along> {
+    let seam = runs_along_seam(geometry, end, mid, other_end, other_mid)?;
+    if seam != Along::No {
+        return Ok(seam);
+    }
+    let Some(e) = end.edge_object() else {
+        return Ok(Along::No);
+    };
+    if mid.edge_object() != Some(e) {
+        return Ok(Along::No);
+    }
+    if other_end.point_class() == PointClassType::Edge
+        && other_mid.point_class() != PointClassType::Edge
+    {
+        return Ok(Along::Outside);
+    }
+    Ok(Along::No)
+}
+
+/// Not upstream (tangency-labs/solidcraft#37090): when both ends of an intersection interval
+/// snapped independently onto vertices `V1`, `V2` of the two faces that lie farther apart than
+/// `xsect_tol(V1, V2)`, checks whether the intersection curve actually crosses a non-seam
+/// boundary edge of `F1` incident to `V1` and a non-seam boundary edge of `F2` incident to `V2`
+/// at one common point between them (within each vertex's snap band). If so, updates `pc1` and
+/// `pc2` to those edge crossings and returns the crossing parameter on the source curve.
+#[allow(clippy::too_many_arguments)]
+fn unsnap_apart_vertex_crossing<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ProtoBrep<O>,
+    cc_curve: Option<O>,
+    ivl: &Extent1d,
+    face1: Option<O>,
+    face2: Option<O>,
+    pc1: &mut PointClassification<O>,
+    pc2: &mut PointClassification<O>,
+    at_end: bool,
+) -> Result<Option<f64>> {
+    struct EdgeHit<O> {
+        edge: O,
+        t_curve: f64,
+        s_edge: f64,
+        point: Point3,
+        gap: f64,
+        edge_tol: f64,
+    }
+
+    if pc1.point_class() != PointClassType::Vertex || pc2.point_class() != PointClassType::Vertex {
+        return Ok(None);
+    }
+    let (Some(src_curve_h), Some(f1_h), Some(f2_h), Some(v1_h), Some(v2_h)) =
+        (cc_curve, face1, face2, pc1.object(), pc2.object())
+    else {
+        return Ok(None);
+    };
+    let Some(src_curve) = geometry.curve(src_curve_h) else {
+        return Ok(None);
+    };
+    let (
+        Some((b1, EntityRef::Vertex(vid1))),
+        Some((b1f, EntityRef::Face(fid1))),
+        Some((b2, EntityRef::Vertex(vid2))),
+        Some((b2f, EntityRef::Face(fid2))),
+    ) = (
+        geometry.topology_entity(v1_h),
+        geometry.topology_entity(f1_h),
+        geometry.topology_entity(v2_h),
+        geometry.topology_entity(f2_h),
+    )
+    else {
+        return Ok(None);
+    };
+    if !core::ptr::eq(b1, b1f) || !core::ptr::eq(b2, b2f) {
+        return Ok(None);
+    }
+    let v1 = b1.vertex(vid1)?;
+    let v2 = b2.vertex(vid2)?;
+    let apart = v1.point.distance(v2.point);
+    if !apart.is_finite() || apart <= EFF_ZERO {
+        return Ok(None);
+    }
+
+    let collect_hits = |b: &crate::topology::Brep,
+                        vid: crate::topology::VertexId,
+                        fid: crate::topology::FaceId,
+                        v_pt: Point3,
+                        v_tol: f64,
+                        src_zone: f64|
+     -> Result<Vec<EdgeHit<O>>> {
+        let mut hits = Vec::new();
+        let snap_tol = xsect_tol_3d_from_zones(k, src_zone, v_tol);
+        for eid in crate::topology::vertex::edges(b, vid, None)? {
+            if crate::topology::vertex::is_seam_edge(b, eid)? {
+                continue;
+            }
+            if !crate::topology::edge::faces(b, eid, None)?.contains(&fid) {
+                continue;
+            }
+            let Some(edge_h) = geometry.topology_handle_in(b, EntityRef::Edge(eid)) else {
+                continue;
+            };
+            let ed = b.edge(eid)?;
+            let Some(ec) = ed.curve.as_ref() else {
+                continue;
+            };
+            let hit_tol = xsect_tol_3d_from_zones(k, src_zone, ed.tolerance);
+            let sols = match src_curve.global_curve_intersect::<CurveHandle>(
+                k,
+                ivl,
+                ec,
+                &ed.interval,
+                hit_tol,
+                &CurveIntersectOptions::default(),
+            ) {
+                Ok(s) => s,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            for sol in sols.as_slice() {
+                if sol.solution_type != SolutionType::SingleValue {
+                    continue;
+                }
+                let t_c = sol.start.param(0)?;
+                let s_e = sol.start.param(1)?;
+                let p_c = src_curve.evaluate_point(k, t_c)?;
+                let p_e = ec.evaluate_point(k, s_e)?;
+                let gap = p_c.distance(p_e);
+                let dist_v = p_c.distance(v_pt);
+                if gap <= hit_tol && dist_v <= snap_tol && dist_v < apart {
+                    hits.push(EdgeHit {
+                        edge: edge_h,
+                        t_curve: t_c,
+                        s_edge: s_e,
+                        point: p_c,
+                        gap,
+                        edge_tol: ed.tolerance,
+                    });
+                }
+            }
+        }
+        Ok(hits)
+    };
+
+    let hits1 = collect_hits(
+        b1,
+        vid1,
+        fid1,
+        v1.point,
+        v1.tolerance,
+        pc1.src_zone_tol_3d(),
+    )?;
+    if hits1.is_empty() {
+        return Ok(None);
+    }
+    let hits2 = collect_hits(
+        b2,
+        vid2,
+        fid2,
+        v2.point,
+        v2.tolerance,
+        pc2.src_zone_tol_3d(),
+    )?;
+    if hits2.is_empty() {
+        return Ok(None);
+    }
+
+    let mut best: Option<(f64, &EdgeHit<O>, &EdgeHit<O>, f64)> = None;
+    for h1 in &hits1 {
+        for h2 in &hits2 {
+            let pair_dist = h1.point.distance(h2.point);
+            let pair_tol = xsect_tol_3d_from_zones(k, h1.edge_tol, h2.edge_tol);
+            if pair_dist > pair_tol {
+                continue;
+            }
+            let t_m = 0.5 * (h1.t_curve + h2.t_curve);
+            let valid_trim = if at_end {
+                t_m > ivl.min() + EFF_ZERO && t_m <= ivl.max()
+            } else {
+                t_m >= ivl.min() && t_m < ivl.max() - EFF_ZERO
+            };
+            if !valid_trim {
+                continue;
+            }
+            if best.is_none_or(|(d, _, _, _)| pair_dist < d) {
+                best = Some((pair_dist, h1, h2, t_m));
+            }
+        }
+    }
+    let Some((_, h1, h2, t_m)) = best else {
+        return Ok(None);
+    };
+
+    pc1.set_class_object(PointClassType::Edge, Some(h1.edge));
+    pc1.set_t_param(h1.s_edge, false);
+    pc1.set_gap_3d(h1.gap);
+    pc2.set_class_object(PointClassType::Edge, Some(h2.edge));
+    pc2.set_t_param(h2.s_edge, false);
+    pc2.set_gap_3d(h2.gap);
+    Ok(Some(t_m))
 }
 
 /// Not upstream (WR-410; the SolidCraft fork's `sm_CrossingSine`): the sine of the angle

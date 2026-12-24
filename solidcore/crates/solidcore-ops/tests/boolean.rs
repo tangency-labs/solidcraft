@@ -19199,3 +19199,178 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
         assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
     }
 }
+
+/// #37090: two identical chamfered cubes with crossing R = 2 rounds meeting near the chamfer
+/// plane x + z = c across all four tolerance regimes (2√2 τ < δ <= 4 τ, 2 τ < δ <= 2√2 τ,
+/// √2 τ < δ <= 2 τ, and δ <= √2 τ).
+///
+/// Closed-form volumes on the `[0, 10]³` cube with chamfer `x + z = c` (`c <= 4`) and round `R = 2`:
+/// - Union fills both rounds (each box covers the other's round): `V_U = 1000 - 5 c²`.
+/// - Each round removed from `x + z >= c` has volume
+///   `V_r(c) = ∫₀ʳ (10 + r - c - u)(r - √(r² - u²)) du = (10 + r - c) r² (1 - π/4) - r³ / 6`,
+///   so for `r = 2`: `V_r(c) = (12 - c)(4 - π) - 4/3`.
+/// - For `c <= 2r` the two rounds overlap only on a wedge of volume `O((2r - c)⁴) <= 10⁻¹⁵`, so
+///   `V_I = V_U - 2 V_r(c) = 1000 - 5 c² - 2 (12 - c)(4 - π) + 8/3`,
+///   `V_S = V_A - V_I = V_r(c) = (12 - c)(4 - π) - 4/3`.
+#[test]
+fn crossing_rounds_near_chamfer_boolean_across_tolerance_band() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+
+    let make_part = |c: f64, fillet_pt: [f64; 3]| -> Body {
+        let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let ce = common::edge_at(&b, [0.0, 5.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[ce], &[c], &[], Corners::Filled).unwrap();
+        let fe = common::edge_at(&b, fillet_pt);
+        blend(&b, Blend::Round, &[fe], &[2.0], &[], Corners::Filled).unwrap();
+        b
+    };
+
+    for c in [
+        3.99985, 3.99988, 3.99989, 3.99990, 3.99991, 3.99992, 3.99993, 3.99994, 3.99995, 4.0,
+    ] {
+        let v_u = 1000.0 - 5.0 * c * c;
+        let v_r = (12.0 - c) * (4.0 - PI) - 4.0 / 3.0;
+        let v_i = v_u - 2.0 * v_r;
+        let v_s = v_r;
+
+        for (name, op, want) in [
+            ("intersect", BooleanOp::Intersect, v_i),
+            ("union", BooleanOp::Union, v_u),
+            ("subtract", BooleanOp::Subtract, v_s),
+        ] {
+            let out = boolean(
+                make_part(c, [0.0, 0.0, 6.99995]),
+                make_part(c, [6.99995, 0.0, 0.0]),
+                op,
+            )
+            .unwrap_or_else(|e| panic!("c={c:.5} {name} failed: {e:?}"))
+            .unwrap_or_else(|| panic!("c={c:.5} {name} returned empty"));
+            assert_eq!(
+                out.solid_count().unwrap(),
+                1,
+                "c={c:.5} {name}: solid count"
+            );
+            assert!(
+                out.is_manifold_solid().unwrap(),
+                "c={c:.5} {name}: not manifold solid"
+            );
+            let rep = out.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "c={c:.5} {name}: invalid: {}", rep.text);
+            let got = out.volume(1e-6).unwrap();
+            assert!(
+                (got - want).abs() < 1e-4,
+                "c={c:.5} {name}: volume {got:.6} vs closed form {want:.6}"
+            );
+        }
+    }
+}
+
+/// #37090 companion: scaled fillet radii (r = 0.5, 1.0, 3.0) and pure analytic box-minus-cylinder
+/// solids (no blend) across the same tolerance transition band.
+#[test]
+fn crossing_rounds_near_chamfer_scaled_radii_and_analytic_cylinders() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+
+    for r in [0.5_f64, 1.0, 3.0] {
+        for delta in [1.0e-4_f64, 1.0e-5] {
+            let c = 2.0 * r - delta;
+            let make_part = |fillet_pt: [f64; 3]| -> Body {
+                let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+                let ce = common::edge_at(&b, [0.0, 5.0, 0.0]);
+                blend(&b, Blend::Chamfer, &[ce], &[c], &[], Corners::Filled).unwrap();
+                let fe = common::edge_at(&b, fillet_pt);
+                blend(&b, Blend::Round, &[fe], &[r], &[], Corners::Filled).unwrap();
+                b
+            };
+            let v_u = 1000.0 - 5.0 * c * c;
+            let v_r = (10.0 + r - c) * r * r * (1.0 - 0.25 * PI) - r * r * r / 6.0;
+            let v_i = v_u - 2.0 * v_r;
+            let mid = 0.5 * (c + 10.0);
+
+            for (name, op, want) in [
+                ("intersect", BooleanOp::Intersect, v_i),
+                ("union", BooleanOp::Union, v_u),
+            ] {
+                let out = boolean(make_part([0.0, 0.0, mid]), make_part([mid, 0.0, 0.0]), op)
+                    .unwrap_or_else(|e| panic!("r={r} delta={delta:.1e} {name} failed: {e:?}"))
+                    .unwrap_or_else(|| panic!("r={r} delta={delta:.1e} {name} empty"));
+                let rep = out.check(CheckLevel::All).unwrap();
+                assert!(
+                    rep.is_valid(),
+                    "r={r} delta={delta:.1e} {name}: invalid: {}",
+                    rep.text
+                );
+                let got = out.volume(1e-6).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "r={r} delta={delta:.1e} {name}: volume {got:.6} vs {want:.6}"
+                );
+            }
+        }
+    }
+
+    // Pure analytic box-minus-cylinder (no blend), covering the τ = 1e-5 transition band.
+    let cyl = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], r: f64, h: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        };
+        extrude(&[circle], axis, h, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let make_analytic = |c: f64, is_b: bool| -> Body {
+        let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let ce = common::edge_at(&b, [0.0, 5.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[ce], &[c], &[], Corners::Filled).unwrap();
+        let (sbox, cyl_body) = if is_b {
+            (
+                make_box([-1.0, -1.0, -1.0], [12.0, 3.0, 3.0]).unwrap(),
+                cyl(
+                    [-2.0, 2.0, 2.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    2.0,
+                    14.0,
+                ),
+            )
+        } else {
+            (
+                make_box([-1.0, -1.0, -1.0], [3.0, 3.0, 12.0]).unwrap(),
+                cyl(
+                    [2.0, 2.0, -2.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    2.0,
+                    14.0,
+                ),
+            )
+        };
+        let scoop = boolean(sbox, cyl_body, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        boolean(b, scoop, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    for c in [3.99996, 3.99997, 3.999975, 3.999982, 3.99999] {
+        let v_u = 1000.0 - 5.0 * c * c;
+        let v_r = (12.0 - c) * (4.0 - PI) - 4.0 / 3.0;
+        let v_i = v_u - 2.0 * v_r;
+        let out = boolean(
+            make_analytic(c, false),
+            make_analytic(c, true),
+            BooleanOp::Intersect,
+        )
+        .unwrap_or_else(|e| panic!("analytic c={c:.6} intersect failed: {e:?}"))
+        .unwrap_or_else(|| panic!("analytic c={c:.6} intersect empty"));
+        let rep = out.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "analytic c={c:.6}: invalid: {}", rep.text);
+        let got = out.volume(1e-6).unwrap();
+        assert!(
+            (got - v_i).abs() < 1e-4,
+            "analytic c={c:.6}: volume {got:.6} vs {v_i:.6}"
+        );
+    }
+}

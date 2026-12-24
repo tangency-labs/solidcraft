@@ -599,6 +599,79 @@ fn surface_of(b: &Brep, f: FaceId) -> Result<Option<FaceId>> {
     Ok(b.face(f)?.surface.is_some().then_some(f))
 }
 
+/// Not upstream (tangency-labs/solidcraft#37090): whether two distinct faces hold the
+/// same surface parameterisation (e.g. two pieces split from one face, where upstream's
+/// `pDelF->GetSurface() == pSurvF->GetSurface()` held by pointer identity). Checks
+/// identical concrete kind, equal natural UV domains, and exact point agreement across
+/// `del_dom`.
+fn faces_share_parameterization(
+    k: &Kernel,
+    b: &Brep,
+    del_f: FaceId,
+    surv_f: FaceId,
+    del_dom: &Extent2d,
+) -> Result<bool> {
+    let (Some(del_s), Some(surv_s)) = (
+        b.face(del_f)?.surface.as_ref(),
+        b.face(surv_f)?.surface.as_ref(),
+    ) else {
+        return Ok(false);
+    };
+    if core::mem::discriminant(del_s.kind()) != core::mem::discriminant(surv_s.kind()) {
+        return Ok(false);
+    }
+    let del_nat = del_s.natural_uv_domain_with_nurb(k)?;
+    let surv_nat = surv_s.natural_uv_domain_with_nurb(k)?;
+    if !del_nat.are_equal(&surv_nat, EFF_ZERO_PARAM) {
+        return Ok(false);
+    }
+    let u = del_dom.u_interval();
+    let v = del_dom.v_interval();
+    if !(u.min().is_finite() && u.max().is_finite() && v.min().is_finite() && v.max().is_finite())
+        || u.min() > u.max()
+        || v.min() > v.max()
+    {
+        return Ok(false);
+    }
+    let nu = surv_nat.u_interval();
+    let nv = surv_nat.v_interval();
+    if u.min() < nu.min() - EFF_ZERO_PARAM
+        || u.max() > nu.max() + EFF_ZERO_PARAM
+        || v.min() < nv.min() - EFF_ZERO_PARAM
+        || v.max() > nv.max() + EFF_ZERO_PARAM
+    {
+        return Ok(false);
+    }
+    let u0 = u.min().clamp(nu.min(), nu.max());
+    let u1 = u.max().clamp(nu.min(), nu.max());
+    let v0 = v.min().clamp(nv.min(), nv.max());
+    let v1 = v.max().clamp(nv.min(), nv.max());
+    let samples = [
+        Point2::new(u0, v0),
+        Point2::new(u1, v0),
+        Point2::new(u0, v1),
+        Point2::new(u1, v1),
+        Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1)),
+    ];
+    for uv in samples {
+        let p_del = match del_s.evaluate_point(k, uv) {
+            Ok(p) => p,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let p_surv = match surv_s.evaluate_point(k, uv) {
+            Ok(p) => p,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let tol = EFF_ZERO * (1.0 + p_del.length().max(p_surv.length()));
+        if p_del.distance(p_surv) > tol {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn set_ccw(b: &mut Brep, eu: EdgeuseId, to: Option<EdgeuseId>) -> Result<()> {
     b.edgeuse_mut(eu)?.ccw = to;
     Ok(())
@@ -1040,6 +1113,17 @@ fn delete_manifold_edge(
     let merge_loops = !split_loop && !v_is_strut && !v_rad_is_strut && !both_inner;
     let merge_face = merge_loops && !same_face;
 
+    // get edges connected to pEdge through loops
+    let mut eu_cw = eu1::cw_edgeuse(b, eu)?;
+    let mut eu_rad_cw = eu1::cw_edgeuse(b, eu_rad)?;
+    let mut eu_mate_cw = eu1::cw_edgeuse(b, eu_mate)?;
+    let mut eu_rad_mate_cw = eu1::cw_edgeuse(b, eu_rad_mate)?;
+
+    let eu_single = ccw(b, eu)? == Some(eu);
+    let eu_rad_single = ccw(b, eu_rad)? == Some(eu_rad);
+    let single_closed_loop = lu != lu_rad && (eu_single || eu_rad_single);
+    let single_closed_loop_isolated = lu != lu_rad && eu_single && eu_rad_single;
+
     // When merging loops/faces - pick the surviving and delete loop/face.
     let mut surv_lu = None;
     let mut del_lu = None;
@@ -1053,7 +1137,11 @@ fn delete_manifold_edge(
             if let Some(keep) = surface_to_keep {
                 surface_of(b, face)? != Some(keep)
             } else {
-                false
+                // Not upstream (tangency-labs/solidcraft#37090): when deleting the sole
+                // edge of a degenerate 1-edge face adjacent to a multi-edge face without
+                // a caller-specified surface, keep the multi-edge face's surface instead
+                // of transferring its loops onto the degenerate face's surface.
+                eu_single && !eu_rad_single && face2::loops(b, face, false, None)?.len() == 1
             }
         } else {
             false
@@ -1074,17 +1162,6 @@ fn delete_manifold_edge(
         let d_fu = deref(loopuse::faceuse(b, d)?, OP)?;
         del_f = eu1::faceuse_face(b, d_fu)?;
     }
-
-    // get edges connected to pEdge through loops
-    let mut eu_cw = eu1::cw_edgeuse(b, eu)?;
-    let mut eu_rad_cw = eu1::cw_edgeuse(b, eu_rad)?;
-    let mut eu_mate_cw = eu1::cw_edgeuse(b, eu_mate)?;
-    let mut eu_rad_mate_cw = eu1::cw_edgeuse(b, eu_rad_mate)?;
-
-    let eu_single = ccw(b, eu)? == Some(eu);
-    let eu_rad_single = ccw(b, eu_rad)? == Some(eu_rad);
-    let single_closed_loop = lu != lu_rad && (eu_single || eu_rad_single);
-    let single_closed_loop_isolated = lu != lu_rad && eu_single && eu_rad_single;
 
     // notify the face and the radial face of the upcoming edit
     ignore_status(face_notify(k, b, env, face, NotifyOperation::PreEdit, body))?;
@@ -1352,9 +1429,14 @@ fn delete_manifold_edge(
 
     face_remove_loop(b, del_f, del_loop)?;
 
-    if !same_face && surface_of(b, del_f)? == surface_of(b, surv_f)? {
-        let uv_union = face2::uv_domain(b, del_f)?.union(&face2::uv_domain(b, surv_f)?);
-        face2::set_uv_domain(b, surv_f, &uv_union)?;
+    if !same_face {
+        let del_dom = face2::uv_domain(b, del_f)?;
+        if surface_of(b, del_f)? == surface_of(b, surv_f)?
+            || faces_share_parameterization(k, b, del_f, surv_f, &del_dom)?
+        {
+            let uv_union = del_dom.union(&face2::uv_domain(b, surv_f)?);
+            face2::set_uv_domain(b, surv_f, &uv_union)?;
+        }
     }
 
     if let Some(l) = del_loop {
@@ -3331,5 +3413,110 @@ mod tests {
             assert_eq!(expected.len(), 1);
             assert_eq!(b.shell(s).unwrap().faces, expected);
         }
+    }
+
+    #[test]
+    fn delete_edge_between_split_same_surface_faces_unions_uv_domain() {
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p9::{make_edge_in_face_with_vu, EdgeInFaceInput};
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        b.set_editing_enabled(true);
+
+        // Pick the z = 10 top face and split it diagonally into two faces sharing the same
+        // plane parameterisation, then narrow each half's UV domain to a sub-box.
+        let top = brep1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let bb = crate::query::api_queries::face_bounding_box(&k, &b, f, true).unwrap();
+                bb.min.z > 9.9
+            })
+            .unwrap();
+        let vus = crate::topology::face::p4::upward_edgeuses(&b, top, false, None)
+            .unwrap()
+            .into_iter()
+            .map(|eu| eu1::vertexuse(&b, eu).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        let vu0 = vus[0];
+        let vu2 = vus[2];
+        let p0 = b
+            .vertex(vertexuse::vertex(&b, vu0).unwrap().unwrap())
+            .unwrap()
+            .point;
+        let p2 = b
+            .vertex(vertexuse::vertex(&b, vu2).unwrap().unwrap())
+            .unwrap()
+            .point;
+
+        let split_edge = {
+            let mut state = ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
+                type_code: kind,
+                key: crate::geom::attribute::ObjectKey(10_000 + u64::from(e.index())),
+            };
+            make_edge_in_face_with_vu(
+                &k,
+                &mut b,
+                EdgeInFaceInput {
+                    face: Some(top),
+                    vertices: [Some(vu0), Some(vu2)],
+                    curve: Some(Curve::from(Line::from_points(p0, p2, 3))),
+                    uv_trim: None,
+                    drop_fail: None,
+                    interval: Extent1d::from_min_max(0.0, 1.0),
+                    orientation: OrientType::Same,
+                    curve_zone_tol_3d: crate::geom::tol::zone_tol3d(&k, 1e-6),
+                },
+                &mut env,
+                &curve_ref,
+            )
+            .unwrap()
+            .edge
+        };
+
+        let faces = edge::faces(&b, split_edge, None).unwrap();
+        assert_eq!(faces.len(), 2);
+        let full = face2::uv_domain(&b, faces[0]).unwrap();
+        let mid = full.mid();
+        let d0 = Extent2d::from_bounds(
+            full.u_interval().min(),
+            full.v_interval().min(),
+            mid.x,
+            mid.y,
+        );
+        let d1 = Extent2d::from_bounds(
+            mid.x,
+            mid.y,
+            full.u_interval().max(),
+            full.v_interval().max(),
+        );
+        face2::set_uv_domain(&mut b, faces[0], &d0).unwrap();
+        face2::set_uv_domain(&mut b, faces[1], &d1).unwrap();
+        let expected_union = d0.union(&d1);
+
+        {
+            let mut state = ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let mut del = DeleteEnv::from_notify(&mut env);
+            delete_edge(&mut k, &mut b, &mut del, split_edge, None).unwrap();
+        }
+
+        let survivor = if b.face(faces[0]).is_ok() {
+            faces[0]
+        } else {
+            faces[1]
+        };
+        let got = face2::uv_domain(&b, survivor).unwrap();
+        assert!(
+            got.are_equal(&expected_union, 1e-9),
+            "surviving face UV domain {got:?} must union both halves {expected_union:?}"
+        );
     }
 }
