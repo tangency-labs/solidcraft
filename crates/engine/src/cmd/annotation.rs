@@ -741,7 +741,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 #[derive(Clone, Debug)]
 pub struct PlaneNow {
     pub sketch: solidcraft_sketch::Sketch,
-    /// The ids of the dimensions whose links' names find nothing now.
+    /// The ids of the dimensions with a link whose source isn't found on the model now.
     pub lost: Vec<String>,
 }
 
@@ -771,11 +771,14 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
             c.kind.set_value(v);
         }
     }
-    let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).collect();
+    // A name that finds nothing fails the refresh, which lists the link in `lost`. A link the refresh
+    // goes on without is only marked, as when its placement was deleted or its edge lies inside a
+    // whole face now.
+    let gone = |l: &solidcraft_sketch::Link| l.lost || lost.iter().any(|p| p.link == l.id);
     let lost = sketch
         .constraints
         .iter()
-        .filter(|c| c.kind.is_dimension() && dimension_links(&sketch, c).iter().any(|l| lost_links.contains(&l.id.as_str())))
+        .filter(|c| c.kind.is_dimension() && dimension_links(&sketch, c).into_iter().any(gone))
         .map(|c| c.id.clone())
         .collect();
     PlaneNow { sketch, lost }

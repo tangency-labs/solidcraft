@@ -1072,6 +1072,93 @@ fn a_dimension_on_a_lost_plane_gives_no_limits_from_a_value_that_may_be_old() {
 }
 
 #[test]
+fn a_dimension_to_a_deleted_occurrence_is_lost_and_only_typed_limits_stay() {
+    // Plate, 10 mm wide, stands at x 0 and at x 50. From the first one's left side to the second
+    // one's right side it is 60, toleranced +0.02/-0.01.
+    let mut s = Session::default();
+    let first = run(&mut s, "component.create", json!({"name": "A", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 5], "body": "Plate", "path": [first]}, {"edge": [60, 0, 5], "body": "Plate", "path": [second]}],
+               "text_at": [30, -15], "tolerance": {"plus": 0.02, "minus": 0.01}}),
+    );
+    let listed = |s: &mut Session| run(s, "annotation.list", json!({"kind": "dimension"}))["items"][0].clone();
+    let across = listed(&mut s);
+    assert_eq!(across["status"], "ok", "{across}");
+    assert_limit(&across["limits"], "lower_mm", 59.99);
+    assert_limit(&across["limits"], "upper_mm", 60.02);
+
+    // The second one goes. The first one still has the same edge, and it isn't taken instead.
+    run(&mut s, "selection.delete", json!({"items": [{"type": "occurrence", "path": [second]}]}));
+    let lost = listed(&mut s);
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert!(lost["limits"]["why"].as_str().unwrap().contains("isn't known"), "{lost}");
+    assert!(lost["limits"].get("lower_mm").is_none() && lost["limits"].get("upper_mm").is_none(), "{lost}");
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["counts"], json!([{"kind": "lost", "count": 1}]), "{checked}");
+
+    // Limits typed as such stay, and the dimension is still lost.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": lost["id"], "tolerance": {"upper": 60.1, "lower": 59.9}}));
+    let typed = listed(&mut s);
+    assert_eq!((typed["status"].as_str(), typed["limits"]["from"].as_str()), (Some("lost"), Some("limits")), "{typed}");
+    assert_limit(&typed["limits"], "lower_mm", 59.9);
+    assert_limit(&typed["limits"], "upper_mm", 60.1);
+}
+
+#[test]
+fn a_dimension_to_an_edge_now_inside_a_whole_face_is_lost_and_only_typed_limits_stay() {
+    // The box's 80 between its two upright front edges, toleranced ±0.1, with a frame on it.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [80, 0, 15], "body": "Box"}], "text_at": [40, -15],
+               "tolerance": {"plus": 0.1, "minus": 0.1}}),
+    );
+    let listed = |s: &mut Session| run(s, "annotation.list", json!({"kind": "dimension"}))["items"][0].clone();
+    let across = listed(&mut s);
+    assert_eq!(across["status"], "ok", "{across}");
+    assert_limit(&across["limits"], "lower_mm", 79.9);
+    assert_limit(&across["limits"], "upper_mm", 80.1);
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"dimension": across["id"]}, "at": [90, 10], "characteristic": "straightness", "tolerance_mm": 0.05}),
+    );
+    assert_eq!(frame["status"], "ok", "{frame}");
+
+    // As a design saved when the front face was built in two pieces has it: the second edge is the
+    // one between them, which lies inside the whole face now.
+    let front = format!("F{}:-y", s.doc.features[0].id);
+    let link = s.doc_mut().annotations.plane_mut(plane).unwrap().sketch.links.last_mut().unwrap();
+    link.edge_name = Some(format!("{front}#1|{front}#2"));
+    link.source = solidcraft_sketch::LinkSource::Edge { body: "Box".into(), at: Vec3::new(40.0, 0.0, 15.0) };
+    let lost = listed(&mut s);
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert!(lost["limits"]["why"].as_str().unwrap().contains("isn't known"), "{lost}");
+    assert!(lost["limits"].get("lower_mm").is_none() && lost["limits"].get("upper_mm").is_none(), "{lost}");
+    // The frame on it is lost with it.
+    let inspected = run(&mut s, "annotation.frame.inspect", json!({"frame": frame["id"]}));
+    assert_eq!(inspected["status"], "lost", "{inspected}");
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["counts"], json!([{"kind": "lost", "count": 2}]), "{checked}");
+
+    // Limits typed as such stay, and the dimension is still lost.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": lost["id"], "tolerance": {"upper": 80.2, "lower": 79.8}}));
+    let typed = listed(&mut s);
+    assert_eq!((typed["status"].as_str(), typed["limits"]["from"].as_str()), (Some("lost"), Some("limits")), "{typed}");
+    assert_limit(&typed["limits"], "lower_mm", 79.8);
+    assert_limit(&typed["limits"], "upper_mm", 80.2);
+}
+
+#[test]
 fn a_toleranced_angle_lists_its_limits_in_degrees() {
     // The 90° between the plate's left side and its bottom, toleranced +0.5°/-0.25°.
     let mut s = model_fixture();
