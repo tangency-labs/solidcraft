@@ -536,16 +536,27 @@ fn nearest_distances_to_a_cylinder_are_its_closed_form() {
     assert_eq!(got.len(), points.len());
     for ((p, d), want) in points.iter().zip(&got).zip(&want) {
         let d = d.unwrap();
-        assert!((d - want).abs() < 1e-9 * want.max(1.0), "{p:?}: {d}, not {want}");
+        assert!(
+            (d - want).abs() < 1e-9 * want.max(1.0),
+            "{p:?}: {d}, not {want}"
+        );
     }
     assert!(b.nearest_distances(&order, &[], 0.0).unwrap().is_empty());
     let argument = |r: Result<Vec<Option<f64>>, Error>| matches!(r, Err(Error::Argument));
     for slack in [-1.0, f64::NAN, f64::INFINITY] {
-        assert!(argument(b.nearest_distances(&order, &points, slack)), "{slack}");
+        assert!(
+            argument(b.nearest_distances(&order, &points, slack)),
+            "{slack}"
+        );
     }
-    assert!(argument(b.nearest_distances(&order, &[[f64::NAN, 0.0, 0.0]], 0.0)));
+    assert!(argument(b.nearest_distances(
+        &order,
+        &[[f64::NAN, 0.0, 0.0]],
+        0.0
+    )));
     let token = solidcore_ops::cancel::CancelToken::after_polls(20);
-    let stopped = solidcore_ops::cancel::within(&token, || b.nearest_distances(&order, &points, 0.0));
+    let stopped =
+        solidcore_ops::cancel::within(&token, || b.nearest_distances(&order, &points, 0.0));
     assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
 }
 

@@ -3876,12 +3876,18 @@ mod tests {
         let got = nearest_face_distances(&mut k, &mut b, id, &faces, &points, 0.0).unwrap();
         for (p, d) in points.iter().zip(&got) {
             let (d, want) = (d.unwrap(), exact(*p));
-            assert!((d - want).abs() < 1e-9 * want.max(1.0), "{p:?}: {d}, not {want}");
+            assert!(
+                (d - want).abs() < 1e-9 * want.max(1.0),
+                "{p:?}: {d}, not {want}"
+            );
         }
         let loose = nearest_face_distances(&mut k, &mut b, id, &faces, &points, 1.0).unwrap();
         for (p, d) in points.iter().zip(&loose) {
             let (d, want) = (d.unwrap(), exact(*p));
-            assert!((want - 1e-9..=want + 1.0 + 1e-9).contains(&d), "{p:?}: {d}, not {want}");
+            assert!(
+                (want - 1e-9..=want + 1.0 + 1e-9).contains(&d),
+                "{p:?}: {d}, not {want}"
+            );
         }
         let top: Vec<Point3> = (0..100)
             .map(|i| Point3::new(0.5 + f64::from(i % 10), 1.0 + f64::from(i / 10), 30.0))
@@ -3890,10 +3896,17 @@ mod tests {
         let on = nearest_face_distances(&mut k, &mut b, id, &faces, &top, 1e-6).unwrap();
         let solves = forced::take_solves();
         assert!(on.iter().all(|d| d.is_some_and(|d| d < 1e-9)), "{on:?}");
-        assert!((100..=105).contains(&solves), "{solves} solves of 100 points on one face");
+        assert!(
+            (100..=105).contains(&solves),
+            "{solves} solves of 100 points on one face"
+        );
         for slack in [-1.0, f64::NAN, f64::INFINITY] {
             let e = nearest_face_distances(&mut k, &mut b, id, &faces, &points, slack).unwrap_err();
-            assert_eq!(e.query_failure(), Some(&QueryFailure::InvalidReach), "{slack}");
+            assert_eq!(
+                e.query_failure(),
+                Some(&QueryFailure::InvalidReach),
+                "{slack}"
+            );
         }
     }
 
