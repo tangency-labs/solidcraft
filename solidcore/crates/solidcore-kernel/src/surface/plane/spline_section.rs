@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use super::p2::{ClipPurpose, PlaneOwner};
 use super::Plane;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::Result;
+use crate::error::{Result, SolidError};
 use crate::geom::expansion as exact;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::Point3;
@@ -682,7 +682,7 @@ fn dips_between(
 /// extrusion kept as its net, as a body read from a record holds it), solved on the profile
 /// as the surface of extrusion's own section is, and which of its rulings are crossings. `None`
 /// where that is not certain: the rows are not exact translates, the line does not run along the
-/// plane, or no ruling is tangent to it.
+/// plane, the profile's section is refused, or no ruling is tangent to it.
 ///
 /// One contact gives one ruling ([`separate_places`]), and the rulings are given only where they
 /// are shown to be all of them, with a true touch among them ([`HeightProfile::crossings`]).
@@ -744,7 +744,7 @@ fn rulings(
     extrusion.make_nurb(k)?;
     let this = Surface::from(extrusion.clone_exact());
     let mut places = Vec::new();
-    let section = extrusion.intersect_with_plane_on(
+    let solved = extrusion.intersect_with_plane_on(
         k,
         &this,
         &Extent2d::from_bounds(profile.min(), v0, profile.max(), v1),
@@ -753,7 +753,16 @@ fn rulings(
         plane_domain,
         approx_tol_3d,
         &mut places,
-    )?;
+    );
+    // this only adds to a section the general intersector has: refused, there is nothing to add
+    // (a side that lies on the plane to fourth order asks for the plane's face, which it has not)
+    let section = match solved {
+        Ok(section) => section,
+        Err(e) if e.is_cancelled() || matches!(e, SolidError::PreparationRequired { .. }) => {
+            return Err(e);
+        }
+        Err(_) => return Ok(None),
+    };
     let tangent = section.curve_types.contains(&TsectCurveType::Tangent);
     let patch = section
         .curve_types
