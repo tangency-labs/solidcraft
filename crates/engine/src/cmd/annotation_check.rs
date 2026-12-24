@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Annotatio
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("component?: id (default: every component) → {findings: [{kind, object: {kind: plane|frame|datum|dimension|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, plane dimension or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames and datums are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame or datum feature on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way). fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer.")];
+    .params("component?: id (default: every component) → {findings: [{kind, object: {kind: plane|frame|datum|dimension|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames), then the dimensions of ordinary sketches that have a tolerance or are exact (sketch: the sketch's id, in place of plane), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, dimension or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames and datums are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame or datum feature on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way). fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer.")];
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
@@ -39,6 +39,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             kind,
             object: CheckedRecord { kind: record.into(), id },
             plane: Some(plane.id),
+            sketch: None,
             component: plane.component,
             why,
             fix,
@@ -86,6 +87,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "frame", frame.id.into(), why, fix)));
         }
     }
+    findings.extend(super::annotation_sketch::findings(s, request.component));
     for note in s.doc.bend_notes.iter().filter(|n| wanted(n.component)) {
         let status = s.doc.bend_note_shown(&s.model, note).err().unwrap_or(Status::Ok);
         if let Some((kind, why)) = kind_of(status, "its bend") {
@@ -93,6 +95,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 kind,
                 object: CheckedRecord { kind: "bend_note".into(), id: serde_json::json!(note.id) },
                 plane: note.plane,
+                sketch: None,
                 component: note.component,
                 why,
                 fix: status_fix(kind, "bend_note"),
@@ -108,7 +111,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The finding a status makes, and why, when it is not ok. `what` names what the record depends on.
-fn kind_of(status: Status, what: &str) -> Option<(CheckKind, String)> {
+pub(super) fn kind_of(status: Status, what: &str) -> Option<(CheckKind, String)> {
     match status {
         Status::Ok | Status::Overridden => None,
         Status::Lost(why, _) => Some((CheckKind::Lost, why)),
@@ -120,7 +123,7 @@ fn kind_of(status: Status, what: &str) -> Option<(CheckKind, String)> {
 }
 
 /// What fixes a status finding on a record of kind `record`.
-fn status_fix(kind: CheckKind, record: &str) -> String {
+pub(super) fn status_fix(kind: CheckKind, record: &str) -> String {
     let again = match record {
         "plane" => "delete it with annotation.plane.delete (its frames, datums and notes go with it), or undo the change that took what it lies on",
         "dimension" => "delete it with sketch.delete on its plane, or undo the change that took what it measures",

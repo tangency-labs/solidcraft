@@ -5924,8 +5924,9 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
             plane.sketch = fresh.sketch;
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
+        let sketches = s.doc.sketch_pmi(&s.model);
         let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &s.doc.units)?;
+            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &sketches, &s.doc.units)?;
         report.not_written.extend(gone);
         // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
         // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).

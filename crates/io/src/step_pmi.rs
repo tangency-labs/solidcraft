@@ -16,6 +16,8 @@
 //!   datum feature and its datum.
 //! - A distance's end projected from a model corner is written on that corner's `VERTEX_POINT`.
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
+//! - A dimension of an ordinary sketch with a tolerance, or an exact one, is written as one on a
+//!   plane is, on the faces its sketch made ([`solidcraft_doc::sketch_pmi`]).
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
 //!   assembly, frames naming a datum that is not written, frames the standard's grammar refuses,
@@ -24,7 +26,8 @@
 
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
-use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
+use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
+use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
 use solidcraft_kernel::{
     FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
@@ -223,21 +226,91 @@ fn end_vertex(bodies: &[&ModelBody], body: &str, at: cad_values::Vec3, name: Opt
     Ok(PmiItem::Vertex(PmiVertex { body: index, vertex }))
 }
 
-/// A plane dimension as a STEP dimension: a Ø or R on the faces of its circle, or a distance or
-/// an angle between the model edges its two ends lie on.
-fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
+/// How many like features `c` measures, when more than one: a ⌀ or R only.
+fn count(c: &Constraint) -> Result<Option<u32>, String> {
+    let count = c.count.filter(|n| *n > 1);
+    if count.is_some() && !matches!(c.kind, ConstraintKind::Diameter { .. } | ConstraintKind::Radius { .. }) {
+        return Err("a count of like features is written on a ⌀ or R only".into());
+    }
+    Ok(count)
+}
+
+/// A ⌀ or R on `faces`, or on each of the `count` like features of theirs.
+fn size(bodies: &[&ModelBody], c: &Constraint, faces: Vec<PmiFace>, count: Option<u32>) -> Result<PmiMeasured, String> {
+    let size = if matches!(c.kind, ConstraintKind::Radius { .. }) { PmiSize::Radius } else { PmiSize::Diameter };
+    Ok(match count {
+        None => PmiMeasured::Size { size, items: faces.into_iter().map(PmiItem::Face).collect() },
+        Some(n) => PmiMeasured::PatternSize { size, features: like_features(bodies, &faces, n)? },
+    })
+}
+
+/// `c`, of value `value`, on what it measures: its role, and its tolerance as deviations or a fit.
+fn annotated(c: &Constraint, measured: PmiMeasured, value: f64) -> Result<PmiDimension, String> {
     let qualifier = match c.role {
         DimensionRole::Normal => None,
         DimensionRole::Exact => Some(PmiQualifier::Theoretical),
         DimensionRole::Auxiliary => Some(PmiQualifier::Auxiliary),
     };
-    if qualifier == Some(PmiQualifier::Theoretical) && c.tolerance.is_some() {
+    let (deviations, fit) = match &c.tolerance {
+        None => (None, None),
+        Some(DimensionTolerance::PlusMinus { plus, minus }) => (Some([*plus, -*minus]), None),
+        Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
+        Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
+    };
+    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum: None })
+}
+
+/// Refuses an exact dimension with a tolerance: a file a hand edit made can hold one.
+fn exact_or_toleranced(c: &Constraint) -> Result<(), String> {
+    if c.role == DimensionRole::Exact && c.tolerance.is_some() {
         return Err("it is exact (basic) and has a tolerance; a basic dimension has none".into());
     }
-    let count = c.count.filter(|n| *n > 1);
-    if count.is_some() && !matches!(c.kind, ConstraintKind::Diameter { .. } | ConstraintKind::Radius { .. }) {
-        return Err("a count of like features is written on a Ø or R only".into());
+    Ok(())
+}
+
+/// An angle dimension's value, when STEP can hold it.
+fn angle_value(c: &Constraint, value: f64) -> Result<f64, String> {
+    let value = value.abs();
+    if !(value > 0.0 && value < std::f64::consts::TAU) {
+        return Err(format!("its angle {}° is not between 0 and 360°", value.to_degrees()));
     }
+    if matches!(c.tolerance, Some(DimensionTolerance::Fit { .. })) {
+        return Err("an ISO 286 class is for a length, not an angle".into());
+    }
+    Ok(value)
+}
+
+/// A dimension of an ordinary sketch as a STEP dimension, on the faces its sketch made.
+fn sketch_dimension(bodies: &[&ModelBody], pmi: &SketchPmi) -> Result<PmiDimension, String> {
+    let c = &pmi.dimension;
+    exact_or_toleranced(c)?;
+    let on = pmi.on.as_ref().map_err(|status| match status {
+        Status::Ok | Status::Overridden => "it is not found on the part".to_owned(),
+        Status::Ambiguous(found) => format!("{} faces, on several bodies, fit it, and none is chosen", found.len()),
+        Status::Suppressed => "a feature it depends on is suppressed or rolled back".into(),
+        Status::Failed(why) => format!("a feature it depends on failed: {why}"),
+        Status::Lost(why, _) | Status::Unmeasurable(why) => why.clone(),
+    })?;
+    let faces = |named: &[ModelFace]| named.iter().map(|face| face_of(bodies, face)).collect::<Result<Vec<PmiFace>, String>>();
+    let items = |named: &[ModelFace]| Ok::<_, String>(faces(named)?.into_iter().map(PmiItem::Face).collect::<Vec<_>>());
+    let end = |end: &End| match end {
+        End::Flat(named) => items(named),
+        End::Axis(face) => Ok(vec![PmiItem::Centre(face_of(bodies, face)?)]),
+    };
+    let value = c.kind.value().ok_or_else(|| "it has no value".to_owned())?;
+    let count = count(c)?;
+    match on {
+        On::Round(named) => annotated(c, size(bodies, c, faces(named)?, count)?, value),
+        On::Between(from, to) => annotated(c, PmiMeasured::Distance { from: end(from)?, to: end(to)? }, value.abs()),
+        On::Angle(from, to) => annotated(c, PmiMeasured::Angle { from: items(from)?, to: items(to)? }, angle_value(c, value)?),
+    }
+}
+
+/// A plane dimension as a STEP dimension: a ⌀ or R on the faces of its circle, or a distance or
+/// an angle between the model edges its two ends lie on.
+fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
+    exact_or_toleranced(c)?;
+    let count = count(c)?;
     let sketch = &plane.sketch;
     // The circle or arc whose centre point `p` is (an ellipse's centre is not written).
     let centre = |p: usize| -> Option<usize> {
@@ -268,25 +341,14 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     };
     let (measured, value) = match c.kind {
         ConstraintKind::Diameter { value, .. } | ConstraintKind::Radius { value, .. } => {
-            let size = if matches!(c.kind, ConstraintKind::Diameter { .. }) { PmiSize::Diameter } else { PmiSize::Radius };
-            let faces = size_faces(bodies, plane, &c.id)?;
-            match count {
-                None => (PmiMeasured::Size { size, items: faces.into_iter().map(PmiItem::Face).collect() }, value),
-                Some(n) => (PmiMeasured::PatternSize { size, features: like_features(bodies, &faces, n)? }, value),
-            }
+            (size(bodies, c, size_faces(bodies, plane, &c.id)?, count)?, value)
         }
         ConstraintKind::Distance { p, q, value } | ConstraintKind::DistanceX { p, q, value } | ConstraintKind::DistanceY { p, q, value } => {
             (PmiMeasured::Distance { from: vec![point_end(p)?], to: vec![point_end(q)?] }, value)
         }
         ConstraintKind::PointLineDistance { p, l, value } => (PmiMeasured::Distance { from: vec![point_end(p)?], to: vec![curve_end(l)?] }, value),
         ConstraintKind::Angle { a, b, value, .. } => {
-            let value = value.abs();
-            if !(value > 0.0 && value < std::f64::consts::TAU) {
-                return Err(format!("its angle {}° is not between 0 and 360°", value.to_degrees()));
-            }
-            if matches!(c.tolerance, Some(DimensionTolerance::Fit { .. })) {
-                return Err("an ISO 286 class is for a length, not an angle".into());
-            }
+            let value = angle_value(c, value)?;
             (PmiMeasured::Angle { from: vec![curve_end(a)?], to: vec![curve_end(b)?] }, value)
         }
         ConstraintKind::LineAngle { .. } => return Err("it is an angle from the sketch's own axis, which is not on the model".into()),
@@ -297,13 +359,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     {
         return Err("both its ends are on one model edge; an edge's own length is not written yet".into());
     }
-    let (deviations, fit) = match &c.tolerance {
-        None => (None, None),
-        Some(DimensionTolerance::PlusMinus { plus, minus }) => (Some([*plus, -*minus]), None),
-        Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
-        Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
-    };
-    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum: None })
+    annotated(c, measured, value)
 }
 
 /// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.
@@ -329,9 +385,9 @@ fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
     }
 }
 
-/// The PMI for `annotations` on the export's `bodies` (in export order), and the report of what
-/// it leaves out.
-pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
+/// The PMI for `annotations` and the sketch dimensions `sketches` on the export's `bodies` (in
+/// export order), and the report of what it leaves out.
+pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units: &str, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
     let mut pmi = StepPmi::default();
     let mut report = PmiReport::default();
     // Datums on a Ø or R dimension that is written: (plane, dimension id, letters). The dimension
@@ -415,6 +471,12 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 }
                 Err(why) => report.not_written.push(format!("dimension {} on {}: {why}", c.id, plane.name)),
             }
+        }
+    }
+    for of in sketches {
+        match sketch_dimension(bodies, of) {
+            Ok(d) => pmi.dimensions.push(d),
+            Err(why) => report.not_written.push(format!("dimension {} of sketch {}: {why}", of.dimension.id, of.name)),
         }
     }
     report.datums = letters.len();

@@ -59,6 +59,7 @@ pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
+mod annotation_sketch;
 pub(crate) mod assemble_mode;
 pub mod assembly_stability;
 mod bend_notes;
