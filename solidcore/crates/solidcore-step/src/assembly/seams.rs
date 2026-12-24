@@ -2444,9 +2444,9 @@ impl Assembly<'_> {
     /// they share as on a torus. Of several loops each bounds the side
     /// the others are on, since the face reaches them all (#34324): where that is the side it
     /// says, for every one ([`Self::beyond`]), the face is the sphere less their patches, whatever
-    /// lies beside it. Each loop needs one other loop that shows it, the next one first: about the
-    /// axis through a point of a loop straight across the ball from it, as a hole's rim is from
-    /// the rim of a hole on the far side, the axis meets the loop itself, and tells nothing
+    /// lies beside it. Each loop is judged by the first other loop that tells, the next one first:
+    /// about the axis through a point of a loop straight across the ball from it, as a hole's rim is
+    /// from the rim of a hole on the far side, the axis meets the loop itself, and tells nothing
     /// (#38773). A loop in another's patch is left as read: a zone between two rims, the outer one
     /// written the wrong way round.
     ///
@@ -2613,11 +2613,14 @@ impl Assembly<'_> {
         let same =
             |s: &BSurface| matches!(s, BSurface::Sphere { frame: f, radius: r } if Vec3::from(f.origin).dist(o) <= tol && (r - radius).abs() <= tol);
         let proved = |s: &Self| match loops {
-            _ if !inside.is_empty() => loops.iter().all(|l| inside.iter().any(|&e| s.beyond(l, &[(e, true)], o))),
+            _ if !inside.is_empty() => loops.iter().all(|l| inside.iter().any(|&e| s.beyond(l, &[(e, true)], o) == Some(true))),
             [_] => s.patch_beside(fi, loops, users, sides, same),
-            // Any other loop shows it, the face reaching it without crossing `l`; the next one
-            // is tried first.
-            _ => loops.iter().enumerate().all(|(i, l)| loops.iter().skip(i + 1).chain(loops.iter().take(i)).any(|other| s.beyond(l, other, o))),
+            // The first other loop that tells, the next one first, must be on the left: the face
+            // reaches it without crossing `l`.
+            _ => loops
+                .iter()
+                .enumerate()
+                .all(|(i, l)| loops.iter().skip(i + 1).chain(loops.iter().take(i)).find_map(|other| s.beyond(l, other, o)) == Some(true)),
         };
         let sweeps = |s: &Self, ax: &Axis| -> Option<Vec<Sweep>> {
             let about = Perpendicular::new(ax);
@@ -2715,14 +2718,16 @@ impl Assembly<'_> {
         Ok(completed)
     }
 
-    /// Loop `l` certainly has `other` on its left, both loops of one face on the sphere about `o`:
-    /// the face, which reaches `other` without crossing `l`, is on that side of it too. Decided
-    /// about the axis through a point of `other` ([`Self::sweep`]), the first of a few that tells:
-    /// a loop that runs round it counter-clockwise has the point on its left, and one that does not
-    /// go round has both ends of the axis on one side, on its left where it runs clockwise.
-    fn beyond(&self, l: &[(u32, bool)], other: &[(u32, bool)], o: Vec3) -> bool {
-        let Some(edge) = other.first().and_then(|u| self.edges.get(u.0 as usize)) else { return false };
-        let Ok(c) = CurveEval::new(&edge.curve) else { return false };
+    /// The side of loop `l` that `other` certainly is on, both loops of one face on the sphere about
+    /// `o`: `Some(true)` on its left, where the face, which reaches `other` without crossing `l`, is
+    /// too. Decided about the axis through a point of `other` ([`Self::sweep`]), the first of a few
+    /// that tells: a loop that runs round it counter-clockwise has the point on its left, and one
+    /// that does not go round has both ends of the axis on one side, on its left where it runs
+    /// clockwise. `None` where none tells: for a loop straight across the ball from `other`, each
+    /// such axis meets `l` too.
+    fn beyond(&self, l: &[(u32, bool)], other: &[(u32, bool)], o: Vec3) -> Option<bool> {
+        let edge = other.first().and_then(|u| self.edges.get(u.0 as usize))?;
+        let c = CurveEval::new(&edge.curve).ok()?;
         let [lo, hi] = edge.interval;
         let left = |s: f64| {
             let up = (c.point(lo + (hi - lo) * s)? - o).normalized()?;
@@ -2733,7 +2738,7 @@ impl Assembly<'_> {
                 _ => None,
             }
         };
-        [0.5, 0.25, 0.75].into_iter().find_map(left) == Some(true)
+        [0.5, 0.25, 0.75].into_iter().find_map(left)
     }
 
     /// Complete face `fi`, on a surface of revolution closed at both poles (an ellipsoid), when it

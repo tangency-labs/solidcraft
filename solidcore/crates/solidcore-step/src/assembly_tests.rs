@@ -2026,6 +2026,9 @@ fn a_sphere_face_between_rims_alone_is_the_sphere_less_their_patches() {
         ("a rim that runs the other way", vec![(y, 4.0, true), (left, 4.0, false)]),
         ("a rim in another's patch", vec![(y, 1.0, true), (unit([0.0, 1.0, 0.3]), 4.5, true)]),
         ("a rim in another's patch, the other way", vec![(y, 1.0, false), (unit([0.0, 1.0, 0.3]), 4.5, true)]),
+        // A third rim that would show the first one's outside does not hide the second, which shows
+        // its inside first.
+        ("a rim in another's patch, and one across from them", vec![(y, 1.0, true), (y, 4.5, true), (down, 4.9, true)]),
     ] {
         let mut asm = sphere_between_rims(&rims);
         let before = (asm.faces[0].surface.clone(), asm.faces[0].loops.clone());
