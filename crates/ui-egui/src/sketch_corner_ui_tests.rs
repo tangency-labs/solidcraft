@@ -570,9 +570,17 @@ fn a_corners_arrow_points_into_it_and_drags_the_shared_size() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,30]})).unwrap();
+        // The sketch left of the tool's window, which would cover the second corner.
+        h.step(&json!({"call":"ui.camera","params":{"target":[40,40,0],"distance":150}})).unwrap();
         h.frames(2);
         h.step(&json!({"start":command})).unwrap();
         h.frames(2);
+        // The arrow leaves the picked corner's point free: another click lets the corner go.
+        for left in [1, 0] {
+            h.step(&json!({"click":{"world":[0,0,0]}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), left, "{command}");
+        }
         for corner in [[0, 0, 0], [20, 30, 0]] {
             h.step(&json!({"click":{"world":corner}})).unwrap();
             h.frames(2);

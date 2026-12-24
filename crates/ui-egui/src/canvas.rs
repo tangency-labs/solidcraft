@@ -1812,7 +1812,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // A placement marker at the base: the arrow stands above it and the base dot is the marker's.
-    let clear = crate::place_gizmo::arrow_clearance(app, d);
+    // A sketch corner's arrow starts past the corner point, which a click still picks or lets go (#38923).
+    let clear = match &d.kind {
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => ARROW_TIP,
+        _ => crate::place_gizmo::arrow_clearance(app, d),
+    };
     // While an extrude's arrow is dragged, the flat faces it can stop at (#2398).
     let arrow_id = egui::Id::unique("sc_manipulator");
     let stops = match dir {
