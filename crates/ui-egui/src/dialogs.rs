@@ -1482,6 +1482,15 @@ impl Refused {
     }
 }
 
+/// The one item Measure takes for a component picked in the Browser, however many bodies it
+/// holds, whether picked before Measure opens or clicked while it is open. The design (the root
+/// component, which no placement holds) is the empty path, measured as all its bodies; any other
+/// component is its first placement, and None when it has no placement.
+pub(crate) fn measured_component(app: &SolveApp, id: u64) -> Option<Sel> {
+    let path = app.session.doc.first_path(id);
+    (id == 0 || !path.is_empty()).then_some(Sel::Occurrence { path })
+}
+
 /// Can a selection go into an input that accepts `a`? (Planar-ness is checked when picking.)
 pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
     match s {
@@ -1503,7 +1512,8 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchPoint { .. } => a & selection::EXTERNAL_POINTS != 0,
         // A point on another copy of a part: a joint's origin there.
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
+        Sel::Occurrence { .. } => a & selection::OCCURRENCES != 0,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::JointOrigin { .. } => false,
     }
 }
 
@@ -1626,11 +1636,22 @@ impl Dialog {
     }
 
     /// A component picked in the browser is not a body selection. A command that takes bodies,
-    /// Move/Copy included, still starts with that component's bodies. New Component takes none
-    /// from the design's own row: that row stands for every body of the design, those of other
-    /// components too, which OK would move into the new component (#31308).
+    /// Move/Copy included, still starts with that component's bodies. Measure keeps each
+    /// component as one occurrence item. New Component takes none from the design's own row: that
+    /// row stands for every body of the design, those of other components too, which OK would move
+    /// into the new component (#31308).
     fn take_component_bodies(app: &SolveApp, d: &mut Dialog) {
         if app.tree.picked_components.is_empty() {
+            return;
+        }
+        if matches!(d.kind, Kind::Measure { .. }) {
+            let Some(inp) = d.inputs.first_mut() else { return };
+            for &id in &app.tree.picked_components {
+                let Some(sel) = measured_component(app, id) else { continue };
+                if !inp.items.contains(&sel) {
+                    inp.items.push(sel);
+                }
+            }
             return;
         }
         let new_component = matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::NewComponent { .. }));
@@ -1925,7 +1946,9 @@ impl Dialog {
                         | selection::CONSTRUCTION_POINTS
                         | selection::ORIGIN
                         | selection::SNAP_POINTS
-                        | selection::CLOUD_POINTS,
+                        | selection::CLOUD_POINTS
+                        | BODIES
+                        | selection::OCCURRENCES,
                     true,
                 )],
             ),
@@ -3040,6 +3063,13 @@ impl Dialog {
             && (matches!(self.kind, Kind::Align { components: true, .. })
                 || matches!(&self.kind, Kind::ScanAlign(f) if f.target_cloud.is_none())
                 || self.pattern_uses_components())
+    }
+
+    /// Does the active input accept component occurrences picked in the Browser?
+    /// Separate from [`Self::takes_components`] so Measure can accept occurrences from
+    /// preselection and the Browser without redirecting 3D viewport face/edge picks.
+    pub(crate) fn takes_occurrences(&self) -> bool {
+        self.takes_components() || self.active_input().is_some_and(|i| i.accept & selection::OCCURRENCES != 0)
     }
 
     /// Everything the inputs hold (for highlighting).
