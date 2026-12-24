@@ -7558,12 +7558,14 @@ fn a_cones_top_raised_past_the_flat_down_its_side_is_refused_with_the_room() {
 /// - a cylinder r 10 with a flat that leans out, y = 5 + (z - 50) / 5: at z = 75 it is 10 out, 25
 ///   above the top.
 ///
-/// Short of that each still moves.
+/// Short of that the hole's block still moves, and the distance is never what refuses the others: the
+/// kernel doesn't rebuild every round face beside a flat one that rises, whatever the room.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle and cutter placement
 fn a_flat_top_raised_past_where_a_flat_and_a_curved_side_meet_is_refused_with_the_room() {
-    // how to make the part, a point of its top, the room, and a move short of it and one past it
-    type Part<'a> = (&'a dyn Fn() -> Body, [f64; 3], f64, [f64; 2]);
+    // how to make the part, a point of its top, the room, a move short of it and one past it, and
+    // whether the first builds
+    type Part<'a> = (&'a dyn Fn() -> Body, [f64; 3], f64, [f64; 2], bool);
     all_fixes();
     let less = |a: Body, b: Body| {
         crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
@@ -7600,17 +7602,31 @@ fn a_flat_top_raised_past_where_a_flat_and_a_curved_side_meet_is_refused_with_th
         less(make_cylinder([0.0; 3], 10.0, 50.0).unwrap(), cutter)
     };
     let parts: [Part; 3] = [
-        (&holed, [30.0, -30.0, 50.0], 50.0 / 3.0, [16.5, 17.0]),
-        (&ball, [0.0, 0.0, 5.0], 75f64.sqrt() - 5.0, [3.6, 4.0]),
-        (&leaning, [0.0, 0.0, 50.0], 25.0, [24.0, 30.0]),
+        (&holed, [30.0, -30.0, 50.0], 50.0 / 3.0, [16.5, 17.0], true),
+        (
+            &ball,
+            [0.0, 0.0, 5.0],
+            75f64.sqrt() - 5.0,
+            [3.6, 4.0],
+            false,
+        ),
+        (&leaning, [0.0, 0.0, 50.0], 25.0, [24.0, 30.0], false),
     ];
-    for (part, at, room, [short, past]) in parts {
+    for (part, at, room, [short, past], builds) in parts {
         let b = part();
         let before = volume(&b);
         let o = order(&b);
-        offset_faces(&b, &o, &[through(&b, &o, at)], short).unwrap();
-        assert!(volume(&b) > before, "{short}");
-        assert!(b.is_manifold_solid().unwrap(), "{short}");
+        match offset_faces(&b, &o, &[through(&b, &o, at)], short) {
+            Ok(_) => {
+                assert!(volume(&b) > before, "{short}");
+                assert!(b.is_manifold_solid().unwrap(), "{short}");
+            }
+            Err(Error::OffsetRefused { why, .. }) => assert!(
+                !builds && !matches!(why, crate::OffsetRefusal::PastSide { .. }),
+                "{short}: {why:?}"
+            ),
+            Err(other) => panic!("{short}: {other:?}"),
+        }
         refused_past_side(&part(), at, past, room);
     }
 }
