@@ -379,16 +379,35 @@ pub enum Refused {
     Failed(String),
 }
 
+/// The version of a file an open design came from.
+#[derive(Clone, Copy, Debug)]
+pub enum Known<'a> {
+    /// None: this page has not read or written the file.
+    Nothing,
+    /// The file as this page last read or wrote it.
+    Bytes(&'a [u8]),
+    /// A recovered design's: the [`digest`] of the file as the page that closed knew it. Empty
+    /// when that page didn't note it, which is no file's.
+    Digest(&'a str),
+}
+
+/// A file version's name: its SHA-256 in lower-case hex.
+pub fn digest(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
 /// Whether saving would replace something another tab or program wrote: `stored`, the file as it
-/// is now, is not `known`, the version this page last read or wrote. A file that is gone counts as
-/// unchanged, as on the desktop. Without a `known` version the user has just picked a file on
-/// the computer, and the browser's dialog asked; the browser's own storage has no such dialog, so
-/// a file found there is another tab's.
-pub fn changed_elsewhere(target: WriteTo, known: Option<&[u8]>, stored: Option<&[u8]>) -> bool {
+/// is now, is not the `known` version. A file that is gone counts as unchanged, as on the
+/// desktop. Without a known version the user has just picked a file on the computer, and the
+/// browser's dialog asked; the browser's own storage has no such dialog, so a file found there is
+/// another tab's.
+pub fn changed_elsewhere(target: WriteTo, known: Known<'_>, stored: Option<&[u8]>) -> bool {
     match (known, stored) {
         (_, None) => false,
-        (Some(known), Some(stored)) => known != stored,
-        (None, Some(_)) => target == WriteTo::Opfs,
+        (Known::Bytes(known), Some(stored)) => known != stored,
+        (Known::Digest(known), Some(stored)) => known != digest(stored),
+        (Known::Nothing, Some(_)) => target == WriteTo::Opfs,
     }
 }
 
@@ -396,7 +415,7 @@ pub fn changed_elsewhere(target: WriteTo, known: Option<&[u8]>, stored: Option<&
 /// as it is now; `overwrite`, the user's answer, writes without looking.
 pub async fn save_unless_changed(
     target: WriteTo,
-    known: Option<&[u8]>,
+    known: Known<'_>,
     overwrite: bool,
     stored: impl std::future::Future<Output = Result<Option<Vec<u8>>, String>>,
     write: impl std::future::Future<Output = Result<(), String>>,
@@ -992,7 +1011,7 @@ mod tests {
                 written.set(true);
                 Ok(())
             };
-            let result = now(save_unless_changed(target, known, overwrite, read, write));
+            let result = now(save_unless_changed(target, known.map_or(Known::Nothing, Known::Bytes), overwrite, read, write));
             assert_eq!(written.get(), result.is_ok(), "a refused save writes nothing");
             result
         };
@@ -1014,8 +1033,22 @@ mod tests {
             Ok(())
         };
         let blocked = std::future::ready(Err("blocked".to_string()));
-        let result = now(save_unless_changed(WriteTo::Opfs, box_only, false, blocked, write));
+        let result = now(save_unless_changed(WriteTo::Opfs, Known::Bytes(b"box"), false, blocked, write));
         assert_eq!((result, written.get()), (Err(Refused::Failed("blocked".into())), false));
+    }
+
+    /// A recovered design came from the file as the closed page knew it, not as this page read it
+    /// at its start: another tab may have saved it in between (#39387).
+    #[test]
+    fn a_recovered_design_does_not_replace_a_file_saved_since() {
+        // SHA-256("abc"), the standard test vector.
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for target in [WriteTo::Opfs, WriteTo::Disk] {
+            assert!(!changed_elsewhere(target, Known::Digest(abc), Some(b"abc")));
+            assert!(changed_elsewhere(target, Known::Digest(abc), Some(b"abcd")));
+            assert!(changed_elsewhere(target, Known::Digest(""), Some(b"abc")), "an autosave that didn't note the version");
+            assert!(!changed_elsewhere(target, Known::Digest(abc), None), "the file is gone");
+        }
     }
 
     /// Rename copies the stored design, not the older version this tab read, and takes no name

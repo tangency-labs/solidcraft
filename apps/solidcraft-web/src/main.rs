@@ -224,8 +224,7 @@ fn recovery_owner(meta: &serde_json::Value) -> Option<&str> {
 /// write. This is browser metadata, not a change to the design container.
 #[cfg(any(target_arch = "wasm32", test))]
 fn recovery_digest(bytes: &[u8]) -> String {
-    use sha2::Digest as _;
-    format!("{:x}", sha2::Sha256::digest(bytes))
+    disk::digest(bytes)
 }
 
 /// Whether this browser explicitly opted out of offering the single autosave after departure.
@@ -774,6 +773,10 @@ mod web {
             // Designs opened from the computer's disk (the files window): open them.
             let opened: Vec<_> = self.files.opened.borrow_mut().drain(..).collect();
             for path in opened {
+                // Read just now: a recovered design that was closed no longer says its version.
+                if !solidcraft_ui_egui::documents::open_sessions(&self.app).iter().any(|s| s.path.as_deref() == Some(path.as_str())) {
+                    self.files.bases.borrow_mut().remove(&path);
+                }
                 // A few features a frame, with progress and Cancel (#10198).
                 self.app.open_path_async(&path);
                 self.files.panel.set(false);
@@ -999,6 +1002,7 @@ mod web {
                                     id,
                                     name: s.doc.name.clone(),
                                     path: s.path.clone(),
+                                    base: s.path.as_deref().and_then(|path| files.base(path)),
                                     changed_at: t.last_change,
                                     preserve_from_save: solidcraft_ui_egui::save_job::protects_host_recovery(app, s),
                                 };
@@ -1145,6 +1149,25 @@ mod web {
             self.restored();
         }
 
+        /// The file the recovered design now shown saves to: its own (`path`), which a Save
+        /// replaces without asking only while it is still the version the design came from
+        /// (`base`). None when another tab here has that file open: two designs saving to one
+        /// file would replace each other's work.
+        fn recovered_path(&self, path: Option<String>, base: Option<String>) -> Option<String> {
+            let path = path?;
+            let shown = self.app.session.uid;
+            if solidcraft_ui_egui::documents::open_sessions(&self.app).iter().any(|s| s.uid != shown && s.path.as_deref() == Some(path.as_str())) {
+                return None;
+            }
+            self.files.bases.borrow_mut().insert(path.clone(), base.unwrap_or_default());
+            Some(path)
+        }
+
+        /// The version of its file the kept copy `id` came from.
+        fn kept_base(&self, id: &str) -> Option<String> {
+            self.files.keep_offered.borrow().iter().find(|e| e.id == id).and_then(|e| e.base.clone())
+        }
+
         /// What follows a restore that is in: the design gets back its file and name, and the
         /// copy or the recovered work it came from goes. One that didn't open (refused or
         /// cancelled; the status says why) stays offered.
@@ -1162,6 +1185,7 @@ mod web {
             match after {
                 keep::AfterOpen::KeptCopy { id, path, name, drop, .. } => {
                     // It is its own design again (saving goes to its file), with its changes unsaved.
+                    let path = self.recovered_path(path, self.kept_base(&id));
                     self.app.session.path = path;
                     self.app.session.doc_mut().name = name;
                     self.app.session.mark_unsaved();
@@ -1177,6 +1201,8 @@ mod web {
                 }
                 keep::AfterOpen::Recovery { path, name, .. } => {
                     // It belongs to its own file again (saving goes there); it is unsaved.
+                    let base = self.files.recovery_base.borrow().clone();
+                    let path = self.recovered_path(path, base);
                     self.app.session.path = path;
                     self.app.session.doc_mut().name = name;
                     self.app.session.mark_unsaved();
@@ -1472,6 +1498,12 @@ mod web {
                     // both the timeline and its draft have restored successfully.
                     if solidcraft_ui_egui::documents::adopt(&mut self.app, *session) {
                         self.app.home.open = false;
+                        let base = match &pending.after {
+                            FormRestoreAfter::Kept { id, .. } => self.kept_base(id),
+                            FormRestoreAfter::Recovery => self.files.recovery_base.borrow().clone(),
+                        };
+                        let path = self.recovered_path(self.app.session.path.clone(), base);
+                        self.app.session.path = path;
                         match pending.after {
                             FormRestoreAfter::Kept { id, drop: true } => self.drop_kept(&id),
                             FormRestoreAfter::Kept { .. } => {}

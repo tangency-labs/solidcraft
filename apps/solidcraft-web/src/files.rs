@@ -80,6 +80,11 @@ pub struct Files {
     pub panel: Cell<bool>,
     /// An autosave left by an earlier session: its design's name and file.
     pub recovery: RefCell<Option<(String, Option<String>)>>,
+    /// The version of its file that autosave came from (`disk::digest`).
+    pub recovery_base: RefCell<Option<String>>,
+    /// The version of its file each recovered design open here came from, by path, until it is
+    /// saved: this page read the file later, when another tab may have saved it.
+    pub bases: RefCell<std::collections::HashMap<String, String>>,
     /// This page began an autosave, which may still be writing when the page leaves.
     pub autosave_owned: Cell<bool>,
     /// The current explicit opt-out of offering recovery after a non-cached departure.
@@ -138,6 +143,12 @@ impl Files {
     /// only once the browser has it.
     pub fn taken(&self, path: &str) -> bool {
         vfs::exists(path) || self.pending.borrow().iter().any(|p| p == path)
+    }
+
+    /// The version of the file at `path` the design open here came from (`disk::digest`).
+    pub fn base(&self, path: &str) -> Option<String> {
+        let recovered = self.bases.borrow().get(path).cloned();
+        recovered.or_else(|| vfs::snapshot(path).bytes().map(disk::digest))
     }
 
     /// A file arrived from the computer.
@@ -441,6 +452,7 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
                         let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
                         let n = meta["name"].as_str().unwrap_or("Untitled").to_string();
                         *files.recovery.borrow_mut() = Some((n, meta["path"].as_str().map(str::to_string)));
+                        *files.recovery_base.borrow_mut() = meta["base"].as_str().map(str::to_string);
                         continue;
                     }
                     if name != RECOVERY && keep::parse_name(&name).is_none() {
@@ -639,13 +651,16 @@ fn enqueue(files: &Rc<Files>, write: Write) {
             let write = files.writes.borrow_mut().pop_front();
             let Some(Write { path, bytes, done, replaces, overwrite }) = write else { break };
             let target = disk::route(&path);
+            let renamed = replaces.is_some();
             let result = if let Some(old) = &replaces {
                 let old = format!("{OPFS}{old}");
                 let (files, path) = (&files, &path);
                 let write = |stored: Vec<u8>| async move { store(files, path, &stored).await };
                 disk::store_renamed(&bytes, stored(path.clone()), read_stored(&old), write).await
             } else if matches!(target, disk::WriteTo::Opfs | disk::WriteTo::Disk) {
-                let known = done.as_ref().and_then(|(snapshot, _)| snapshot.bytes());
+                let base = files.bases.borrow().get(&path).cloned();
+                let read = done.as_ref().and_then(|(snapshot, _)| snapshot.bytes());
+                let known = base.as_deref().map(disk::Known::Digest).or(read.map(disk::Known::Bytes)).unwrap_or(disk::Known::Nothing);
                 disk::save_unless_changed(target, known, overwrite, read_stored(&path), store(&files, &path, &bytes)).await
             } else {
                 store(&files, &path, &bytes).await.map_err(disk::Refused::Failed)
@@ -654,6 +669,10 @@ fn enqueue(files: &Rc<Files>, write: Write) {
             // writes: a failed copy leaves the design under its old name. The copy is the design
             // from then on, even if the old file can't be removed.
             if let (Ok(()), Some(old)) = (&result, replaces) {
+                let base = files.bases.borrow_mut().remove(&format!("{OPFS}{old}"));
+                if let Some(base) = base {
+                    files.bases.borrow_mut().insert(path.clone(), base);
+                }
                 match remove_file(&old).await {
                     Ok(()) => {
                         let _ = vfs::remove(&format!("{OPFS}{old}"));
@@ -665,6 +684,9 @@ fn enqueue(files: &Rc<Files>, write: Write) {
             if let Some((snapshot, done)) = done {
                 if result.is_ok() {
                     vfs::insert_if_unchanged(&path, snapshot, bytes);
+                    if !renamed {
+                        files.bases.borrow_mut().remove(&path);
+                    }
                     // This acknowledged write supersedes any earlier write the old command
                     // queue asked the shell to mark unsaved.
                     files.unsaved.borrow_mut().retain(|failed| failed != &path);
@@ -837,6 +859,7 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
             files.autosave_owned.set(true);
             let meta = serde_json::json!({
                 "name": session.doc.name, "path": session.path, "saved_at": stamp,
+                "base": session.path.as_deref().and_then(|path| files.base(path)),
                 "recovery_owner": files.keep_page.borrow().as_str(),
                 "recovery_sha256": crate::recovery_digest(&bytes),
             })
