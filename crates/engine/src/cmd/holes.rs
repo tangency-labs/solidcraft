@@ -24,8 +24,10 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::persistent_name::FaceName;
-use solidcraft_doc::{Document, FeatureKind, ModelBody, ThreadInfo};
-use solidcraft_feature_holes::hole_stacks_data::Options;
+use solidcraft_doc::{Document, FeatureKind, ModelBody, ModelState, ThreadInfo};
+use solidcraft_feature_holes::hole_stacks;
+use solidcraft_feature_holes::hole_stacks_api::HoleStacksRefused;
+use solidcraft_feature_holes::hole_stacks_data::{Options, Stacks};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -34,8 +36,8 @@ use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
 use crate::schema::holes::{
-    Counterbore, Countersink, DEFAULT_ANGLE_TOLERANCE_DEG, Hole, HoleGroup, HoleThread, Holes, HolesParams, MAX_ANGLE_TOLERANCE_DEG, SourceFeature,
-    Unchecked,
+    Counterbore, Countersink, DEFAULT_ANGLE_TOLERANCE_DEG, Hole, HoleGroup, HoleStage, HoleThread, Holes, HolesParams, MAX_ANGLE_TOLERANCE_DEG,
+    SourceFeature, Unchecked,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -58,6 +60,9 @@ const CELL_MM: f64 = 1.0;
 /// A diameter is wider than another by more than this share of it, and a hole's widest part is a
 /// counterbore.
 const WIDER: f64 = 1e-3;
+/// Pieces of one cylinder wall have the same diameter to within this (mm), the precision
+/// profiles are grouped by.
+const SAME_WALL_MM: f64 = 1e-3;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.holes", "Inspect Holes", crate::checked!("inspect.holes", holes))
     .icon("measure")
@@ -69,8 +74,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.holes", "Inspe
         "body?: name (default every solid body); within?: {min:[x,y,z], max:[x,y,z]} (world mm, as inspect.measure: only the holes whose entry point lies in the box, its boundary included; groups and quantity count those only; outside_within says how many were left out); angle_tolerance_deg?: degrees (default 0.001: a hole whose axis leans more than this from its face's normal is off_normal) \
          → holes: [{body, center (the entry point), axis (unit, into the material), diameter, depth (from the entry, counterbore and countersink included, a drill point's cone not), through, \
          thread?: {designation, hand, class?, modeled} (from a tapped hole or a modeled thread), counterbore?: {diameter, depth}, countersink?: {diameter, angle_deg}, \
+         stages?: [{kind: cylinder|cone, from, to (depths from the entry), diameter (at from), end_diameter? and angle_deg? (a cone's)}] (the whole profile, only when diameter, counterbore and countersink don't describe all of it), \
          source_feature?: {id, name} (the feature the hole's wall traces to), normal_deviation_deg? (axis against the inward normal of the planar face it starts on), off_normal}]; \
-         groups: [{diameter, depth, through, thread?, counterbore?, countersink?, quantity, holes: [indices into holes]}] (identical specifications, for a hole table); \
+         groups: [{diameter, depth, through, thread?, counterbore?, countersink?, stages?, quantity, holes: [indices into holes]}] (identical specifications and profiles, for a hole table); \
          angle_tolerance_deg; unchecked: [{body, reason}] (mesh bodies). Read from the exact faces of the final bodies (after mirrors, patterns and moves), whatever made the holes; nothing is changed",
     )];
 
@@ -240,6 +246,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
                     thread: f.hole.thread.as_ref().map(|t| t.designation.clone()),
                     counterbore: f.hole.counterbore.clone(),
                     countersink: f.hole.countersink.clone(),
+                    stages: f.hole.stages.clone(),
                     quantity: 1,
                     holes: vec![i],
                 });
@@ -249,6 +256,35 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked, outside_within: within.map(|_| outside) })
         .map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+/// The hole stacks among `bodies` of the state `st`, as the kernel reads them, with the bore of
+/// each modelled internal thread whole: its groove leaves the faces only strips of the wall.
+pub(super) fn stacks_of(doc: &Document, st: &ModelState, bodies: &[&ModelBody], o: &Options) -> std::result::Result<Stacks, HoleStacksRefused> {
+    let mut body_threads: HashMap<&str, Vec<(&ThreadInfo, bool)>> = HashMap::new();
+    for t in st.modelled_threads.values().flatten().filter(|t| t.internal) {
+        body_threads.entry(t.body.as_str()).or_default().push((t, true));
+    }
+    let whole: Vec<Vec<hole_stacks::Bore>> = bodies
+        .iter()
+        .map(|b| {
+            let Some(threads) = body_threads.get(b.name.as_str()) else { return Vec::new() };
+            threaded_bores(doc, b, threads, &mut Sources::default())
+                .into_iter()
+                .map(|t| hole_stacks::Bore {
+                    point: t.at,
+                    axis: t.axis,
+                    d: t.d,
+                    t: [0.0, t.depth],
+                    slot: None,
+                    faces: t.crest.into_iter().collect(),
+                    rims: Vec::new(),
+                })
+                .collect()
+        })
+        .collect();
+    let solids: Vec<&Body> = bodies.iter().map(|b| &b.body).collect();
+    solidcraft_feature_holes::hole_stacks_route::hole_stacks_with(&solids, &whole, o)
 }
 
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.
@@ -268,7 +304,16 @@ fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], to
     let faces = BodyFaces::of(&b.body);
     let runs: Vec<Run> = coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).collect();
     let classes = EndClasses::of(&b.body, &faces, &runs);
-    let mut found: Vec<Found> = runs.iter().filter_map(|run| one_hole(doc, b, &faces, run, &classes, threads, tolerance, &mut sources)).collect();
+    let mut open: Vec<_> = runs
+        .iter()
+        .filter_map(|run| {
+            let [closed_lo, closed_hi] = run.ends().map(|(end, out, r)| closed(&classes, &faces, end, out, r));
+            // A closed void has no entry and needs no wall probe.
+            (!(closed_lo && closed_hi)).then_some(OpenRun { run, closed_lo, through: !closed_lo && !closed_hi, wall: run.crest })
+        })
+        .collect();
+    find_bore_faces(&b.body, &mut open);
+    let mut found: Vec<Found> = open.into_iter().map(|hole| one_hole(doc, b, &faces, hole, threads, tolerance, &mut sources)).collect();
     found.sort_by(|a, c| {
         let (p, q) = (a.hole.center, c.hole.center);
         p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])).then(p[2].total_cmp(&q[2]))
@@ -508,27 +553,191 @@ impl<'a> Run<'a> {
     }
 }
 
-/// The hole a run of bores makes, `None` for a closed void (both ends closed).
+/// A run with at least one open end. A modeled thread already names the bore wall by
+/// its crest. The other walls are found together after both ends are classified.
+struct OpenRun<'a> {
+    run: &'a Run<'a>,
+    closed_lo: bool,
+    through: bool,
+    wall: Option<usize>,
+}
+
+/// Probe each narrowest bore halfway down its wall, sharing the kernel's copy of the
+/// body across probes (#28862). A failed batch still lets each probe answer on its own.
+fn find_bore_faces(body: &Body, open: &mut [OpenRun]) {
+    let probes: Vec<_> = open
+        .iter()
+        .filter(|hole| hole.wall.is_none())
+        .map(|hole| {
+            let bore = hole.run.narrowest;
+            bore.at + bore.axis * (bore.depth * 0.5) + bore.axis.any_perp() * (bore.d * 0.5)
+        })
+        .collect();
+    let faces = bore_faces(body, &probes);
+    for (hole, face) in open.iter_mut().filter(|hole| hole.wall.is_none()).zip(faces) {
+        hole.wall = face;
+    }
+}
+
+fn bore_faces(body: &Body, probes: &[Vec3]) -> Vec<Option<usize>> {
+    let singles = || {
+        probes
+            .iter()
+            .map(|&p| {
+                #[cfg(test)]
+                tests::wall_call();
+                body.face_at(p, ON_FACE_MM)
+            })
+            .collect()
+    };
+    #[cfg(test)]
+    if tests::ONE_BY_ONE.get() {
+        return singles();
+    }
+    if probes.len() > 1
+        && let Some(faces) = body.try_faces_at(probes, ON_FACE_MM)
+    {
+        #[cfg(test)]
+        tests::wall_call();
+        return faces;
+    }
+    singles()
+}
+
+/// A cylindrical step of a hole: its run as depths from the entry, and its diameter.
+struct Step {
+    from: f64,
+    to: f64,
+    d: f64,
+}
+
+/// A conical step of a hole: the depths of its wide and narrow rims from the entry (the narrow
+/// one is nearer the entry when the cone opens towards the far end), their diameters and the
+/// included angle in degrees.
+struct Taper {
+    wide_at: f64,
+    narrow_at: f64,
+    wide: f64,
+    narrow: f64,
+    angle: f64,
+}
+
+/// Every step of a hole along its axis.
+struct Profile {
+    steps: Vec<Step>,
+    tapers: Vec<Taper>,
+}
+
+/// Whether two diameters are the same step: neither is wider by [`WIDER`].
+fn same_width(a: f64, b: f64) -> bool {
+    (a - b).abs() <= a.min(b) * WIDER + 1e-6
+}
+
+impl Profile {
+    /// The profile of a hole entered at `entry` going `into` the material, from its walls' runs
+    /// `[from, to, diameter]`. Pieces of one wall join. The kernel runs a wall on through a cone
+    /// that opens out of its end, so each step's ends are looked at for one and the cone's
+    /// length is taken off the step.
+    fn of(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, mut runs: Vec<[f64; 3]>) -> Self {
+        runs.sort_by(|a, c| a[0].total_cmp(&c[0]).then(a[2].total_cmp(&c[2])).then(a[1].total_cmp(&c[1])));
+        let mut steps: Vec<Step> = Vec::new();
+        for [from, to, d] in runs {
+            match steps.iter_mut().find(|s| (s.d - d).abs() <= SAME_WALL_MM && from <= s.to + COAXIAL_MM && to >= s.from - COAXIAL_MM) {
+                Some(s) => {
+                    s.to = s.to.max(to);
+                    s.d = s.d.min(d);
+                }
+                None => steps.push(Step { from, to, d }),
+            }
+        }
+        let mut tapers: Vec<Taper> = Vec::new();
+        for s in &mut steps {
+            let [from, to] = [(s.from, into, 1.0), (s.to, -into, -1.0)].map(|(end, way, sign)| {
+                let Some((wide, angle)) = countersink_at(b, faces, entry + into * end, way, s.d * 0.5, true) else { return end };
+                let narrow_at = end + sign * (wide - s.d) * 0.5 / (angle.to_radians() * 0.5).det_tan();
+                if !tapers.iter().any(|t| (t.wide_at - end).abs() <= COAXIAL_MM && (t.narrow_at - narrow_at).abs() <= COAXIAL_MM) {
+                    tapers.push(Taper { wide_at: end, narrow_at, wide, narrow: s.d, angle });
+                }
+                narrow_at
+            });
+            (s.from, s.to) = (from, to);
+        }
+        steps.retain(|s| s.to - s.from > COAXIAL_MM);
+        Profile { steps, tapers }
+    }
+
+    /// Whether the diameter, counterbore and countersink say all there is of this profile.
+    fn described(&self, diameter: f64, counterbore: Option<&Counterbore>, countersink: Option<&Countersink>) -> bool {
+        let walls = match self.steps.as_slice() {
+            [] => true,
+            [only] => same_width(only.d, diameter),
+            [head, tail] => {
+                counterbore
+                    .is_some_and(|c| head.from.abs() <= COAXIAL_MM && (head.to - c.depth).abs() <= COAXIAL_MM && same_width(head.d, c.diameter))
+                    && same_width(tail.d, diameter)
+            }
+            _ => false,
+        };
+        let cones = match self.tapers.as_slice() {
+            [] => true,
+            [only] => countersink.is_some_and(|c| (only.wide - c.diameter).abs() <= COAXIAL_MM && (only.angle - c.angle_deg).abs() <= 1e-3),
+            _ => false,
+        };
+        walls && cones
+    }
+
+    /// The steps as the reply lists them, from the entry on.
+    fn stages(&self) -> Vec<HoleStage> {
+        let cylinders = self.steps.iter().map(|s| HoleStage {
+            kind: "cylinder".into(),
+            from: round(s.from),
+            to: round(s.to),
+            diameter: round(s.d),
+            end_diameter: None,
+            angle_deg: None,
+        });
+        let cones = self.tapers.iter().map(|t| {
+            let (wide, narrow) = ((t.wide_at, t.wide), (t.narrow_at, t.narrow));
+            let (start, end) = if t.wide_at <= t.narrow_at { (wide, narrow) } else { (narrow, wide) };
+            HoleStage {
+                kind: "cone".into(),
+                from: round(start.0),
+                to: round(end.0),
+                diameter: round(start.1),
+                end_diameter: Some(round(end.1)),
+                angle_deg: Some(round(t.angle)),
+            }
+        });
+        let mut out: Vec<HoleStage> = cylinders.chain(cones).collect();
+        out.sort_by(|a, c| a.from.total_cmp(&c.from).then(a.to.total_cmp(&c.to)));
+        out
+    }
+
+    /// What two holes' profiles are compared by: every step, to a micrometre.
+    fn key(&self) -> Vec<[i64; 5]> {
+        let cylinders = self.steps.iter().map(|s| [0, micrometres(s.from), micrometres(s.to), micrometres(s.d), 0]);
+        let cones = self.tapers.iter().map(|t| [1, micrometres(t.wide_at), micrometres(t.narrow_at), micrometres(t.wide), micrometres(t.angle)]);
+        let mut out: Vec<[i64; 5]> = cylinders.chain(cones).collect();
+        out.sort_unstable();
+        out
+    }
+}
+
+/// The hole an open run of bores makes.
 fn one_hole(
     doc: &Document,
     b: &ModelBody,
     faces: &BodyFaces,
-    laid: &Run,
-    classes: &EndClasses,
+    hole: OpenRun,
     threads: &[(&ThreadInfo, bool)],
     tolerance: f64,
     sources: &mut Sources,
-) -> Option<Found> {
-    let Run { first, narrowest, crest, ref segments, lo, hi, r_lo, r_hi } = *laid;
+) -> Found {
+    let OpenRun { run: laid, closed_lo, through, wall } = hole;
+    let Run { first, narrowest, ref segments, lo, hi, r_lo, r_hi, .. } = *laid;
     let axis = first.axis;
     let dmin = narrowest.d;
     let [(end_lo, _, _), (end_hi, _, _)] = laid.ends();
-    let closed_lo = closed(classes, faces, end_lo, -axis, r_lo);
-    let closed_hi = closed(classes, faces, end_hi, axis, r_hi);
-    if closed_lo && closed_hi {
-        return None;
-    }
-    let through = !closed_lo && !closed_hi;
     // The way in: the open end of a blind hole; of a through one, the end with the counterbore or
     // countersink, the first end otherwise.
     let dressed = |end: Vec3, into: Vec3, r: f64| r * 2.0 > dmin * (1.0 + WIDER) + 1e-6 || countersink_at(b, faces, end, into, r, false).is_some();
@@ -551,7 +760,21 @@ fn one_hole(
         .into_iter()
         .fold(0.0, f64::max);
     let deviation = host_deviation(b, faces, entry, into, widest);
-    let (source_feature, thread) = match source_of(doc, b, narrowest, crest, sources) {
+    let profile = Profile::of(
+        b,
+        faces,
+        entry,
+        into,
+        segments
+            .iter()
+            .map(|s| {
+                let [from, to] = run(s);
+                [from, to, s.d]
+            })
+            .collect(),
+    );
+    let stages = if profile.described(dmin, counterbore.as_ref(), countersink.as_ref()) { Vec::new() } else { profile.stages() };
+    let (source_feature, thread) = match wall.and_then(|face| source_of(doc, b, face, sources)) {
         // A copy a body mirror made keeps the hole's face names, so it traces to the Hole
         // feature, but its thread turns the other way: the hand is the evaluated thread's, the
         // one of the feature's own size on the hole's axis (not a thread on a wider step of it).
@@ -575,20 +798,22 @@ fn one_hole(
         thread,
         counterbore,
         countersink,
+        stages,
         source_feature,
         normal_deviation_deg: deviation.map(|d| (d * 1e4).round() / 1e4 + 0.0),
         off_normal: deviation.is_some_and(|d| d > tolerance),
     };
     let key = format!(
-        "{}|{}|{}|{:?}|{:?}|{:?}",
+        "{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
         micrometres(hole.diameter),
         micrometres(hole.depth),
         hole.through,
         hole.thread.as_ref().map(|t| (&t.designation, &t.hand, &t.class)),
         hole.counterbore.as_ref().map(|c| (micrometres(c.diameter), micrometres(c.depth))),
         hole.countersink.as_ref().map(|c| (micrometres(c.diameter), micrometres(c.angle_deg))),
+        profile.key(),
     );
-    Some(Found { hole, key })
+    Found { hole, key }
 }
 
 /// Whether the end of a hole at `end` (`out` the way out of the material, `radius` the wall's
@@ -750,13 +975,7 @@ struct Sources {
 
 /// The feature the narrowest bore's wall traces to by its face name, and its thread when that is
 /// a hole feature that taps it.
-fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, crest: Option<usize>, sources: &mut Sources) -> Option<(SourceFeature, Option<HoleThread>)> {
-    let face = if let Some(face) = crest {
-        face
-    } else {
-        let probe = bore.at + bore.axis * (bore.depth * 0.5) + bore.axis.any_perp() * (bore.d * 0.5);
-        b.body.face_and_dist_at(probe, ON_FACE_MM)?.1
-    };
+fn source_of(doc: &Document, b: &ModelBody, face: usize, sources: &mut Sources) -> Option<(SourceFeature, Option<HoleThread>)> {
     let names = sources.names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
     let name = FaceName::parse(names.get(face)?).ok()?;
     let id = name.made_by().or_else(|| name.feature())?.0;
@@ -831,8 +1050,14 @@ mod tests {
         pub(super) static ONE_BY_ONE: Cell<bool> = const { Cell::new(false) };
         /// The classifications of a body asked of the kernel: one a batch, one a point alone.
         static CALLS: Cell<usize> = const { Cell::new(0) };
+        /// Successful batched or individual queries for the source faces of the bores.
+        static WALL_CALLS: Cell<usize> = const { Cell::new(0) };
         /// The points of the last batch.
         static BATCH: RefCell<Vec<Vec3>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn wall_call() {
+        WALL_CALLS.set(WALL_CALLS.get() + 1);
     }
 
     pub(super) fn batched(points: &[Vec3]) {
@@ -853,6 +1078,7 @@ mod tests {
     fn inspect(s: &mut Session, body: &str, one_by_one: bool) -> (String, usize) {
         ONE_BY_ONE.set(one_by_one);
         CALLS.set(0);
+        WALL_CALLS.set(0);
         let r = run(s, "inspect.holes", json!({"body": body}));
         ONE_BY_ONE.set(false);
         (r.to_string(), CALLS.get())
@@ -862,14 +1088,35 @@ mod tests {
     /// gives it; the classifications asked before and after.
     fn same_both_ways(s: &mut Session, body: &str) -> (usize, usize) {
         let (old, before) = inspect(s, body, true);
+        let walls = WALL_CALLS.get();
         let (new, after) = inspect(s, body, false);
         assert_eq!(old, new);
+        assert!(walls > 1, "{walls} single bore probes");
+        assert_eq!(WALL_CALLS.get(), 1, "one batch for {walls} bore probes");
         let probes = BATCH.take();
         let st = s.model.state();
         let b = &st.body(body).unwrap().body;
         let one: Vec<_> = probes.iter().map(|&p| b.classify_point(p).unwrap()).collect();
         assert_eq!(b.classify_points(&probes).unwrap(), one, "{probes:?}");
         (before, after)
+    }
+
+    /// #28862: the face at a tied edge must be the same face as a single pick. A miss
+    /// keeps its place, and one invalid probe must not lose the others' answers.
+    #[test]
+    fn batched_bore_faces_keep_ties_misses_and_individual_answers() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Box"}));
+        let state = s.model.state();
+        let body = &state.body("Box").unwrap().body;
+        let edge = Vec3::new(0.0, 0.0, 5.0);
+        let mut probes = [edge, Vec3::new(5.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), edge];
+        let singles = probes.map(|p| body.face_at(p, ON_FACE_MM));
+        assert!(singles[0].is_some() && singles[1].is_none() && singles[2].is_some());
+        assert_eq!(body.try_faces_at(&probes, ON_FACE_MM).unwrap(), singles);
+        probes[1].x = f64::NAN;
+        assert!(body.try_faces_at(&probes, ON_FACE_MM).is_none());
+        assert_eq!(bore_faces(body, &probes), singles);
     }
 
     #[test]

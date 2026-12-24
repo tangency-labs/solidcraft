@@ -58,6 +58,8 @@ impl ModelBody {
     }
 }
 
+pub(super) type RunningOnCell = Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>;
+
 #[derive(Debug)]
 pub(super) struct PlacedMesh {
     body: Body,
@@ -66,6 +68,11 @@ pub(super) struct PlacedMesh {
     /// each placement draws them moved, so a part is planned once however often it is placed.
     plans: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
     plan_meshes: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
+    /// The definition's whole-edge continuation table ([`ModelBody::running_on`]), shared by
+    /// every proper rigid placement: edge continuation depends only on topology, surface
+    /// identity, tangency and crease closings, all invariant under rigid motion, and matches the
+    /// definition's display edge indices in `mesh`.
+    running_on: RunningOnCell,
     /// The definition's own opposite hand: a copy of a copy is a rigid move of that.
     opposite_hand: Arc<OnceLock<OppositeHand>>,
     transform: crate::Mat,
@@ -116,6 +123,7 @@ impl PlacedMesh {
                 mesh: original.mesh.clone(),
                 plans: original.plans.clone(),
                 plan_meshes: original.plan_meshes.clone(),
+                running_on: original.running_on.clone(),
                 opposite_hand: original.opposite_hand.clone(),
                 transform: crate::mat_mul(transform, &original.transform),
                 tolerance: original.tolerance,
@@ -125,6 +133,7 @@ impl PlacedMesh {
                 mesh: source.mesh.clone(),
                 plans: source.plan.clone(),
                 plan_meshes: source.plan_mesh.clone(),
+                running_on: source.running_on.clone(),
                 opposite_hand: source.opposite_hand.clone(),
                 transform: *transform,
                 tolerance: source.display_tol(),
@@ -145,6 +154,11 @@ impl PlacedMesh {
     /// The definition's body, in the definition's place.
     pub(super) fn body(&self) -> &Body {
         &self.body
+    }
+
+    /// The definition's body and whole-edge continuation cache ([`ModelBody::running_on`]).
+    pub(super) fn running_on_cell(&self) -> (&Body, &std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>) {
+        (&self.body, &self.running_on)
     }
 
     /// Where this placement puts the definition.
@@ -249,6 +263,7 @@ impl ModelBody {
             self.plan_mesh = old.plan_mesh.clone();
             self.held_plan = old.held_plan.clone();
             self.opposite_hand = old.opposite_hand.clone();
+            self.running_on = old.running_on.clone();
         }
     }
 
@@ -262,6 +277,170 @@ impl ModelBody {
             self.mirrored_mesh = old.mirrored_mesh.clone();
         } else {
             self.mesh_placement = PlacedMesh::new(old, transform).map(Arc::new);
+        }
+    }
+}
+
+/// A set of display cells kept together, held apart from the body that fills them: a body's own
+/// cells (its reference mesh, its display plans and their meshes at each quality), its edge
+/// polylines, or the definition cells a placed or mirrored copy shares with the other copies of
+/// its definition. A result the evaluation cache keeps pays for the units of its bodies once they
+/// are filled and no state of the design holds them ([`super::EvalCache`]): they are filled
+/// after the result is kept, when a view or a check (Clearance, Interference) meshes the body,
+/// and every clone of the body shares them.
+#[derive(Clone, Debug)]
+pub(super) enum DisplayUnit {
+    Own {
+        mesh: Arc<OnceLock<Arc<Mesh>>>,
+        plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
+        plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
+        /// The body's opposite hand, which may be made after the unit is held
+        /// ([`DisplayUnit::hand_units`]).
+        hand: Arc<OnceLock<OppositeHand>>,
+    },
+    /// A body's edge polylines: their own unit, since a body that keeps another's meshes
+    /// ([`ModelBody::keep_meshes_of`]) draws its edges again.
+    Lines(Arc<OnceLock<kernel::EdgeLines>>),
+    Placed(Arc<PlacedMesh>),
+}
+
+impl DisplayUnit {
+    /// What tells this unit apart while it lives: the address of its reference mesh cell, which
+    /// every holder of the unit shares, or of its edge polylines' cell.
+    pub(super) fn id(&self) -> usize {
+        match self {
+            DisplayUnit::Own { mesh, .. } => Arc::as_ptr(mesh) as usize,
+            DisplayUnit::Lines(lines) => Arc::as_ptr(lines) as usize,
+            DisplayUnit::Placed(placed) => Arc::as_ptr(&placed.mesh) as usize,
+        }
+    }
+
+    /// The bytes its filled cells hold.
+    pub(super) fn filled_bytes(&self) -> usize {
+        match self {
+            DisplayUnit::Own { mesh, plan, plan_mesh, .. } => filled_bytes(mesh, plan, plan_mesh),
+            DisplayUnit::Lines(lines) => lines.get().map_or(0, kernel::EdgeLines::heap_bytes),
+            DisplayUnit::Placed(placed) => filled_bytes(&placed.mesh, &placed.plans, &placed.plan_meshes),
+        }
+    }
+
+    /// Calls `f` with the units of the opposite hands made so far for the body or definition
+    /// whose cells these are ([`OppositeHand`]), each with the cell it lives in: they live as
+    /// long as that cell does. A hand is made when a copy is first mirrored from the body, which
+    /// may be after a holder took this unit, so a holder takes them when the unit is looked at
+    /// again.
+    pub(super) fn hand_units(&self, mut f: impl FnMut(DisplayUnit, &HandCell)) {
+        let cell = match self {
+            DisplayUnit::Own { hand, .. } => hand,
+            DisplayUnit::Placed(placed) => &placed.opposite_hand,
+            DisplayUnit::Lines(_) => return,
+        };
+        each_hand_unit(cell, &mut |unit| f(unit.held(), cell));
+    }
+}
+
+/// The cell a body's opposite hand is made in, shared by the body's clones and by the placements
+/// of a definition. Its address tells it apart while it lives ([`ModelBody::display_held_ids`]).
+pub(super) type HandCell = Arc<OnceLock<OppositeHand>>;
+
+/// Calls `f` with the units of the opposite hand in `cell` and of those made from it in turn: a
+/// definition's own opposite hand is that of the copies mirrored from its copies.
+fn each_hand_unit<'a>(cell: &'a OnceLock<OppositeHand>, f: &mut impl FnMut(UnitOf<'a>)) {
+    let mut hand = cell.get();
+    while let Some(h) = hand {
+        f(UnitOf::Own(&h.definition));
+        f(UnitOf::Lines(&h.definition.edge_lines));
+        hand = h.definition.opposite_hand.get();
+    }
+}
+
+/// A [`DisplayUnit`] borrowed from the body that holds it.
+enum UnitOf<'a> {
+    Own(&'a ModelBody),
+    Lines(&'a Arc<OnceLock<kernel::EdgeLines>>),
+    Placed(&'a Arc<PlacedMesh>),
+}
+
+impl UnitOf<'_> {
+    fn id(&self) -> usize {
+        match self {
+            UnitOf::Own(b) => b.mesh_cell_id(),
+            UnitOf::Lines(lines) => Arc::as_ptr(lines) as usize,
+            UnitOf::Placed(placed) => Arc::as_ptr(&placed.mesh) as usize,
+        }
+    }
+
+    fn held(&self) -> DisplayUnit {
+        match self {
+            UnitOf::Own(b) => {
+                DisplayUnit::Own { mesh: b.mesh.clone(), plan: b.plan.clone(), plan_mesh: b.plan_mesh.clone(), hand: b.opposite_hand.clone() }
+            }
+            UnitOf::Lines(lines) => DisplayUnit::Lines(Arc::clone(lines)),
+            UnitOf::Placed(placed) => DisplayUnit::Placed(Arc::clone(placed)),
+        }
+    }
+}
+
+/// The bytes the filled cells of one unit hold: a plan mesh that is the reference mesh itself
+/// (Normal quality's) holds none of its own.
+fn filled_bytes(mesh: &OnceLock<Arc<Mesh>>, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], plan_meshes: &[OnceLock<Option<Arc<Mesh>>>; 4]) -> usize {
+    let reference = mesh.get();
+    let mut bytes = reference.map_or(0, |m| m.heap_bytes());
+    for cell in plans {
+        if let Some(Some(plan)) = cell.get() {
+            bytes = bytes.saturating_add(plan.heap_bytes());
+        }
+    }
+    for cell in plan_meshes {
+        if let Some(Some(m)) = cell.get()
+            && !reference.is_some_and(|r| Arc::ptr_eq(r, m))
+        {
+            bytes = bytes.saturating_add(m.heap_bytes());
+        }
+    }
+    bytes
+}
+
+impl ModelBody {
+    /// Calls `f` with each of this body's display units: its own cells and edge polylines, its
+    /// definition's cells when it is a placed or mirrored copy, and those of the definitions its
+    /// opposite hands keep for its mirrored copies ([`OppositeHand`]), which stay alive with it
+    /// once those copies are gone. A cell not filled yet is only looked at, never filled.
+    fn each_display_unit<'a>(&'a self, f: &mut impl FnMut(UnitOf<'a>)) {
+        f(UnitOf::Own(self));
+        f(UnitOf::Lines(&self.edge_lines));
+        for p in [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten() {
+            f(UnitOf::Placed(p));
+        }
+        for cell in self.hand_cells() {
+            each_hand_unit(cell, f);
+        }
+    }
+
+    /// The cells this body's opposite hands are made in: its own, and its definition's when it is
+    /// a placed or mirrored copy.
+    fn hand_cells(&self) -> impl Iterator<Item = &HandCell> {
+        let placed = [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten();
+        std::iter::once(&self.opposite_hand).chain(placed.map(|p| &p.opposite_hand))
+    }
+
+    /// This body's display units ([`DisplayUnit`], [`ModelBody::each_display_unit`]).
+    pub(super) fn display_units(&self, out: &mut Vec<DisplayUnit>) {
+        self.each_display_unit(&mut |unit| out.push(unit.held()));
+    }
+
+    /// The [`DisplayUnit::id`] of each of this body's display units, without holding them.
+    pub(super) fn display_unit_ids(&self, mut out: impl FnMut(usize)) {
+        self.each_display_unit(&mut |unit| out(unit.id()));
+    }
+
+    /// What a state holding this body holds for display: its units ([`ModelBody::display_unit_ids`])
+    /// and the address of each cell its opposite hands are made in ([`HandCell`]), made or not.
+    /// A hand made after the state was counted is held through its cell.
+    pub(super) fn display_held_ids(&self, mut out: impl FnMut(usize)) {
+        self.display_unit_ids(&mut out);
+        for cell in self.hand_cells() {
+            out(Arc::as_ptr(cell) as usize);
         }
     }
 }

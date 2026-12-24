@@ -9,7 +9,7 @@ use solidcraft_feature_fabrication::overhang::{Settings, report_body};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, direction3, num, str_, vec3};
+use crate::params::{bad, bool_, direction3, num, num_any, str_, vec3};
 use crate::schema::{TypedContract, output_schema_for, surface_analysis as contract};
 use crate::{ContinuitySeam, Result, Session, SurfaceAnalysis, kernel};
 
@@ -101,10 +101,12 @@ pub static COMMANDS: &[CommandSpec] = &[
              junctions and corners); focus?: true draws in-range points in the body's own shading and highlights only \
              clipped out-of-range regions (default false); edge_margin?: a length (default 0) leaving out points within \
              that distance of a sharp convex edge (counted in `near_edge`, not `below_min`, and drawn in the body's own \
-             colour); limits given as expressions follow the parameters they name; clear?: true turns the analysis off. \
+             colour); places?: 1 to 256, lists the thin places (`thin_places` of each body: the thinnest point of every face \
+             that has points under `min`, with its face name and count, thinnest first; default none); limits given as \
+             expressions follow the parameters they name; clear?: true turns the analysis off. \
              Measured on the exact faces within a bounded amount of work (in the desktop app, beside the window; Esc stops \
              it). → method, for each body measured/unmeasured/near_edge counts, thinnest and thickest ({thickness, point, \
-             face, center? in ball mode}), below_min/above_max counts, overall thinnest and thickest places, and left_out",
+             face, center? in ball mode}), below_min/above_max counts (null when none were measured), overall thinnest and thickest places, and left_out",
         ),
     CommandSpec::new("inspect.analysis", "View Analysis", crate::checked!("inspect.analysis", analysis))
         .icon("zebra")
@@ -246,7 +248,7 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
 }
 
 fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
-    let stripes = num(p, "stripes").unwrap_or(12.0);
+    let stripes = num_any(p, "stripes").unwrap_or(12.0);
     if !(stripes.is_finite() && (1.0..=200.0).contains(&stripes)) {
         return Err(bad("inspect.zebra", "`stripes` must be 1…200"));
     }
@@ -259,7 +261,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => direction3(v).and_then(Vec3::normalized).ok_or_else(|| bad(cmd, "`pull` must be a non-zero [x,y,z]"))?,
         None => Vec3::Z,
     };
-    let angle = num(p, "angle").unwrap_or(1.0);
+    let angle = num_any(p, "angle").unwrap_or(1.0);
     if !(angle.is_finite() && (0.0..90.0).contains(&angle)) {
         return Err(bad(cmd, "`angle` must be 0…90 degrees"));
     }
@@ -348,7 +350,8 @@ fn overhang_report(s: &mut Session, p: &Value) -> Result<Value> {
         angle_tolerance_deg: settings.angle_tolerance_deg,
         effective_angle_deg: settings.effective_angle_deg(),
         plate_level_mm,
-        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum(),
+        // An empty f64 sum is -0.0, which the report would print as "-0.0"; an area total is never negative.
+        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum::<f64>().abs(),
         face_count: faces.len(),
         steepest_angle_deg: steepest.map(|f| f.steepest_angle_deg),
         steepest_point_mm: steepest.map(|f| f.steepest_point_mm),
@@ -371,8 +374,10 @@ fn accessibility(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.curvature_map";
-    let radius = match num(p, "radius") {
+    // A number of 1e9 or more is no `num`: it is out of range, not left out.
+    let radius = match num(p, "radius").or_else(|| p.get("radius").and_then(Value::as_f64)) {
         Some(r) if r.is_finite() && r > 1e-6 && r < 1e9 => r,
+        Some(r) if r.is_finite() && r > 0.0 => return Err(bad(cmd, "`radius` must be between 1e-6 and 1e9 (more than 1e-6, less than 1e9)")),
         Some(_) => return Err(bad(cmd, "`radius` must be positive")),
         None => {
             // The box each body keeps: a pattern copy's mesh, its source's every triangle moved,
@@ -437,6 +442,14 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => 0.0,
         Some(_) => length_mm(s, p, "edge_margin", cmd)?,
     };
+    let places = match p.get("places") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=MAX_THIN_PLACES).contains(n))
+            .ok_or_else(|| bad(cmd, format!("`places` must be a whole number from 1 to {MAX_THIN_PLACES}")))?,
+    };
     if !(min > 0.0 && min < MAX_THICKNESS) {
         return Err(bad(cmd, format!("`min` must be more than 0 and less than {MAX_THICKNESS} mm")));
     }
@@ -470,7 +483,12 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         // A body with nothing to measure (not a closed solid) says so at once, on any thread.
         let map = if window && measurable(b) { s.thickness_kept(b) } else { Some(s.thickness_map_within(b, budget)) };
         match map {
-            Some(m) => bodies.push(body_thickness(&m, min, max)),
+            Some(m) => {
+                // The faces' names are worked out only when the places are asked for and a point is thin.
+                let thin = places > 0 && m.thickness.iter().any(|t| t.is_finite() && *t < min);
+                let names = if thin { solidcraft_doc::naming::face_names(b) } else { Default::default() };
+                bodies.push(body_thickness(&m, min, max, places, &names));
+            }
             None => measuring.push(b.name.clone()),
         }
     }
@@ -488,6 +506,8 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Most thin places `inspect.thickness` lists for one body.
+const MAX_THIN_PLACES: usize = 256;
 /// The thinnest wall a Thickness analysis looks for when none is given (mm).
 const DEFAULT_THICKNESS: f64 = 1.0;
 /// Thicknesses a Thickness analysis takes stay under this (mm): far past any real part.
@@ -591,15 +611,21 @@ fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::Thickn
                 return 0;
             }
             let faces = b.body.face_count();
+            let added = MAX_BALL_SUBDIV_VERTS.max(faces);
             match method {
                 crate::ThicknessMethod::Ray => {
-                    let pts = if edge_margin > 0.0 { b.mesh().positions.len().max(MAX_BALL_SUBDIV_VERTS) } else { b.mesh().positions.len() };
+                    let pts = if edge_margin > 0.0 {
+                        b.mesh().positions.len().saturating_add(added).min(MAX_THICKNESS_POINTS)
+                    } else {
+                        b.mesh().positions.len()
+                    };
                     pts.saturating_mul(faces + THICKNESS_RAY_COST)
                 }
                 crate::ThicknessMethod::Ball => {
-                    // Rolling-ball mode subdivides coarse planar faces up to `MAX_BALL_SUBDIV_VERTS`
-                    // and runs several closed-form shrinking-ball steps per point.
-                    let pts = b.mesh().positions.len().max(MAX_BALL_SUBDIV_VERTS);
+                    // Rolling-ball mode subdivides coarse planar faces by up to
+                    // `MAX_BALL_SUBDIV_VERTS` (at least one vertex per face) and runs several
+                    // closed-form shrinking-ball steps per point.
+                    let pts = b.mesh().positions.len().saturating_add(added).min(MAX_THICKNESS_POINTS);
                     pts.saturating_mul((faces + THICKNESS_RAY_COST) + 6 * (faces + 64))
                 }
             }
@@ -625,14 +651,14 @@ fn length_mm(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<f64> {
 /// Expression `e` as a length in mm, a bare number in the design's length unit.
 fn expr_mm(s: &Session, e: &str) -> std::result::Result<f64, String> {
     let typed: solidcraft_doc::Expr = s.doc.with_design_unit(e, solidcraft_doc::expr::Kind::Length).into();
-    let v = s.doc.eval(&typed, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string())?;
+    let v = crate::cmd::features::typed_value(&s.doc, &typed, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string())?;
     if v.is_finite() { Ok(v) } else { Err("not a finite length".to_string()) }
 }
 
 /// What one body's [`crate::ThicknessMap`] says: how many points were measured, the thinnest and
-/// thickest of them, how many are thinner than `min` (and thicker than `max`), and why the
-/// points not measured were not.
-fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>) -> contract::BodyThickness {
+/// thickest of them, how many are thinner than `min` (and thicker than `max`, each `None` when no
+/// points were measured), and why the points not measured were not.
+fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>, places: usize, names: &[String]) -> contract::BodyThickness {
     let place = |i: usize| {
         let at = m.mesh.positions.get(i).copied().unwrap_or_default();
         contract::ThicknessPlace {
@@ -645,6 +671,7 @@ fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>) -> contra
     let measured: Vec<(usize, f64)> = m.thickness.iter().copied().enumerate().filter(|(_, t)| t.is_finite()).collect();
     let thinnest = measured.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| place(*i));
     let thickest = measured.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| place(*i));
+    let has_measured = !measured.is_empty();
     contract::BodyThickness {
         body: m.body.clone(),
         measured: measured.len(),
@@ -654,9 +681,46 @@ fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>) -> contra
         not_measured: m.not_measured(),
         thinnest,
         thickest,
-        below_min: measured.iter().filter(|(_, t)| *t < min).count(),
-        above_max: max.map(|max| measured.iter().filter(|(_, t)| *t > max).count()),
+        below_min: has_measured.then(|| measured.iter().filter(|(_, t)| *t < min).count()),
+        thin_places: thin_places(m, &measured, min, places, names),
+        above_max: max.map(|max| has_measured.then(|| measured.iter().filter(|(_, t)| *t > max).count())),
     }
+}
+
+/// The thinnest point of each face that has `measured` points thinner than `min`, thinnest first
+/// and at most `places` of them (none when `places` is 0). A wall left thin in two places shows
+/// as two entries, which the one thinnest place of the body cannot say.
+fn thin_places(m: &crate::ThicknessMap, measured: &[(usize, f64)], min: f64, places: usize, names: &[String]) -> Vec<contract::ThinPlace> {
+    if places == 0 {
+        return Vec::new();
+    }
+    // Per face: the index of its thinnest point and how many points are under `min`.
+    let mut faces: std::collections::BTreeMap<u32, (usize, f64, usize)> = std::collections::BTreeMap::new();
+    for &(i, t) in measured.iter().filter(|(_, t)| *t < min) {
+        let Some(&face) = m.face.get(i).filter(|f| **f != u32::MAX) else { continue };
+        let entry = faces.entry(face).or_insert((i, t, 0));
+        if t < entry.1 {
+            entry.0 = i;
+            entry.1 = t;
+        }
+        entry.2 += 1;
+    }
+    let mut found: Vec<(u32, (usize, f64, usize))> = faces.into_iter().collect();
+    found.sort_by(|a, b| a.1.1.total_cmp(&b.1.1).then(a.0.cmp(&b.0)));
+    found
+        .into_iter()
+        .take(places)
+        .map(|(face, (i, thickness, points))| {
+            let at = m.mesh.positions.get(i).copied().unwrap_or_default();
+            contract::ThinPlace {
+                face_name: names.get(face as usize).filter(|n| !n.is_empty()).cloned(),
+                face: face as usize,
+                thickness,
+                point: [at.x, at.y, at.z],
+                points,
+            }
+        })
+        .collect()
 }
 
 impl Session {
@@ -981,14 +1045,31 @@ fn point_faces(mesh: &solidcraft_geom::Mesh) -> Vec<u32> {
 /// spread over every face: round by round one more point of each face, each face's points in an
 /// order that halves the gaps between those taken ([`spread_order`]). Points no triangle uses are
 /// left out.
+#[cfg(test)]
 fn measuring_order(face: &[u32]) -> Vec<usize> {
-    let mut by_face: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
-    for (i, f) in face.iter().enumerate().filter(|(_, f)| **f != u32::MAX) {
-        by_face.entry(*f).or_default().push(i);
+    measuring_order_interior_first(face, face.len())
+}
+
+/// Like [`measuring_order`], placing newly subdivided interior vertices (`>= orig_n`) ahead of
+/// original vertices (`< orig_n`) within each face while still taking one point from every face
+/// (subdivided or curved/original-only) in round 0 before any face takes a second sample.
+fn measuring_order_interior_first(face: &[u32], orig_n: usize) -> Vec<usize> {
+    let mut by_face: std::collections::BTreeMap<u32, (Vec<usize>, Vec<usize>)> = std::collections::BTreeMap::new();
+    for (i, &f) in face.iter().enumerate() {
+        if f == u32::MAX {
+            continue;
+        }
+        let entry = by_face.entry(f).or_default();
+        if i >= orig_n {
+            entry.0.push(i);
+        } else {
+            entry.1.push(i);
+        }
     }
-    let mut ranked: Vec<(usize, usize, usize)> = Vec::with_capacity(face.len());
-    for (k, at) in by_face.into_values().enumerate() {
-        ranked.extend(spread_order(at).into_iter().enumerate().map(|(round, i)| (round, k, i)));
+    let mut ranked: Vec<(usize, usize, usize)> = Vec::new();
+    for (k, (added, orig)) in by_face.into_values().enumerate() {
+        let merged = spread_order(added).into_iter().chain(spread_order(orig));
+        ranked.extend(merged.enumerate().map(|(round, i)| (round, k, i)));
     }
     ranked.sort_unstable();
     ranked.into_iter().map(|(_, _, i)| i).collect()
@@ -1066,9 +1147,10 @@ fn display_values(mesh: &solidcraft_geom::Mesh, thickness: &[f64], face: &[u32],
     values
 }
 
-/// Maximum vertices produced when subdividing coarse planar/ruling triangles for rolling-ball
-/// thickness sampling so interior wall regions (away from sharp outer edges and under ribs/bosses)
-/// are sampled and coloured accurately without exceeding the measurement budget.
+/// Maximum additional vertices produced when subdividing coarse planar/ruling triangles for
+/// rolling-ball and `edge_margin` thickness sampling so interior wall regions (away from sharp
+/// outer edges and under ribs/bosses) are sampled and coloured accurately without exceeding the
+/// measurement budget.
 const MAX_BALL_SUBDIV_VERTS: usize = 1_200;
 
 /// Shrunk inscribed-ball radius `|q - p|^2 / (2 n.(q - p))` for a sphere tangent at `p` with
@@ -1105,7 +1187,9 @@ fn measure_thickness(
     let mesh = if (is_ball || edge_margin > 0.0) && !b.body.is_mesh() && b.is_closed() {
         let q_sub = solidcraft_kernel::query::Query::of(&b.body);
         let max_edge = (b.body.size() / 14.0).clamp(0.5, 3.0);
-        q_sub.subdivide_flat_edges(&source_mesh, max_edge, MAX_BALL_SUBDIV_VERTS).map_or_else(|| source_mesh.clone(), std::sync::Arc::new)
+        let added_budget = MAX_BALL_SUBDIV_VERTS.max(b.body.face_count());
+        let max_verts = orig_n.saturating_add(added_budget).min(MAX_THICKNESS_POINTS);
+        q_sub.subdivide_flat_edges(&source_mesh, max_edge, max_verts).map_or_else(|| source_mesh.clone(), std::sync::Arc::new)
     } else {
         source_mesh.clone()
     };
@@ -1133,65 +1217,53 @@ fn measure_thickness(
         let faces = b.body.face_count().max(1);
         let accept = (b.body.ray_tolerance().max(b.body.size() * 1e-9) * 10.0).max(1e-9);
         let near = accept.max(b.body.size() * 1e-6);
-        let mut order = measuring_order(&face);
-        if n > orig_n {
-            // Put newly subdivided interior vertices ahead of original boundary vertices so
-            // face interiors are sampled first under budget limits.
-            order.sort_by_key(|&i| i < orig_n);
-        }
-        if edge_margin > 0.0 {
-            let sharp = q.sharp_convex_edges(SHARP_CONVEX_ANGLE_RAD, near);
-            if !sharp.is_empty() {
-                let edge_cost = sharp.len();
-                let mut kept_order = Vec::with_capacity(order.len());
-                let mut checked = 0usize;
-                'margin: for chunk in order.chunks(THICKNESS_BATCH) {
-                    if solidcraft_doc::progress::cancelled() {
-                        break;
-                    }
-                    for &i in chunk {
-                        if spent[0].saturating_add(edge_cost) > budget.face_tests {
+        let mut order = measuring_order_interior_first(&face, orig_n);
+        // Reserve at least half of `budget.face_tests` for thickness measuring so the
+        // pre-filtering passes (edge-margin and ball-mode crease checks) cannot exhaust
+        // the budget on parts with many faces and sharp edges.
+        let precheck_face_budget = budget.face_tests / 2;
+        let sharp = if edge_margin > 0.0 { q.sharp_convex_edges(SHARP_CONVEX_ANGLE_RAD, near) } else { Vec::new() };
+        // Any point lying strictly on a convex crease (> CONVEX_CREASE_ANGLE_RAD outward
+        // turn) has an exact inscribed sphere radius of 0; record it directly without spending
+        // rays or shrinking-ball iterations, separating this geometric crease decision from
+        // the user-facing 5-degree `edge_margin` threshold.
+        let creases =
+            if is_ball && !solidcraft_doc::progress::cancelled() { q.sharp_convex_edges(CONVEX_CREASE_ANGLE_RAD, near) } else { Vec::new() };
+        if !sharp.is_empty() || !creases.is_empty() {
+            let sharp_cost = sharp.len();
+            let crease_cost = creases.len();
+            let mut kept_order = Vec::with_capacity(order.len());
+            let mut checked = 0usize;
+            'precheck: for chunk in order.chunks(THICKNESS_BATCH) {
+                if solidcraft_doc::progress::cancelled() {
+                    break;
+                }
+                for &i in chunk {
+                    if !sharp.is_empty() {
+                        if spent[0].saturating_add(sharp_cost) > precheck_face_budget {
                             over_budget += order.len().saturating_sub(checked);
-                            break 'margin;
+                            break 'precheck;
                         }
-                        spent[0] += edge_cost;
-                        checked += 1;
-                        let excluded = mesh.positions.get(i).is_some_and(|&p| q.point_near_edges(&sharp, p, edge_margin));
-                        if excluded {
+                        spent[0] += sharp_cost;
+                        if mesh.positions.get(i).is_some_and(|&p| q.point_near_edges(&sharp, p, edge_margin)) {
                             if let Some(slot) = near_edge_mask.get_mut(i) {
                                 *slot = true;
                             }
                             near_edge_count += 1;
-                        } else {
-                            kept_order.push(i);
+                            checked += 1;
+                            continue;
                         }
                     }
-                }
-                order = kept_order;
-            }
-        }
-        if is_ball && !order.is_empty() && !solidcraft_doc::progress::cancelled() {
-            // Any point lying strictly on a convex crease (> CONVEX_CREASE_ANGLE_RAD outward
-            // turn) has an exact inscribed sphere radius of 0; record it directly without spending
-            // rays or shrinking-ball iterations, separating this geometric crease decision from
-            // the user-facing 5-degree `edge_margin` threshold.
-            let creases = q.sharp_convex_edges(CONVEX_CREASE_ANGLE_RAD, near);
-            if !creases.is_empty() {
-                let edge_cost = creases.len();
-                let mut kept_order = Vec::with_capacity(order.len());
-                let mut checked = 0usize;
-                'crease: for chunk in order.chunks(THICKNESS_BATCH) {
-                    if solidcraft_doc::progress::cancelled() {
-                        break;
-                    }
-                    for &i in chunk {
-                        if spent[0].saturating_add(edge_cost) > budget.face_tests {
+                    if !creases.is_empty() {
+                        if spent[0].saturating_add(crease_cost) > precheck_face_budget {
                             over_budget += order.len().saturating_sub(checked);
-                            break 'crease;
+                            break 'precheck;
                         }
-                        spent[0] += edge_cost;
-                        checked += 1;
-                        let Some(&p) = mesh.positions.get(i) else { continue };
+                        spent[0] += crease_cost;
+                        let Some(&p) = mesh.positions.get(i) else {
+                            checked += 1;
+                            continue;
+                        };
                         if q.point_near_edges(&creases, p, near) {
                             if let Some(slot) = thickness.get_mut(i) {
                                 *slot = 0.0;
@@ -1199,13 +1271,15 @@ fn measure_thickness(
                             if let Some(slot) = centers.get_mut(i) {
                                 *slot = Some([p.x, p.y, p.z]);
                             }
-                        } else {
-                            kept_order.push(i);
+                            checked += 1;
+                            continue;
                         }
                     }
+                    checked += 1;
+                    kept_order.push(i);
                 }
-                order = kept_order;
             }
+            order = kept_order;
         }
         let unit_cost = faces + THICKNESS_RAY_COST;
         let ball_cost = faces + 64;
@@ -1766,6 +1840,37 @@ mod tests {
 
     fn boxed(s: &mut Session, size: f64) {
         s.execute("solid.box", &json!({"length": size, "width": size, "height": size})).unwrap();
+    }
+
+    /// A number of 1e9 or more for the stripes or the draft angle meets the range check, instead of
+    /// being replaced by the default.
+    #[test]
+    fn a_huge_zebra_stripe_count_or_draft_angle_is_refused_not_replaced_by_the_default() {
+        let mut s = Session::default();
+        boxed(&mut s, 10.0);
+        for (id, key, message) in
+            [("inspect.zebra", "stripes", "`stripes` must be 1…200"), ("inspect.draft", "angle", "`angle` must be 0…90 degrees")]
+        {
+            for huge in [json!(1e9), json!(1e12), json!(1e300), json!(-1e12)] {
+                let e = s.execute(id, &json!({key: huge})).unwrap_err().to_string();
+                assert!(e.contains(message), "{id} {key} {huge}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_curvature_map_radius_outside_the_limits_is_named_as_out_of_range_not_as_not_positive() {
+        let mut s = Session::default();
+        boxed(&mut s, 10.0);
+        for radius in [0.0, -5.0, 1e-7, 1e9, 1e12] {
+            let e = s.execute("inspect.curvature_map", &json!({"radius": radius})).unwrap_err().to_string();
+            if radius <= 0.0 {
+                assert!(e.contains("`radius` must be positive"), "{radius}: {e}");
+            } else {
+                assert!(e.contains("`radius` must be between 1e-6 and 1e9"), "{radius}: {e}");
+            }
+        }
+        assert!(s.execute("inspect.curvature_map", &json!({"radius": 1e-6 * 2.0})).is_ok(), "a radius inside the limits is still taken");
     }
 
     #[test]
@@ -2694,6 +2799,58 @@ mod tests {
         assert!((body["thinnest"]["thickness"].as_f64().unwrap() - 2.0).abs() < 1e-6);
     }
 
+    /// A 10 mm slug with two blind bores from below that stop 0.5 and 0.1 mm short of its top:
+    /// the thinnest place alone names one of them, `places` lists each face that has thin
+    /// points, thinnest first, with where it is and how many points are thin there.
+    #[test]
+    fn places_lists_each_face_that_has_thin_points() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 10, "base": [0, 0, 0], "axis": "Z"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 2, "height": 9.5, "base": [5, 0, 0], "axis": "Z", "operation": "cut"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 2, "height": 9.9, "base": [-5, 0, 0], "axis": "Z", "operation": "cut"})).unwrap();
+        // Not asked for: the answer is what it was, the counts and the one thinnest place.
+        let plain = thickness_of(&mut s, json!({"min": 1}));
+        assert!(plain.get("thin_places").is_none(), "{plain}");
+        let thin = plain["below_min"].as_u64().unwrap();
+        assert!(thin >= 2, "{plain}");
+        assert!((plain["thinnest"]["thickness"].as_f64().unwrap() - 0.1).abs() < 1e-6, "{plain}");
+
+        let body = thickness_of(&mut s, json!({"min": 1, "places": 10}));
+        let found = body["thin_places"].as_array().expect("thin_places is listed");
+        let mut faces: Vec<u64> = found.iter().map(|p| p["face"].as_u64().unwrap()).collect();
+        faces.sort_unstable();
+        faces.dedup();
+        assert_eq!(faces.len(), found.len(), "one entry for each face: {body}");
+        let thicknesses: Vec<f64> = found.iter().map(|p| p["thickness"].as_f64().unwrap()).collect();
+        assert!(thicknesses.windows(2).all(|w| w[0] <= w[1]), "thinnest first: {thicknesses:?}");
+        assert!(thicknesses.iter().all(|t| *t < 1.0));
+        // Each bore's end face is listed, 2 mm from its axis at most, with a name.
+        for (thickness, x, z) in [(0.1, -5.0, 9.9), (0.5, 5.0, 9.5)] {
+            let place = found
+                .iter()
+                .find(|p| (p["thickness"].as_f64().unwrap() - thickness).abs() < 1e-6 && (p["point"][2].as_f64().unwrap() - z).abs() < 1e-6)
+                .unwrap_or_else(|| panic!("the end face at {z}: {body}"));
+            let at = &place["point"];
+            assert!((at[0].as_f64().unwrap() - x).abs() <= 2.0 + 1e-6, "{place}");
+            assert!(at[1].as_f64().unwrap().abs() <= 2.0 + 1e-6, "{place}");
+            assert!(place["face_name"].as_str().is_some_and(|n| !n.is_empty()), "{place}");
+        }
+        assert!((found[0]["thickness"].as_f64().unwrap() - 0.1).abs() < 1e-6, "{body}");
+        let counted: u64 = found.iter().map(|p| p["points"].as_u64().unwrap()).sum();
+        assert_eq!(counted, thin, "every thin point is on a listed face: {body}");
+
+        // The list is cut at `places`, keeping the thinnest.
+        let one = thickness_of(&mut s, json!({"min": 1, "places": 1}));
+        assert_eq!(one["thin_places"].as_array().map(Vec::len), Some(1), "{one}");
+        assert!((one["thin_places"][0]["thickness"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+        // A wall not thinner than `min` is not listed.
+        let none = thickness_of(&mut s, json!({"min": 0.05, "places": 10}));
+        assert!(none.get("thin_places").is_none(), "{none}");
+        for bad in [json!({"places": 0}), json!({"places": 257}), json!({"places": -1}), json!({"places": 1.5}), json!({"places": "all"})] {
+            assert!(s.execute("inspect.thickness", &bad).is_err(), "{bad}");
+        }
+    }
+
     /// The limits take a length expression (a bare number in the design's unit) and refuse what
     /// is no wall: none, a negative one, a maximum not past the minimum, something not a length.
     #[test]
@@ -3053,7 +3210,69 @@ mod tests {
         s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 4, "body_name": "Wall"})).unwrap();
         let body = thickness_of(&mut s, json!({}));
         assert_eq!(body["body"], "Wall");
-        assert!(body["skipped"].is_string() && body["measured"].as_u64() == Some(0) && body["thinnest"].is_null(), "{body}");
+        assert!(
+            body["skipped"].is_string()
+                && body["measured"].as_u64() == Some(0)
+                && body["thinnest"].is_null()
+                && body["below_min"].is_null()
+                && body.get("above_max").is_none(),
+            "{body}"
+        );
+    }
+
+    /// When no points are measured, `below_min` (and `above_max` when `max` is set) serialize as
+    /// `null` rather than `0`, and `not_measured` does not claim measured points were spread over
+    /// every face. When at least one point is measured, counts stay numbers (including `0`).
+    #[test]
+    fn zero_measured_thickness_reports_null_counts_and_accurate_summary() {
+        let make_map = |thickness: Vec<f64>, over_budget: usize| {
+            let n = thickness.len();
+            let mesh = std::sync::Arc::new(solidcraft_geom::Mesh { positions: vec![cad_values::Vec3::ZERO; n], ..solidcraft_geom::Mesh::default() });
+            crate::ThicknessMap {
+                body: "Body1".to_string(),
+                source_mesh: std::sync::Arc::downgrade(&mesh),
+                mesh,
+                thickness,
+                face: vec![0; n],
+                values: std::sync::Arc::new(vec![f32::NAN; n]),
+                method: crate::ThicknessMethod::Ray,
+                edge_margin: 0.0,
+                centers: vec![None; n],
+                near_edge: 0,
+                unsettled: 0,
+                skipped: None,
+                over_budget,
+                spent: [0; 3],
+                stopped: false,
+                request: 0,
+            }
+        };
+
+        let none_measured = make_map(vec![f64::NAN; 3], 3);
+        let without_max = serde_json::to_value(super::body_thickness(&none_measured, 2.0, None, 3, &[])).unwrap();
+        assert_eq!(without_max["measured"], json!(0));
+        assert!(without_max["below_min"].is_null(), "{without_max}");
+        assert!(without_max.get("above_max").is_none(), "{without_max}");
+        let why = without_max["not_measured"].as_str().expect("over_budget explains why none were measured");
+        assert!(why.contains("no points were measured"), "{why}");
+        assert!(!why.contains("spread over every face"), "{why}");
+        assert!(!why.contains("coloured from its own"), "{why}");
+
+        let with_max = serde_json::to_value(super::body_thickness(&none_measured, 2.0, Some(5.0), 3, &[])).unwrap();
+        assert!(with_max["below_min"].is_null(), "{with_max}");
+        assert!(with_max.get("above_max").is_some_and(Value::is_null), "{with_max}");
+
+        let some_measured = make_map(vec![3.0, f64::NAN], 1);
+        let measured_no_max = serde_json::to_value(super::body_thickness(&some_measured, 2.0, None, 3, &[])).unwrap();
+        assert_eq!(measured_no_max["measured"], json!(1));
+        assert_eq!(measured_no_max["below_min"], json!(0));
+        assert!(measured_no_max.get("above_max").is_none(), "{measured_no_max}");
+        let measured_why = measured_no_max["not_measured"].as_str().expect("over_budget explains partial measurement");
+        assert!(measured_why.contains("spread over every face"), "{measured_why}");
+
+        let measured_with_max = serde_json::to_value(super::body_thickness(&some_measured, 4.0, Some(5.0), 3, &[])).unwrap();
+        assert_eq!(measured_with_max["below_min"], json!(1));
+        assert_eq!(measured_with_max["above_max"], json!(0));
     }
 
     /// Rolling ball on a 4 mm plate: away from sharp outer edges every point reads 4 mm (equal to
@@ -3214,6 +3433,97 @@ mod tests {
             s.analysis,
             Some(SurfaceAnalysis::Thickness { min: 3.5, max: Some(4.2), method: crate::ThicknessMethod::Ball, focus: false, edge_margin: 2.5 })
         );
+    }
+
+    /// #35350: `edge_margin > 0` must still sample planar face interiors on bodies whose display
+    /// mesh already exceeds `MAX_BALL_SUBDIV_VERTS` (and on thin fins smaller than `max_edge`), so
+    /// thin walls are found in both ray and ball modes instead of reporting `below_min: 0`.
+    #[test]
+    fn edge_margin_still_finds_thin_wall_on_large_body_and_small_fin() {
+        // 1. Exact #35350 repro: 0.2 mm plate + 8 mm block + Ø20×80 cylinder (>1200 mesh vertices).
+        {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"corner": [0, 2, -0.1], "length": 14, "width": 6, "height": 0.2, "body_name": "P"})).unwrap();
+            s.execute("solid.box", &json!({"corner": [-4, 0, -4], "length": 8, "width": 10, "height": 8, "body_name": "Q1"})).unwrap();
+            s.execute("solid.cylinder", &json!({"diameter": 20, "height": 80, "base": [-12, -35, 0], "axis": "Y", "body_name": "Z1"})).unwrap();
+            s.execute("solid.combine", &json!({"target": "P", "tools": ["Q1", "Z1"]})).unwrap();
+            let orig_verts = s.model.state().bodies[0].mesh().positions.len();
+            assert!(orig_verts > super::MAX_BALL_SUBDIV_VERTS, "precondition: body mesh has >{} verts ({orig_verts})", super::MAX_BALL_SUBDIV_VERTS);
+
+            for method in ["ray", "ball"] {
+                let out = s.execute("inspect.thickness", &json!({"min": "0.3", "method": method, "edge_margin": 0.05})).unwrap();
+                let body = &out["bodies"][0];
+                let below_min = body["below_min"].as_u64().unwrap();
+                let thinnest = body["thinnest"]["thickness"].as_f64().unwrap();
+                assert!(below_min > 0, "{method}: 0.2 mm plate must have below_min > 0: {out}");
+                assert!((thinnest - 0.2).abs() < 1e-3, "{method}: thinnest must be ~0.2 mm, got {thinnest}: {out}");
+            }
+        }
+
+        // 2. Small thin fin (2 × 2 × 0.2 mm) on a 100 × 100 × 10 mm block: its face diagonal
+        // (2.83 mm) is shorter than the body's `max_edge` (3.0 mm), yet its planar interior must
+        // still be sampled when `edge_margin > 0`.
+        {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 10, "body_name": "Part"})).unwrap();
+            s.execute("solid.box", &json!({"corner": [99, 49, 5], "length": 3, "width": 2, "height": 0.2, "body_name": "Fin"})).unwrap();
+            s.execute("solid.combine", &json!({"target": "Part", "tools": ["Fin"]})).unwrap();
+            let out = s.execute("inspect.thickness", &json!({"min": "0.3", "method": "ray", "edge_margin": 0.05})).unwrap();
+            let body = &out["bodies"][0];
+            let below_min = body["below_min"].as_u64().unwrap();
+            let thinnest = body["thinnest"]["thickness"].as_f64().unwrap();
+            assert!(below_min > 0, "small 2×2×0.2 mm fin must have below_min > 0: {out}");
+            assert!((thinnest - 0.2).abs() < 1e-3, "small fin thinnest must be ~0.2 mm, got {thinnest}: {out}");
+        }
+
+        // 3. Round-robin fairness: an unsubdivided curved face (only original vertices `< orig_n`)
+        // must still receive a round-0 sample before any subdivided planar face takes a second
+        // generated sample.
+        {
+            // Face 0 (planar): original verts 0..2, generated verts 4..8.
+            // Face 1 (curved): original verts 2..4, no generated verts.
+            let faces = [0, 0, 1, 1, 0, 0, 0, 0];
+            let order = super::measuring_order_interior_first(&faces, 4);
+            assert_eq!(faces[order[0]], 0, "round 0 takes planar face's first generated vertex");
+            assert!(order[0] >= 4, "planar face starts with generated interior vertex: {order:?}");
+            assert_eq!(faces[order[1]], 1, "round 0 takes curved face before planar face's second point: {order:?}");
+        }
+
+        // 4. #35363 review: on a multi-feature part (30 × 30 × 10 box with 16 R1×10 posts and
+        // ten 6 × 0.2 × 2 mm fins) in ball mode with edge_margin = 0.05, edge-margin + crease
+        // prechecks must leave budget for measuring so thin points are measured and the 0.2 mm
+        // fins are found.
+        {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 10, "body_name": "Part"})).unwrap();
+            for ix in 0..4 {
+                for iy in 0..4 {
+                    let x = 4.0 + 6.0 * f64::from(ix);
+                    let y = 4.0 + 6.0 * f64::from(iy);
+                    s.execute(
+                        "solid.cylinder",
+                        &json!({"radius": 1, "height": 10, "base": [x, y, 10], "axis": "Z", "operation": "join", "targets": ["Part"]}),
+                    )
+                    .unwrap();
+                }
+            }
+            for i in 0..10 {
+                let y = 1.0 + 2.8 * f64::from(i);
+                s.execute(
+                    "solid.box",
+                    &json!({"corner": [29, y, 4], "length": 6, "width": 0.2, "height": 2, "operation": "join", "targets": ["Part"]}),
+                )
+                .unwrap();
+            }
+            let out = s.execute("inspect.thickness", &json!({"min": "0.3", "method": "ball", "edge_margin": 0.05})).unwrap();
+            let body = &out["bodies"][0];
+            let measured = body["measured"].as_u64().unwrap();
+            let below_min = body["below_min"].as_u64().unwrap();
+            let thinnest = body["thinnest"]["thickness"].as_f64().unwrap();
+            assert!(measured > 0, "multi-feature ball mode must measure points: {out}");
+            assert!(below_min > 0, "multi-feature ball mode must find 0.2 mm fins: {out}");
+            assert!((thinnest - 0.2).abs() < 1e-3, "thinnest must be ~0.2 mm, got {thinnest}: {out}");
+        }
     }
 }
 
