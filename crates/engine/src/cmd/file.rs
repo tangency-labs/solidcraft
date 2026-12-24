@@ -4257,6 +4257,9 @@ impl Session {
         if unpinned || dropped || !std::sync::Arc::ptr_eq(&before, &session.doc) || session.needs_rolled_back_body_name_pinning() {
             session.pin_rolled_back_body_names();
         }
+        if !std::sync::Arc::ptr_eq(&before, &session.doc) && session.kept_as_saved().iter().any(|k| k.remove.is_none()) {
+            session.names_in_file = Some((before, session.doc.clone()));
+        }
         session.follow_design_token();
         session.saved = session.doc.clone();
         session

@@ -1147,6 +1147,92 @@ fn what_an_older_version_did_to_its_copy_stays() {
     crate::wait_for_kept_designs();
 }
 
+/// The bodies of a design by name, with the volume and lowest corner of each.
+fn placed(s: &mut Session) -> Vec<(String, i64, [i64; 3])> {
+    let bodies = s.execute("inspect.measure", &json!({})).unwrap()["bodies"].as_array().unwrap().clone();
+    let round = |v: &serde_json::Value| (v.as_f64().unwrap() * 1e3).round() as i64;
+    let mut out: Vec<_> = bodies
+        .iter()
+        .map(|b| {
+            (b["name"].as_str().or(b["body"].as_str()).unwrap().to_string(), round(&b["volume_mm3"]), [0, 1, 2].map(|i| round(&b["bbox"]["min"][i])))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// What an older version did, how it is called in a failure, and what it does.
+type Work = (&'static str, fn(&mut Session));
+
+/// The copies the older version patterned or mirrored from its kept body are there once each, under
+/// the names it gave them, and what it did to the copy called `Block (2)` still works: with the body
+/// there twice, that name was taken.
+#[test]
+fn the_copies_an_older_version_made_of_its_body_keep_their_names() {
+    fn row(s: &mut Session) {
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 40})).unwrap();
+    }
+    fn mirror(s: &mut Session) {
+        s.execute("solid.move", &json!({"bodies": ["Block"], "translate": [40, 0, 0]})).unwrap();
+        s.execute("solid.mirror", &json!({"bodies": ["Block"], "plane": "YZ"})).unwrap();
+    }
+    let work: [Work; 9] = [
+        ("pattern", row),
+        ("circular pattern", |s| {
+            s.execute("solid.move", &json!({"bodies": ["Block"], "translate": [40, 0, 0]})).unwrap();
+            s.execute("solid.pattern.circular", &json!({"bodies": ["Block"], "axis": "Z", "count": 4})).unwrap();
+        }),
+        ("mirror", mirror),
+        ("move of the second copy", |s| {
+            row(s);
+            s.execute("solid.move", &json!({"bodies": ["Block (2)"], "translate": [0, 0, 7]})).unwrap();
+        }),
+        ("cut of the second copy", |s| {
+            row(s);
+            let tool = json!({"corner": [0, 40, 10], "length": 10, "width": 20, "height": 50, "operation": "cut", "targets": ["Block (2)"]});
+            s.execute("solid.box", &tool).unwrap();
+        }),
+        ("second copy deleted", |s| {
+            row(s);
+            s.execute("solid.remove", &json!({"bodies": ["Block (2)"]})).unwrap();
+        }),
+        ("second copy renamed", |s| {
+            row(s);
+            s.execute("body.rename", &json!({"bodies": ["Block (2)"], "name": "Middle"})).unwrap();
+        }),
+        ("component of the mirrored body", |s| {
+            mirror(s);
+            s.execute("component.from_bodies", &json!({"bodies": ["Block (2)"]})).unwrap();
+        }),
+        ("body renamed, then a pattern", |s| {
+            s.execute("body.rename", &json!({"bodies": ["Block"], "name": "Post"})).unwrap();
+            s.execute("solid.pattern.rectangular", &json!({"bodies": ["Post"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 40})).unwrap();
+        }),
+    ];
+    for (what, later) in work {
+        // The same shape again, and another one, which the saved body then hides.
+        for height in [30.0, 40.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let shown = std::cell::RefCell::new(Vec::new());
+            let path = saved_by_a_version_that_cant_read_it(dir.path(), height, |s| {
+                later(s);
+                *shown.borrow_mut() = placed(s);
+            });
+            for (mut s, said) in opened_both_ways(&path) {
+                assert_eq!(placed(&mut s), *shown.borrow(), "{what}, {height}: {said}");
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}, {height}: {said}");
+                assert!(!said.contains("no longer built"), "{what}, {height}: {said}");
+                let again = dir.path().join("again.sc");
+                s.execute("file.save", &json!({"path": again})).unwrap();
+                let mut reopened = Session::default();
+                reopened.execute("doc.open", &json!({"path": again})).unwrap();
+                assert_eq!(placed(&mut reopened), *shown.borrow(), "{what}, {height}: saved and opened again");
+            }
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// Two designs made in 0.70.0 with a Form feature, which 0.69.2 can't read, opened, changed (the
 /// body moved up 5 mm; the body renamed) and saved in 0.69.2.
 #[test]
