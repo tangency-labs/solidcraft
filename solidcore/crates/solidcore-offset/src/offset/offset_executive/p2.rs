@@ -2568,6 +2568,17 @@ impl OffsetExecutive {
             && self.operation() != OffsetOperation::LocalOperation
         {
             self.eliminate_closed_bands(kernel, original, notifications)?;
+            // (not upstream, solidcraft#38694) the last piece of a round, within the end's wall
+            let open = self.shell_faces().to_vec();
+            self.round_ends = super::round_end::RoundEnds::find(
+                kernel,
+                original,
+                self.offset_distance(),
+                &open,
+                self.tangency_tol_degrees(),
+            )?;
+            self.collapsed_faces
+                .extend(self.round_ends.faces.iter().copied());
         }
         // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
         // inset by half its width) is refused, as a round's collapse is below, unless the
@@ -3307,7 +3318,10 @@ impl OffsetExecutive {
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
             // the sliver, and the difference gave the body back unhollowed.
-            if (self.rebuilt_with_seam || (self.inset() && super::cavity::has_ball_zone(original)?))
+            if (self.rebuilt_with_seam
+                || (self.inset()
+                    && (!self.round_ends.faces.is_empty()
+                        || super::cavity::has_ball_zone(original)?)))
                 && manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
                 && brep_is_manifold_solid(original)?
@@ -4534,7 +4548,8 @@ impl OffsetExecutive {
         // (`eliminate_closed_bands`)
         if self.is_collapsed_face(id)
             && (self.operation() == OffsetOperation::LocalOperation
-                || self.eliminated_bands.iter().any(|&(f, _)| f == id))
+                || self.eliminated_bands.iter().any(|&(f, _)| f == id)
+                || self.round_ends.faces.contains(&id))
         {
             return Ok(());
         }
@@ -6406,11 +6421,19 @@ fn run_shell_offset_closing(
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
-        let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
+        // A closed shell needs the planes too: offset as a net, a flat triangle drawn to a
+        // point gives a wall that is too thin beside that point.
+        let triangles = chart_planar_triangles(kernel, &mut source, &open)?;
+        // Edges of the cavity may close on an opening's rim only; a closed shell has none,
+        // so its cavity is built as that of a body drawn with planes.
+        let rim_triangles = triangles && !open.is_empty();
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
-        (was_clipped || joined || sharpened || seams || triangles || again)
-            .then_some((source, open, triangles))
+        (was_clipped || joined || sharpened || seams || triangles || again).then_some((
+            source,
+            open,
+            rim_triangles,
+        ))
     } else {
         None
     };

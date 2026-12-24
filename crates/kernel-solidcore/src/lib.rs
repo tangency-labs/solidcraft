@@ -68,7 +68,7 @@ pub use prism::extrude_planar_regions;
 /// registered kernel first.
 pub use splitface::{
     split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_body_not_continued, split_faces, split_faces_where_crossed,
-    split_faces_with_map,
+    split_faces_with_map, touch_on_plane,
 };
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
@@ -770,6 +770,7 @@ pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
+pub use step_out::Ap242Edition;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::PmiDatum;

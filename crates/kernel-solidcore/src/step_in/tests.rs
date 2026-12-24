@@ -2220,6 +2220,44 @@ fn a_ball_drilled_off_its_centre_written_with_its_spline_rims_alone_imports_whol
     assert!(rel(m.area, 1649.372191) < 1e-6, "area {}", m.area);
 }
 
+/// The ball written as a half circle turned about the line through its ends, with two flat cuts at
+/// a right angle to each other beside that line and no seam: it is the sphere less a cap at each
+/// cut, 4/3 π 6.5³ − 2 π 1.3² (3 · 6.5 − 1.3) / 3, whether the half circle starts at +x (the
+/// surface's normal then points into the ball, so its face is written `.F.`) or at −x. Read as the
+/// inside of its cuts, it had no volume.
+#[test]
+fn a_ball_written_as_a_turned_half_circle_with_two_cuts_at_a_right_angle_imports_whole() {
+    use std::f64::consts::PI;
+    for (start, sense) in [("1.,0.,0.", "F"), ("-1.,0.,0.", "T")] {
+        let mut file = PoleLoopBall::bounded_by_rims([0.0; 3], 6.5);
+        file.cut([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 5.2);
+        file.cut([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 5.2);
+        let text = file.file();
+        let line = text.lines().find(|l| l.contains("=SPHERICAL_SURFACE(")).unwrap();
+        let ball = line.split_once('=').unwrap().0;
+        let turned = format!(
+            "#9001=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #9002=DIRECTION('',(0.,1.,0.));\n\
+             #9003=DIRECTION('',({start}));\n\
+             #9004=AXIS2_PLACEMENT_3D('',#9001,#9002,#9003);\n\
+             #9005=CIRCLE('',#9004,6.5);\n\
+             #9006=TRIMMED_CURVE('',#9005,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({PI:?})),.T.,.PARAMETER.);\n\
+             #9007=DIRECTION('',(1.,0.,0.));\n\
+             #9008=AXIS1_PLACEMENT('',#9001,#9007);\n\
+             {ball}=SURFACE_OF_REVOLUTION('',#9006,#9008);"
+        );
+        let text = text.replace(line, &turned).replace(&format!(",{ball},.T.)"), &format!(",{ball},.{sense}.)"));
+        assert!(text.contains(&format!(",{ball},.{sense}.)")), "from {start}: the ball's face");
+        let imp = step_import(&text).unwrap();
+        assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "from {start}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned") || w.contains("left out")), "from {start}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        let volume = 4.0 / 3.0 * PI * 274.625 - 2.0 * PI * 1.69 * 18.2 / 3.0;
+        assert_eq!(m.faces, 3, "from {start}: {:?}", imp.warnings);
+        assert!(rel(m.volume, volume) < 1e-6, "from {start}: volume {} against {volume}", m.volume);
+    }
+}
+
 /// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
 /// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
 /// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the
