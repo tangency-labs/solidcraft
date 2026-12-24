@@ -6307,8 +6307,10 @@ fn shell_cutting_necks(
         notifications.original_key_of,
         notifications.attributes,
     )?;
+    let mut faces = faces.to_vec();
+    super::split_rails::join(kernel, &mut attributed, &mut faces, t)?;
     let Some((mut source, open)) =
-        super::consumed::regularize_with(kernel, &attributed, faces, t, true)?
+        super::consumed::regularize_with(kernel, &attributed, &faces, t, true)?
     else {
         return Ok(None);
     };
@@ -6403,16 +6405,20 @@ fn run_shell_offset_closing(
             notifications.original_key_of,
             notifications.attributes,
         )?;
+        // (not upstream, solidcraft#37950) flat faces split along a line that ends on a round
+        // the wall closes: one face, as the round has one rail on each side to be mated
+        let mut faces = faces.to_vec();
+        let rails = super::split_rails::join(kernel, &mut attributed, &mut faces, t)?;
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
         if let Some(cavity) =
-            super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
+            super::past_opening::cavity(kernel, &attributed, &faces, options, notifications)?
         {
             return Ok(cavity);
         }
-        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        let clipped = super::consumed::regularize(kernel, &attributed, &faces, t)?;
         let was_clipped = clipped.is_some();
-        let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let (mut source, mut open) = clipped.unwrap_or((attributed, faces));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
         // its surface, at a split from the next open face on that surface
         let joined = splits == OpenSplits::Joined
@@ -6429,11 +6435,8 @@ fn run_shell_offset_closing(
         let rim_triangles = triangles && !open.is_empty();
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
-        (was_clipped || joined || sharpened || seams || triangles || again).then_some((
-            source,
-            open,
-            rim_triangles,
-        ))
+        let changed = rails || was_clipped || joined || sharpened || seams || triangles || again;
+        changed.then_some((source, open, rim_triangles))
     } else {
         None
     };

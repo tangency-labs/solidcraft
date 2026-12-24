@@ -1116,6 +1116,17 @@ opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
 (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
 `solidcore-ops/src/offset/tests.rs`).
 
+**A flat face split along a line that ends on a round the wall closes**
+(`offset_executive/split_rails.rs`). A round offset inwards by its radius or more leaves no
+surface, and its two rails are mated across it. A line kept on the flat face beside it (a line
+drawn with Split Face, `docs/generic-blend.md`) cuts one rail in two, so the other had two to be
+mated to and the shell was refused. The faces beside the line lie in one plane and so do their
+insets: they are joined on the private copy the cavity is made from, before anything is offset.
+The outside keeps the line, and the wall behind it is one face. A shell whose lines all end
+elsewhere, or on rounds that keep an inset, is made as it was. A line that ends where the round
+itself is in two faces is not joined
+(`a_line_that_ends_on_a_round_the_wall_closes_stays_outside`, `solidcore-ops/src/offset/tests.rs`).
+
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
 the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps

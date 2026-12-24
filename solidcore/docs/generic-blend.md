@@ -1047,6 +1047,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   two such corners on one short edge do not meet before its chamfers do. The topology is the 3x2
   mixed corner's, which rounds have there too (`fillet_corner/topology/mixed_3x2.rs`); faces
   that are not planes are not built (SolidCraft #23136).
+- **A split line that ends on the chain.** Where two picks run on into each other and only
+  splits of a face on its own surface meet them, a round is built on a copy without those
+  splits (solidcore-ops' `without_splits_at_picks`). A split between two flat faces stays,
+  as the corner step joins the two blends across it: a line drawn with Split Face, or one a
+  file came with (`blend/split_lines.rs`, SolidCraft #37950). It comes out as before where
+  three picks meet, where two lines meet the edge at one point from one side, where the
+  bands of the rounds cover the whole line, in the second try after any refusal with a line
+  kept, and for a caller that asks for it (`split_lines_out`: Surface Fillet, to which the
+  coplanar faces of a sheet are one face). Chamfers take out no splits.
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
   solvers joined there. Where the seam of a closed face (a closed B-spline face or an

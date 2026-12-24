@@ -327,7 +327,7 @@ pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
-pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
+pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope, split_lines_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -646,6 +646,8 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 /// What [`chamfers_as_before_scope`] holds.
 pub use solidcore_ops::ChamfersAsBeforeScope;
+/// What [`split_lines_scope`] holds.
+pub use solidcore_ops::SplitLinesScope;
 /// `[width, asked]` of a chamfer this thread built narrower than asked, forgetting it.
 pub use solidcore_ops::blend::take_narrow_rim_chamfer;
 pub use solidcore_ops::boolean::trim_and_union;

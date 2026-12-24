@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/fillet-ends-split-line-then-shell-0.70.0.sc | SolidCraft contributors | Original design saved with the SolidCraft 0.70.0 release: a block with a split top, one edge rounded, hollowed; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

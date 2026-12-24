@@ -341,6 +341,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;
+            // A copied Fillet keeps or joins split faces as its original does (#37950).
+            added.keeps_split_lines = feature.keeps_split_lines;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302).

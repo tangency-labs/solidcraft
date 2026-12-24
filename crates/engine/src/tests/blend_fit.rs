@@ -3443,6 +3443,140 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
 
+/// #37950: `fillet-ends-split-line-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 40 x 30 x 20 block
+/// whose top is split across at y = 15, with a fillet of 1 along the whole edge x = 40, z = 20.
+/// 0.69.0 joined the two halves of the top, 39 x 30, and saved 7 faces.
+///
+/// The saved fillet goes on joining them: nothing is said as the design opens, and it has 7 faces
+/// too after the fillet is edited. So the top keeps the name `F1:+z` that a later feature of such
+/// a design was saved with. A Shell of 2 open at the top and a Press Pull of the top by 3 then
+/// take it whole, as in 0.70.0. A fillet of radius `r` takes `r^2 (1 - pi/4)` off a section along
+/// the 30, the shell leaves out 36 x 26 x 18, and the top of 39 x 30 goes up by 3.
+///
+/// A fillet made now on the same edge keeps the line: 8 faces.
+#[test]
+fn a_fillet_saved_by_0_69_0_goes_on_joining_the_halves_of_a_split_face() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-ends-split-line-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let block = |r: f64| 24000.0 - 30.0 * r * r * (1.0 - PI / 4.0);
+    let top = |s: &mut Session, want: f64, faces: usize, halves: &[f64], when: &str| {
+        let got = volume(s);
+        assert!((got - want).abs() < 1e-6, "{when}: {got} vs {want}");
+        let listed = run(s, "model.faces", json!({"body": "B"}));
+        let areas: Vec<f64> = listed["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+        assert_eq!(areas.len(), faces, "{when}: {areas:?}");
+        // The halves are the only faces of their size: the others are 570, 600, 1200, the ends and the round.
+        let found = |a: f64| areas.iter().filter(|b| (**b - a).abs() < 1e-6).count();
+        assert!(halves.iter().all(|a| found(*a) == halves.len()), "{when}: {areas:?}");
+    };
+    top(&mut s, block(1.0), 7, &[1170.0], "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut s, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": "2 mm"}}));
+    top(&mut s, block(2.0), 7, &[38.0 * 30.0], "edited");
+    run(&mut s, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": "1 mm"}}));
+    top(&mut s, block(1.0), 7, &[1170.0], "rebuilt");
+    let later = [
+        ("solid.shell", json!({"faces": [[20, 3, 20]], "thickness": 2}), block(1.0) - 36.0 * 26.0 * 18.0),
+        ("solid.press_pull", json!({"face": [20, 3, 20], "distance": 3}), block(1.0) + 3.0 * 1170.0),
+    ];
+    for (command, params, want) in later {
+        run(&mut s, command, params);
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-6, "{command}: {got} vs {want}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    run(&mut s, "timeline.delete", json!({"feature": "Fillet1"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 3, 20]], "radius": 1}));
+    top(&mut s, block(1.0), 8, &[585.0, 585.0], "a new fillet");
+}
+
+/// #37950: where a fillet covers a split line whole, the line goes with the face it was on. The top
+/// of a block 3 x 30 x 20 is split across at y = 15 and the edge x = 3, z = 20 is rounded at 4, more
+/// than the top is wide. The ball's axis lies at x = -1, z = 16, so the round takes 4 off the side
+/// and leaves the back at `16 + sqrt 15`: 6 faces, and nothing of the top.
+///
+/// Off the section it takes `4 * 3` less the part of the disc from 1 to 4 from its axis,
+/// `4 pi - sqrt 15 / 2 - 8 asin(1/4)`.
+#[test]
+fn a_fillet_wider_than_a_split_top_still_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 30, "height": 20, "body_name": "B"}));
+    let line = json!({"origin": [0, 15, 0], "normal": [0, 1, 0]});
+    run(&mut s, "solid.split_face", json!({"faces": [[1, 3, 20]], "body": "B", "plane": line}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 3, 20]], "radius": 4}));
+    let under = 4.0 * PI - 15f64.sqrt() / 2.0 - 8.0 * 0.25f64.det_asin();
+    let want = 30.0 * (60.0 - (12.0 - under));
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 6);
+}
+
+/// #37950: a shell whose wall is as thick as the round or thicker, on the block of the test above:
+/// the round has no inside then, and the line that ends on it stays on the outside.
+///
+/// The block with its round is `24000 - 30 (1 - pi/4)`, and the cavity, open at the bottom, is
+/// 38 x 28 x 19 for a wall of 1 and 36 x 26 x 18 for 2. 13 faces: the outside's 8 with the halves
+/// of the top, 39 x 15 each, and the cavity's 5.
+#[test]
+fn a_shell_as_thick_as_a_fillet_keeps_the_split_line_that_ends_on_it() {
+    for (wall, cavity) in [(1.0, 38.0 * 28.0 * 19.0), (2.0, 36.0 * 26.0 * 18.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "B"}));
+        let line = json!({"origin": [0, 15, 0], "normal": [0, 1, 0]});
+        run(&mut s, "solid.split_face", json!({"faces": [[20, 3, 20]], "body": "B", "plane": line}));
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 3, 20]], "radius": 1}));
+        run(&mut s, "solid.shell", json!({"faces": [[20, 15, 0]], "thickness": wall}));
+        let want = 24000.0 - 30.0 * (1.0 - PI / 4.0) - cavity;
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-6, "wall {wall}: {got} vs {want}");
+        let listed = run(&mut s, "model.faces", json!({"body": "B"}));
+        let areas: Vec<f64> = listed["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+        assert_eq!(areas.len(), 13, "wall {wall}: {areas:?}");
+        assert_eq!(areas.iter().filter(|a| (**a - 585.0).abs() < 1e-6).count(), 2, "wall {wall}: {areas:?}");
+    }
+}
+
+/// #37950: a fillet that has no room beside a split line still builds, without the line. The top
+/// of a 24 x 30 x 12 block is split by a line at 30 degrees through (24, 15), which ends at
+/// x = 0, y = 15 - 24 tan 30 = 1.14, and all four top edges are rounded at 4: there the line ends
+/// inside the round of the edge y = 0.
+///
+/// At the height `u` over the rounds' foot each side lies `4 - sqrt(16 - u^2)` further in, so the
+/// top 4 hold the integral of `(24 - 2d)(30 - 2d)`, and with the 8 below
+/// `V = 8640 - 108 (16 - 4 pi) + 4 (320/3 - 32 pi) = 22016/3 + 304 pi`, 8293.7108. 10 faces: the
+/// bottom, the top, 4 sides, and 4 rounds.
+#[test]
+fn a_fillet_refused_with_a_split_line_kept_builds_without_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 24, "width": 30, "height": 12, "body_name": "B"}));
+    let line = json!({"origin": [24, 15, 12], "normal": [-0.5, 0.75f64.sqrt(), 0]});
+    run(&mut s, "solid.split_face", json!({"faces": [[12, 25, 12]], "body": "B", "plane": line}));
+    assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 7);
+    let edges = json!([[24, 5, 12], [24, 25, 12], [0, 0.5, 12], [0, 20, 12], [12, 0, 12], [12, 30, 12]]);
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 4}));
+    let want = 22016.0 / 3.0 + 304.0 * PI;
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+    assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 10);
+}
+
+/// #37950: with the tangent chain off, half of the split edge is rounded and the line stays, as
+/// before: 9 faces, the round's own end among them, and the section goes along 15 only.
+#[test]
+fn a_fillet_up_to_a_split_line_leaves_the_line() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "B"}));
+    let line = json!({"origin": [0, 15, 0], "normal": [0, 1, 0]});
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 3, 20]], "body": "B", "plane": line}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 3, 20]], "radius": 1, "tangent_chain": false}));
+    let want = 24000.0 - 15.0 * (1.0 - PI / 4.0);
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 9);
+}
+
 /// `distance-angle-chamfer-into-a-slanted-rounded-end-then-fillet-0.69.0.sc` was saved by SolidCraft
 /// 0.69.0 (#37076): the 3 degree bar, its straight edge chamfered 0.4 and 45 degrees on round the
 /// end, the distance along the side, and the chamfer's upper edge rounded 0.1. There the chamfer
@@ -3624,6 +3758,33 @@ fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
             assert!(rel(got, want) < 1e-7, "{command} {size} beside a slot {width} wide: {got}, expected {want}");
         }
     }
+}
+
+/// #37950: `fillet-ends-split-line-then-shell-0.70.0.sc`, saved by SolidCraft 0.70.0, is the same
+/// block with its split top and its fillet of 1, then a Shell of 2 open at the top. 0.70.0 joined the
+/// halves of the top, so the Shell took both away. The saved fillet goes on joining them: nothing is
+/// said as the design opens, and a thinner wall and back leaves the block open over its whole top.
+/// The cavity is 36 x 26 x 18 for a wall of 2 and 38 x 28 x 19 for 1.
+#[test]
+fn a_shell_0_70_0_opened_at_a_joined_top_stays_open_over_the_whole_of_it() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-ends-split-line-then-shell-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let block = 24000.0 - 30.0 * (1.0 - PI / 4.0);
+    let holds = |s: &mut Session, cavity: f64, when: &str| {
+        let got = volume(s);
+        assert!((got - (block - cavity)).abs() < 1e-6, "{when}: {got} vs {}", block - cavity);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+    };
+    let (two, one) = (36.0 * 26.0 * 18.0, 38.0 * 28.0 * 19.0);
+    holds(&mut s, two, "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    holds(&mut s, two, "checked");
+    run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "1 mm"}}));
+    holds(&mut s, one, "a thinner wall");
+    run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "2 mm"}}));
+    holds(&mut s, two, "and back");
 }
 
 /// #36152: a wall 2 mm thick, from radius 20 to 22 about Y, over 80 degrees and 50 high, its top

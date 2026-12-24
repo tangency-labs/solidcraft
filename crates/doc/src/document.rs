@@ -7371,6 +7371,12 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// A Fillet's round keeps a line that splits a flat face where the line ends on the rounded
+    /// edge, and the two faces stay two (#37950). Set on a Fillet when it is made; one without it
+    /// (saved before then) joins them into one face, as older builds did, so its size and the
+    /// face names later features were saved with (`F1:+z`, not its two pieces) mean what they did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_split_lines: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -10619,6 +10625,7 @@ impl Document {
             name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
+            keeps_split_lines: false,
             closed_surface_models,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
