@@ -26,7 +26,7 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{brep_zone_tol_3d, clear_of_brep, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
@@ -813,10 +813,9 @@ impl Witnesses {
         }
         let held = vertices(k, result)?;
         for check in self.0.iter().filter(|check| check.material) {
-            let zone = brep_zone_tol_3d(k, &check.against, SmallTopoType::NormalSize);
             let points: Vec<([f64; 3], f64)> = held
                 .iter()
-                .map(|&(at, tol)| (at, CLEAR_OF * tol.max(zone)))
+                .map(|&(at, tol)| (at, clear_of_brep(k, &check.against, tol, CLEAR_OF)))
                 .collect();
             let located = locate_points_with_tolerances(k, &check.against, &points);
             let clear = points.iter().zip(located).find(|(_, l)| {
