@@ -3203,31 +3203,36 @@ fn lengthening_a_profile_moves_its_dimensioned_chamfer_along_with_the_end() {
 }
 
 /// An end face made longer than the wall's top turns the chamfer's corner over on purpose (the
-/// bevel becomes a bump): the solve keeps the only solution there is, and says so on the sketch,
-/// naming it, the dimension and where, and asking to check it, without saying it is wrong. (The
-/// face's first point cannot be held there: the wall and the axis place the other end.)
+/// bevel becomes a bump): the solve keeps the only solution there is, and says so in `sketch_notes`,
+/// naming the sketch, the dimension and where, and asking to check it, without warning on the
+/// sketch feature or saying it is wrong. (The face's first point cannot be held there: the wall
+/// and the axis place the other end.)
 #[test]
 fn a_corner_a_value_turns_over_on_purpose_is_told_neutrally() {
     let (mut s, feature, corners, _, face) = chamfered_profile("bump", false, false).expect("the profile");
     let face = face.expect("the end face's dimension");
     let reply = run(&mut s, "parameters.change", json!({"name": face.as_str(), "expression": "13 mm"}));
-    let warning = s.model.result(feature).and_then(|r| r.warning.clone()).unwrap_or_default();
-    println!("reply {reply}\nwarning {warning}");
+    let warning = s.model.result(feature).and_then(|r| r.warning.clone());
+    println!("reply {reply}\nwarning {warning:?}");
+    assert_eq!(warning, None, "a turned corner is no sketch warning: {reply}");
+    assert!(reply.get("warnings").is_none(), "{reply}");
     let notes: Vec<String> = reply["sketch_notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
-    let told: Vec<&String> = notes.iter().chain(std::iter::once(&warning)).filter(|n| n.contains("turned")).collect();
     assert!(
-        told.iter().any(|n| n.contains("Profile") && n.contains(&format!("`{face}`")) && n.contains("check that this is intended")),
-        "{reply} / {warning}"
+        notes
+            .iter()
+            .any(|n| n.contains("Profile") && n.contains("turned") && n.contains(&format!("`{face}`")) && n.contains("check that this is intended")),
+        "{reply}"
     );
-    assert!(!told.iter().any(|n| n.contains("allow both sides")), "{told:?}");
+    assert!(!notes.iter().any(|n| n.contains("allow both sides")), "{notes:?}");
     // The chamfer's end is above the top line now, as the new value gives it.
     let points = profile_points(&s, feature, &corners);
     assert!(points.get(3).is_some_and(|p| (p[1] - 13.0).abs() < 1e-6), "{points:?}");
 }
 
 /// When a sketch also rebuilds a text whose expression gives it different words in the same
-/// evaluation that turns a corner of two lines over, `eval_sketch` pairs the stored sketch with
-/// the rebuilt text entities so the warning still names the sketch, dimension and corner.
+/// evaluation that turns a corner of two lines over, `parameters.change` pairs the stored sketch
+/// with the rebuilt text entities so `sketch_notes` still names the sketch, dimension and corner,
+/// without warning on the sketch feature.
 #[test]
 fn a_turned_corner_is_still_told_when_a_text_rebuilds_in_the_same_change() {
     let (r, l, c) = (12.5, 100.0, 0.5);
@@ -3251,13 +3256,14 @@ fn a_turned_corner_is_still_told_when_a_text_rebuilds_in_the_same_change() {
     run(&mut s, "sketch.finish", json!({}));
     let feature = s.doc.find_feature("Profile").expect("Profile").id;
     let reply = run(&mut s, "parameters.change", json!({"changes": {"Label": "WWM", "face_len": "13 mm"}}));
-    let warning = s.model.result(feature).and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert_eq!(s.model.result(feature).and_then(|res| res.warning.as_deref()), None, "a turned corner is no sketch warning: {reply}");
+    let notes = reply["sketch_notes"].as_array().cloned().unwrap_or_default();
     assert!(
-        warning.contains("Profile")
-            && warning.contains("turned")
-            && warning.contains(&format!("`{face_param}`"))
-            && warning.contains("check that this is intended"),
-        "reply {reply} / warning {warning}"
+        notes.iter().filter_map(|n| n.as_str()).any(|n| n.contains("Profile")
+            && n.contains("turned")
+            && n.contains(&format!("`{face_param}`"))
+            && n.contains("check that this is intended")),
+        "reply {reply}"
     );
 }
 
@@ -3290,6 +3296,66 @@ fn a_dimension_keeps_the_first_point_of_an_unanchored_contour_where_it_is() {
     let at = |points: &[[f64; 2]]| points.first().is_some_and(|p| (p[0] - 40.0).abs() < 1e-6 && p[1].abs() < 1e-6);
     assert!(at(&before), "{before:?}");
     assert!(at(&after), "{after:?}");
+}
+
+/// The notched block from #29849: a 40 × 30 block with a 20 × 20 notch whose wall `l4` is driven
+/// by user parameter `D` (20 mm), extruded 10 mm with every profile.
+fn notched_block_for_notes() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 30], [20, 10], [0, 10]], "closed": true, "infer": true}));
+    for (line, value) in [("l1", "40 mm"), ("l2", "30 mm"), ("l3", "20 mm"), ("l4", "D")] {
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    let profile = s.doc.find_feature("Profile").expect("Profile").id;
+    (s, profile)
+}
+
+/// Setting `D` on the notched block (#29849) from 35 mm back to 20 mm repairs the outline:
+/// `warnings` lists only `Block` ending its self-crossing warning (`null`) with no turned-corner
+/// warning on `Profile`, while `sketch_notes` reports the 2 corners of `Profile` that turned back.
+#[test]
+fn notched_block_d_from_35_to_20_tells_turned_corners_only_in_sketch_notes() {
+    for many in [false, true] {
+        let (mut s, profile) = notched_block_for_notes();
+        let change = |s: &mut Session, expr: &str| {
+            let p = if many { json!({"changes": {"D": expr}}) } else { json!({"name": "D", "expression": expr}) };
+            run(s, "parameters.change", p)
+        };
+        let to_35 = change(&mut s, "35 mm");
+        assert_eq!(s.model.result(profile).and_then(|r| r.warning.as_deref()), None, "{to_35}");
+        assert!(to_35["sketch_notes"].as_array().is_some_and(|n| n.len() == 1), "{to_35}");
+
+        let back = change(&mut s, "20 mm");
+        assert_eq!(s.model.result(profile).and_then(|r| r.warning.as_deref()), None, "{back}");
+        let warnings = back["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(warnings, vec![json!({"feature": "Block", "warning": null})], "{back}");
+        let notes = back["sketch_notes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(notes.len(), 1, "{back}");
+        let note = notes[0].as_str().unwrap_or_default();
+        assert!(note.contains("`Profile`") && note.contains("turned 2 corner(s)") && note.contains("check that this is intended"), "{back}");
+    }
+}
+
+/// Setting `D` on the notched block (#29849) from 35 mm to 40 mm turns no corner and changes no
+/// warning: neither `warnings` nor `sketch_notes` reports anything.
+#[test]
+fn notched_block_d_from_35_to_40_leaves_warnings_and_sketch_notes_empty() {
+    for many in [false, true] {
+        let (mut s, profile) = notched_block_for_notes();
+        let change = |s: &mut Session, expr: &str| {
+            let p = if many { json!({"changes": {"D": expr}}) } else { json!({"name": "D", "expression": expr}) };
+            run(s, "parameters.change", p)
+        };
+        change(&mut s, "35 mm");
+        let to_40 = change(&mut s, "40 mm");
+        assert_eq!(s.model.result(profile).and_then(|r| r.warning.as_deref()), None, "{to_40}");
+        assert!(to_40.get("warnings").is_none(), "{to_40}");
+        assert!(to_40.get("sketch_notes").is_none(), "{to_40}");
+    }
 }
 
 fn occ_of(s: &Session, component: &str) -> u64 {
@@ -3898,4 +3964,3 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
         }
     }
 }
-

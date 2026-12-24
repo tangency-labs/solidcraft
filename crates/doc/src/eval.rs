@@ -39916,14 +39916,6 @@ fn eval_sketch(
     } else {
         // The solve may have moved the curve a text runs along.
         warns.extend(crate::project::relay_path_texts(&mut sk));
-        // A corner of two lines that the new values turned the other way (a chamfer's lip, where
-        // a bevel was) is solved, and nothing else says so. A text rebuilt for new words changes
-        // its outline entities, so pair `sketch` with them as `solve_sketch_once` does.
-        let paired = sk.stored_with_rebuilt_texts(sketch);
-        let baseline = paired.as_ref().unwrap_or(sketch);
-        if let Some((dimensions, corners)) = solidcraft_sketch::turned_corners(&sk, baseline) {
-            warns.push(turned_corners_note(&f.name, &dimensions, &corners));
-        }
     }
     // 3D constraints that fail leave the 3D curves where they were (#10608).
     if let Some(w) = report.wires.as_ref().filter(|w| !w.ok) {
