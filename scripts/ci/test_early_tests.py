@@ -12,9 +12,15 @@ import xml.etree.ElementTree as ET
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "early_tests.py")
 # `cargo` for the tests: plan.json says what the build makes, what nextest lists and how the parts end.
 CARGO = r'''#!%s
-import json, os, sys, time
+import json, os, subprocess, sys, time
 plan = json.load(open("plan.json")); a = sys.argv[1:]
 log = lambda x: open("log", "a").write(x + "\n")
+def ask(name):
+    """Asks a test program for its tests, as nextest does; it hangs as often as the plan says."""
+    hangs = open("log").read().count("asked " + name + " ") < plan.get("stuck", {}).get(name, 0)
+    if name in plan.get("stuck", {}): log("asked " + name + " " + ("hangs" if hangs else "answers"))
+    code = subprocess.run([sys.executable, "-c", "import sys, time; time.sleep(float(sys.argv[-1]))", "--list", "--format", "terse", "30" if hangs else str(plan.get("slow", {}).get(name, 0))]).returncode
+    if code: sys.exit(104)
 if a[0] == "metadata":
     print("{}")
 elif a[0] == "test":
@@ -29,6 +35,7 @@ elif a[0] == "test":
 elif a[:2] == ["nextest", "list"] and "--list-type" in a:
     print(json.dumps(plan["real"]))
 elif a[:2] == ["nextest", "list"]:
+    ask("all")
     ids = json.load(open(a[a.index("--binaries-metadata") + 1]))["rust-binaries"]
     print(json.dumps({"rust-suites": {i: {"testcases": {"t": {"filter-match": {"status": "matches"}}, "u": {"filter-match": {"status": "matches"}}, "skipped": {"filter-match": {"status": "mismatch"}}}} for i in ids}}))
 else:
@@ -37,6 +44,7 @@ else:
     if plan.get("paths"): log("paths " + name + " " + " ".join(sorted(b["binary-path"] for b in data["rust-binaries"].values())))
     if stamps: log("stamps " + name + " " + json.dumps(stamps))
     log("run " + name + " " + " ".join(sorted(data["rust-binaries"])))
+    ask(name)
     if name == "early" and plan.get("hang"): time.sleep(60)
     out = os.path.join(config[:-5], a[a.index("--profile") + 1]); os.makedirs(out)
     open(os.path.join(out, "junit.xml"), "w").write('<testsuites tests="2" failures="1">' + "".join('<testsuite name="%%s">%%s</testsuite>' %% (i, "".join('<testcase name="%%s"/>' %% t for t in "tu" if [i, t] not in plan.get("lost", []))) for i in data["rust-binaries"]) + "</testsuites>"); sys.exit(plan.get(name, 0))
@@ -69,6 +77,11 @@ class EarlyTests(unittest.TestCase):
             with open(f"{d}/bin/cargo", "w", encoding="utf-8") as f:
                 f.write(CARGO)
             os.chmod(f"{d}/bin/cargo", stat.S_IRWXU)
+            if "slow" in plan:  # writing the threads down takes longer than the slow program
+                for name, text in (("gdb", "sleep 3"), ("sudo", 'shift; exec "$@"')):
+                    with open(f"{d}/bin/{name}", "w", encoding="utf-8") as f:
+                        f.write(f"#!/bin/sh\n{text}\n")
+                    os.chmod(f"{d}/bin/{name}", stat.S_IRWXU)
             open(f"{d}/.config/nextest.toml", "w", encoding="utf-8").close()
             with open(f"{d}/plan.json", "w", encoding="utf-8") as f:
                 json.dump({"built": BUILT, "real": listing(*ALL), **plan}, f)
@@ -164,6 +177,29 @@ class EarlyTests(unittest.TestCase):
         self.assertEqual((code, log[:3], log[-1], reports), (
             0, ["paths early /t/solidcraft-cli::integration-1 /t/solidcraft-doc-2", self.EARLY, "built"], self.LATE, sorted(ALL)))
 
+    def test_a_library_and_a_program_of_one_name_are_told_apart(self):
+        # One package with both, as solidcraft-cli could have; each is built to a new path.
+        def data(*paths):
+            whole = listing(*ALL, "both", "both::bin/both")
+            for name, kind, path in zip(("both", "both::bin/both"), ("lib", "bin"), paths):
+                whole["rust-binaries"][name].update({"package-id": "both 1", "kind": kind, "binary-name": "both", "binary-path": path})
+            return whole
+        # The program itself, which is no test, comes last: it must not count as the program's tests.
+        new = [*BUILT, ("both 1", "bin", "both", True, "/t/bin-2"), ("both 1", "rlib", "both", True, "/t/lib-2"), ("both 1", "bin", "both", False, "/t/ci/both")]
+        code, log, reports = self.go(data("/t/lib-1", "/t/bin-1"), wait=True, built=new, real=data("/t/lib-2", "/t/bin-2"), paths=True)
+        self.assertEqual((code, log[0], log[-1], reports), (
+            0, "paths early /t/bin-2 /t/lib-2 /t/solidcraft-cli::integration-1 /t/solidcraft-doc-1", self.LATE, sorted([*ALL, "both", "both::bin/both"])))
+        for order in (new, [new[-1], *new[:-1]]):
+            for lost in ("/t/bin-2", "/t/lib-2"):
+                code, log, _ = self.go(data("/t/lib-1", "/t/bin-1"), built=[b for b in order if b[4] != lost], real=data("/t/lib-2", "/t/bin-2"))
+                self.assertEqual((code, log[0], "nothing started early: both 1 " in self.out), (0, "built", True), lost)
+
+    def test_two_binaries_of_one_name_start_nothing_early(self):
+        twins = listing(*ALL)
+        twins["rust-binaries"]["solidcraft-cli::integration"].update({"package-id": "solidcraft-doc 1", "binary-name": "solidcraft-doc"})
+        self.assertEqual(self.go(twins, real=twins), (0, ["built", self.WHOLE], sorted(ALL)))
+        self.assertIn("no list from an earlier build", self.out)
+
     def test_the_log_names_what_differs(self):
         self.go(listing(*ALL), wait=True, hang=True, real=listing(*ALL, meta="b"))
         self.assertIn("differs from the list at /rust-build-meta/note:", self.out)
@@ -179,6 +215,28 @@ class EarlyTests(unittest.TestCase):
     def test_a_failure_in_either_part_is_the_result(self):
         for ends, want in (({"early": 100}, 100), ({"late": 100}, 100), ({"early": 100, "late": 4}, 4), ({"early": 96, "late": 100}, 96)):
             self.assertEqual(self.go(listing(*ALL), wait=True, **ends)[0], want, ends)
+
+    HANGS = ("run", "--profile", "ci-merge", "--filter", "all()", "--junit", "out/junit.xml", "--list-limit", "1")
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_program_that_hangs_when_asked_for_its_tests_is_shown_and_asked_once_more(self):
+        for name in ("early", "late", "all"):
+            code, log, reports = self.go(listing(*ALL), self.HANGS, wait=True, stuck={name: 1})
+            self.assertEqual((code, reports, [x for x in log if x.startswith("asked")]), (0, sorted(ALL), [f"asked {name} hangs", f"asked {name} answers"]), self.out)
+            self.assertEqual((self.out.count("did not list its tests in 1 seconds"), self.out.count("::group::Threads of process")), (1, 1), name)
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_program_that_hangs_twice_fails_the_job(self):
+        for name in ("early", "late", "all"):
+            code, log, _ = self.go(listing(*ALL), self.HANGS, wait=True, stuck={name: 9})
+            self.assertEqual((code, [x for x in log if x.startswith("asked")]), (104, [f"asked {name} hangs"] * 2), self.out)
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_program_that_answers_while_it_is_shown_keeps_its_first_result(self):
+        for name in ("early", "late"):
+            code, log, reports = self.go(listing(*ALL), self.HANGS, wait=True, slow={name: 2.5}, **{name: 100})
+            self.assertEqual((code, reports, [x.split()[1] for x in log if x.startswith("run ")]), (100, sorted(ALL), ["early", "late"]), self.out)
+            self.assertEqual((self.out.count("did not list its tests in 1 seconds"), self.out.count("starting it once more")), (1, 0), name)
 
     def test_save_keeps_the_real_list(self):
         self.assertEqual(self.go(what=("save",))[0], 0)
