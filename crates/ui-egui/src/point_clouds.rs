@@ -341,16 +341,12 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
                     }
                 };
                 let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
-<<<<<<< HEAD
                 // The slab's row maps the records' points, offsets from this cloud's anchor: worked
                 // out from it in double precision, so the slab cuts a cloud far from the design's
                 // origin as exactly as one near it, at the width asked.
                 let slab = slab.as_ref().and_then(|(plane, half)| slab_row(plane, *half, anchor(&c)));
-                let style = CloudStyle { slab, ..style(ctx, &c, playing) };
+                let style = CloudStyle { slab, ..style(ctx, &c, app.session.uid, playing) };
                 GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style }
-=======
-                GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style: style(ctx, &c, app.session.uid, playing) }
->>>>>>> sketch-cloud-slab
             })
             .collect()
     })
@@ -466,7 +462,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-<<<<<<< HEAD
     /// The sketch slab's row (#8809) as the shaders read it, against the CPU's slab, for a cloud
     /// far from the design's origin and the same cloud near it. A sample on a plane at
     /// z = 1e6 + 0.04 is shown by a slab 0.01 either side, and a sample 0.02 mm beside a plane at
@@ -498,7 +493,9 @@ mod tests {
                 assert_eq!(gpu, shown, "the shaders' slab, {far} out: {sample:?}, {p:?} against {row:?}");
             }
         }
-=======
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A cloud whose first point, its records' anchor, is at (7, 0, 100): by Height and filtered
     /// by z and x, the values in the records are the design's coordinates, as the ranges are, for
     /// the dot at z = 100 and for the segment from z = 104 to 110.
@@ -534,7 +531,6 @@ mod tests {
         }
         // The points themselves stay offsets from the anchor.
         assert_eq!((three(&dots, 0), three(&segments, 0)), ([0.0; 3], [10.0, 0.0, 4.0]));
->>>>>>> sketch-cloud-slab
         let _ = std::fs::remove_dir_all(dir);
     }
 
