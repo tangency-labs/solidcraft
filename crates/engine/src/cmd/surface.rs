@@ -1652,7 +1652,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             distance,
             mode,
             angle,
-            face: face.map(Position),
+            face: face.map(FacePick),
             up_to,
             neighbours,
             stays_surface: stays_surface(p, cmd)?,
@@ -8244,6 +8244,36 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("beside the picked edges"), "{e}");
+    }
+
+    /// The strip's reference face follows its body as the picked edge does (#37145): the top of a box
+    /// `h` tall, whose strip off the top back edge, tangent to the top and 10 mm long, lies at z = h
+    /// from y = 20 to 30. At h = 50 the point picked on the top, (10, 10, 20), is nearer the sides:
+    /// the strip off the back face would stand up from z = 50 instead.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn extend_law_follows_its_reference_face_through_a_parameter_change() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": "h", "body_name": "Box"}));
+        run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20]], "mode": "law", "distance": 10, "face": [10, 10, 20], "body_name": "Flange"}),
+        );
+        let check = |s: &Session, h: f64| {
+            let (a, b) = own_area_and_box(s, "Flange");
+            assert!((a - 200.0).abs() < 1e-9, "h = {h}: {a}");
+            assert!((b.min.y - 20.0).abs() < 1e-9 && (b.max.y - 30.0).abs() < 1e-9, "h = {h}: {b:?}");
+            assert!((b.min.z - h).abs() < 1e-9 && (b.max.z - h).abs() < 1e-9, "h = {h}: {b:?}");
+        };
+        check(&s, 20.0);
+        for h in [50.0, 12.0, 20.0] {
+            let r = run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+            assert_eq!(r["errors"], json!([]), "h = {h}: {r}");
+            check(&s, h);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), h);
+        }
     }
 
     /// A law strip off one edge of the box with no `face`: the feature warns which face it left and

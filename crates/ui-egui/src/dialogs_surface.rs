@@ -2513,10 +2513,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
-            // A law strip's reference face (#35407) has no pick in the window: kept, shown where
-            // its edges are; dropped with the law mode (`commands`).
+            // A law strip's reference face (#35407) has no pick in the window: kept, by a point on
+            // the face where it is now, shown where its edges are; dropped with the law mode
+            // (`commands`).
             if let Some(p) = face {
-                extra.insert("face".into(), pt(solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p.0)));
+                let now = face_names
+                    .first()
+                    .filter(|n| !n.is_empty())
+                    .and_then(|n| solidcraft_engine::doc::naming::face_pick_on_body(&s.model.state(), body.as_ref(), n, p.0));
+                let p = now.map_or(p.0, |(_, on)| on);
+                extra.insert("face".into(), pt(solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p)));
             }
             // The plane, face or body shows in the To Object input; one that can't be picked here is
             // kept as stored.

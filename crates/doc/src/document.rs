@@ -4523,10 +4523,11 @@ pub enum FeatureKind {
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
         /// Law mode only: a point on the face beside the edges the strip leaves and its angle is
-        /// measured from (#35407). Unset: the face beside the most picked edges, as Ruled Surface
-        /// takes it; a boundary edge has only the one.
+        /// measured from (#35407), named as the edges are, so it follows its face as they follow
+        /// theirs. Unset: the face beside the most picked edges, as Ruled Surface takes it; a
+        /// boundary edge has only the one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        face: Option<Position>,
+        face: Option<FacePick>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up_to: Option<ExtendTo>,
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
