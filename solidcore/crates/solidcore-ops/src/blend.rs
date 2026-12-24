@@ -70,6 +70,7 @@ use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendF
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
+pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
     runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
@@ -10212,15 +10213,18 @@ fn chamfer_sides_impl_in(
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        open_chains_held_stationwise, with_open_chains_one_offset,
+        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
     };
     let before = open_chains_held_stationwise();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
     let edits = body.edits_now();
-    let again =
-        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
+    let again = || {
+        noting_narrow_rims(|| {
+            crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt))
+        })
+    };
     let made = attempt();
     match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,

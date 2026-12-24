@@ -132,6 +132,47 @@ thread_local! {
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
+    static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where this thread has chamfered a creased closed rim with one offset
+/// ([`with_open_chains_one_offset`]) narrower than 9/10 of the size asked: `[width, asked]` of
+/// the narrowest against its size, forgetting it. `width` is the least setback from the edge
+/// along a face anywhere round the rim, taken at an enclosed upper bound of the wedge between
+/// the faces, so no station of an edge so enclosed is narrower; it reads the faces as flat
+/// across the edge, so it is approximate where a face bends there.
+#[must_use]
+pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
+    NARROW_RIM_CHAMFER.with(std::cell::Cell::take)
+}
+
+/// `f`, with what it notes for [`take_narrow_rim_chamfer`] kept only where it succeeds: a
+/// failed attempt's chamfer is not in the result.
+///
+/// # Errors
+///
+/// Those of `f`.
+pub fn noting_narrow_rims<T, E>(
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let earlier = take_narrow_rim_chamfer();
+    let made = f();
+    if made.is_err() {
+        NARROW_RIM_CHAMFER.with(|c| c.set(earlier));
+    } else if let Some([width, asked]) = earlier {
+        note_narrow_rim_chamfer(width, asked);
+    }
+    made
+}
+
+/// Note a chamfer `width` wide where `asked` was asked, keeping the narrowest against its size.
+fn note_narrow_rim_chamfer(width: f64, asked: f64) {
+    NARROW_RIM_CHAMFER.with(|c| {
+        if c.get().is_none_or(|[w, a]| width * a < w * asked) {
+            c.set(Some([width, asked]));
+        }
+    });
 }
 
 /// How many open chains, single edges or creased closed rims without a planar edge this thread

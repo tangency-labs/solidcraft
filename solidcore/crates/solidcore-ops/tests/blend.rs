@@ -31416,6 +31416,11 @@ const HEXAGON: [[f64; 2]; 6] = [
 /// `corners`, moved `aside` in x, and its foot's edges: one arc to each side, ending in the
 /// directions of the side's corners from the polygon's centre.
 fn loft_from_circle_aside(corners: &[[f64; 2]], aside: f64) -> (Body, Vec<usize>) {
+    loft_from_circle_at(corners, aside, 20.0)
+}
+
+/// [`loft_from_circle_aside`] with the polygon `height` above the circle.
+fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, Vec<usize>) {
     let n = corners.len();
     let mut ends: Vec<f64> = corners.iter().map(|c| det::atan2(c[1], c[0])).collect();
     for i in 1..n {
@@ -31439,8 +31444,8 @@ fn loft_from_circle_aside(corners: &[[f64; 2]], aside: f64) -> (Body, Vec<usize>
         .map(|i| {
             let ([x0, y0], [x1, y1]) = (corners[i], corners[(i + 1) % n]);
             Curve::Line {
-                start: [x0 + aside, y0, 20.0],
-                end: [x1 + aside, y1, 20.0],
+                start: [x0 + aside, y0, height],
+                end: [x1 + aside, y1, height],
             }
         })
         .collect();
@@ -31613,6 +31618,40 @@ fn assert_chamfered_foot(loft: &Body, made: &Body, d: f64, far: f64, name: &str)
         least < removed && removed < most,
         "{name}: {removed} removed, not between {least} and {most}"
     );
+}
+
+/// #38005: one offset makes a chamfer narrow where the walls lean much less than where they
+/// lean most, and that is noted with the narrowest width. The loft runs 10 up from the circle
+/// of radius 10 to the 10 x 10 square with its middle at (6, 0).
+///
+/// A foot point P, of outward normal n, rules to a point Q of the square, so the wall leans in
+/// by u = 10 - Q . n over 10, and tan(w / 2) = (sqrt(u^2 + 100) - u) / 10 = h(u) for its wedge
+/// w with the foot. From (-10, 0) to (1, 0), u = 11; from (10, 0) to (11, 0), u = -1. One offset
+/// r = d tan(a / 2), a the narrowest wedge, gives the setback r / h(u): at most
+/// d h(11) / h(-1) = d 0.3866 / 1.1050 = 0.350 d at its least. No Q is farther than
+/// sqrt(11^2 + 5^2) = 12.09 from the axis, so u >= -2.09, and Q . n >= -1 (the square is at
+/// x >= 1), so u <= 11: the least setback is at least d 0.3866 / 1.2307 = 0.314 d.
+///
+/// On the issue's loft u is between 2.8 and 4.86 over 20 (see
+/// [`the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size`]), so the
+/// setback is at least d h(4.86) / h(2.8) > 0.9 d: nothing is noted.
+#[test]
+fn a_loft_foot_chamfer_much_narrower_than_asked_is_noted() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    all_fixes();
+    let square = [[5.0, -5.0], [5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0]];
+    let (loft, foot) = loft_from_circle_at(&square, 6.0, 10.0);
+    let _ = take_narrow_rim_chamfer();
+    let made = chamfered_copy(&loft, &foot, 1.0).unwrap();
+    assert!(made.check(CheckLevel::All).unwrap().is_valid());
+    let [width, asked] = take_narrow_rim_chamfer().unwrap();
+    assert!((asked - 1.0).abs() < 1e-9, "{asked}");
+    assert!(0.31 < width && width < 0.36, "{width}");
+
+    let (issue, foot) = loft_from_circle(&HEXAGON);
+    chamfered_copy(&issue, &foot, 1.0).unwrap();
+    assert_eq!(take_narrow_rim_chamfer(), None);
 }
 
 /// #38005: the one-offset retry is for rims whose walls meet in creases. A ball cut into a

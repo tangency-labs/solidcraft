@@ -628,6 +628,62 @@ fn walls_meet_in_creases(
     Ok(creased)
 }
 
+/// A rim on one offset is noted where its setback falls under this part of the size asked.
+const NARROW_RIM: f64 = 0.9;
+
+/// Note, for [`super::take_narrow_rim_chamfer`], how narrow the chamfer of `size` on the rim of
+/// `edges` at `on_chain` comes out with the one pair of offsets measured at `wedge`. A setback
+/// of fixed offsets falls as the wedge opens, so the setbacks at an upper bound of each edge's
+/// wedge all along it ([`widest_wedge_bound`], kept in `widest`) are the least any station has,
+/// on faces straight across the edge. An edge whose faces cannot be enclosed is not measured:
+/// the chamfer is built all the same.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn note_narrow_rim(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+    size: ChamferSize,
+    wedge: f64,
+    widest: &mut [Option<f64>],
+) -> Result<()> {
+    let Ok(measured) = ChamferDefinition::new(size, wedge) else {
+        return Ok(());
+    };
+    let Ok(offsets) = measured.offsets() else {
+        return Ok(());
+    };
+    for &other in on_chain {
+        let (Some(&id), Some(slot)) = (edges.get(other), widest.get_mut(other)) else {
+            return Err(defect(OP_ALONG, ONE_PER_EDGE));
+        };
+        let open = match *slot {
+            Some(w) => w,
+            None => {
+                let gap = edge::tolerance(b, id)? / (2.0 * size.right_wedge_reach());
+                match widest_wedge_bound(k, b, id, gap) {
+                    Ok(bound) => bound.wedge,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => continue,
+                }
+            }
+        };
+        *slot = Some(open);
+        let Ok(there) = ChamferDefinition::of_offsets(offsets, open) else {
+            continue;
+        };
+        for (width, asked) in there.setbacks().into_iter().zip(measured.setbacks()) {
+            if width < NARROW_RIM * asked {
+                super::note_narrow_rim_chamfer(width, asked);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The wedge a chamfer of setbacks `setbacks` is measured at, on a chain measured at `narrowest`
 /// whose faces open to `widest`: `narrowest`, or the least wedge past it at which no station
 /// folds. Measured at `a`, the setback along a face at wedge `w` is `(d_1 - d_2 cos a + (d_2 -
@@ -1868,7 +1924,9 @@ impl FilletSession<'_> {
                 if creased {
                     super::note_open_chain_stationwise();
                 }
-                if !(creased && super::open_chains_one_offset()) {
+                if creased && super::open_chains_one_offset() {
+                    note_narrow_rim(k, target, edges, &on_chain, size, wedge, &mut widest)?;
+                } else {
                     varying_chain = true;
                     wedge = wedges
                         .get(index)
