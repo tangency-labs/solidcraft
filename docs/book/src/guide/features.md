@@ -725,7 +725,9 @@ A saved plane is **Fixed** in world coordinates by default. To inspect a moving 
 construction plane or axis, a planar face, a bore or an edge and choose **Follow reference**.
 If you used several picks to position the cut, the first supported pick carries the frame.
 For a construction plane or axis shared by several copies, choose the **Instance** to follow.
-Moving the section changes only the view.
+Moving the section changes only the view. Saving a copy keeps the original section on show.
+When adding cuts, coincident fixed planes share a slot. Attached planes with different saved
+sources can move apart, so each uses its own slot even when the cuts initially coincide.
 
 In **Analysis**, edit a saved section and choose **Reattach** to preview a new support with
 the same local position, orientation and distance. Select **Keep current world position**

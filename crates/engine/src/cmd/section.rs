@@ -29,7 +29,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("section")
         .contract(&SHOW)
         .output(output_schema_for::<contract::SectionShown>)
-        .params("section: a saved section's name; it replaces the section on show, so the planes follow it; add?: bool, add its planes to the section on show instead (a plane already in the section is shown, not added twice; at most 6 planes). One undo step"),
+        .params("section: a saved section's name; it replaces the section on show, so the planes follow it; add?: bool, add its planes to the section on show instead (coincident fixed planes share a slot; attached planes share only with the same saved source; at most 6 planes). One undo step"),
     CommandSpec::new("inspect.section.rename", "Rename Saved Section Analysis", crate::checked!("inspect.section.rename", rename))
         .icon("rename")
         .contract(&RENAME)
@@ -609,8 +609,8 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// Put `planes` on show beside the section's own: one the section has already (the same origin
-/// and normal) is shown, the others join it with the lowest free ids. A hidden Analysis folder
+/// Put `planes` on show beside the section's own: one the section has already (the same origin,
+/// normal and saved source) is shown, the others join it with the lowest free ids. A hidden Analysis folder
 /// shows again, with the planes it hid.
 fn add_planes(s: &mut Session, state: &crate::SectionState, cmd: &str) -> Result<()> {
     if let Some(back) = s.section_folder.take() {
