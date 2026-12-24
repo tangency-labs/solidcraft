@@ -11780,18 +11780,35 @@ fn a_cone_just_touching_a_prisms_flats_cuts_every_corner() {
     }
 }
 
-/// #37653, with a flat across the direction the cone's rim starts and ends in, within the
-/// coincidence rule: the vertex there is no corner of the material, and the rim and the flat meet
-/// as they do anywhere else on the rim. A little farther off (1.05e-5 to 2.5e-5) the cone's own
-/// seam meets the flat beside that vertex as well, and the boolean is still refused.
+/// #37653, with a flat across the direction the cone's rim starts and ends in: the vertex there
+/// is no corner of the material, and the rim and the flat meet, or miss, as they do anywhere else
+/// on the rim. Past the coincidence rule (1.05e-5 to 2.5e-5) the cone's own seam also meets the
+/// flat, e / slope above the flat's edge and a hair from the vertex, and the boolean was refused:
+/// the seam is no feature of the cone either, and is turned out of the way. By hand at every gap,
+/// with all three flats e outside the rim, and with one of the others on it.
 #[test]
 #[allow(clippy::disallowed_methods)] // the angle's tangent, for the test's operand
 fn a_cone_just_touching_a_flat_at_its_rims_start_cuts_every_corner() {
     all_fixes();
     let third = TAU / 3.0;
     let slope = det::tan(PI / 3.0);
-    let flats = [0.0, 1.0, 2.0].map(|i| (i * third, 3.25 + 0.9e-5));
-    check_prism_and_cone(&flats, 3.039, 3.25, slope, "the rim's start, e = 0.9e-5");
+    for e in [0.9e-5, 1.05e-5, 1.25e-5, 1.5e-5, 1.9e-5, 2.5e-5] {
+        let all = [0.0, 1.0, 2.0].map(|i| (i * third, 3.25 + e));
+        let label = format!("the rim's start, every flat at e = {e:e}");
+        check_prism_and_cone(&all, 3.039, 3.25, slope, &label);
+        let one_on = [(0.0, 3.25 + e), (third, 3.25 + e), (2.0 * third, 3.25)];
+        let label = format!("the rim's start, one flat on the rim, e = {e:e}");
+        check_prism_and_cone(&one_on, 3.039, 3.25, slope, &label);
+    }
+    // at 45 degrees the seam meets the flat as far above its edge as the rim stands off it, and at
+    // 75 degrees 0.27 of that
+    for (degrees, slope) in [(45, 1.0), (75, det::tan(PI / 2.4))] {
+        for e in [1.05e-5, 1.99e-5] {
+            let flats = [0.0, 1.0, 2.0].map(|i| (i * third, 3.25 + e));
+            let label = format!("the rim's start, {degrees} degrees, e = {e:e}");
+            check_prism_and_cone(&flats, 3.039, 3.25, slope, &label);
+        }
+    }
 }
 
 /// #37653's hexagon: across corners 5 / cos 30 degrees = 5.7735, which rounded to four decimals

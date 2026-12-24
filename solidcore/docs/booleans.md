@@ -696,6 +696,21 @@ The sites move to the rule one at a time (§10, "The coincidence rule in migrati
   clear of it and the whole rim as other curves are (`NativeSupport::straight_or_curve`,
   `curve/contact.rs`), and it splits a line edge of the other operand
   (`split_edges_at_vertices`) only within the coincidence reach.
+- a cone's seam that ends beside a flat (`boolean/rim_start.rs`). Where the vertex a rim starts
+  at is itself beside the flat, the cone's seam starts there too and crosses the flat a hair
+  from it. That adds a third place no grouping of the curves takes in: at e = 1.25e-5 and a cone
+  widening by tan 60°, the vertex's foot on the flat's edge is 1.25e-5 from the vertex (two
+  places), the crossing 7.2e-6 from the foot (one place) and 1.44e-5 from the vertex. The vertex
+  made of the foot and the crossing then ends a piece of the seam 1.44e-5 long whose other end
+  its tolerance must not reach, and the boolean refused. The seam is the surface's
+  parameterisation, so before a union, a difference or an intersection it is turned about the
+  cone's axis (`turn_seam`, `topology/brep/seam_turn.rs`), with those of the cones and cylinders
+  it runs on into, to the one of eight angles farthest from the other operand's faces. Only a
+  seam that crosses a face of the other operand within ten contact tolerances of its end is
+  turned, and only where the vertex, its foot and the crossing are not one place already. No
+  tolerance changes. The result keeps the turned seam: back on its old ruling it would end in
+  that short piece again. Where the boolean of the turned bodies fails, the operands are taken
+  as they came (`merge_with_seams_turned`, `boolean/api_brep.rs`).
 
 Still on the intersection tolerance:
 - an intersection curve along an edge (`edge_solutions`, `intersect/curve_class/p9.rs`).

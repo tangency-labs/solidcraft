@@ -1191,19 +1191,28 @@ fn merge_boolean_with_driver(
 ) -> Result<MergeOutcome> {
     use crate::geom::tol::{MODEL_SIZE_ESTIMATE, USE_DEFAULT, ZONE_TOL_3D};
 
+    let combines = matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    );
     // A model with its own finer scale can supply the scale of a default operand
     // that cuts it. Leave the sizing of two default operands to the caller.
     if matches!(method, MergeMethod::ByOperands)
         && options.is_none()
-        && matches!(
-            operation,
-            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-        )
+        && combines
         && k.context.stored_model_size_estimate() == USE_DEFAULT
         && k.tolerances.model_size_estimate == MODEL_SIZE_ESTIMATE
         && k.tolerances.zone_tol_3d == ZONE_TOL_3D
     {
         crate::boolean::operand_tolerances::size_default_peer(k, &mut brep1, &mut brep2)?;
+    }
+
+    if combines {
+        let turned =
+            merge_with_seams_turned(k, &brep1, &brep2, operation, options, method, &driver)?;
+        if let Some(built) = turned {
+            return Ok(built);
+        }
     }
 
     // Only snapshot operands when one carries a sub-default tolerance strictly finer than the
@@ -1259,6 +1268,46 @@ fn merge_boolean_with_driver(
             Err(err)
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#37653): the boolean run on copies of the operands whose
+/// cones' seams are turned away from the flats their rims nearly touch at the seams' ends
+/// ([`crate::boolean::rim_start::turned_operands`]). `None` where no seam ends so, where the
+/// turn or the boolean of the turned bodies fails, and where that boolean is empty beside a
+/// crossing it found: the operands are then taken as they came, so a boolean that builds on
+/// them still does.
+///
+/// # Errors
+///
+/// A cancellation or a spent work limit only.
+fn merge_with_seams_turned(
+    k: &mut Kernel,
+    brep1: &Brep,
+    brep2: &Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    driver: &crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Option<MergeOutcome>> {
+    let Some(again) = driver.unstarted_copy() else {
+        return Ok(None);
+    };
+    let ub = k.upstream_ub_passed.clone();
+    let built = match crate::boolean::rim_start::turned_operands(k, brep1, brep2) {
+        Ok(None) => return Ok(None),
+        Ok(Some((first, second))) => {
+            run_merge_boolean_with_driver(k, first, second, operation, options, method, again)
+        }
+        Err(error) => Err(error),
+    };
+    match built {
+        Err(error) if stopped(&error) => Err(error),
+        Ok(built) if built.2.is_none() => Ok(Some(built)),
+        Ok(_) | Err(_) => {
+            k.upstream_ub_passed = ub;
+            Ok(None)
+        }
     }
 }
 
