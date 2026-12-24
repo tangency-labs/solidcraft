@@ -1,1 +1,0 @@
-offset: a moved face's chord rounds are put back with the same corner solve (blend-chord-round-outside-corner), so one round the outside of a corner builds at any size
