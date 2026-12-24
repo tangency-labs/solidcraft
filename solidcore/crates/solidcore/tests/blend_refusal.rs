@@ -223,6 +223,64 @@ fn a_box_edge_is_its_own_chain() {
     );
 }
 
+/// A circular rim split into a thousand exact arcs is one tangent chain. The chain grouping
+/// labels every rim edge alike, and a seed expands in the topology's edge order: the previous
+/// arc at the start vertex, then the next arc at the end vertex, outwards from both sides.
+#[test]
+fn a_thousand_edge_rim_preserves_chain_labels_and_order() {
+    const EDGES: usize = 1_000;
+    const HEIGHT: f64 = 2.0;
+    let mut k = kernel(|_| {});
+    let curves: Vec<_> = (0..EDGES)
+        .map(|i| {
+            let a = 2.0 * PI * i as f64 / EDGES as f64;
+            let b = 2.0 * PI * (i + 1) as f64 / EDGES as f64;
+            arc((0.0, 0.0), 25.0, a, b)
+        })
+        .collect();
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let mut b = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), HEIGHT, true).unwrap();
+    let mut rim: Vec<EdgeId> = solidcore::topology::brep::p1::edges(&b, None)
+        .unwrap()
+        .into_iter()
+        .filter(|&e| end_heights(&b, e) == [HEIGHT, HEIGHT])
+        .collect();
+    assert_eq!(
+        rim.len(),
+        EDGES,
+        "the cap must have one edge per profile arc"
+    );
+    rim.sort_by_key(|&e| {
+        let at = b
+            .vertex(edge::start_vertex(&b, e).unwrap().unwrap())
+            .unwrap()
+            .point;
+        let angle = det::atan2(at.y, at.x).rem_euclid(2.0 * PI);
+        (angle * 1_000_000_000.0).round() as u64
+    });
+    let tangency = 0.5_f64.to_radians();
+    let labels = solidcore::blend::blend_refusal::chains_among(&k, &mut b, &rim, tangency).unwrap();
+    assert_eq!(labels, vec![0; EDGES]);
+
+    let chain = tangent_chain(&k, &mut b, std::slice::from_ref(&rim[0]), tangency).unwrap();
+    let mut expected = vec![rim[0]];
+    let neighbours = |e: EdgeId| {
+        let i = rim.iter().position(|&candidate| candidate == e).unwrap();
+        [rim[(i + EDGES - 1) % EDGES], rim[(i + 1) % EDGES]]
+    };
+    let mut next = 0;
+    let mut seen = std::collections::HashSet::from([rim[0]]);
+    while let Some(&e) = expected.get(next) {
+        next += 1;
+        for f in neighbours(e) {
+            if seen.insert(f) {
+                expected.push(f);
+            }
+        }
+    }
+    assert_eq!(chain, expected);
+}
+
 /// The seam where the corner's cylinder runs into the tab's flat side has no blend: its faces
 /// meet tangentially all along it. The arc beside it prepares.
 #[test]

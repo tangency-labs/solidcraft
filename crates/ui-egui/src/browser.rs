@@ -488,6 +488,9 @@ pub struct TreeState {
     /// bottom strip or in the history on the left: the edited component's last, or the one Find
     /// in Timeline found (#5850).
     pub timeline_reveal: Option<u64>,
+    /// The feature last open for editing (or its sketch), kept after its window closes so the
+    /// History still shows where it was.
+    pub last_edited: Option<(u64, u64)>,
     /// Show components marked out of the History bar anyway (#10393). Held by the session; the
     /// History controls' menu carries the switch.
     pub history_show_hidden: bool,
@@ -512,9 +515,9 @@ pub struct TreeState {
     pub section_dialog: Vec<crate::dialogs::SectionDraft>,
     /// What waits for the Capture Position question: a command id, or [`SAVE`].
     pub capture_prompt: Option<String>,
-    /// The design, undo depth and visibility when the button last went down: a drag over the eyes
+    /// The design, undo history and visibility when the button last went down: a drag over the eyes
     /// merges the steps it made into one (`eye_drag_frame`).
-    eye_press: Option<(u64, Arc<Document>, usize, solidcraft_engine::Visibility)>,
+    eye_press: Option<(u64, Arc<Document>, crate::undo_merge::GestureStart, solidcraft_engine::Visibility)>,
     pub(crate) content: crate::semantic_content::Frame,
     cache: Option<cache::Cache>,
     /// The tree key of each item row the panel has seen, by its id: a Shift range comes back as ids.
@@ -534,6 +537,51 @@ struct BodyRevealSource {
     body: String,
     session: u64,
     creator: u64,
+}
+
+/// What is picked in the browser (parts, canvases, joints, motion links, timeline folders) and the
+/// timeline's Shift-click range start, parked with their design in its tab slot while another
+/// design is shown (#6990). They name things by numbers every design reuses, so another design
+/// must never see them; and a design shown only to draw its view window gives them back as they
+/// were.
+#[derive(Default)]
+pub(crate) struct BrowserPicks {
+    session: Option<u64>,
+    components: Vec<u64>,
+    canvases: Vec<ObjectId>,
+    joints: Vec<u64>,
+    links: Vec<usize>,
+    timeline_groups: Vec<ObjectId>,
+    timeline_anchor: Option<String>,
+}
+
+/// The picks of the design shown until now, leaving none.
+pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
+    let t = &mut app.tree;
+    BrowserPicks {
+        session: Some(app.session.uid),
+        components: std::mem::take(&mut t.picked_components),
+        canvases: std::mem::take(&mut t.picked_canvases),
+        joints: std::mem::take(&mut t.picked_joints),
+        links: std::mem::take(&mut t.picked_links),
+        timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
+        timeline_anchor: t.timeline_anchor.take(),
+    }
+}
+
+/// Puts back the picks parked with the design now shown; picks parked with another session (the
+/// slot's design was replaced meanwhile) are dropped.
+pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
+    if picks.session != Some(app.session.uid) {
+        return;
+    }
+    let t = &mut app.tree;
+    t.picked_components = picks.components;
+    t.picked_canvases = picks.canvases;
+    t.picked_joints = picks.joints;
+    t.picked_links = picks.links;
+    t.picked_timeline_groups = picks.timeline_groups;
+    t.timeline_anchor = picks.timeline_anchor;
 }
 
 /// Pending presentation requests parked alongside their session in a bounded document slot.
@@ -654,7 +702,11 @@ impl TreeState {
 /// shows for its feature counts as shown, so one click on its eye hides it, and nothing is kept
 /// shown after the dialog closes.
 pub fn sketch_visible(app: &SolveApp, id: u64) -> bool {
-    if app.session.visibility.hidden_sketches.contains(&id) {
+    sketch_visible_at(app, id, None)
+}
+
+fn sketch_visible_at(app: &SolveApp, id: u64, path: Option<&[u64]>) -> bool {
+    if app.session.sketch_hidden(id, path) {
         return false;
     }
     app.session.feature_edit_sketch == Some(id)
@@ -828,7 +880,7 @@ fn group_item_shown(app: &SolveApp, g: &solidcraft_engine::doc::BrowserGroup, ke
     match (g.folder.as_str(), placed) {
         ("bodies", Some((names, path))) => !v.hidden_bodies.contains(&names.name(key, g.component, path)),
         ("bodies", None) => !v.hidden_bodies.iter().any(|b| b == key),
-        ("sketches", _) => key.parse().is_ok_and(|id| sketch_visible(app, id)),
+        ("sketches", _) => key.parse().is_ok_and(|id| sketch_visible_at(app, id, placed.map(|(_, path)| path))),
         ("components", _) => {
             let Ok(occ_id) = key.parse::<u64>() else { return true };
             let mut child_path = placed.map_or_else(Vec::new, |(_, p)| p.to_vec());
@@ -886,13 +938,17 @@ pub fn toggle_bodies_folder(app: &mut SolveApp, component: u64, scope: &str) {
 /// all (#29117).
 pub(crate) fn sketches_folder_shown(app: &SolveApp, component: u64, scope: &str) -> bool {
     let doc = &app.session.doc;
+    let path = scope_path(scope);
     !app.session.folder_hidden(&format!("{scope}/sketches"))
         && doc
             .browser_groups
             .iter()
             .filter(|g| g.component == component && g.folder == "sketches")
             .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)))
-        && model_feature_indices(app, component, true).into_iter().filter_map(|i| doc.features.get(i)).all(|f| sketch_visible(app, f.id))
+        && model_feature_indices(app, component, true)
+            .into_iter()
+            .filter_map(|i| doc.features.get(i))
+            .all(|f| sketch_visible_at(app, f.id, Some(&path)))
 }
 
 /// Show every sketch in a Sketches folder, or hide them all when all of them show, as one undo
@@ -1136,14 +1192,15 @@ pub fn toggle_folder(app: &mut SolveApp, key: &str) {
     let _ = app.run("browser.visibility", json!({ "tree_folders": [key], "visible": app.session.folder_hidden(key) }));
 }
 
-/// A drag over the eyes is one undo step (#9680). When the button goes down the undo depth and the
+/// A drag over the eyes is one undo step (#9680). When the button goes down the undo history and the
 /// hidden items are noted; when it comes up, the steps the drag made are merged into the first of
 /// them. Runs every frame, whatever else is open, so a release is never missed.
 pub(crate) fn eye_drag_frame(app: &mut SolveApp, ctx: &egui::Context) {
     crate::semantic_content::ensure_session(app, ctx);
     let (pressed, down) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
     if pressed && app.tree.eye_press.is_none() {
-        app.tree.eye_press = Some((app.session.uid, app.session.doc.clone(), app.session.undo.len(), without_origin(app.session.visibility.clone())));
+        let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+        app.tree.eye_press = Some((app.session.uid, app.session.doc.clone(), start, without_origin(app.session.visibility.clone())));
     }
     if down {
         return;
@@ -1160,15 +1217,13 @@ pub(crate) fn end_eye_drag(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// An eye drag ended (`dragged`): the steps it made since the button went down become one.
 pub(crate) fn merge_eye_drag(app: &mut SolveApp, dragged: bool) {
-    let Some((_, doc, depth, visibility)) = app.tree.eye_press.take().filter(|(session, ..)| dragged && *session == app.session.uid) else {
+    let Some((_, doc, start, visibility)) = app.tree.eye_press.take().filter(|(session, ..)| dragged && *session == app.session.uid) else {
         return;
     };
-    // shortcut: once the history is full (200 steps) its length stops growing, so the drag is left as
-    // separate steps, like the point-cloud and canvas drags; the visibility test keeps a trimmed front
-    // from being merged wrongly.
+    // The drag's first step goes back to the design and visibility at the press; another's is left alone.
     let undo = &mut app.session.undo;
-    if undo.len() > depth + 1 && undo.get(depth).is_some_and(|s| Arc::ptr_eq(&s.doc, &doc) && without_origin(s.visibility.clone()) == visibility) {
-        undo.truncate(depth + 1);
+    if start.first_step(undo).is_some_and(|s| Arc::ptr_eq(&s.doc, &doc) && without_origin(s.visibility.clone()) == visibility) {
+        start.fold(undo);
     }
 }
 
@@ -1725,11 +1780,15 @@ pub(crate) fn placement_open(app: &SolveApp, key: &str) -> bool {
     !app.tree.collapsed.contains(key) && ((app.preferences.browser_components_open && rows_start_open(app)) || app.tree.expanded.contains(key))
 }
 
-/// Is the row with this fold key open? During a search every row is, unless it was closed in
-/// the search; the tree's own folds come back when it ends.
+/// Is the row with this fold key open? While text is searched every row is, unless it was closed
+/// in the search; the tree's own folds come back when the text goes. With only kinds ticked, a row
+/// closed in the tree stays closed and the others are open, to show what is listed (#26338).
 pub(crate) fn is_open(app: &SolveApp, key: &str, default: bool) -> bool {
-    if app.tree.search.on() {
+    if app.tree.search.typed() {
         return !app.tree.search.closed(key);
+    }
+    if app.tree.search.on() {
+        return !app.tree.collapsed.contains(key);
     }
     fold_open(app, key, default)
 }
@@ -1758,14 +1817,17 @@ fn set_open(app: &mut SolveApp, key: &str, default: bool, open: bool) -> bool {
     was != open
 }
 
-/// A row opened or closed by hand: the next Find in Browser leaves it as it is. During a search it
-/// folds in the search only, and the tree's own folds come back when the search ends.
+/// A row opened or closed by hand: the next Find in Browser leaves it as it is. While text is
+/// searched it folds in the search only, and the tree's own folds come back when the text goes.
+/// With only kinds ticked it folds in the tree's own folds, from what the filtered tree shows.
 pub(crate) fn toggle(app: &mut SolveApp, key: &str, default: bool) {
-    if app.tree.search.on() {
+    if app.tree.search.typed() {
         app.tree.search.toggle_closed(key);
         return;
     }
-    toggle_fold(app, key, default);
+    let open = is_open(app, key, default);
+    app.tree.found_rows.retain(|(row, _)| row != key);
+    set_open(app, key, default, !open);
 }
 
 /// A row opened or closed by hand in the tree's own folds, whatever a search shows: the History's
@@ -1786,7 +1848,7 @@ pub fn apply_fold<K: AsRef<str>>(app: &mut SolveApp, open: bool, open_by_default
         let absent = |keys: &[K]| keys.binary_search_by(|key| key.as_ref().cmp(row.as_str())).is_err();
         absent(open_by_default) && absent(closed_by_default) && absent(close)
     });
-    let searching = app.tree.search.on();
+    let searching = app.tree.search.typed();
     for key in open_by_default.iter().chain(closed_by_default) {
         let key = key.as_ref();
         set_open(app, key, false, open);
@@ -5030,7 +5092,15 @@ pub(crate) enum CanvasGripKind {
 #[derive(Clone, Debug)]
 pub(crate) struct CanvasEditDrag {
     pub(crate) kind: CanvasGripKind,
-    pub(crate) depth: usize,
+    /// The design when the grip was pressed: the drag's one undo step holds it, so the step is
+    /// found by this, not by the undo stack's length (which stays at its limit when full).
+    pub(crate) start: std::sync::Arc<Document>,
+    /// The history's length once the drag has made its undo step. The step is the drag's only
+    /// while the history has this length and its newest step holds `start`: an earlier edit that
+    /// left the design as it was (hiding a body) holds `start` too, one step further down.
+    pub(crate) step: Option<usize>,
+    /// The redo steps at the press, put back when Esc cancels the drag.
+    pub(crate) redo: Vec<solidcraft_engine::Snapshot>,
     pub(crate) pointer: [f64; 2],
     pub(crate) center: [f64; 2],
     pub(crate) width: f64,
@@ -5053,8 +5123,8 @@ pub struct CanvasPanel {
     pub tolerance: f64,
     /// Trace Region: the card shares one tolerance by default and can edit each region separately.
     pub(crate) trace_state: crate::browser_canvas::TraceState,
-    /// Undo depth when the panel opened.
-    pub(crate) depth: usize,
+    /// Where the undo history was when the panel opened, or after its last drag on the image.
+    pub(crate) start: crate::undo_merge::GestureStart,
     pub a: [f64; 2],
     pub b: [f64; 2],
     pub distance: f64,
@@ -5092,7 +5162,7 @@ impl CanvasPanel {
             points: Vec::new(),
             tolerance: 20.0,
             trace_state: Default::default(),
-            depth: app.session.undo.len(),
+            start: crate::undo_merge::GestureStart::of(&app.session.undo),
             a,
             b,
             distance: d,
@@ -5352,10 +5422,10 @@ impl Entry {
         }
     }
 
-    fn is_visible(&self, app: &SolveApp) -> bool {
+    fn is_visible(&self, app: &SolveApp, path: Option<&[u64]>) -> bool {
         match &self.sel {
             Some(Sel::Body { name }) => !app.session.visibility.hidden_bodies.contains(name),
-            Some(Sel::Feature { id }) => sketch_visible(app, *id),
+            Some(Sel::Feature { id }) => sketch_visible_at(app, *id, path),
             // Construction planes, axes and points alike: the rows are cached per evaluation, and a
             // visibility change (an eye, Show/Hide Reference Geometry) evaluates nothing.
             Some(Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }) => {
@@ -5902,7 +5972,7 @@ fn entry_row(
     };
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
-    let visible = e.is_visible(app);
+    let visible = e.is_visible(app, path);
     // The open sketch is drawn even in a hidden folder.
     let drawn_open =
         folder == "sketches" && e.key.parse().is_ok_and(|id| solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path.unwrap_or(&[])));
@@ -6343,9 +6413,7 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     // they are asked for. A sketch the user hid with its eye, a hidden part or a hidden Sketches
     // folder takes them away.
     let placed = |id: &u64| {
-        !app.session.visibility.hidden_sketches.contains(id)
-            && app.session.feature_placement_visible(*id)
-            && !app.session.feature_folder_hidden(*id, "sketches")
+        !app.session.sketch_hidden(*id, None) && app.session.feature_placement_visible(*id) && !app.session.feature_folder_hidden(*id, "sketches")
     };
     let mut ids: Vec<u64> = shown.iter().copied().filter(placed).collect();
     // A sketch both shown and under Edit Dimensions is drawn once.
