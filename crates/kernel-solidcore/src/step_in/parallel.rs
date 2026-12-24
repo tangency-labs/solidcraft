@@ -707,7 +707,13 @@ fn renumbered() -> Failure {
 fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
     let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
-    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    let (mut canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    // The kernel may answer with a tolerance past the most a record may carry, which would refuse the
+    // whole part for one loose vertex.
+    let raised = canonical.vertices.iter_mut().map(|v| &mut v.tolerance).chain(canonical.edges.iter_mut().map(|e| &mut e.tolerance));
+    for tolerance in raised {
+        *tolerance = tolerance.min(solidcraft_smlib::flat::MAX_TOLERANCE);
+    }
     let body = Body::from_smlib_record(canonical).map_err(failed)?;
     if let Some(prepared) = prepared {
         // Kept as the body's SMLib form, as its first use would make it.
@@ -851,6 +857,7 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
             && let Ok(part) = stitched_part(&pieces, faces.len(), &refused.msg)
             && part.closed
         {
+            notes.extend(carried_on(&faces, &part.face_origin));
             return Ok((part, notes));
         }
         if (left_out.is_empty() && !open_shell) || left_out.len() >= faces.len() || rounds >= MAX_LEFT_OUT_ROUNDS {
@@ -898,7 +905,15 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         log::debug!(target: "step", "item #{item}: its faces not stitched ({e})");
         refused
     })?;
+    notes.extend(carried_on(&faces, &part.face_origin));
     Ok((part, notes))
+}
+
+/// The note for the splines carried on in the faces `returned`, of those read one by one, an edge
+/// two faces share counted once.
+fn carried_on(faces: &[solidcore_step::topology::FaceRead], returned: &[u64]) -> Option<Note> {
+    let carried: Vec<(u64, f64)> = faces.iter().filter(|f| returned.contains(&f.face)).flat_map(|f| f.carried.iter().copied()).collect();
+    solidcore_step::topology::carried_note(&carried).map(Note::Repaired)
 }
 
 /// A refusal of SMLib's that names a face of the record it was given by its index there
