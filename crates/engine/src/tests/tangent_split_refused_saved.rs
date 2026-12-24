@@ -41,44 +41,48 @@ fn a_split_by_a_touching_circle_0_69_0_refused_is_built() {
     assert!(built.len() == 3 && built.iter().zip(want).all(|(got, want)| rel(got.0, want) < 1e-7), "rebuilt: {built:?} against {want:?}");
 }
 
-/// #38508: with the board kept as it was saved, none of the pieces of the split that builds now stays
-/// beside it, which had their material there twice, and none is said to be new.
+/// #38508: the split builds now, so the board is shown as rebuilt, and none of its pieces is said to
+/// be new. With the board as it was saved (Undo), none of the pieces stays beside it, which had
+/// their material there twice.
 #[test]
 fn a_board_kept_whole_has_none_of_the_pieces_beside_it() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-split-refused-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently") && !said.contains("was not in the design"), "{said}");
+    assert!(!said.contains("was not in the design"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "B");
     let kept = volumes(&mut s);
     assert!(kept.len() == 1 && kept[0].1 == "B" && rel(kept[0].0, 700.0 * 60.0 * 7.0) < 1e-9, "{kept:?}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(volumes(&mut s).len(), 3);
 }
 
 /// Box A, which 0.70.0 refused to split by the round face of T where that only touches its top. The
-/// board joined into T is split now, so T is kept as saved too. T only cuts A: keeping T takes
-/// nothing of A away, and A opens whole, with none of its pieces beside it.
+/// board joined into T is split now, so both are shown as rebuilt. Undo keeps T as saved too; T only
+/// cuts A: keeping T takes nothing of A away, and A is whole, with none of its pieces beside it.
 #[test]
 fn a_kept_cutting_tool_leaves_the_body_it_cuts() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-refused-by-a-kept-tool-0.70.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("T came out differently") && said.contains("A came out differently"), "{said}");
+    assert!(said.contains("A is shown as rebuilt"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "T");
     let of_a = |s: &mut Session| -> Vec<f64> { volumes(s).into_iter().filter(|(_, name)| name.starts_with('A')).map(|(volume, _)| volume).collect() };
     let whole = 130.0 * 60.0 * 7.0;
     let kept = of_a(&mut s);
     assert!(kept.len() == 1 && rel(kept[0], whole) < 1e-9, "{kept:?}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let pieces = of_a(&mut s);
     assert!(pieces.len() == 3 && rel(pieces.iter().sum(), whole) < 1e-7, "{pieces:?}");
 }
 
 /// Boards 0.70.0 saved with the same refused split and later steps: a second split and a mirror of
 /// its pieces, which had nothing to work on then, the whole board joined into a block, the whole board
-/// mirrored, and a pattern of a piece before a pattern of the board. Each opens with the bodies it was
-/// saved with, and with nothing the later step makes now beside them. Undo shows the rebuild.
+/// mirrored, and a pattern of a piece before a pattern of the board. Each opens rebuilt, the split
+/// building now; Undo gives the bodies it was saved with, and nothing the later step makes now beside
+/// them.
 #[test]
 fn a_design_with_a_refused_split_and_later_steps_opens_as_it_was_saved() {
     for (fixture, saved) in [
@@ -93,14 +97,16 @@ fn a_design_with_a_refused_split_and_later_steps_opens_as_it_was_saved() {
         run(&mut s, "doc.open", json!({"path": path}));
         let mut was = volumes(&mut s);
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently"), "{fixture}: {said}");
+        assert!(said.contains(" failed when this design was saved") && said.contains("Undo shows"), "{fixture}: {said}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{fixture}: {:?}", s.model.results);
+        run(&mut s, "edit.undo", json!({}));
         let mut kept = volumes(&mut s);
         was.sort_by(|a, b| a.1.cmp(&b.1));
         kept.sort_by(|a, b| a.1.cmp(&b.1));
         assert_eq!(was.len(), saved, "{fixture}: {was:?}");
         let same = was.len() == kept.len() && was.iter().zip(&kept).all(|(a, b)| a.1 == b.1 && rel(b.0, a.0) < 1e-9);
-        assert!(same, "{fixture}: saved with {was:?}, opens with {kept:?}");
-        run(&mut s, "edit.undo", json!({}));
+        assert!(same, "{fixture}: saved with {was:?}, Undo gives {kept:?}");
+        run(&mut s, "edit.redo", json!({}));
         assert!(volumes(&mut s).len() > saved, "{fixture}");
     }
 }
