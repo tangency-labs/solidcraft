@@ -1659,14 +1659,26 @@ pub(crate) fn local_operation_for_thread(
     // (not upstream, tangency-labs/solidcraft#38089) a torus's wall that an earlier move carried on
     // round its tube is held as a net, whose reach on a part turn is not always certified: refused
     // every other way, it is read as the torus it is.
-    if reach_uncertified(&refused) {
+    // (#37284) a revolved arc carried on round its arc can meet the moved face in a body the final
+    // gate refuses where the same wall run on straight does not: so it is tried last.
+    let otherwise = if reach_uncertified(&refused) {
+        Some(Attempt::NetsReadAsTori)
+    } else if matches!(
+        refused.failure().map(|f| &f.reason),
+        Some(crate::error::Reason::Offset(OffsetFailure::Unsound { .. }))
+    ) {
+        Some(Attempt::ArcsRunStraight)
+    } else {
+        None
+    };
+    if let Some(attempt) = otherwise {
         match attempted(
             k,
             b,
             faces,
             last,
             notifications,
-            Attempt::NetsReadAsTori,
+            attempt,
             rounded_seam_joined,
         ) {
             Ok(Some(())) => return Ok(()),
@@ -1698,6 +1710,10 @@ enum Attempt<'a> {
     /// ([`lengthens_a_net`]), and its result kept only where the moved edges are where they must be
     /// on their tori ([`moved_edge_points`]).
     NetsReadAsTori,
+    /// As given, the walls that are revolved arcs but not proved tori run on straight, not round
+    /// their arcs ([`OffsetExecutive::run_arcs_straight`]); its result kept only as
+    /// [`Attempt::NetsReadAsTori`]'s is, and not tried where no such wall is beside a moved face.
+    ArcsRunStraight,
 }
 
 /// One `attempt` of [`local_operation`]. (not upstream) A refusal or a failure leaves `b` as it
@@ -1784,7 +1800,7 @@ fn away_from_axis(
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
-/// the executive if no seam was turned, [`Attempt::NetsReadAsTori`] where it is not tried or its
+/// the executive if no seam was turned, the last two attempts where they are not tried or their
 /// result not kept.
 fn local_operation_on(
     k: &mut Kernel,
@@ -2038,25 +2054,31 @@ fn local_operation_on(
     }
     // (another wall may still run on straight, which the refusals before kept out)
     let mut meets = Vec::new();
-    if attempt == Attempt::NetsReadAsTori {
+    if matches!(attempt, Attempt::NetsReadAsTori | Attempt::ArcsRunStraight) {
         let moves: Vec<(FaceId, &Surface)> = all_faces
             .iter()
             .copied()
             .zip(&new_list)
             .filter(|(face, _)| moved.contains(face))
             .collect();
-        if lengthens_a_net(k, b, &moves)? {
+        if attempt == Attempt::NetsReadAsTori && lengthens_a_net(k, b, &moves)? {
             return Ok(None);
         }
         let Some(points) = moved_edge_points(k, b, &moves)? else {
             return Ok(None);
         };
+        if attempt == Attempt::ArcsRunStraight && points.is_empty() {
+            return Ok(None);
+        }
         meets = points;
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
     if attempt == Attempt::NetsReadAsTori {
         executive.read_tori();
+    }
+    if attempt == Attempt::ArcsRunStraight {
+        executive.run_arcs_straight();
     }
     executive.set_eliminated_bands(&bands);
     if matches!(attempt, Attempt::BluntEndsExact(_)) {

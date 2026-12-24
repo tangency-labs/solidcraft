@@ -666,6 +666,13 @@ impl OffsetExecutive {
         self.reads_tori = true;
     }
 
+    /// Not upstream (#37284): the revolved arcs that stay and are not proved tori run on straight
+    /// in a local operation, not round their arcs ([`super::reach::Rounds::run_arcs_straight`]).
+    /// After [`Self::find_carries_round`].
+    pub fn run_arcs_straight(&mut self) {
+        self.carries_round.run_arcs_straight();
+    }
+
     /// Not upstream (solidcraft#19904): in a local operation, the faces the move closes
     /// between their two neighbours (a ring between a countersink's cone and its well,
     /// `closing_band` in `topology/brep/local_operation.rs`), each with its two neighbours and

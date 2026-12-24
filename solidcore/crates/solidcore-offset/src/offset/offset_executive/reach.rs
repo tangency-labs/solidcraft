@@ -316,8 +316,8 @@ pub(super) fn carried_on_by_margin(
     }
     let Some(torus) = as_torus(k, base)? else {
         return match arc_of(k, base, 0.0)? {
-            Some(arc) => arc_carried_on(k, base, &arc, margin),
-            None => extended_by_margin(k, base, margin),
+            Some(arc) if !round.arcs_straight => arc_carried_on(k, base, &arc, margin),
+            _ => extended_by_margin(k, base, margin),
         };
     };
     let share = match torus_of(&torus) {
@@ -585,6 +585,9 @@ pub struct Rounds {
     all: bool,
     /// Else those that are one of these.
     only: Vec<Implicit>,
+    /// Whether the arcs that are not proved tori run on straight all the same
+    /// ([`Self::run_arcs_straight`]).
+    arcs_straight: bool,
 }
 
 impl Rounds {
@@ -592,7 +595,14 @@ impl Rounds {
     const ALL: Self = Self {
         all: true,
         only: Vec::new(),
+        arcs_straight: false,
     };
+
+    /// Runs the revolved arcs that are not proved tori on straight, as [`extended_by_margin`]
+    /// does; the tori still carry on round their tubes.
+    pub(super) fn run_arcs_straight(&mut self) {
+        self.arcs_straight = true;
+    }
 
     /// Whether the wall `base` carries on round its arc.
     ///
@@ -656,7 +666,11 @@ pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<Ro
     };
     let (mut only, smooth) = (arcs(at_an_angle)?, arcs(smooth)?);
     only.retain(|a| !smooth.iter().any(|s| same_arc(s, a)));
-    Ok(Rounds { all: false, only })
+    Ok(Rounds {
+        all: false,
+        only,
+        arcs_straight: false,
+    })
 }
 
 /// Whether the surfaces of the faces `faces` of edge `e` are more than [`SMOOTH_DEG`] apart at
