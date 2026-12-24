@@ -761,6 +761,41 @@ fn explicit_host_centring_preserves_zoom_and_only_falls_back_to_the_selected_foc
     }
 }
 
+/// A short arc about the focus, 100 away: both are in view where the zoom has room for them, and
+/// closer up, where it hasn't, the arc is.
+#[test]
+fn explicit_host_centring_keeps_the_focus_of_an_arc_in_view_where_both_fit() {
+    use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+    let viewport = Rect::from_min_max(pos2(0.0, crate::toolbar::APP_BAR_HEIGHT), pos2(1000.0, 700.0));
+    let obstacles = [Rect::from_min_size(pos2(0.0, viewport.top()), vec2(260.0, 220.0)), Rect::from_min_size(pos2(450.0, 300.0), vec2(180.0, 160.0))];
+    let usable = resolve_usable_region(logical_rect(viewport), &obstacles.map(logical_rect)).unwrap();
+    let layout = Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, bar_rect(viewport), true);
+    let safe = layout.usable.as_ref().unwrap();
+    let focus = Vec3::new(0.0, 0.0, 10.0);
+    let arc = Aabb3 { min: Vec3::new(99.0, -5.0, 10.0), max: Vec3::new(100.0, 5.0, 10.0) };
+    for fov in [0.0, 0.6] {
+        // The view is over 300 high at the first distance, and less than 75 wide at the second.
+        for (distance, both) in [(500.0, true), (60.0, false)] {
+            let mut camera = Camera::default();
+            camera.set_view(StandardView::Top);
+            (camera.target, camera.distance, camera.fov) = (focus, distance, fov);
+            let centred = centre_host_camera(camera, Some(&arc), &layout, &usable, fov).unwrap();
+            assert_eq!(centred.distance.to_bits(), camera.distance.to_bits());
+            let project = |point| {
+                let (x, y, _) = centred.to_screen(point, f64::from(viewport.width()), f64::from(viewport.height()), 2000.0).unwrap();
+                pos2(viewport.left() + x as f32, viewport.top() + y as f32)
+            };
+            let mut footprint = Rect::NOTHING;
+            for point in [arc.min, arc.max] {
+                footprint.extend_with(project(point));
+            }
+            assert!(safe.contains_rect(logical_rect(footprint)), "{fov} {distance}: {footprint:?}");
+            let shown = safe.free.iter().any(|piece| egui_rect(*piece).contains(project(focus)));
+            assert_eq!(shown, both, "{fov} {distance}");
+        }
+    }
+}
+
 #[test]
 fn host_normal_to_keeps_distance_and_selection_while_generic_view_follow_remains_exact() {
     for scale in [1.0, 2.0] {

@@ -282,9 +282,9 @@ orbit gestures do nothing on flat 2D pages. Other presets keep their existing sc
 Shift+middle orbits freely in **Fusion (Middle pan, Shift orbit)** and **Inventor (Middle pan, Ctrl zoom)**.
 
 Select a straight model edge and press **Ctrl+8** (**Look At**) to look along it at the
-picked point. A circle or arc faces you with its centre in view. Other planar edges
-face you at the pick. A finished sketch curve uses its sketch plane, even for an open
-line. In its right-click menu, **Normal to Selection** keeps your zoom and **Look At**
+picked point. A circle or arc faces you with its centre in view, or with the arc alone
+where the centre is too far away for your zoom. Other planar edges face you at the pick.
+A finished sketch curve uses its sketch plane, even for an open line. In its right-click menu, **Normal to Selection** keeps your zoom and **Look At**
 frames the whole sketch. A spatial curve without a known plane has no single viewing direction.
 Repeat to flip sides while keeping scale and projection.
 
