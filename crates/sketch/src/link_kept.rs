@@ -8,11 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::discriminant;
 
 use cad_values::Vec2;
-use solidcraft_geom::prelude::*;
 
 use super::rebuild::only;
 use super::{Link, LinkKind, near_point, same_curve};
-use crate::model::{Constraint, Curve, Result, SPoint, Sketch, SketchError};
+use crate::model::{Constraint, Curve, CurveKind, Result, SPoint, Sketch, SketchError};
 
 /// How the id of a link that keeps geometry ends, after the id of the projection it comes from.
 const KEPT: &str = ".kept";
@@ -217,21 +216,26 @@ impl Sketch {
 
     /// The point of its projection kept point `p` of `link` is now, by what the `kept` curves through
     /// it are now (`found`): the centre of any of them about it, and for a corner the point where all
-    /// of them still end. Of two such points it is the one nearer to where it was.
+    /// of them still end. Of two such points, as for an edge projected alone, it is the one
+    /// [`Sketch::same_end`] tells. When that can't be told the point isn't found: a dimension stays
+    /// lost rather than go to the other end.
     fn kept_point_now(&self, p: usize, link: &Link, kept: &[usize], found: &BTreeMap<usize, usize>) -> Option<usize> {
         let at = self.point(p)?;
         if !kept.iter().any(|c| self.curves.get(*c).is_some_and(|c| c.kind.uses(p))) {
             return self.kept_lone_point_now(link, at);
         }
         let ends = |c: &Curve| c.kind.ends().map(|(a, b)| vec![a, b]).unwrap_or_default();
-        let mut places: Option<Vec<usize>> = None;
+        let (mut places, mut told): (Option<Vec<usize>>, BTreeSet<usize>) = (None, BTreeSet::new());
         for c in kept {
             let Some(was) = self.curves.get(*c).filter(|c| c.kind.uses(p)) else { continue };
             let role = ["center", "major", "apex"].into_iter().find(|role| Self::curve_point(was, role) == Some(p));
             let here: Vec<usize> = match (role, found.get(c).and_then(|k| self.curves.get(*k))) {
                 (Some(role), Some(now)) => Self::curve_point(now, role).into_iter().collect(),
                 (Some("center"), None) => continue,
-                (None, Some(now)) if ends(was).contains(&p) => ends(now),
+                (None, Some(now)) if ends(was).contains(&p) => {
+                    told.extend(self.same_end(was, now, p));
+                    ends(now)
+                }
                 _ => return None,
             };
             places = Some(match places {
@@ -239,8 +243,23 @@ impl Sketch {
                 None => here,
             });
         }
-        let far = |q: &usize| self.point(*q).map_or(f64::INFINITY, |q| q.dist(at));
-        places?.into_iter().min_by(|a, b| far(a).total_cmp(&far(b)))
+        let places: BTreeSet<usize> = places?.into_iter().collect();
+        only(places.iter().copied()).or_else(|| only(told.into_iter()).filter(|q| places.contains(q)))
+    }
+
+    /// The end of `now` that end `p` of `was`, the same edge as it was, is. The order of its ends says
+    /// so where their places agree: both moved alike, or one is where it was. An edge that went and
+    /// came back can be read from its other end, though, and one turned half way round then looks
+    /// like one that only moved: that isn't told, but for a line that lies just where it did.
+    fn same_end(&self, was: &Curve, now: &Curve, p: usize) -> Option<usize> {
+        let ((from, to), (start, end)) = (was.kind.ends()?, now.kind.ends()?);
+        let (a, b, a_now, b_now) = (self.point(from)?, self.point(to)?, self.point(start)?, self.point(end)?);
+        if near_point(b_now - a, a_now - b) {
+            let in_place = matches!(now.kind, CurveKind::Line { .. }) && near_point(a, b_now) && near_point(b, a_now);
+            return in_place.then_some(if p == from { end } else { start });
+        }
+        let in_order = near_point(a_now - a, b_now - b) || near_point(a, a_now) || near_point(b, b_now);
+        in_order.then_some(if p == from { start } else { end })
     }
 
     /// The point of its projection a point of `link` on no curve, kept at `at`, is now: all there is of
