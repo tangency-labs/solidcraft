@@ -4414,8 +4414,10 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     let inner_depth: HashMap<u32, f64> = board.inner_layers.iter().copied().collect();
     // Where an inner layer's foil sits: centred at its depth, kept inside the board.
     let inner_heights = |n: u32| -> (f64, f64) {
-        if let Some((_, bottom)) = board.inner_bottoms.iter().find(|(id, _)| *id == n) {
-            return *bottom;
+        if let Some((_, (z0, z1))) = board.inner_bottoms.iter().find(|(id, _)| *id == n) {
+            // A typed thickness can end the board below this foil: it moves down to stay inside.
+            let above = (z1 - thickness).max(0.0);
+            return (z0 - above, z1 - above);
         }
         let half = foil_thickness(board, CopperLayer::Inner(n)) / 2.0;
         let centre = thickness * (1.0 - inner_depth.get(&n).copied().unwrap_or(0.5));
