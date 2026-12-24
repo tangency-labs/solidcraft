@@ -5792,7 +5792,11 @@ mod tests {
             let slot = h.app.docs.slot_mut(0).unwrap();
             assert!(
                 matches!(slot.jobs.chat_jobs.job.as_ref().map(|j| &j.work), Some(Work::RestoreCheckpoint { .. })),
-                "background tab runs Work::RestoreCheckpoint"
+                "background tab runs Work::RestoreCheckpoint: answered {:?}, {} held, features checked {}, checks waited for {}",
+                reply.try_recv().ok(),
+                slot.jobs.chat_jobs.held.len(),
+                !slot.session.model.checking_features(),
+                slot.jobs.chat_jobs.checks_waiting
             );
             assert!(Arc::ptr_eq(&slot.session.doc, &bg_doc_before), "nothing applied while worker computes");
             bg_worker_done(slot);
