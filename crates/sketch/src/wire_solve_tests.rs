@@ -579,6 +579,44 @@ fn a_radius_dimension_resizes_an_arc_through_fixed_ends() {
 }
 
 #[test]
+fn points_lines_arcs_and_splines_are_held_symmetric_across_a_plane() {
+    let mirrored = |p: Vec3| v(-p.x, p.y, p.z);
+    let plane = PlaneOf::Origin(OriginPlane::Yz);
+    let hold = |sk: &mut Sketch, a: &str, b: &str| {
+        for k in sk.symmetric_kinds(a, b, &plane).unwrap() {
+            sk.add_wire_constraint(k).unwrap();
+        }
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{rep:?}");
+        rep.dof
+    };
+    let fit = |sk: &Sketch, id: &str| sk.wires[sk.wire_index(id).unwrap()].fit.clone();
+    // A line drawn the other way round pairs with the end it is nearest to.
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(10.0, 0.0, 0.0), v(40.0, 5.0, 20.0));
+    let b = line(&mut sk, v(-38.0, 6.0, 19.0), v(-11.0, 1.0, 1.0));
+    fix_all(&mut sk, &format!("{a}.start"));
+    fix_all(&mut sk, &format!("{a}.end"));
+    assert_eq!(hold(&mut sk, &a, &b), 0);
+    assert!(close(at(&sk, &format!("{b}.end")), v(-10.0, 0.0, 0.0)) && close(at(&sk, &format!("{b}.start")), v(-40.0, 5.0, 20.0)));
+    // An arc and a spline, neither fixed: either may move, and they end as mirror images.
+    let mut sk = Sketch::new();
+    let a = sk.add_drawn_arc_in(&[v(10.0, 0.0, 0.0), v(20.0, 10.0, 3.0), v(30.0, 0.0, 6.0)], WireSpace::Component).unwrap();
+    let b = sk.add_drawn_arc_in(&[v(-11.0, 0.0, 0.0), v(-20.0, 9.0, 3.0), v(-31.0, 1.0, 6.0)], WireSpace::Component).unwrap();
+    hold(&mut sk, &a, &b);
+    assert!(fit(&sk, &a).iter().zip(fit(&sk, &b)).all(|(p, q)| mirrored(*p).dist(q) < 1e-6));
+    let points = [v(5.0, 0.0, 0.0), v(9.0, 4.0, 2.0), v(15.0, 5.0, 9.0), v(20.0, 0.0, 9.0)];
+    let c = sk.add_drawn_wire_in(&points, WireSpace::Component).unwrap();
+    let d = sk.add_drawn_wire_in(&points.map(|p| mirrored(p) + v(1.0, 1.0, -1.0)), WireSpace::Component).unwrap();
+    hold(&mut sk, &c, &d);
+    assert!(fit(&sk, &c).iter().zip(fit(&sk, &d)).all(|(p, q)| mirrored(*p).dist(q) < 1e-6));
+    // Curves of different kinds do not pair, and a point is no pair with itself.
+    assert!(sk.symmetric_kinds(&a, &c, &plane).is_none());
+    let p = sk.wire_point(&format!("{a}.start")).unwrap();
+    assert!(sk.add_wire_constraint(WireConstraintKind::Symmetric { a: p.clone(), b: p, plane }).is_err());
+}
+
+#[test]
 fn a_driven_dimension_measures_without_constraining_and_a_second_one_is_refused() {
     let mut sk = Sketch::new();
     let l = line(&mut sk, v(0.0, 0.0, 0.0), v(3.0, 4.0, 12.0));
@@ -1430,6 +1468,23 @@ fn a_filleted_3d_corner_tied_to_moved_anchors_solves_with_zero_dof() {
 }
 
 #[test]
+fn a_filleted_corner_whose_ends_were_symmetric_stays_on_the_plane() {
+    let mut sk = Sketch::new();
+    let l0 = line(&mut sk, v(0.0, 0.0, -20.0), v(0.0, 0.0, -10.0));
+    let l1 = line(&mut sk, v(0.0, 0.0, -10.0), v(20.0, 0.0, -10.0));
+    sk.join_drawn_ends(&[l0.clone(), l1.clone()]).unwrap();
+    let plane = PlaneOf::Origin(OriginPlane::Yz);
+    let ends = [format!("{l0}.end"), format!("{l1}.start")].map(|r| sk.wire_point(&r).unwrap());
+    let [a, b] = ends;
+    let held = sk.add_wire_constraint(WireConstraintKind::Symmetric { a, b, plane: plane.clone() }).unwrap();
+    let done = sk.fillet_drawn_lines(&l0, &l1, 3.0).unwrap();
+    let corner = WirePoint { wire: done.corner.unwrap(), index: 0 };
+    assert_eq!(sk.point_operand_at(&corner), Some(v(0.0, 0.0, -10.0)));
+    let kept = sk.wire_constraints.iter().find(|c| c.id == held).unwrap();
+    assert_eq!(kept.kind, WireConstraintKind::OnPlane { p: corner, plane });
+}
+
+#[test]
 fn a_multi_corner_filleted_chain_tied_to_moved_anchors_solves_with_zero_dof() {
     let mut sk = Sketch::new();
     let pts = [v(0.0, 0.0, -30.0), v(0.0, 0.0, -15.0), v(20.0, 0.0, -15.0), v(20.0, 15.0, -15.0), v(40.0, 15.0, -15.0)];
@@ -1800,4 +1855,69 @@ fn move_towards_turns_a_line_about_its_fixed_start_and_keeps_its_length() {
     assert!(start.len() < 1e-6, "{start:?}");
     assert!((end.dist(start) - 10.0).abs() < 1e-6, "{end:?}");
     assert!(end.dist(v(0.0, 10.0, 0.0)) < 1e-4, "{end:?}");
+}
+
+#[test]
+fn mirrored_curves_are_images_across_the_plane_and_stay_so() {
+    let mut sk = Sketch::new();
+    let plane = PlaneOf::Origin(OriginPlane::from_name("yz").unwrap());
+    // A path off the plane x = 0: a line from it, an arc, and a spline over control points.
+    let l = line(&mut sk, v(0.0, 0.0, 5.0), v(10.0, 0.0, 5.0));
+    let arc = sk.add_drawn_arc_in(&[v(10.0, 0.0, 5.0), v(15.0, 5.0, 5.0), v(10.0, 10.0, 5.0)], WireSpace::Component).unwrap();
+    let points = [v(10.0, 10.0, 5.0), v(12.0, 14.0, 9.0), v(20.0, 15.0, 2.0), v(25.0, 9.0, 1.0)];
+    let spline = sk.add_drawn_control_in(&points, 3, WireSpace::Component).unwrap();
+    let q = sk.add_drawn_wire_in(&[v(3.0, 4.0, 6.0)], WireSpace::Component).unwrap();
+    let ids = [&l, &arc, &spline, &q].map(Clone::clone);
+    sk.join_drawn_ends(&ids).unwrap();
+    // A curve named twice is copied once.
+    let (made, added) = sk.mirror_wires(&[&ids[..], &ids[..1]].concat(), &plane).unwrap();
+    assert_eq!((made.len(), added.len()), (4, 2 + 1 + 3 + 4 + 1));
+    sk.join_drawn_ends(&made).unwrap();
+    let images = |sk: &Sketch| {
+        ids.iter().zip(&made).all(|(a, b)| {
+            let [a, b] = [a, b].map(|id| &sk.wires[sk.wire_index(id).unwrap()]);
+            let same = a.arc.is_some() == b.arc.is_some() && a.control == b.control && a.fit.len() == b.fit.len();
+            same && a.fit.iter().zip(&b.fit).all(|(p, q)| close(v(-p.x, p.y, p.z), *q))
+        })
+    };
+    assert!(images(&sk));
+    // What the original does, the copy does; the point on the plane stays on it.
+    fix_all(&mut sk, &format!("{l}.start"));
+    let [a, b] = ["start", "end"].map(|end| sk.wire_point(&format!("{l}.{end}")).unwrap());
+    sk.add_wire_dimension(WireConstraintKind::Distance { a, b, value: 18.0 }, None, false).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok && images(&sk), "{rep:?}");
+    assert!((at(&sk, &format!("{}.end", made[0])).dist(at(&sk, &format!("{l}.start"))) - 18.0).abs() < 1e-7);
+
+    let flat = line(&mut sk, v(0.0, 1.0, 2.0), v(0.0, 8.0, 3.0));
+    let e = sk.mirror_wires(&[flat], &plane).unwrap_err().to_string();
+    assert!(e.contains("own mirror image"), "{e}");
+}
+
+#[test]
+fn a_mirrored_blend_follows_the_mirrored_curves() {
+    let mut sk = Sketch::new();
+    let plane = PlaneOf::Origin(OriginPlane::from_name("yz").unwrap());
+    let a = line(&mut sk, v(5.0, 0.0, 0.0), v(15.0, 0.0, 0.0));
+    let b = line(&mut sk, v(25.0, 10.0, 4.0), v(25.0, 20.0, 4.0));
+    let blend = sk.blend_wire_ends_to((&a, crate::WireEnd::End), (&b, crate::WireEnd::Start), 2).unwrap();
+    sk.join_drawn_ends(&[a.clone(), b.clone(), blend.clone()]).unwrap();
+    let before = sk.clone();
+    let e = sk.mirror_wires(&[blend.clone(), a.clone()], &plane).unwrap_err().to_string();
+    assert!(e.contains("mirror them with it"), "{e}");
+    let mut sk = before;
+    let (made, _) = sk.mirror_wires(&[blend.clone(), a.clone(), b.clone()], &plane).unwrap();
+    sk.join_drawn_ends(&made).unwrap();
+    sk.move_drawn_point(&b, 0, v(28.0, 12.0, 7.0)).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    let wire = |id: &str| &sk.wires[sk.wire_index(id).unwrap()];
+    assert!(wire(&blend).blend.is_some() && wire(&made[0]).blend.is_some(), "both still follow");
+    for (p, q) in wire(&blend).fit.iter().zip(&wire(&made[0]).fit) {
+        assert!(close(v(-p.x, p.y, p.z), *q), "{p:?} {q:?}");
+    }
+    // One whose curve is gone follows nothing, and is mirrored as the spline it is.
+    sk.wires.iter_mut().find(|w| w.id == blend).unwrap().blend.as_mut().unwrap().a = "gone".into();
+    let (alone, ties) = sk.mirror_wires(std::slice::from_ref(&blend), &plane).unwrap();
+    assert_eq!((alone.len(), ties.len()), (1, 6));
+    assert!(sk.wires.iter().find(|w| w.id == alone[0]).unwrap().blend.is_none());
 }

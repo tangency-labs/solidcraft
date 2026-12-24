@@ -56,6 +56,7 @@ mod union_find;
 mod wire;
 mod wire_blend;
 mod wire_fillet;
+mod wire_mirror;
 mod wire_modify;
 mod wire_solve;
 

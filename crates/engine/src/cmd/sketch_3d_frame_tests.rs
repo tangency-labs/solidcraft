@@ -1138,6 +1138,62 @@ fn a_3d_line_placed_by_expressions_follows_the_parameters() {
 }
 
 #[test]
+fn symmetry_holds_3d_lines_across_an_origin_plane_and_a_model_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let draw = |s: &mut Session, points: Value| run(s, "sketch.line3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    let a = draw(&mut s, json!([[10, 0, 5], [30, 0, 25]]));
+    let b = draw(&mut s, json!([[-12, 1, 5], [-29, 0, 24]]));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": a}));
+    let made = run(&mut s, "sketch.constraint.symmetry", json!({"a": a, "b": b, "line": "yz"}));
+    assert_eq!(made["constraints"].as_array().unwrap().len(), 2, "{made}");
+    near(fit(&s, &b, 0), Vec3::new(-10.0, 0.0, 5.0));
+    near(fit(&s, &b, 1), Vec3::new(-30.0, 0.0, 25.0));
+    // Across the box's side at x = 100.
+    let q = run(&mut s, "sketch.point3d", json!({"point": [165, 3, 24]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": format!("{a}.end"), "b": q, "line": {"face": [100, 10, 10]}}));
+    near(fit(&s, &q, 0), Vec3::new(170.0, 0.0, 25.0));
+    let e = s.execute("sketch.constraint.symmetry", &json!({"a": a, "b": b, "line": "x"})).unwrap_err().to_string();
+    assert!(e.contains("across a plane"), "{e}");
+    // What only the planar command does is refused, not read as something else.
+    for (key, value) in [("point", json!("origin")), ("point", Value::Null), ("mode", json!("lines"))] {
+        let mut p = json!({"a": a, "b": b, "line": "yz"});
+        p[key] = value;
+        let e = s.execute("sketch.constraint.symmetry", &p).unwrap_err().to_string();
+        assert!(e.contains("leave out"), "{key}: {e}");
+    }
+}
+
+#[test]
+fn mirror_copies_3d_curves_across_an_origin_plane_and_a_model_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let path = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 5], [30, 0, 25], [40, 10, 25]]}))["curves"].clone();
+    let q = run(&mut s, "sketch.point3d", json!({"point": [60, 3, 24]}))["point"].clone();
+    let made = run(&mut s, "sketch.mirror", json!({"entities": path, "line": "yz"}));
+    let copy = |made: &Value, i: usize| made["curves"][i].as_str().unwrap().to_string();
+    near(fit(&s, &copy(&made, 0), 0), Vec3::new(0.0, 0.0, 5.0));
+    near(fit(&s, &copy(&made, 0), 1), Vec3::new(-30.0, 0.0, 25.0));
+    near(fit(&s, &copy(&made, 1), 1), Vec3::new(-40.0, 10.0, 25.0));
+    // The copy follows its original.
+    run(&mut s, "sketch.move3d", json!({"wire": path[1], "index": 1, "to": [45, 12, 20]}));
+    near(fit(&s, &copy(&made, 1), 1), Vec3::new(-45.0, 12.0, 20.0));
+    // Across the box's side at x = 100.
+    let made = run(&mut s, "sketch.mirror", json!({"entities": [q], "line": {"face": [100, 10, 10]}}));
+    near(fit(&s, &copy(&made, 0), 0), Vec3::new(140.0, 3.0, 24.0));
+    let before = s.doc.sketch(s.active_sketch.unwrap()).unwrap().wires.len();
+    for (entities, line, why) in [(path.clone(), json!("x"), "across a plane"), (json!([path[0], "nothing"]), json!("yz"), "separate steps")] {
+        let e = s.execute("sketch.mirror", &json!({"entities": entities, "line": line})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+    assert_eq!(s.doc.sketch(s.active_sketch.unwrap()).unwrap().wires.len(), before);
+}
+
+#[test]
 fn dimensions_3d_drive_measure_and_follow_their_parameters() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));

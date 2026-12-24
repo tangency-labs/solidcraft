@@ -971,8 +971,9 @@ sketch.constraint.symmetry .a<SketchOperand>.edge Point3
 sketch.constraint.symmetry .a<SketchOperand>.vertex Point3
 sketch.constraint.symmetry .b<SketchOperand>.edge Point3
 sketch.constraint.symmetry .b<SketchOperand>.vertex Point3
-sketch.constraint.symmetry .line<SketchOperand>.edge Point3
-sketch.constraint.symmetry .line<SketchOperand>.vertex Point3
+sketch.constraint.symmetry .line<ParallelOperand>.edge Point3
+sketch.constraint.symmetry .line<ParallelOperand>.face Point3
+sketch.constraint.symmetry .line<ParallelOperand>.vertex Point3
 sketch.constraint.symmetry .point<SketchOperand>.edge Point3
 sketch.constraint.symmetry .point<SketchOperand>.vertex Point3
 sketch.constraint.tangent .a<ParallelOperand>.edge Point3
@@ -1097,6 +1098,7 @@ sketch.line3d .points<DrawnPoints>[]<PointExpr3>.x LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>.y LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>.z LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>[] LengthExpr
+sketch.mirror .line<MirrorLine>.face Point3
 sketch.move .center<SketchPointOrId> Point2
 sketch.move .spatial<SpatialMoveParams>.center Point3
 sketch.move .spatial<SpatialMoveParams>.translate Move3
