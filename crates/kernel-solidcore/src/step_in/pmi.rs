@@ -301,9 +301,9 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
         related.get(&feature)?.iter().find_map(|d| ex.get(*d).filter(|e| e.name() == "DATUM").map(|e| str_at(e, 4)))
     };
     for (id, f) in &ex.entities {
-        // Alone or as one record of several (a datum feature that is also a group). A dimension
-        // that establishes a datum is read with the dimensions.
-        if !f.has("DATUM_FEATURE") || is_dimension(f) {
+        // Alone or as one record of several (a datum feature that is also a group or a size). A
+        // `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` alone is read with the dimensions.
+        if !f.has("DATUM_FEATURE") {
             continue;
         }
         let name = || f.record("SHAPE_ASPECT").unwrap_or(f.params()).first().and_then(Param::as_str).unwrap_or("").to_owned();
@@ -388,9 +388,9 @@ fn is_tolerance(e: &Entity) -> bool {
 /// no datum, tolerance or dimension, which have lines of their own.
 fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     let mut notes: BTreeSet<u64> = BTreeSet::new();
-    // What each callout or drawn annotation presents, and the annotations that are a callout's.
+    // What each callout or drawn annotation presents, and the annotations each callout is made of.
     let mut presents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    let mut parts: BTreeSet<u64> = BTreeSet::new();
+    let mut contents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut drawings = Vec::new();
     for (id, e) in &ex.entities {
         for r in &e.records {
@@ -405,7 +405,8 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                     }
                 }
                 "DRAUGHTING_CALLOUT" => {
-                    parts.extend(r.params.iter().filter_map(Param::as_list).flatten().filter_map(Param::as_ref_id));
+                    let parts = r.params.iter().filter_map(Param::as_list).flatten().filter_map(Param::as_ref_id);
+                    contents.entry(*id).or_default().extend(parts);
                     drawings.push(*id);
                 }
                 "ANNOTATION_OCCURRENCE"
@@ -422,9 +423,12 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     }
     // A complex annotation has a record of each of its kinds.
     drawings.dedup();
+    let parts: BTreeSet<u64> = contents.values().flatten().copied().collect();
     let mut drawn = 0;
     for drawing in drawings.iter().filter(|d| !parts.contains(d)) {
-        let presented: Vec<(u64, &Entity)> = presents.get(drawing).into_iter().flatten().filter_map(|w| Some((*w, ex.get(*w)?))).collect();
+        // The file can link the callout or one of the annotations in it.
+        let linked = std::iter::once(drawing).chain(contents.get(drawing).into_iter().flatten()).filter_map(|d| presents.get(d));
+        let presented: Vec<(u64, &Entity)> = linked.flatten().filter_map(|w| Some((*w, ex.get(*w)?))).collect();
         if presented.iter().any(|(_, e)| is_tolerance(e) || is_dimension(e) || is_datum_target(e) || e.has("DATUM_FEATURE") || e.has("DATUM")) {
             continue;
         }
@@ -466,7 +470,10 @@ fn about_tolerances(ex: &Exchange) -> BTreeMap<u64, About<'_>> {
                 about.entry(tolerance).or_default().lost.insert(why);
             }
         } else if let Some(why) = e.records.iter().find_map(|r| zone_definition(&r.name)) {
-            if let Some(zone) = e.record("TOLERANCE_ZONE_DEFINITION").unwrap_or(e.params()).first().and_then(Param::as_ref_id) {
+            let p = e.record("TOLERANCE_ZONE_DEFINITION").unwrap_or(e.params());
+            // A definition of no special kind and with no boundaries adds nothing to its zone.
+            let plain = e.name() == "TOLERANCE_ZONE_DEFINITION" && p.get(1).and_then(Param::as_list).is_some_and(<[Param]>::is_empty);
+            if let Some(zone) = p.first().and_then(Param::as_ref_id).filter(|_| !plain) {
                 defined.entry(zone).or_default().insert(why);
             }
         } else {
