@@ -22,10 +22,12 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::geom::tol::approx_tol3d;
+use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::BrepFaceServices;
 use solidcore::query::face::p1::calculate_bounding_box;
+use solidcore::query::plane_touch;
 use solidcore::surface::from_parameters::from_parameters;
 use solidcore::surface::plane::Plane;
 use solidcore::surface::surface::p2::TsectCurveType;
@@ -49,7 +51,7 @@ use solidcore_record::brep::Surface as RecordSurface;
 
 use crate::body::Body;
 use crate::error::status;
-use crate::session::run_on;
+use crate::session::{run_on, with_body};
 use crate::{Error, Result};
 
 /// The most faces one call splits.
@@ -455,6 +457,22 @@ pub fn split_body(body: &Body, tool: &Tool) -> Result<Option<(Body, Body)>> {
         })
     })??;
     Ok(r.map(|(b, f)| (Body::new(b), Body::new(f))))
+}
+
+/// Where the plane through `origin` with normal `normal` crosses a place at which `body` touches
+/// itself, so that it has no thickness there, or no gap, and a cut through it pinches its own
+/// face: the first such point, or `None` ([`solidcore::query::plane_touch::touch_on_plane`]).
+///
+/// # Errors
+/// [`Error::Refused`] for an origin or normal that is not finite, or a normal of no direction;
+/// the kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+pub fn touch_on_plane(body: &Body, origin: [f64; 3], normal: [f64; 3]) -> Result<Option<[f64; 3]>> {
+    let origin = Point3::new(origin[0], origin[1], origin[2]);
+    let normal = Vec3::new(normal[0], normal[1], normal[2]);
+    let at = with_body("touch_on_plane", body, |k, b| {
+        plane_touch::touch_on_plane(k, b, origin, normal)
+    })?;
+    Ok(at.map(|p| [p.x, p.y, p.z]))
 }
 
 /// A body's two parts behind and in front of a tool, `None` where a side is left empty.
