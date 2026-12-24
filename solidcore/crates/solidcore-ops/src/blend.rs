@@ -10910,7 +10910,9 @@ fn chamfer_sides_impl_in(
 /// a cove (`fillets/23831-chamfer-chain-folds-onto-a-step-over-a-cove`), or whose trace loops
 /// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
-/// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+/// refused. Not where one offset would take a straight edge beside a curved face to another size
+/// than its two distances (#37207): that refusal stands. A cancellation, a fuel limit or a body
+/// changed meanwhile ends it at once.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         open_chains_held_stationwise, with_open_chains_one_offset,
@@ -10928,8 +10930,9 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(_) if open_chains_held_stationwise() == before => made,
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
-        // refusal, naming its own fit, is the answer
+        // is refused too: a size main builds is never refused here, but where one offset
+        // makes it another size (above). Then the held chamfer's refusal, naming its own fit, is
+        // the answer
         Err(Error::TooLarge { .. }) => match again() {
             Ok(built) => Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {

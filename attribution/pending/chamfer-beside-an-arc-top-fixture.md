@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-beside-an-arc-top-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated bar with an arc top, a round and a chamfer (#37207), saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
