@@ -1284,7 +1284,7 @@ fn a_body_on_another_placement_is_set_as_its_parts_body() {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "K"}));
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Lid"}));
-    crate::test_helpers::insert_mesh_box(&mut s, "Scan");
+    crate::tests::insert_mesh_box(&mut s, "Scan");
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]}));
     let r = run(&mut s, "body.edge_lines", json!({"bodies": ["Lid (K:2)", "Lid"], "show": false}));
@@ -1292,7 +1292,9 @@ fn a_body_on_another_placement_is_set_as_its_parts_body() {
     assert_eq!(s.doc.edgeless_bodies.iter().collect::<Vec<_>>(), ["Lid"]);
     run(&mut s, "body.edge_lines", json!({"body": "Lid (K:2)"}));
     assert!(s.doc.edgeless_bodies.is_empty(), "shown again from the copy");
-    run(&mut s, "body.triangle_edges", json!({"body": "Scan (K:2)"}));
+    // The imported mesh is in a component of its own inside K.
+    let scan = s.world_state().unwrap().bodies.iter().find(|b| b.definition_name() == "Scan" && b.name != "Scan").map(|b| b.name.clone()).unwrap();
+    run(&mut s, "body.triangle_edges", json!({"body": scan}));
     assert_eq!(s.doc.triangle_edge_bodies.iter().collect::<Vec<_>>(), ["Scan"]);
     run(&mut s, "body.mass", json!({"body": "Lid (K:2)", "include": false}));
     assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Lid"]);

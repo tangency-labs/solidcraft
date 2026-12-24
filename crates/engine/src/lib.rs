@@ -4098,21 +4098,29 @@ impl Session {
         self.body_frames().iter().find(|(world, ..)| world == name).map(|(_, own, _)| own.clone())
     }
 
-    /// Each of `names` as the model's own body it means ([`Self::own_body_name`]), each body once:
-    /// two placements of a part show one body. A name that means no body stays as it is given.
-    pub(crate) fn own_body_names(&self, names: Vec<String>) -> Vec<String> {
+    /// The model's own body ([`Self::own_body_name`]) each of `names` that is only a placed copy's
+    /// name means. The others, a body's own name or no body's, are not in the map.
+    pub(crate) fn own_bodies_of_copies<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> std::collections::HashMap<String, String> {
         let st = self.model.state();
-        let known: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
-        let frames = if names.iter().all(|name| known.contains(name.as_str())) { None } else { Some(self.body_frames()) };
-        // One map of the shown names: a Select All can send tens of thousands of bodies.
-        let shown: std::collections::HashMap<&str, &str> =
-            frames.iter().flat_map(|frames| frames.iter()).map(|(world, own, _)| (world.as_str(), own.as_str())).collect();
+        let own: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+        let copies: std::collections::HashSet<&str> = names.into_iter().filter(|name| !own.contains(name)).collect();
+        let mut out = std::collections::HashMap::new();
+        if copies.is_empty() {
+            return out;
+        }
+        for (world, own, _) in self.body_frames().iter().filter(|(world, ..)| copies.contains(world.as_str())) {
+            // Two placements can show one name: the first has it, as in `own_body_name`.
+            out.entry(world.clone()).or_insert_with(|| own.clone());
+        }
+        out
+    }
+
+    /// Each of `names` as the model's own body it means, each body once: two placements of a part
+    /// show one body. A name that means no body stays as it is given.
+    pub(crate) fn own_body_names(&self, names: Vec<String>) -> Vec<String> {
+        let copies = self.own_bodies_of_copies(names.iter().map(String::as_str));
         let mut seen = std::collections::HashSet::new();
-        names
-            .into_iter()
-            .map(|name| if known.contains(name.as_str()) { name } else { shown.get(name.as_str()).map_or(name, |own| own.to_string()) })
-            .filter(|name| seen.insert(name.clone()))
-            .collect()
+        names.into_iter().map(|name| copies.get(&name).cloned().unwrap_or(name)).filter(|name| seen.insert(name.clone())).collect()
     }
 
     /// Trims the spaces around each body name in `params` that names no body as it is given and
