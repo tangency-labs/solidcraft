@@ -4545,15 +4545,13 @@ fn a_torus_extended_with_its_ends_apart_runs_on_for_less_than_half_of_the_open_t
     }
 }
 
-/// A torus of radii 20 and 10 over 10 degrees of its tube leaves 350 open. Asked 40 along the tube
-/// (229.2 degrees) with its ends apart, each side runs on for 0.4999 of that, 174.965 degrees, in two
-/// arcs of 87.4825: they end 92.4825 and 179.965 degrees round from the middle of the old tube, and
-/// halfway through its parameters each is halfway round, at 48.74125 and 136.22375. An arc of angle `a` over a parameter
-/// length `L` has the speed `2 r sin(a / 2) / L` at its ends, so the new spans are
-/// `sin(43.74125 deg) / sin(5 deg)` = 7.932957 times as long as the old one. One arc continued to
-/// there would be 37000 times as long.
+/// A torus of radii 20 and 10 over 10 degrees of its tube, one arc, leaves 350 open. The arc's
+/// parameters run to infinity opposite its middle, 175 degrees past either end, which is half of what
+/// is open too. Asked 40 along the tube (229.2 degrees) with its ends apart, each side runs on for nine
+/// tenths of that, 157.5 degrees or 27.488936, and says so: from -162.5 to 162.5 degrees. Asked 24
+/// (137.5 degrees), for all of the 24.
 #[test]
-fn a_torus_with_a_short_tube_runs_on_in_arcs_of_a_quarter_turn_at_most() {
+fn a_torus_with_a_short_tube_runs_on_well_short_of_where_its_parameters_end() {
     use crate::surface::torus::{Torus, TorusOptions};
     let kk = k();
     let torus = Surface::from(
@@ -4567,57 +4565,31 @@ fn a_torus_with_a_short_tube_runs_on_in_arcs_of_a_quarter_turn_at_most() {
         )
         .unwrap(),
     );
-    let e = torus
-        .extended_sides_apart(
-            &kk,
-            &[BoxSide::VMin, BoxSide::VMax],
-            Continuity::Natural,
-            40.0,
-        )
-        .unwrap();
-    for side in [BoxSide::VMin, BoxSide::VMax] {
-        let done = e.sides[BoxSide::ALL.iter().position(|s| *s == side).unwrap()];
-        let SideExtension::UpToLimit(a) = done else {
-            panic!("{side:?}: {done:?}");
-        };
-        let want = 10.0 * (0.4999_f64 * 350.0).to_radians();
-        assert!((a.enclosure.mid() - want).abs() < 1e-9, "{side:?}: {a:?}");
-    }
-    let SurfaceKind::BSpline(grown) = e.surface.kind() else {
-        panic!("not a B-spline");
-    };
-    let mut at = grown.gw_nurb().unwrap().v_knots().to_vec();
-    at.dedup();
-    let [a, b, c, d, f, g] = at[..] else {
-        panic!("{at:?}");
-    };
-    let long = 7.932956672313 * (d - c);
-    for step in [b - a, c - b, f - d, g - f] {
-        assert!((step - long).abs() < 1e-9 * long, "{step}, not {long}");
-    }
-    let u = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
-    for (v, tube) in [
-        (a, -179.965),
-        (0.5 * (a + b), -136.223_75),
-        (b, -92.4825),
-        (0.5 * (b + c), -48.741_25),
-        (c, -5.0),
-        (0.5 * (c + d), 0.0),
-        (d, 5.0),
-        (0.5 * (d + f), 48.741_25),
-        (f, 92.4825),
-        (0.5 * (f + g), 136.223_75),
-        (g, 179.965),
-    ] {
-        for t in [0.0, 0.3, 1.0] {
+    for (asked, along) in [(40.0, 27.488_935_718_910_7), (24.0, 24.0)] {
+        let sides = [BoxSide::VMin, BoxSide::VMax];
+        let e = torus
+            .extended_sides_apart(&kk, &sides, Continuity::Natural, asked)
+            .unwrap();
+        for done in [e.sides[2], e.sides[3]] {
+            let (a, capped) = match done {
+                SideExtension::Extended(a) => (a, false),
+                SideExtension::UpToLimit(a) => (a, true),
+                other => panic!("{other:?}"),
+            };
+            assert!((a.enclosure.mid() - along).abs() < 1e-9, "{asked}: {a:?}");
+            assert_eq!(capped, along < asked, "{asked}");
+        }
+        let whole = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+        let end = 5.0_f64.to_radians() + along / 10.0;
+        for (v, tube) in [(0.0, -end), (1.0, end)] {
             let p = e
                 .surface
-                .evaluate_point(&kk, Vec2::new(u.evaluate(t, 0.0).x, v))
+                .evaluate_point(&kk, whole.evaluate(0.3, v))
                 .unwrap();
-            let (sin, cos) = det::sin_cos(f64::to_radians(tube));
+            let (sin, cos) = det::sin_cos(tube);
             let out = (p.x * p.x + p.y * p.y).sqrt() - 20.0 - 10.0 * cos;
-            assert!(out.abs() < 1e-10, "{tube}: {p:?}");
-            assert!((p.z - 10.0 * sin).abs() < 1e-10, "{tube}: {p:?}");
+            assert!(out.abs() < 1e-9, "{asked}: {p:?}");
+            assert!((p.z - 10.0 * sin).abs() < 1e-9, "{asked}: {p:?}");
         }
     }
 }

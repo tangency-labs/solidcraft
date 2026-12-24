@@ -629,7 +629,8 @@ fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
 /// twice: a point there has two feet on the box, and rounding says which of them a neighbour or a
 /// geodesic starts from (from the one at the box's end it leaves the box at once). Nothing is lost
 /// by it: a point farther round than half is nearer the face's other side, so [`sides_crossed`]
-/// reads it as past that one, and no trim that reaches it is built.
+/// reads it as past that one, and no trim that reaches it is built. (A tube of one arc runs on for
+/// nine tenths of half: at half its parameters are infinite, and no trim is built close to there.)
 fn grown(
     k: &Kernel,
     s: &Surface,

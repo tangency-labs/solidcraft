@@ -172,7 +172,8 @@ impl Surface {
     /// [`Surface::extended_sides`] for a caller that looks up points on the result by their place:
     /// a torus (or an offset surface of one) extended as itself, `Natural`, runs on past each side
     /// along its tube for a little less than half of the turn its tube leaves open, where
-    /// [`Surface::extended_sides`] lets it run on for all of it. Extended past both sides the
+    /// [`Surface::extended_sides`] lets it run on for all of it; for a tube of one arc nine tenths
+    /// of that half, short of where the arc's parameters run to infinity. Extended past both sides the
     /// surface then never comes round to itself, so it has every point once, and a point past a
     /// side is nearer that side round the tube than the other. Every other side, kind and
     /// continuity is extended as [`Surface::extended_sides`] extends it.

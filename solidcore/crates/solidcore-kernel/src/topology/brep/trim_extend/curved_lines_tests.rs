@@ -892,9 +892,10 @@ fn a_circle_moves_round_the_tube_up_to_half_of_what_is_open() {
     }
 }
 
-/// The same on a torus over only 10 degrees of its tube, which leaves 350 open (half of it: 30.54 for
-/// `d`). The sheet is 8 degrees deep. One arc continued by three times `d` would end where its
-/// parameters run to infinity; the gain is the band again, from the border at 5 degrees up.
+/// The same on a torus over only 10 degrees of its tube, one arc, which is carried on by 157.5
+/// degrees at most (27.489 for `d`), where three times `d` would end past the point its parameters
+/// run to infinity at. The sheet is 8 degrees deep; the gain is the band again, from the border at 5
+/// degrees up.
 #[test]
 fn a_circle_moves_round_the_tube_from_a_short_stretch_of_it() {
     let mut k = Kernel::default();
@@ -913,7 +914,7 @@ fn a_circle_moves_round_the_tube_from_a_short_stretch_of_it() {
     let (mut b, f) = on.face(&mut k, outline);
     let e = on.edge(&k, &b, 0.0, 0.0);
     let t = 5f64.to_radians();
-    for d in [8.0, 12.0, 28.0] {
+    for d in [8.0, 12.0, 27.0] {
         let mut out = extend_trim_on_surface(&mut k, &b, f, e, d, Continuity::Natural)
             .unwrap_or_else(|e| panic!("{d}: {e:?}"));
         let a = d / 10.0;
