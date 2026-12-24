@@ -121,7 +121,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; role?: normal, auxiliary (in parentheses) or exact (boxed), an auxiliary or exact one without a tolerance (both refused while it shows those of the sketch dimension it was brought in from: sketch.dimension_tolerance changes them there); direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo step, none when nothing changes; no model is evaluated.",
+            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; role?: normal, auxiliary (in parentheses) or exact (boxed), an auxiliary or exact one without a tolerance (both refused while it shows those of the sketch dimension it was brought in from: sketch.dimension_tolerance changes them there); direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → {dimension, changed: [fields], warnings?: a sketch dimension's tolerance it no longer shows, as another direction or other_side measures another size}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Drawing Dimension", crate::checked!("drawing.dimension.repair", repair)).begins_edit()
         .icon("dimension")
@@ -946,11 +946,17 @@ fn attached(s: &mut Session, request: &AttachParams) -> Result<Value> {
         *d = copy;
         Ok(())
     })?;
-    let mut warnings = Vec::new();
-    if let Some(from) = left.filter(|from| s.doc.annotated(from).is_some_and(|theirs| !theirs.is_plain())) {
-        warnings.push(format!("it measures something else now, so it no longer shows the tolerance or role of {}", from.in_words(&s.doc)));
-    }
+    let warnings = no_longer_followed(s, left);
     answer_with(s, ATTACH, id, warnings)
+}
+
+/// What a command that left `left`, the sketch dimension whose tolerance its dimension showed, says of
+/// it: nothing when that one has no tolerance or role to miss.
+fn no_longer_followed(s: &Session, left: Option<ModelDimension>) -> Vec<String> {
+    left.filter(|from| s.doc.annotated(from).is_some_and(|theirs| !theirs.is_plain()))
+        .map(|from| format!("it measures something else now, so it no longer shows the tolerance or role of {}", from.in_words(&s.doc)))
+        .into_iter()
+        .collect()
 }
 
 /// `dimension`'s kind with the reference `slot_param` names put onto `pick`, named as add names a
@@ -1059,7 +1065,12 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             Some(Some(convert_tolerance(tol.clone(), kind, &units, EDIT)?))
         }
     };
-    keep_followed(s, id, tolerance.as_ref(), set.role.map(RoleParam::role))?;
+    // Another direction or side is another size, which a sketch dimension's tolerance isn't for.
+    let now = s.drawing(EDIT)?.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
+    let left = now.tolerance_from.clone().filter(|_| turns(&now.kind, set));
+    if left.is_none() {
+        keep_followed(s, id, tolerance.as_ref(), set.role.map(RoleParam::role))?;
+    }
     let targets = match &set.targets {
         None => None,
         Some(targets) => {
@@ -1146,7 +1157,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let changed = s.edit_drawing(EDIT, |d| change(d, id, set, targets, placed, tolerance))?;
-    let reply = EditResult { dimension: ids::encode(id), changed, param_warnings: Vec::new() };
+    let reply = EditResult { dimension: ids::encode(id), changed, warnings: no_longer_followed(s, left), param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -1416,6 +1427,11 @@ fn change(
             "a dimension to the outermost point of a circle or an arc measures along the direction it was added with: add a new dimension for another",
         ));
     }
+    // The tolerance it showed is of the size the sketch dimension measures, even where another reads
+    // the same: 80 across a square plate is 80 up it too.
+    if turns(&dimension.kind, set) {
+        dimension.tolerance_from = None;
+    }
     match &mut dimension.kind {
         DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
             if set.other_side.is_some() {
@@ -1498,6 +1514,13 @@ fn change(
         }
     }
     Ok(changed_fields(&before, dimension))
+}
+
+/// Whether `set` makes a dimension of `kind` measure another way: along another direction, or on an
+/// angle's other side.
+fn turns(kind: &DimensionKind, set: &DimensionSet) -> bool {
+    let (direction, _, other_side, _) = kind_settings(kind);
+    set.direction.is_some_and(|new| Some(new) != direction) || set.other_side.is_some_and(|new| new != other_side)
 }
 
 /// The direction, reading, side and diameter of a dimension's kind, where it has them.

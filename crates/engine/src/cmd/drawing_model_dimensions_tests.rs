@@ -872,3 +872,76 @@ fn a_tolerance_isnt_shown_on_what_its_sketch_dimension_doesnt_measure() {
     assert_eq!(attached["text"], json!("80.00"), "the far side reads the same, but isn't the side the sketch dimensions");
     assert!(attached["warnings"].to_string().contains("no longer shows the tolerance"), "{attached}");
 }
+
+/// Another direction measures another size, even where it reads the same: the 60 across a square
+/// plate from corner to corner is 60 up it too, and the sketch's tolerance is only of the one across.
+/// The edit says it no longer shows it, and may give the dimension one of its own at once.
+#[test]
+fn a_dimension_turned_another_way_leaves_the_sketchs_tolerance() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+    let outline = json!({"points": [[0, 0], [60, 0], [60, 60], [0, 60]], "closed": true, "infer": false});
+    let points = run(&mut s, "sketch.line", outline)["created"]["points"].clone();
+    let across = json!({"entities": [points[0], points[2]], "type": "horizontal", "value": 60, "tolerance": {"plus": 0.1, "minus": 0.1}});
+    run(&mut s, "sketch.dimension", across);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Square", "distance": 10}));
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let drawn = brought(&mut s, &top, json!({"sketch": "Square"}))["added"][0]["dimension"].clone();
+    assert_eq!(said(&mut s, &drawn), ("60.00 ±0.10".into(), String::new()));
+
+    let edit = |s: &mut Session, set: Value| run(s, "drawing.dimension.edit", json!({"dimension": drawn, "set": set}));
+    let same = edit(&mut s, json!({"direction": "horizontal", "decimals": 1}));
+    assert_eq!((&same["changed"], same.get("warnings")), (&json!(["decimals"]), None));
+    assert_eq!(said(&mut s, &drawn).0, "60.0 ±0.1");
+    let turned = edit(&mut s, json!({"direction": "vertical"}));
+    assert_eq!(turned["changed"], json!(["direction"]));
+    assert!(turned["warnings"].to_string().contains("no longer shows the tolerance"), "{turned}");
+    assert_eq!(said(&mut s, &drawn), ("60.0".into(), String::new()));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(said(&mut s, &drawn).0, "60.0 ±0.1");
+    edit(&mut s, json!({"direction": "vertical", "tolerance": {"plus": 0.2, "minus": 0.2}}));
+    assert_eq!(said(&mut s, &drawn), ("60.0 ±0.2".into(), String::new()));
+}
+
+/// The sheet reads the 30° between a wedge's lines where the sketch has it as -30° or as 210°. The
+/// tolerance allows the same angles there: +1°/-2° of -30° is +2°/-1° of 30°, and within 211° and 209°
+/// is within 31° and 29°.
+#[test]
+fn a_sketch_angles_tolerance_is_told_beside_the_angle_the_sheet_reads() {
+    for (value, tolerance, text) in [
+        ("30 deg", json!({"plus": 1, "minus": 2}), "30.00° +1.00°/−2.00°"),
+        ("-30 deg", json!({"plus": 1, "minus": 2}), "30.00° +2.00°/−1.00°"),
+        ("-30 deg", json!({"upper": -29, "lower": -32}), "32.00°/29.00°"),
+        ("210 deg", json!({"plus": 1, "minus": 2}), "30.00° +1.00°/−2.00°"),
+        ("210 deg", json!({"upper": 211, "lower": 209}), "31.00°/29.00°"),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"}));
+        let outline = json!({"points": [[0, 0], [60, 0], [60, 34.64101615137754]], "closed": true, "infer": false, "ids": ["base", "rise", "slope"]});
+        run(&mut s, "sketch.line", outline);
+        run(&mut s, "sketch.dimension", json!({"entities": ["base", "slope"], "type": "angle", "value": value, "tolerance": tolerance}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 10}));
+        let top = view(&mut s, json!("top"), [150.0, 150.0]);
+        let reply = brought(&mut s, &top, json!({"sketch": "Wedge"}));
+        assert_eq!(said(&mut s, &reply["added"][0]["dimension"]), (text.into(), String::new()), "{value} {tolerance}");
+    }
+}
+
+/// A suppressed sketch says nothing about the model as it is, so its tolerance isn't followed, and why
+/// is said, until it is back.
+#[test]
+fn a_suppressed_sketchs_tolerance_isnt_followed() {
+    let (mut s, [_, bore, ..], [_, hole, ..]) = toleranced_plate();
+    let inspect = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": hole}));
+    assert_eq!(inspect(&mut s)["followed"], json!({"tolerance": {"fit": "H7"}, "role": "normal"}));
+    let sketch = s.doc.find_feature("Plate").unwrap().id;
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": sketch, "suppressed": true}));
+    let without = inspect(&mut s);
+    assert_eq!(without.get("followed"), None, "{without}");
+    let warned = without["warnings"].to_string();
+    assert!(warned.contains(&bore) && warned.contains("isn't in the model now"), "{warned}");
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": sketch, "suppressed": false}));
+    assert_eq!(said(&mut s, &hole), ("⌀20.00 H7".into(), String::new()));
+}

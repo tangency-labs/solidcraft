@@ -4267,6 +4267,25 @@ mod tests {
         h.frames(2);
         let dimension = h.app.session.drawing("test").unwrap().dimension(id).unwrap();
         assert!(dimension.decimals == 3 && dimension.own().is_plain(), "{dimension:?}");
+
+        // Moved to the disc's other rim with the panel open, it follows the sketch no more. The fit
+        // shown until then isn't left in the fields for OK to save; the decimals picked are.
+        h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+        h.frames(4);
+        h.step(&json!({"expect": {"shown": "H7"}})).unwrap();
+        h.step(&json!({"widget": "3", "near": "Decimals"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "4"})).unwrap();
+        h.frames(2);
+        let onto = json!({"dimension": ids::encode(id), "slot": "edge", "pick": {"edge": [0, 10, 5]}});
+        h.app.run("drawing.dimension.attach", onto).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.drawing("test").unwrap().dimension(id).unwrap().tolerance_from, None);
+        h.step(&json!({"expect": {"not_shown": "Set on the sketch dimension. Change it in the sketch."}})).unwrap();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let dimension = h.app.session.drawing("test").unwrap().dimension(id).unwrap();
+        assert!(dimension.decimals == 4 && dimension.own().is_plain(), "{dimension:?}");
     }
 
     /// A template asked for as .json, or under a .scdwg drawing name, goes beside it as .scdwgt, and

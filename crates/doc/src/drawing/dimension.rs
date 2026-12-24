@@ -2547,9 +2547,10 @@ impl<'a> Lookup<'a> {
 
     /// What the sketch dimension `d` follows says beside its value ([`Dimension::tolerance_from`]),
     /// `None` when it says nothing or `d` follows none: read from the design's sketch, as it is
-    /// now. A tolerance is only that dimension's, so it isn't shown, and why is said, when the sketch
-    /// has lost the dimension or `d`, reading `measured`, no longer reads its value (its diameter
-    /// shown where the sketch has a radius).
+    /// now, and told beside the value as `d` reads it ([`DimensionTolerance::beside`]). A tolerance
+    /// is only that dimension's, so it isn't shown, and why is said, when the sketch has lost the
+    /// dimension or isn't in the model (suppressed), or `d`, reading `measured`, no longer reads its
+    /// value (its diameter shown where the sketch has a radius).
     fn followed(&self, d: &Dimension, measured: Option<Measured>) -> std::result::Result<Option<Annotated>, String> {
         let Some(from @ ModelDimension::Sketch { sketch, constraint }) = &d.tolerance_from else { return Ok(None) };
         let says =
@@ -2559,18 +2560,16 @@ impl<'a> Lookup<'a> {
         }
         // The value as the model solved it: none where the sketch isn't in the model now.
         let solved = self.state.sketch(*sketch).and_then(|s| s.sketch.constraints.iter().find(|c| c.id == *constraint));
-        let value = solved.and_then(|c| c.kind.value());
-        let reads = |m: Measured, value: f64| {
-            // A sketch's angle may be half a turn more than the lines' own, which the sheet reads.
-            let expected = if d.kind.is_angle() { value.abs().rem_euclid(PI) } else { value.abs() };
-            (m.value - expected).abs() <= FOLLOWS * expected.max(1.0)
-        };
-        match (measured, value) {
-            (Some(m), Some(value)) if !reads(m, value) => {
-                Err(format!("it no longer reads the value of {}, so that one's tolerance or role isn't shown", from.in_words(self.doc)))
-            }
-            _ => Ok(Some(says)),
+        let value = solved
+            .and_then(|c| c.kind.value())
+            .ok_or_else(|| format!("{} isn't in the model now, so that one's tolerance or role isn't shown", from.in_words(self.doc)))?;
+        // The sheet reads a size without the sign a sketch may give it, and between two lines the
+        // angle of the lines, which a sketch's may be half a turn more than.
+        let expected = if d.kind.is_angle() { value.abs().rem_euclid(PI) } else { value.abs() };
+        if measured.is_some_and(|m| (m.value - expected).abs() > FOLLOWS * expected.max(1.0)) {
+            return Err(format!("it no longer reads the value of {}, so that one's tolerance or role isn't shown", from.in_words(self.doc)));
         }
+        Ok(Some(Annotated { tolerance: says.tolerance.map(|t| t.beside(value, expected)), role: says.role }))
     }
 
     /// `d` found and measured on `view`, a flat pattern view when it draws a body's flat, else the

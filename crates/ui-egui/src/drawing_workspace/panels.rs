@@ -717,6 +717,8 @@ pub(super) struct DimensionEdit {
     /// What the sketch dimension it follows says beside its value, read at this revision of the
     /// design ([`solidcraft_engine::cmd::drawing_followed_tolerance`]).
     followed: (u64, Option<Annotated>),
+    /// Whether `role` and `tolerance` are that sketch dimension's, not typed here.
+    of_sketch: bool,
 }
 
 /// A tolerance as the dimension editor shows and takes it: the choice (0 none, 1 deviations, 2
@@ -915,11 +917,14 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         tolerance: tolerance.clone(),
         ends,
         followed: (revision, None),
+        of_sketch,
     });
     edit.followed = (revision, followed);
-    if of_sketch {
+    // The sketch's are never typed here, nor left behind as if they were once it follows none.
+    if of_sketch || edit.of_sketch {
         (edit.role, edit.tolerance) = (role, tolerance.clone());
     }
+    edit.of_sketch = of_sketch;
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui.add_enabled_ui(false, |ui| {
             segments(

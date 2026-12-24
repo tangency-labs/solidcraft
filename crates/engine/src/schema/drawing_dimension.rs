@@ -975,6 +975,10 @@ pub struct EditResult {
     pub dimension: String,
     /// The fields the edit changed.
     pub changed: Vec<String>,
+    /// What to know about it: a sketch dimension's tolerance it no longer shows, as it measures
+    /// another way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -1003,7 +1007,7 @@ pub struct MemberResult {
 /// What the sketch dimension a dimension follows says beside its value.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FollowedResult {
-    /// The tolerance as the sketch saves it: deviations and limits in mm, or radians for an angle.
+    /// The tolerance beside the value this reads: deviations and limits in mm, or radians for an angle.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Value>,
     /// `normal`, `auxiliary` or `exact`.
