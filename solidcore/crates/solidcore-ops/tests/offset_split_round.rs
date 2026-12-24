@@ -14,7 +14,7 @@ fn between(body: Body, from: f64, to: f64) -> Body {
     boolean(body, keep, BooleanOp::Intersect).unwrap().unwrap()
 }
 
-/// Three boxes with a variable round along one top edge, its middle radius a little over the
+/// Four boxes with a variable round along one top edge, its middle radius a little over the
 /// straight line between its ends' (8 faces: one more, each side of the corner a face) or a
 /// little under it (9: the corner's ball between them too). Each end of each part is moved in
 /// and out. Moved in, the part is what a cut with a box leaves of it. Moved out, it has the
@@ -22,6 +22,8 @@ fn between(body: Body, from: f64, to: f64) -> Body {
 ///
 /// Before, every one was refused: the round's pieces carry the ball they roll as their
 /// definition, and the reach of the move took no such face, though the move extends its net.
+/// The reach there also has to be bounded along the arc where the round ends, which took too many
+/// pieces for the thin end of the first box moved in by 2 and of the last moved out by 2.
 /// Built smoothly across the corner, as 0.71.0 did, the round is a bare net.
 #[test]
 fn an_end_beside_a_variable_round_split_at_its_law_s_corner_moves() {
@@ -30,6 +32,7 @@ fn an_end_beside_a_variable_round_split_at_its_law_s_corner_moves() {
         ([55.48, 48.71, 22.73], [6.61, 4.19, 1.74], 8),
         ([38.2, 22.15, 25.14], [5.24, 3.49, 1.66], 8),
         ([61.74, 44.31, 11.06], [1.86, 1.19, 0.56], 9),
+        ([39.92, 45.11, 21.9], [3.21, 2.057, 0.8], 8),
     ];
     let mut failures = Vec::new();
     for (size, radii, faces) in cases {
