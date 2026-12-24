@@ -1171,6 +1171,42 @@ fn a_diameter_gives_a_datum_axis_only_where_the_model_has_one() {
     }
 }
 
+/// #36558: a cylinder that leans out of the plane is drawn there about the shadow of its axis. A diameter
+/// about that line has the axis itself: the pin leans back by 45°, so the box's top is at 45° to it,
+/// where it would be at 90° to the shadow. A line beside the shadow is no axis of the pin's.
+#[test]
+fn a_diameter_on_a_cylinder_leaning_out_of_the_plane_has_the_cylinders_own_axis() {
+    let mut s = model_fixture();
+    // ⌀ 20 from (120, 20, 0) along (0, 1, 1). On the front plane, x to the right and z up, that runs
+    // straight up at x 120, and the rims are ellipses as wide as the pin, from x 110 to x 130.
+    let pin = json!({"radius": 10, "height": 30, "base": [120, 20, 0], "axis": [0, 1, 1], "operation": "new", "body_name": "Pin"});
+    run(&mut s, "solid.cylinder", pin);
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    // On the wall, 10 to the right of the axis where that is 10 back and 10 up.
+    run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"face": [130, 30, 10], "body": "Pin"}]}));
+    let points = &s.doc.annotations.planes[0].sketch.points;
+    let side = points.iter().find(|p| p.link.is_some() && ((p.pos.x - 120.0).abs() - 10.0).abs() < 1e-6);
+    let side = side.unwrap_or_else(|| panic!("{points:?}")).id.clone();
+    let rows: [(i32, &str, &[&str]); 2] = [(120, "A", &[]), (125, "B", &["no_datum_axis"])];
+    for (x, letters, untold) in rows {
+        let line = run(&mut s, "sketch.line", json!({"sketch": plane, "points": [[x, -5], [x, 35]], "construction": true}))["curves"][0].clone();
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [side, line], "type": "diameter", "text_at": [150, 40]}));
+        let on = json!({"dimension": s.doc.annotations.planes[0].sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id});
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": on, "at": [150, 60], "letters": letters}));
+        let top = json!({"plane": plane, "controls": {"face": [60, 20, 30]}, "at": [90, 10], "characteristic": "circular_runout", "tolerance_mm": 0.1, "datums": [{"letters": letters}]});
+        let frame = run(&mut s, "annotation.frame.add", top)["id"].clone();
+        let checked = run(&mut s, "annotation.check", json!({}));
+        let unchecked = checked.get("unchecked").and_then(Value::as_array).cloned().unwrap_or_default();
+        let rules: Vec<&str> = unchecked.iter().map(|u| u["rule"].as_str().unwrap()).collect();
+        assert_eq!((&checked["findings"], rules.as_slice()), (&json!([]), untold), "x {x}: {checked}");
+        run(&mut s, "annotation.frame.delete", json!({"frame": frame}));
+    }
+    let asked = json!({"plane": plane, "controls": {"face": [60, 20, 30]}, "characteristic": "parallelism", "datums": [{"letters": "A"}]});
+    let choices = run(&mut s, "annotation.choices", asked);
+    let own = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "parallelism").unwrap();
+    assert_eq!(own["why_not"], "parallelism is for 0° to a datum, and A is at 45°", "{choices}");
+}
+
 /// #36558: without the pick itself `annotation.choices` answers as it did, for a kind of pick only.
 /// With it, and no datums, a type fits when a datum feature of the component does.
 #[test]
