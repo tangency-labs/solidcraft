@@ -719,6 +719,85 @@ mod tests {
         );
     }
 
+    /// A third direction that follows from two earlier ones but for noise fixes no slide either
+    /// (review of #37748). All three do meet, with 1e-10 rad and 1e-6 mm as far as 10 000 mm away.
+    /// The part stays: the third pair fits there, or it is a conflict.
+    #[test]
+    fn rigid_matches_do_not_slide_by_the_noise_in_a_third_direction() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (o, x, z) = ([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+        let flat = |n| (Plane(o, n), Plane(o, n));
+        let half = 0.75_f64.sqrt();
+        for t in [0., 1e-10, 1e-8, 1e-6] {
+            // The two first pairs, the third at a point, how far apart its picks are along the
+            // direction that stays free, and a gap.
+            let cases = [
+                // A second side, and an axis along the edge of the seat and the side.
+                (
+                    [flat(z), flat(x)],
+                    Plane(o, [1., t, 0.]),
+                    [0., 50., 0.],
+                    [1e-6, 0., 0.],
+                ),
+                (
+                    [flat(z), flat(x)],
+                    Line(o, [t, 1., 0.]),
+                    [0., 50., 0.],
+                    [1e-6, 0., 0.],
+                ),
+                // Three sides of a hexagon: the third normal is the second less the first.
+                (
+                    [flat(x), flat([0.5, half, 0.])],
+                    Plane(o, [-0.5, half, t]),
+                    [0., 0., 50.],
+                    [-1e-6, 0., 0.],
+                ),
+                // An axis in a seat (matched twice) whose normal is 0.01 rad off one of the two
+                // normals square to the axis. Only 0.01 of that one is left, with t of noise in it.
+                (
+                    [flat([0., 1., 0.01]), flat([0., 1., 0.01])],
+                    Line(o, [1., t, 0.]),
+                    [50., 0., 0.],
+                    [0., 1e-6, 0.],
+                ),
+            ];
+            for (i, ([a, b], third, apart, gap)) in cases.into_iter().enumerate() {
+                let at = |p| match third {
+                    Point(_) => Point(p),
+                    Line(_, d) => Line(p, d),
+                    Plane(_, n) => Plane(p, n),
+                };
+                // The picks stand 50 t off, and the lean of t explains up to 2 t (50 + 50).
+                let p = fit(&[a, b, (at(apart), third)], 1e-7, LEAN).expect("it fits in place");
+                assert_eq!((p.slides, p.turns), (1, 0), "{i}, {t}");
+                let end = apply_point(&p.matrix, o);
+                assert!(vector::length(end) < 1e-9, "{i}, {t}: {end:?}");
+                // At one place the lean explains nothing.
+                assert!(
+                    fit(&[a, b, (third, at(gap))], 1e-7, LEAN).is_none(),
+                    "{i}, {t}"
+                );
+            }
+            // An axis, then a seat square to it but for t. The seat keeps its own normal: with the
+            // axis's direction in its place, picks 50 mm apart would leave the part 50 t off.
+            let bore = (Line(o, [t, 0., 1.]), Line(o, [t, 0., 1.]));
+            let seat = (Plane([50., 0., 0.], z), Plane(o, z));
+            let p = fit(&[bore, seat], 1e-7, LEAN).expect("the axis and the seat fit");
+            assert_eq!((p.slides, p.turns), (0, 1), "{t}");
+            let end = apply_point(&p.matrix, o);
+            assert!(vector::length(end) < 1e-9, "{t}: {end:?}");
+        }
+        // 0.01 rad is no noise. The plane x + 0.01 y = 1 meets x = 0 at y = 100.
+        let tilted = (Plane(o, [1., 0.01, 0.]), Plane(x, [1., 0.01, 0.]));
+        let p = fit(&[flat(z), flat(x), tilted], 1e-7, LEAN).expect("the three planes meet");
+        assert_eq!((p.slides, p.turns), (0, 0));
+        let end = apply_point(&p.matrix, o);
+        assert!(
+            vector::length(vector::sub(end, [0., 100., 0.])) < 1e-9,
+            "{end:?}"
+        );
+    }
+
     #[test]
     fn rigid_matches_infer_roll_from_distinct_points_and_parallel_lines() {
         use crate::rigid_match::{Reference::*, fit};

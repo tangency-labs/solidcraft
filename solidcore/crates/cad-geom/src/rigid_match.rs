@@ -2,9 +2,9 @@
 //! A direction fixes two turns. A second independent one fixes the remaining roll.
 //! After that, the incidence conditions are linear in the translation. A fit must
 //! satisfy every condition, including the dependent ones, within the supplied tolerance.
-//! A direction parallel to the first but for noise (an imported face written with few digits)
-//! counts as that one: it fixes no roll, sends the part to no far-off place where the two meet, and
-//! may miss by the supplied lean.
+//! A direction that is parallel to earlier ones, or follows from them, but for noise (an imported
+//! face written with few digits) fixes no roll, sends the part to no far-off place where they all
+//! meet, and may miss by the supplied lean.
 
 use crate::affine::{self, IDENTITY, Matrix, apply_point};
 use crate::vector::{add, cross, dot, length, length_and_unit, scaled, sub, unit_ortho_vectors};
@@ -154,6 +154,68 @@ const X: V = [1., 0., 0.];
 const Y: V = [0., 1., 0.];
 const Z: V = [0., 0., 1.];
 
+/// What the target of a pair asks of the translation, given the targets before it.
+#[derive(Default)]
+struct Asked {
+    /// The slides it fixes: the normal to measure along, and what the slides fixed before leave of
+    /// that normal, made unit, to move along.
+    fixes: Vec<(V, V)>,
+    /// How far its direction misses the earlier ones it depends on, when that is only noise.
+    noise: f64,
+}
+
+/// What each target asks, in pick order. The directions must be unit.
+///
+/// Planes and axes that lean apart by noise do meet, but far away. What the slides fixed before
+/// leave of a normal therefore fixes a slide only when it is longer than `lean`. The check of the
+/// placement tells whether such a pair fits where the part is.
+fn ask(pairs: &[(Reference, Reference)], lean: f64) -> Option<Vec<Asked>> {
+    let mut directions: Vec<V> = Vec::new();
+    let mut fixed: Vec<V> = Vec::new();
+    let mut all = Vec::new();
+    for &(_, target) in pairs {
+        let mut asked = Asked::default();
+        if let Some(d) = target.direction() {
+            asked.noise = directions
+                .iter()
+                .map(|&u| length(cross(u, d)))
+                .find(|off| *off <= lean)
+                .unwrap_or(0.);
+            directions.push(d);
+        }
+        let normals = match target {
+            Reference::Point(_) => vec![X, Y, Z],
+            Reference::Plane(_, n) => vec![n],
+            Reference::Line(_, d) => {
+                let [_, x, y] = unit_ortho_vectors(d, None).ok()?;
+                vec![x, y]
+            }
+        };
+        for _ in &normals {
+            // Take the normal with the most left first (of equals, the first). A slide fixed by one
+            // with little left would magnify the noise in it.
+            let most = normals
+                .iter()
+                .rev()
+                .filter_map(|&n| {
+                    // Twice, as rounding shows when little is left.
+                    let left = fixed.iter().chain(&fixed).fold(n, |n, &v| reject(n, v));
+                    length_and_unit(left).map(|(size, unit)| (size, n, unit))
+                })
+                .max_by(|(a, ..), (b, ..)| a.total_cmp(b));
+            let Some((size, n, unit)) = most else { break };
+            if size <= lean || fixed.len() == 3 {
+                asked.noise = asked.noise.max(size);
+                break;
+            }
+            fixed.push(unit);
+            asked.fixes.push((n, unit));
+        }
+        all.push(asked);
+    }
+    Some(all)
+}
+
 /// Fit in pick order. The first point stays as close as possible to its initial
 /// position in free directions. `None` if a pair is incompatible, a direction is
 /// degenerate, an input is non-finite, or the final residual exceeds `tolerance`.
@@ -208,50 +270,15 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64, lean: f64) -> Opt
         turn.add(length_and_unit(d)?.1, length_and_unit(e)?.1, ANGLE)?;
     }
 
-    // How far a target direction leans from the first one, when that is no more than noise.
-    let first = turn.first.map(|(_, u)| u);
-    let noise = |d: V| {
-        first
-            .map(|u| length(cross(u, d)))
-            .filter(|off| *off <= lean)
-    };
-    // Two planes, or two axes, that lean apart by noise meet somewhere far away. Take the first
-    // direction for such a one, so that the part does not slide there. The check at the end tells
-    // whether the pair fits where the part is.
-    let meant = |d: V| first.filter(|_| noise(d).is_some()).unwrap_or(d);
     let (rotation, turns) = turn.matrix()?;
     let &(start, end) = pairs.first()?;
     let anchor = start.origin();
     let mut shift = sub(anchor, apply_point(&rotation, anchor));
-    let mut basis = Vec::new();
-    for &(a, b) in &pairs {
+    let asked = ask(&pairs, lean)?;
+    for (&(a, b), asked) in pairs.iter().zip(&asked) {
         let need = sub(b.origin(), apply_point(&rotation, a.origin()));
-        // Project onto the new condition inside the free subspace. Re-orthogonalise
-        // before normalising, particularly for nearly parallel planes.
-        let mut constrain = |n: V| {
-            let mut free = n;
-            for _ in 0..2 {
-                for &v in &basis {
-                    free = reject(free, v);
-                }
-            }
-            if basis.len() < 3
-                // What is left of a normal that does lean fixes a slide, however long.
-                && length(free) > affine::FRAME_LEAN
-                && let Some((_, unit)) = length_and_unit(free)
-            {
-                shift = add(shift, scaled(unit, dot(n, sub(need, shift)) / dot(n, unit)));
-                basis.push(unit);
-            }
-        };
-        match b {
-            Reference::Point(_) => [X, Y, Z].into_iter().for_each(constrain),
-            Reference::Plane(_, n) => constrain(meant(n)),
-            Reference::Line(_, d) => {
-                let [_, x, y] = unit_ortho_vectors(meant(d), None).ok()?;
-                constrain(x);
-                constrain(y);
-            }
+        for &(n, unit) in &asked.fixes {
+            shift = add(shift, scaled(unit, dot(n, sub(need, shift)) / dot(n, unit)));
         }
     }
 
@@ -260,7 +287,7 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64, lean: f64) -> Opt
         far.max(length(sub(a.origin(), start.origin())))
             .max(length(sub(b.origin(), end.origin())))
     });
-    for (a, b) in pairs {
+    for (&(a, b), asked) in pairs.iter().zip(&asked) {
         let delta = sub(apply_point(&matrix, a.origin()), b.origin());
         let mut tolerance = tolerance;
         if let (Some(d), Some(e)) = (a.direction(), b.direction()) {
@@ -269,7 +296,7 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64, lean: f64) -> Opt
                 return None;
             }
             // The picks of both sides stand that far along directions that lean.
-            tolerance += (error + 2. * noise(e).unwrap_or(0.)) * (reach + length(delta));
+            tolerance += (error + 2. * asked.noise) * (reach + length(delta));
         }
         let error = match b {
             Reference::Point(_) => length(delta),
@@ -283,6 +310,6 @@ pub fn fit(matches: &[(Reference, Reference)], tolerance: f64, lean: f64) -> Opt
     Some(Placement {
         matrix,
         turns,
-        slides: 3 - basis.len(),
+        slides: 3 - asked.iter().map(|asked| asked.fixes.len()).sum::<usize>(),
     })
 }
