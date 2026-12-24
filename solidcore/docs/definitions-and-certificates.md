@@ -334,13 +334,19 @@ Re-certification runs the same proof on a stored net. `ProceduralBlend::recertif
 definition, rebuilds the span's Hermite rows H, bounds |B − H| on the net's piece by control nets
 and |H − S| by `gn_certify_span`, and refuses the net where the sum with one floor passes ε, where
 a piece runs across a station, or where a foot crosses a support's knot line between two stations.
+A net that is not proved in its own frame is tried in others, each starting at the span the last one
+failed on. A level's bound is never under its bound on two of its pieces, so where a level failed the
+next is looked at first on the two pieces where it did, and taken whole only where those are within
+ε: a net that cannot be proved is refused without most of its pieces, and a net that can be keeps its
+proof.
 `recertify_faces` does this for every blend face of a body, as a body rebuilt from a record must be
 before its faces are operands. A kernel remembers each re-certification it finished
 (`Kernel::recertify_memo`, on with `memoize_curve_caches`), keyed on every bit of the blend's
 record and on the kernel's tolerances and fixes: a record read again on that kernel, its blend
 unchanged, gets the answer the proof gave, which is the answer running it again gives. Only a
-finished proof is kept, never a refusal or a cancel. Writing a body to its record keeps its faces'
-certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
+finished proof is kept as an answer, never a refusal or a cancel; that a net's proof ran to its end
+and did not prove it is kept apart, so the same net is refused again without running it. Writing a
+body to its record keeps its faces' certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
 its record rebuilds bit for bit (inv. 9), so a record a kernel wrote is read back without proving
 its blends again. An exact round and an offset sheet's net are kept the same way, the offset's bound
 proved once for its writer and its reader.
@@ -560,6 +566,17 @@ A B-spline side whose edge row is proved one ellipse's arc is extended Natural u
 the turn the source leaves open there, as an analytic's round its axis, and said so (`UpToLimit`).
 A side refused as `NotExact` with no distance named (it stands far out on the sides before it) is
 refused naming the longest of d/2ⁱ at which every side extends.
+
+Round the axis of a cone, cylinder, sphere or torus (a revolved circle arc too) each side turns on no
+farther than a quarter of the turn the source leaves open, so its two sides never lap. A caller that
+knows how far round its work goes names it: `Surface::extended_sides_to_hold` takes runs (`AxisRun`,
+from a point over the source to a point past a side, the short way round). Runs that end within the
+reach a side has without them change nothing. Where one does not, let aᵢ be the turn the runs take
+past side i and l = open − a₀ − a₁. Side i then turns aᵢ + l/4. Every run is held, and the two sides
+together stay l/2 short of lapping. A side with a run is turned on in arcs of a quarter turn at most,
+each a new span of the analytic's own rows joined at a full knot: the source's last conic continued
+Natural reaches its parameter's infinity short of half a turn. Runs that leave nothing open are
+refused as `OverATurn`.
 
 ### 6.5 A caller keeping its face's own net
 
