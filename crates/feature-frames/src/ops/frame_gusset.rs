@@ -160,11 +160,17 @@ fn largest_fit(supports: [&Support; 2], wanted: Dimensions, placement: Placement
         return None;
     }
     let shortest = wanted.relief + wanted.clip + FIT_STEP;
-    let fits = |side: usize, d: Dimensions| {
+    let builds = |side: usize, d: Dimensions| {
         geometry::plan(supports.map(|s| &s.0), d, placement)
             .ok()
             .and_then(|plan| Some(covered(supports.get(side)?, plan.contacts.get(side)?).unwrap_or(false)))
             .unwrap_or(false)
+    };
+    // Clipping only shortens a contact strip, by its own size. Searched as shorter legs without it,
+    // two short legs whose outline the clipping would use up are no reason to stop.
+    let fits = |side: usize, d: Dimensions| {
+        let unclipped = |leg: f64| (leg - d.clip).max(FIT_STEP);
+        builds(side, Dimensions { leg1: unclipped(d.leg1), leg2: unclipped(d.leg2), clip: 0.0, ..d })
     };
     let with_leg = |side: usize, d: Dimensions, leg: f64| if side == 0 { Dimensions { leg1: leg, ..d } } else { Dimensions { leg2: leg, ..d } };
     // The thickness first, at the shortest legs: a plate thicker than the face fits with no leg.
@@ -176,7 +182,7 @@ fn largest_fit(supports: [&Support; 2], wanted: Dimensions, placement: Placement
     best.leg1 = largest(shortest, wanted.leg1, |leg| fits(0, with_leg(0, legs, leg)))?;
     best.leg2 = largest(shortest, wanted.leg2, |leg| fits(1, with_leg(1, legs, leg)))?;
     // Only what builds together is suggested.
-    if ![0, 1].into_iter().all(|side| fits(side, best)) {
+    if ![0, 1].into_iter().all(|side| builds(side, best)) {
         return None;
     }
     let sizes: Vec<String> =
