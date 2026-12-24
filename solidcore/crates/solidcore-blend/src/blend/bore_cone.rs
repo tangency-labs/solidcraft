@@ -387,8 +387,8 @@ pub fn rim_chamfer_estimate_of(b: &Brep, edges: &[EdgeId]) -> Result<Option<f64>
                     origin,
                     axis,
                     radius,
-                    tan_angle,
-                }) if tan_angle == 0.0 => bore = Some((origin, axis, radius.abs())),
+                    tan_angle: 0.0,
+                }) => bore = Some((origin, axis, radius.abs())),
                 _ => {}
             }
         }
