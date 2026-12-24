@@ -3947,7 +3947,8 @@ pub fn fix_uv_trim_curves_notified(
 
     // Not upstream (solidcraft#38397): meeting at the vertex's UV point takes an edge past its
     // tolerance. The trims may meet at the end of one of them instead ([`meet_at_an_end`]).
-    if let (false, Some(curr), Some(prev)) = (on_seam, &curr_before, &prev_before) {
+    let at_vertex = on_seam || k.trims_meet_at_vertex();
+    if let (false, Some(curr), Some(prev)) = (at_vertex, &curr_before, &prev_before) {
         let ends = [
             EndToMeet {
                 eu: eu_current,
