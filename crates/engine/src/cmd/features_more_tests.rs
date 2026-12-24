@@ -10701,6 +10701,29 @@ fn a_connector_where_a_section_crosses_itself_is_on_the_curve_it_names() {
     }
 }
 
+/// `timeline.edit` that gives a saved loft other sections, and says nothing of its connectors, puts
+/// the connectors on the curves they name, as the same loft made new has them (#36244): the
+/// sections of the loft saved by 0.69.0, swapped, went on being joined at the wrong point.
+#[test]
+fn a_saved_loft_given_other_sections_takes_its_connectors_on_their_curves() {
+    let area = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["area_mm2"].as_f64().unwrap();
+    let curves = json!(["w1", "w2", "w3", "w4"]);
+    let swapped = json!([{"sketch": "B", "curves": curves}, {"sketch": "A", "curves": curves}]);
+    let connectors = json!([[{"curve": "w4", "at": 0.5}, {"curve": "w4", "at": 0.5}]]);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-connector-crossing-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "surface.loft", json!({"sections": swapped, "connectors": connectors, "body_name": "New"}));
+    let new = area(&mut s, "New");
+    // (an edit takes the sections as the document holds them)
+    let loft = s.doc.features.iter().find(|f| f.name == "Loft").unwrap();
+    let solidcraft_doc::FeatureKind::SurfaceLoft { sections, .. } = &loft.kind else { panic!("{:?}", loft.kind) };
+    let other: Vec<_> = sections.iter().rev().cloned().collect();
+    run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"sections": other}}));
+    let edited = area(&mut s, "L");
+    assert!((edited - new).abs() < 1e-6 * new, "edited: {edited}, made new: {new}");
+}
+
 /// A connector on a planar curve that crosses itself is at the fraction it names, not at the other
 /// pass through the same point (#36244). A's spline has six spans of equal share and passes (0,0) at
 /// 1/6 and 5/6; B's does not cross itself. What to expect comes from the same sections drawn in 3D

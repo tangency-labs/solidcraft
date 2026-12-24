@@ -5237,17 +5237,16 @@ fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
 /// edit or a redefine that leaves them and the sections as they were, so the loft keeps its shape;
 /// one given anew, or on other sections, is on the curve it names.
 pub(super) fn keep_connectors_nearest_for_the_same_points(before: &FeatureKind, after: &mut FeatureKind) {
-    let (was, now) = match (before, after) {
-        (FeatureKind::Loft { sections: s0, connectors: c0, .. }, FeatureKind::Loft { sections, connectors, .. }) if s0 == sections => {
-            (c0, connectors)
-        }
-        (FeatureKind::SurfaceLoft { sections: s0, connectors: c0, .. }, FeatureKind::SurfaceLoft { sections, connectors, .. }) if s0 == sections => {
-            (c0, connectors)
+    let (same, was, now) = match (before, after) {
+        (FeatureKind::Loft { sections: s0, connectors: c0, .. }, FeatureKind::Loft { sections, connectors, .. }) => (s0 == sections, c0, connectors),
+        (FeatureKind::SurfaceLoft { sections: s0, connectors: c0, .. }, FeatureKind::SurfaceLoft { sections, connectors, .. }) => {
+            (s0 == sections, c0, connectors)
         }
         _ => return,
     };
+    // `timeline.edit` carries the old connectors over with their marks, so other sections clear them.
     for c in now {
-        c.nearest = was.iter().any(|w| w.nearest && w.points == c.points);
+        c.nearest = same && was.iter().any(|w| w.nearest && w.points == c.points);
     }
 }
 
