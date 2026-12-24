@@ -3763,3 +3763,340 @@ fn opening_does_not_settle_link_replaced_between_digest_check_and_update_links_r
     assert!((volume(&mut reopened_top) - 1000.0).abs() < 1e-3);
     assert!(!reopened_top.is_dirty());
 }
+
+/// A part of a test assembly: its component's name, its box (length, width, height), the box's
+/// corner and how far along Y each further placement of it goes.
+type StepPart = (&'static str, [f64; 3], [f64; 2], &'static [f64]);
+
+/// Write `parts` to `path` as a STEP assembly.
+fn export_step_parts(path: &Path, parts: &[StepPart]) {
+    let mut source = Session::default();
+    for (name, size, at, further) in parts {
+        run(
+            &mut source,
+            "solid.box",
+            json!({"length": size[0], "width": size[1], "height": size[2], "corner": [at[0], at[1], 0], "body_name": name}),
+        );
+        run(&mut source, "component.create", json!({"name": name, "parent": "root", "activate": false}));
+        run(&mut source, "component.move_bodies", json!({"bodies": [name], "component": name}));
+        for y in *further {
+            run(&mut source, "occurrence.copy", json!({"occurrence": format!("{name}:1"), "translate": [0, y, 0]}));
+        }
+    }
+    run(&mut source, "file.export", json!({"path": path}));
+}
+
+/// Two test points (12 mm3 each) and two capacitors (8 mm3 each), each pair one part placed twice.
+const STEP_V1: &[StepPart] = &[("TP", [2.0, 2.0, 3.0], [0.0, 0.0], &[15.0]), ("C", [4.0, 2.0, 1.0], [20.0, 0.0], &[15.0])];
+/// The second test point is another part (9 mm3), and so is the second capacitor (24 mm3).
+const STEP_V2: &[StepPart] = &[
+    ("TP", [2.0, 2.0, 3.0], [0.0, 0.0], &[]),
+    ("TPbig", [3.0, 3.0, 1.0], [0.0, 15.0], &[]),
+    ("C", [4.0, 2.0, 1.0], [20.0, 0.0], &[]),
+    ("Cbig", [4.0, 3.0, 2.0], [20.0, 15.0], &[]),
+];
+
+fn step_v1_boxes() -> Vec<[i64; 6]> {
+    mm(&[[0, 0, 0, 2, 2, 3], [0, 15, 0, 2, 17, 3], [20, 0, 0, 24, 2, 1], [20, 15, 0, 24, 17, 1]])
+}
+
+fn step_v2_boxes() -> Vec<[i64; 6]> {
+    mm(&[[0, 0, 0, 2, 2, 3], [0, 15, 0, 3, 18, 1], [20, 0, 0, 24, 2, 1], [20, 15, 0, 24, 18, 2]])
+}
+
+/// The names of the components that are placed, one for each placement, sorted.
+fn placed_names(s: &Session) -> Vec<String> {
+    let mut names: Vec<String> =
+        s.doc.occurrences.iter().filter_map(|o| s.doc.components.iter().find(|c| c.id == o.component)).map(|c| c.name.clone()).collect();
+    names.sort();
+    names
+}
+
+/// Update Links on a STEP file in which a part placed twice is now placed once, beside a new
+/// part, gives what a new insert of the file gives (#37184).
+#[test]
+fn update_links_drops_the_step_placements_and_parts_the_file_no_longer_has() {
+    for flatten in [false, true] {
+        let dir = scratch(if flatten { "step-places-flat" } else { "step-places" });
+        let step = dir.join("board.step");
+        export_step_parts(&step, STEP_V1);
+        let mut s = Session::default();
+        let comp = run(&mut s, "file.insert_step", json!({"path": step, "flatten": flatten}))["component"].as_u64().unwrap();
+        assert_eq!(boxes(&s), step_v1_boxes(), "flatten {flatten}");
+        let first = placed_names(&s);
+        let kept = (!flatten).then(|| (component(&s, "TP"), component(&s, "C")));
+        let kept_places = kept.map(|(tp, c)| (placements(&s, tp, comp)[0], placements(&s, c, comp)[0]));
+
+        export_step_parts(&step, STEP_V2);
+        let reply = run(&mut s, "component.update_links", json!({}));
+        let mut fresh = Session::default();
+        run(&mut fresh, "file.insert_step", json!({"path": step, "flatten": flatten}));
+        assert_eq!(boxes(&s), step_v2_boxes(), "flatten {flatten}: {reply}");
+        assert_eq!(boxes(&s), boxes(&fresh), "flatten {flatten}: {reply}");
+        assert_eq!(placed_names(&s), placed_names(&fresh), "flatten {flatten}: {reply}");
+        assert!((volume(&mut s) - 53.0).abs() < 1e-6, "flatten {flatten}: {}", volume(&mut s));
+        if let (Some((tp, c)), Some(places)) = (kept, kept_places) {
+            assert_eq!((component(&s, "TP"), component(&s, "C")), (tp, c));
+            assert_eq!((placements(&s, tp, comp), placements(&s, c, comp)), (vec![places.0], vec![places.1]));
+            assert!(reply["warnings"].to_string().contains("no longer has these placements"), "{reply}");
+        }
+
+        // Back again: the new parts go, with their components, and the second placements return.
+        export_step_parts(&step, STEP_V1);
+        let reply = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(boxes(&s), step_v1_boxes(), "flatten {flatten}: {reply}");
+        assert_eq!(placed_names(&s), first, "flatten {flatten}: {reply}");
+        assert!((volume(&mut s) - 40.0).abs() < 1e-6, "flatten {flatten}: {}", volume(&mut s));
+        if !flatten {
+            assert!(reply["warnings"].to_string().contains("no longer has these parts"), "{reply}");
+            assert!(!s.doc.components.iter().any(|c| c.name == "TPbig" || c.name == "Cbig"), "{reply}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A feature on a part the new file still has stays on it through Update Links, and a design
+/// that links the part then gets what the part now holds (#37184).
+#[test]
+fn update_links_keeps_a_feature_on_a_step_part_that_stays() {
+    let dir = scratch("step-kept-feature");
+    let (step, part, top) = (dir.join("board.step"), dir.join("part.sc"), dir.join("top.sc"));
+    export_step_parts(&step, STEP_V1);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    // A 1 x 1 x 3 notch out of the first test point's corner: 9 mm3 of 12 stay in each placement.
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 3, "corner": [0, 0, 0], "operation": "cut", "targets": ["TP"]}));
+    assert!((volume(&mut s) - 34.0).abs() < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "file.save", json!({"path": part}));
+    let mut host = Session::default();
+    run(&mut host, "component.insert_design", json!({"path": part, "structure": true}));
+    run(&mut host, "file.save", json!({"path": top}));
+
+    export_step_parts(&step, STEP_V2);
+    let reply = run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 50.0).abs() < 1e-6, "{} {reply}", volume(&mut s));
+    assert_eq!(boxes(&s), step_v2_boxes(), "{reply}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{reply}");
+    run(&mut s, "file.save", json!({}));
+
+    let mut host = open(&top);
+    let reply = run(&mut host, "component.update_links", json!({}));
+    assert_eq!(boxes(&host), step_v2_boxes(), "{reply}");
+    assert!((volume(&mut host) - 50.0).abs() < 1e-6, "{} {reply}", volume(&mut host));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A body a later feature removes keeps its place in the order the linked file's bodies are
+/// read in, so each body left goes to its own part's component on Update Links (#37184).
+#[test]
+fn update_links_keeps_step_bodies_with_their_parts_after_one_is_removed() {
+    let dir = scratch("step-removed-body");
+    let step = dir.join("board.step");
+    export_step_parts(&step, &[("A", [2.0, 2.0, 3.0], [0.0, 0.0], &[]), ("B", [4.0, 2.0, 1.0], [20.0, 0.0], &[15.0])]);
+    let mut s = Session::default();
+    let comp = run(&mut s, "file.insert_step", json!({"path": step}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.remove", json!({"bodies": ["A"]}));
+    let b = component(&s, "B");
+
+    export_step_parts(&step, &[("A", [2.0, 2.0, 3.0], [0.0, 0.0], &[]), ("B", [4.0, 2.0, 2.0], [20.0, 0.0], &[15.0])]);
+    let reply = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(boxes(&s), mm(&[[20, 0, 0, 24, 2, 2], [20, 15, 0, 24, 17, 2]]), "{reply}");
+    assert_eq!((component(&s, "B"), placements(&s, b, comp).len()), (b, 2), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A placement the design deleted stays deleted through Update Links, when another part changed
+/// and when the file moved the part's placements and added one, and through a second update
+/// (#37184).
+///
+/// "B" is 4 x 2 x 1 at x = 20 and placed along Y. First it is placed at y = 0, 15 and 30, and the
+/// second placement is deleted: y = 0 and 30 stay. Where only "A" grows, B stays there. Where the
+/// file moves B's box to y = 5 and places it 0, 20, 40 and 60 further on (y = 5, 25, 45, 65), the
+/// deleted second placement (25) stays out: the first is at 5, the third at 45 and the new fourth
+/// at 65.
+#[test]
+fn update_links_keeps_a_deleted_step_placement_deleted() {
+    let file = |height: f64, y: f64, further: &'static [f64]| -> [StepPart; 3] {
+        [("A", [2.0, 2.0, height], [0.0, 0.0], &[]), ("B", [4.0, 2.0, 1.0], [20.0, y], further), ("D", [1.0, 1.0, 1.0], [40.0, 0.0], &[])]
+    };
+    let design = |height: i64, ys: &[i64]| {
+        let mut boxes = vec![[0, 0, 0, 2, 2, height], [40, 0, 0, 41, 1, 1]];
+        boxes.extend(ys.iter().map(|y| [20, *y, 0, 24, *y + 2, 1]));
+        mm(&boxes)
+    };
+    let cases: [(&str, f64, &'static [f64], &[i64]); 2] =
+        [("step-deleted-place", 0.0, &[15.0, 30.0], &[0, 30]), ("step-deleted-place-moved", 5.0, &[20.0, 40.0, 60.0], &[5, 45, 65])];
+    for (label, y, further, ys) in cases {
+        let dir = scratch(label);
+        let step = dir.join("board.step");
+        export_step_parts(&step, &file(3.0, 0.0, &[15.0, 30.0]));
+        let mut s = Session::default();
+        let comp = run(&mut s, "file.insert_step", json!({"path": step}))["component"].as_u64().unwrap();
+        run(&mut s, "component.unlock", json!({"component": comp}));
+        run(&mut s, "selection.delete", json!({"occurrences": ["B:2"]}));
+        assert_eq!(boxes(&s), design(3, &[0, 30]), "{label}");
+
+        for (height, grown) in [(4, 4.0), (5, 5.0)] {
+            export_step_parts(&step, &file(grown, y, further));
+            let reply = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(boxes(&s), design(height, ys), "{label}: {reply}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Parts whose components the design deleted come back, with their components, while the
+/// changed file still has them (#37184).
+#[test]
+fn update_links_restores_step_parts_after_every_component_was_deleted() {
+    let dir = scratch("step-all-deleted");
+    let step = dir.join("board.step");
+    export_step_parts(&step, STEP_V1);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    run(&mut s, "component.delete", json!({"component": "TP"}));
+    run(&mut s, "component.delete", json!({"component": "C"}));
+    assert_eq!(boxes(&s), mm(&[]));
+
+    export_step_parts(&step, STEP_V2);
+    let reply = run(&mut s, "component.update_links", json!({}));
+    let mut fresh = Session::default();
+    run(&mut fresh, "file.insert_step", json!({"path": step}));
+    assert_eq!(boxes(&s), step_v2_boxes(), "{reply}");
+    assert_eq!(placed_names(&s), placed_names(&fresh), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Write an assembly of a 2 x 2 x 3 box "A" at the origin and a 1 x 1 x 1 box "B" at x = 10,
+/// the component of `inner` inside the component of `outer`.
+fn export_step_nest(path: &Path, outer: &str, inner: &str) {
+    let mut source = Session::default();
+    for (name, size, x) in [("A", [2, 2, 3], 0), ("B", [1, 1, 1], 10)] {
+        run(&mut source, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": [x, 0, 0], "body_name": name}));
+    }
+    run(&mut source, "component.create", json!({"name": outer, "parent": "root", "activate": false}));
+    run(&mut source, "component.create", json!({"name": inner, "parent": outer, "activate": false}));
+    for name in [outer, inner] {
+        run(&mut source, "component.move_bodies", json!({"bodies": [name], "component": name}));
+    }
+    run(&mut source, "file.export", json!({"path": path}));
+}
+
+/// A file that nests two parts the other way round updates: the old placement goes before the
+/// new one is made (#37184).
+#[test]
+fn update_links_reverses_the_nesting_of_two_step_parts() {
+    let dir = scratch("step-nesting");
+    let step = dir.join("board.step");
+    export_step_nest(&step, "A", "B");
+    let mut s = Session::default();
+    let comp = run(&mut s, "file.insert_step", json!({"path": step}))["component"].as_u64().unwrap();
+    let (a, b) = (component(&s, "A"), component(&s, "B"));
+
+    export_step_nest(&step, "B", "A");
+    let reply = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(boxes(&s), mm(&[[0, 0, 0, 2, 2, 3], [10, 0, 0, 11, 1, 1]]), "{reply}");
+    assert_eq!((component(&s, "A"), component(&s, "B")), (a, b), "{reply}");
+    assert_eq!((placements(&s, b, comp).len(), placements(&s, a, b).len()), (1, 1), "{reply}");
+    assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == a || o.component == b).count(), 2, "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A placement the user moved to where the file now puts another one is not taken for that one
+/// (#37184).
+#[test]
+fn update_links_does_not_take_a_moved_step_placement_by_its_place() {
+    let dir = scratch("step-moved-place");
+    let step = dir.join("board.step");
+    export_step_parts(&step, &[("P", [2.0, 2.0, 3.0], [0.0, 0.0], &[10.0])]);
+    let mut s = Session::default();
+    let comp = run(&mut s, "file.insert_step", json!({"path": step}))["component"].as_u64().unwrap();
+    run(&mut s, "component.unlock", json!({"component": comp}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "translate": [0, 20, 0]}));
+
+    export_step_parts(&step, &[("P", [2.0, 2.0, 3.0], [0.0, 0.0], &[20.0])]);
+    let reply = run(&mut s, "component.update_links", json!({}));
+    let p = component(&s, "P");
+    let y: Vec<(&str, i64)> = s
+        .doc
+        .occurrences
+        .iter()
+        .filter(|o| o.component == p && o.parent == comp)
+        .map(|o| (o.name.as_str(), (o.transform[3][1] * 1e3).round() as i64))
+        .collect();
+    assert_eq!(y, [("P:1", 20_000), ("P:2", 20_000)], "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part the file no longer has stays placed while the design has a body of its own in it
+/// (#37184).
+#[test]
+fn update_links_keeps_a_removed_step_part_placed_while_it_holds_design_content() {
+    let dir = scratch("step-removed-with-content");
+    let step = dir.join("board.step");
+    let a: StepPart = ("A", [2.0, 2.0, 3.0], [0.0, 0.0], &[]);
+    export_step_parts(&step, &[a, ("B", [4.0, 2.0, 1.0], [20.0, 0.0], &[15.0])]);
+    let mut s = Session::default();
+    let comp = run(&mut s, "file.insert_step", json!({"path": step}))["component"].as_u64().unwrap();
+    let b = component(&s, "B");
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    export_step_parts(&step, &[a]);
+    let reply = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(boxes(&s), mm(&[[0, 0, 0, 2, 2, 3], [40, 0, 0, 41, 1, 1]]), "{reply}");
+    assert_eq!(placements(&s, b, comp).len(), 1, "{reply}");
+    assert!(reply["warnings"].to_string().contains("components stay"), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `text`, a STEP file, with every instance number raised by `by`: its data lines.
+fn step_data_from(text: &str, by: u64) -> String {
+    let data = text.split_once("DATA;").and_then(|(_, rest)| rest.rsplit_once("ENDSEC;")).map(|(data, _)| data).unwrap();
+    let mut parts = data.split('#');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let end = part.find(|c: char| !c.is_ascii_digit()).unwrap_or(part.len());
+        let (digits, rest) = part.split_at(end);
+        out.push('#');
+        if !digits.is_empty() {
+            out.push_str(&(digits.parse::<u64>().unwrap() + by).to_string());
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// Write a STEP file of two roots: an assembly holding the part "B" (2 x 2 x `height`, the
+/// file's first body) and a lone box.
+fn export_step_two_roots(path: &Path, height: f64) {
+    export_step_parts(path, &[("B", [2.0, 2.0, height], [0.0, 0.0], &[])]);
+    let first = std::fs::read_to_string(path).unwrap();
+    let mut other = Session::default();
+    run(&mut other, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [10, 0, 0]}));
+    run(&mut other, "file.export", json!({"path": path}));
+    let second = step_data_from(&std::fs::read_to_string(path).unwrap(), 1_000_000);
+    let at = first.rfind("ENDSEC;").unwrap();
+    std::fs::write(path, format!("{}{second}{}", &first[..at], &first[at..])).unwrap();
+}
+
+/// A selected body of a file with several roots keeps its root's component on Update Links, and
+/// no second one is made (#37184).
+#[test]
+fn update_links_keeps_the_root_component_of_a_selected_step_body() {
+    let dir = scratch("step-selected-root");
+    let step = dir.join("board.step");
+    export_step_two_roots(&step, 3.0);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": step, "body_index": 0}));
+    assert!((volume(&mut s) - 12.0).abs() < 1e-6, "{}", volume(&mut s));
+    let components = |s: &Session| s.doc.components.iter().map(|c| (c.id, c.parent)).collect::<Vec<_>>();
+    let (before, placed) = (components(&s), placed_names(&s));
+
+    export_step_two_roots(&step, 4.0);
+    let reply = run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 16.0).abs() < 1e-6, "{} {reply}", volume(&mut s));
+    assert_eq!((components(&s), placed_names(&s)), (before, placed), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

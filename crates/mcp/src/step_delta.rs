@@ -189,7 +189,7 @@ mod tests {
     /// the first, a parameter change that makes the hole fail, and an undo.
     #[test]
     fn the_session_s_delta_is_the_one_read_through_the_control_channel() {
-        let mut h = crate::backend::Headless::default();
+        let mut h = crate::tests::plain_headless();
         let read = |h: &mut crate::backend::Headless| Snapshot(Arc::new(StepState::read(read_bodies(h), read_failing(h))));
         let steps = [
             ("parameters.change", json!({"name": "depth", "expression": "10 mm"})),

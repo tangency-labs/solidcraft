@@ -8246,7 +8246,7 @@
   "ui.graphics_custom": "사용자 지정",
   "ui.graphics_performance": "성능",
   "ui.graphics_preset": "그래픽 프리셋",
-  "ui.graphics_preset_help": "품질: 앰비언트 오클루전, 세밀한 표시 품질, 적응형 2× 슈퍼샘플링. 성능: 앰비언트 오클루전 끄기, 보통 표시 품질, 슈퍼샘플링 끄기. 수동 변경 시 사용자 지정으로 표시됩니다. MSAA는 유지됩니다.",
+  "ui.graphics_preset_help": "기본값: 앰비언트 오클루전, 보통 표시 품질, 슈퍼샘플링 끄기. 품질: 앰비언트 오클루전, 세밀한 표시 품질, 적응형 2× 슈퍼샘플링. 성능: 앰비언트 오클루전 끄기, 보통 표시 품질, 슈퍼샘플링 끄기. 수동 변경 시 사용자 지정으로 표시됩니다. MSAA는 유지됩니다.",
   "ui.graphics_quality": "품질",
   "ui.grid_follows_view": "격자가 뷰를 따라감",
   "ui.grid_follows_view_hint": "측면 뷰에서는 지면 대신 마주 보는 수직 평면에 격자를 표시합니다",

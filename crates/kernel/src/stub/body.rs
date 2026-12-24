@@ -14,9 +14,6 @@ use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonic
 use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, WallLimits};
 
 pub use solidcraft_kernel_api::BoolOp;
-
-/// A box enclosing an edge's exact curve, least corner then greatest; `None` where there is none.
-pub type EdgeBox = Option<([f64; 3], [f64; 3])>;
 pub use solidcraft_kernel_api::body_values::{
     BodyDistance, BoundaryEdge, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PhysicalMaterial, PointClass, RayPick,
     UsePcurve,
@@ -970,22 +967,6 @@ impl Body {
         refused("closest to a point")
     }
 
-    /// A box for each edge that encloses its exact curve.
-    ///
-    /// # Errors
-    /// Always, in the stub build.
-    pub fn edge_boxes(&self) -> Result<Vec<EdgeBox>> {
-        refused("edge boxes")
-    }
-
-    /// The edge nearest `p` and its distance, pruned by the edge boxes.
-    ///
-    /// # Errors
-    /// Always, in the stub build.
-    pub fn nearest_edge_by_boxes(&self, _boxes: &[EdgeBox], _p: [f64; 3], _solves: &mut usize) -> Result<Option<(usize, f64)>> {
-        refused("nearest edge")
-    }
-
     /// The points of faces `faces` nearest each of `points`.
     ///
     /// # Errors
@@ -1258,6 +1239,15 @@ impl Body {
     /// Always: the stub's refusal.
     pub fn material_points(&self, _max: usize) -> Result<Vec<Vec3>> {
         refused("Body::material_points")
+    }
+
+    /// Points on its faces with the area each stands for: refused, the stub has no kernel to
+    /// evaluate a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn area_samples(&self, _spacing: f64, _max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        refused("Body::area_samples")
     }
 
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the

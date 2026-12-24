@@ -10,7 +10,10 @@
 //! like a linked offset; a corner's arc is exact. Every pair of fitted spans is proven
 //! apart except at the nodes they share. The result is ordinary curves: it is not linked
 //! to its source.
-use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point, too_many_pieces};
+use super::{
+    Certificate, H, MAX_CHAIN_PIECES, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point,
+    too_many_pieces,
+};
 use crate::{CurveKind, Sketch, fit_beziers_mode};
 use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
@@ -21,6 +24,11 @@ const MAX_SAMPLES: usize = 32_768;
 const MAX_CROSSINGS: usize = 256;
 /// Pairs compared while searching for crossings and while proving the result simple.
 const MAX_PAIR_WORK: usize = 4_000_000;
+/// Chunk box pairs passed over while searching a long outline ([`Raw::long`]) for crossings.
+const MAX_LONG_BOX_PAIRS: usize = 64_000_000;
+/// The most source pieces of a long outline ([`Raw::long`]) fitted as one spline, which holds
+/// at most [`crate::MAX_SPLINE_POINTS`] points.
+const RUN_PIECES: usize = 128;
 /// Source parameter below which a piece of a kept arc is too short to fit on its own.
 const SLIVER: f64 = 1e-6;
 /// The widest source gap between consecutive chained curves.
@@ -74,6 +82,8 @@ struct Raw {
     curves: Vec<usize>,
     d: f64,
     closed: bool,
+    /// The sources have more than [`MAX_PIECES`] exact pieces in all.
+    long: bool,
 }
 
 /// What a source piece was drawn as.
@@ -183,15 +193,15 @@ impl Raw {
                 };
                 let exact = exact_pieces(piece)?;
                 count = count.saturating_add(exact.len());
-                if count <= MAX_PIECES {
+                if count <= MAX_CHAIN_PIECES {
                     seg_kinds.extend(std::iter::repeat_n(kind, exact.len()));
                     seg_curves.extend(std::iter::repeat_n(place, exact.len()));
                     segs.extend(exact);
                 }
             }
         }
-        if count > MAX_PIECES {
-            return Err(too_many_pieces(count, order.len()));
+        if count > MAX_CHAIN_PIECES {
+            return Err(too_many_pieces(count, order.len(), MAX_CHAIN_PIECES));
         }
         // The joints as given, before any stationary tail is replaced.
         let ends: Vec<(Vec2, Vec2)> = segs.iter().map(|s: &Seg2| (s.point_at(0.0), s.point_at(1.0))).collect();
@@ -248,7 +258,7 @@ impl Raw {
                 curves.push(place);
             }
         }
-        Ok(Self { pieces, kinds, curves, d, closed })
+        Ok(Self { pieces, kinds, curves, d, closed, long: count > MAX_PIECES })
     }
 }
 
@@ -581,15 +591,19 @@ fn crossings(raw: &Raw, us: &[f64], pts: &[Vec2]) -> Result<Vec<Crossing>> {
             }
         }
     } else {
-        // The full scan, which counts every pair it passes, tested or not.
-        let mut work = 0usize;
+        // The full scan, which counts every pair it passes, tested or not. A long outline has
+        // too many pairs for that: only the overlapping ones, which are searched, count against
+        // the pair budget, and passing over the others has a budget of its own.
+        let (mut passed, mut work) = (0usize, 0usize);
         for (ca, a) in boxes.iter().enumerate() {
             for (cb, b) in boxes.iter().enumerate().skip(ca) {
-                work += 1;
-                if work > MAX_PAIR_WORK {
+                passed += 1;
+                work += usize::from(!raw.long);
+                if work > MAX_PAIR_WORK || passed > MAX_LONG_BOX_PAIRS {
                     return Err(bad("offset crossing search work limit exceeded"));
                 }
                 if boxes_overlap(a, b) {
+                    work += usize::from(raw.long);
                     search(ca, cb)?;
                 }
             }
@@ -1017,6 +1031,11 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
             && !pieces.get(end - 1).zip(pieces.get(end)).is_some_and(|(a, b)| splits(a, b))
         {
             end += 1;
+        }
+        // One spline cannot hold a long outline's run: it is fitted in near-equal parts.
+        if raw.long {
+            let length = end - start;
+            end = start + length.div_ceil(length.div_ceil(RUN_PIECES));
         }
         let run = pieces.get(start..end).ok_or_else(|| bad("offset run out of range"))?;
         let (piece, from, to) = run.last().copied().ok_or_else(|| bad("empty offset run"))?;
@@ -1808,14 +1827,17 @@ impl Sketch {
             }
             Err(error) => error,
         };
-        let Ok(raw) = Raw::chain(self, &[(source, forward)], distance) else {
-            return Err(plain);
+        let raw = match Raw::chain(self, &[(source, forward)], distance) {
+            Ok(raw) => raw,
+            // Past the trimmed offset's limit, its refusal is the one that says what is taken.
+            Err(error) => return Err(if self.exact_pieces(source).len() > MAX_CHAIN_PIECES { error } else { plain }),
         };
         let us = samples(&raw);
         // A corner of the curve itself (a closed spline's seam, #26196, or an interior kink) has no
         // linked offset on either side: like a chain's corner, it is rounded where it is outer.
         let cornered = raw.pieces.iter().any(|p| matches!(p, Src::Corner { .. }));
-        match self.add_trimmed_offset(&raw, &us, !cornered, None) {
+        // A long closed curve has no linked offset either, so it may have nothing to trim.
+        match self.add_trimmed_offset(&raw, &us, !cornered && !raw.long, None) {
             Ok(curves) => Ok(FreeformOffsetOutput::Unlinked(curves)),
             Err(Trim::NothingToTrim) => Err(explain(self, &[(source, forward)], &raw, &us, distance, plain)),
             Err(Trim::Failed(error)) => Err(explain(self, &[(source, forward)], &raw, &us, distance, error)),
@@ -2258,9 +2280,93 @@ mod tests {
         (0.0, 0.0),
     ];
 
+    /// #35681: the outline of a 150 x 50 face whose top edge was projected as a spline of 301
+    /// fit points (300 pieces) along the straight line. Offset 8.2 mm inwards it is the
+    /// rectangle from (8.2, 8.2) to (141.8, 41.8): 150 - 8.2 and 50 - 8.2.
+    #[test]
+    fn an_outline_with_a_spline_of_300_pieces_offsets() {
+        let mut sk = Sketch::new();
+        let mut point = |x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let (a, b) = (point(0.0, 0.0), point(150.0, 0.0));
+        let top: Vec<usize> = (0..=300).map(|i| point(150.0 - 0.5 * f64::from(i), 50.0)).collect();
+        let (c, d) = (top[0], top[300]);
+        let mut add = |kind| sk.add_curve(kind, None).unwrap();
+        let bottom = add(CurveKind::Line { a, b });
+        let right = add(CurveKind::Line { a: b, b: c });
+        let spline = add(CurveKind::Spline { pts: top, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() });
+        let left = add(CurveKind::Line { a: d, b: a });
+        let curves = sk.offset_freeform_chain(&[(bottom, true), (right, true), (spline, true), (left, true)], 8.2).unwrap();
+        let mut ends = Vec::new();
+        for curve in &curves {
+            let segs = sk.exact_pieces(*curve);
+            ends.extend([segs.first().unwrap().start(), segs.last().unwrap().end()]);
+            for seg in segs {
+                for j in 0..=8 {
+                    let p = seg.point_at(f64::from(j) / 8.0);
+                    let outside = (8.2 - p.x).max(p.x - 141.8).max(8.2 - p.y).max(p.y - 41.8);
+                    // On the rectangle: not outside it, and on one of its four sides.
+                    assert!(outside.abs() < OFFSET_TOLERANCE, "{p:?}");
+                }
+            }
+        }
+        for corner in [Vec2::new(8.2, 8.2), Vec2::new(141.8, 8.2), Vec2::new(141.8, 41.8), Vec2::new(8.2, 41.8)] {
+            assert!(ends.iter().any(|end| end.dist(corner) < OFFSET_TOLERANCE), "no curve ends at {corner:?}");
+        }
+    }
+
+    /// #35681: a closed spline through 300 points of a circle of radius 30 has more pieces than
+    /// a linked offset takes, and nothing to trim. 2 mm inwards it is the circle of radius 28.
+    #[test]
+    fn a_closed_spline_of_300_pieces_offsets() {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<usize> = (0..300)
+            .map(|i| {
+                let a = f64::from(i) / 300.0 * std::f64::consts::TAU;
+                sk.add_point(Vec2::new(30.0 * a.det_cos(), 30.0 * a.det_sin()), None).unwrap()
+            })
+            .collect();
+        pts.push(pts[0]);
+        let source =
+            sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, None).unwrap();
+        let ring = sk.exact_pieces(source);
+        let FreeformOffsetOutput::Unlinked(curves) = sk.offset_freeform(source, true, 2.0).unwrap() else { panic!("unlinked") };
+        // At the distance all along, and every end joined to another.
+        check_offset(&sk, &ring, &curves, 2.0, true);
+        let mut length = 0.0;
+        for curve in curves {
+            for seg in sk.exact_pieces(curve) {
+                for j in 0..=8 {
+                    let p = seg.point_at(f64::from(j) / 8.0);
+                    assert!((p.len() - 28.0).abs() < OFFSET_TOLERANCE, "{p:?}");
+                    if j > 0 {
+                        length += p.dist(seg.point_at(f64::from(j - 1) / 8.0));
+                    }
+                }
+            }
+        }
+        // Once round: 2π·28. The chords are short of the arc by far less than 0.01.
+        assert!((length - 28.0 * std::f64::consts::TAU).abs() < 0.1, "{length}");
+    }
+
+    /// An offset of more curves than a saved sketch may record is refused when it is made, not
+    /// when the design is opened again.
+    #[test]
+    fn an_offset_of_too_many_curves_is_not_recorded() {
+        let mut sk = Sketch::new();
+        let (a, b) = (sk.add_point(Vec2::new(0.0, 0.0), None).unwrap(), sk.add_point(Vec2::new(1.0, 0.0), None).unwrap());
+        let line = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        let before = sk.clone();
+        for (sources, outputs) in [(513, 1), (1, 513)] {
+            let error = sk.record_freeform_chain_offset(&vec![(line, true); sources], &vec![line; outputs], 1.0).unwrap_err().to_string();
+            assert!(error.contains("513 curves") && error.contains("at most 512"), "{error}");
+            assert_eq!(sk, before);
+        }
+    }
+
     /// #30286: a chain of two splines of 130 fit points each (the halves of an ellipse) has
-    /// more pieces in all than an offset takes. The refusal says how many it has, the limit and
-    /// how to get under it, as it does for one curve, and leaves the sketch as it was.
+    /// 129 pieces each. Sixteen of them are 2064 pieces, more in all than an offset takes. The
+    /// refusal says how many it has, the limit and how to get under it, as it does for one
+    /// curve, and leaves the sketch as it was.
     #[test]
     fn a_chain_with_too_many_pieces_names_its_count_the_limit_and_the_remedy() {
         let mut sk = Sketch::new();
@@ -2274,16 +2380,16 @@ mod tests {
         };
         let upper = half(&mut sk, points[..130].to_vec());
         let lower = half(&mut sk, points[129..].iter().copied().chain([points[0]]).collect());
-        let order = [(upper, true), (lower, true)];
+        let order = [(upper, true), (lower, true)].repeat(8);
         let pieces: usize = order.iter().map(|(curve, _)| sk.exact_pieces(*curve).len()).sum();
-        assert!(sk.exact_pieces(upper).len() <= MAX_PIECES && pieces > MAX_PIECES, "{pieces}");
+        assert_eq!(pieces, 2064);
         let before = sk.clone();
         let error = sk.offset_freeform_chain(&order, -0.5).unwrap_err().to_string();
         // #32834: both curves may have been picked explicitly with Chain already off.
         assert!(error.contains("pick fewer curves"), "{error}");
         // One pick with Chain on can also expand to this same pair.
         assert!(error.contains("only the selected curves"), "{error}");
-        for part in [format!("{pieces} pieces"), format!("at most {MAX_PIECES}"), "sketch.spline.fit_tolerance".into(), "Chain".into()] {
+        for part in [format!("{pieces} pieces"), format!("at most {MAX_CHAIN_PIECES}"), "sketch.spline.fit_tolerance".into(), "Chain".into()] {
             assert!(error.contains(&part), "{part}: {error}");
         }
         assert_eq!(sk, before);

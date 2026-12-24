@@ -484,6 +484,21 @@ pub fn set_tolerance(
 ///
 /// Those of [`set_tolerance`]; [`SolidError::NotFound`] for a dangling id.
 pub fn cover_widest_tolerance(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let widest = widest_tolerance(b)?;
+    let ratio = crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
+    if !widest.is_finite() || widest < ratio * b.tolerance() {
+        return Ok(false);
+    }
+    set_tolerance(k, b, widest * 1.01 / ratio, true, true)?;
+    Ok(true)
+}
+
+/// Not upstream: the widest tolerance of `b`'s faces, edges and vertices; 0 for a body with none.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn widest_tolerance(b: &Brep) -> Result<f64> {
     let mut widest = 0.0_f64;
     for f in brep_faces(b)? {
         widest = widest.max(b.face(f)?.tolerance);
@@ -494,12 +509,7 @@ pub fn cover_widest_tolerance(k: &Kernel, b: &mut Brep) -> Result<bool> {
     for v in brep_vertices(b, None)? {
         widest = widest.max(b.vertex(v)?.tolerance);
     }
-    let ratio = crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
-    if !widest.is_finite() || widest < ratio * b.tolerance() {
-        return Ok(false);
-    }
-    set_tolerance(k, b, widest * 1.01 / ratio, true, true)?;
-    Ok(true)
+    Ok(widest)
 }
 
 // ---- UV trim curves -----------------------------------------------------------------------

@@ -1,1 +1,0 @@
-make: cover_coincident_surface drops the 2% sample-boundary pad on sides that push into a folding continuation while keeping genuine continuation folds refused

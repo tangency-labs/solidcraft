@@ -144,6 +144,14 @@ pub fn polar_boxes_built() -> u64 {
     solidcore::surface::surface_cache::p1::polar_boxes_built()
 }
 
+/// How many times the kernel looked for a closest point near a place where a surface comes
+/// together, on this thread so far: a count of work as [`polar_boxes_built`] is (each builds
+/// curves of the surface anew), read by tests only.
+#[must_use]
+pub fn singular_inversions() -> u64 {
+    solidcore::surface::surface::p8::singular_inversions()
+}
+
 /// The fuel over this thread's ops calls, to hand to the threads its work starts.
 #[must_use]
 pub fn current() -> Fuel {

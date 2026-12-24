@@ -607,3 +607,158 @@ fn walls_meeting_across_the_offset_method_are_refused_where_they_meet() {
     .unwrap();
     solid(&k, result);
 }
+
+/// A corner of a chain of lines, rounded to `r` (0 for sharp).
+type Corner = (Vec3, f64);
+
+/// The closed counterclockwise outline through `corners` (every angle a right one), each
+/// rounded to its radius by an arc tangent to both sides.
+fn rounded_outline(k: &Kernel, corners: &[Corner]) -> Vec<Curve> {
+    let n = corners.len();
+    let way = |i: usize| {
+        (corners[(i + 1) % n].0 - corners[i % n].0)
+            .unitize()
+            .unwrap()
+    };
+    let mut curves = Vec::new();
+    for i in 0..n {
+        let ((a, ra), (b, rb)) = (corners[i], corners[(i + 1) % n]);
+        let (u, v) = (way(i), way(i + 1));
+        let end = b - rb * u;
+        curves.push(Curve::from(
+            Line::create_line_segment(3, a + ra * u, end, None).unwrap(),
+        ));
+        if rb > 0.0 {
+            // the round's middle lies r / sqrt 2 either way from its centre
+            let mid = end + rb * v + rb * std::f64::consts::FRAC_1_SQRT_2 * (u - v);
+            let arc = Ellipse::circle_from_3_points(k, end, mid, b + rb * v, 3, false).unwrap();
+            curves.push(Curve::from(arc));
+        }
+    }
+    curves
+}
+
+/// The outline of a U 1 thick about the open path (0, 0), (0, 20), (`w`, 20), (`w`, `foot`),
+/// the path's corners rounded 1: 1.5 outside and 0.5 inside.
+fn thin_u(k: &Kernel, w: f64, foot: f64) -> Vec<Curve> {
+    rounded_outline(
+        k,
+        &[
+            (p(-0.5, 0.0), 0.0),
+            (p(0.5, 0.0), 0.0),
+            (p(0.5, 19.5), 0.5),
+            (p(w - 0.5, 19.5), 0.5),
+            (p(w - 0.5, foot), 0.0),
+            (p(w + 0.5, foot), 0.0),
+            (p(w + 0.5, 20.5), 1.5),
+            (p(-0.5, 20.5), 1.5),
+        ],
+    )
+}
+
+/// The integral over d from 0 to `d` of what the four rounds of [`thin_u`] add to its sharp
+/// outline moved out by d. A right corner rounded to r holds (1 - pi/4) r^2 between the arc
+/// and the corner: the outside rounds, of radius 1.5 + d, leave theirs out, and the inside
+/// ones, of radius 0.5 - d until that is used up, fill theirs.
+fn u_rounds(d: f64) -> f64 {
+    let cube = |x: f64| x * x * x;
+    let used = 0.5 - d.min(0.5);
+    2.0 * (1.0 - 0.25 * std::f64::consts::PI) * (cube(0.5) - cube(used) - cube(1.5 + d) + cube(1.5))
+        / 3.0
+}
+
+/// #38114: a U 1 thick, its corners rounded 1, drafted out over 10. The inside rounds, 0.5,
+/// are used up where d = z tan(angle) reaches 0.5, and the corners go on sharp from there.
+///
+/// Moved out by d, the sharp U is 1 + 2d thick along a middle line of 20 + d, 30, and
+/// 20 + d, so its section is (1 + 2d)(70 + 2d) = 70 + 142 d + 4 d^2, and with dz = dd / t
+/// and D = 10 t the solid is (70 D + 71 D^2 + 4/3 D^3 + rounds(D)) / t. At 5 degrees the
+/// rounds last 5.715 of the height, at 2 degrees all of it, and at tan = 0.05 they end just at
+/// the far end. The walls are the outline's 8 lines and 4 rounds, with 2 caps.
+#[test]
+fn an_inside_round_used_up_before_the_far_end_goes_on_as_a_sharp_corner() {
+    let slope = |degrees: f64| det::tan(degrees.to_radians());
+    for corner in [
+        OffsetCornerType::LinearExtension,
+        OffsetCornerType::CurveExtension,
+    ] {
+        for (t, height) in [
+            (slope(2.0), 10.0),
+            (slope(5.0), 10.0),
+            (slope(5.0), -10.0),
+            (0.05, 10.0),
+        ] {
+            let mut k = kernel();
+            let curves = thin_u(&k, 30.0, 0.0);
+            let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+            let result = create_taper_extrude_with_corner(
+                &mut k,
+                &refs,
+                height,
+                -det::atan(t).to_degrees(),
+                3,
+                corner,
+            )
+            .unwrap();
+            let (faces, v) = solid(&k, result);
+            assert_eq!(faces, 14, "slope {t} over {height}");
+            let d = 10.0 * t;
+            let sharp = 70.0 * d + 71.0 * d * d + 4.0 / 3.0 * d * d * d;
+            assert_rel(v, (sharp + u_rounds(d)) / t, 1e-9);
+        }
+    }
+}
+
+/// The same on an outside round: a 20 x 10 block with one corner rounded 0.5, drafted 5
+/// degrees in over 10. The section is (20 - 2d)(10 - 2d) = 200 - 60 d + 4 d^2 less
+/// (1 - pi/4)(0.5 - d)^2 while the round lasts, which is (1 - pi/4) 0.5^3 / 3 in all.
+#[test]
+fn an_outside_round_used_up_by_an_inward_draft_goes_on_as_a_sharp_corner() {
+    let mut k = kernel();
+    let corners = [
+        (p(0.0, 0.0), 0.0),
+        (p(20.0, 0.0), 0.5),
+        (p(20.0, 10.0), 0.0),
+        (p(0.0, 10.0), 0.0),
+    ];
+    let curves = rounded_outline(&k, &corners);
+    let (faces, v) = built(&mut k, &curves, 5.0, OffsetCornerType::LinearExtension);
+    assert_eq!(faces, 7);
+    let t = det::tan(5.0_f64.to_radians());
+    let d = 10.0 * t;
+    let sharp = 200.0 * d - 30.0 * d * d + 4.0 / 3.0 * d * d * d;
+    let round = (1.0 - 0.25 * std::f64::consts::PI) * 0.125 / 3.0;
+    assert_rel(v, (sharp - round) / t, 1e-9);
+}
+
+/// A U with its legs 4 apart drafted out 20 degrees: the inside rounds are used up at
+/// d = 0.5, and the slot between the legs, 3 wide, closes at d = 1.5.
+///
+/// With both feet level the slot is gone there, and the section goes on as one block. Until
+/// then it is (1 + 2d)(44 + 2d) = 44 + 90 d + 4 d^2, from there on
+/// (5 + 2d)(20.5 + 2d) = 102.5 + 51 d + 4 d^2, both 188 at d = 1.5.
+///
+/// With one foot 5 higher than the other the legs meet where the rest of the slot's mouth is
+/// open. That is refused at the point and the depth where they meet: in the middle, at the
+/// slot's end, y = 19.5 - 1.5, and at the height 1.5 / tan 20.
+#[test]
+fn a_slot_closing_above_its_used_up_rounds_closes_or_is_refused_at_its_depth() {
+    let mut k = kernel();
+    let t = det::tan(20.0_f64.to_radians());
+    let level = thin_u(&k, 4.0, 0.0);
+    let (_, v) = built(&mut k, &level, -20.0, OffsetCornerType::LinearExtension);
+    let d = 10.0 * t;
+    let open = 44.0 * 1.5 + 45.0 * 2.25 + 4.0 / 3.0 * 3.375;
+    let block = |d: f64| 102.5 * d + 25.5 * d * d + 4.0 / 3.0 * d * d * d;
+    let want = (open + block(d) - block(1.5) + u_rounds(d)) / t;
+    assert_rel(v, want, 1e-9);
+
+    let uneven = thin_u(&k, 4.0, 5.0);
+    let result = taper(&mut k, &uneven, -20.0, OffsetCornerType::LinearExtension);
+    let TaperExtrude::Refused(refusal) = result else {
+        panic!("built: {result:?}");
+    };
+    assert_eq!(refusal.reason, TaperCornerRefusal::WallCloses);
+    let at = Vec3::new(2.0, 18.0, 1.5 / t);
+    assert!(at.distance(refusal.corner) <= 1e-6, "{refusal:?}");
+}

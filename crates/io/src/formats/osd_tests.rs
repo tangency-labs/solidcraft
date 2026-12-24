@@ -95,6 +95,98 @@ fn round_parts_keep_every_facet() {
     }
 }
 
+/// The bodies of `state` written as an OSD file, and its meshes read back.
+fn there_and_back(state: &solidcraft_doc::ModelState) -> (Vec<u8>, Vec<MeshObject>) {
+    let bytes = crate::export(state, &[], crate::Format::from_name("a.osd").unwrap(), "a").unwrap();
+    let (objects, _) = read_osd(&bytes, "Part").unwrap();
+    (bytes, objects)
+}
+
+/// The bodies of an OSD file, as a design holds them.
+fn opened(name: &str) -> std::sync::Arc<solidcraft_doc::ModelState> {
+    let read = super::super::read_mesh(&fixture(name), &format!("{name}.osd"), &ReadOptions::default(), &mut |_| Err("no".into())).unwrap();
+    let mut doc = solidcraft_doc::Document::new("m");
+    doc.add_feature(read.import.feature.kind, None).unwrap();
+    let mut model = solidcraft_doc::Model::new();
+    model.evaluate(&doc);
+    model.state()
+}
+
+/// Opened and exported, each file keeps its triangles, colours and drawings, and the preamble
+/// its program wrote: the version's marks and the box around the model.
+#[test]
+fn an_export_of_what_was_opened_is_the_same_mesh() {
+    for name in ["Cube", "Assembly", "Flange", "Quill"] {
+        let (first, _) = read_osd(&fixture(name), "Part").unwrap();
+        let (bytes, second) = there_and_back(&opened(name));
+        assert_eq!(bytes[..PREAMBLE], fixture(name)[..PREAMBLE], "{name}");
+        assert_eq!(first.len(), second.len(), "{name}");
+        for (a, b) in first.iter().zip(&second) {
+            assert_eq!((&a.name, a.color, a.triangles.len(), extent(a)), (&b.name, b.color, b.triangles.len(), extent(b)), "{name}");
+            assert!(closed([b]) && (volume([a]) - volume([b])).abs() < 1e-6, "{name}: {}", volume([b]));
+        }
+    }
+    // Each drawing states its colour and a normal before its first corner, so it can be read alone.
+    let (bytes, _) = there_and_back(&opened("Assembly"));
+    let starts: Vec<usize> =
+        (0..bytes.len() - 20).filter(|i| bytes[*i..].starts_with(&[5, 1, 4]) && bytes[i + 15..].starts_with(&[0, 4, 0, 0, 0, 2])).collect();
+    assert_eq!(starts.len(), 3);
+    // Its three colours came in as a body each, and so are a drawing each.
+    let (_, block) = there_and_back(&opened("Colored"));
+    assert_eq!(block.len(), 3);
+    assert!(closed(&block) && (volume(&block) - 16.0 * 12.0 * 8.0).abs() < 1e-6);
+}
+
+/// A solid with a painted face is one drawing in two colours, closed over both. One without a
+/// colour is grey, not in the colour of the drawing before it, its round side shaded smooth.
+#[test]
+fn a_solid_is_written_with_the_colors_of_its_faces_and_smooth_normals() {
+    use solidcraft_kernel::{FacePaint, Paint};
+    let mut doc = solidcraft_doc::Document::new("m");
+    for x in ["0", "50"] {
+        let cylinder = solidcraft_doc::FeatureKind::Cylinder {
+            base: [x.into(), "0".into(), "0".into()],
+            axis: solidcraft_doc::dir_expr(Vec3::Z),
+            radius: "5".into(),
+            height: "10".into(),
+            operation: solidcraft_doc::Operation::NewBody,
+            references: Vec::new(),
+        };
+        doc.add_feature(cylinder, None).unwrap();
+    }
+    let mut model = solidcraft_doc::Model::new();
+    model.evaluate(&doc);
+    let mut state = (*model.state()).clone();
+    assert_eq!(state.bodies.len(), 2);
+    let blue = FacePaint { face: 0, color: [0., 0., 1.], opacity: 1., name: None };
+    let paint = Paint { opacity: 1., faces: vec![blue], name: None, layer: None };
+    state.bodies[0].body = state.bodies[0].body.clone().with_color(Some([1., 0., 0.])).with_paint(Some(paint));
+
+    let (_, objects) = there_and_back(&state);
+    let mut names: Vec<_> = objects.iter().map(|o| o.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Part 1 #0000FF", "Part 1 #FF0000", "Part 2"]);
+    let [a, b, grey] = objects.as_slice() else { panic!("three bodies") };
+    assert!(closed([a, b]) && !closed([a]) && closed([grey]));
+    assert!(grey.color.unwrap().iter().all(|x| (x - 0.7).abs() < 0.01), "{:?}", grey.color);
+    let mut round = 0;
+    for (t, normals) in grey.triangles.iter().zip(&grey.corner_normals).filter(|(_, n)| n[0].z.abs() < 0.5) {
+        // Each corner has the normal the cylinder has there, not that of its facet.
+        for (i, n) in t.iter().zip(normals) {
+            let p = grey.positions[*i as usize];
+            let off = *n - Vec3::new((p.x - 50.0) / 5.0, p.y / 5.0, 0.0);
+            assert!(off.dot(off) < 1e-10, "{n:?} at {p:?}");
+        }
+        round += 1;
+    }
+    assert!(round > 30);
+}
+
+#[test]
+fn an_export_without_triangles_is_refused() {
+    assert!(Stream::new().finish().is_err());
+}
+
 /// The file goes the way every mesh does, and comes out as a feature with its bodies built.
 #[test]
 fn an_osd_file_is_read_as_a_mesh_by_its_name() {
@@ -105,11 +197,11 @@ fn an_osd_file_is_read_as_a_mesh_by_its_name() {
 }
 
 /// A file written record by record.
-struct Stream(Vec<u8>);
+struct Written(Vec<u8>);
 
 const UNIT: [f64; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
 
-impl Stream {
+impl Written {
     fn new(placement: [f64; 16]) -> Self {
         let mut b = vec![0; PREAMBLE];
         b[..SIGNATURES[1].len()].copy_from_slice(SIGNATURES[1]);
@@ -161,7 +253,7 @@ const TRIANGLE: [[f32; 3]; 3] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
 fn strips_and_fans_become_triangles_that_face_one_way() {
     let strip = [[0., 0., 0.], [0., -0., 0.], [1., 0., 0.], [1., 1., 0.], [2., 1., 0.]];
     let fan = [[0., 0., 0.], [1., 0., 0.], [2., 1., 0.], [3., 1., 0.]];
-    let (objects, _) = Stream::new(UNIT).draw(5, &strip).draw(6, &fan).draw(1, &[[9.; 3], [8.; 3]]).draw(2, &[]).draw(3, &strip).read();
+    let (objects, _) = Written::new(UNIT).draw(5, &strip).draw(6, &fan).draw(1, &[[9.; 3], [8.; 3]]).draw(2, &[]).draw(3, &strip).read();
     let [part] = objects.as_slice() else { panic!("one body") };
     let corners: Vec<_> = part.triangles.iter().map(|t| t.map(|i| (part.positions[i as usize].x, part.positions[i as usize].y))).collect();
     assert_eq!(
@@ -179,7 +271,7 @@ fn the_placement_moves_points_and_turns_normals() {
     let placed = [1., 0., 0., 0., 0., 0., 1., 0., 0., -1., 0., 0., 100., 200., 300., 1.];
     let up = [0., 0., 5.];
     let far = [[0., 0., 7.], [1., 0., 7.], [0., 1., 7.]];
-    let (objects, _) = Stream::new(placed).draw(4, &TRIANGLE).triple(2, up).draw(4, &far).read();
+    let (objects, _) = Written::new(placed).draw(4, &TRIANGLE).triple(2, up).draw(4, &far).read();
     let [part] = objects.as_slice() else { panic!("one body") };
     assert_eq!(extent(part), ([100., 193., 300.], [101., 200., 301.]));
     let [flat, given] = part.corner_normals.as_slice() else { panic!("two triangles") };
@@ -191,7 +283,7 @@ fn a_placement_that_scales_shears_or_mirrors_is_refused() {
     let with = |i: usize, x: f64| {
         let mut m = UNIT;
         m[i] = x;
-        Stream::new(m).draw(4, &TRIANGLE)
+        Written::new(m).draw(4, &TRIANGLE)
     };
     assert_eq!(with(0, 1.0000165).read().0.len(), 1, "a rounded matrix is taken");
     for (i, x) in [(0, 1.00003), (1, 0.00003), (0, -1.0), (0, 0.0), (3, 1.0), (12, f64::NAN), (13, f64::INFINITY)] {
@@ -203,13 +295,32 @@ fn a_placement_that_scales_shears_or_mirrors_is_refused() {
 /// Only a file of fills, each followed by its outline, holds several drawings.
 #[test]
 fn passes_out_of_turn_are_one_drawing() {
-    let fill = |s: Stream| s.pass(1).draw(4, &TRIANGLE);
-    let two = |s: Stream| fill(fill(s).pass(0));
-    let count = |s: Stream| s.read().0.len();
-    assert_eq!(count(two(Stream::new(UNIT)).pass(0)), 2);
-    assert_eq!(count(two(Stream::new(UNIT))), 1, "the last has no outline");
-    assert_eq!(count(two(Stream::new(UNIT).triple(4, [1.; 3])).pass(0)), 1, "something stands before the first");
-    assert_eq!(count(fill(Stream::new(UNIT)).pass(1).pass(0)), 1);
+    let fill = |s: Written| s.pass(1).draw(4, &TRIANGLE);
+    let two = |s: Written| fill(fill(s).pass(0));
+    let count = |s: Written| s.read().0.len();
+    assert_eq!(count(two(Written::new(UNIT)).pass(0)), 2);
+    assert_eq!(count(two(Written::new(UNIT))), 1, "the last has no outline");
+    assert_eq!(count(two(Written::new(UNIT).triple(4, [1.; 3])).pass(0)), 1, "something stands before the first");
+    assert_eq!(count(fill(Written::new(UNIT)).pass(1).pass(0)), 1);
+}
+
+/// The colour and normal in force stay so into the next drawing, those its outline set too, until
+/// it sets its own (Dizory's case).
+#[test]
+fn color_and_normal_last_into_the_next_drawing() {
+    let first = || {
+        let fill = Written::new(UNIT).pass(1).triple(4, [1., 0., 0.]).triple(2, [0.6, 0., 0.8]).draw(4, &TRIANGLE);
+        fill.pass(0).triple(4, [0., 1., 0.]).triple(2, [0., 0.8, 0.6]).pass(1)
+    };
+    let second = |s: Written| {
+        let (objects, _) = s.draw(4, &TRIANGLE).pass(0).read();
+        let [a, b] = objects.as_slice() else { panic!("two bodies") };
+        assert_eq!((a.color, a.corner_normals[0][0]), (Some([1., 0., 0.]), vec3([0.6, 0., 0.8])));
+        assert_eq!(b.corner_normals, [[vec3([0., 0.8, 0.6]); 3]]);
+        b.color
+    };
+    assert_eq!(second(first().triple(4, [0., 0., 1.])), Some([0., 0., 1.]));
+    assert_eq!(second(first()), Some([0., 1., 0.]));
 }
 
 #[test]
@@ -218,7 +329,7 @@ fn the_next_fill_inherits_color_and_normal_independently_from_the_outline() {
     let blue = [0., 0., 1.];
     let normal = [0., 0.8, 0.6];
     for (color, direction) in [(None, None), (Some(blue), None), (None, Some([0., 0., 1.])), (Some(blue), Some([0., 0., 1.]))] {
-        let mut s = Stream::new(UNIT)
+        let mut s = Written::new(UNIT)
             .pass(1)
             .triple(4, [1., 0., 0.])
             .triple(2, [0.6, 0., 0.8])
@@ -244,7 +355,7 @@ fn the_next_fill_inherits_color_and_normal_independently_from_the_outline() {
 
 #[test]
 fn too_many_bodies_from_colors_keep_one_mesh_per_drawing() {
-    let mut s = Stream::new(UNIT);
+    let mut s = Written::new(UNIT);
     for _ in 0..40 {
         s = s.pass(1);
         for i in 0..256 {
@@ -260,7 +371,7 @@ fn too_many_bodies_from_colors_keep_one_mesh_per_drawing() {
 
 #[test]
 fn too_many_drawings_keep_every_triangle_in_one_mesh() {
-    let mut s = Stream::new(UNIT);
+    let mut s = Written::new(UNIT);
     for _ in 0..10_001 {
         s = s.pass(1).draw(4, &TRIANGLE).pass(0);
     }
@@ -273,7 +384,7 @@ fn too_many_drawings_keep_every_triangle_in_one_mesh() {
 /// Corners of different colours give no colour, and shades of many colours stay one body.
 #[test]
 fn mixed_and_countless_colors_make_no_body_each() {
-    let mixed = Stream::new(UNIT).triple(4, [1., 0., 0.]).draw(4, &TRIANGLE);
+    let mixed = Written::new(UNIT).triple(4, [1., 0., 0.]).draw(4, &TRIANGLE);
     let mut mixed = mixed;
     mixed.0.extend([0, 4, 0, 0, 0]);
     let mixed = mixed.triple(3, [5., 0., 0.]).triple(4, [0., 1., 0.]).triple(3, [6., 0., 0.]).triple(3, [5., 1., 0.]);
@@ -287,7 +398,7 @@ fn mixed_and_countless_colors_make_no_body_each() {
         objects.iter().map(|o| (o.name.as_str(), o.color)).collect::<Vec<_>>(),
         [("Part #FF0000", Some([1., 0., 0.])), ("Part (no color)", None)]
     );
-    let shades = (0..=MAX_COLORS).fold(Stream::new(UNIT), |s, i| s.triple(4, [(i % 256) as f32 / 255., (i / 256) as f32, 0.]).draw(4, &TRIANGLE));
+    let shades = (0..=MAX_COLORS).fold(Written::new(UNIT), |s, i| s.triple(4, [(i % 256) as f32 / 255., (i / 256) as f32, 0.]).draw(4, &TRIANGLE));
     let (objects, warnings) = shades.read();
     assert_eq!((objects.len(), objects[0].color, objects[0].triangles.len()), (1, None, MAX_COLORS + 1));
     assert!(warnings[0].contains("has 257 colors"), "{warnings:?}");
@@ -296,11 +407,11 @@ fn mixed_and_countless_colors_make_no_body_each() {
 /// Zeros are passed over only before the plane that ends the last outline.
 #[test]
 fn padding_is_passed_over_at_the_end_of_an_outline_only() {
-    let pad = |mut s: Stream, n: usize| {
+    let pad = |mut s: Written, n: usize| {
         s.0.extend(vec![0; n]);
         s
     };
-    let drawn = || Stream::new(UNIT).pass(1).draw(4, &TRIANGLE);
+    let drawn = || Written::new(UNIT).pass(1).draw(4, &TRIANGLE);
     assert_eq!(pad(drawn().pass(0), 9).plane().read().0.len(), 1);
     assert_eq!(drawn().plane().pass(0).plane().read().0.len(), 1);
     pad(drawn(), 9).plane().refused();
@@ -312,22 +423,22 @@ fn padding_is_passed_over_at_the_end_of_an_outline_only() {
 /// don't belong.
 #[test]
 fn a_broken_file_is_refused() {
-    let whole = Stream::new(UNIT).triple(4, [1.; 3]).triple(2, [0., 0., 1.]).draw(4, &TRIANGLE);
+    let whole = Written::new(UNIT).triple(4, [1.; 3]).triple(2, [0., 0., 1.]).draw(4, &TRIANGLE);
     assert_eq!(whole.read().0.len(), 1);
     for end in 0..whole.0.len() {
         let e = read_osd(&whole.0[..end], "Part").unwrap_err().to_string();
         assert!(e.starts_with("the OSD file can't be read: "), "{end}: {e}");
     }
-    let and = |more: &[u8]| Stream([whole.0.as_slice(), more].concat()).refused();
+    let and = |more: &[u8]| Written([whole.0.as_slice(), more].concat()).refused();
     assert!(and(&[255]).contains("unknown record 255"));
     assert!(and(&[1]).contains("unknown record 1"));
     assert!(and(&[0, 9, 0, 0, 0]).contains("unknown primitive 9"));
     assert!(and(&[7]).contains("a second placement"));
-    let nan = Stream::new(UNIT).draw(4, &[[f32::NAN; 3]; 3]).refused();
+    let nan = Written::new(UNIT).draw(4, &[[f32::NAN; 3]; 3]).refused();
     assert!(nan.contains("no number"), "{nan}");
-    assert!(Stream::new(UNIT).draw(4, &TRIANGLE[..2]).refused().contains("without all its corners"));
-    assert!(Stream::new(UNIT).pass(1).pass(0).refused().contains("no triangles"));
-    assert!(Stream::new(UNIT).draw(5, &TRIANGLE[..2]).refused().contains("no triangles"));
+    assert!(Written::new(UNIT).draw(4, &TRIANGLE[..2]).refused().contains("without all its corners"));
+    assert!(Written::new(UNIT).pass(1).pass(0).refused().contains("no triangles"));
+    assert!(Written::new(UNIT).draw(5, &TRIANGLE[..2]).refused().contains("no triangles"));
     let mut other = whole.0.clone();
     other[43] = b'1';
     other[41] = b'3';

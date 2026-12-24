@@ -14,6 +14,7 @@
 //! | `singular_point` (private)         | (solidcore's: the split at the singular point) |
 //! | `move_end` (private)               | (solidcore's: the pieces end there) |
 //! | `uv_curve_in_domain` (private)     | (solidcore's: the moved UV curves proved in their domains) |
+//! | `runs_along_a_side` (private)      | (solidcore's: a piece along a side of its domain) |
 //! | `null_lines` (private), `branch_lines` (private) | (solidcore's: the branches at the singular point) |
 //! | `piece_branch`, `end_leg`, `put_control_point`, `turn_end`, `shift_end_leg`, `leave_along_branch` (private) | (solidcore's: each piece leaves it along its branch) |
 //!
@@ -45,9 +46,12 @@
 //! UV curve takes none of its control points out of its domain, or further out than it
 //! was, and a curve is kept split only when each moved UV curve is proved inside its domain
 //! as the trace takes it, enlarged by the trace's `uv_tol` (`uv_curve_in_domain`);
-//! otherwise it is put back. A moved piece's deviation is its 3D
-//! curve's: it does not cover how far each surface's image of its UV curve is from it
-//! (open: `docs/ssi.md` section 8, item 4).
+//! otherwise it is put back. A curve that turned from one branch onto the other, with a
+//! piece along a side of a domain (`runs_along_a_side`), whose UV curves were not proved
+//! there before the split is kept split all the same: it runs out by the trace's own error
+//! along that side, and putting it back would not bring it in. A moved piece's deviation is
+//! its 3D curve's: it does not cover how far each surface's image of its UV curve is from
+//! it (open: `docs/ssi.md` section 8, item 4).
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
@@ -64,6 +68,7 @@ use crate::nurbs::nurbs_crv::{is_clamped, nonempty_spans};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
+use super::super::surface_drop_lib::boundary_moves::MoveBound;
 use super::tangent_curves::node_reach;
 use super::tangent_tracer::{SolveMode, TangentTracer, TcPt};
 
@@ -870,6 +875,67 @@ fn spline_non_negative(
     Ok(true)
 }
 
+/// Whether the UV curve `c` on `srf` is proved to run along one side of `domain` over its whole
+/// length (solidcore's, not the fork's): every point of the surface under it within `tol` of the
+/// one with the parameter that is constant on that side put onto it.
+///
+/// `|S_u|` and `|S_v|` are bounded over the strip about the side ([`MoveBound::speed_over`]), so
+/// a parameter no further from the side than `tol` over the bound moves the point by no more than
+/// `tol`; the curve is proved inside that strip on its control points ([`uv_curve_in_domain`]).
+/// Nothing is sampled. `false`, meaning not proved, for a surface without such a bound.
+///
+/// # Errors
+///
+/// As [`uv_curve_in_domain`].
+fn runs_along_a_side(
+    k: &Kernel,
+    srf: &Surface,
+    c: &Curve,
+    domain: &Extent2d,
+    tol: f64,
+) -> Result<bool> {
+    let Some(bound) = MoveBound::of_refit(k, srf) else {
+        return Ok(false);
+    };
+    let (lo, hi) = (domain.min(), domain.max());
+    for (in_u, side) in [(true, lo.x), (true, hi.x), (false, lo.y), (false, hi.y)] {
+        if !side.is_finite() {
+            continue;
+        }
+        // the strip `width` to either side of it, and as much past both its ends
+        let strip = |width: f64| {
+            let mut strip = if in_u {
+                Extent2d::from_bounds(side, lo.y, side, hi.y)
+            } else {
+                Extent2d::from_bounds(lo.x, side, hi.x, side)
+            };
+            *strip.expand_absolute(width)
+        };
+        // the speed across the side over that strip
+        let speed = |width: f64| {
+            let (from, to) = (strip(width).min(), strip(width).max());
+            bound
+                .speed_over([from.x, to.x], [from.y, to.y])
+                .map(|(u, v)| if in_u { u } else { v })
+                .filter(|s| *s > 0.0)
+        };
+        // the width the speed on the side itself allows, then what the speed over that strip
+        // does; rounded down
+        let Some(first) = speed(0.0).map(|s| tol / s) else {
+            continue;
+        };
+        let Some(width) = speed(first).map(|s| first.min(tol / s) * (1.0 - 4.0 * f64::EPSILON))
+        else {
+            continue;
+        };
+        let strip = strip(width);
+        if uv_curve_in_domain(k, c, &strip)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn at(v: &[f64], i: usize) -> Result<f64> {
     v.get(i)
         .copied()
@@ -896,7 +962,9 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
 /// whose first move failed. The UV curves' moves are held in `uv_domains` ([`move_end`]),
 /// and a curve one of whose moved UV curves is not proved inside its domain, enlarged by
 /// the trace's `uv_tol` (`EFF_ZERO (1 + max_dimension)`, [`uv_curve_in_domain`]), is left
-/// as it was too.
+/// as it was too, unless the trace turned there from one branch onto the other, one of its
+/// pieces runs along a side of a domain ([`runs_along_a_side`]) and its UV curves were not
+/// proved inside before the split either.
 ///
 /// # Errors
 ///
@@ -1162,9 +1230,33 @@ pub(crate) fn split_curves_at_singular_points(
             };
             Ok(uv_curve_in_domain(k, uv1, &dom1)? && uv_curve_in_domain(k, uv2, &dom2)?)
         };
-        ended = ended && inside(uv1_curves.get(ii), uv2_curves.get(ii))?;
-        for (_, uv1, uv2, ..) in &tails {
-            ended = ended && inside(Some(uv1), Some(uv2))?;
+        // Parents not proved inside themselves do not hold their pieces to it where the trace
+        // turned from one branch onto the other and one of the pieces runs along a side: it runs
+        // past the side by the trace's own error (1e-7 on a box's edge), a cut and the moves take
+        // no control point further out than it was, and putting such parents back would only
+        // bring back the bend from one branch onto the other
+        let mut held = true;
+        if ended
+            && tails.iter().any(|(_, _, _, _, lines, _)| lines.is_some())
+            && !inside(Some(&parent_uv1), Some(&parent_uv2))?
+        {
+            let leads = uv1_curves.get(ii).zip(uv2_curves.get(ii));
+            let pieces = leads.into_iter().chain(tails.iter().map(|t| (&t.1, &t.2)));
+            let [side1, side2] = uv_domains;
+            for (uv1, uv2) in pieces {
+                if runs_along_a_side(k, srf1, uv1, &side1, tol_3d)?
+                    || runs_along_a_side(k, srf2, uv2, &side2, tol_3d)?
+                {
+                    held = false;
+                    break;
+                }
+            }
+        }
+        if ended && held {
+            ended = inside(uv1_curves.get(ii), uv2_curves.get(ii))?;
+            for (_, uv1, uv2, ..) in &tails {
+                ended = ended && inside(Some(uv1), Some(uv2))?;
+            }
         }
         let deviation = deviations
             .get(ii)
@@ -1389,6 +1481,50 @@ mod tests {
                 p.distance(piece.evaluate_point(k, t).unwrap())
             })
             .fold(0.0_f64, f64::max)
+    }
+
+    /// The cubic `u = t`, `v = v(t)` over `[0, 1]`, `v` by its Bernstein coefficients.
+    fn uv_cubic(v: [f64; 4]) -> Curve {
+        let pw = v
+            .iter()
+            .enumerate()
+            .map(|(i, v)| CPoint::new(i as f64 / 3.0, *v, 0.0, NOW))
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        Curve::from(BSplineCurve::from_gw_nurb(3, &Nurb::new(pw, 3, u).unwrap()))
+    }
+
+    /// On a flat face, `v = t (t - 1/2) (t - 1)` is on the side `v = 0` at both its knots and
+    /// halfway between them, and 0.047 off it at `t = 1/4`: it does not run along that side. A
+    /// curve that stays within the tolerance of the side does, on either side of it; one that
+    /// ends three tolerances away does not.
+    #[test]
+    fn a_curve_runs_along_a_side_only_over_its_whole_length() {
+        let k = Kernel::default();
+        let tol = 1e-6;
+        let square = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face = Surface::from(crate::surface::plane::Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            &square,
+        ));
+        let along = |v: [f64; 4]| runs_along_a_side(&k, &face, &uv_cubic(v), &square, tol).unwrap();
+        // t^3 - 3/2 t^2 + t/2 in Bernstein form
+        let weaving = [0.0, 1.0 / 6.0, -1.0 / 6.0, 0.0];
+        let c = uv_cubic(weaving);
+        for t in [0.0, 0.5, 1.0] {
+            assert!(c.evaluate_point(&k, t).unwrap().y.abs() < 1e-15);
+        }
+        assert!((c.evaluate_point(&k, 0.25).unwrap().y - 0.046_875).abs() < 1e-15);
+        assert!(!along(weaving));
+        assert!(along([0.0; 4]));
+        assert!(along([-1e-7, 2e-7, -2e-7, 1e-7]));
+        assert!(!along([0.0, 0.0, 0.0, 3.0 * tol]));
+        // beside the opposite side
+        assert!(along([1.0, 1.0 + 1e-7, 1.0, 1.0]));
+        assert!(!along([0.5; 4]));
     }
 
     /// Pieces cut away from a knot are the parent's restriction to rounding and keep its

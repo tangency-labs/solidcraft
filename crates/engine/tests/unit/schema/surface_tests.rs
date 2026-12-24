@@ -721,9 +721,19 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"operation": "join", "touching": "one_body", "all_bodies_touched": true})),
         solid_loft(json!({"operation": "subtract", "targets": "Pin", "keep_removed": true, "participants": ["Pin"]})),
         solid_loft(json!({"operation": "intersect", "targets": ["Pin"], "body_names": "Stem"})),
+        // Flat 3D sketch loops (#32026), `profiles` null or empty beside one.
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0]}, {"sketch": "Hi", "profiles_3d": [1], "profiles": null}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0], "profiles": []}, {"sketch": "Hi", "profiles_3d": [1]}]})),
     ] {
         assert!(conforms(schema, schema, &p), "{p}");
         assert!(crate::schema::issues("solid.loft", &p).is_empty(), "{p}");
+    }
+    // An empty `profiles` with no 3D loop picked still picks nothing.
+    for p in [
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles": []}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [], "profiles": []}, {"sketch": "Top"}]})),
+    ] {
+        assert!(!crate::schema::issues("solid.loft", &p).is_empty(), "{p}");
     }
     for p in [
         solid_loft(json!({"sections": [{"sketch": "Base", "point": 5}, {"sketch": "Top"}]})),
@@ -731,6 +741,9 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"sections": [{"face": [1, 2, 3], "boddy": "Pin"}, {"sketch": "Top"}]})),
         solid_loft(json!({"centerline": {"sketch": "Path", "curves": [{"sketch": 4, "curve": "a1"}]}})),
         solid_loft(json!({"continuity": null})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0], "point": "apex"}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"face": [1, 2, 3], "profiles_3d": [0]}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": ["first"]}, {"sketch": "Top"}]})),
     ] {
         assert!(!conforms(schema, schema, &p), "{p}");
         assert!(!crate::schema::issues("solid.loft", &p).is_empty(), "{p}");

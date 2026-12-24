@@ -177,6 +177,9 @@ impl Picks {
                 if drawn.link.is_some() {
                     return Err(bad(CMD, "linked 3D geometry cannot move or copy"));
                 }
+                if i > 0 && i < drawn.fit.len().saturating_sub(1) && sk.is_following_blend(wire) {
+                    return Err(bad(CMD, format!("`{wire}` is a blend that follows its curves: its inner control points move with them")));
+                }
                 out.subpoints.push((wire.to_owned(), i));
             } else if let Some(pi) = sk.resolve_point(id) {
                 if pi == 0 || (!copy && sk.point_locked(pi)) {
@@ -242,6 +245,8 @@ impl Picks {
         for (mut wire, became_3d) in new_curves.chain(drawn_copies) {
             if copy {
                 wire.id = sk.fresh(if wire.fit.len() == 1 && wire.exact.is_empty() { "q" } else { "w" })?;
+                // A copy of a blend is a curve of its own: it follows no curves.
+                wire.blend = None;
             }
             if became_3d {
                 promoted.push(wire.id.clone());
@@ -357,7 +362,7 @@ fn promote_curve(sk: &Sketch, ci: usize, id: &str, plane: Plane, copy: bool) -> 
 }
 
 fn promoted_wire(id: String, pts: Vec<Vec3>, fit: Vec<Vec3>, exact: Vec<WireCurve>) -> Wire {
-    Wire { id, pts, fit, exact, space: WireSpace::Component, link: None, arc: None, control: None, ink_diameter: None, ink_color: None }
+    Wire { id, pts, fit, exact, space: WireSpace::Component, link: None, arc: None, control: None, ink_diameter: None, ink_color: None, blend: None }
 }
 
 fn carry_wire(wire: &mut Wire, matrix: &Matrix) {

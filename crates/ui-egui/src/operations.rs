@@ -349,7 +349,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     for (n, (id, _, serial)) in app.deferred_queue.iter().enumerate() {
         rows.push(Row { queued: true, cancel: Some(Cancel::HistoryQueued(n)), ..Row::new(format!("history:{serial}"), command_name(id)) });
     }
-    if app.agent_computing().is_some() {
+    if app.agent_computing().is_some() && !app.agent_quiet() {
         let steps = app.agent_steps();
         let label = steps.as_ref().map(|s| s.current()).or_else(|| app.agent_computing().map(|(_, label)| label)).unwrap_or_default();
         // A batch counts its steps; one command, the features it evaluates; a plugin, what it reports.
@@ -367,6 +367,9 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     // Each design change waiting behind it is an operation of its own, named by its place in the
     // queue (1 runs next).
     for (place, (serial, name)) in app.agent_held().into_iter().enumerate() {
+        if crate::plugin_menu::quiet_panel_run(app, serial) {
+            continue;
+        }
         let label = numbered(place + 1, &name);
         rows.push(Row { queued: true, agent: true, cancel: Some(Cancel::AgentQueued(serial)), ..Row::new(format!("{HELD}{serial}"), label) });
     }
@@ -473,7 +476,11 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
     // The summary row cancels the commands it stands for (each by its own serial, so the ones
     // after it do not shift).
     if key == HELD_MORE {
-        let keys = folded(&current(app));
+        let rows = current(app);
+        let drawn = std::mem::take(&mut app.operations.folded);
+        // Those still waiting; with no panel drawn (off in Preferences), those past the first few.
+        let keys: Vec<String> =
+            if drawn.is_empty() { folded(&rows) } else { drawn.into_iter().filter(|key| rows.iter().any(|r| r.key == *key)).collect() };
         if keys.is_empty() {
             return Err(format!("no operation `{key}` is under way"));
         }
@@ -674,11 +681,14 @@ pub struct Panel {
     /// a file operation when it has not; it reads the last frame's value, because it decides
     /// before the panel is laid out. True until the first frame, which assumes the room is there.
     pub(crate) panel_drew: bool,
+    /// The keys of the waiting commands the summary row stood for when the panel was last drawn:
+    /// its X cancels those, even if the queue has moved since.
+    folded: Vec<String>,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        Panel { shown: Vec::new(), rect: None, finished: Vec::new(), labels: Vec::new(), panel_drew: true }
+        Panel { shown: Vec::new(), rect: None, finished: Vec::new(), labels: Vec::new(), panel_drew: true, folded: Vec::new() }
     }
 }
 
@@ -768,6 +778,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     if !app.preferences.operations_panel {
         // Not shown, but the names are kept for `ui.operations`' list of those that ended.
         app.operations.shown.clear();
+        app.operations.folded.clear();
         app.operations.update(rows, now);
         app.operations.shown.clear();
         app.operations.panel_drew = false;
@@ -782,6 +793,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     }
     // An agent can queue dozens of commands: those past the first few are one row.
     let more = folded(&rows);
+    app.operations.folded.clone_from(&more);
     if !more.is_empty() {
         rows.retain(|r| !more.contains(&r.key));
         let label = tr!("operations.more_waiting", count = &more.len().to_string());

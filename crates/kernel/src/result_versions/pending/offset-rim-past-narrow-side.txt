@@ -1,1 +1,0 @@
-offset: the blend run-out module gains the rim run-out (blend-rim-past-narrow-side); the offset put-back shares the crate

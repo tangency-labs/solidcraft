@@ -49,9 +49,8 @@ pub enum KernelError {
     /// reads the cause from `error`'s status and never from the words.
     #[error("the operation failed: {}", wrapper_words(.call, .error, .note))]
     Wrapper { call: String, error: CallError, note: String },
-    /// A blend or other size too large for the geometry around it (a smaller size may work);
-    /// shown like any feature that isn't supported yet.
-    #[error("the operation failed: not supported yet: {0}")]
+    /// A blend or other size too large for the geometry around it (a smaller size may work).
+    #[error("the operation failed: {0}")]
     TooLarge(String),
     /// A sheet loft whose strip between curve `curve` of section `section` and the same curve of
     /// the section after it has no area: the two lie on one straight line, so the skin through
@@ -308,10 +307,7 @@ mod tests {
         assert_eq!(words(KernelError::Stopped("walls: cancelled".into())), "the operation failed: walls: cancelled");
         let wrapper = KernelError::Wrapper { call: "SMLib chamfer: operation".into(), error: call.clone(), note: "; try a smaller size".into() };
         assert_eq!(words(wrapper.clone()), "the operation failed: SMLib chamfer: operation: SMLib status 1001; try a smaller size");
-        assert_eq!(
-            words(KernelError::TooLarge("the round leaves the face".into())),
-            "the operation failed: not supported yet: the round leaves the face"
-        );
+        assert_eq!(words(KernelError::TooLarge("the round leaves the face".into())), "the operation failed: the round leaves the face");
         assert_eq!(words(KernelError::Internal("index out of bounds".into())), "kernel internal error: index out of bounds");
         assert_eq!(
             words(LipRefusal::BandFillsRim.into()),
@@ -361,7 +357,7 @@ mod tests {
         let sized = KernelError::TooLarge(format!("too wide; {}", largest_fit_note("radius", 3.0)));
         assert_eq!(
             BackendError::from(sized.clone()),
-            BackendError::TooLarge { why: sized.to_string()["the operation failed: not supported yet: ".len()..].to_owned(), largest: Some(3.0) }
+            BackendError::TooLarge { why: sized.to_string()["the operation failed: ".len()..].to_owned(), largest: Some(3.0) }
         );
         assert_eq!(KernelError::from(BackendError::from(sized.clone())), sized);
         let bare = BackendError::TooLarge { why: "too wide".into(), largest: Some(2.0) };

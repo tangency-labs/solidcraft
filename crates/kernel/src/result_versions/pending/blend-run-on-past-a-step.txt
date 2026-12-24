@@ -1,1 +1,0 @@
-blend: rounds and equal-distance chamfers of two edges that run on into each other past a step (a plate's edge into the edge of a leaning wall on it) are built one after the other where they were refused (#12979)

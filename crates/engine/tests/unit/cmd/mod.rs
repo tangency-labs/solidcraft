@@ -119,6 +119,7 @@ pub(crate) mod features {
     mod stacked_face_tests;
     mod sweep_options_tests;
     mod sweep_rails_tests;
+    mod thickened_loft_round_tests;
     mod thin_extrude_tests;
 }
 #[path = "."]

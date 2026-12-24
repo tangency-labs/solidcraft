@@ -488,6 +488,9 @@ pub struct TreeState {
     /// bottom strip or in the history on the left: the edited component's last, or the one Find
     /// in Timeline found (#5850).
     pub timeline_reveal: Option<u64>,
+    /// The feature last open for editing (or its sketch), kept after its window closes so the
+    /// History still shows where it was.
+    pub last_edited: Option<(u64, u64)>,
     /// Show components marked out of the History bar anyway (#10393). Held by the session; the
     /// History controls' menu carries the switch.
     pub history_show_hidden: bool,
@@ -699,7 +702,11 @@ impl TreeState {
 /// shows for its feature counts as shown, so one click on its eye hides it, and nothing is kept
 /// shown after the dialog closes.
 pub fn sketch_visible(app: &SolveApp, id: u64) -> bool {
-    if app.session.visibility.hidden_sketches.contains(&id) {
+    sketch_visible_at(app, id, None)
+}
+
+fn sketch_visible_at(app: &SolveApp, id: u64, path: Option<&[u64]>) -> bool {
+    if app.session.sketch_hidden(id, path) {
         return false;
     }
     app.session.feature_edit_sketch == Some(id)
@@ -873,7 +880,7 @@ fn group_item_shown(app: &SolveApp, g: &solidcraft_engine::doc::BrowserGroup, ke
     match (g.folder.as_str(), placed) {
         ("bodies", Some((names, path))) => !v.hidden_bodies.contains(&names.name(key, g.component, path)),
         ("bodies", None) => !v.hidden_bodies.iter().any(|b| b == key),
-        ("sketches", _) => key.parse().is_ok_and(|id| sketch_visible(app, id)),
+        ("sketches", _) => key.parse().is_ok_and(|id| sketch_visible_at(app, id, placed.map(|(_, path)| path))),
         ("components", _) => {
             let Ok(occ_id) = key.parse::<u64>() else { return true };
             let mut child_path = placed.map_or_else(Vec::new, |(_, p)| p.to_vec());
@@ -931,13 +938,17 @@ pub fn toggle_bodies_folder(app: &mut SolveApp, component: u64, scope: &str) {
 /// all (#29117).
 pub(crate) fn sketches_folder_shown(app: &SolveApp, component: u64, scope: &str) -> bool {
     let doc = &app.session.doc;
+    let path = scope_path(scope);
     !app.session.folder_hidden(&format!("{scope}/sketches"))
         && doc
             .browser_groups
             .iter()
             .filter(|g| g.component == component && g.folder == "sketches")
             .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)))
-        && model_feature_indices(app, component, true).into_iter().filter_map(|i| doc.features.get(i)).all(|f| sketch_visible(app, f.id))
+        && model_feature_indices(app, component, true)
+            .into_iter()
+            .filter_map(|i| doc.features.get(i))
+            .all(|f| sketch_visible_at(app, f.id, Some(&path)))
 }
 
 /// Show every sketch in a Sketches folder, or hide them all when all of them show, as one undo
@@ -1769,11 +1780,15 @@ pub(crate) fn placement_open(app: &SolveApp, key: &str) -> bool {
     !app.tree.collapsed.contains(key) && ((app.preferences.browser_components_open && rows_start_open(app)) || app.tree.expanded.contains(key))
 }
 
-/// Is the row with this fold key open? During a search every row is, unless it was closed in
-/// the search; the tree's own folds come back when it ends.
+/// Is the row with this fold key open? While text is searched every row is, unless it was closed
+/// in the search; the tree's own folds come back when the text goes. With only kinds ticked, a row
+/// closed in the tree stays closed and the others are open, to show what is listed (#26338).
 pub(crate) fn is_open(app: &SolveApp, key: &str, default: bool) -> bool {
-    if app.tree.search.on() {
+    if app.tree.search.typed() {
         return !app.tree.search.closed(key);
+    }
+    if app.tree.search.on() {
+        return !app.tree.collapsed.contains(key);
     }
     fold_open(app, key, default)
 }
@@ -1802,14 +1817,17 @@ fn set_open(app: &mut SolveApp, key: &str, default: bool, open: bool) -> bool {
     was != open
 }
 
-/// A row opened or closed by hand: the next Find in Browser leaves it as it is. During a search it
-/// folds in the search only, and the tree's own folds come back when the search ends.
+/// A row opened or closed by hand: the next Find in Browser leaves it as it is. While text is
+/// searched it folds in the search only, and the tree's own folds come back when the text goes.
+/// With only kinds ticked it folds in the tree's own folds, from what the filtered tree shows.
 pub(crate) fn toggle(app: &mut SolveApp, key: &str, default: bool) {
-    if app.tree.search.on() {
+    if app.tree.search.typed() {
         app.tree.search.toggle_closed(key);
         return;
     }
-    toggle_fold(app, key, default);
+    let open = is_open(app, key, default);
+    app.tree.found_rows.retain(|(row, _)| row != key);
+    set_open(app, key, default, !open);
 }
 
 /// A row opened or closed by hand in the tree's own folds, whatever a search shows: the History's
@@ -1830,7 +1848,7 @@ pub fn apply_fold<K: AsRef<str>>(app: &mut SolveApp, open: bool, open_by_default
         let absent = |keys: &[K]| keys.binary_search_by(|key| key.as_ref().cmp(row.as_str())).is_err();
         absent(open_by_default) && absent(closed_by_default) && absent(close)
     });
-    let searching = app.tree.search.on();
+    let searching = app.tree.search.typed();
     for key in open_by_default.iter().chain(closed_by_default) {
         let key = key.as_ref();
         set_open(app, key, false, open);
@@ -5404,10 +5422,10 @@ impl Entry {
         }
     }
 
-    fn is_visible(&self, app: &SolveApp) -> bool {
+    fn is_visible(&self, app: &SolveApp, path: Option<&[u64]>) -> bool {
         match &self.sel {
             Some(Sel::Body { name }) => !app.session.visibility.hidden_bodies.contains(name),
-            Some(Sel::Feature { id }) => sketch_visible(app, *id),
+            Some(Sel::Feature { id }) => sketch_visible_at(app, *id, path),
             // Construction planes, axes and points alike: the rows are cached per evaluation, and a
             // visibility change (an eye, Show/Hide Reference Geometry) evaluates nothing.
             Some(Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }) => {
@@ -5954,7 +5972,7 @@ fn entry_row(
     };
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
-    let visible = e.is_visible(app);
+    let visible = e.is_visible(app, path);
     // The open sketch is drawn even in a hidden folder.
     let drawn_open =
         folder == "sketches" && e.key.parse().is_ok_and(|id| solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path.unwrap_or(&[])));
@@ -6395,9 +6413,7 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     // they are asked for. A sketch the user hid with its eye, a hidden part or a hidden Sketches
     // folder takes them away.
     let placed = |id: &u64| {
-        !app.session.visibility.hidden_sketches.contains(id)
-            && app.session.feature_placement_visible(*id)
-            && !app.session.feature_folder_hidden(*id, "sketches")
+        !app.session.sketch_hidden(*id, None) && app.session.feature_placement_visible(*id) && !app.session.feature_folder_hidden(*id, "sketches")
     };
     let mut ids: Vec<u64> = shown.iter().copied().filter(placed).collect();
     // A sketch both shown and under Edit Dimensions is drawn once.

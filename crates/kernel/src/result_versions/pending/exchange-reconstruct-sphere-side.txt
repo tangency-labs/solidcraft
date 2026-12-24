@@ -1,0 +1,1 @@
+exchange: Convert Mesh's Reconstruct keeps the large part of a ball whose rim lies about x or y, not the small part on the other side of the rim, and refuses a solid whose volume is not the mesh's (#38298)

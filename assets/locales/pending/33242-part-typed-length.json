@@ -1,0 +1,42 @@
+{
+  "en": {
+    "parts.length_other": "Other…",
+    "parts.length_typed": "Custom length",
+    "parts.length_unread": "Type a length from 0 to 2000 mm, for example 150 mm or 6 in."
+  },
+  "ar": {
+    "parts.length_other": "أخرى…",
+    "parts.length_typed": "طول مخصص",
+    "parts.length_unread": "اكتب طولًا من 0 إلى 2000 مم، مثل ‎150 mm‎ أو ‎6 in‎."
+  },
+  "de": {
+    "parts.length_other": "Andere…",
+    "parts.length_typed": "Eigene Länge",
+    "parts.length_unread": "Geben Sie eine Länge von 0 bis 2000 mm ein, zum Beispiel 150 mm oder 6 in."
+  },
+  "he": {
+    "parts.length_other": "אחר…",
+    "parts.length_typed": "אורך מותאם",
+    "parts.length_unread": "הקלידו אורך בין 0 ל־2000 מ״מ, לדוגמה ‎150 mm‎ או ‎6 in‎."
+  },
+  "ja": {
+    "parts.length_other": "その他…",
+    "parts.length_typed": "任意の長さ",
+    "parts.length_unread": "0 ～ 2000 mm の長さを入力してください（例: 150 mm、6 in）。"
+  },
+  "ko": {
+    "parts.length_other": "기타…",
+    "parts.length_typed": "사용자 지정 길이",
+    "parts.length_unread": "0~2000 mm 사이의 길이를 입력하세요. 예: 150 mm 또는 6 in."
+  },
+  "vi": {
+    "parts.length_other": "Khác…",
+    "parts.length_typed": "Chiều dài tùy chọn",
+    "parts.length_unread": "Nhập chiều dài từ 0 đến 2000 mm, ví dụ 150 mm hoặc 6 in."
+  },
+  "zh": {
+    "parts.length_other": "其他…",
+    "parts.length_typed": "自定义长度",
+    "parts.length_unread": "请输入 0 到 2000 mm 之间的长度，例如 150 mm 或 6 in。"
+  }
+}

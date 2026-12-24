@@ -21,7 +21,9 @@
 //! made by this kernel build (the build's own stamp, as a model cache is), since a kernel whose
 //! proofs changed may prove another answer for the same numbers.
 //!
-//! Only a proof that finished is kept, never a refusal or a cancel, and [`Kernel::memoize_curve_caches`]
+//! Only a proof that finished is kept as an answer, never a refusal or a cancel. That a proof ran to
+//! its end and did not prove its numbers is kept apart ([`Certificates::refuse`]), so that it is not
+//! run again on them. [`Kernel::memoize_curve_caches`]
 //! off (the full, uncached verify mode) neither reads nor keeps anything.
 //!
 //! Two different contents of at most `n` four-byte coefficients share a digest with probability
@@ -30,7 +32,7 @@
 //!
 //! Upstream: none (solidcore's own).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::Result;
@@ -115,6 +117,7 @@ pub enum Proof {
 #[derive(Debug, Default)]
 pub struct Certificates {
     kept: HashMap<ContentId, Certificate>,
+    refused: HashSet<ContentId>,
     hits: u64,
     proofs: u64,
 }
@@ -163,6 +166,23 @@ impl Certificates {
             self.kept.clear();
         }
         self.kept.insert(key, cert);
+    }
+
+    /// Whether a certifying proof of `key` ran to its end and did not prove it
+    /// ([`Self::refuse`]). An answer kept for `key` ([`Self::get`]) is asked first.
+    #[must_use]
+    pub fn refuses(&self, key: ContentId) -> bool {
+        self.refused.contains(&key)
+    }
+
+    /// Keeps that a certifying proof of `key` ran to its end and did not prove it: the same
+    /// numbers under the same kernel inputs would only fail again. Not for a cancel or a budget
+    /// spent, which say nothing of the numbers. Not written out ([`Self::entries`]).
+    pub fn refuse(&mut self, key: ContentId) {
+        if self.refused.len() >= MOST_ENTRIES {
+            self.refused.clear();
+        }
+        self.refused.insert(key);
     }
 
     /// Every answer kept, to write out beside a model ([`Self::adopt`] reads them back).

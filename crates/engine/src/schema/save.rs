@@ -215,7 +215,8 @@ pub struct SaveResult {
     /// Absent when the cache was included, disabled, or the format does not support it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_not_saved: Option<String>,
-    /// Save notices shown in the desktop app, including an omitted model cache.
+    /// Save notices shown in the desktop app, including an omitted model cache, unless it was
+    /// omitted only because a sketch is open (`cache_not_saved` alone says that).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
     /// Saving to a new file: the component link check stopped at a link graph limit, as opening

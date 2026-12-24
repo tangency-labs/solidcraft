@@ -67,12 +67,25 @@ pub fn same_way_round(a: Vec3, b: Vec3, gap: Vec3) -> bool {
     (a - b).dot(gap) > 0.0
 }
 
+/// Whether two directions point against each other, more than a right angle apart.
+#[must_use]
+pub fn opposed(a: Vec3, b: Vec3) -> bool {
+    a.dot(b) < 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    #[test]
+    fn directions_past_a_right_angle_are_opposed() {
+        let x = v(1.0, 0.0, 0.0);
+        assert!(opposed(x, v(-1.0, 0.0, 0.0)) && opposed(x, v(-0.1, 5.0, 0.0)));
+        assert!(!opposed(x, x) && !opposed(x, v(0.0, 1.0, 0.0)) && !opposed(x, v(0.1, 5.0, 0.0)));
     }
 
     #[test]

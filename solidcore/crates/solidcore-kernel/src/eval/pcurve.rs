@@ -42,6 +42,7 @@ use crate::nurbs::crv_deviation::{certified_distance, norm_up};
 use crate::nurbs::math::{gamma, CPoint, NOW, UNIT};
 use crate::nurbs::srf_basic::{Direction, Surface as NlSurface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
+use crate::surface::side::BoxSide;
 use crate::SolidError;
 use std::collections::HashMap;
 
@@ -455,6 +456,96 @@ pub fn boundary_iso(
             boundary_of(&n, curve, interval, cap, None)
         }
         _ => None,
+    })
+}
+
+/// How far a pcurve's control points may stray from a side of their patch's box, as a share of
+/// 1 + the box's range, for [`near_side`]: a pcurve made for an edge that is itself a fit strays
+/// by the fits' accuracy (2 x 10⁻⁸ on a box of [0, 1], on an offset of a lofted sheet).
+const SIDE_BAND: f64 = 1e-7;
+
+/// The farthest (mm) the patch at such a pcurve may be from its boundary curve on that side: a
+/// hundredth of 0.001 mm, so a cut that close to a side stays a trim.
+const SIDE_GAP: f64 = 1e-5;
+
+/// The side of the clamped polynomial patch `surface`'s box that `pcurve` runs along to a fit's
+/// accuracy, or `None`.
+///
+/// All the pcurve's control points are within 10⁻⁷ of the side, as a share of 1 + the box's
+/// range across it, so by their convex hull the whole pcurve is, and the patch at the pcurve is
+/// within 10⁻⁵ mm of the patch's boundary curve on that side: the farthest control point's
+/// distance from the side, times the largest control point of the derivative across the side in
+/// the patch's last knot span there, which by the convex hull bounds that derivative.
+///
+/// `None` for a surface that is not a clamped polynomial spline, a pcurve that is not a
+/// polynomial spline, and a pcurve that no side holds so.
+#[must_use]
+pub fn near_side(surface: &Surface, pcurve: &Curve2) -> Option<BoxSide> {
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = surface
+    else {
+        return None;
+    };
+    let Curve2::Spline { points: uv, .. } = pcurve else {
+        return None;
+    };
+    let counts = [points.len(), points.first()?.len()];
+    BoxSide::ALL.into_iter().find(|&side| {
+        // the parameter held on the side (0 for u, 1 for v), and whether at its range's end
+        let (held, high) = match side {
+            BoxSide::UMin => (0, false),
+            BoxSide::UMax => (0, true),
+            BoxSide::VMin => (1, false),
+            BoxSide::VMax => (1, true),
+        };
+        let within = || -> Option<bool> {
+            let knots: &[f64] = if held == 0 { u_knots } else { v_knots };
+            let (&count, &along) = (counts.get(held)?, counts.get(1 - held)?);
+            let degree = knots.len().checked_sub(count.checked_add(1)?)?;
+            let (lo, hi) = (*knots.first()?, *knots.last()?);
+            let clamped = degree > 0
+                && degree < count
+                && knots.get(degree) == Some(&lo)
+                && knots.get(count) == Some(&hi);
+            if !clamped {
+                return None;
+            }
+            let (at, span) = if high {
+                (hi, hi - knots.get(count - 1)?)
+            } else {
+                (lo, knots.get(degree + 1)? - lo)
+            };
+            let band = SIDE_BAND * (1.0 + (hi - lo));
+            let off = uv.iter().try_fold(0.0_f64, |most, x| {
+                let off = (x.get(held)? - at).abs();
+                (off <= band && off <= span).then(|| most.max(off))
+            })?;
+            let first = if high { count - 1 - degree } else { 0 };
+            let order = f64::from(u32::try_from(degree).ok()?);
+            let mut speed = 0.0_f64;
+            for j in first..first + degree {
+                let width = knots.get(j + degree + 1)? - knots.get(j + 1)?;
+                #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+                if !(width > 0.0) {
+                    return None;
+                }
+                for i in 0..along {
+                    let point = |across: usize| {
+                        let (row, column) = if held == 0 { (across, i) } else { (i, across) };
+                        points
+                            .get(row)?
+                            .get(column)
+                            .map(|&[x, y, z]| Vec3::new(x, y, z))
+                    };
+                    speed = speed.max(order * point(j)?.dist(point(j + 1)?) / width);
+                }
+            }
+            Some(off * speed <= SIDE_GAP)
+        };
+        within() == Some(true)
     })
 }
 
@@ -1268,14 +1359,44 @@ fn each_pcurve(
     Ok(out)
 }
 
-/// A producer's own pcurve on the use's interval (within 10⁻⁹ of its magnitude, the schema's
-/// slack for a linear remap's rounding). Its structure is checked by the caller, as a record.
+/// Whether a pcurve on `[a, b]` is on its edge's interval `[t0, t1]`: within 10⁻⁹ of its
+/// magnitude, the schema's slack for a linear remap's rounding.
+#[must_use]
+pub fn on_edge_interval([a, b]: [f64; 2], [t0, t1]: [f64; 2]) -> bool {
+    let slack = 1e-9 * t0.abs().max(t1.abs()).max(1.0);
+    (a - t0).abs() <= slack && (b - t1).abs() <= slack
+}
+
+/// How many times `tolerance` the pcurve `made` on `surface` runs from `edge` at the same
+/// parameter, at the most, from samples in every knot span: a pcurve can lie on its edge and still
+/// run ahead of it in one short span. Infinite where neither can be evaluated.
+#[must_use]
+pub fn widest_gap(surface: &SurfaceEval, edge: &CurveEval, made: &Curve2, tolerance: f64) -> f64 {
+    const STEPS: i32 = 8;
+    let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) = made;
+    let gap = |t: f64| {
+        let on = surface.point(eval(made, t)?)?;
+        Some((edge.point(t)? - on).length())
+    };
+    let widest = knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .filter(|(a, b)| a < b)
+        .flat_map(|(&a, &b)| {
+            (0..=STEPS).map(move |i| a + (b - a) * (f64::from(i) / f64::from(STEPS)))
+        })
+        .filter_map(gap)
+        .reduce(f64::max);
+    widest.map_or(f64::INFINITY, |gap| gap / tolerance.max(f64::MIN_POSITIVE))
+}
+
+/// A producer's own pcurve on the use's interval ([`on_edge_interval`]). Its structure is checked by
+/// the caller, as a record.
 fn own_pcurve(c: &Curve2, [t0, t1]: [f64; 2]) -> Result<Curve2> {
     let [a, b] = c
         .interval()
         .ok_or_else(|| Error::Invalid("given pcurve: no interval".into()))?;
-    let slack = 1e-9 * t0.abs().max(t1.abs()).max(1.0);
-    if (a - t0).abs() > slack || (b - t1).abs() > slack {
+    if !on_edge_interval([a, b], [t0, t1]) {
         return Err(Error::Invalid(format!(
             "given pcurve on [{a}, {b}], its edge on [{t0}, {t1}]"
         )));

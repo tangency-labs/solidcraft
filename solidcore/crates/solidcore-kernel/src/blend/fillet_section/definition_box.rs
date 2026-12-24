@@ -182,10 +182,10 @@ pub fn definition_enclosable_chord_or_arc(surface: &Surface) -> bool {
 }
 
 /// A chamfer whose setback holds in the local wedge at every station
-/// (`ChamferDefinition::station_setbacks`): the offsets of its definition change along it.
+/// (`ChamferDefinition::station_size`): the offsets of its definition change along it.
 fn follows_the_local_wedge(surface: &Surface) -> bool {
     matches!(surface.kind(), SurfaceKind::ProceduralBlend(d)
-        if d.chamfer().is_some_and(|c| c.station_setbacks().is_some()))
+        if d.chamfer().is_some_and(|c| c.station_size().is_some()))
 }
 
 /// A blend by its definition of an order `takes` accepts, no law, between two NURBS faces.
@@ -415,7 +415,7 @@ impl GnDefFace<'_> {
                 let domain = curve.natural_interval();
                 curve.is_out_of_bounds_enabled() || (s.lo >= domain.min() && s.hi <= domain.max())
             }
-            Some(GnLaw::EqualSetback(_) | GnLaw::SharedProfile(_)) => false,
+            Some(GnLaw::EqualSetback(_) | GnLaw::HeldAngle(_) | GnLaw::SharedProfile(_)) => false,
         }
     }
 

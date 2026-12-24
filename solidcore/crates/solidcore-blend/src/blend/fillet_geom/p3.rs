@@ -1185,6 +1185,7 @@ impl FilletBrep {
         let geom_type = geom.fillet_geom_type();
 
         let mut b3d_test = true;
+        let mut edge_ivl = None;
         let mut curve: &Curve;
         if geom_type == FilletGeomType::CornerFillet {
             curve = opt_ref_curve.ok_or_else(|| broken_link(OP_RECALC, NO_REF_CURVE))?;
@@ -1198,8 +1199,9 @@ impl FilletBrep {
                 .ok_or_else(|| invalid(OP_RECALC, "solver without first edge use"))?;
             let e = eu1::edge(target, eu0)?
                 .ok_or_else(|| invalid(OP_RECALC, "solver edge use without edge"))?;
-            curve = target
-                .edge(e)?
+            let edge = target.edge(e)?;
+            edge_ivl = Some(edge.interval);
+            curve = edge
                 .curve
                 .as_ref()
                 .ok_or_else(|| broken_link(OP_RECALC, SOLVER_EDGE_NO_CURVE))?;
@@ -1221,7 +1223,18 @@ impl FilletBrep {
         let mut domain2 = surf2.surface.natural_uv_domain_with_nurb(k)?;
         let tolerance = solver.solver().approx_tol_3d;
         let ang_tol = solver.solver().ang_tol_rad;
-        let scale = ivl.length();
+        // Not upstream (#16948): on an unbounded curve (the line of an edge read from a record)
+        // the length is the edge's, for a blend that rides an edge partway. Against the curve's
+        // own every two rail ends are one, and the piece is traced from the first of them past the
+        // others to the end of its surfaces. Other blends keep the curve's own: a round whose edge
+        // goes on tangentially into an edge that is not rounded is refused by that
+        // (`1207-fillet-bar-top-edge-after-boss-arc-round-partial-chain`), and with the edge's
+        // length it would end in a step there
+        let rides = solver.solver().ridden_edges.iter().any(|e| !e.is_empty());
+        let scale = match edge_ivl {
+            Some(on_edge) if rides && !ivl.is_bounded() => on_edge.length(),
+            _ => ivl.length(),
+        };
 
         let surf_closure1 = set_surface_closure(k, &offset_as_surface(&surf1), &domain1)?;
         let surf_closure2 = set_surface_closure(k, &offset_as_surface(&surf2), &domain2)?;

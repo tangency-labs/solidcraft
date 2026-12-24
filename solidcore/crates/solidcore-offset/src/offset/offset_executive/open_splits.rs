@@ -23,7 +23,8 @@
 //! A shell refused with the pieces joined is made again with them apart
 //! (`shell_brep_simple_reporting`).
 //!
-//! Bounds: no recursion; each open face is tried at most once.
+//! Bounds: no recursion; each open face belongs to at most one group of pieces that is tried,
+//! and a group is tried on the surface of each of its pieces at most once.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,16 +106,35 @@ pub(super) fn join(
             .as_ref()
             .and_then(cone_equation)
             .map(|cone| cone.axis);
-        let mut trial = source.clone_standing_for_self_keeping_definitions()?;
-        if !ignored(joined(k, &mut trial, open, met.open, axis))?.unwrap_or(false) {
-            continue;
+        // the pieces are joined on the surface of one of them, and which one decides where the
+        // joined face's seam runs: another's is tried while a wall still lacks its crossing, so
+        // the order the pieces were picked in decides nothing
+        let others = pieces.iter().copied().filter(|&f| f != met.open);
+        let mut best: Option<(usize, Brep, Vec<FaceId>)> = None;
+        for on in std::iter::once(met.open).chain(others) {
+            k.check_cancelled(OP)?;
+            let mut trial = source.clone_standing_for_self_keeping_definitions()?;
+            if !ignored(joined(k, &mut trial, open, on, axis))?.unwrap_or(false) {
+                continue;
+            }
+            let now: Vec<FaceId> = open
+                .iter()
+                .copied()
+                .filter(|&f| trial.face(f).is_ok())
+                .collect();
+            let after = crossings(k, &mut trial, &now, wall)?;
+            if !improves(&before, &after, &pieces) {
+                continue;
+            }
+            let lack = lacking(&after, &pieces).len();
+            if best.as_ref().is_none_or(|&(least, ..)| lack < least) {
+                best = Some((lack, trial, now));
+            }
+            if lack == 0 {
+                break;
+            }
         }
-        let now: Vec<FaceId> = open
-            .iter()
-            .copied()
-            .filter(|&f| trial.face(f).is_ok())
-            .collect();
-        if improves(&before, &crossings(k, &mut trial, &now, wall)?, &pieces) {
+        if let Some((_, trial, now)) = best {
             *source = trial;
             *open = now;
             changed = true;
@@ -126,14 +146,16 @@ pub(super) fn join(
 /// Whether the crossings `after` on the faces `pieces` joined are better held than `before`: no
 /// wall lacks one it had, and, where some lacked theirs, one has it now.
 fn improves(before: &[Met], after: &[Met], pieces: &BTreeSet<FaceId>) -> bool {
-    let lacking = |all: &[Met]| -> BTreeSet<FaceId> {
-        all.iter()
-            .filter(|met| !met.held && pieces.contains(&met.open))
-            .map(|met| met.wall)
-            .collect()
-    };
-    let (was, is) = (lacking(before), lacking(after));
+    let (was, is) = (lacking(before, pieces), lacking(after, pieces));
     is.is_subset(&was) && (is.len() < was.len() || was.is_empty())
+}
+
+/// The walls whose crossing on one of the faces `pieces` that face does not hold.
+fn lacking(all: &[Met], pieces: &BTreeSet<FaceId>) -> BTreeSet<FaceId> {
+    all.iter()
+        .filter(|met| !met.held && pieces.contains(&met.open))
+        .map(|met| met.wall)
+        .collect()
 }
 
 /// Each wall of `b` beside a face of `open` that it runs smoothly into, whose offset by `wall`

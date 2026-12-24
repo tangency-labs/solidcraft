@@ -276,7 +276,7 @@ fn check_imported_stitched(what: &str, body: &Body) -> Result<DecodedCheck> {
 /// against its definition again, which can cost as much as the blend that made it. The check owns
 /// a copy of the form, so the token over this thread's work stops it. A record the import refuses
 /// goes to [`check_decoded`], which says why.
-fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
+pub(crate) fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
     if let Some(held) = held_check(body) {
         return held;
     }
@@ -288,6 +288,30 @@ fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
         Ok(copy) => known_or_checked(body, || copy.check_owned(CheckLevel::All).map_err(|e| crate::smlib_error(format!("{what}: check"), e))),
         Err(_) => check_decoded(what, body.record()),
     }
+}
+
+/// Whether [`check_kept`] would take `body`, the result step `what` made of `operands` and left
+/// unchecked: it passes SMLib's full check, or fails only what its operands already fail
+/// ([`accepts_inherited`]). The checks made here are kept with their bodies.
+///
+/// # Errors
+/// Stopped work; a check of `body` that could not run.
+pub(crate) fn would_keep(what: &str, body: &Body, operands: &[&Body]) -> Result<bool> {
+    let DecodedCheck::Refused(detail) = check_imported(what, body)? else { return Ok(true) };
+    let mut checks = Vec::with_capacity(operands.len());
+    for o in operands {
+        let check = match known_now(o) {
+            Some(known) => Ok(known),
+            None => solidcraft_smlib::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All)),
+        };
+        match &check {
+            Ok(c) => know(o, |k| k.check = Some(c.clone())),
+            Err(solidcraft_smlib::Error::Cancelled(_)) => return check.map(|_| false).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+            Err(_) => {}
+        }
+        checks.push(check);
+    }
+    Ok(accepts_inherited(Some(body), &detail, &checks, operands))
 }
 
 /// The check known of `body`'s record ([`Known::check`]), unless the work is stopped: a blend
@@ -384,15 +408,19 @@ const FOLD_TEST: &str = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts";
 /// it kept is trimmed back to its face before the check (`solidcore_ops::boolean`), so it never
 /// comes here. Any other refusal is `detail` as it is.
 pub(crate) fn with_fold_note(detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> String {
-    let operand_folds = checks.iter().any(|c| c.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST)));
-    if !(detail.contains(FOLD_TEST) && operand_folds) {
+    if !(detail.contains(FOLD_TEST) && checks.iter().any(folds)) {
         return detail.to_string();
     }
-    format!(
-        "{}\nAn operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.",
-        detail.trim_end()
-    )
+    format!("{}\n{FOLD_NOTE}", detail.trim_end())
 }
+
+/// Whether `check`, a body's, says that the body folds through itself ([`FOLD_TEST`]).
+pub(crate) fn folds(check: &solidcraft_smlib::Result<solidcraft_smlib::CheckReport>) -> bool {
+    check.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST))
+}
+
+/// What a refusal says of an operand that [`folds`], and what to change.
+pub(crate) const FOLD_NOTE: &str = "An operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.";
 
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where
 /// the values or the owner start; `None` when a line says something else than a test failed
@@ -2274,6 +2302,35 @@ mod tests {
         assert!(accepts_inherited(Some(&cut), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(Some(&cut.clone().without_history()), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(None, &detail, &checks, &[&part, &tool]));
+    }
+
+    /// #37283: a boolean of a part with a ball face runs a second time only where the feature would
+    /// refuse the first answer. A part that comes in with curve warnings fails the check before
+    /// and after every cut, and the feature takes the cut, so each cut runs once.
+    #[test]
+    fn a_ball_faced_part_with_curve_warnings_is_cut_once() {
+        use solidcore_record::Vec3;
+        let part = box_with_a_slow_edge();
+        let slow = part.record().edges.iter().find(|e| matches!(e.curve, solidcore_record::brep::Curve::Spline { .. })).unwrap();
+        let p = part.record().vertices[slow.vertices[0] as usize].point;
+        let far = |c: f64, inset: f64| if c < 5.0 { 10.0 - inset } else { inset };
+        let ball = crate::sphere(Vec3::new(5.0, far(p[1], 0.0), far(p[2], 0.0)), 2.0).unwrap();
+        let peg = |x: f64| {
+            let at = Vec3::new(x, far(p[1], 1.0) - 0.5, far(p[2], 0.0) - 2.0);
+            crate::box_solid(at, at + Vec3::new(1.0, 1.0, 4.0)).unwrap()
+        };
+        let ((), _) = validating(Validation::EachFeature, || {
+            let mut body = part.clone();
+            for tool in [ball, peg(0.5), peg(8.5)] {
+                let before = crate::smlib_boolean::tries();
+                body = crate::boolean(&body, &tool, crate::BoolOp::Cut).unwrap().expect("a body");
+                assert_eq!(crate::smlib_boolean::tries() - before, 1);
+                check_kept(&body).unwrap();
+                let kept = failing_check(&body).unwrap().into_failure().expect("the untouched slow edge still warns");
+                assert!(kept.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS)), "{kept}");
+            }
+            assert!(body.record().faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Sphere { .. })));
+        });
     }
 
     /// solidcore#3653: Repair Part refused on a part keeps what it found of the part's record (its

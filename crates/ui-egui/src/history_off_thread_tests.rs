@@ -965,6 +965,50 @@ fn closing_a_design_stops_what_it_has_computing_and_a_tab_switch_does_not() {
     assert!(!h.app.session.stop_token().is_stopped(), "the blank design that took the last tab's place");
 }
 
+/// #37271: every tab opened from a sample is a design of its own. Closing one stops its own work
+/// only, so the sample opened again still rebuilds off the window thread after a sketch edit, as
+/// does a second tab of it left open.
+#[test]
+fn a_sample_opened_again_after_its_tab_closed_rebuilds_after_a_sketch_edit() {
+    let mut h = Harness::new();
+    // The start page builds the sample on its own thread, then opens it.
+    crate::home::open_sample(&mut h.app, 0);
+    for _ in 0..3000 {
+        if !h.app.home.open {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.app.session.doc.name, "Sample Plate");
+    let (first, first_uid) = (h.app.session.stop_token(), h.app.session.uid);
+    crate::home::open_sample(&mut h.app, 0);
+    let second = h.app.session.stop_token();
+    assert_eq!(h.app.docs.count(), 2);
+    assert_ne!(h.app.session.uid, first_uid, "two designs");
+    crate::documents::close(&mut h.app, 0, true);
+    assert!(first.is_stopped(), "the closed tab's own work");
+    assert!(!second.is_stopped(), "the other tab goes on");
+    crate::documents::close(&mut h.app, 0, true);
+    crate::home::open_sample(&mut h.app, 0);
+    assert!(!h.app.session.stop_token().is_stopped(), "opened again");
+
+    let holes = h.app.session.doc.features.iter().find(|f| f.name == "Holes").unwrap().id;
+    h.app.edit_sketch(holes);
+    h.app.run("sketch.move_point", json!({"point": "c1.center", "to": [14, 25]})).unwrap();
+    h.app.run("sketch.move_point", json!({"point": "c2.center", "to": [66, 25]})).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.finish_sketch();
+    assert!(h.app.computing_since().is_some(), "the features after the sketch compute off the window thread");
+    until_settled(&mut h);
+    // `until_settled` gives up after a while: the sketch is finished and nothing computes.
+    assert!(h.app.computing_since().is_none(), "the rebuild ended");
+    assert_eq!((h.app.session.active_sketch, marker(&h)), (None, None), "the sketch is finished and the history is at its end");
+    let failed: Vec<_> = h.app.session.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(!h.app.session.model.is_stale());
+}
+
 /// A design's history command stays with its tab: another tab doesn't wait for it and doesn't get
 /// its result, even once it is in. Shown again, the design picks it up.
 #[test]
@@ -2977,6 +3021,35 @@ fn many_waiting_agent_commands_keep_the_panel_and_fold_into_one_row() {
     }
     until_settled(&mut h);
     assert_eq!(h.app.session.doc.features.len(), features + 1 + MAX_WAITING_SHOWN, "none of the cancelled ones ran");
+}
+
+/// The summary row's X cancels the commands it stood for when it was drawn: a queue that moved
+/// before the click does not pull in one that had a row of its own.
+#[test]
+fn the_summary_row_cancels_the_commands_it_was_drawn_for() {
+    use crate::operations::MAX_WAITING_SHOWN;
+    let (mut h, tx) = agent_harness();
+    let hole = ask(&tx, "engine.execute", second_hole());
+    let waiting: Vec<_> = (0..MAX_WAITING_SHOWN + 2).map(|_| ask(&tx, "engine.execute", boss_step())).collect();
+    h.frames(1);
+    // The first waiting one goes, with no frame between that and the click on the summary row.
+    let rows = agent_rows(&mut h);
+    let first = rows.iter().rfind(|r| r["queued"] == true).unwrap()["key"].as_str().unwrap().to_string();
+    crate::operations::cancel(&mut h.app, &first).unwrap();
+    crate::operations::cancel(&mut h.app, "agent:held:more").unwrap();
+    let status = h.app.status.as_ref().map(|s| s.0.clone());
+    assert_eq!(status.as_deref(), Some("2 waiting commands canceled"), "the two the row stood for");
+    for (i, w) in waiting.iter().enumerate() {
+        match w.try_recv() {
+            Ok(r) => assert!((i == 0 || i >= MAX_WAITING_SHOWN) && r["cancelled"] == true, "{i}: {r}"),
+            Err(_) => assert!((1..MAX_WAITING_SHOWN).contains(&i), "{i} was not answered"),
+        }
+    }
+    assert_eq!(reply_to(&mut h, &hole)["ok"], true);
+    for w in &waiting[1..MAX_WAITING_SHOWN] {
+        assert_eq!(reply_to(&mut h, w)["ok"], true);
+    }
+    until_settled(&mut h);
 }
 
 /// Waiting rows stay in queue order with the summary row above them all, also when the queue

@@ -1,1 +1,0 @@
-offset: faces whose offsets land exactly on each other, in components that share no edge, come out side by side unsewn where the stitch of all of them was refused: Surface Offset builds them, and an Emboss whose cropped slab was refused that way takes the cropped slab instead of the whole face (#34218)

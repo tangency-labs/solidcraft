@@ -1226,7 +1226,12 @@ fn copy_uv_trim_curves_of_other_face(
         // An edge the other operand holds on this surface's seam stays on the side of the seam
         // its face is on (tangency-labs/solidcraft#31802)
         if !relations.copied_edges.contains(&new_edge) {
-            if let Some(seam) = trim_back_on_seam(k, brep, new_eu, new_face, trim)? {
+            let held = other.edge(other_edge)?.tolerance;
+            if let Some((seam, gap)) = trim_back_on_seam(k, brep, new_eu, new_face, trim, held)? {
+                // the edge now stands for the piece of the seam too, so it covers the proved gap
+                // between them (`docs/validity-and-tolerances.md` §8), as a re-mated edge does;
+                // an edge that covers it already keeps its tolerance
+                edge::set_tolerance(brep, new_edge, gap, true, true)?;
                 eu::set_uv_trim_curve(
                     brep,
                     new_eu,
@@ -1400,14 +1405,19 @@ fn copy_uv_trim_curves_of_other_face(
 /// An intersection curve that touches the other operand's seam runs within tolerance of it for
 /// a short stretch, and there the other operand's edge is a piece of the seam (a ball whose pole
 /// lies on a round post's wall: the last few thousandths of a millimetre into the pole). The
-/// primary edge it merged with keeps the intersection's own curve, up to the tolerance beside
-/// the seam. Where that is across the seam from the face, the drop gives the parameter at the
-/// far end of the period, and the face's loop jumps by the period there and back. On the seam
-/// it is where the face had it, its other parameter (the one along the seam) that of the drop.
+/// primary edge it merged with keeps the intersection's own curve, beside the seam by up to the
+/// tolerance the two were made one within: the sum of both edges' tolerances
+/// ([`tol::constructed_gap_bound`](crate::geom::tol::constructed_gap_bound)). Where that is
+/// across the seam from the face, the drop gives the parameter at the far end of the period, and
+/// the face's loop jumps by the period there and back. On the seam it is where the face had it,
+/// its other parameter (the one along the seam) that of the drop.
 ///
 /// `None` where `trim` does not lie along a seam, where the dropped trim is on its side, and
-/// where the moved trim is not proved within the edge's tolerance of the edge at equal
-/// parameters ([`eu3::trim_same_parameter_deviation_bound`]).
+/// where the moved trim is not proved within that sum of the edge at equal parameters
+/// ([`eu3::trim_same_parameter_deviation_bound`]); `other_tolerance` is the other operand's
+/// edge's. With the trim comes the proved gap, which the caller has the edge cover: held to the
+/// edge's own tolerance, a run that left the seam between one tolerance and the sum kept its trim
+/// at the far end of the period (#32499: a post's wall 1.33e-5 beside the seam of a ball).
 ///
 /// # Errors
 ///
@@ -1419,7 +1429,8 @@ fn trim_back_on_seam(
     new_eu: EdgeuseId,
     new_face: FaceId,
     trim: &Curve,
-) -> Result<Option<Curve>> {
+    other_tolerance: f64,
+) -> Result<Option<(Curve, f64)>> {
     let Some(surface) = brep.face(new_face)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -1475,16 +1486,20 @@ fn trim_back_on_seam(
         return Ok(None);
     };
     let tolerance = brep.edge(e)?.tolerance;
+    let limit = crate::geom::tol::constructed_gap_bound(k, tolerance, other_tolerance);
     let gap = eu3::trim_same_parameter_deviation_bound(
         k,
         brep,
         new_eu,
         &moved,
         tolerance,
-        [tolerance, tolerance],
+        [tolerance, limit],
         Some(CARRY_PIECES),
     )?;
-    Ok(gap.is_some_and(|g| g <= tolerance).then_some(moved))
+    // (a NaN or infinite gap is proved within nothing)
+    Ok(gap
+        .filter(|&g| g.is_finite() && g <= limit)
+        .map(|g| (moved, g)))
 }
 
 /// The control net of a UV trim that is a B-spline or a line; `None` for any other.

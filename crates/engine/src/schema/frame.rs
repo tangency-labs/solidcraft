@@ -1007,6 +1007,31 @@ fn member_locate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[f64; 2]>, D:
     Ok(Some([x, y]))
 }
 
+/// A group's offset from its anchor, with the same bounds and errors as the member handler.
+fn member_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[f64; 2]>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some([x, y]) = value.as_array().map(Vec::as_slice) else {
+        return Err(D::Error::custom(whole("`offset` must be [a, b], how far the profile is moved from its anchor")));
+    };
+    let x = x.as_f64().filter(|v| v.is_finite()).ok_or_else(|| D::Error::custom(whole("`offset` x must be a finite length")))?;
+    let y = y.as_f64().filter(|v| v.is_finite()).ok_or_else(|| D::Error::custom(whole("`offset` y must be a finite length")))?;
+    if !(frame::within_offset(x) && frame::within_offset(y)) {
+        return Err(D::Error::custom(whole("`offset` is outside the largest profile")));
+    }
+    Ok(Some([x, y]))
+}
+
+fn member_offset_schema(_: &mut SchemaGenerator) -> Schema {
+    let limit = 2.0 * frame::MAX_PROFILE_SIZE;
+    json_schema!({"anyOf": [
+        {"type": "null"},
+        {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": -limit, "maximum": limit}}
+    ]})
+}
+
 fn member_locate_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [
         {"type": "null"},
@@ -1029,6 +1054,11 @@ pub struct MemberGroupParams {
     #[serde(default, deserialize_with = "member_locate")]
     #[schemars(schema_with = "member_locate_schema")]
     pub locate: Option<[f64; 2]>,
+    /// How far the profile is moved from its `anchor`, [a, b] in mm along its own axes as drawn;
+    /// kept when the profile's size changes. Not together with `locate`.
+    #[serde(default, deserialize_with = "member_offset")]
+    #[schemars(schema_with = "member_offset_schema")]
+    pub offset: Option<[f64; 2]>,
     /// The profile's rotation about each line. Default: zero.
     #[serde(default)]
     pub angle: Option<MemberAngle>,
@@ -1052,7 +1082,7 @@ impl<'de> Deserialize<'de> for MemberGroups {
             Some(groups) if !groups.is_empty() && groups.len() <= MAX_MEMBERS && groups.iter().all(Value::is_object) => groups,
             _ => {
                 return Err(D::Error::custom(whole(format!(
-                    "`groups` must list 1…{MAX_MEMBERS} groups, each {{lines, anchor?, locate?, angle?, mirror?, body_name?}}"
+                    "`groups` must list 1…{MAX_MEMBERS} groups, each {{lines, anchor?, locate?, offset?, angle?, mirror?, body_name?}}"
                 ))));
             }
         };
@@ -1193,7 +1223,7 @@ fn member_required(schema: &mut Schema) {
             {"anyOf": [
                 {"properties": {"groups": {"type": "null"}}},
                 {"required": ["sketch"], "properties": {
-                    "lines": {"type": "null"}, "anchor": {"type": "null"}, "locate": {"type": "null"}, "angle": {"type": "null"},
+                    "lines": {"type": "null"}, "anchor": {"type": "null"}, "locate": {"type": "null"}, "offset": {"type": "null"}, "angle": {"type": "null"},
                     "mirror": {"type": "null"}, "body_name": {"type": "null"}, "continuous": {"type": "null"}
                 }}
             ]},
@@ -1273,6 +1303,11 @@ pub struct FrameMemberKeys {
     /// when the profile's size changes.
     #[serde(default)]
     pub locate: Option<[f64; 2]>,
+    /// How far the profile is moved from its `anchor`, [a, b] in mm along its own axes as drawn
+    /// (mirrored when the member is). It is measured from the anchor again when the profile's
+    /// size changes. Not together with `locate`.
+    #[serde(default)]
+    pub offset: Option<[f64; 2]>,
     /// How two members ending at one point are cut: `none` (ends square to their lines),
     /// `mitre`, `butt` or `auto` (each corner by its angle). Default: none. An older script's
     /// `coped_butt` reads as `butt` with `coped`.
@@ -1345,7 +1380,7 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
         let mut value = Value::deserialize(d)?;
         if let Some(keys) = value.as_object_mut() {
             if keys.get("groups").is_some_and(|groups| !groups.is_null())
-                && let Some(key) = ["lines", "anchor", "locate", "angle", "mirror", "body_name", "continuous"]
+                && let Some(key) = ["lines", "anchor", "locate", "offset", "angle", "mirror", "body_name", "continuous"]
                     .iter()
                     .find(|key| keys.get(**key).is_some_and(|v| !v.is_null()))
             {

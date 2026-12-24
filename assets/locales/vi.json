@@ -8285,7 +8285,7 @@
   "ui.graphics_custom": "Tùy biến",
   "ui.graphics_performance": "Hiệu năng",
   "ui.graphics_preset": "Cấu hình đồ họa sẵn",
-  "ui.graphics_preset_help": "Chất lượng: đổ bóng mềm (AO), chất lượng hiển thị Mịn và siêu lấy mẫu thích ứng 2×. Hiệu năng: không đổ bóng mềm, chất lượng hiển thị Bình thường và tắt siêu lấy mẫu. Thay đổi thủ công sẽ hiển thị Tùy chỉnh. MSAA giữ nguyên.",
+  "ui.graphics_preset_help": "Mặc định: đổ bóng mềm (AO), chất lượng hiển thị Bình thường và tắt siêu lấy mẫu. Chất lượng: đổ bóng mềm (AO), chất lượng hiển thị Mịn và siêu lấy mẫu thích ứng 2×. Hiệu năng: không đổ bóng mềm, chất lượng hiển thị Bình thường và tắt siêu lấy mẫu. Thay đổi thủ công sẽ hiển thị Tùy chỉnh. MSAA giữ nguyên.",
   "ui.graphics_quality": "Chất lượng",
   "ui.grid_follows_view": "Lưới đi theo góc nhìn",
   "ui.grid_follows_view_hint": "Các góc nhìn cạnh hiển thị lưới trên mặt phẳng thẳng đứng hướng về phía camera thay vì trên mặt sàn",

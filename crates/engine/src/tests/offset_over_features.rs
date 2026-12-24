@@ -147,3 +147,36 @@ fn offsets_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
         assert!((got - with(feature, 1.0)).abs() < 1e-4, "{name} rebuilt: {got}");
     }
 }
+
+/// The same pins and holes beside the bend of a sheet 3 thick and 20 wide: its upright leg's inner
+/// face moves in, and the bend's inner round [`R`] rolls over them. The leg gains `17 x 20 d`,
+/// the round over the pin or in the hole as in [`with`], and the outer round of 5 stays.
+#[test]
+fn a_bend_that_follows_its_leg_over_a_pin_or_a_hole_keeps_it() {
+    let circle = PI * PIN * PIN;
+    let sheet = 20.0 * (15.0 * 3.0 + 25.0 * 3.0 + PI * (25.0 - R * R) / 4.0);
+    for feature in [Feature::Pin(6.0), Feature::Pin(0.3), Feature::Hole(2.0), Feature::Through] {
+        for d in [-0.6, 0.6, 1.0, 1.4, 1.8] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+            let at = |r: f64| 5.0 - r * 0.5_f64.sqrt();
+            // The plane's second axis points down.
+            run(&mut s, "sketch.line", json!({"points": [[0, -5], [0, -20], [3, -20], [3, -5]]}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [3, -5], "through": [at(R), -at(R)], "end": [5, -3]}));
+            run(&mut s, "sketch.line", json!({"points": [[5, -3], [30, -3], [30, 0], [5, 0]]}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [5, 0], "through": [at(5.0), -at(5.0)], "end": [0, -5]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "body_name": "B"}));
+            let (from, height, operation, adds) = match feature {
+                Feature::Pin(h) => (2.0, h + 1.0, "join", circle * h - under_round(OFF - d, h)),
+                Feature::Hole(h) => (3.0 - h, h + 1.0, "cut", -circle * h - under_round(OFF - d, f64::MAX)),
+                Feature::Through => (-1.0, 5.0, "cut", -circle * 3.0 - under_round(OFF - d, f64::MAX)),
+            };
+            let cylinder = json!({"radius": PIN, "height": height, "base": [3.0 + OFF, 10, from], "axis": [0, 0, 1], "operation": operation});
+            run(&mut s, "solid.cylinder", cylinder);
+            run(&mut s, "solid.offset_face", json!({"faces": [[3, 5, 15]], "distance": d}));
+            let (got, want) = (volume(&mut s), sheet + 340.0 * d + adds);
+            assert!((got - want).abs() < 1e-4, "{feature:?} at {d}: {got} against {want}");
+        }
+    }
+}

@@ -101,7 +101,8 @@ impl SweepIdentities for OffsetMergeIdentities<'_> {
 /// The merge path's tail (cpp:2453–2474): a new merge B-rep with `tolerance` (the
 /// original's) and editing enabled, then `SmMerge(ctx, merge, offset, tolerance,
 /// 20°)` and `PiecewiseMerge(&no_ssi, TRUE, TRUE)`. `no_ssi` relates faces of
-/// `offset` whose surfaces need no intersection. Returns the merged B-rep and hands
+/// `offset` whose surfaces need no intersection, and the faces `first` merge before the others.
+/// Returns the merged B-rep and hands
 /// `offset` back (upstream keeps `m_pOffsetBrep` for its caller to delete), also
 /// when the merge fails.
 ///
@@ -115,6 +116,7 @@ pub(crate) fn merge_offset(
     offset: Brep,
     tolerance: f64,
     no_ssi: &Relation<FaceId, FaceId>,
+    first: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
 ) -> (Result<Brep>, Option<Brep>) {
     merge_offset_after(
@@ -122,6 +124,7 @@ pub(crate) fn merge_offset(
         offset,
         tolerance,
         no_ssi,
+        first,
         notifications,
         unify_coincident_vertex_tolerances,
     )
@@ -134,6 +137,7 @@ fn merge_offset_after(
     mut offset: Brep,
     tolerance: f64,
     no_ssi: &Relation<FaceId, FaceId>,
+    first: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
     unify: impl FnOnce(&Kernel, &mut Brep) -> Result<()>,
 ) -> (Result<Brep>, Option<Brep>) {
@@ -156,11 +160,15 @@ fn merge_offset_after(
                 skip.relate_pair(sa, sb)?;
             }
         }
-        Ok(())
+        first
+            .iter()
+            .map(|&face| KernelManifoldIntersector::surface_identity(&offset, face))
+            .collect::<Result<Vec<ObjectRef>>>()
     })();
-    if let Err(error) = related {
-        return (Err(error), Some(offset));
-    }
+    let first = match related {
+        Ok(first) => first,
+        Err(error) => return (Err(error), Some(offset)),
+    };
 
     let identities = OffsetMergeIdentities {
         result_brep: notifications.result_brep,
@@ -216,7 +224,7 @@ fn merge_offset_after(
         let angle_tol = 20.0 * PI / 180.0;
         let result =
             store.with_merge(merged, merged, offset_id, merge_tol, angle_tol, |s, id| {
-                s.piecewise_merge_skipping(id, Some(&skip), true, true)
+                s.piecewise_merge_skipping(id, Some(&skip), &first, true, true)
             })?;
         Ok((result, store.take_brep(result)?))
     })();
@@ -648,7 +656,7 @@ mod tests {
             merge_identities: Some(&attributes::SimpleIdentities),
         };
         let none = Relation::default();
-        merge_offset_after(&mut k, b, 1e-5, &none, &mut notifications, unify).0
+        merge_offset_after(&mut k, b, 1e-5, &none, &[], &mut notifications, unify).0
     }
 
     #[test]

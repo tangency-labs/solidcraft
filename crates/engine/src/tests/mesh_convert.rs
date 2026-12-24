@@ -774,6 +774,82 @@ fn reconstruct_rebuilds_a_meshed_cone_on_a_cone() {
     assert!(s.model.state().bodies[0].body.is_mesh());
 }
 
+/// #38298: two balls joined, or one cut out of the other, come back from their STL as the part, whichever way the
+/// balls lie from each other. About x each ball came back as the small cap on the other side of its rim, the part the
+/// balls share, 421.95 mm³ of 3159.47.
+///
+/// Balls of radius R and r whose centres are d apart meet in a circle a = (d² + R² - r²) / 2d from the first centre.
+/// They share the first one's cap past it, R - a high, and the second one's, r - (d - a) high; a cap h high of a ball
+/// of radius q is π h² (3q - h) / 3.
+/// - R 8, r 7, d 8.5: a = 87.25/17 = 5.13235, caps 2.86765 and 3.63235 high, 181.98 + 239.96 = 421.95 shared, and
+///   the balls' 2144.66 + 1436.76 less that is 3159.47.
+/// - R 10, r 6, d 12: a = 208/24 = 8.66667, caps 4/3 and 8/3 high, 53.37 + 114.19 = 167.55 shared, so 4926.02 joined
+///   and 4021.24 with the small ball cut out.
+///
+/// The mesh's corners are on the balls, so the balls fitted to them are the part's own: the solid is nearer the
+/// formula than the mesh, whose facets cut the balls' bulge off.
+#[test]
+fn reconstruct_keeps_each_balls_side_of_the_rim_two_balls_share() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let (along_x, along_z, slanted) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [h, 0.0, h]);
+    let cases = [
+        ("joined along x", 8.0, 7.0, 8.5, along_x, "join", 3159.47),
+        ("joined along z", 8.0, 7.0, 8.5, along_z, "join", 3159.47),
+        ("joined on a slant", 10.0, 6.0, 12.0, slanted, "join", 4926.02),
+        ("cut along x", 10.0, 6.0, 12.0, along_x, "cut", 4021.24),
+        ("cut along z", 10.0, 6.0, 12.0, along_z, "cut", 4021.24),
+    ];
+    for (k, (case, big, small, apart, way, operation, by_hand)) in cases.into_iter().enumerate() {
+        let cap = |q: f64, h: f64| PI * h * h * (3.0 * q - h) / 3.0;
+        let ball = |q: f64| 4.0 / 3.0 * PI * q * q * q;
+        let a = (apart * apart + big * big - small * small) / (2.0 * apart);
+        let shared = cap(big, big - a) + cap(small, small - (apart - a));
+        let exact = ball(big) - shared + if operation == "join" { ball(small) } else { 0.0 };
+        assert!((exact - by_hand).abs() < 0.01, "{case}: {exact}");
+
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": big, "operation": "new", "body_name": "Balls"}));
+        run(&mut s, "solid.sphere", json!({"center": way.map(|c| c * apart), "radius": small, "operation": operation}));
+        let path = std::env::temp_dir().join(format!("solidcraft-mesh-two-balls-{}-{k}.stl", std::process::id()));
+        run(&mut s, "file.save_mesh", json!({"path": path}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        let name = s.model.state().bodies[0].name.clone();
+        let mesh = volume(&mut s);
+        assert!((mesh - exact).abs() < 0.02 * exact, "{case}: the mesh has {mesh} of {exact}");
+        run(&mut s, "mesh.convert", json!({"body": name, "tolerance": "0.01 mm", "method": "reconstruct"}));
+        assert_no_errors(&s);
+        {
+            let state = s.model.state();
+            let solid = &state.bodies[0].body;
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "{case}");
+            assert_eq!(solidcraft_kernel::measure(solid).unwrap().merged.face_types.get("sphere"), Some(&2), "{case}");
+        }
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < (mesh - exact).abs(), "{case}: {got} against {exact}, the mesh {mesh}");
+    }
+}
+
+/// `reconstruct-two-balls-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): the STL of balls of
+/// radius 8 and 7 joined 8.5 apart along x, converted with Reconstruct. 0.70.0 kept the part the balls share, 421.95
+/// mm³ where the joined balls have 3159.47 (worked out above). Opened, it is shown as saved and said to come out
+/// differently; undo shows the rebuild, with both balls.
+#[test]
+fn a_reconstruct_0_70_0_saved_as_the_small_part_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-two-balls-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 421.95).abs() < 0.01, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Balls") && said.contains("came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 421.95).abs() < 0.01, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 3159.47).abs() < 0.01, "rebuilt: {got}");
+}
+
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
 /// file, keyed by its exact f32 ends, is shared by exactly two triangles, as in 3MF.
 #[test]

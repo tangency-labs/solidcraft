@@ -232,7 +232,7 @@ fn fail(cause: SolverFailure) -> SolidError {
 
 /// Whether this solver's offset equations are affine over the whole parameter plane.
 /// Analytic planes retain their affine parameterization on their exact extensions.
-fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
+pub(crate) fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
     if !ops.uses_constant_offset_equations() {
         return Ok(false);
     }
@@ -1457,7 +1457,15 @@ impl FilletSolver {
         let offsets = signed.map(f64::abs);
         let chamfer = match ops.solver().chamfer {
             Some(c) if c.holds(offsets) => c,
-            _ => ChamferDefinition::of_offsets(offsets, wedge)?,
+            // (the offset of the face an angle is measured from is 0 or negative where the wall
+            // leans as far as the angle or further, so its side is the wedge's, not the centre's)
+            _ => {
+                let mut directed = [0.0; 2];
+                for ((d, n), foot) in directed.iter_mut().zip(inward).zip(feet) {
+                    *d = (c0 - foot).dot(n);
+                }
+                ChamferDefinition::of_offsets(directed, wedge)?
+            }
         };
         let mut leader = BSplineCurve::create_line_segment(3, c0, c1)?;
         leader.set_out_of_bounds_enabled(true);
@@ -2284,7 +2292,8 @@ impl FilletSolver {
         } else {
             (360.0 - angle_span) / 4.0
         };
-        if angle_span < 350.0 {
+        // (a round that runs on to the one facing it closes the gap however short it is)
+        if angle_span < 350.0 || s.extend_to_facing_end {
             if s.extend_after {
                 angle_span += extension_angle;
             }
@@ -2304,7 +2313,10 @@ impl FilletSolver {
         let move_seam = if e0_curve.is_closed(k, &edge::interval(b, e0)?, 0.0)? {
             false
         } else {
-            angle_span > 360.0 - EFF_ZERO
+            // (not of a round run on to the one facing it: its seam is in the middle of the gap
+            // between them, off the edge already, and moved it would part the round)
+            s.runs_all_round = angle_span > 360.0 - EFF_ZERO && s.extend_to_facing_end;
+            angle_span > 360.0 - EFF_ZERO && !s.extend_to_facing_end
         };
 
         if move_seam {
@@ -2896,7 +2908,7 @@ impl FilletSolver {
                     .ok_or_else(|| invalid("more solution values than user doubles"))?;
                 *slot = sol_at(x, i)?;
             }
-            ops.solver_mut().stamp_station_ratio(k, tsect)?;
+            ops.solver_mut().stamp_station_weights(k, tsect)?;
         }
         Ok(sol.found)
     }
@@ -3157,7 +3169,7 @@ impl FilletSolver {
                 *slot = sol_at(x, i)?;
             }
         }
-        ops.solver_mut().stamp_station_ratio(k, tsect)?;
+        ops.solver_mut().stamp_station_weights(k, tsect)?;
         Ok(Some(edgeuse_parameter))
     }
 

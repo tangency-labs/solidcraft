@@ -1,0 +1,1 @@
+blend: both edges of a small face chamfered wider than it are refused again as in 0.69.0 where they were built as one chamfer of the part with that face taken out, another shape; rounds still are

@@ -294,6 +294,9 @@ pub struct Development {
     /// overhang, so that it was trimmed: the bend's joint, the side (0 the `a` panel, 1 the `b`)
     /// and the end (0 the start, 1 the end).
     pub overhangs: Vec<(usize, usize, usize)>,
+    /// Those of `overhangs` that are a corner of the panel's own outline, not one closed against
+    /// another flange: the bend's joint, the panel, and where along the joint the end lies.
+    pub trimmed_corners: Vec<(usize, usize, f64)>,
 }
 
 /// A panel laid flat, its rips' cuts taken off. For each loop of its region, `origins` gives what

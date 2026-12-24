@@ -676,6 +676,108 @@ fn steps_on_a_shelled_cylinders_inner_faces_saved_by_0_69_0_still_find_them() {
     near(&mut s, "taller", 2438.0 * PI);
 }
 
+fn total_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+fn failures(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect()
+}
+
+/// The slotted ring as `saved_by` saved it, computed again by this build: its volume and faces.
+fn rebuilt_ring(saved_by: &str) -> (f64, u64) {
+    let file = format!("src/tests/fixtures/slotted-ring-slab-fillet-{saved_by}.sc");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(failures(&s), Vec::<String>::new(), "saved by {saved_by}");
+    let faces = run(&mut s, "inspect.measure", json!({}))["total"]["faces"].as_u64().unwrap();
+    (total_volume(&mut s), faces)
+}
+
+/// #37119: a ring (radii 40 and 35) of two joined extrudes, slotted through one side, with a slab
+/// joined on top, and a round of 1 on the slot's four upright edges, each picked below and above
+/// the slab's joint. 0.18.2 named the outer wall after the second extrude or the slab
+/// (`F4:side:a1`, `F8:side:a5`); it is named after the first now, and the round failed on open
+/// with "no longer exists as it was picked".
+///
+/// 0.70.0 saved the same ring with today's names. Both build the same part: the ring's 8 faces and
+/// 4 rounds.
+#[test]
+fn a_round_beside_a_wall_that_took_an_earlier_name_is_found_in_a_0_18_2_design() {
+    let (new, new_faces) = rebuilt_ring("0.70.0");
+    let (old, old_faces) = rebuilt_ring("0.18.2");
+    assert_eq!((new_faces, old_faces), (12, 12));
+    assert!((old - new).abs() < 1e-6 * new, "{old} against {new}");
+}
+
+/// A disc of radius 40, 25 high, of two joined extrudes (its wall is `F2:side:c1`, once
+/// `F4:side:c1` too), cut off at x = 10 from y = `from` up, then `steps`, and a round on the edge at
+/// (`x`, sqrt(40^2 - 10^2)). It returns the volume with the round on that edge as picked, and the
+/// design with the edge stored as `old`, the name an old build gave it, and no body.
+fn cut_disc_rounded_by_an_old_name(from: f64, steps: &[(&str, Value)], x: f64, old: &str) -> (Session, f64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": 1, "distance": 5, "operation": "new"}));
+    run(&mut s, "solid.extrude", json!({"face": [0, 0, 5], "distance": 20, "operation": "join"}));
+    let cut = json!({"corner": [10, from, -1], "length": 40, "width": 60.0 - from, "height": 40, "operation": "cut", "name": "Cut"});
+    run(&mut s, "solid.box", cut);
+    for (command, params) in steps {
+        run(&mut s, command, params.clone());
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[x, 1500f64.sqrt(), 12.5]], "radius": 1}));
+    s.refresh();
+    assert_eq!(failures(&s), Vec::<String>::new());
+    let picked = total_volume(&mut s);
+    let round = std::sync::Arc::make_mut(&mut s.doc).features.last_mut().unwrap();
+    let FeatureKind::Fillet { body, .. } = &mut round.kind else { panic!("no fillet: {:?}", round.kind) };
+    *body = None;
+    assert!(round.edge_names[0].contains("F2:side:c1"), "{:?}", round.edge_names);
+    round.edge_names = vec![old.into()];
+    s.refresh();
+    (s, picked)
+}
+
+/// An old wall name finds the edge when it is the only one between the wall and the cut: on the
+/// disc alone, with a second body in the design, and on a copy of the disc. In the last two a slab
+/// on top has taken the last face still named after the extrude the wall was named after.
+#[test]
+fn an_old_wall_name_finds_the_one_edge_it_can_mean() {
+    let slab = ("solid.extrude", json!({"face": [-10, 0, 25], "distance": 5, "operation": "join"}));
+    let beside = [slab.clone(), ("solid.box", json!({"corner": [100, 0, 0], "length": 9, "width": 9, "height": 9, "operation": "new"}))];
+    let copied = [slab, ("solid.pattern.rectangular", json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 200}))];
+    for (what, steps, x, old) in [
+        ("alone", &[][..], 10.0, "F4:side:c1|F5:-x"),
+        ("beside another body", &beside[..], 10.0, "F4:side:c1#[F5:-x]|F5:-x"),
+        ("on a copy", &copied[..], 210.0, "F4:side:c1#[F5:-x]@F8.1|F5:-x@F8.1"),
+    ] {
+        let (mut s, picked) = cut_disc_rounded_by_an_old_name(0.0, steps, x, old);
+        assert_eq!(failures(&s), Vec::<String>::new(), "{what}");
+        let found = total_volume(&mut s);
+        assert!((found - picked).abs() < 1e-9 * picked, "{what}: {found} against {picked}");
+    }
+}
+
+/// The round asks for its edge again where the old name could mean two edges (the disc cut right
+/// across), and where the edge has moved off the point it was picked at. It never takes another.
+#[test]
+fn an_old_wall_name_never_lands_on_another_edge() {
+    let (old, lost) = ("F4:side:c1|F5:-x", "the reference `F4:side:c1|F5:-x` no longer exists as it was picked; reselect it");
+    let (two, _) = cut_disc_rounded_by_an_old_name(-60.0, &[], 10.0, old);
+    let refused = failures(&two);
+    assert!(refused.len() == 1 && refused[0].contains(lost), "two edges fit: {refused:?}");
+
+    let (mut moved, _) = cut_disc_rounded_by_an_old_name(0.0, &[], 10.0, old);
+    assert_eq!(failures(&moved), Vec::<String>::new());
+    run(&mut moved, "timeline.edit", json!({"feature": "Cut", "set": {"corner": [15, 0, -1]}}));
+    moved.refresh();
+    let refused = failures(&moved);
+    assert!(refused.len() == 1 && refused[0].contains(lost), "the edge moved off its pick: {refused:?}");
+}
+
 /// #13704: a capsule end (a cylinder r 5, 10 high, under a half ball r 5) shelled inward and
 /// open at its dome keeps the dome up to where the inner wall meets it, and rebuilds as the
 /// wall changes. The inner wall, r 5 - t, meets the dome h = sqrt(25 - (5 - t)^2) above the

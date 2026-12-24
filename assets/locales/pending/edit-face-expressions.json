@@ -1,0 +1,58 @@
+{
+  "en": {
+    "cmd.form.edit_face.move": "Move Points by Expression",
+    "forms.edit_face.kept_help": "A distance that names a parameter is kept: the face follows when the parameter changes.",
+    "forms.edit_face.kept_move": "{points}: {offsets}",
+    "forms.edit_face.kept_moves": "Moves that follow parameters",
+    "forms.edit_face.needs_unit": "Write a unit after each number, such as 1 mm."
+  },
+  "ar": {
+    "cmd.form.edit_face.move": "تحريك النقاط بتعبير",
+    "forms.edit_face.kept_help": "تُحفظ المسافة التي تذكر معاملًا: يتبع الوجه تغيّر المعامل.",
+    "forms.edit_face.kept_move": "{points}: {offsets}",
+    "forms.edit_face.kept_moves": "حركات تتبع المعاملات",
+    "forms.edit_face.needs_unit": "اكتب وحدة بعد كل رقم، مثل 1 mm."
+  },
+  "de": {
+    "cmd.form.edit_face.move": "Punkte per Ausdruck verschieben",
+    "forms.edit_face.kept_help": "Ein Abstand, der einen Parameter nennt, bleibt erhalten: Die Fläche folgt, wenn sich der Parameter ändert.",
+    "forms.edit_face.kept_move": "{points}: {offsets}",
+    "forms.edit_face.kept_moves": "Verschiebungen, die Parametern folgen",
+    "forms.edit_face.needs_unit": "Schreiben Sie hinter jede Zahl eine Einheit, zum Beispiel 1 mm."
+  },
+  "he": {
+    "cmd.form.edit_face.move": "הזזת נקודות לפי ביטוי",
+    "forms.edit_face.kept_help": "מרחק שמציין פרמטר נשמר: הפאה מתעדכנת כשהפרמטר משתנה.",
+    "forms.edit_face.kept_move": "{points}: {offsets}",
+    "forms.edit_face.kept_moves": "הזזות שעוקבות אחר פרמטרים",
+    "forms.edit_face.needs_unit": "יש לכתוב יחידה אחרי כל מספר, למשל 1 mm."
+  },
+  "ja": {
+    "cmd.form.edit_face.move": "式で点を移動",
+    "forms.edit_face.kept_help": "パラメータ名を含む距離はそのまま保存され、パラメータを変更すると面も追従します。",
+    "forms.edit_face.kept_move": "{points}: {offsets}",
+    "forms.edit_face.kept_moves": "パラメータに従う移動",
+    "forms.edit_face.needs_unit": "1 mm のように、各数値の後に単位を付けてください。"
+  },
+  "ko": {
+    "cmd.form.edit_face.move": "수식으로 점 이동",
+    "forms.edit_face.kept_help": "매개변수를 사용한 거리는 그대로 유지되어, 매개변수가 바뀌면 면도 따라 바뀝니다.",
+    "forms.edit_face.kept_move": "{points}: {offsets}",
+    "forms.edit_face.kept_moves": "매개변수를 따르는 이동",
+    "forms.edit_face.needs_unit": "1 mm처럼 각 숫자 뒤에 단위를 쓰세요."
+  },
+  "vi": {
+    "cmd.form.edit_face.move": "Di chuyển điểm theo biểu thức",
+    "forms.edit_face.kept_help": "Khoảng cách có tên tham số được giữ nguyên: mặt sẽ thay đổi theo khi tham số thay đổi.",
+    "forms.edit_face.kept_move": "{points}: {offsets}",
+    "forms.edit_face.kept_moves": "Các dịch chuyển theo tham số",
+    "forms.edit_face.needs_unit": "Hãy ghi đơn vị sau mỗi số, ví dụ 1 mm."
+  },
+  "zh": {
+    "cmd.form.edit_face.move": "按表达式移动点",
+    "forms.edit_face.kept_help": "含有参数名的距离会保留：参数改变时，面随之改变。",
+    "forms.edit_face.kept_move": "{points}：{offsets}",
+    "forms.edit_face.kept_moves": "随参数变化的移动",
+    "forms.edit_face.needs_unit": "请在每个数字后写上单位，例如 1 mm。"
+  }
+}

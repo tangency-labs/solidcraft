@@ -10,6 +10,14 @@ frame_member_turn
 form
   remap_bodies: targets[0]
 surface_tspline
+  remap_bodies: attached[0].body
+surface_tspline_curves
+  sketches: [1]
+  remap_refs: attached[0].curves[0].sketch
+surface_tspline_fill
+  remap_bodies: sewn.body, start.rim.body
+surface_tspline_replace
+  remap_bodies: sewn.body
 dogbone
   remap_bodies: body
 frame_gusset

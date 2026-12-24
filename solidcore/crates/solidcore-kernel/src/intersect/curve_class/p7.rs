@@ -155,6 +155,7 @@ use crate::nurbs::knots::Side;
 use crate::query::face::p1 as qf1;
 use crate::query::face::p2 as qf2;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::proto_topology::p2::VD_TOL_FACTOR;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 use super::p1::{
@@ -1391,6 +1392,24 @@ impl<O: ClassObject> CurveClassification<O> {
                 let near_vertex = tgt_end.gap_3d(k, geometry, None)? > scaled_zero() * 100.0;
                 let tight_crv_xsect = tgt_beg.gap_3d(k, geometry, None)? < scaled_zero() * 100.0;
 
+                // Not upstream (tangency-labs/solidcraft#35136): the case-2 heuristic takes a
+                // short run that crosses the edge at one end and ends near a vertex for a
+                // mislabel, and removes its vertex end, which joins the run to its neighbour
+                // past the vertex. A run proved to lie within the intersection tolerance of the
+                // edge over its whole length, by enclosure ([`Curve::proved_near`], as #3339
+                // proves a run along a seam), is no mislabel: it is coincident with the edge, as
+                // a straight run on a straight edge is by certificate (#15718), and the vertex
+                // end is a real event. Joined across it, the run took the neighbour's class:
+                // where a tool's end face cut a face that the tool's corner grazed within the
+                // tolerance, the run along one corner edge was labelled as on the other corner
+                // edge beyond their common vertex, its edge definition found no vertex on that
+                // edge at its start, and the cut was left open there. As for a seam (#3339)
+                // the run must also lie inside the other face (its mate's middle on a face):
+                // a run along an edge of each operand is two edges a hair less than tangent,
+                // which touch at one point (docs/booleans.md §6), and the heuristic still
+                // shortens it towards that point. And the vertex must stay a vertex of its own
+                // (`run_vertex_is_crowded`): where the curve's next point on either side of it
+                // lies within the imprint's combine radius, the heuristic removes the run.
                 if !rtn
                     && tgt_end.point_class() == PointClassType::Vertex
                     && near_vertex
@@ -1398,6 +1417,27 @@ impl<O: ClassObject> CurveClassification<O> {
                     && (cm_len < edge_len / 10.0
                         || cm_len < total_cc_len / 10.0
                         || cm_len < EFF_ZERO_SQRT)
+                    && (on_surface
+                        || mate_mid.point_class() != PointClassType::Face
+                        || tgt_class.run_vertex_is_crowded(
+                            k,
+                            geometry,
+                            tgt_curve_3d,
+                            mate_owner,
+                            index,
+                            ii < 2,
+                        )?
+                        || !SeamProofs::proved_near(
+                            proofs.as_deref_mut(),
+                            k,
+                            SeamRun {
+                                curve: tgt_class.curve(),
+                                edge: edge_obj,
+                                tolerance: xsect_tol_3d,
+                            },
+                            (tgt_curve_3d, &tgt_ivl.interval),
+                            (edge_curve, &edge_ivl),
+                        )?)
                 {
                     // remove the non-vertex end of the interval
                     position = end_end;
@@ -1428,6 +1468,72 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // arrive here when no removable coincident-maybe segments were found
         Ok((CoincidentMaybe::No, position))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#35136): whether the vertex that ends interval
+    /// `index` of this classification of the 3D curve `curve`, a run along an edge (at the
+    /// interval's max when `at_max`, else its min), is crowded: the curve's boundary before
+    /// it (the run's other end) or after it (the far end of the next interval) lies within
+    /// the radius the imprint combines two vertex definitions in, `VD_TOL_FACTOR` times
+    /// their summed tolerances. `mate` is the other classification of the curve.
+    ///
+    /// A run kept there needs a vertex of its own between two points the imprint does not
+    /// hold apart from it. A tool corner 1e-7 above the face its end face cuts, whose wall
+    /// crosses that face 5e-5 from the corner, was made one vertex with the crossing, had to
+    /// cover the whole run and reached the next vertex (`MergedVertexReaches`); one whose
+    /// other wall crosses the face 2.5e-5 past the corner gave a body that was not closed.
+    /// Both cuts build with the run removed. The factor for exactly placed definitions
+    /// (`EXACT_TOL_FACTOR`) is not taken: the second cut's two points are exactly placed.
+    ///
+    /// A run within the intersection tolerance is a speck, one point, and `false` here:
+    /// `CleanupAndValidate`'s degenerate rule collapses it onto its vertex, where removing
+    /// its vertex end would lose the vertex.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for `index` past either classification; those of the
+    /// curve evaluations and of the objects' zone tolerances.
+    fn run_vertex_is_crowded(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        curve: &Curve,
+        mate: &Self,
+        index: usize,
+        at_max: bool,
+    ) -> Result<bool> {
+        let zone = self.src_zone_tol_3d();
+        let speck_tol = xsect_tol_3d_from_zones(k, zone, zone);
+        if curve_is_degenerate(k, Some(curve), &self.at(index)?.interval, speck_tol)? {
+            return Ok(false);
+        }
+        let next = if at_max {
+            index.checked_add(1).filter(|&i| i < self.size())
+        } else {
+            index.checked_sub(1)
+        };
+        for i in [Some(index), next].into_iter().flatten() {
+            let (piece, mate_piece) = (self.at(i)?, mate.at(i)?);
+            let mut summed = 0.0;
+            for end in [
+                [&piece.start, &mate_piece.start],
+                [&piece.end, &mate_piece.end],
+            ] {
+                let mut tolerance: f64 = 0.0;
+                for pc in end {
+                    tolerance = tolerance
+                        .max(pc.src_zone_tol_3d())
+                        .max(pc.obj_zone_tol_3d(k, geometry)?);
+                }
+                summed += tolerance;
+            }
+            let start = curve.evaluate_point(k, piece.interval.min())?;
+            let end = curve.evaluate_point(k, piece.interval.max())?;
+            if start.distance(end) <= VD_TOL_FACTOR * summed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Classifies interval `index`, known to lie on `face`, against it
@@ -4320,7 +4426,7 @@ pub(crate) struct SeamRun<O> {
     /// The handle of the classification's curve (`None` only for a classification with no
     /// curve, which `AreCoincidentMaybe` refuses before it asks).
     pub(crate) curve: Option<O>,
-    /// The seam edge.
+    /// The seam edge (#3339), or the edge a case-2 run ends along (#35136).
     pub(crate) edge: O,
     /// The radius the run is proved within.
     pub(crate) tolerance: f64,

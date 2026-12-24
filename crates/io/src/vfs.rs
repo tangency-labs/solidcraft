@@ -51,10 +51,27 @@ mod imp {
         }
         Ok(out)
     }
+    /// Writes the file whole or not at all: the bytes go to a temporary file beside it, which
+    /// replaces it in one rename ([`crate::safe_write::write_atomic`]). A full disk or a crash
+    /// half way leaves the file that was there, not a cut-off copy of the new one. A destination
+    /// that exists and is neither a regular file nor a folder (a pipe a reader waits on, a device)
+    /// is written to as it is: a rename over it would report success and leave the reader nothing.
+    /// So is a file in a folder that lets no temporary file be made or renamed over it (a shared
+    /// folder where only that file is the user's): it can be written, so it is.
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
         check_write(path)?;
         touched();
-        std::fs::write(path, bytes)
+        if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+            return std::fs::write(path, bytes);
+        }
+        crate::safe_write::write_atomic(std::path::Path::new(path), bytes, false).or_else(|refused| {
+            if refused.kind() == ErrorKind::PermissionDenied && std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                // A file that can't be written in place either is told as the first refusal.
+                std::fs::write(path, bytes).map_err(|_| refused)
+            } else {
+                Err(refused)
+            }
+        })
     }
     pub fn len(path: &str) -> Result<u64> {
         check(path)?;
@@ -192,7 +209,7 @@ mod imp {
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::rc::Rc;
 
@@ -201,6 +218,32 @@ mod imp {
     thread_local! {
         static FILES: RefCell<BTreeMap<String, Rc<Vec<u8>>>> = const { RefCell::new(BTreeMap::new()) };
         static WRITES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// How often a file was put in or removed, and at which of these each file was put in.
+        static CHANGES: Cell<u64> = const { Cell::new(0) };
+        static ARRIVED: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    /// Goes up whenever a file is put in, replaced or removed.
+    pub fn changes() -> u64 {
+        CHANGES.get()
+    }
+    /// The value of [`changes`] when the file at `path` was last put in or replaced: a higher one
+    /// arrived later.
+    pub fn arrived(path: &str) -> u64 {
+        ARRIVED.with(|a| a.borrow().get(path).copied().unwrap_or(0))
+    }
+    /// Note that the file at `path` was put in or replaced (`true`), or removed.
+    fn changed(path: &str, there: bool) {
+        let now = CHANGES.get().wrapping_add(1);
+        CHANGES.set(now);
+        ARRIVED.with(|a| {
+            let mut arrived = a.borrow_mut();
+            if there {
+                arrived.insert(path.to_string(), now);
+            } else {
+                arrived.remove(path);
+            }
+        });
     }
 
     fn missing(path: &str) -> Error {
@@ -248,7 +291,9 @@ mod imp {
         exists(path)
     }
     pub fn remove(path: &str) -> Result<()> {
-        FILES.with(|f| f.borrow_mut().remove(path)).map(|_| ()).ok_or_else(|| missing(path))
+        FILES.with(|f| f.borrow_mut().remove(path)).ok_or_else(|| missing(path))?;
+        changed(path, false);
+        Ok(())
     }
     /// Files are keyed by their whole path here: a folder needs no making.
     pub fn create_dir_all(_path: &str) -> Result<()> {
@@ -260,6 +305,7 @@ mod imp {
     }
     pub fn insert(path: &str, bytes: Vec<u8>) {
         FILES.with(|f| f.borrow_mut().insert(path.to_string(), Rc::new(bytes)));
+        changed(path, true);
     }
     /// The cached version visible when a host write was queued. Holding it keeps its identity
     /// distinct from later writes without copying the file.
@@ -279,6 +325,7 @@ mod imp {
             };
             if unchanged {
                 files.insert(path.to_string(), Rc::new(bytes));
+                changed(path, true);
             }
         });
     }
@@ -1609,6 +1656,70 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// What a write that fails part-way leaves behind: a process may write only 2 KiB of a file
+    /// (`ulimit -f`, as a full disk would cut it off), so writing 1 MiB fails after the first
+    /// 2 KiB. The file that was there stays whole and no temporary file is left (an export that
+    /// wrote in place left the first 2 KiB of the new file, the user's old copy gone).
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_fails_part_way_leaves_the_file_that_was_there() {
+        const OLD: &[u8] = b"the user's only copy, written by an earlier export";
+        if let Ok(target) = std::env::var("SC_VFS_PART_WAY_TARGET") {
+            // The child: limited to 2 KiB per file, so this write must fail, and say so.
+            let error = super::write(&target, &vec![b'x'; 1 << 20]).expect_err("a 1 MiB file does not fit the limit");
+            assert!(!error.to_string().is_empty());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-part-way-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("export.obj");
+        std::fs::write(&target, OLD).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        // SIGXFSZ is ignored so the write returns an error instead of ending the process.
+        let status = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 4; exec \"$0\" --exact vfs::tests::a_write_that_fails_part_way_leaves_the_file_that_was_there --test-threads=1"])
+            .arg(&exe)
+            .env("SC_VFS_PART_WAY_TARGET", &target)
+            // The limit holds for the child's output too, were it a file.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child's write did not fail cleanly: {status}");
+        assert_eq!(std::fs::read(&target).unwrap(), OLD, "the failed write changed the file");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["export.obj"], "a temporary file was left behind");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file the user may write in a folder they may not add files to is written in place; one
+    /// they may not write is refused and left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_file_in_a_folder_that_takes_no_new_files_is_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-shared-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (open, closed) = (dir.join("mine.obj"), dir.join("theirs.obj"));
+        std::fs::write(&open, b"old").unwrap();
+        std::fs::write(&closed, b"old").unwrap();
+        mode(&open, 0o644);
+        mode(&closed, 0o444);
+        mode(&dir, 0o555);
+        let written = super::write(&open.to_string_lossy(), b"new content");
+        let refused = super::write(&closed.to_string_lossy(), b"new content");
+        mode(&dir, 0o755);
+        written.unwrap();
+        assert_eq!(std::fs::read(&open).unwrap(), b"new content");
+        // The superuser writes a read-only file too.
+        if let Err(e) = refused {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+            assert_eq!(std::fs::read(&closed).unwrap(), b"old");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// An agent's path in the temporary folder is named, a file outside it is not, and with no
     /// scope (the user's own saves) nothing is.
     #[test]
@@ -1623,6 +1734,33 @@ mod tests {
             assert_eq!(super::agent_path_in_temp_dir(outside), None);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A write to an existing pipe goes into the pipe, where its reader is waiting: the atomic
+    /// replace renamed a regular file over it, reported success and left the reader nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_to_an_existing_pipe_reaches_its_reader() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-pipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pipe = dir.join("export.obj");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let (sent, received) = std::sync::mpsc::channel();
+        let reader_path = pipe.clone();
+        std::thread::spawn(move || {
+            let _ = sent.send(std::fs::read(reader_path).unwrap_or_default());
+        });
+        let wrote = super::write(&pipe.to_string_lossy(), b"exported");
+        let still_a_pipe = std::fs::symlink_metadata(&pipe).unwrap().file_type().is_fifo();
+        if still_a_pipe {
+            assert!(wrote.is_ok(), "{wrote:?}");
+            assert_eq!(received.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), b"exported");
+            std::fs::remove_dir_all(&dir).unwrap();
+        } else {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("the pipe was replaced by a regular file (write: {wrote:?})");
+        }
     }
 
     /// A path refused on a worker thread an evaluation or a link read starts counts for the

@@ -405,9 +405,8 @@ native menu and activate its footer. These specimens are not persistent engine
 results; actual production sources currently supply at most three Mode items.
 
 For tests of a lost graphics device, `ui.gpu_fixture {"action":"lose_device"}` reports the
-window's graphics device lost on the next frame, as a driver reset is reported. On SolidCraft's own
-window runner the app makes a new device and keeps the designs as they are; on eframe's runner it
-closes and starts again. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
+window's graphics device lost on the next frame, as a driver reset is reported. The app makes a
+new device and keeps the designs as they are. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
 devices replaced this session), `software` (the session now draws on the software renderer),
 `preparing` (the 3D view's pipelines are still being built) and `drawing` (the view built its model
 scene and the pipelines took it).
@@ -472,15 +471,23 @@ channel changes neither for a normal launch.
 
 ### Finding the port
 
-Each app that opens its channel writes the port to a discovery file beside the token files,
-`control/current.port` (same folders and permissions as below), and removes it at exit if no later
-app has replaced it: it names another port, or another app now holds that port's token file (two
-Flatpak windows, each with its own loopback, can listen on the same port number). It holds only
-the port, never the token. `solidcraft-cli mcp` with no
-arguments reads it, checks that something listens there and bridges to that app; with no app
-running, or with `--headless`, it runs a session of its own. `--connect 127.0.0.1:PORT` (only an address on this machine: loopback or `localhost`) and the
-other arguments still decide first. With several windows open, the most recently started one is
-the one found; use `--connect` for another.
+Each app's own files decide which app a program finds. Each app that opens its channel writes
+`<port>.token` and `<port>.pid` ([Token](#token)), and its `<port>.pid` ends with the word
+`control`. `solidcraft-cli mcp` with no arguments reads these files. It keeps the apps whose
+process still runs and whose port listens, and bridges to the one whose token file is newest: the
+app started last. Files that end without `control` (the agent chat's own endpoint) are never
+taken. With no app running, or with `--headless`, it runs a session of its own.
+`--connect HOST:PORT` (only an address on this machine: loopback or `localhost`) and the other
+arguments still decide first. With several windows open, use `--connect` for another one than the
+one started last.
+
+Each app also writes its port to a discovery file beside the token files,
+`control/current.port` (same folders and permissions as below), for programs that read it. It
+removes the file at exit if no later app has replaced it: the file names another port, or another
+app now holds that port's token file (two Flatpak windows, each with its own loopback, can listen
+on the same port number). It holds only the port, never the token. `solidcraft-cli mcp` reads it
+only when it finds no running app from the files that end with `control`, as with an app from
+before that word was written. It then checks that something listens on that port.
 
 Requests are one line `{"id": …, "method": "…", "params": {…}}`; replies are described below. Each request is one line `{"id": …, "method": "…", "params": {…}}`; each reply is one
 line `{"id": …, "ok": true, "result": …}` or `{"id": …, "ok": false, "error": "…"}`. Requests are
@@ -508,7 +515,8 @@ keeps it, but a custom folder gets no token file, and clients then need
 removed when the app exits, unless another launch has written its own token there since, and the
 next launch writes a new token. The token file's path is
 printed to stderr at start-up. Beside it, `<port>.pid` holds the app's process id (and, on Linux,
-its start time).
+its start time). For the app's control channel the line ends with the word `control`; a reader
+ignores fields it does not know.
 
 An app that is force-quit can't remove its files, so a later client may send that launch's token.
 When the app refuses it, `solidcraft-cli mcp` names the token file it read and when it was
@@ -612,6 +620,8 @@ an absent or false flag means there are no plugin tools to list or call.
 label metadata. The bridged MCP server checks it before requesting a labelled screenshot.
 `screenshot_shown: ["isolate", "hide", "opacity"]` advertises that `ui.render` takes those keys
 for one picture; the bridged MCP server refuses them for an app that does not advertise it.
+`screenshot_transparent: true` advertises that `ui.render` takes `transparent`; the bridged MCP
+server refuses it for an app that does not advertise it.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
@@ -1282,7 +1292,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.key` | `key` (egui key name, `Enter`, `Escape`…), `cmd?`, `ctrl?`, `shift?`, `alt?`, `pressed?` | By default, press and release, then release modifiers. With `pressed: true` or `false`, send only that edge; modifiers remain as given. `cmd` retains the legacy primary-modifier alias unless `ctrl` is explicit: `cmd:true, ctrl:false` sends physical Command, and both true sends Control+Command. `ui.move` can change modifiers between edges. |
 | `ui.text` | `text` | typed text |
 | `ui.screenshot` | `path?` | PNG of the window (needs a presented frame: a minimised or fully covered window answers at once with `hidden: true` and an error; use `ui.render`) |
-| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?`, `labels?`, `supersample?`, `isolate?`, `hide?`, `opacity?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter) with the device's best anti-aliasing (on a hardware GPU up to 8x multisampling and 2x supersampling, whatever the window's Anti-aliasing setting; on a software adapter 4x multisampling; `supersample` 1 or 2 says how many times larger each way the GPU draws it before filtering it down, by default 2 on a hardware GPU and 1 on a software one), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render. With `labels: "bodies"`, the PNG includes callouts and the reply includes the same label information as the [MCP screenshot](mcp.md#body-labels-in-screenshots). `isolate`, `hide` and `opacity` show bodies differently in this picture only, drawn from a copy of the design ([MCP screenshot](mcp.md#showing-bodies-for-one-screenshot)). |
+| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?`, `labels?`, `transparent?`, `supersample?`, `isolate?`, `hide?`, `opacity?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter) with the device's best anti-aliasing (on a hardware GPU up to 8x multisampling and 2x supersampling, whatever the window's Anti-aliasing setting; on a software adapter 4x multisampling; `supersample` 1 or 2 says how many times larger each way the GPU draws it before filtering it down, by default 2 on a hardware GPU and 1 on a software one), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render. With `labels: "bodies"`, the PNG includes callouts and the reply includes the same label information as the [MCP screenshot](mcp.md#body-labels-in-screenshots). With `transparent: true` the background is left out: clear pixels around the model, as `solidcraft-cli snapshot --transparent` (not together with `labels`). `isolate`, `hide` and `opacity` show bodies differently in this picture only, drawn from a copy of the design ([MCP screenshot](mcp.md#showing-bodies-for-one-screenshot)). |
 | `ui.confirm` | `accept?`: bool | answers the Delete confirmation (shown when a delete takes other features with it or makes some fail); without `accept`, what it lists |
 | `ui.messages` | `clear?`: `true` (empty the list), `open?`: bool (show or hide the Messages window) | every status message of this run, oldest first (the last 200; a message repeated in a row is one entry with a `count`): `messages` `[{text, error, at, count}]` (`at` in ms since the Unix epoch), and whether the window is `open` (#2763) |
 | `ui.documents` | `action?`: `new`, `switch`, `close`, `close_all`, `close_others`, `duplicate` (opens a copy of tab `index`, or the shown one, right after it: "<name> copy", unsaved, same view; the tab menu's Duplicate, handle `tab_menu:ui.duplicateTab`), `move`, `quit`; `index?`; `from?`, `to?` (move); `save_indices?`: array of tab indices to tick in the grouped save prompt; `save_row?`, `discard_row?`: tab index to save or discard and close in that prompt; `force?` (close without asking); `ask?` (default true; `false` refuses a dirty `close` without opening a prompt); `answer?`: `save`, `dont_save`, `cancel` (answers "save changes?"); `open_elsewhere?`: `read_only`, `anyway`, `cancel` (answers "open elsewhere" for the first Open waiting); `changed_on_disk?`: `save_copy`, `overwrite`, `cancel` (answers "changed on disk" before a Save) | the open designs (tabs): names, unsaved flags, the drawing each has open (`drawing`: `{id, name}` or null), the active one, a pending "save changes?" prompt, `save_prompt` (null or rows with `index`, `name`, `path` (null if never saved), `selected`), whether a quit is asking, whether the active design is `read_only`, the Opens waiting for "open elsewhere" (`open_elsewhere`) and a waiting "changed on disk" (`changed_on_disk`) |

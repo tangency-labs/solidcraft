@@ -1131,8 +1131,14 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     let old: crate::prefs::Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
     assert!(old.viewport_material_finish, "older preferences get the finish too (a changed default)");
     let up = solidcraft_viewport::UpAxis::Z;
-    let sky = |app: &SolveApp| super::sky_uniform(app.preferences.dark_parts_shading, app.preferences.viewport_material_finish, up);
+    let sky = |app: &SolveApp| {
+        let p = &app.preferences;
+        super::sky_uniform(p.dark_parts_shading, p.viewport_material_finish, p.viewport_look, up)
+    };
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 2.0]);
+    crate::prefs::set(&mut app, &json!({"viewport_look": "classic"})).unwrap();
+    assert_eq!(sky(&app), [0.0, 0.0, 1.0, 10.0], "the classic look");
+    crate::prefs::set(&mut app, &json!({"viewport_look": "studio"})).unwrap();
     crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
 }

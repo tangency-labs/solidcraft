@@ -12,7 +12,7 @@ use solidcore_ops::PointLocation;
 use solidcore_ops::check::ValidityScope;
 
 use super::Body;
-use super::call::{ops_as, ops_on};
+use super::call::{ops_as, ops_on, ops_once};
 use crate::check::{CheckLevel, CheckReport};
 use crate::measure::{MassProperties, PointClass};
 use crate::{Error, Result};
@@ -122,6 +122,38 @@ pub(crate) fn curve_face_gap_bound(
     })
 }
 
+/// [`curve_face_gap_bound`] to the side of the face's domain that the curve runs along:
+/// [`Body::curve_face_side_gap_bound`].
+pub(crate) fn curve_face_side_gap_bound(
+    body: &Body,
+    curve: &solidcore_record::brep::Curve,
+    interval: [f64; 2],
+    face: usize,
+    floor: f64,
+) -> Result<Option<f64>> {
+    if body.kernel_left_unfinished() {
+        return Err(Error::Internal("curve_face_side_gap_bound: the body was left unfinished by an earlier panic".to_owned()));
+    }
+    if !(interval[0].is_finite() && interval[1].is_finite() && interval[0] < interval[1] && floor.is_finite() && floor >= 0.0) {
+        return Err(Error::Argument);
+    }
+    // a circle or ellipse is the kernel's exact rational spline, over its interval there
+    let (curve, interval) = match crate::stop::unstoppable(|| {
+        ops_on("curve_face_side_gap_bound", &[], || solidcore_ops::curve_gap::GapCurve::of_conic(curve, interval))
+    })? {
+        Some(found) => found,
+        None => (solidcore_ops::curve_gap::GapCurve::new(curve).ok_or(Error::Argument)?, interval),
+    };
+    let order = body.own_order();
+    if face >= order.faces.len() {
+        return Ok(None);
+    }
+    // A read on a body itself is not stopped by a cancelled token (as before with `with_body`).
+    crate::stop::unstoppable(|| {
+        ops_on("curve_face_side_gap_bound", &[("brep", body)], || body.curve_face_side_gap_bound(&order, face, &curve, interval, floor))
+    })
+}
+
 /// `smlib_brep_classify_point`: `SmBrep::Point3DClassify` at the body's own zone tolerance
 /// (`SmTol::GetZoneTol3d` of the body), with boundary intersections, so a point within that
 /// tolerance of a vertex, an edge or a face is on the boundary and never decided by a ray; else
@@ -214,7 +246,7 @@ pub(crate) fn check_owned(body: Body, level: CheckLevel) -> Result<CheckReport> 
         CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
         CheckLevel::All => solidcore_ops::check::CheckLevel::All,
     };
-    let c = ops_as("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
+    let c = ops_once("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
     Ok(CheckReport { failures: c.failures, text: c.text })
 }
 

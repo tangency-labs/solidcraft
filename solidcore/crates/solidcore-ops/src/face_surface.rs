@@ -506,6 +506,46 @@ pub fn passes_its_own_check(
     surface.assert_valid(k, None, 0, solidcore::geom::assert_array::ObjectKey(1))
 }
 
+/// Whether face `f` of `b` passes the tests a body's check makes of it at a periodic surface's
+/// seam (`SmFace::Test` 29, 31 and 36): for a reader that can choose between two surfaces for a
+/// face that is already in its body.
+///
+/// # Errors
+/// The kernel's: those of the seam's classification that the check does not ignore, a cancellation.
+pub fn passes_its_seam_tests(
+    k: &Kernel,
+    b: &mut solidcore::topology::Brep,
+    f: solidcore::topology::FaceId,
+) -> solidcore::Result<bool> {
+    Ok(solidcore::topology::face::p4::face_seam_problem(k, b, f)?.is_clear())
+}
+
+/// Whether every edge of face `f` of `b` lies on the face's surface within the edge's tolerance, by
+/// the gap a body's check measures (`SmBrep::Test` 4, "Edge/Surface gap"): for the same reader.
+///
+/// # Errors
+/// The kernel's: those of the face's edge uses and of the gap's calculation, a cancellation.
+pub fn its_edges_lie_on_it(
+    k: &Kernel,
+    b: &mut solidcore::topology::Brep,
+    f: solidcore::topology::FaceId,
+) -> solidcore::Result<bool> {
+    use solidcore::topology::{edge, edgeuse::p1 as edgeuse, face::p2 as face};
+    let Some(faceuse) = face::upward_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    for eu in edgeuse::faceuse_edgeuses(b, faceuse, false, None)? {
+        let Some(e) = edgeuse::edge(b, eu)? else {
+            continue;
+        };
+        let tolerance = edge::tolerance(b, e)?;
+        if edgeuse::max_edge_face_gap(k, b, eu, false)?.is_some_and(|gap| gap.gap_3d > tolerance) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The cone `found` a reader recognised in a face's NURBS `form`, with its own numbers and
 /// generator heights, carrying `form` as its NURB where it evaluates as that form, so the face
 /// writes the same form again and the next read finds the same cone: the kernel's

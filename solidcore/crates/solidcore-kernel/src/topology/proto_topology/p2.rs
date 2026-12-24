@@ -256,8 +256,10 @@ fn seam_projection_offset(axis: box3::Box3, centre: Point3, point: Point3, error
 
 /// `sdTolFactor` of `CanCombineVertexDefinitions`: the distance allowed between two
 /// combinable vertex definitions, in units of their summed tolerances. Upstream's, kept
-/// for definitions an inexact solve placed (`exactly_placed`).
-const VD_TOL_FACTOR: f64 = 5.0;
+/// for definitions an inexact solve placed (`exactly_placed`). The curve classification reads
+/// it too, to tell whether a short run's vertex would be combined with the points beside it
+/// (`CurveClassification::run_vertex_is_crowded`).
+pub(crate) const VD_TOL_FACTOR: f64 = 5.0;
 
 /// Not upstream: the distance allowed between two combinable definitions (vertex or edge)
 /// that are both exactly placed (`exactly_placed`), in units of their summed tolerances.
@@ -471,13 +473,17 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         tolerance: f64,
         boundary_intersections: bool,
     ) -> Result<PointClassification<O>>;
-    /// Not upstream (#34101): `point` classified on the face or edge `topo` alone: the
-    /// face, one of its edges or vertices, or the edge or one of its ends. Read by
+    /// Not upstream (#34101, #33496): `point` classified on the face or edge `topo` alone:
+    /// the face, one of its edges or vertices, or the edge or one of its ends. Read by
     /// [`ProtoTopologyManager::edge_definition_split`] when the whole B-rep's
-    /// classification found `found`, an object `topo` is not connected to. `None` unless
+    /// classification found `found`, an object `topo` is not connected to. `other_class`
+    /// is the other operand's whole-B-rep classification at `point`, used on same-shell
+    /// back-to-back slits to avoid punching an interior vertex loop onto a slit face when
+    /// the other operand only grazes `point` along an edge or vertex. `None` unless
     /// `found` lies on another shell of the B-rep than `topo` (two solids touching
-    /// there), or when the point is not on `topo` within `tolerance`; the default (an
-    /// owner with no B-rep behind its handles) has no such classification.
+    /// there) or across a back-to-back slit on the same shell, or when the point is not
+    /// on `topo` within `tolerance`; the default (an owner with no B-rep behind its
+    /// handles) has no such classification.
     ///
     /// # Errors
     ///
@@ -488,6 +494,7 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         _k: &Kernel,
         _topo: O,
         _found: Option<O>,
+        _other_class: PointClassType,
         _point: Point3,
         _tolerance: f64,
     ) -> Result<Option<PointClassification<O>>> {
@@ -1064,7 +1071,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// B-rep at that position too, when that B-rep is on no seam of its own there
     /// (`VertexDefinition::kept_on_seam_in`, `PointClassification::set_src_on_seam`). The
     /// merge there would put the vertex between the position and the split point, beside
-    /// the seam, and the two B-reps' vertices become one vertex of the result. A definition
+    /// the seam, and the two B-reps' vertices become one vertex of the result. Where the
+    /// split point is the position but for rounding, the vertex stays on the edge. A definition
     /// that was not resolved, or with a seam on both sides, is imprinted as upstream.
     ///
     /// # Errors
@@ -2839,30 +2847,41 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // Reuse an existing VertexDefinition on the same source topology only when keeping
         // the proto vertex at that definition's position can still cover the incoming point
-        // within `Test #82`'s ratio limit (`LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), or
-        // when they lie within the vertex-definition combine tolerance, or either side is a
-        // fixed Vertex, or both points belong to one proved edge-face band crossing (#17595).
-        // Otherwise a distinct grazing crossing captured into this proto vertex via
-        // overlapping uncertainty regions gets its own definition so `resolve_proto_vertex`
-        // can recenter/merge them cleanly (#27975) or leave both vertices separate (#33617).
+        // with a tolerance `Test #82` accepts (at most `GROWTH_PAST_RATIO` times its ratio limit
+        // `LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), or when they lie within the
+        // vertex-definition combine tolerance, or either side is a fixed Vertex, or both points
+        // belong to one proved edge-face band crossing (#17595). Otherwise a distinct grazing
+        // crossing captured into this proto vertex via overlapping uncertainty regions gets its
+        // own definition so `resolve_proto_vertex` can recenter/merge them cleanly (#27975) or
+        // leave both vertices separate (#33617).
+        //
+        // An edge that grazes a face crosses it twice, and which of the three points comes first
+        // decides what the vertex must cover: past the middle, where the two run parallel, lies a
+        // second crossing as far off as the incoming one; past the other crossing lies nothing.
+        // So the distance itself is held to half that ceiling, but where the edge's angles to the
+        // face show how far apart the two crossings are, that is held to the whole. Held to half,
+        // the two crossings of a bore's rim, 0.005 to 0.01 mm apart, were split or not by the one
+        // the intersection met first, and split, left an edge shorter than its tolerance or the
+        // intersection loop open (#37299).
+        //
         // A point with no position (neither classification has its parameters, or the object
         // cannot be evaluated there) measures no distance to tell two crossings apart by: the
         // first matching definition stands for it, as before #33617.
         let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
         if !matching.is_empty() {
             let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
-            let new_pos = if is_vertex(topo1) || is_vertex(topo2) {
+            let placed = if is_vertex(topo1) || is_vertex(topo2) {
                 None
             } else {
                 let mut pc1_probe = *pc1;
                 let mut pc2_probe = *pc2;
                 match find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe) {
-                    Ok(found) => Some(found.position),
+                    Ok(found) => Some((found.position, pc1_probe, pc2_probe)),
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => None,
                 }
             };
-            let reuse = if let Some(new_pos) = new_pos {
+            let reuse = if let Some((new_pos, pc1_probe, pc2_probe)) = placed {
                 let new_tol = max3(pc1.tolerance(), pc2.tolerance(), self.raw_tolerance());
                 let factor =
                     if exactly_placed(brep, Some(topo1)) && exactly_placed(brep, Some(topo2)) {
@@ -2871,13 +2890,19 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         VD_TOL_FACTOR
                     };
                 let limit = self.result_wide_vertex_limit();
+                let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
                 let mut closest: Option<(f64, VertexDefId)> = None;
                 for &vd in &matching {
                     let v = self.vd_ref(vd)?;
                     let dist = new_pos.distance(v.position());
                     let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
-                    let within_limit =
-                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < limit;
+                    let covers =
+                        |gap: f64| crate::geom::tol::vertex_tol_covering_gap(gap, v.position());
+                    let within_limit = covers(dist) < limit
+                        || (covers(dist) < ceiling
+                            && self
+                                .grazing_crossings_apart(k, brep, vd, &pc1_probe, &pc2_probe)?
+                                .is_some_and(|apart| covers(apart) < ceiling));
                     if (within_combine || within_limit)
                         && closest.is_none_or(|(best, _)| dist < best)
                     {

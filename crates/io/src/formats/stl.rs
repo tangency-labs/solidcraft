@@ -51,7 +51,7 @@ struct Reader;
 impl FormatReader for Reader {
     fn read(&self, file: &mut SourceFile<'_>, _want: ImportTarget, options: &ReadOptions) -> Result<Imported> {
         let stem = crate::mesh_stem(file.path);
-        let facets = crate::read_stl(file.bytes)?;
+        let (facets, left_out) = crate::read_stl_counting(file.bytes)?;
         if facets.is_empty() {
             return Err(IoError::Invalid("STL has no triangles".into()));
         }
@@ -61,7 +61,7 @@ impl FormatReader for Reader {
         drop(facets);
         let triangles = (0..n).map(|i| [i * 3, i * 3 + 1, i * 3 + 2]).collect();
         let object = MeshObject { name: stem, positions, triangles, ..Default::default() };
-        crate::mesh_objects_read(vec![object], Vec::new(), file.path, options.mm_per_unit, true)
+        crate::mesh_objects_read(vec![object], left_out.warnings(), file.path, options.mm_per_unit, true)
     }
 }
 

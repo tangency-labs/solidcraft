@@ -1,1 +1,0 @@
-offset: Shell and Thicken name a moved face as an offset of its source from the exact faces, not the display mesh, so a very thin offset on a curved face keeps its name (#33075)

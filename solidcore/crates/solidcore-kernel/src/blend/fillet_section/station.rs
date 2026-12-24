@@ -36,6 +36,7 @@ pub(crate) use crate::nurbs::curve_enclosure::{ders_basis_into, MAX_STACK_DEG};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::nurbs::nurbs_crv::MAX_DERIV;
+use crate::surface::procedural_blend::chamfer::{HeldAngle, StationSize};
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -1027,6 +1028,79 @@ fn equal_setback_radius<T: GnScalar>(
     Ok([along(d0, d1)?, along(d1, d0)?])
 }
 
+/// The two offsets of a chamfer whose distance and angle hold at the current normals
+/// ([`HeldAngle`]), as [`equal_setback_radius`] gives two setbacks': on the distance's face
+/// `d (s sin a + q cos a) / D`, on the other `d cos a / D`, `D = s cos a - q sin a`,
+/// `s = sqrt((1 - q) (1 + q))`. `D` must be positive over the station or enclosure, so the
+/// other face's offset is; the distance's face's is signed ([`HeldAngle`]).
+fn held_angle_radius<T: GnScalar>(
+    normals: &[VSer<T>; 2],
+    side: [f64; 2],
+    held: HeldAngle,
+    tr: Trunc,
+) -> Result<[Ser<T>; 2]> {
+    let [sin, cos, d] = held_angle_numbers(held)?.map(T::of);
+    let [first, second] = normals;
+    let [side_first, side_second] = side;
+    let q = first
+        .dot(second, tr)
+        .scale(T::of(side_first * side_second), tr);
+    let one = Ser::constant(T::of(1.0));
+    let one_plus = one.add(&q, tr);
+    let one_minus = one.sub(&q, tr);
+    if !(one_plus.at(0, 0).is_positive() && one_minus.at(0, 0).is_positive()) {
+        return Err(radius_not_positive());
+    }
+    let square = one_plus.mul(&one_minus, tr);
+    let s = square.mul(&square.inv_sqrt(tr)?, tr);
+    let across = s.scale(cos, tr).sub(&q.scale(sin, tr), tr);
+    let own = s.scale(sin, tr).add(&q.scale(cos, tr), tr);
+    if !across.at(0, 0).is_positive() {
+        return Err(radius_not_positive());
+    }
+    let root = across.inv_sqrt(tr)?;
+    let over = root.mul(&root, tr).scale(d, tr);
+    let (own, other) = (own.mul(&over, tr), over.scale(cos, tr));
+    Ok(if held.second {
+        [other, own]
+    } else {
+        [own, other]
+    })
+}
+
+/// The sine and cosine of a held chamfer's angle and its distance, all positive.
+fn held_angle_numbers(held: HeldAngle) -> Result<[f64; 3]> {
+    let (sin, cos) = crate::math::det::sin_cos(held.angle);
+    let numbers = [sin, cos, held.distance];
+    if numbers.iter().all(|x| x.is_finite() && *x > 0.0) {
+        return Ok(numbers);
+    }
+    Err(SolidError::invalid_input(
+        OP,
+        "the chamfer's distance is finite and positive and its angle between 0 and a right one",
+    ))
+}
+
+fn radius_not_positive() -> SolidError {
+    SolidError::blend(
+        OP,
+        BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
+    )
+}
+
+/// The two offsets of a chamfer whose size holds at the current normals.
+fn station_radius<T: GnScalar>(
+    normals: &[VSer<T>; 2],
+    side: [f64; 2],
+    size: StationSize,
+    tr: Trunc,
+) -> Result<[Ser<T>; 2]> {
+    match size {
+        StationSize::Setbacks(setbacks) => equal_setback_radius(normals, side, setbacks, tr),
+        StationSize::Angle(held) => held_angle_radius(normals, side, held, tr),
+    }
+}
+
 /// G's four series and the two feet's (`sm_GnEvaluate`'s `rG`, `rF`).
 pub type GnValues<T> = ([Ser<T>; 4], [VSer<T>; 2]);
 
@@ -1082,7 +1156,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
         y: zero_s,
         z: zero_s,
     };
-    let equal_setback = sys.rule.and_then(StationRule::equal_setback);
+    let held = sys.rule.and_then(StationRule::station_size);
     let lm = tr.s() + tr.e();
     let top = lm.min(tr.degree());
     let mut v_out = [VSer::constant(zero), VSer::constant(zero)];
@@ -1124,7 +1198,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
         // the offset point's own expansion (enclosures near a focal distance, #16652,
         // #19306): its constant offset d0
         let d0 = offset_d0(sys, rf, sidef);
-        let wt = if equal_setback.is_none() && offset_near_focal(pf, d0) {
+        let wt = if held.is_none() && offset_near_focal(pf, d0) {
             Some(offset_taylor(pf, d0, top)?)
         } else {
             None
@@ -1214,7 +1288,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
             ));
         };
         nrm.times_into(&inv_len, tr, no);
-        if equal_setback.is_some() {
+        if held.is_some() {
             continue;
         }
         // the offset towards the ball: tau r_i s_i, tau = 1 + eps (r_i a series in sigma
@@ -1257,8 +1331,8 @@ pub fn gn_evaluate_vn<T: GnScalar>(
             s.add_times_into(&nrm, &w, tr, vo);
         }
     }
-    if let Some(setbacks) = equal_setback {
-        let radii = equal_setback_radius(&n_out, sys.side, setbacks, tr)?;
+    if let Some(size) = held {
+        let radii = station_radius(&n_out, sys.side, size, tr)?;
         let mut tau = Ser::constant(T::of(1.0));
         if !sys.hold && tr.e() >= 1 {
             tau.set(0, 1, T::of(1.0));
@@ -1981,7 +2055,7 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
     law: Option<&Ser<T>>,
     rule: Option<StationRule>,
 ) -> Result<[T; 4]> {
-    let equal_setback = rule.and_then(StationRule::equal_setback);
+    let held = rule.and_then(StationRule::station_size);
     let zero = T::of(0.0);
     let one = T::of(1.0);
     let vz = V3 {
@@ -2000,7 +2074,7 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
             Some(l) => l.at(0, 0) * T::of(sidef),
             None => T::of(rf * sidef),
         };
-        let near = equal_setback.is_none() && offset_near_focal(pf, d0);
+        let near = held.is_none() && offset_near_focal(pf, d0);
         let scaled = |c: V3<T>| V3 {
             x: zero + mono0 * (c.x * sf),
             y: zero + mono0 * (c.y * sf),
@@ -2016,7 +2090,7 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
         };
         let nn = ((zero + nrm.x * nrm.x) + (zero + nrm.y * nrm.y)) + (zero + nrm.z * nrm.z);
         let inv_len = inv_sqrt_scalar(nn)?;
-        if equal_setback.is_some() {
+        if held.is_some() {
             if let (Some(fo), Some(no)) = (f_out.get_mut(f), n_out.get_mut(f)) {
                 *fo = s;
                 *no = V3 {
@@ -2056,45 +2130,52 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
             *vo = vf;
         }
     }
-    if let Some([d0, d1]) = equal_setback {
-        if !(d0.is_finite() && d0 > 0.0 && d1.is_finite() && d1 > 0.0) {
-            return Err(SolidError::invalid_input(
-                OP,
-                "the chamfer's setback is finite and positive",
-            ));
-        }
-        let [n0, n1] = n_out;
-        let [s0, s1] = side;
-        let q =
-            (((zero + n0.x * n1.x) + (zero + n0.y * n1.y)) + (zero + n0.z * n1.z)) * T::of(s0 * s1);
-        let one_plus = one + q;
-        let one_minus = one - q;
-        if !(one_plus.is_positive() && one_minus.is_positive()) {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
-            ));
-        }
-        let inv_sq = inv_sqrt_scalar(zero + one_plus * one_minus)?;
-        // equal setbacks: one radius (as before); two that differ: each face's own offset,
-        // as `equal_setback_radius`
-        let offsets = if d0 == d1 {
-            let radius = (zero + one_plus * inv_sq) * T::of(d0);
-            let offset = zero + radius * one;
-            [offset, offset]
-        } else {
-            let along = |own: f64, other: f64| -> Result<T> {
-                let num = T::of(other) + q * T::of(own);
-                if !num.is_positive() {
-                    return Err(SolidError::blend(
-                        OP,
-                        BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
-                    ));
-                }
-                Ok(zero + (zero + num * inv_sq) * one)
+    let radii = match held {
+        None => None,
+        Some(StationSize::Angle(held)) => Some(held_angle_point(n_out, side, held)?),
+        Some(StationSize::Setbacks([d0, d1])) => {
+            if !(d0.is_finite() && d0 > 0.0 && d1.is_finite() && d1 > 0.0) {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "the chamfer's setback is finite and positive",
+                ));
+            }
+            let [n0, n1] = n_out;
+            let [s0, s1] = side;
+            let q = (((zero + n0.x * n1.x) + (zero + n0.y * n1.y)) + (zero + n0.z * n1.z))
+                * T::of(s0 * s1);
+            let one_plus = one + q;
+            let one_minus = one - q;
+            if !(one_plus.is_positive() && one_minus.is_positive()) {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
+                ));
+            }
+            let inv_sq = inv_sqrt_scalar(zero + one_plus * one_minus)?;
+            // equal setbacks: one radius (as before); two that differ: each face's own offset,
+            // as `equal_setback_radius`
+            let offsets = if d0 == d1 {
+                let radius = (zero + one_plus * inv_sq) * T::of(d0);
+                let offset = zero + radius * one;
+                [offset, offset]
+            } else {
+                let along = |own: f64, other: f64| -> Result<T> {
+                    let num = T::of(other) + q * T::of(own);
+                    if !num.is_positive() {
+                        return Err(SolidError::blend(
+                            OP,
+                            BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
+                        ));
+                    }
+                    Ok(zero + (zero + num * inv_sq) * one)
+                };
+                [along(d0, d1)?, along(d1, d0)?]
             };
-            [along(d0, d1)?, along(d1, d0)?]
-        };
+            Some(offsets)
+        }
+    };
+    if let Some(offsets) = radii {
         for ((((centre, foot), normal), sidef), offset) in v_out
             .iter_mut()
             .zip(f_out)
@@ -2238,6 +2319,72 @@ fn equal_setback_radius_dual<T: GnScalar>(
     Ok([along(d0, d1)?, along(d1, d0)?])
 }
 
+/// [`held_angle_radius`] in [`Dual<T>`] (`Trunc(0, 1)`), bit for bit.
+fn held_angle_radius_dual<T: GnScalar>(
+    normals: [V3Dual<T>; 2],
+    side: [f64; 2],
+    held: HeldAngle,
+) -> Result<[Dual<T>; 2]> {
+    let [sin, cos, d] = held_angle_numbers(held)?.map(T::of);
+    let [first, second] = normals;
+    let [side_first, side_second] = side;
+    let q = first.dot(second).scale(T::of(side_first * side_second));
+    let one = Dual::new(T::of(1.0), T::of(0.0));
+    let one_plus = one.add(q);
+    let one_minus = one.sub(q);
+    if !(one_plus.c0.is_positive() && one_minus.c0.is_positive()) {
+        return Err(radius_not_positive());
+    }
+    let square = one_plus.mul(one_minus);
+    let s = square.mul(square.inv_sqrt()?);
+    let across = s.scale(cos).sub(q.scale(sin));
+    let own = s.scale(sin).add(q.scale(cos));
+    if !across.c0.is_positive() {
+        return Err(radius_not_positive());
+    }
+    let root = across.inv_sqrt()?;
+    let over = root.mul(root).scale(d);
+    let (own, other) = (own.mul(over), over.scale(cos));
+    Ok(if held.second {
+        [other, own]
+    } else {
+        [own, other]
+    })
+}
+
+/// [`held_angle_radius`] at `Trunc(0, 0)`, bit for bit.
+fn held_angle_point<T: GnScalar>(
+    [n0, n1]: [V3<T>; 2],
+    [s0, s1]: [f64; 2],
+    held: HeldAngle,
+) -> Result<[T; 2]> {
+    let [sin, cos, d] = held_angle_numbers(held)?.map(T::of);
+    let zero = T::of(0.0);
+    let one = T::of(1.0);
+    let q = (((zero + n0.x * n1.x) + (zero + n0.y * n1.y)) + (zero + n0.z * n1.z)) * T::of(s0 * s1);
+    let (one_plus, one_minus) = (one + q, one - q);
+    if !(one_plus.is_positive() && one_minus.is_positive()) {
+        return Err(radius_not_positive());
+    }
+    let square = zero + one_plus * one_minus;
+    let s = zero + square * inv_sqrt_scalar(square)?;
+    let across = s * cos - q * sin;
+    let own = s * sin + q * cos;
+    if !across.is_positive() {
+        return Err(radius_not_positive());
+    }
+    let root = inv_sqrt_scalar(across)?;
+    let over = (zero + root * root) * d;
+    // each offset times tau = 1, as the series
+    let own = zero + (zero + own * over) * one;
+    let other = zero + (over * cos) * one;
+    Ok(if held.second {
+        [other, own]
+    } else {
+        [own, other]
+    })
+}
+
 /// Evaluates both the residual `G(x)` at `tau = 1` and the Jacobian `dG/dx` on the stack
 /// without cloning `leader`/`tangent` or allocating series, matching [`gn_linearize`] bit
 /// for bit.
@@ -2252,7 +2399,7 @@ pub(crate) fn gn_linearize_ref<T: GnScalar>(
     law: Option<&Ser<T>>,
     rule: Option<StationRule>,
 ) -> Result<([T; 4], [[T; 4]; 4])> {
-    let equal_setback = rule.and_then(StationRule::equal_setback);
+    let held = rule.and_then(StationRule::station_size);
     let shared = rule.and_then(StationRule::shared_profile);
     let zero = T::of(0.0);
     let one = T::of(1.0);
@@ -2264,7 +2411,7 @@ pub(crate) fn gn_linearize_ref<T: GnScalar>(
     let d00 = d0_of(r[0], side[0]);
     let d01 = d0_of(r[1], side[1]);
     let has_law = law.is_some();
-    let eq = equal_setback.is_some();
+    let eq = held.is_some();
     let wt0 = if !eq && offset_near_focal(p0, d00) {
         Some(offset_taylor(p0, d00, 1)?)
     } else {
@@ -2303,8 +2450,11 @@ pub(crate) fn gn_linearize_ref<T: GnScalar>(
     let mut jac = [[zero; 4]; 4];
     let tau_one = Dual::new(one, zero);
     for (j, ((s0, n0, mut v0), (s1, n1, mut v1))) in pairs.into_iter().enumerate() {
-        if let Some(setbacks) = equal_setback {
-            let [r0, r1] = equal_setback_radius_dual([n0, n1], side, setbacks)?;
+        if let Some(size) = held {
+            let [r0, r1] = match size {
+                StationSize::Setbacks(d) => equal_setback_radius_dual([n0, n1], side, d)?,
+                StationSize::Angle(held) => held_angle_radius_dual([n0, n1], side, held)?,
+            };
             v0 = s0.add(n0.times(r0.mul(tau_one).scale(T::of(side[0]))));
             v1 = s1.add(n1.times(r1.mul(tau_one).scale(T::of(side[1]))));
         }
@@ -3337,6 +3487,53 @@ mod tests {
         assert!((radius.at(1, 0) + 4.0 * expected / 3.0).abs() < 1.0e-15);
     }
 
+    /// The offsets of a held distance and angle as a series are the chamfer's own at the wedge
+    /// ([`HeldAngle::station_offsets`]), with their derivative, and enclosed over a range.
+    #[test]
+    fn a_held_angle_uses_the_oriented_wedge_and_its_derivative() {
+        let tr = Trunc::new(1, 0).unwrap();
+        let normal = |x, y| VSer::constant(V3 { x, y, z: 0.0 });
+        // (at the last wedge the angle is below its lean: the distance's offset is negative)
+        for (second, [c, s]) in [
+            (false, [0.28, 0.96]),
+            (true, [0.28, 0.96]),
+            (false, [-0.96, 0.28]),
+            (true, [-0.96, 0.28]),
+        ] {
+            let held = HeldAngle {
+                distance: 0.4,
+                angle: 0.5,
+                second,
+            };
+            let mut turned = normal(c, s);
+            let [cosine, sine, _] = &mut turned.a;
+            cosine.set(1, 0, s);
+            sine.set(1, 0, -c);
+            let r = held_angle_radius(&[normal(1.0, 0.0), turned], [1.0, 1.0], held, tr).unwrap();
+            let (want, slope) = held.station_offsets(c).unwrap();
+            assert_eq!(want[usize::from(second)] > 0.0, c > 0.0);
+            for i in 0..2 {
+                assert!((r[i].at(0, 0) - want[i]).abs() < 1e-14);
+                assert!((r[i].at(1, 0) - s * slope[i]).abs() < 1e-12);
+            }
+            let wide = |x, y| {
+                VSer::constant(V3 {
+                    x,
+                    y,
+                    z: Ivl::from(0.0),
+                })
+            };
+            let normals = [
+                wide(Ivl::from(1.0), Ivl::from(0.0)),
+                wide(Ivl::new(c - 0.01, c + 0.01), Ivl::new(s - 0.01, s + 0.01)),
+            ];
+            let r = held_angle_radius(&normals, [1.0, 1.0], held, Trunc::new(0, 0).unwrap());
+            for (r, want) in r.unwrap().iter().zip(want) {
+                assert!(r.at(0, 0).lo <= want && want <= r.at(0, 0).hi);
+            }
+        }
+    }
+
     #[test]
     fn equal_setback_encloses_the_radius_only_inside_its_wedge_domain() {
         let tr = Trunc::new(0, 0).unwrap();
@@ -4324,6 +4521,11 @@ mod tests {
         let iv = |v: f64| Ivl::new(v - 1e-4, v + 1e-4);
         let setback = Some(StationRule::EqualSetback([0.4; 2]));
         let two = Some(StationRule::EqualSetback([0.4, 0.25]));
+        let angle = Some(StationRule::HeldAngle(HeldAngle {
+            distance: 0.4,
+            angle: 0.05,
+            second: true,
+        }));
         let shared = Some(StationRule::SharedProfile(SharedProfile::sample()));
         for (r, law, rule) in [
             ([0.5, 0.75], false, None),
@@ -4332,6 +4534,7 @@ mod tests {
             ([8.0, 12.0], true, None),
             ([0.5, 0.75], false, setback),
             ([0.5, 0.75], false, two),
+            ([0.5, 0.75], false, angle),
             ([0.5, 0.75], false, shared),
             ([8.0, 12.0], false, shared),
         ] {

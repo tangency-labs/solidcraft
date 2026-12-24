@@ -15,8 +15,25 @@
 //! Records with the same knot vectors merge. When nothing is violated, each record is exactly
 //! the blending function of the vertex at its anchor, so summing the coefficients per vertex
 //! gives control points of the refined T-spline, and the surface is unchanged. All knots are
-//! handled as line indices, so every comparison is exact; no new index line appears after
+//! handled as line references, so every comparison is exact; no new index line appears after
 //! the cuts, so the work is bounded by the grid.
+//!
+//! A record's knots are keyed by `(chart, line)`: the
+//! chart a line is in and its index there, so a record whose rays cross a join names lines of
+//! two charts. A T-spline of one chart has chart 0 only, and records are ordered by chart first,
+//! so they are visited, split and summed in the order of their line indices, as before the
+//! charts. The step accounting (`MAX_CUTS`, `MAX_REFINE_STEPS` and the grid's size limits) is a
+//! deterministic work limit: it counts operations, so a given cage refines or is too large on
+//! every run and every machine. The result keeps the frame counts of each side.
+//!
+//! An atlas (the `atlas` module) refines each chart's surface on its extended chart, a plain
+//! T-spline, where its one-tensor form is made. The atlas itself is refined chart by chart on those
+//! copies ([`TSpline::refine_report`], the `cage` module's `refine_atlas` notes): its new grid is
+//! made first, the cuts carried across the joins, and each chart's copy before is then refined onto
+//! its copy after by [`records_onto`], the same records and violations as here on a grid that is
+//! given, not grown. The closure to analysis-suitability ([`TSpline::closed_to_suitable`]) carries a
+//! T-junction's line across its face as [`extend_t_junction`] does here, with its new point placed
+//! by the split rule instead of by refinement.
 
 use std::collections::BTreeMap;
 
@@ -50,12 +67,32 @@ impl Cut {
     }
 }
 
-/// A record's knot vectors (s, t) as line indices.
-type Key = (Vec<usize>, Vec<usize>);
+/// The chart of a T-spline of one chart.
+const CHART: usize = 0;
+
+/// A knot line a record names: the chart it is in and its index there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Line {
+    chart: usize,
+    index: usize,
+}
+
+/// Lines of the one chart by their indices.
+fn lines(idx: &[usize]) -> Vec<Line> {
+    idx.iter()
+        .map(|&index| Line {
+            chart: CHART,
+            index,
+        })
+        .collect()
+}
+
+/// A record's knot vectors (s, t) as line references.
+type Key = (Vec<Line>, Vec<Line>);
 
 enum Fix {
     /// Violation 1: insert line `k` into the record along the direction.
-    Split(Dir, usize),
+    Split(Dir, Line),
     /// Violations 2 and 3: the point (column, row) must lie on a column edge.
     Column(usize, usize),
     /// … on a row edge.
@@ -69,7 +106,14 @@ impl TSpline {
     /// surface exact and, when this T-spline is analysis-suitable, to keep the result
     /// analysis-suitable (T-junctions are carried across faces until no s-extension meets a
     /// t-extension; Scott et al. 2012).
+    ///
+    /// On an atlas the cuts are chart 0's ([`TSpline::refine_report`], which may split star points'
+    /// rings first).
     pub fn refine(&self, cuts: &[Cut]) -> SplineResult<TSpline> {
+        if self.atlas.is_some() {
+            let on: Vec<(usize, Cut)> = cuts.iter().map(|&c| (0, c)).collect();
+            return self.refine_report(&on).map(|(t, _)| t);
+        }
         if cuts.len() > MAX_CUTS {
             return Err(SplineError::TooLarge(format!(
                 "{} cuts (at most {MAX_CUTS})",
@@ -97,9 +141,12 @@ impl TSpline {
                 g = g.transposed();
             }
         }
-        let remap = |idx: &[usize], map: &[usize]| -> Vec<usize> {
+        let remap = |idx: &[usize], map: &[usize]| -> Vec<Line> {
             idx.iter()
-                .map(|&x| map.get(x).copied().unwrap_or(x))
+                .map(|&x| Line {
+                    chart: CHART,
+                    index: map.get(x).copied().unwrap_or(x),
+                })
                 .collect()
         };
         let mut rec: BTreeMap<Key, HPoint> = BTreeMap::new();
@@ -137,12 +184,12 @@ impl TSpline {
                 "this refinement leaves the control point at ({i}, {j}) without a blending function (the refined T-mesh is not analysis-suitable)"
             )));
         }
-        let out = TSpline::from_homogeneous(mesh, self.degree, ctrl)?;
+        let out = TSpline::with_frames(mesh, self.degree, self.frames(), ctrl)?;
         // The records are the refined blending functions, one per vertex.
         for (s, t) in rec.keys() {
             let k = out.mesh.vertex_at(centre(s), centre(t));
             if k.and_then(|k| out.blends.get(k))
-                .is_none_or(|b| &b.s != s || &b.t != t)
+                .is_none_or(|b| lines(&b.s) != *s || lines(&b.t) != *t)
             {
                 return Err(SplineError::Invalid(
                     "refinement did not converge to the refined mesh's blending functions".into(),
@@ -154,7 +201,7 @@ impl TSpline {
 }
 
 /// Carry a T-junction's missing edge across the face beyond it.
-fn extend_t_junction(g: &mut Grid, (i, j): (usize, usize)) {
+pub(super) fn extend_t_junction(g: &mut Grid, (i, j): (usize, usize)) {
     let (l, r, d, u) = (
         i > 0 && g.h(i - 1, j),
         g.h(i, j),
@@ -172,9 +219,9 @@ fn extend_t_junction(g: &mut Grid, (i, j): (usize, usize)) {
     }
 }
 
-/// The anchor line of a local knot vector.
-fn centre(k: &[usize]) -> usize {
-    k.get(k.len() / 2).copied().unwrap_or(0)
+/// The anchor line of a local knot vector, as its index in its chart.
+fn centre(k: &[Line]) -> usize {
+    k.get(k.len() / 2).map_or(0, |l| l.index)
 }
 
 /// Cut the column line `value` into every face it crosses between `range[0]` and `range[1]`,
@@ -292,16 +339,16 @@ fn close(g: &mut Grid, rec: &mut BTreeMap<Key, HPoint>, degree: [usize; 2]) -> S
 fn check(g: &Grid, key: &Key, degree: [usize; 2]) -> Option<Fix> {
     let (s, t) = key;
     let (ci, cj) = (centre(s), centre(t));
-    let ms = g.local_knots(ci, cj, Dir::S, degree[0]);
+    let ms = lines(&g.local_knots(ci, cj, Dir::S, degree[0]));
     match compare(s, &ms) {
         Some(Ok(k)) => return Some(Fix::Split(Dir::S, k)),
-        Some(Err(x)) => return Some(Fix::Column(x, cj)),
+        Some(Err(x)) => return Some(Fix::Column(x.index, cj)),
         None => {}
     }
-    let mt = g.local_knots(ci, cj, Dir::T, degree[1]);
+    let mt = lines(&g.local_knots(ci, cj, Dir::T, degree[1]));
     match compare(t, &mt) {
         Some(Ok(k)) => return Some(Fix::Split(Dir::T, k)),
-        Some(Err(y)) => return Some(Fix::Row(ci, y)),
+        Some(Err(y)) => return Some(Fix::Row(ci, y.index)),
         None => {}
     }
     if !g.on_column(ci, cj) {
@@ -315,8 +362,8 @@ fn check(g: &Grid, key: &Key, degree: [usize; 2]) -> Option<Fix> {
 
 /// Compare a record's knots with the mesh's, outward from the anchor: `Ok(k)` the mesh
 /// crosses line `k` first (insert it into the record), `Err(x)` the record has line `x` where
-/// the mesh crosses nothing (the mesh must gain it).
-fn compare(rec: &[usize], mesh: &[usize]) -> Option<Result<usize, usize>> {
+/// the mesh crosses nothing (the mesh must gain it). Lines of one chart compare by index.
+fn compare(rec: &[Line], mesh: &[Line]) -> Option<Result<Line, Line>> {
     let mid = rec.len() / 2;
     for k in mid + 1..rec.len() {
         let (r, m) = (rec.get(k)?, mesh.get(k)?);
@@ -340,10 +387,17 @@ fn compare(rec: &[usize], mesh: &[usize]) -> Option<Result<usize, usize>> {
 }
 
 /// Insert line `k` into a record along `dir`: the two pieces and their factors (2004 §3).
-/// Pieces whose knots all have one value are the zero function and are dropped.
-fn split(g: &Grid, key: &Key, dir: Dir, k: usize) -> SplineResult<Vec<(Key, f64)>> {
+/// Pieces whose knots all have one value are the zero function and are dropped. A line's value
+/// is its chart's; the one chart's are the grid's.
+fn split(g: &Grid, key: &Key, dir: Dir, k: Line) -> SplineResult<Vec<(Key, f64)>> {
     let (idx, vals) = dir.pick((&key.0, &g.s), (&key.1, &g.t));
-    let value = |x: usize| vals.get(x).copied().unwrap_or(0.0);
+    let value = |x: Line| {
+        if x.chart == CHART {
+            vals.get(x.index).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    };
     let values: Vec<f64> = idx.iter().map(|&x| value(x)).collect();
     let (c1, c2) = split_basis(&values, value(k)).ok_or_else(|| {
         SplineError::Invalid("refinement inserted a knot outside a support".into())
@@ -363,4 +417,82 @@ fn split(g: &Grid, key: &Key, dir: Dir, k: usize) -> SplineResult<Vec<(Key, f64)
         out.push((key, c));
     }
     Ok(out)
+}
+
+/// What [`records_onto`] found.
+pub(super) enum Onto {
+    /// The control points of `old`'s surface on the target, one per vertex of its mesh (in
+    /// [`TMesh::vertices`] order), `None` where no function of `old` reaches it.
+    Points(Vec<Option<HPoint>>),
+    /// The target's spaces do not nest `old`'s: the grid the records grew it to (the faces split
+    /// as [`TSpline::refine`] splits them), whose new edges the target must gain first.
+    Grown(Grid),
+}
+
+/// The planar T-spline `old`'s surface on `target`, a mesh whose grid refines `old`'s.
+/// `map[0][x]` is `target`'s column that is `old`'s column `x`, `map[1]` the rows. `old`'s blending
+/// functions become records on `target`'s lines and are made to agree with it as
+/// [`TSpline::refine`] makes them (2004 §3). A refined mesh can need more than the cuts: inserting a
+/// line shortens the extensions of the T-junctions it crosses (Li and Scott 2014: the spaces nest
+/// when the extended T-mesh before lies in the one after), and a function anchored at such a
+/// T-junction then splits into one anchored where the mesh has no vertex yet, so the face there is
+/// split (violations 2 and 3). Where that happens the grid grown so is returned, for the caller to
+/// carry its new edges into the atlas and try again; otherwise the points. Only the functions
+/// `take` names (one flag per function of `old`) are records: the caller's choice of those that can
+/// reach the vertices it reads (a function's pieces are anchored inside its support). As
+/// [`TSpline::refine`]
+/// checks, every record must end as the blending function of the vertex at its anchor. The work is
+/// [`MAX_REFINE_STEPS`]'s, as refinement's.
+pub(super) fn records_onto(
+    old: &TSpline,
+    map: [&[usize]; 2],
+    target: &TMesh,
+    take: &[bool],
+) -> SplineResult<Onto> {
+    let lost = || SplineError::Invalid("a refinement's record lost its line".into());
+    let remap = |idx: &[usize], m: &[usize]| -> SplineResult<Vec<Line>> {
+        idx.iter()
+            .map(|&x| {
+                m.get(x)
+                    .map(|&index| Line {
+                        chart: CHART,
+                        index,
+                    })
+                    .ok_or_else(lost)
+            })
+            .collect()
+    };
+    let [ms, mt] = map;
+    let mut rec: BTreeMap<Key, HPoint> = BTreeMap::new();
+    for ((b, c), &keep) in old.blends.iter().zip(&old.ctrl).zip(take) {
+        if !keep {
+            continue;
+        }
+        *rec.entry((remap(&b.s, ms)?, remap(&b.t, mt)?))
+            .or_insert(HPoint::ZERO) += *c;
+    }
+    let mut g = target.grid.clone();
+    close(&mut g, &mut rec, old.degree)?;
+    if g != target.grid {
+        return Ok(Onto::Grown(g));
+    }
+    let mut out: Vec<Option<HPoint>> = vec![None; target.vertices().len()];
+    for ((s, t), c) in &rec {
+        let (ci, cj) = (centre(s), centre(t));
+        let k = target.vertex_at(ci, cj).ok_or_else(|| {
+            SplineError::Invalid("refinement left a blending function without a vertex".into())
+        })?;
+        // The record is the blending function of its vertex: its knots are the mesh's there.
+        if lines(&g.local_knots(ci, cj, Dir::S, old.degree[0])) != *s
+            || lines(&g.local_knots(ci, cj, Dir::T, old.degree[1])) != *t
+        {
+            return Err(SplineError::Invalid(
+                "refinement did not converge to the refined mesh's blending functions".into(),
+            ));
+        }
+        if let Some(slot) = out.get_mut(k) {
+            *slot = Some(slot.unwrap_or(HPoint::ZERO) + *c);
+        }
+    }
+    Ok(Onto::Points(out))
 }

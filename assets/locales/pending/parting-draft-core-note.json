@@ -1,0 +1,26 @@
+{
+  "en": {
+    "parting_draft.may_need_core": "{features} may need a core: holes and inside rounds the parting plane cuts through their axis are left as drawn."
+  },
+  "de": {
+    "parting_draft.may_need_core": "Für {features} kann ein Kern nötig sein: Bohrungen und Innenrundungen, die die Trennebene durch ihre Achse schneidet, bleiben wie gezeichnet."
+  },
+  "ja": {
+    "parting_draft.may_need_core": "{features} には中子が必要な場合があります。パーティング面が軸を通って切る穴と内側の丸みは、描いたまま残ります。"
+  },
+  "zh": {
+    "parting_draft.may_need_core": "{features} 可能需要型芯：分型面穿过其轴线切开的孔和内圆角保持原样。"
+  },
+  "ko": {
+    "parting_draft.may_need_core": "{features}에는 코어가 필요할 수 있습니다. 파팅 평면이 축을 지나 자르는 구멍과 안쪽 라운드는 그린 그대로 둡니다."
+  },
+  "vi": {
+    "parting_draft.may_need_core": "{features} có thể cần lõi: lỗ và bo tròn trong mà mặt phân khuôn cắt qua trục được giữ nguyên như đã vẽ."
+  },
+  "ar": {
+    "parting_draft.may_need_core": "قد يحتاج {features} إلى قلب: تبقى الثقوب والتقويسات الداخلية التي يقطعها مستوى الفصل عبر محورها كما رُسمت."
+  },
+  "he": {
+    "parting_draft.may_need_core": "ב־{features} ייתכן שתידרש ליבה: חורים ועיגולים פנימיים שמישור החלוקה חותך דרך צירם נשארים כפי שצוירו."
+  }
+}

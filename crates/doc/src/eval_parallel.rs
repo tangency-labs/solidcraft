@@ -640,7 +640,7 @@ fn eval_component_chain(
         if r.is_err() || kernel::watch::cancelled() || crate::progress::cancelled() {
             break;
         }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = super::ms_since(t0);
         let Some(change) = next.change_from(&state, f, read) else {
             break;
         };

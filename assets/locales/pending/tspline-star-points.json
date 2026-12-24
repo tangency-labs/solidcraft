@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.tspline.merge_round_star": "Merge Round Star Point",
+    "ui.tspline.sides": "Sides",
+    "ui.tspline.split_round_star": "Split Round Star Point",
+    "ui.tspline.star_point": "Star point: {count} lines"
+  },
+  "ja": {
+    "ui.tspline.merge_round_star": "スターポイントの周りを結合",
+    "ui.tspline.sides": "辺の数",
+    "ui.tspline.split_round_star": "スターポイントの周りを分割",
+    "ui.tspline.star_point": "スターポイント: {count} 本の線"
+  },
+  "zh": {
+    "ui.tspline.merge_round_star": "合并星点周围",
+    "ui.tspline.sides": "边数",
+    "ui.tspline.split_round_star": "拆分星点周围",
+    "ui.tspline.star_point": "星点：{count} 条线"
+  },
+  "de": {
+    "ui.tspline.merge_round_star": "Um Sternpunkt zusammenführen",
+    "ui.tspline.sides": "Seiten",
+    "ui.tspline.split_round_star": "Um Sternpunkt teilen",
+    "ui.tspline.star_point": "Sternpunkt: {count} Linien"
+  },
+  "ko": {
+    "ui.tspline.merge_round_star": "별점 주변 병합",
+    "ui.tspline.sides": "변 수",
+    "ui.tspline.split_round_star": "별점 주변 분할",
+    "ui.tspline.star_point": "별점: 선 {count}개"
+  },
+  "ar": {
+    "ui.tspline.merge_round_star": "دمج ما حول نقطة النجمة",
+    "ui.tspline.sides": "الأضلاع",
+    "ui.tspline.split_round_star": "تقسيم ما حول نقطة النجمة",
+    "ui.tspline.star_point": "نقطة نجمة: {count} خطوط"
+  },
+  "he": {
+    "ui.tspline.merge_round_star": "מיזוג סביב נקודת כוכב",
+    "ui.tspline.sides": "צלעות",
+    "ui.tspline.split_round_star": "פיצול סביב נקודת כוכב",
+    "ui.tspline.star_point": "נקודת כוכב: {count} קווים"
+  },
+  "vi": {
+    "ui.tspline.merge_round_star": "Gộp quanh điểm sao",
+    "ui.tspline.sides": "Số cạnh",
+    "ui.tspline.split_round_star": "Chia quanh điểm sao",
+    "ui.tspline.star_point": "Điểm sao: {count} đường"
+  }
+}

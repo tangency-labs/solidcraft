@@ -67,9 +67,14 @@ fn volume_of(s: &mut Session, name: &str) -> f64 {
 
 /// The volume of `Body1` in `design` rebuilt, every step having worked.
 fn rebuilt(design: &str) -> f64 {
+    rebuilt_body(design, "Body1")
+}
+
+/// The volume of body `name` in `design` rebuilt, every step having worked.
+fn rebuilt_body(design: &str, name: &str) -> f64 {
     let (mut s, errors) = reopened(design);
     assert!(errors.is_empty(), "{design}: {errors:?}");
-    volume_of(&mut s, "Body1")
+    volume_of(&mut s, name)
 }
 
 /// `patch-slot-0.69.0.sc`: a slot of two sides 20 long and two half circles of radius 5, patched and thickened by 2,
@@ -162,7 +167,55 @@ fn a_round_on_a_smooth_side_picked_as_a_face_stays_on_that_side() {
 #[test]
 fn a_chamfer_that_cannot_keep_to_its_edges_asks_for_them() {
     let (_, errors) = reopened("patch-boss-two-0.69.0.sc");
-    assert!(matches!(errors.as_slice(), [e] if e.contains("no longer exists")), "{errors:?}");
+    assert!(matches!(errors.as_slice(), [e] if e.contains("a side of `Patch1`") && e.contains("select the rest of those outlines")), "{errors:?}");
+}
+
+/// A boss that cuts the smooth side of a patch in two leaves the half that was rounded on that side.
+///
+/// - `patch-side-boss-0.69.0.sc`: the plate with a block of 4 by 4 by 6 across its side, from the bottom of the plate
+///   up, and a round of 0.5 on the 13 mm between the block and the rounded corner. The edge's name lists the edges
+///   beside it, one of them the patch's. The block adds 4·4·6 − 4·2·2 = 80.
+/// - `patch-side-two-steps-0.69.0.sc`: the slot of 20 with a block of 4 by 4 by 6 across one side, from 1 up, which adds
+///   96 − 8 = 88, a round of 0.5 on the left 8 mm of that side and a chamfer of 0.5 on the right 8 mm, whose names end
+///   in their number along the side. Past the end of the side the chamfer takes
+///   ∫ ½·(0.5 − s)² dx = 0.147462735, `s = 5 − √(25 − x²)`, up to `s = 0.5`. A round all the way round would leave the
+///   chamfer no edge.
+#[test]
+fn a_blend_on_half_of_a_side_a_boss_cuts_in_two_stays_on_that_half() {
+    let got = rebuilt_body("patch-side-boss-0.69.0.sc", "T");
+    let want = plate() + 80.0 - 13.0 * ROUND - RUN_OUT;
+    assert!(rel(got, want) < 1e-7, "boss: {got} against {want}");
+
+    let got = rebuilt_body("patch-side-two-steps-0.69.0.sc", "T");
+    let slot = 2.0 * (200.0 + 25.0 * std::f64::consts::PI);
+    let want = slot + 88.0 - (8.0 * ROUND + RUN_OUT) - (8.0 * 0.125 + 0.147_462_735);
+    assert!(rel(got, want) < 1e-7, "two steps: {got} against {want}");
+}
+
+/// Split Face cuts the same side of the plate in two pieces that touch, and one is picked: 0.69.0 rounded both, the
+/// one by the tangent chain of the other, and so does this build. The side is 35 long.
+///
+/// - `patch-side-split-0.69.0.sc`: a round of 0.5 on one piece's top edge
+/// - `patch-side-split-face-0.69.0.sc`: a round of 0.4 on one piece picked as a face, so on the side's top and
+///   bottom edge. It takes 0.16·(1 − π/4) per mm, and 0.029099287 past the end of the side.
+#[test]
+fn a_round_on_a_piece_of_a_split_side_takes_the_whole_side() {
+    let got = rebuilt_body("patch-side-split-0.69.0.sc", "T");
+    let want = plate() - 35.0 * ROUND - RUN_OUT;
+    assert!(rel(got, want) < 1e-7, "edge: {got} against {want}");
+
+    let got = rebuilt_body("patch-side-split-face-0.69.0.sc", "T");
+    let want = plate() - 2.0 * (35.0 * 0.16 * (1.0 - std::f64::consts::FRAC_PI_4) + 0.029_099_287);
+    assert!(rel(got, want) < 1e-7, "face: {got} against {want}");
+}
+
+/// `patch-side-split-two-0.69.0.sc`: a chamfer of two distances on one piece of that split side. The other piece can't
+/// be added with its distances on the right faces, so the step asks for its edges and does not leave half the side
+/// sharp.
+#[test]
+fn a_chamfer_that_cannot_take_the_whole_split_side_asks_for_its_edges() {
+    let (_, errors) = reopened("patch-side-split-two-0.69.0.sc");
+    assert!(matches!(errors.as_slice(), [e] if e.contains("a side of `Patch1`") && e.contains("select the rest of those outlines")), "{errors:?}");
 }
 
 /// `patch-two-slots-0.69.0.sc`: two such slots, each patched and thickened in steps of its own, and one round of 0.5
@@ -278,7 +331,7 @@ fn a_saved_patch_upgraded_feature_by_feature_is_the_one_upgraded_whole() {
     use solidcraft_doc::format::{DESIGN, read};
     let current: serde_json::Value = serde_json::from_str(&solidcraft_doc::Document::new("Now").to_json()).unwrap();
     let patches = saved_patches();
-    assert!(patches.len() >= 14, "{}", patches.len());
+    assert!(patches.len() >= 19, "{}", patches.len());
     for (name, text) in patches {
         let mut whole: serde_json::Value = serde_json::from_str(&text).unwrap();
         let (version, applied) = DESIGN.take_version(&mut whole).unwrap();

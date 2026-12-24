@@ -111,11 +111,25 @@
 //! |------|------|
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
 //!
-//! Deviations: not upstream. Two cylinders only from outside each other (two bosses, two holes
-//! or a boss and a hole crossing by a hair, not one cylinder inside another); coaxial bands only
-//! between cones, cylinders, planes square to the axis, spheres centred on it and tori about it,
-//! and only bands all round, each one face (not one a plane cuts through, nor one split by
-//! another circle); two planes only where every edge of the strip is a line.
+//! Deviations: not upstream. Two parallel or skew cylinders only from outside each other (two
+//! bosses, two holes or a boss and a hole crossing by a hair, not one cylinder inside another);
+//! coaxial bands only between cones, cylinders, planes square to the axis, spheres centred on it
+//! and tori about it, and only bands all round, each one face (not one a plane cuts through, nor
+//! one split by another circle); two planes only where every edge of the strip is a line.
+//!
+//! **Two skew cylinders crossing by a hair** ([`crossed_cylinder_lens_witness`], #34616). Two
+//! cylinders with non-parallel unit axes `A₁`, `A₂` (`|A₁ × A₂| > PARALLEL`), radii `r₁`, `r₂`,
+//! and shortest axis distance `d = r₁ + r₂ − δ` (`0 < δ ≤ 2 t`, past the contact tolerance) meet
+//! in an elliptical loop around their closest-approach points `P₁` on `A₁` and `P₂` on `A₂`
+//! (`P₂ − P₁ = d n`, `n` the unit common perpendicular). Every point `X` on cylinder 1 has
+//! squared distance `ρ₂(X)² = (d − r₁ cos φ)² + q(u, φ)² ≥ (d − r₁)² = (r₂ − δ)²` from axis 2,
+//! so cylinder 1 never enters cylinder 2 deeper than `δ`, and the set `{ρ₂ ≤ r₂ + t}` on
+//! cylinder 1 is a single disk around `M₁ = P₁ + r₁ n` inside the quarter-turn window
+//! `(X − P₁) · n ≥ r₁ / √2`. Because `X ↦ ρ₂(X)` is convex and `X ↦ (X − P₁) · n` is affine,
+//! proving every vertex, line endpoint, and positive-weight rational Bézier control point of `f`'s
+//! single loop inside `{ρ₂ ≤ r₂ + t}` and that window proves the entire boundary of `f` lies in
+//! that disk; `M₁ ∈ f`, the antipode `P₁ − r₁ n ∉ f`, and `M₂ = P₂ − r₂ n ∈ g` prove `f` is the
+//! lens inside `g`, so `f` takes the class of `M₁ + step · n` inside `g`.
 
 use crate::boolean::merge::p4::points_in_face;
 use crate::curve::curve::{Curve, CurveKind};
@@ -125,8 +139,10 @@ use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
-use crate::topology::face::p4 as face4;
-use crate::topology::{edge, Brep, FaceId, VertexId};
+use crate::topology::face::{self, p4 as face4};
+use crate::topology::{edge, vertex, Brep, FaceId, VertexId};
+
+const OP_CROSSED_CYLINDER: &str = "boolean::wall_strips::crossed_cylinder_lens_witness";
 
 /// The length of the cross product of two unit axes, or of a unit axis and a ruling's unit
 /// direction, within which they are parallel.
@@ -205,10 +221,10 @@ pub(crate) fn strip_witness(
         }
     }
     if walls.is_empty() {
-        return Ok(None);
+        return crossed_cylinder_lens_witness(k, source, f, &own, opposite);
     }
     let Some(boundary) = boundary(k, source, f, &own)? else {
-        return Ok(None);
+        return crossed_cylinder_lens_witness(k, source, f, &own, opposite);
     };
     for (g, wall, distance, overlap) in walls {
         let size = boundary
@@ -259,7 +275,178 @@ pub(crate) fn strip_witness(
         let middle = own.origin + (0.5 * (lo + hi)) * own.axis;
         return Ok(Some(middle + (own.radius + step) * towards));
     }
+    crossed_cylinder_lens_witness(k, source, f, &own, opposite)
+}
+
+/// Where face `f` of `source` on cylinder `own` is the shallow lens cut into a skew cylinder
+/// face of `opposite` (module doc, "Two skew cylinders crossing by a hair"): the point whose
+/// class it takes, a hundred intersection tolerances inside that wall from the lens centre `M₁`;
+/// `None` where it is not proved to be one.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, loops, edges, vertices and curves, or cancellation.
+fn crossed_cylinder_lens_witness(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    own: &Cylinder,
+    opposite: &Brep,
+) -> Result<Option<Point3>> {
+    if face::loops(source, f, false, None)?.len() != 1 {
+        return Ok(None);
+    }
+    let zone = source.tolerance().max(opposite.tolerance());
+    let contact = contact_tol_3d(k).min(zone);
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize).min(2.0 * zone);
+    if !(contact > 0.0 && reach > 0.0) {
+        return Ok(None);
+    }
+    let mut candidates = Vec::new();
+    for g in bp1::faces(opposite, None)? {
+        k.check_cancelled(OP_CROSSED_CYLINDER)?;
+        let Some(wall) = cylinder(opposite, g)? else {
+            continue;
+        };
+        let cross = own.axis.cross(wall.axis);
+        let sin_theta = cross.length();
+        if !sin_theta.is_finite() || sin_theta <= PARALLEL {
+            continue;
+        }
+        let mut n = cross * (1.0 / sin_theta);
+        let diff = wall.origin - own.origin;
+        let mut distance = diff.dot(n);
+        if distance < 0.0 {
+            n = -n;
+            distance = -distance;
+        }
+        let overlap = own.radius + wall.radius - distance;
+        if !(distance > 0.0 && overlap > 0.0 && overlap <= 2.0 * reach) {
+            continue;
+        }
+        let cos_own = 1.0 - (overlap + reach) / own.radius;
+        let cos_wall = 1.0 - (overlap + reach) / wall.radius;
+        if !(cos_own >= core::f64::consts::FRAC_1_SQRT_2
+            && cos_wall >= core::f64::consts::FRAC_1_SQRT_2)
+        {
+            continue;
+        }
+        // The lens centre M₁ lies at distance >= sqrt(2 r₁ δ) from the crossing boundary on own;
+        // requiring that past 2 * reach guarantees no face outside `wall` can contain M₁ within
+        // `reach`.
+        if (2.0 * own.radius * overlap).partial_cmp(&(4.0 * reach * reach))
+            != Some(core::cmp::Ordering::Greater)
+        {
+            continue;
+        }
+        let c = own.axis.dot(wall.axis);
+        let denom = 1.0 - c * c;
+        if !(denom.is_finite() && denom > 0.0) {
+            continue;
+        }
+        let t1 = diff.dot(own.axis - wall.axis * c) / denom;
+        let s2 = -diff.dot(wall.axis - own.axis * c) / denom;
+        if !(t1.is_finite() && s2.is_finite()) {
+            continue;
+        }
+        let p1 = own.origin + own.axis * t1;
+        let p2 = wall.origin + wall.axis * s2;
+        let m1 = p1 + own.radius * n;
+        let m2 = p2 - wall.radius * n;
+        candidates.push((g, wall, overlap, n, p1, p2, m1, m2));
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let Some(hull) = lens_boundary_hull(k, source, f)? else {
+        return Ok(None);
+    };
+    for (g, wall, overlap, n, p1, p2, m1, m2) in candidates {
+        k.check_cancelled(OP_CROSSED_CYLINDER)?;
+        let size = hull.iter().fold(
+            own.origin
+                .max_dimension()
+                .max(wall.origin.max_dimension())
+                .max(p1.max_dimension())
+                .max(p2.max_dimension()),
+            |m, p| m.max(p.max_dimension()),
+        ) + own.radius.max(wall.radius);
+        if within_contact_tol(overlap, contact, size) {
+            continue;
+        }
+        let in_lens = hull.iter().all(|p| {
+            let on_near_side = (*p - p1).dot(n) >= own.radius * core::f64::consts::FRAC_1_SQRT_2;
+            let v = *p - p2;
+            let rho = (v - v.dot(wall.axis) * wall.axis).length();
+            let in_wall = rho <= wall.radius || within_contact_tol(rho - wall.radius, reach, size);
+            on_near_side && in_wall
+        });
+        if !in_lens {
+            continue;
+        }
+        let antipode = p1 - own.radius * n;
+        if !points_in_face(k, source, f, &[m1], reach)?
+            || points_in_face(k, source, f, &[antipode], reach)?
+            || !points_in_face(k, opposite, g, &[m2], reach)?
+        {
+            continue;
+        }
+        let step = (WITNESS_STEP * reach).min(0.5 * wall.radius);
+        return Ok(Some(m1 + step * n));
+    }
     Ok(None)
+}
+
+/// Certified convex-hull points enclosing every edge of face `f` (vertices, line endpoints, and
+/// positive-weight rational Bézier control points of B-spline edges); `None` if any edge has an
+/// unsupported curve kind or non-positive weight.
+///
+/// # Errors
+///
+/// Those of reading vertices, edges, curves, Bézier decomposition, or cancellation.
+fn lens_boundary_hull(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<Point3>>> {
+    let mut points = Vec::new();
+    for v in face4::vertices(b, f, None, false, None)? {
+        points.push(vertex::point(b, v)?);
+    }
+    for e in face4::edges(b, f, None, false, None)? {
+        k.check_cancelled(OP_CROSSED_CYLINDER)?;
+        let data = b.edge(e)?;
+        let Some(curve) = data.curve.as_ref() else {
+            return Ok(None);
+        };
+        match curve.kind() {
+            CurveKind::Line(_) => {
+                for t in [0.0, 1.0] {
+                    points.push(curve.evaluate_point(k, data.interval.evaluate(t))?);
+                }
+            }
+            CurveKind::BSpline(spline) => {
+                let Some(nurb) = spline.nurb.as_ref() else {
+                    return Ok(None);
+                };
+                for segment in nurb.decompose_bez()? {
+                    for c in segment.cpts() {
+                        let w = if c.w == crate::nurbs::math::NOW {
+                            1.0
+                        } else {
+                            c.w
+                        };
+                        if w.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+                            return Ok(None);
+                        }
+                        let pt = Point3::new(c.x / w, c.y / w, c.z / w);
+                        if !(pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()) {
+                            return Ok(None);
+                        }
+                        points.push(pt);
+                    }
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok((!points.is_empty()).then_some(points))
 }
 
 /// A plane face's plane: a point of it and its unit normal out of the material (the face
@@ -272,7 +459,7 @@ fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     let Some(SurfaceKind::Plane(plane)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
         return Ok(None);
     };
-    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+    let Some(fu) = face::p2::outer_faceuse(b, f)? else {
         return Ok(None);
     };
     let normal = plane.evaluate_normal();
@@ -844,4 +1031,62 @@ fn vertex_heights(b: &Brep, g: FaceId, wall: &Cylinder) -> Result<Option<(f64, f
         }
     }
     Ok((low.is_finite() && high.is_finite()).then_some((low, high)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boolean::api_brep::boolean;
+    use crate::geom::a_object::BooleanOperation;
+    use crate::primitive::api_primitives::create_cylinder;
+    use crate::topology::brep::mirror::transform_matrix;
+    use crate::topology::brep::p2::is_manifold_solid;
+    use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+    #[test]
+    fn skew_cylinders_overlapping_within_intersection_tolerance_boolean_cleanly() {
+        let mut k = Kernel::default();
+        let r = 5000.0;
+        let h = 25_000.0;
+        let overlap = 1.5e-5;
+        let (c, s) = (det::cos(0.6131), det::sin(0.6131));
+
+        // Rotate seam off the crossing line (0.6131 rad about each cylinder's axis).
+        let rot_z = [
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Map +Z -> +Y while rotating the seam by 0.6131 rad about +Y.
+        let rot_y = [
+            [c, 0.0, -s, 0.0],
+            [-s, 0.0, -c, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [2.0 * r - overlap, -0.5 * h, 0.5 * h, 1.0],
+        ];
+
+        for (op, expected_faces) in [
+            (BooleanOperation::Union, 6),
+            (BooleanOperation::Difference, 4),
+            (BooleanOperation::Intersection, 2),
+        ] {
+            let mut a = create_cylinder(&mut k, Point3::ZERO, r, h).unwrap();
+            transform_matrix(&mut k, &mut a, &rot_z, true).unwrap();
+            let mut b = create_cylinder(&mut k, Point3::ZERO, r, h).unwrap();
+            transform_matrix(&mut k, &mut b, &rot_y, true).unwrap();
+            assert!(is_manifold_solid(&a).unwrap());
+            assert!(is_manifold_solid(&b).unwrap());
+
+            let mut res = boolean(&mut k, a, b, op).unwrap().result;
+            assert!(
+                is_manifold_solid(&res).unwrap(),
+                "{op:?} result is not a manifold solid"
+            );
+            assert_eq!(bp1::faces(&res, None).unwrap().len(), expected_faces);
+            assert!(check_brep(&mut k, &mut res, CheckLevel::Level2)
+                .unwrap()
+                .is_valid());
+        }
+    }
 }

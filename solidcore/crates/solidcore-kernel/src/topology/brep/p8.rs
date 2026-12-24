@@ -94,6 +94,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::face::p1 as qf1;
+use crate::query::face::p2 as qf2;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -834,6 +835,8 @@ pub fn create_faces_with_curves(
         // The loop we will have to delete
         let big_loop = *at(&face_loops, 0)?;
 
+        let mut face_caches: std::collections::BTreeMap<FaceId, qf2::FacePointCache> =
+            std::collections::BTreeMap::new();
         let mut curve_total = 0usize;
         for &n_edges in loops {
             let mut v: Option<VertexId> = None; // the last vertex of the current loop
@@ -877,7 +880,20 @@ pub fn create_faces_with_curves(
                             let mut found = None;
                             for &f1 in faces.iter().flatten() {
                                 let mut pc = PointClassification::<EntityRef>::new(tol);
-                                qf1::point_3d_classify(
+                                if face_caches.get(&f1).is_none_or(|c| !c.is_fresh(b)) {
+                                    face_caches.remove(&f1);
+                                    if let Some(built) = qf2::FacePointCache::new(
+                                        k,
+                                        b,
+                                        f1,
+                                        true,
+                                        "query::face::p1::point_3d_classify",
+                                    )? {
+                                        face_caches.insert(f1, built);
+                                    }
+                                }
+                                let cache_ref = face_caches.get(&f1);
+                                qf1::point_3d_classify_cached(
                                     k,
                                     b,
                                     f1,
@@ -886,12 +902,16 @@ pub fn create_faces_with_curves(
                                     false,
                                     &mut pc,
                                     qf1::Point3dClassifyOptions::default(),
+                                    cache_ref,
                                 )?;
                                 if pc.point_class() == PointClassType::Face {
                                     found = Some(f1);
                                     break;
                                 }
                             }
+                            // Drop any cached face invalidated by lazy mutations (e.g. trim
+                            // creation or shared tolerance growth) during classification above.
+                            face_caches.retain(|_, c| c.is_fresh(b));
                             // if face not found then use first "big" face
                             match found {
                                 Some(face) => face,
@@ -967,6 +987,30 @@ pub fn create_faces_with_curves(
 
                 // Update the current vertex:
                 v = next_v;
+            }
+            if let Some(target_face) = f {
+                let target_synced = face_caches.get_mut(&target_face).is_some_and(|cache| {
+                    cache.sync_after_disjoint_loop_append(
+                        k,
+                        b,
+                        "query::face::p1::point_3d_classify",
+                    )
+                });
+                if target_synced {
+                    let mut stale = Vec::new();
+                    for (&cached_f, cache) in &mut face_caches {
+                        if cached_f != target_face && !cache.advance_stamps_for_untouched_face(b) {
+                            stale.push(cached_f);
+                        }
+                    }
+                    for stale_f in stale {
+                        face_caches.remove(&stale_f);
+                    }
+                } else {
+                    face_caches.clear();
+                }
+            } else {
+                face_caches.clear();
             }
             curve_total += n_edges;
         }

@@ -1110,6 +1110,21 @@ fn loft_profile_ids_valid(pick: &Value) -> bool {
 /// The three ways to give a solid section. The handler still looks up the sketch, profiles,
 /// point or body, and checks whether those sections can make a loft together.
 fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
+    // A flat 3D sketch loop (#32026) is a section of its own: a face or an apex point beside it
+    // would drop it.
+    let loop_3d = section.get("profiles_3d").filter(|v| !v.is_null());
+    if loop_3d.is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())) {
+        for other in ["face", "point"] {
+            if section.get(other).is_some_and(|v| !v.is_null()) {
+                return Err(whole(format!("a section takes `{other}` or `profiles_3d`, not both")));
+            }
+        }
+    }
+    if let Some(v) = loop_3d
+        && !v.as_array().is_some_and(|a| a.iter().all(|i| i.as_u64().is_some()))
+    {
+        return Err(whole(format!("`sections[{index}].profiles_3d` must be a list of indices")));
+    }
     let face = crate::cmd::loft_face_form(section).map_err(|e| whole(message(e)))?.is_some();
     let tip = section.get("tip").filter(|v| !v.is_null());
     let keys: &[&str] = if face {
@@ -1133,13 +1148,18 @@ fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
             if tip.is_some() {
                 return Err(whole("`tip` goes with a section's `point`"));
             }
-            if let Some(profiles) = section.get("profiles") {
+            // Beside a 3D loop, `profiles` null says nothing, and beside a loop picked, an empty
+            // list says nothing either (the handler refuses any profile there). Alone, an empty
+            // list picks nothing and is refused.
+            let picked = loop_3d.and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            let says_nothing = |v: &Value| (v.is_null() && loop_3d.is_some()) || (picked && v.as_array().is_some_and(Vec::is_empty));
+            if let Some(profiles) = section.get("profiles").filter(|v| !says_nothing(v)) {
                 ProfilesParam::deserialize(profiles.clone()).map_err(|e| e.to_string())?;
                 if let Some(i) = profiles.as_array().and_then(|picks| picks.iter().position(|pick| !loft_profile_ids_valid(pick))) {
                     return Err(whole(format!("`sections[{index}].profiles[{i}]` must list curve ids as text")));
                 }
             }
-            &["sketch", "profiles", "face", "point", "tip"]
+            &["sketch", "profiles", "profiles_3d", "face", "point", "tip"]
         }
     };
     if let Some(key) = section.as_object().and_then(|o| o.keys().find(|k| !keys.contains(&k.as_str()))) {
@@ -1175,6 +1195,18 @@ fn solid_loft_sections_schema(generator: &mut SchemaGenerator) -> Schema {
                     "type": "object",
                     "properties": {"sketch": sketch, "profiles": profiles, "face": absent, "point": absent, "tip": absent},
                     "required": ["sketch"],
+                    "additionalProperties": false
+                },
+                {
+                    "description": "One flat loop of a 3D sketch, as `sketch.inspect` lists them under `profiles_3d`: the loop's own curves in its own plane, with the loops inside it as holes. A section on a sketch with no profile in its own plane and one flat 3D loop takes that loop without this. Not with connectors, end angles or an apex.",
+                    "type": "object",
+                    "properties": {
+                        "sketch": sketch,
+                        "profiles_3d": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1},
+                        "profiles": {"anyOf": [{"type": "null"}, {"type": "array", "maxItems": 0}]},
+                        "face": absent, "point": absent, "tip": absent
+                    },
+                    "required": ["sketch", "profiles_3d"],
                     "additionalProperties": false
                 },
                 {

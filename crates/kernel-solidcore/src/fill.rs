@@ -731,14 +731,37 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
         None => {
             let tol = face_tolerance(body);
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
-            let dome = sheet.and_then(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact).ok());
+            let mut dome = sheet.and_then(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact).ok());
+            let mut fill = match dome {
+                Some(_) => None,
+                None => Some(solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)),
+            };
+            if let (Some(Err(_)), Some(s)) = (&fill, sheet) {
+                // The dome is fitted from the loop's first side on, so a loop it just misses is often
+                // followed from another start or the other way round: those are tried before the loop
+                // is refused.
+                let n = chain.len();
+                dome = (1..2 * n).find_map(|turn| {
+                    let (start, back) = (turn / 2, turn % 2 == 1);
+                    let mut turned = |k: usize, t: f64| match back {
+                        false => point((start + k) % n, t),
+                        true => point((start + n - 1 - k) % n, 1.0 - t),
+                    };
+                    let mut dome = dome_loop(n, &mut turned, tol, crown, s.contact).ok()?;
+                    dome.counter_clockwise ^= back;
+                    Some(dome)
+                });
+                if dome.is_some() {
+                    fill = None;
+                }
+            }
             if let Some(dome) = dome {
                 let projection = Projection { origin: dome.origin, axes: dome.axes };
                 let facing = Facing { ccw: dome.counter_clockwise, sheet: sheet.map(|s| s.forward) };
                 let surface = crate::surfaces::spline_surface(&dome.surface);
                 return patch_body(body, record, chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol);
             }
-            let fill = match solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown) {
+            let fill = match fill.unwrap_or_else(|| solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)) {
                 Ok(fill) => fill,
                 // Not a height field over its plane: the general fill, when no crown asks for the
                 // height field's bump.
@@ -1134,12 +1157,14 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
     for patch in &fill.patches {
         let mut uses = Vec::with_capacity(patch.sides.len());
         for side in &patch.sides {
-            let line = |interval: [f64; 2], at: [[f64; 2]; 2]| Curve2::Spline {
-                knots: vec![interval[0], interval[0], interval[1], interval[1]],
-                points: at.to_vec(),
+            // A polyline in (u, v), its points at their curve parameters, in order.
+            let line = |at: &[(f64, [f64; 2])]| {
+                let mut knots: Vec<f64> = at.iter().take(1).chain(at).map(|(t, _)| *t).collect();
+                knots.extend(at.last().map(|(t, _)| *t));
+                Curve2::Spline { knots, points: at.iter().map(|(_, p)| *p).collect() }
             };
             match *side {
-                IsoSide::Edge { edge: k, from, to, uv } => {
+                IsoSide::Edge { edge: k, from, to, uv, ref via } => {
                     let &Piece { edge: e, forward, interval: [plo, phi] } = chain.get(k).ok_or_else(|| fail("side"))?;
                     let edge = record.edges.get(e).ok_or_else(|| fail("edge reference"))?;
                     let [a, z] = edge.interval;
@@ -1165,8 +1190,14 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                             id
                         }
                     };
-                    let at = if along { uv } else { [uv[1], uv[0]] };
-                    uses.push(PartUse { edge: id, forward: along, given: Some(line([lo, hi], at)) });
+                    let [start, end] = uv;
+                    let mut at = vec![(tf, start)];
+                    at.extend(via.iter().map(|&(t, p)| (tau(t), p)));
+                    at.push((tt, end));
+                    if !along {
+                        at.reverse();
+                    }
+                    uses.push(PartUse { edge: id, forward: along, given: Some(line(&at)) });
                 }
                 IsoSide::Spoke { spoke, forward, uv } => {
                     let id = match spoke_of.get(&spoke) {
@@ -1207,7 +1238,8 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                         }
                     };
                     let at = if forward { uv } else { [uv[1], uv[0]] };
-                    uses.push(PartUse { edge: id, forward, given: Some(line([0.0, 1.0], at)) });
+                    let [start, end] = at;
+                    uses.push(PartUse { edge: id, forward, given: Some(line(&[(0.0, start), (1.0, end)])) });
                 }
             }
         }
@@ -2157,6 +2189,45 @@ mod tests {
             seen.push(was.signum());
         }
         assert_ne!(seen[0], seen[1], "the two loops make flat faces facing opposite ways");
+    }
+
+    /// A narrow loop with an inward corner that the dome just misses when it is fitted from the
+    /// loop's first side on (#38273): it is followed from another start or the other way round, so
+    /// the crown is made whichever side is drawn first and whichever way the loop runs. The crowned
+    /// face is larger than the loop's plan (the shoelace formula) and less than 1% apart between
+    /// the ways it is drawn, bounded by the flat face's own edges, and faces as the flat one.
+    #[test]
+    fn a_crowned_loop_with_an_inward_corner_is_made_from_any_start() {
+        let corners = [[-39.2359, 10.1738], [-25.7733, -18.5895], [-30.8206, -20.0581], [-5.7546, -48.1091]];
+        let next = corners.iter().cycle().skip(1);
+        let plan = corners.iter().zip(next).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>().abs() / 2.0;
+        // The straight edges by their ends: these corners are not round numbers, so a line's own
+        // numbers differ in their last bits.
+        let ends = |body: &Body| {
+            let edge = |e: &b::Edge| e.interval.map(|t| ExactCurve::read(e.parameters()).unwrap().point(t).unwrap());
+            record(body).edges.iter().map(edge).collect::<Vec<[Vec3; 2]>>()
+        };
+        let mut areas = Vec::new();
+        for start in 0..4 {
+            for back in [false, true] {
+                let mut p = corners;
+                p.rotate_left(start);
+                if back {
+                    p.reverse();
+                }
+                let flat = flat_loop(&p);
+                assert!((measure(&flat).unwrap().area - plan).abs() < 1e-6 * plan, "start {start}, back {back}: the flat face");
+                let full = super::crown_loop_sheet(&flat, -0.1, &[]).unwrap_or_else(|e| panic!("start {start}, back {back}: {e}"));
+                let (was, is) = (ends(&flat), ends(&full));
+                let kept = is.iter().all(|e| was.iter().any(|w| w[0].dist(e[0]) < 1e-9 && w[1].dist(e[1]) < 1e-9));
+                assert!(is.len() == 4 && was.len() == 4 && kept, "start {start}, back {back}: {is:?} on {was:?}");
+                assert!(edges_off_surface(&full) <= super::face_tolerance(&flat), "start {start}, back {back}");
+                assert_eq!(facing_z(&flat).signum(), facing_z(&full).signum(), "start {start}, back {back}: the side it faces");
+                areas.push(measure(&full).unwrap().area);
+            }
+        }
+        let (least, most) = areas.iter().fold((f64::INFINITY, 0.0f64), |(l, m), a| (l.min(*a), m.max(*a)));
+        assert!(least > plan && most < 1.01 * least, "over a plan of {plan}: {areas:?}");
     }
 
     /// Four quarter arcs of radius 50 meeting tangent (#37200): the crowned sheet is the surface of

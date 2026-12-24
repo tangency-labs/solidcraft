@@ -689,13 +689,13 @@ fn a_collar_closed_at_its_corners_is_recognized_with_its_corners_cut_on_the_diag
 /// … is not between two faces of the sheet". The tops are only the walls' ends (rims 2 wide), and
 /// the walls' insides run on through the opening to the plate's outside face: the walls are read
 /// as walls of the sheet. From this face a bend's sharp is its inside one, R tan 45° = 1 from its
-/// tangent line, so a wall lies BA − 2 R = 0.953097 further out laid flat than unfolded about it
-/// (BA = (π/2)(R + K T) = 2.953097), and each corner's slit, the gap (T) and 2 · 0.953097 · cos 45°
-/// wide, crosses each bend a = 2 / √2 + 0.953097 = 2.367311 from the corner: the bends are
-/// 104 − 2 a = 99.265379 and 84 − 2 a = 79.265379 long. Each wall's end, 20 high above this face,
-/// gives up 20 a + 20² / 2 of its area: 8 T (20 a + 200) = 3957.539 mm³, as the note says. One
-/// shell; laid flat, (π/2) T² (½ − K) of the bends' length less, 134.609020 mm³; it folds back as
-/// it was.
+/// tangent line, and folded, the outside of the bend (3 from its axis) gets furthest past the side
+/// it ends on a = 66.738° round, where 3 cos a sin² a = 1: by 3 sin a − 2 + cot a = 1.186008 (laid
+/// flat, BA − 2 R = 0.953097). So each corner's slit, the gap (T) and 2 · 1.186008 · cos 45° wide,
+/// crosses each bend a = 2 / √2 + 1.186008 = 2.600221 from the corner: the bends are 104 − 2 a =
+/// 98.799558 and 84 − 2 a = 78.799558 long. Each wall's end, 20 high above this face, gives up
+/// 20 a + 20² / 2 of its area: 8 T (20 a + 200) = 4032.071 mm³, as the note says. One shell; laid
+/// flat, (π/2) T² (½ − K) of the bends' length less, 133.906578 mm³; it folds back as it was.
 #[test]
 fn a_collar_closed_at_its_corners_is_recognized_from_the_face_its_walls_stand_on() {
     let mut s = Session::default();
@@ -709,7 +709,7 @@ fn a_collar_closed_at_its_corners_is_recognized_from_the_face_its_walls_stand_on
     let bends = json!([[0, -42, 2], [0, 42, 2], [-52, 0, 2], [52, 0, 2]]);
     let r = run(&mut s, "sheet.recognize", json!({"body": "Part", "face": [-80, 0, 2], "bends": bends, "rule": "Collar"}));
     let note = r["warning"].as_str().unwrap_or_default();
-    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("3957.539 mm³ less"), "{r}");
+    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("4032.071 mm³ less"), "{r}");
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
     let folded = volume(&mut s);
@@ -719,11 +719,11 @@ fn a_collar_closed_at_its_corners_is_recognized_from_the_face_its_walls_stand_on
     assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 1.0).abs() < 1e-9), "{made:?}");
     let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
     lengths.sort_by(f64::total_cmp);
-    let want = [79.265378686505, 79.265378686505, 99.265378686505, 99.265378686505];
+    let want = [78.799557730443, 78.799557730443, 98.799557730443, 98.799557730443];
     assert!(lengths.len() == 4 && lengths.iter().zip(want).all(|(l, w)| (l - w).abs() < 1e-6), "{lengths:?}");
     run(&mut s, "sheet.unfold", json!({}));
     let laid = volume(&mut s);
-    assert!((folded - laid - 134.609019793).abs() < 1e-6, "folded {folded}, flat {laid}");
+    assert!((folded - laid - 133.906578340).abs() < 1e-6, "folded {folded}, flat {laid}");
     run(&mut s, "sheet.refold", json!({}));
     assert!((volume(&mut s) - folded).abs() < 1e-6, "{} vs {folded}", volume(&mut s));
 }

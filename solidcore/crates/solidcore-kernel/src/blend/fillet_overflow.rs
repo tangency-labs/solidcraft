@@ -410,7 +410,7 @@ pub fn edge_on_continued_wall(
 
 /// Continues a cylindrical or conical wall face `f` of `body` ([`ContinuedWall::Cone`]) along
 /// its axis so its analytic surface domain covers all `points` (plus a small axial margin) as
-/// well as the face itself.
+/// well as the face itself, a cone no further than its apex.
 ///
 /// # Errors
 /// Propagates surface continuation and evaluation errors.
@@ -439,8 +439,17 @@ pub fn continued_cone_covering(
         s_max = smos_max(s_max, s);
     }
     let margin = 0.05 * smos_max(s_max - s_min, 1.0) + 10.0 * tol;
+    let (mut s_lo, mut s_hi) = (s_min - margin, s_max + margin);
+    // A cone ends at its apex: past it lies the other nappe, which is not the wall continued
+    // (a conical pit whose apex the points' box reaches past). The extent stops there, on the
+    // face's side of the apex, where the radius `radius + tan_angle * s` is positive.
+    if tan_angle > 0.0 {
+        s_lo = smos_max(s_lo, -radius / tan_angle);
+    } else if tan_angle < 0.0 {
+        s_hi = smos_min(s_hi, -radius / tan_angle);
+    }
     let at = |s: f64| origin + axis * s + radial * (radius + tan_angle * s);
-    let targets = [at(s_min - margin), at(s_max + margin)];
+    let targets = [at(s_lo), at(s_hi)];
     let continued =
         crate::blend::fillet_cliff_overflow::continued_surface(k, body, f, &targets, tol)?;
     if !continued.gap.is_finite() || continued.gap > 10.0 * tol {
@@ -1037,7 +1046,7 @@ fn edge_arcs(
     Ok(arcs)
 }
 
-/// Determines whether a curved extension's candidate loop `lp` is oriented anticlockwise with
+/// Determines whether an extension's candidate loop `lp` is oriented anticlockwise with
 /// respect to the parent face `f`'s natural surface normal (`OrientType::Same`), from exact
 /// boundary-edge topology and curve tangents (no sampled polygon).
 ///
@@ -1046,7 +1055,7 @@ fn edge_arcs(
 /// w.r.t. the surface normal) iff `lp` traverses each shared non-seam boundary edge opposite to
 /// `f`'s `OrientType::Same` edgeuse. Returns `None` if no non-seam boundary edge establishes the
 /// orientation or if two boundary pieces disagree.
-fn curved_loop_ccw(
+fn loop_ccw_outside_face(
     k: &Kernel,
     target: &Brep,
     same_fu_eus: &[EdgeuseId],
@@ -1245,6 +1254,10 @@ enum ExtendSurface {
         normal: Vec3,
         x: Vec3,
         y: Vec3,
+        /// Whether `normal` is the surface's own normal (not its reverse).
+        natural: bool,
+        /// The edge uses of the face's `OrientType::Same` face use.
+        same_fu_eus: Vec<EdgeuseId>,
     },
     Curved {
         surface: Box<Surface>,
@@ -1447,7 +1460,26 @@ pub fn extend(
     let ext_surf = match plane_of(k, surface)? {
         Some((at, normal)) => {
             let (x, y) = plane_axes(normal)?;
-            ExtendSurface::Planar { at, normal, x, y }
+            let mid = face::p2::uv_domain(target, f)?.evaluate(0.5, 0.5);
+            let own = surface.evaluate_normal(k, mid, Side::Left, Side::Left)?;
+            let (fu0, fu1) = face::p2::faceuses(target, f)?;
+            let same_fu = [fu0, fu1].into_iter().flatten().find(|&fu| {
+                target
+                    .faceuse(fu)
+                    .is_ok_and(|rec| rec.orientation == OrientType::Same)
+            });
+            let same_fu_eus = match same_fu {
+                Some(fu) => eu1::faceuse_edgeuses(target, fu, false, None)?,
+                None => Vec::new(),
+            };
+            ExtendSurface::Planar {
+                at,
+                normal,
+                x,
+                y,
+                natural: own.dot(normal) > 0.0,
+                same_fu_eus,
+            }
         }
         None if allow_curved => {
             let cloned = if fills_void {
@@ -1775,7 +1807,14 @@ pub fn extend(
                         from = to;
                     }
                     let accepted = match &ext_surf {
-                        ExtendSurface::Planar { at, normal, x, y } => takes_off(
+                        ExtendSurface::Planar {
+                            at,
+                            normal,
+                            x,
+                            y,
+                            natural,
+                            same_fu_eus,
+                        } => takes_off(
                             k,
                             target,
                             &ext,
@@ -1784,6 +1823,7 @@ pub fn extend(
                             (*at, *normal, *x, *y),
                             blended,
                             fills_void,
+                            (*natural, same_fu_eus, &boundary),
                         )?,
                         ExtendSurface::Curved {
                             surface,
@@ -1884,7 +1924,14 @@ pub fn extend(
                 }
             }
             let accepted = match &ext_surf {
-                ExtendSurface::Planar { at, normal, x, y } => takes_off(
+                ExtendSurface::Planar {
+                    at,
+                    normal,
+                    x,
+                    y,
+                    natural,
+                    same_fu_eus,
+                } => takes_off(
                     k,
                     target,
                     &ext,
@@ -1893,6 +1940,7 @@ pub fn extend(
                     (*at, *normal, *x, *y),
                     blended,
                     fills_void,
+                    (*natural, same_fu_eus, &boundary),
                 )?,
                 ExtendSurface::Curved {
                     surface,
@@ -1939,6 +1987,15 @@ pub fn extend(
 /// chain's middle, lies in the material, on the side of the chain the blend takes off
 /// (toward the blended edge's nearest point, seen in the plane: the material may lie on
 /// both sides, a lip over the end).
+///
+/// Not the fork's: a loop that fills a void and runs along edges of the face (`boundary`, each
+/// with its place in the loop) bounds the wall continued past those edges, its rim. Its inside
+/// lies in the void, and outside the face: it runs along the rim against the face's own way
+/// round it ([`loop_ccw_outside_face`], with the plane's own normal by `natural` and the face's
+/// `OrientType::Same` edge uses). The blended edge does not lie on a wall's plane, and seen in
+/// that plane it is on the far side of the crease from the rim wherever the wall leans over
+/// the edge (a ball cut flat beside a leg's foot), so it does not tell the side there. Of the
+/// two ways round a closed rim only one runs outside the face; the other holds the face itself.
 #[allow(clippy::too_many_arguments)]
 fn takes_off(
     k: &Kernel,
@@ -1949,6 +2006,7 @@ fn takes_off(
     (at, normal, x, y): (Point3, Vec3, Vec3, Vec3),
     blended: &[EdgeId],
     fills_void: bool,
+    (natural, same_fu_eus, boundary): (bool, &[EdgeuseId], &[(EdgeId, usize)]),
 ) -> Result<bool> {
     let mut uv = Vec::new();
     loop_polygon(k, &ext.lp, at, x, y, &mut uv)?;
@@ -1996,6 +2054,27 @@ fn takes_off(
     if width > 0.0 {
         step = step.min(0.5 * width);
     }
+    // That width is the furthest the loop reaches across the run, which is more than the
+    // loop is wide at `p` where the run and the rim it closes along bend toward each other
+    // and meet at both ends (a crease just past a round rim). The probe also stays within
+    // half the distance from `p` to the rest of the loop, as on a curved face
+    // ([`takes_off_on_surface`]).
+    if let Some(rest) = ext.lp.get(chain.len()..) {
+        for c in rest {
+            let dropped = c.curve.drop_point(
+                k,
+                &c.curve.natural_interval(),
+                p,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if dropped.success && dropped.distance > 0.0 {
+                step = step.min(0.5 * dropped.distance);
+            }
+        }
+    }
     let probe = p + inward * (side * step);
     let location = material_location(k, target, probe)?;
     let mut belongs = location
@@ -2004,6 +2083,10 @@ fn takes_off(
         } else {
             MaterialLocation::Inside
         };
+    if fills_void && !boundary.is_empty() {
+        let outside = loop_ccw_outside_face(k, target, same_fu_eus, boundary, &ext.lp)?;
+        return Ok(belongs && outside == Some((area > 0.0) == natural));
+    }
     let mut nearest = BIG_DOUBLE;
     let mut toward = Vec3::UNDEF;
     for &e in blended {
@@ -2213,7 +2296,7 @@ fn certified_torus_minor_delta(
 /// direction of `surface` (non-zero winding number on a cylinder, cone, or torus). A single
 /// non-contractible loop on a periodic surface does not bound a compact face on `surface`
 /// (#33398). Where winding cannot be certified (a curve without a B-spline part, or a step
-/// reaching a cone's apex), returns `Ok(false)` so the candidate falls back to `curved_loop_ccw`
+/// reaching a cone's apex), returns `Ok(false)` so the candidate falls back to `loop_ccw_outside_face`
 /// without refusing valid input.
 fn loop_wraps_periodic(
     k: &Kernel,
@@ -2287,7 +2370,7 @@ fn loop_wraps_periodic(
 }
 
 /// Curved-surface counterpart of [`takes_off`]: establishes loop orientation exactly from the
-/// parent face's `OrientType::Same` boundary edgeuses ([`curved_loop_ccw`]), steps onto `surface`
+/// parent face's `OrientType::Same` boundary edgeuses ([`loop_ccw_outside_face`]), steps onto `surface`
 /// beside the chain's middle (rejecting the candidate if the probe does not drop onto `surface`),
 /// and checks that the step lies in the material and on the blended edge's side of the chain.
 ///
@@ -2310,7 +2393,7 @@ fn takes_off_on_surface(
     if loop_wraps_periodic(k, surface, natural, &ext.lp, target.tolerance())? {
         return Ok(None);
     }
-    let Some(ccw) = curved_loop_ccw(k, target, same_fu_eus, boundary, &ext.lp)? else {
+    let Some(ccw) = loop_ccw_outside_face(k, target, same_fu_eus, boundary, &ext.lp)? else {
         return Ok(None);
     };
     // Probe the chain's longest run so a short end-cap closing edge does not mask the main
@@ -2632,7 +2715,7 @@ mod tests {
         // 1. A closed loop on the cone passing directly through the apex (0, 0, 10): radial
         // distance vanishes at the apex, so azimuth winding cannot be certified; must fall back
         // to `Ok(false)` (never refuse with an error) so `takes_off_on_surface` reaches
-        // `curved_loop_ccw` as on main.
+        // `loop_ccw_outside_face` as on main.
         let apex = Point3::new(0.0, 0.0, 10.0);
         let p0 = Point3::new(10.0, 0.0, 0.0);
         let p1 = Point3::new(0.0, 10.0, 0.0);

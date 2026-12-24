@@ -598,6 +598,15 @@ load servers you configured for them:
   reading order, and under it each numbered group with the faces, edges, features and bodies in
   it; what **Attach selection** adds is listed apart, as not placed in the message.
   **Cancel**, or **OK** with nothing picked, adds nothing.
+- **Save notes:** off by default, and a choice of each design. Ticked, each message that changes
+  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and the
+  features and parameters the agent changed. The notes are saved in the design file, so whoever
+  gets the file gets them too. Unticking stops new notes and keeps the old ones. To take them out,
+  open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while the design
+  has some, with their number), and save the design. It undoes as one step. The version before a
+  save stays beside the design as its `.bak` file, which holds the notes until you save again. A
+  component saved to its own part file, and a package without history, take no notes along; a
+  package with history takes the design's own.
 
 ## Custom instructions
 

@@ -68,6 +68,8 @@
 //! any other (#13685: a cylinder inset by exactly its radius, `Q = 0` everywhere, has
 //! middles where `Q` rounds to `-1e-13`).
 
+use std::borrow::Cow;
+
 use crate::blend::fillet_section::certificate::nurbs_partials_over_box;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
@@ -82,6 +84,7 @@ use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_srf::{decompose_srf, srf_band_bezier};
 use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
+use crate::nurbs::srf_tool::p1::insert_knots;
 
 use super::bernstein::{
     add3_bounded, basis_table, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
@@ -3021,7 +3024,7 @@ pub fn offset_bound(k: &Kernel, s: &Nurb, g: &Nurb, d: f64) -> Result<f64> {
         return Err(invalid("a zero offset distance"));
     }
     let b = Binomials::new();
-    let (ub, vb, ps) = patches(s)?;
+    let (ub, vb, ps) = patches(poles_apart(s)?.as_ref())?;
     let (gp_deg, gq_deg) = g.degrees();
     let (gub, _) = breakpoints(g.u_knots(), gp_deg)?;
     let (gvb, _) = breakpoints(g.v_knots(), gq_deg)?;
@@ -3369,9 +3372,9 @@ fn record_row_bound(
 /// points): dropping the weights changes no number, so the certificate reads it as one, with no
 /// tolerance on the weights. A net with a weight other than one is rational, and is itself (#28775:
 /// the certificate covers it, its weights joined to the base's, [`joint_weight`]).
-fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
+fn polynomial_form(g: &Nurb) -> Result<Cow<'_, Nurb>> {
     if !g.is_rational() || g.cpts().iter().flatten().any(|c| c.w != 1.0) {
-        return Ok(std::borrow::Cow::Borrowed(g));
+        return Ok(Cow::Borrowed(g));
     }
     let rows = g
         .cpts()
@@ -3382,7 +3385,7 @@ fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
                 .collect()
         })
         .collect();
-    Ok(std::borrow::Cow::Owned(Nurb::new(
+    Ok(Cow::Owned(Nurb::new(
         rows,
         g.p(),
         g.q(),
@@ -3550,7 +3553,7 @@ fn net_bound_by(
         ));
     }
     let b = Binomials::new();
-    let (ub, vb, ps) = base_patches(s)?;
+    let (ub, vb, ps) = base_patches(poles_apart(s)?.as_ref())?;
     let gp = offset_patches(g)?;
     let (gub, _) = breakpoints(g.u_knots(), gp_deg)?;
     let (gvb, _) = breakpoints(g.v_knots(), gq_deg)?;
@@ -4099,6 +4102,8 @@ fn offset_net(
     if !positive(d.abs()) || !positive(tol) {
         return Err(invalid("a zero offset distance or tolerance"));
     }
+    let apart = poles_apart(s)?;
+    let s = apart.as_ref();
     let b = Binomials::new();
     let (p, q) = s.degrees();
     let (sub, sub_mults) = breakpoints(s.u_knots(), p)?;
@@ -5324,6 +5329,73 @@ fn restricted(c: &Bounded, [s0, s1, t0, t1]: [f64; 4]) -> Bounded {
 /// of one.
 const WITHIN_SLACK: f64 = 16.0 * f64::EPSILON;
 
+/// Whether the control points `points` are one point to rounding (`gamma(32)` of their size,
+/// as [`detect_pole`] asks of a patch's side).
+fn one_point(points: impl Iterator<Item = Result<CPoint>>, rational: bool) -> Result<bool> {
+    let mut first: Option<Vec3> = None;
+    for point in points {
+        let (p, w) = coordinates(point?, rational)?;
+        if !positive(w) {
+            return Ok(false);
+        }
+        let pole = *first.get_or_insert(p * (1.0 / w));
+        let near = [(p.x, pole.x), (p.y, pole.y), (p.z, pole.z)]
+            .into_iter()
+            .all(|(pc, cc)| {
+                (-cc).mul_add(w, pc).abs()
+                    <= gamma(32) * (pc.abs() + cc.abs() * w) + f64::MIN_POSITIVE
+            });
+        if !near {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `s` with a knot at the middle of each direction that is one span between two sides that each
+/// collapse to a point (solidcraft#37281: an arc turned about its chord). A pole's forms divide
+/// one collapsed side out of a patch ([`detect_pole`]), so a patch holding two was certified by
+/// neither: its normal vanishes on both. The surface and its parametrisation are unchanged, and
+/// each half holds one pole.
+fn poles_apart(s: &Nurb) -> Result<Cow<'_, Nurb>> {
+    let mut out = Cow::Borrowed(s);
+    for dir in [Direction::U, Direction::V] {
+        let along_u = dir == Direction::U;
+        let (p, q) = out.degrees();
+        let (degree, knots) = if along_u {
+            (p, out.u_knots())
+        } else {
+            (q, out.v_knots())
+        };
+        if degree < 2 {
+            continue;
+        }
+        let (breaks, _) = breakpoints(knots, degree)?;
+        let [lo, hi] = *breaks.as_slice() else {
+            continue;
+        };
+        let (last, across) = if along_u {
+            (out.n(), out.m())
+        } else {
+            (out.m(), out.n())
+        };
+        let collapsed = |end: usize| {
+            let side = (0..=across).map(|i| {
+                if along_u {
+                    out.cpt(end, i)
+                } else {
+                    out.cpt(i, end)
+                }
+            });
+            one_point(side, out.is_rational())
+        };
+        if collapsed(0)? && collapsed(last)? {
+            out = Cow::Owned(insert_knots(&out, &[0.5 * (lo + hi)], dir)?);
+        }
+    }
+    Ok(out)
+}
+
 /// The spans of `s` over the parameter box `[u0, u1] x [v0, v1]` (clipped to the domain),
 /// each with where the box cuts it ([`Piece`]).
 fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Piece>> {
@@ -5590,6 +5662,8 @@ fn certify_regular_giving_up(
     examined: &mut usize,
     few_step_boxes: usize,
 ) -> Result<Regularity> {
+    let apart = poles_apart(s)?;
+    let s = apart.as_ref();
     let b = Binomials::new();
     let keep = face.needs_reach();
     let mut region = Vec::new();
@@ -6571,6 +6645,59 @@ fn wall_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The arc of the circle of radius 10 above a chord of 10, turned about the chord
+    /// (solidcraft#37281): one rational quadratic span, a sharp pole at each end. Its tangents
+    /// at the ends make 30 degrees with the chord, so they meet at (0, 5 tan 30) under the
+    /// weight cos 30. The offset grown outward is regular: the profile's offset is the arc of
+    /// radius 10 + d and the circles about the axis only widen.
+    #[test]
+    fn a_surface_with_a_sharp_pole_at_each_end_of_one_span_is_certified() {
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let c = det::cos(PI / 6.0);
+        let mid = 5.0 / 3.0_f64.sqrt();
+        let profile = [(-5.0, 0.0, 1.0), (0.0, mid, c), (5.0, 0.0, 1.0)];
+        let quarter = core::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, quarter),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, quarter),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, quarter),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, quarter),
+            (1.0, 0.0, 1.0),
+        ];
+        let net = circle
+            .iter()
+            .map(|&(a, b, wc)| {
+                profile
+                    .iter()
+                    .map(|&(x, r, wp)| {
+                        let w = wc * wp;
+                        CPoint::new(x * w, r * a * w, r * b * w, w)
+                    })
+                    .collect()
+            })
+            .collect();
+        let uk = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let vk = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Nurb::new(net, 2, 2, uk, vk).unwrap();
+        assert_eq!(poles_apart(&s).unwrap().v_knots().len(), 7);
+        for d in [0.1, 1.0, 3.0] {
+            assert_eq!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular,
+                "d {d}"
+            );
+            let made = certified_offset(&k, &s, d, 1e-6).unwrap();
+            assert!(made.bound <= 1e-6, "d {d}: {}", made.bound);
+        }
+    }
 
     /// The patches made straight from a polynomial net's points are [`decompose_srf`]'s bit for bit,
     /// with the knots inside repeated up to the degree in either direction.

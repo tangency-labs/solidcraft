@@ -380,6 +380,16 @@ pub struct PointMove {
     pub by: [f64; 3],
 }
 
+/// Control points moved together by one displacement, each by its weight of it: what an Edit Face
+/// adds to its field for a move that follows an expression ([`ControlNets::field_plus`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeightedMove {
+    /// Each point's `(u, v)` index in the field's net and its weight: 1 moves it all the way.
+    pub points: Vec<([usize; 2], f64)>,
+    /// The displacement, in the body's units.
+    pub by: [f64; 3],
+}
+
 /// One face's edit: its index in the body's record and the edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaceEdit {
@@ -810,6 +820,19 @@ pub trait ControlNets: Backend {
     /// held by a lock.
     fn face_field(&self, body: &Self::Form, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {
         let _ = (body, face, moves, locks);
+        Err(NetEditRefused::Unsupported)
+    }
+
+    /// `field` with each of `moves` added: its points displaced by its displacement, each by its
+    /// weight of it. No moves give the field back as it is.
+    ///
+    /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: a field that is not its net, a point outside it, a weight or
+    /// displacement that is not finite.
+    fn field_plus(&self, field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
+        let _ = (field, moves);
         Err(NetEditRefused::Unsupported)
     }
 }

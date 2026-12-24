@@ -927,6 +927,112 @@ pub(super) fn plane_cylinder_apart_near_edge(
     ))
 }
 
+/// (not in the fork, solidcraft#32232) Whether two walls that hang from the face `face`, on
+/// its side away from `beyond`, meet only beyond it as far as can be told: their meeting is
+/// enclosed, and no point of it is proved to lie under the face. A hole's wall and a side
+/// drafted until its edge with the face touches the hole's rim are such walls: they meet in
+/// an ellipse that touches the face from beyond at the point where the rims touch (`at`), so
+/// under the face the two stay apart and solid remains on both sides of that point.
+///
+/// Decided for a plane face, one wall a plane ([`plane_of_class`]) and the other a cylinder on
+/// its own equation ([`exact_class`], with `tolerance`), in rounded interval arithmetic, from
+/// the least height of the walls' meeting over the face, along `beyond`
+/// ([`quadric::plane_cylinder_rise`]):
+/// - its enclosure reaches no farther under the face than the contact tolerance, so a
+///   meeting too wide an enclosure says nothing of is not taken;
+/// - its upper end is not under the face by more than the rounding of the walls: two copies
+///   of one geometry differ by the rounding `within_contact_tol` allows at a tolerance of
+///   zero (`docs/booleans.md` section 6, with the largest coordinate of `at` for the size),
+///   and a wall moved by that much moves the height by `|u|` times it
+///   ([`quadric::Rise::gain`]: a side leaning 0.2 per unit of height turns a hair between
+///   the rims into a dip five times as deep). A meeting proved to dip deeper passes through
+///   the body there, however little, and the walls are cut along it as before;
+/// - it rises more than the contact tolerance over its least height (a wall along the face
+///   meets the cylinder in a curve along it);
+/// - the plane wall makes more than the kernel's angle for parallel directions with the
+///   cylinder's axis: nearer it the two walls are tangent as far as the kernel tells, and
+///   meet along a line.
+///
+/// `false` for any other faces, or where a step is not decided.
+///
+/// # Errors
+///
+/// Those of the surfaces' exact classes.
+pub(crate) fn walls_meet_beyond_face(
+    k: &Kernel,
+    face: &Surface,
+    beyond: Vec3,
+    walls: [&Surface; 2],
+    at: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    let Some(top) = plane_of_class(k, face, exact_class(k, face, tolerance)?.as_ref())? else {
+        return Ok(false);
+    };
+    let (mut side, mut bore) = (None, None);
+    for wall in walls {
+        match exact_class(k, wall, tolerance)? {
+            Some(Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. })) => bore = Some(q),
+            class => match plane_of_class(k, wall, class.as_ref())? {
+                Some(plane) => side = Some(plane),
+                None => return Ok(false),
+            },
+        }
+    }
+    let (Some(side), Some(bore)) = (side, bore) else {
+        return Ok(false);
+    };
+    // the face's normal as its label gives it, turned to point beyond the face
+    let along = top.normal.dot(beyond);
+    let out = if along > 0.0 {
+        top.raw
+    } else if along < 0.0 {
+        top.raw * -1.0
+    } else {
+        return Ok(false);
+    };
+    let Some(rise) = quadric::plane_cylinder_rise((top.point, out), (side.point, side.raw), &bore)
+    else {
+        return Ok(false);
+    };
+    let contact = crate::geom::tol::contact_tol_3d(k);
+    let size = at.x.abs().max(at.y.abs()).max(at.z.abs());
+    let sine = det::sin(crate::geom::tol::ANG_TOL_DEG.to_radians());
+    let dip = -rise.least.hi / rise.gain.max(1.0);
+    Ok(rise.steep > sine
+        && rise.least.lo >= -contact
+        && crate::geom::tol::within_contact_tol(dip, 0.0, size)
+        && rise.swing.lo > contact)
+}
+
+/// The plane a surface of exact class `class` ([`exact_class`]) is proved to be: its
+/// label's, with its form proved on it, or, of a surface kept as a bare net (a moved plane
+/// face is one once the local operation has extended it), the plane that net is proved to
+/// lie on ([`implicit::plane_of_net`]). `None` for any other surface.
+///
+/// # Errors
+///
+/// Those of the surface's form.
+fn plane_of_class(k: &Kernel, surface: &Surface, class: Option<&Exact>) -> Result<Option<Tangent>> {
+    match class {
+        Some(Exact::Plane(plane)) => Ok(Some(*plane)),
+        Some(Exact::Net(_)) => {
+            let Some(form) = as_b_spline(k, surface)? else {
+                return Ok(None);
+            };
+            let Some(Implicit::Plane { origin, normal }) = implicit::plane_of_net(&form)? else {
+                return Ok(None);
+            };
+            Ok(Some(Tangent {
+                point: origin,
+                normal: normal.unitize()?,
+                raw: normal,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Bound the edge by the whole native spline's positive-weight control hull. Use
 /// `X - w * centre` in one rounding before dividing by `w`, so a translation
 /// does not inflate the rounding bound of the relative control points.
@@ -3483,6 +3589,36 @@ fn coaxial_plane_meeting(circle: Coaxial, plane: Tangent, quadric: &Implicit) ->
     }
 }
 
+/// The bound over a piece of an edge beside two surfaces turned about one line, where they
+/// meet on `circle` ([`net::Net::meeting_circle`]): the distance of the edge's point from
+/// that circle, `√((h − h*)² + (ρ − ρ*)²)` for its height `h` along the axis and distance
+/// `ρ` from it, its square enclosed by its mean-value form over the piece.
+fn coaxial_net_piece(over: Dv, mid: Dv, dt: Ivl, circle: &net::MeetingCircle) -> PieceBound {
+    let still = |v: Ivl| Di {
+        v,
+        d: Ivl::from(0.0),
+    };
+    let square = |x: Dv| {
+        let a = Dv::constant(circle.axis);
+        let v = x.sub(Dv::constant(circle.origin));
+        let h = v.dot(a);
+        let radial = v.sub(a.scale(h));
+        let up = h - still(circle.h);
+        let out = radial.dot(radial).sqrt() - still(circle.rho);
+        up * up + out * out
+    };
+    let at = square(mid);
+    let enclosed = mean_value(square(over), at, dt);
+    if !enclosed.hi.is_finite() {
+        return PieceBound::Unknown;
+    }
+    PieceBound::Value {
+        upper: round_up(sqrt(enclosed.hi.max(0.0))),
+        lower: sqrt(at.v.lo.max(0.0)),
+        crosses: false,
+    }
+}
+
 /// The most halvings of an edge's parameter interval in [`edge_interval_maximum`].
 const MAX_INTERVAL_HALVINGS: usize = 40;
 
@@ -4639,6 +4775,12 @@ fn kept_straight_edge_corner(
 /// left undecided past the caps, has no certified bound here:
 /// [`OffsetFailure::ReachUncertified`].
 ///
+/// A surface of revolution beside a plane, cylinder, cone, sphere or torus turned about the
+/// same line, crossing it along the edge (not tangent), where those sections are not proved:
+/// they meet on a circle about that line,
+/// proved once on the surface's own net, and the edge's distance from the circle bounds the
+/// reach.
+///
 /// An edge's bound by pieces is taken from `bounds` where the operation already found it from
 /// the edge's other face ([`EdgeBounds`]), and recorded there otherwise.
 ///
@@ -4897,6 +5039,63 @@ pub fn local_extension_reach_across(
                     None => net_moved = true,
                 }
             }
+            // surfaces turned about one line, where the normal sections are not proved: they
+            // meet on a circle about it, which the edge is as far from however it is turned
+            let coaxial = |q: &Implicit,
+                           n: &net::Net,
+                           bounds: &mut EdgeBounds|
+             -> Result<Option<(f64, bool, bool)>> {
+                let Some(cn) = edge_nurbs(b, e)? else {
+                    return Ok(None);
+                };
+                let interval = edge::interval(b, e)?;
+                let middle = 0.5 * (interval.min() + interval.max());
+                let Some((p, _)) = point_and_tangent(&cn, Ivl::from(middle))? else {
+                    return Ok(None);
+                };
+                // only where the faces as they stand cross along the edge: moved off a
+                // tangency, they cross or part, and which side the faces keep is not
+                // proved here
+                let standing = |face: Option<FaceId>| -> Result<Option<Exact>> {
+                    let Some(face) = face else {
+                        return Ok(None);
+                    };
+                    match crate::topology::face::p2::surface(b, face)? {
+                        Some(s) => exact_class(k, s, tolerance),
+                        None => Ok(None),
+                    }
+                };
+                let (Some(first), Some(second)) = (standing(own_face)?, standing(other_face)?)
+                else {
+                    return Ok(None);
+                };
+                let ((Exact::Net(net), beside) | (beside, Exact::Net(net))) = (first, second)
+                else {
+                    return Ok(None);
+                };
+                let beside = match beside {
+                    Exact::Plane(t) => Implicit::Plane {
+                        origin: t.point,
+                        normal: t.raw,
+                    },
+                    Exact::Quadric(s) | Exact::Torus(s) => s,
+                    Exact::Net(_) => return Ok(None),
+                };
+                let at_edge = Vec3::new(p.x.v.mid(), p.y.v.mid(), p.z.v.mid());
+                if !net.crosses_at(&beside, at_edge, tangent_sine)? {
+                    return Ok(None);
+                }
+                let Some(circle) = n.meeting_circle(k, q, [p.x.v, p.y.v, p.z.v])? else {
+                    return Ok(None);
+                };
+                let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                    Ok(coaxial_net_piece(over.0, mid.0, dt, &circle))
+                };
+                let pair =
+                    EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                // a length to extend by ([`Slack::Part`]), not recorded
+                pieces_to(&piece, Slack::Part, bounds, pair, None).map(Some)
+            };
             let (reach, apart, crosses) = match (&own, &other) {
                 (&Exact::Plane(a), &Exact::Plane(c)) => {
                     match plane_pair(a, c, tangent_sine, tolerance) {
@@ -5122,8 +5321,11 @@ pub fn local_extension_reach_across(
                     };
                     pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
                 }
-                (Exact::Torus(_), Exact::Net(_)) | (Exact::Net(_), Exact::Torus(_)) => {
-                    return Err(uncertified())
+                (Exact::Torus(q), Exact::Net(n)) | (Exact::Net(n), Exact::Torus(q)) => {
+                    match coaxial(q, n, bounds)? {
+                        Some(found) => found,
+                        None => return Err(uncertified()),
+                    }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
@@ -5138,7 +5340,19 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    pieces(&piece, bounds, pair, surfaces.as_deref())?
+                    match pieces(&piece, bounds, pair, surfaces.as_deref()) {
+                        Err(err) if reach_uncertified(&err) => {
+                            let flat = Implicit::Plane {
+                                origin: plane.point,
+                                normal: plane.raw,
+                            };
+                            match coaxial(&flat, n, bounds)? {
+                                Some(found) => found,
+                                None => return Err(err),
+                            }
+                        }
+                        found => found?,
+                    }
                 }
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
@@ -5160,7 +5374,13 @@ pub fn local_extension_reach_across(
                     } else {
                         Slack::Tolerance
                     };
-                    pieces_to(&piece, slack, bounds, pair, surfaces.as_deref())?
+                    match pieces_to(&piece, slack, bounds, pair, surfaces.as_deref()) {
+                        Err(err) if reach_uncertified(&err) => match coaxial(q, n, bounds)? {
+                            Some(found) => found,
+                            None => return Err(err),
+                        },
+                        found => found?,
+                    }
                 }
                 (Exact::Quadric(a), Exact::Quadric(c)) => {
                     let pair =
@@ -6449,6 +6669,173 @@ mod tests {
         }
         assert!(!apart(1.25, cylinder(Vec3::X, 1e200), 2.0));
         assert!(!apart(1.25, cylinder(Vec3::X * 1e-200, 1.0), 2.0));
+    }
+
+    /// A hole of radius 5 about the vertical line through (50, 20), under a top at z = 25, and a
+    /// side leaning 0.2 per unit of height whose top edge is x = 55, tangent to the hole's rim
+    /// at T = (55, 20, 25). Leaning in going up, x = 60 - 0.2 z, the side meets the hole's wall
+    /// where 50 + 5 cos φ = 60 - 0.2 z: at z = 50 - 25 cos φ, an ellipse from 25 (at T) up to
+    /// 75. Leaning out, x = 50 + 0.2 z, it meets it at z = 25 cos φ, from -25 up to 25 at T:
+    /// under the top all round. The heights over the top are the least and the swing, 25:
+    /// 0 and -50. The side's plane makes asin(0.2 / √1.04) with the axis.
+    #[test]
+    fn a_plane_meets_a_cylinder_at_heights_in_closed_form() {
+        let bore = |axis, tan_angle| Implicit::Cone {
+            origin: Vec3::new(50.0, 20.0, 0.0),
+            axis,
+            radius: 5.0,
+            tan_angle,
+        };
+        let top = |out: f64| (Vec3::new(0.0, 0.0, 25.0), Vec3::Z * out);
+        let rise = |out, wall, normal, q: Implicit| {
+            quadric::plane_cylinder_rise(top(out), (wall, normal), &q)
+        };
+        let holds = |i: Ivl, x: f64| i.lo <= x && x <= i.hi && i.hi - i.lo < 1e-12;
+        let (leaning_in, leaning_out) = (Vec3::new(1.0, 0.0, 0.2), Vec3::new(1.0, 0.0, -0.2));
+        let (foot_in, foot_out) = (Vec3::new(60.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 0.0));
+        // any length of the top's normal gives the same heights
+        for out in [1.0, 2.0, 0.125] {
+            let r = rise(out, foot_in, leaning_in, bore(Vec3::Z, 0.0)).unwrap();
+            assert!(holds(r.least, 0.0), "{:?}", r.least);
+            assert!(holds(r.swing, 25.0), "{:?}", r.swing);
+            let steep = 0.2 / sqrt(1.04);
+            assert!((r.steep - steep).abs() < 1e-15, "{}", r.steep);
+            let r = rise(out, foot_out, leaning_out, bore(Vec3::Z, 0.0)).unwrap();
+            assert!(holds(r.least, -50.0), "{:?}", r.least);
+            assert!(holds(r.swing, 25.0), "{:?}", r.swing);
+        }
+        // seen from under the top, the meeting that touches it from above lies 50 deep
+        let under = rise(-1.0, foot_in, leaning_in, bore(Vec3::Z, 0.0)).unwrap();
+        assert!(holds(under.least, -50.0), "{:?}", under.least);
+        // an axis a rounding off unit length: the radius is enclosed over the wall's reach
+        let long = rise(
+            1.0,
+            foot_in,
+            leaning_in,
+            bore(Vec3::Z * (1.0 + 4.0 * f64::EPSILON), 0.0),
+        )
+        .unwrap();
+        assert!(
+            long.least.lo <= 0.0 && 0.0 <= long.least.hi,
+            "{:?}",
+            long.least
+        );
+        assert!(long.least.hi - long.least.lo < 1e-9, "{:?}", long.least);
+        // a wall along the axis meets the cylinder in lines, a cone is not taken, and nothing
+        // is said of a degenerate plane
+        assert!(rise(1.0, Vec3::X * 55.0, Vec3::X, bore(Vec3::Z, 0.0)).is_none());
+        assert!(rise(1.0, foot_in, leaning_in, bore(Vec3::Z, 0.1)).is_none());
+        assert!(rise(0.0, foot_in, leaning_in, bore(Vec3::Z, 0.0)).is_none());
+        assert!(rise(1.0, foot_in, Vec3::ZERO, bore(Vec3::Z, 0.0)).is_none());
+        assert!(rise(f64::NAN, foot_in, leaning_in, bore(Vec3::Z, 0.0)).is_none());
+        // sizes past what a square holds, a radius whose square is zero, and no numbers:
+        // nothing is enclosed
+        let sized = |radius: f64, far: f64| {
+            let q = Implicit::Cone {
+                origin: Vec3::new(50.0, 20.0, 0.0),
+                axis: Vec3::Z,
+                radius,
+                tan_angle: 0.0,
+            };
+            quadric::plane_cylinder_rise(top(1.0), (foot_in * far, leaning_in), &q)
+        };
+        for (radius, far) in [
+            (1e200, 1.0),
+            (1e-200, 1.0),
+            (f64::INFINITY, 1.0),
+            (5.0, f64::INFINITY),
+            (f64::NAN, 1.0),
+        ] {
+            assert!(sized(radius, far).is_none(), "{radius} {far}");
+        }
+        // the height moves five times as far as the hole's wall: u = (-5, 0, 0); the bound
+        // is an upper one, a few roundings over
+        let r = rise(1.0, foot_in, leaning_in, bore(Vec3::Z, 0.0)).unwrap();
+        assert!((r.gain - 5.0).abs() < 1e-12, "{}", r.gain);
+    }
+
+    /// The same hole, top and side as surfaces: the walls meet only beyond the top where the
+    /// side leans in going up and the body is under the top. The side through a point `e`
+    /// inside the rim dips `e / 0.2` under the top: the walls pass through each other there,
+    /// unless `e` is within the rounding of the surfaces (32 roundings of the largest
+    /// coordinate, 2e-13 at 55), and a side that stops short of the rim does not reach the
+    /// wall under the top either. At a lean of 1 degree the same hair is a dip 57 times as
+    /// deep, and the rounding allowed under the top grows with it, so the hair that is told
+    /// stays the same. Leaning out, or with the body over
+    /// the top, the meeting lies in the body; a side along the axis is tangent to the wall,
+    /// and one leaning less than the angle for parallel directions counts as tangent. The
+    /// side kept as a bilinear net, as the local operation keeps a moved plane it has
+    /// extended, is read as the plane it lies on; a net on no plane is not.
+    #[test]
+    fn a_holes_wall_and_a_leaning_side_meet_only_beyond_the_top_they_touch_at() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let at = Vec3::new(55.0, 20.0, 25.0);
+        let top = Surface::from(crate::surface::plane::Plane::from_normal(
+            Point3::new(0.0, 0.0, 25.0),
+            Vec3::Z,
+        ));
+        let frame = Axis2Placement::from_stored(Vec3::new(50.0, 20.0, 0.0), Vec3::X, Vec3::Y);
+        let bore = Surface::from(Cone::create_canonical_cylinder(&k, &frame, 5.0).unwrap());
+        let side = |inside: f64, lean: f64| {
+            Surface::from(crate::surface::plane::Plane::from_normal(
+                Point3::new(55.0 - inside, 20.0, 25.0),
+                Vec3::new(1.0, 0.0, lean),
+            ))
+        };
+        let beyond = |side: &Surface, out: Vec3| {
+            walls_meet_beyond_face(&k, &top, out, [side, &bore], at, 1e-5).unwrap()
+        };
+        assert!(beyond(&side(0.0, 0.2), Vec3::Z));
+        assert!(
+            walls_meet_beyond_face(&k, &top, Vec3::Z, [&bore, &side(0.0, 0.2)], at, 1e-5).unwrap()
+        );
+        assert!(beyond(&side(1e-14, 0.2), Vec3::Z));
+        assert!(beyond(&side(-1e-6, 0.2), Vec3::Z));
+        assert!(!beyond(&side(1e-9, 0.2), Vec3::Z));
+        assert!(!beyond(&side(1e-6, 0.2), Vec3::Z));
+        let one_degree = 0.017_455_064_928_217_585;
+        assert!(beyond(&side(0.0, one_degree), Vec3::Z));
+        assert!(beyond(&side(5e-14, one_degree), Vec3::Z));
+        assert!(!beyond(&side(1e-9, one_degree), Vec3::Z));
+        assert!(!beyond(&side(0.0, -0.2), Vec3::Z));
+        assert!(!beyond(&side(0.0, 0.2), Vec3::Z * -1.0));
+        assert!(!beyond(&side(0.0, 0.0), Vec3::Z));
+        assert!(!beyond(&side(0.0, 0.001), Vec3::Z));
+        // the side x = 60 - 0.2 z as a net over y in [0, 40], z in [0, 25], and the same net
+        // with one corner 1 off its plane
+        let net = |corner: f64| {
+            let row =
+                |y: f64, x: f64| vec![CPoint::new(60.0, y, 0.0, NOW), CPoint::new(x, y, 25.0, NOW)];
+            let patch = Patch::new(
+                vec![row(0.0, 55.0), row(40.0, corner)],
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+            Surface::from(BSplineSurface::from_gw_nurb(&patch))
+        };
+        assert!(beyond(&net(55.0), Vec3::Z));
+        assert!(!beyond(&net(54.0), Vec3::Z));
+        // two planes, or a face that is no plane, are not this case
+        assert!(!walls_meet_beyond_face(
+            &k,
+            &top,
+            Vec3::Z,
+            [&side(0.0, 0.2), &side(1.0, 0.2)],
+            at,
+            1e-5
+        )
+        .unwrap());
+        assert!(
+            !walls_meet_beyond_face(&k, &bore, Vec3::Z, [&side(0.0, 0.2), &bore], at, 1e-5)
+                .unwrap()
+        );
     }
 
     /// The basin's ruled side: rows 46 long at its rim and 20 at its floor.

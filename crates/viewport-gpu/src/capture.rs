@@ -1578,7 +1578,9 @@ mod tests {
             slotted(&unslotted, &|k, p| if k == 0 { red_moves(p) } else { blue_moves(p) }, &|k, n| if k == 0 { tilt(n) } else { n }),
             none(),
         );
-        assert!(reds(&expected) > 50 && blues(&expected) > 50, "both bodies show where they are moved to");
+        // Each body is about 55 to 75 px of its colour: 30 tells a body that is drawn from one that is not. (Its edge line takes
+        // more of the face where edges draw whole over it on Metal, which left 50 of 56 blue.)
+        assert!(reds(&expected) > 30 && blues(&expected) > 30, "both bodies show where they are moved to");
         // Built where they are, and moved by their slots' motions.
         let both = crate::view::Motions::new([(3, red_rows), (5, blue_rows)]);
         let moved = picture(2, slotted(&built, &still, &still), both);
@@ -1586,11 +1588,11 @@ mod tests {
         assert!(off <= 8, "{off} pixels differ from the bodies built where their motions move them");
         // The same scene, a motion for blue alone: red is where it was built, outside the view.
         let only_blue = picture(2, slotted(&built, &still, &still), crate::view::Motions::new([(5, blue_rows)]));
-        assert!(reds(&only_blue) == 0 && blues(&only_blue) > 50, "a slot without a motion leaves its body where it was built");
+        assert!(reds(&only_blue) == 0 && blues(&only_blue) > 30, "a slot without a motion leaves its body where it was built");
         // No motions: blue where it was built too.
         let unmoved = picture(2, slotted(&built, &still, &still), none());
         let as_built = picture(3, slotted(&unslotted, &still, &still), none());
-        assert!(reds(&unmoved) == 0 && blues(&unmoved) > 50);
+        assert!(reds(&unmoved) == 0 && blues(&unmoved) > 30);
         assert_eq!(differ(&as_built, &unmoved), 0, "a frame without motions draws every body where it was built");
         assert!(differ(&unmoved, &only_blue) > 20, "the motion shows");
     }

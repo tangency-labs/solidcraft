@@ -8,6 +8,12 @@
 //! Moved from solidcore's `geom::ordered_solve` into the neutral `solidcore-nurbs` with its refusal
 //! ([`LinearSolveFailure`]); the kernel re-exports both and turns the refusal into its
 //! `SolidError` (`NurbsFailure::LinearSolve`) where it propagates one.
+//!
+//! **Several right-hand sides** ([`Normal::solve_columns`],
+//! where x, y and z share one matrix): each solve is split into its factorisation, which does not
+//! read the right-hand side, and its substitution; the factorisation is made once and the
+//! substitution per column, each with the operations of the one-column solve in their order, so
+//! every column is that solve's bit for bit.
 
 /// A bounded ordered linear solve refusal, preserving its numerical stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,12 +123,6 @@ impl Band {
             return None;
         }
         r.checked_mul(self.bw + 1)?.checked_add(s - r)
-    }
-    fn get(&self, r: usize, s: usize) -> f64 {
-        self.index(r, s)
-            .and_then(|i| self.a.get(i))
-            .copied()
-            .unwrap_or(0.0)
     }
     /// Add `v` at `(r, s)` with `r ≤ s` (the lower half is the same by symmetry: callers adding
     /// a full outer product reach each stored entry once through `r ≤ s`).
@@ -291,24 +291,32 @@ impl Band {
         if b.len() != n {
             return refuse(LinearSolveFailure::InvalidShape);
         }
-        // Uᵀ·y = b, then U·x = y.
-        for r in 0..n {
-            let mut v = b.get(r).copied().unwrap_or(0.0);
-            for k in r.saturating_sub(bw)..r {
-                v -= self.get(k, r) * b.get(k).copied().unwrap_or(0.0);
-            }
-            if let Some(x) = b.get_mut(r) {
-                *x = v / self.get(r, r);
+        // Uᵀ·y = b, then U·x = y. (The first by rows of U: an entry of b is changed by the
+        // same subtractions in the same order as by its column, on contiguous entries.)
+        for (r, urow) in self.a.chunks_exact(bw + 1).enumerate() {
+            let Some(([x], after)) = b.get_mut(r..).and_then(|b| b.split_first_chunk_mut()) else {
+                break;
+            };
+            let Some((d, urow)) = urow.split_first() else {
+                break;
+            };
+            *x /= *d;
+            for (v, u) in after.iter_mut().zip(urow) {
+                *v -= u * *x;
             }
         }
-        for r in (0..n).rev() {
-            let mut v = b.get(r).copied().unwrap_or(0.0);
-            for s in r + 1..(r + bw + 1).min(n) {
-                v -= self.get(r, s) * b.get(s).copied().unwrap_or(0.0);
+        for (r, urow) in self.a.chunks_exact(bw + 1).enumerate().rev() {
+            let Some(([x], after)) = b.get_mut(r..).and_then(|b| b.split_first_chunk_mut()) else {
+                continue;
+            };
+            let Some((d, urow)) = urow.split_first() else {
+                continue;
+            };
+            let mut v = *x;
+            for (s, u) in after.iter().zip(urow) {
+                v -= u * s;
             }
-            if let Some(x) = b.get_mut(r) {
-                *x = v / self.get(r, r);
-            }
+            *x = v / *d;
         }
         if b.iter().any(|x| !x.is_finite()) {
             return refuse(LinearSolveFailure::FitNonFinite);
@@ -341,24 +349,53 @@ struct Cell<'a> {
 /// after the panel's), each panel row in order as [`Band::factor_alone`] subtracts it.
 fn subtract_block(panel: &[f64], p0: usize, rows: &mut [f64], b0: usize, n: usize, bw: usize) {
     let w = bw + 1;
-    let held = rows.len() / w;
-    for (i, urow) in panel.chunks_exact(w).enumerate() {
-        let r = p0 + i;
-        let end = (r + bw + 1).min(n);
-        for s in b0.max(r + 1)..end.min(b0 + held) {
-            let us = urow.get(s - r).copied().unwrap_or(0.0);
+    for (s, dst) in (b0..n).zip(rows.chunks_exact_mut(w)) {
+        // The panel's rows that reach row s, each from its entry in column s, that entry with it.
+        let mut reaching = [(0.0, [].as_slice()); BLOCK];
+        let mut held = 0;
+        for (r, urow) in (p0..s).zip(panel.chunks_exact(w)) {
+            let end = (r + bw + 1).min(n);
+            let Some(src) = (s < end).then(|| urow.get(s - r..end - r)).flatten() else {
+                continue;
+            };
+            let us = src.first().copied().unwrap_or(0.0);
             if us == 0.0 {
                 continue;
             }
-            let len = end - s;
-            let at = (s - b0) * w;
-            let (Some(dst), Some(src)) = (rows.get_mut(at..at + len), urow.get(s - r..s - r + len))
-            else {
-                continue;
-            };
-            for (x, y) in dst.iter_mut().zip(src) {
+            if let Some(slot) = reaching.get_mut(held) {
+                *slot = (us, src);
+                held += 1;
+            }
+        }
+        let mut fours = reaching.get(..held).unwrap_or(&[]).chunks_exact(4);
+        for four in fours.by_ref() {
+            if let &[a, b, c, d] = four {
+                subtract_four(dst, [a, b, c, d]);
+            }
+        }
+        for (us, src) in fours.remainder() {
+            for (x, y) in dst.iter_mut().zip(*src) {
                 *x -= us * y;
             }
+        }
+    }
+}
+
+/// Subtract four rows, each times its number, from `dst`, one after another at every entry
+/// (the same bits as a pass over `dst` for each): in one pass where all four reach, so an
+/// entry is read and written once, then each row's entries past the shortest.
+fn subtract_four(dst: &mut [f64], rows: [(f64, &[f64]); 4]) {
+    let [(a, ra), (b, rb), (c, rc), (d, rd)] = rows;
+    let common = [ra, rb, rc, rd]
+        .iter()
+        .fold(dst.len(), |least, row| least.min(row.len()));
+    let (all, past) = dst.split_at_mut(common);
+    for ((((x, ya), yb), yc), yd) in all.iter_mut().zip(ra).zip(rb).zip(rc).zip(rd) {
+        *x = *x - a * ya - b * yb - c * yc - d * yd;
+    }
+    for (u, row) in rows {
+        for (x, y) in past.iter_mut().zip(row.iter().skip(common)) {
+            *x -= u * y;
         }
     }
 }
@@ -456,6 +493,40 @@ impl Normal {
             Storage::Blocks(m) => m.solve(&b),
         }
     }
+
+    /// [`Normal::solve`] for several right-hand sides with one factorisation (x, y and z share one
+    /// matrix). The matrix, and for the blocks every
+    /// interior block, its couplings and the dense Schur complement, is factored once; each column
+    /// is then substituted with the same operations in the same order as [`Normal::solve`] makes
+    /// them, so each column of the result equals the one-column solve bit for bit (the factor does
+    /// not read the right-hand side, and every entry a substitution changes receives the same
+    /// subtractions in the same order).
+    pub fn solve_columns(self, b: &[Vec<f64>]) -> Result<Vec<Vec<f64>>> {
+        match self.0 {
+            Storage::Band(m) => {
+                let factor = m.factor_rows()?;
+                b.iter().map(|col| factor.substitute(col.clone())).collect()
+            }
+            Storage::Dense(a, n) => {
+                dimension(n)?;
+                if a.len() != n * n || b.iter().any(|col| col.len() != n) {
+                    return refuse(LinearSolveFailure::InvalidShape);
+                }
+                let factor = cholesky_factor(a, n)?;
+                b.iter()
+                    .map(|col| cholesky_substitute(&factor, col.clone(), n))
+                    .collect()
+            }
+            Storage::Blocks(m) => {
+                let n = m.owner.len();
+                if b.iter().any(|col| col.len() != n) {
+                    return refuse(LinearSolveFailure::InvalidShape);
+                }
+                let factor = m.factor()?;
+                b.iter().map(|col| factor.substitute(col)).collect()
+            }
+        }
+    }
 }
 
 /// The normal equations of patches about a centre, solved by blocks: each patch's interior
@@ -472,10 +543,6 @@ struct BlockNormal {
     entries: std::collections::BTreeMap<(usize, usize), f64>,
     invalid_shape: bool,
 }
-
-/// One patch's factored interior block `A_kk`, with `g = A_kk⁻¹ b_k` and, for each shared
-/// column `j` coupled to the patch, `z_j = A_kk⁻¹ A_k,j`.
-type SolvedPart = (Band, Vec<f64>, Vec<(usize, Vec<f64>)>);
 
 impl BlockNormal {
     fn new(owner: Vec<Option<usize>>) -> Result<BlockNormal> {
@@ -500,12 +567,19 @@ impl BlockNormal {
         }
     }
 
-    fn solve(mut self, b: &[f64]) -> Result<Vec<f64>> {
+    fn solve(self, b: &[f64]) -> Result<Vec<f64>> {
+        if b.len() != self.owner.len() {
+            return refuse(LinearSolveFailure::InvalidShape);
+        }
+        self.factor()?.substitute(b)
+    }
+
+    /// Everything of the solve that does not read the right-hand side: the shared unknowns, each
+    /// patch's factored interior block with its `z_j = A_kk⁻¹ A_k,j` and its coupling, and the
+    /// factored Schur complement `S − Σ A_Bk Z`.
+    fn factor(mut self) -> Result<BlockFactor> {
         let n = self.owner.len();
-        if self.invalid_shape
-            || b.len() != n
-            || self.entries.keys().any(|(r, c)| *r >= n || *c >= n)
-        {
+        if self.invalid_shape || self.entries.keys().any(|(r, c)| *r >= n || *c >= n) {
             return refuse(LinearSolveFailure::InvalidShape);
         }
         // A coordinate coupled to another patch's interior is shared too.
@@ -592,11 +666,7 @@ impl BlockNormal {
                 (None, Some(_)) => {}
             }
         }
-        let mut rhs: Vec<f64> = shared
-            .iter()
-            .map(|x| b.get(*x).copied().unwrap_or(0.0))
-            .collect();
-        let mut solved_parts: Vec<SolvedPart> = Vec::new();
+        let mut parts: Vec<FactoredPart> = Vec::new();
         for p in 0..patches {
             let ids = interior.get(p).map_or(&[][..], Vec::as_slice);
             let k = ids.len();
@@ -607,16 +677,15 @@ impl BlockNormal {
                 band.add(r, c, v);
             }
             if k == 0 {
-                solved_parts.push((band, Vec::new(), Vec::new()));
+                parts.push(FactoredPart {
+                    band,
+                    z: Vec::new(),
+                    by_column: std::collections::BTreeMap::new(),
+                });
                 continue;
             }
             let band = band.factor_rows()?;
-            // g = A_kk⁻¹ b_k; per shared column j coupled to this patch, z_j = A_kk⁻¹ A_k,j.
-            let bk: Vec<f64> = ids
-                .iter()
-                .map(|x| b.get(*x).copied().unwrap_or(0.0))
-                .collect();
-            let g = band.substitute(bk)?;
+            // Per shared column j coupled to this patch, z_j = A_kk⁻¹ A_k,j.
             let mut columns: std::collections::BTreeMap<usize, Vec<f64>> =
                 std::collections::BTreeMap::new();
             for (&(r, j), &v) in couple.get(p).into_iter().flatten() {
@@ -631,7 +700,8 @@ impl BlockNormal {
             for (j, col) in columns {
                 z.push((j, band.substitute(col)?));
             }
-            // S −= A_Bk·Z, rhs −= A_Bk·g, A_Bk the transpose of the coupling.
+            // S −= A_Bk·Z, A_Bk the transpose of the coupling (the right-hand side's part,
+            // rhs −= A_Bk·g, is the substitution's).
             let coupling = couple.get(p).cloned().unwrap_or_default();
             let mut by_column: std::collections::BTreeMap<usize, Vec<(usize, f64)>> =
                 std::collections::BTreeMap::new();
@@ -639,39 +709,105 @@ impl BlockNormal {
                 by_column.entry(j).or_default().push((r, v));
             }
             for (i, entries) in &by_column {
-                let dot = |w: &[f64]| {
-                    entries
-                        .iter()
-                        .map(|(r, v)| v * w.get(*r).copied().unwrap_or(0.0))
-                        .sum::<f64>()
-                };
-                if let Some(x) = rhs.get_mut(*i) {
-                    *x -= dot(&g);
-                }
                 for (j, zj) in &z {
                     if let Some(x) = s_mat.get_mut(i * m + j) {
-                        *x -= dot(zj);
+                        *x -= dot(entries, zj);
                     }
                 }
             }
-            solved_parts.push((band, g, z));
+            parts.push(FactoredPart { band, z, by_column });
+        }
+        let s_factor = if m > 0 {
+            cholesky_factor(s_mat, m)?
+        } else {
+            Vec::new()
+        };
+        Ok(BlockFactor {
+            n,
+            shared,
+            interior,
+            parts,
+            s_factor,
+        })
+    }
+}
+
+/// `Σ v · w[r]` over a coupling column's entries `(r, v)`, in their order.
+fn dot(entries: &[(usize, f64)], w: &[f64]) -> f64 {
+    entries
+        .iter()
+        .map(|(r, v)| v * w.get(*r).copied().unwrap_or(0.0))
+        .sum::<f64>()
+}
+
+/// One patch of a factored [`BlockNormal`]: its factored interior block, `z_j` per shared column
+/// coupled to it, and its coupling by shared column (`(interior row, value)` entries).
+struct FactoredPart {
+    band: Band,
+    z: Vec<(usize, Vec<f64>)>,
+    by_column: std::collections::BTreeMap<usize, Vec<(usize, f64)>>,
+}
+
+/// A [`BlockNormal`] factored ([`BlockNormal::factor`]): what [`BlockFactor::substitute`] needs
+/// for each right-hand side.
+struct BlockFactor {
+    n: usize,
+    shared: Vec<usize>,
+    interior: Vec<Vec<usize>>,
+    parts: Vec<FactoredPart>,
+    /// The Schur complement's dense Cholesky factor.
+    s_factor: Vec<f64>,
+}
+
+impl BlockFactor {
+    /// The solution for one right-hand side: per patch `g = A_kk⁻¹ b_k` and `rhs −= A_Bk·g`, the
+    /// shared unknowns from the factored complement, then the interiors by back substitution.
+    fn substitute(&self, b: &[f64]) -> Result<Vec<f64>> {
+        let n = self.n;
+        if b.len() != n {
+            return refuse(LinearSolveFailure::InvalidShape);
+        }
+        let m = self.shared.len();
+        let mut rhs: Vec<f64> = self
+            .shared
+            .iter()
+            .map(|x| b.get(*x).copied().unwrap_or(0.0))
+            .collect();
+        let mut gs: Vec<Vec<f64>> = Vec::new();
+        for (p, part) in self.parts.iter().enumerate() {
+            let ids = self.interior.get(p).map_or(&[][..], Vec::as_slice);
+            if ids.is_empty() {
+                gs.push(Vec::new());
+                continue;
+            }
+            let bk: Vec<f64> = ids
+                .iter()
+                .map(|x| b.get(*x).copied().unwrap_or(0.0))
+                .collect();
+            let g = part.band.substitute(bk)?;
+            for (i, entries) in &part.by_column {
+                if let Some(x) = rhs.get_mut(*i) {
+                    *x -= dot(entries, &g);
+                }
+            }
+            gs.push(g);
         }
         let xs = if m > 0 {
-            cholesky(s_mat, rhs, m)?
+            cholesky_substitute(&self.s_factor, rhs, m)?
         } else {
             Vec::new()
         };
         let mut x = filled(n, 0.0)?;
-        for (i, id) in shared.iter().enumerate() {
+        for (i, id) in self.shared.iter().enumerate() {
             if let Some(slot) = x.get_mut(*id) {
                 *slot = xs.get(i).copied().unwrap_or(0.0);
             }
         }
-        for (p, (_, g, z)) in solved_parts.iter().enumerate() {
-            let ids = interior.get(p).map_or(&[][..], Vec::as_slice);
+        for (p, (part, g)) in self.parts.iter().zip(&gs).enumerate() {
+            let ids = self.interior.get(p).map_or(&[][..], Vec::as_slice);
             for (r, id) in ids.iter().enumerate() {
                 let mut v = g.get(r).copied().unwrap_or(0.0);
-                for (j, zj) in z {
+                for (j, zj) in &part.z {
                     v -= zj.get(r).copied().unwrap_or(0.0) * xs.get(*j).copied().unwrap_or(0.0);
                 }
                 if let Some(slot) = x.get_mut(*id) {
@@ -687,9 +823,19 @@ impl BlockNormal {
 }
 
 /// Solve the symmetric positive definite `a·x = b` (dense, `n × n`).
-fn cholesky(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
+fn cholesky(a: Vec<f64>, b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
     dimension(n)?;
     if a.len() != n * n || b.len() != n {
+        return refuse(LinearSolveFailure::InvalidShape);
+    }
+    let a = cholesky_factor(a, n)?;
+    cholesky_substitute(&a, b, n)
+}
+
+/// The dense Cholesky factor of [`cholesky`]: the lower triangle of `a` overwritten by `L`
+/// (`a = L·Lᵀ`), column by column.
+fn cholesky_factor(mut a: Vec<f64>, n: usize) -> Result<Vec<f64>> {
+    if a.len() != n * n {
         return refuse(LinearSolveFailure::InvalidShape);
     }
     let at = |a: &[f64], r: usize, c: usize| a.get(r * n + c).copied().unwrap_or(0.0);
@@ -717,22 +863,31 @@ fn cholesky(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
             }
         }
     }
+    Ok(a)
+}
+
+/// `L·Lᵀ·x = b` with a factor from [`cholesky_factor`].
+fn cholesky_substitute(a: &[f64], mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
+    if a.len() != n * n || b.len() != n {
+        return refuse(LinearSolveFailure::InvalidShape);
+    }
+    let at = |a: &[f64], r: usize, c: usize| a.get(r * n + c).copied().unwrap_or(0.0);
     for r in 0..n {
         let mut v = b.get(r).copied().unwrap_or(0.0);
         for k in 0..r {
-            v -= at(&a, r, k) * b.get(k).copied().unwrap_or(0.0);
+            v -= at(a, r, k) * b.get(k).copied().unwrap_or(0.0);
         }
         if let Some(x) = b.get_mut(r) {
-            *x = v / at(&a, r, r);
+            *x = v / at(a, r, r);
         }
     }
     for r in (0..n).rev() {
         let mut v = b.get(r).copied().unwrap_or(0.0);
         for k in r + 1..n {
-            v -= at(&a, k, r) * b.get(k).copied().unwrap_or(0.0);
+            v -= at(a, k, r) * b.get(k).copied().unwrap_or(0.0);
         }
         if let Some(x) = b.get_mut(r) {
-            *x = v / at(&a, r, r);
+            *x = v / at(a, r, r);
         }
     }
     if b.iter().any(|x| !x.is_finite()) {

@@ -1900,22 +1900,24 @@ jobs:
           # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
           # within about 1.5 hours, long before the next night.
           save-if: false
-      - name: Backend order and probing on Windows
-        run: cargo test -p solidcraft --profile ci --locked -- startup::tests gpu_probe::tests native_crash::tests native_frame::tests
+      # vfs::tests::hidden_beneath (solidcraft-io): only Windows hides `AppData` and opens a folder
+      # under other spellings of its name. One command for both packages: on its own, solidcraft-io
+      # resolves other dependency features and compiles 140 crates again (about 9 minutes).
+      - name: Backend order, probing and hidden folders on Windows
+        run: cargo test -p solidcraft -p solidcraft-io --lib --profile ci --locked -- startup::tests gpu_probe::tests native_crash::tests native_frame::tests vfs::tests::hidden_beneath
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why
-      # Only Windows hides `AppData` and opens a folder under other spellings of its name.
-      - name: Hidden folders on Windows
-        run: cargo test -p solidcraft-io --lib --profile ci --locked -- vfs::tests::hidden_beneath
       # With the feature its tests turn on (the app's dev-dependency on solidcraft-ui-kit enables
       # `test-support`, which only adds test helpers), so this reuses the test step's build instead
       # of compiling solidcraft-ui-kit, solidcraft-look, solidcraft-ui-egui and the app again
       # (3-4.5 minutes on this runner). ui-kit is selected too: the app reaches it only through
       # solidcraft-ui-egui outside its tests, and `--features dep/feature` reaches only a selected
       # package or a direct dependency, so without `-p solidcraft-ui-kit` the feature was dropped.
+      # solidcraft-io is selected because the test step selects it: its default features (no code of its
+      # own reads them) would differ otherwise, and it and all that uses it would compile again.
       - name: Build the app
-        run: cargo build -p solidcraft -p solidcraft-ui-kit --profile ci --locked --features solidcraft-ui-kit/test-support
+        run: cargo build -p solidcraft -p solidcraft-io -p solidcraft-ui-kit --profile ci --locked --features solidcraft-ui-kit/test-support
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-app
