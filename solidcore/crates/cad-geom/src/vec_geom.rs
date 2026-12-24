@@ -946,3 +946,39 @@ mod off_unrolled_chord_tests {
         assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
     }
 }
+
+/// Stack nonnegative layer thicknesses upward from zero, retaining each layer's two faces.
+/// Refuse nonfinite values or a total exceeding `limit` before returning any bands.
+pub fn stacked_bands(thicknesses: &[f64], limit: f64) -> Option<Vec<(f64, f64)>> {
+    if !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let mut z = 0.0;
+    let mut bands = Vec::with_capacity(thicknesses.len());
+    for &t in thicknesses {
+        if !t.is_finite() || t < 0.0 {
+            return None;
+        }
+        let top = z + t;
+        if !top.is_finite() || top > limit {
+            return None;
+        }
+        bands.push((z, top));
+        z = top;
+    }
+    Some(bands)
+}
+
+#[cfg(test)]
+mod stacked_band_tests {
+    #[test]
+    fn bands_accumulate_and_refuse_invalid_dimensions() {
+        assert_eq!(
+            super::stacked_bands(&[0.25, 0.0175, 1.0], 2.0),
+            Some(vec![(0.0, 0.25), (0.25, 0.2675), (0.2675, 1.2675)])
+        );
+        for values in [&[1.0, 2.0][..], &[-1.0], &[f64::NAN], &[f64::INFINITY]] {
+            assert!(super::stacked_bands(values, 2.0).is_none());
+        }
+    }
+}

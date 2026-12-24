@@ -2543,3 +2543,51 @@ fn an_elliptical_loft_of_degree_12_thickens_inward_with_a_compact_offset() {
         "the inner skin lies {least} to {largest} from the loft, not {t} ± 1e-3"
     );
 }
+
+/// A lemon, the segment of a circle of radius 10 above a chord of 10 turned about the chord
+/// (solidcraft#37281): one face with a sharp point at each end, grown by `d` with rounded
+/// corners.
+///
+/// By hand: the circle's centre lies `h = 5√3` past the axis. Grown, the face is the arc of
+/// radius `r = 10 + d` over `|x| <= r/2` turned at distance `√(r² - x²) - h` from the axis, and
+/// each point carries the cap of a ball of radius `d` past `x = 5 + d/2`, of height `d/2`. So
+/// `V = π ∫ (√(r² - x²) - h)² dx + 2 · 5πd³/24
+///    = π (11r³/12 + 75r - 2 h r² (π/6 + √3/4)) + 5πd³/12`
+/// and `A = 2πr ∫ (10 + d) sin θ - h over θ from 60° to 120°, + 2 · πd²
+///    = 2πr (r - hπ/3) + 2πd²`.
+#[test]
+fn a_pointed_solid_of_revolution_grows_with_rounded_points() {
+    use solidcore_ops::sweep::{revolve, Curve};
+    all_fixes();
+    let h = 5.0 * 3.0_f64.sqrt();
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 5.0],
+            end: [0.0, 0.0, -5.0],
+        },
+        Curve::Arc {
+            center: [-h, 0.0, 0.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: -PI / 6.0,
+            end: PI / 6.0,
+        },
+    ];
+    for d in [0.1, 1.0, 3.0] {
+        let body = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        solidcore_ops::offset::offset_solid(&body, d, true)
+            .unwrap_or_else(|e| panic!("grown by {d}: {e}"));
+        body.check_solid().unwrap();
+        let r = 10.0 + d;
+        let volume = PI
+            * (11.0 * r * r * r / 12.0 + 75.0 * r
+                - 2.0 * h * r * r * (PI / 6.0 + 3.0_f64.sqrt() / 4.0))
+            + 5.0 * PI * d * d * d / 12.0;
+        let area = 2.0 * PI * r * (r - h * PI / 3.0) + 2.0 * PI * d * d;
+        let got = body.volume(1e-8).unwrap();
+        assert!(rel(got, volume) < 1e-5, "d {d}: volume {got} vs {volume}");
+        let got = body.area(1e-8).unwrap();
+        assert!(rel(got, area) < 1e-5, "d {d}: area {got} vs {area}");
+    }
+}

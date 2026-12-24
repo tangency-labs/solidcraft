@@ -351,6 +351,13 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
 /// until it is dropped.
 #[cfg(feature = "solidcore")]
 pub type ChamferCornerScope = solidcraft_kernel_solidcore::ChamferCornerScope;
+/// `[width, asked]` of a chamfer built narrower than asked (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[must_use]
+pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
+    None
+}
+
 /// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]

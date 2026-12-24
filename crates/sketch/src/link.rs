@@ -468,6 +468,12 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// For a numbered edge link: a digest of the sketch planes that placed its source when the
+    /// link was last read, set only when nothing in the history turns a body. While the design
+    /// still gives the same digest, the direction the link holds tells which edge its number
+    /// meant (#37144). None: the edge is taken by its number alone, as in an older design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_planes: Option<String>,
 }
 
 /// Most members one link may leave out.
@@ -534,6 +540,7 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            read_planes: None,
         }
     }
 }
@@ -2102,7 +2109,7 @@ impl Sketch {
 
     /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
     pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
-        self.update_link_read(id, geom, false, &[], false, None, false).map(|(update, _)| update)
+        self.update_link_read_checked(id, geom, false, &[], false, None, false).map(|(update, _)| update)
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -2269,7 +2276,7 @@ impl Sketch {
         if let Some(pairs) = by_face {
             identities = pairs;
         }
-        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
+        let (update, read) = self.update_link_read_checked(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -2538,6 +2545,34 @@ impl Sketch {
     /// `geom` one for one). `in_name_order`: `geom` was put in the order of the link's curves by
     /// their edges' names ([`Sketch::update_link_named`]). `picked`: `geom` is a new source picked
     /// on purpose, so a boundary that can't be matched is rebuilt, not refused ([`Sketch::relink`]).
+    fn update_link_read_checked(
+        &mut self,
+        id: &str,
+        geom: &[LinkGeom],
+        in_name_order: bool,
+        identities: &[(usize, usize)],
+        by_face: bool,
+        precomputed_lay: Option<Layout>,
+        picked: bool,
+    ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
+        // A closed group's replacement outline and captured frame are one edit, including
+        // same-shape updates that keep their IDs and bypass rebuild_link's transaction.
+        let saved = self.is_closed_group_text_link(id).then(|| self.clone());
+        let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
+        let result = result.and_then(|updated| {
+            if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {
+                return Err(SketchError::Invalid("updated text cannot be captured by its group".into()));
+            }
+            Ok(updated)
+        });
+        if result.is_err()
+            && let Some(saved) = saved
+        {
+            *self = saved;
+        }
+        result
+    }
+
     fn update_link_read(
         &mut self,
         id: &str,
@@ -3269,10 +3304,29 @@ impl Sketch {
         if let Some(c) = constraints {
             self.constraints = c;
         }
+        let changed_links: Vec<String> = texts.iter().map(|s| (*s).to_string()).collect();
         for i in changed {
             let Some(source) = self.links.get(i).and_then(|l| solved.link(&l.id)).map(|d| d.source.clone()) else { continue };
             if let Some(l) = self.links.get_mut(i) {
                 l.source = source;
+            }
+        }
+        for group in &mut self.groups {
+            if group.is_open()
+                && let Some(sg) = solved.groups.iter().find(|g| g.id == group.id && g.is_open())
+            {
+                group.curves.clone_from(&sg.curves);
+                group.open.clone_from(&sg.open);
+            }
+            if !group.is_open()
+                && group.texts.iter().any(|t| changed_links.contains(&t.link))
+                && let Some(sg) = solved.groups.iter().find(|g| g.id == group.id && !g.is_open())
+            {
+                group.curves.clone_from(&sg.curves);
+                group.points.clone_from(&sg.points);
+                group.radii.clone_from(&sg.radii);
+                group.texts.clone_from(&sg.texts);
+                group.length = sg.length;
             }
         }
         true
@@ -3340,6 +3394,9 @@ impl Sketch {
             }
         }
         self.links.retain(|l| l.id != id);
+        for b in &mut self.groups {
+            b.texts.retain(|t| t.link != id);
+        }
         Ok(())
     }
 
