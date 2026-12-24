@@ -292,6 +292,16 @@ pub fn plane_square_through_wall(
     let (Some((_, n)), Some((_, a))) = (length_and_unit(normal), length_and_unit(axis)) else {
         return false;
     };
+    // A plane square to the axis is told by its normal alone: a point that is no number would pass.
+    let numbers = [angle, near];
+    if !point
+        .iter()
+        .chain(&origin)
+        .chain(&numbers)
+        .all(|v| v.is_finite())
+    {
+        return false;
+    }
     // The cosine and the sine of the angle between the normal and the axis.
     let (along, off) = (
         dot(n, a).abs(),
@@ -351,6 +361,14 @@ mod tests {
         // Nothing to read.
         assert!(!square([0.0; 3], [0.0; 3]));
         assert!(!square([f64::NAN; 3], [1.0, 0.0, 0.0]));
+        assert!(!square([f64::NAN; 3], Z));
+        assert!(!square([0.0, f64::INFINITY, 0.0], Z));
+        let level =
+            |origin, angle, near| plane_square_through_wall([0.0; 3], Z, origin, Z, angle, near);
+        assert!(level([0.0; 3], 1e-4, 1e-6));
+        assert!(!level([f64::NAN; 3], 1e-4, 1e-6));
+        assert!(!level([0.0; 3], f64::NAN, 1e-6));
+        assert!(!level([0.0; 3], 1e-4, f64::NAN));
     }
 
     #[test]
