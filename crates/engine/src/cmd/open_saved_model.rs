@@ -829,6 +829,14 @@ fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str) -> BTreeSet
     names
 }
 
+/// The pieces a Split Body step of `doc` makes of the body `name` in `rebuilt` that `saved` does not
+/// have: a split refused when the design was saved, or one that gives more pieces now. The body kept
+/// as it was saved holds their material. The pieces of a body that `name` only cuts are not among them.
+fn split_by_a_step(doc: &Document, saved: &ModelState, rebuilt: &ModelState, name: &str) -> Vec<String> {
+    let of_it = |piece: &&ModelBody| doc.feature(piece.feature).is_some_and(|f| matches!(&f.kind, FeatureKind::Split { body, .. } if body.0 == name));
+    rebuilt.bodies.iter().filter(|piece| saved.body(&piece.name).is_none()).filter(of_it).map(|piece| piece.name.clone()).collect()
+}
+
 /// [`keep_saved_model`] for the design `s`, edited since it opened. Of the bodies that came out
 /// differently from the design as it opened, one the edit changed or took away is shown as the
 /// edit leaves it, which is said: the saved shape is older than the edit. The others are kept as
@@ -1025,6 +1033,7 @@ fn keep_bodies(
             // Replacing the saved whole must also remove pieces that exist only
             // because this rebuild separated it. Bodies already saved separately stay.
             let mut removed = with_pieces(saved_state, &rebuilt, &body.name);
+            removed.extend(split_by_a_step(&before.doc, saved_state, &rebuilt, &body.name));
             if !*still_built {
                 removed.remove(&body.name);
             }
