@@ -5334,6 +5334,12 @@ mod imp {
         }
     }
 
+    /// Whether how a sheet's rows are spaced ([`LoftShape::homogeneous_spacing`]) can change it: at
+    /// least three of them, and a curve with weights.
+    fn spacing_matters(rows: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> bool {
+        rows.len() > 2 && rows.iter().flatten().flat_map(|c| &c.ctrl).any(|h| (h[3] - 1.0).abs() > 1e-12)
+    }
+
     /// A loft's sheet: each section's (and station's) curves in loft order, the k-th of each
     /// making column k, in one skin with no caps (`solidcore_ops::sweep::loft_sheet`), ruled
     /// between two, cubic through four or more; with the curves each record face is skinned
@@ -5345,6 +5351,19 @@ mod imp {
     /// solidcore's skin with those ends (`solidcore_ops::sweep::loft_sheet_with_ends`), checked as
     /// [`lofted`] checks its sheet.
     pub(super) fn lofted_with_ends(
+        sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+        homogeneous_spacing: bool,
+    ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
+        let build = |homogeneous| lofted_with_ends_spaced(sections, ends, homogeneous);
+        if homogeneous_spacing || !spacing_matters(sections) {
+            return build(homogeneous_spacing);
+        }
+        crate::smlib_sweeps::first_sound(build, |_| Ok(true), |_| Ok(true))
+    }
+
+    /// [`lofted_with_ends`] with its rows spaced as `homogeneous_spacing` says.
+    fn lofted_with_ends_spaced(
         sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
@@ -5364,6 +5383,20 @@ mod imp {
     }
 
     pub(super) fn lofted(
+        sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
+        leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        reversed: bool,
+        homogeneous_spacing: bool,
+    ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
+        let build = |homogeneous| lofted_spaced(sections, leaves, reversed, homogeneous);
+        if homogeneous_spacing || !spacing_matters(sections) {
+            return build(homogeneous_spacing);
+        }
+        crate::smlib_sweeps::first_sound(build, |_| Ok(true), |_| Ok(true))
+    }
+
+    /// [`lofted`] with its rows spaced as `homogeneous_spacing` says.
+    fn lofted_spaced(
         sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
         reversed: bool,

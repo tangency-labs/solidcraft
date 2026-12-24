@@ -2306,7 +2306,8 @@ pub struct ModelState {
     legacy_picks: BTreeMap<u64, u64>,
     /// For each cut that split bodies (by feature id), which piece kept the name: the body's
     /// feature and the piece's key, or nothing for the face order ([`crate::lineage::order_lumps`]).
-    /// The session stores it in a cut whose record is empty ([`crate::Feature::name_kept_by`]).
+    /// The session stores it in a cut whose record is empty ([`crate::Feature::name_kept_by`]), and in
+    /// a join of an older design without one, for which this is the piece that has the name.
     pub(crate) name_kept_by: BTreeMap<u64, Vec<(u64, String)>>,
     /// Each extrude that cut or intersected a sheet made from surfaces, as drawn (by feature id):
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
@@ -2829,6 +2830,21 @@ impl ModelState {
             self.feature_bodies.remove(&feature);
         } else {
             self.feature_bodies.insert(feature, touched);
+        }
+        // A join of an older design has no record: which piece has the name of each body it splits is
+        // told now, while the faces' history is here (a cached result has none), for the session to
+        // store when the design first shows the join (#38721). Built on a cached result, the pieces
+        // may be in another order than their history gives: nothing is told then.
+        if f.name_kept_by.is_none()
+            && self.split_off.contains_key(&f.id)
+            && records_kept_piece(f)
+            && !names_pieces_by_size(f)
+            && before.has_face_history()
+        {
+            let named = kernel::guard(&f.name, || Ok(self.first_pieces(f.id))).unwrap_or_default();
+            if !named.is_empty() {
+                self.name_kept_by.insert(f.id, named);
+            }
         }
         // Later features read a sketch's solved geometry: they are keyed by it (to the
         // quantum), so a value set back that solves to the same geometry reuses their results.
@@ -6443,6 +6459,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        old_cap_names,
         participants,
         shell_piece_order,
         kernel_piece_order,
@@ -6483,6 +6500,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *old_cap_names == b.old_cap_names
         && *participants == b.participants
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
@@ -23214,6 +23232,10 @@ fn extrude_within_reach(ends: [f64; 2]) -> Result<()> {
     }
 }
 
+/// The role a two-sided extrude's cap also answers to where older designs gave both caps one name:
+/// this, and the name they shared (`cap:shared:bottom`).
+pub(crate) const SHARED_CAP_ROLE: &str = "cap:shared:";
+
 /// Construct planar caps locally before placing the completed tool.
 #[derive(Clone, Copy)]
 enum CapRoles {
@@ -23264,6 +23286,15 @@ fn extrude_cap_names(
     if matches!(cap_roles, CapRoles::ByHeight) {
         for (names, end) in cap_synonyms.iter_mut().zip(["cap:low", "cap:high"]) {
             names.push(end.to_string());
+        }
+    }
+    // Designs up to format 51 named a two-sided extrude's caps by their height too, so where both
+    // lie on one side of the sketch plane, both had one name (#37119). Each remembers it, for
+    // `name_lookup::face_named_as_both_caps`.
+    let [low, high] = [lo, hi].map(crate::lineage::extrude_cap_role);
+    if matches!(cap_roles, CapRoles::TwoSided) && low == high && low != "start" {
+        for names in &mut cap_synonyms {
+            names.push(format!("{SHARED_CAP_ROLE}{low}"));
         }
     }
     (caps, cap_synonyms)
@@ -30119,6 +30150,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
     // The feature's stored face names resolve with its own plain marker: the incremental
     // evaluator and the replay both come through here outside `eval_feature`.
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    let _old = crate::old_cap_names::reading(&f.old_cap_names);
     thread_target_bodies(doc, state, &f.kind)?;
     // Cylindrical emboss resolves its named face in the selected body's frame
     // and certifies an analytic anchor; mesh projection here would undo that.
@@ -36476,6 +36508,7 @@ fn eval_feature(
         std::borrow::Cow::Borrowed(_) => f,
     };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    let _old = crate::old_cap_names::reading(&f.old_cap_names);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
     // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
@@ -36964,6 +36997,7 @@ fn eval_feature_kind(
         | FeatureKind::Stitch { .. }
         | FeatureKind::Thicken { .. }
         | FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceInset { .. }
         | FeatureKind::SurfaceFillet { .. }
         | FeatureKind::SurfaceChamfer { .. }
         | FeatureKind::SurfaceExtend { .. }
@@ -37695,7 +37729,7 @@ fn eval_feature_kind(
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, made, *operation, &[]))
         }
-        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, drawn_polylines } => {
+        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, drawn_polylines, swept_through } => {
             let mut targets: Vec<(usize, Vec<crate::FacePick>)> = Vec::new();
             if face_bodies.is_empty() {
                 let index = body_at(st, body, &crate::plain(faces))?;
@@ -37732,6 +37766,7 @@ fn eval_feature_kind(
                     crate::mat_inverse(&body_world(doc, &mb))
                         .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))
                 };
+                let mut on_faces = None;
                 let split_tool = match (tool, sketch) {
                     (Some(t), _) => {
                         let mut tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
@@ -37766,7 +37801,13 @@ fn eval_feature_kind(
                         let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
                         let picked_wires = split_wires(&ss, wires)?;
                         let unit = split_face_direction(direction)?;
-                        kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?
+                        let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;
+                        // With no direction given, a closed curve on the faces cuts along itself
+                        // only; a given direction sweeps it through all of them.
+                        if unit.is_none() && !*swept_through {
+                            on_faces = kernel::curves3d_on_faces(&mb.body, &picked, &swept)?;
+                        }
+                        swept
                     }
                     (None, Some(sid)) => {
                         let ss = require_sketch(doc, st, sid.0, "sketch")?;
@@ -37814,7 +37855,20 @@ fn eval_feature_kind(
                 };
                 // A picked face the tool misses is left whole, with a warning, as long as the tool
                 // crosses one of them (#15583).
-                let (nb, from, missed) = kernel::split_faces_where_crossed(&mb.body, &picked, &split_tool)?;
+                // Where that divides nothing the curve is swept through, so no split that worked is refused.
+                let near = match on_faces.map(|t| (kernel::split_faces_where_crossed(&mb.body, &picked, &t), t)) {
+                    Some((Ok(split), t)) => Some((t, split)),
+                    // Stopped work is no answer: it is passed on, not started again.
+                    Some((Err(e @ kernel::KernelError::Stopped(_)), _)) => return Err(e.into()),
+                    Some((Err(_), _)) | None => None,
+                };
+                let (split_tool, (nb, from, missed)) = match near {
+                    Some(near) => near,
+                    None => {
+                        let split = kernel::split_faces_where_crossed(&mb.body, &picked, &split_tool)?;
+                        (split_tool, split)
+                    }
+                };
                 if !missed.is_empty() {
                     let at: Vec<String> = picked
                         .iter()
@@ -44656,6 +44710,7 @@ mod blend_failing_edge_diagnostic_tests {
                     wires: Vec::new(),
                     direction: None,
                     drawn_polylines: false,
+                    swept_through: false,
                 },
                 Some("SplitFace1"),
             )
