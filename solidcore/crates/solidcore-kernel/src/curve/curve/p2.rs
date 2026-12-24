@@ -4809,8 +4809,8 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
 impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// Not upstream (tangency-labs/solidcraft#31834): for
     /// [`CurvePropertyType::PlaneIntersection`], whether the curve lies farther from the plane
-    /// than two bodies' tolerances together over the middle of the way between two of its
-    /// single crossings with it, so that they are two crossings and not one contact.
+    /// than two bodies' tolerances together somewhere on the way between two of its single
+    /// crossings with it, so that they are two crossings and not one contact.
     ///
     /// [`GlobalSolver::identical_solutions`] calls two crossings one wherever their parameters
     /// agree within 1e-4 of the curve's interval. On a circle of radius `r` that is an arc whose
@@ -4825,15 +4825,12 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// limit by more than its rounding: the evaluated point's
     /// ([`Curve::point_error_bound`]) and the four rounded terms of its distance from the plane
     /// ([`gamma`]: Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1). Nothing is
-    /// ever read from a point that is not past the limit: with any such reading, or a curve
+    /// ever read from a point that is not past the limit: with only such readings, or a curve
     /// kind without a rounding bound, the two stay one solution, as before.
     ///
-    /// Any one reading is a proof. All of 1/4, 1/2 and 3/4 of the way are asked for only to keep
-    /// more thin stretches as they were: with the middle alone, a plane 2.02e-5 to 2.2e-5
-    /// inside a torus of tube radius 8000 gave both circles and the boolean then refused, where
-    /// it had left the torus whole. It fits how a boolean places faces, by stepping off the
-    /// crossing into the stretch beside it, where faces no farther apart than the limit read as
-    /// lying on each other.
+    /// Any one reading is a proof, so one past the limit at 1/4, 1/2 or 3/4 of the way is enough:
+    /// between two crossings of a circle the middle is the farthest, and a curve that turns
+    /// unevenly may leave the plane nearer one of them.
     ///
     /// On a closed curve two crossings either side of its ends have parameters a whole interval
     /// apart and are never called identical, so the way between them never runs through the
@@ -4867,11 +4864,11 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
                 + offset.abs();
             let along = normal.x.abs() + normal.y.abs() + normal.z.abs();
             let rounding = (error * along + gamma(4) * terms) * (1.0 + gamma(8));
-            if !(gap.is_finite() && gap > bound + rounding) {
-                return Ok(false);
+            if gap.is_finite() && gap > bound + rounding {
+                return Ok(true);
             }
         }
-        Ok(true)
+        Ok(false)
     }
 }
 
