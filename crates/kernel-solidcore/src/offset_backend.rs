@@ -362,7 +362,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                 // each, minutes on a dense body (T-5017: 16 minutes after a 4 s refusal).
                 Some(f) if fold_bound(&f, thickness).is_some() => first,
                 // Two faces whose offsets are measured apart at a corner (#37063): refused at once,
-                // as proofs do not bring them together, with no wall tried that leaves a gap.
+                // as proofs do not bring them together.
                 Some(f) if gap_left_open(&f).is_some() => gap_refusal(thickness, &f, first, |t| attempt(t).is_ok()),
                 Some(f) if shell_may_be_thinner(&f) && crate::rigor::certified_retry_follows() => {
                     crate::rigor::worded_by_rigor();
@@ -486,13 +486,12 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
 /// The refusal of a shell of `thickness` that parts two faces at a corner ([`gap_left_open`]):
 /// both faces, the gap, and what helps. `first` where `failure` is another refusal.
 pub(crate) fn gap_refusal(thickness: f64, failure: &SmError, first: KernelError, builds: impl Fn(f64) -> bool + Sync) -> KernelError {
-    let Some(OpenGap { face, beside, off, tolerance }) = gap_left_open(failure) else { return first };
+    let Some(OpenGap { face, beside }) = gap_left_open(failure) else { return first };
     let mm = crate::blend::trimmed_mm;
     let named = |face: Option<usize>, other: &str| face.map_or_else(|| other.to_owned(), |i| format!("face {i}"));
-    // The gap grows with the wall: only a wall thin enough to leave one the kernel joins is tried.
-    let mut walls = thinner_walls(thickness, None);
-    walls.retain(|w| w * off <= thickness * tolerance);
-    let thinner = first_that_builds(&walls, builds).map_or_else(String::new, |w| format!("; a wall of {} mm builds", mm(w)));
+    // Tried however wide the gap is: it does not shrink in step with the wall, so its size does not
+    // say which walls build.
+    let thinner = first_that_builds(&thinner_walls(thickness, None), builds).map_or_else(String::new, |w| format!("; a wall of {} mm builds", mm(w)));
     KernelError::Invalid(format!(
         "shell: {} and {} no longer meet at their corner when they are moved in by {} mm{thinner}; \
          shell the body first, and round or shape that corner after the Shell",
@@ -506,17 +505,15 @@ pub(crate) fn gap_refusal(thickness: f64, failure: &SmError, first: KernelError,
 pub(crate) struct OpenGap {
     face: Option<usize>,
     beside: Option<usize>,
-    off: f64,
-    tolerance: f64,
 }
 
 /// The gap of a refusal that leaves one open between two faces' offsets; `None` for any other.
 pub(crate) fn gap_left_open(failure: &SmError) -> Option<OpenGap> {
     use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
     match failure {
-        SmError::Refused(Ops::OffsetRefused { face, why: Why::LoopGapOpen { beside, off, tolerance } })
-        | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face, why: Why::LoopGapOpen { beside, off, tolerance } }, .. } => {
-            Some(OpenGap { face: *face, beside: *beside, off: *off, tolerance: *tolerance })
+        SmError::Refused(Ops::OffsetRefused { face, why: Why::LoopGapOpen { beside, .. } })
+        | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face, why: Why::LoopGapOpen { beside, .. } }, .. } => {
+            Some(OpenGap { face: *face, beside: *beside })
         }
         _ => None,
     }
