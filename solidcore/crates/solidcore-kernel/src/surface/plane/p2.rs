@@ -103,7 +103,7 @@ use crate::geom::global_solver::{GlobalSolve, GlobalSolver, SolverOperation};
 use crate::geom::matrix::Matrix;
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::{
-    ObjectKind, SolutionArray, SolutionObject, SolutionType, SortKey,
+    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
 };
 use crate::geom::tol::{are_same, is_zero, is_zero_to_tol, within_contact_tol, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -122,6 +122,7 @@ use crate::surface::surface::p2::{
     base_global_surface_intersect_into, SurfaceIntersection, TsectCurveType,
 };
 use crate::surface::surface::p7::base_evaluate_normal;
+use crate::surface::surface::plane_crossings::crossings_left_out;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::database_io::{DatabaseReader, DatabaseWriter, FileType, InputStream};
 
@@ -1124,6 +1125,114 @@ impl Plane {
             .curves)
     }
 
+    /// Not upstream (#37415): the crossings of `curve` with the side `line` of the domain that
+    /// the solve of the two left out, `hits` being its answers. A profile that starts flush with
+    /// the side touches it and crosses it further on in the same span, and the solve takes one
+    /// answer there ([`crate::surface::surface::plane_crossings`]): the piece before the crossing
+    /// was taken with the one after it, and dropped. Each is solved for again on its own part of
+    /// the curve. None where the operation takes no such crossings
+    /// ([`crate::kernel::AddedCrossings`]), and for a curve that is no B-spline.
+    ///
+    /// # Errors
+    ///
+    /// Those of the curve's evaluation, and an unported or cancelled solve.
+    fn side_crossings_left_out(
+        &self,
+        k: &Kernel,
+        curve: &Curve,
+        (line_id, line): (u8, &Line),
+        tol_3d: f64,
+        hits: &[Solution<CurveHandle>],
+    ) -> Result<Vec<Solution<CurveHandle>>> {
+        let readings = k.contact_readings();
+        let nurb = match curve.kind() {
+            CurveKind::BSpline(b) if readings.adds_crossings() => b.gw_nurb(),
+            _ => None,
+        };
+        let Some(nurb) = nurb else {
+            return Ok(Vec::new());
+        };
+        let ivl = curve.natural_interval();
+        let side = Curve::from(line.clone());
+        let side_ivl = side.natural_interval();
+        let (start, end) = (
+            side.evaluate_point(k, side_ivl.min())?,
+            side.evaluate_point(k, side_ivl.max())?,
+        );
+        let along = end - start;
+        let on_side = |p: Point3| {
+            let t = (p - start).dot(along);
+            let reach = tol_3d * along.length();
+            t >= -reach && t <= along.dot(along) + reach
+        };
+        let parameters = |s: &Solution<CurveHandle>| -> Result<(f64, f64)> {
+            let start = s.start.param(0)?;
+            Ok(match s.solution_type {
+                SolutionType::RangeOfValues => (start, s.end.param(0)?),
+                _ => (start, start),
+            })
+        };
+        let known: Vec<(f64, f64)> = hits.iter().map(parameters).collect::<Result<_>>()?;
+        let (left_out, dips) = crossings_left_out(
+            k,
+            curve,
+            nurb,
+            &ivl,
+            (start, self.position().z_axis().cross(along)),
+            tol_3d,
+            on_side,
+            |crossing| {
+                let near = 0.5 * crossing.alone;
+                known
+                    .iter()
+                    .any(|&(a, b)| crossing.t >= a.min(b) - near && crossing.t <= a.max(b) + near)
+            },
+        )?;
+        let mut added = Vec::new();
+        for crossing in left_out {
+            if !on_side(curve.evaluate_point(k, crossing.t)?) {
+                continue;
+            }
+            let reach = 0.25 * crossing.alone;
+            let part = Extent1d::from_min_max(crossing.t - reach, crossing.t + reach);
+            let again = match curve.global_curve_intersect(
+                k,
+                &part,
+                &side,
+                &side_ivl,
+                tol_3d,
+                &CurveIntersectOptions {
+                    skip_global_coincidence_check: false,
+                    handles: [
+                        Some(CurveHandle(0, ivl)),
+                        Some(CurveHandle(line_id, side_ivl)),
+                    ],
+                    analytic_handles: [
+                        Some(CurveHandle(10, ivl)),
+                        Some(CurveHandle(10 + line_id, side_ivl)),
+                    ],
+                },
+            ) {
+                Ok(again) => again,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // (as the side's own solve, whose status an ordinary trim passes over)
+                Err(_) => continue,
+            };
+            added.extend(
+                again
+                    .as_slice()
+                    .iter()
+                    .filter(|s| s.solution_type == SolutionType::SingleValue)
+                    .copied(),
+            );
+        }
+        if !added.is_empty() {
+            readings.crossings().note();
+            readings.crossings().note_dips(&dips);
+        }
+        Ok(added)
+    }
+
     #[allow(clippy::too_many_lines)] // one upstream function
     pub(super) fn clip_curve(
         &self,
@@ -1233,12 +1342,14 @@ impl Plane {
             let Some(t_solutions) = purpose.handle_status(boundary_hits)? else {
                 continue;
             };
+            let mut hits = t_solutions.as_slice().to_vec();
+            hits.extend(self.side_crossings_left_out(k, curve, (line_id, line), tol_3d, &hits)?);
 
             // accumulate the solutions - sorted by crCurve parameter
             let mut gs: GlobalSolver<'_, CurveHandle> = GlobalSolver::new();
             gs.set_solutions(core::mem::take(&mut solutions));
             gs.set_num_variables(1);
-            for solution in t_solutions.as_slice() {
+            for solution in &hits {
                 let line_parameter = solution.start.param(1)?;
                 proper_crossings &= solution.solution_type == SolutionType::SingleValue
                     && !is_zero(line_parameter - line_ivl.min())
