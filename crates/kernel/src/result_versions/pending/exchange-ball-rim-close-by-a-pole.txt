@@ -1,0 +1,1 @@
+exchange: a ball written without its sphere's seam, one hole's rim passing close by a pole of the sphere, comes in from STEP closed instead of losing its sphere (#38427)

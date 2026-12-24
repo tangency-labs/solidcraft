@@ -7601,7 +7601,9 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
 /// A drilled ball whose holes lie across the line where the sphere's angle starts is written with
 /// a bound for each hole and no edge along that line. Written as one loop out and back along it,
 /// the ball was read by Open CASCADE as the drill's core: 1219 mm³ of the first one's 57,560.
-/// The four were found among 200 random cut balls. Read back, each has the volume it had.
+/// The four were found among 200 random cut balls. Read back, each has the volume it had. The last
+/// two are read back with a pole just inside one hole's rim, which swings half round the axis
+/// there: sampled, the rim's turn was missed, and the ball came in without its sphere.
 #[test]
 fn a_ball_drilled_across_its_seam_is_written_with_a_bound_for_each_hole() {
     for (r, [x, y], tilt, hole) in [
@@ -7609,6 +7611,8 @@ fn a_ball_drilled_across_its_seam_is_written_with_a_bound_for_each_hole() {
         (9.81, [0.8829, -0.3924], 0.16, 1.4715),
         (12.8, [2.816, -2.176], 0.04, 3.328),
         (20.51, [2.051, 5.9479], 0.07, 5.9479),
+        (8.9344, [1.563861912874439, 3.5046261081070056], -0.08547494015988466, 3.6033110930636156),
+        (7.2785, [-0.7800216669630007, 1.4052919374617086], 0.11730394415488593, 2.276457605027031),
     ] {
         let ball = crate::sphere(Vec3::ZERO, r).unwrap();
         let drill = cylinder(Vec3::new(x, y, -2.0 * r), Vec3::new(tilt, 0.0, 1.0), hole, 4.0 * r).unwrap();

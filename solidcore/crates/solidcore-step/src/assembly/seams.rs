@@ -663,7 +663,16 @@ impl Assembly<'_> {
             let mut axis_turns = false;
             for (li, l) in face.loops.iter().enumerate() {
                 let Bound::Edges(es) = l else { continue };
-                let mut w = self.winding(&eval, es, periods, &poles)?;
+                // On a sphere the turns are the proved ones where they can be: a rim that passes close
+                // by a pole swings half round the axis between two samples, and the turn is missed.
+                let proved = match (&surface, &found) {
+                    (BSurface::Sphere { .. }, Some(ax)) => self.sweep(es, &Perpendicular::new(ax)),
+                    _ => None,
+                };
+                let mut w = match proved {
+                    Some(sweep) => [sweep.turns, 0],
+                    None => self.winding(&eval, es, periods, &poles)?,
+                };
                 // A spline closed in both directions has two possible seam curves. The rims of
                 // the band tell us which parameter wraps. Both rims must wrap the same way.
                 if dom.iter().all(Option::is_some)
