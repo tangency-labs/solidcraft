@@ -2862,8 +2862,13 @@ impl SolveApp {
                 }
                 // A linked design that couldn't be read keeps its bodies without history, the joints
                 // a flexible occurrence had go, and the kept parts move on their own: say each, so
-                // every one is in Messages and the last is on the status line (#34020).
+                // every one is in Messages and the last is on the status line (#34020). Its notices,
+                // such as a configuration table that stays in the linked file (#36025), come first,
+                // so a warning keeps the line; they name files and rows, shown as they are.
                 "component.break_link" => {
+                    for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_localized_status(n.to_string(), false);
+                    }
                     for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
                     }
@@ -3534,12 +3539,13 @@ impl SolveApp {
             return;
         }
         let mut broken: Vec<String> = Vec::new();
-        // A link broken with warnings leaves them on the status line, not the plain done (#34020).
-        let mut warned = false;
+        // A link broken with warnings or notices leaves them on the status line, not the plain
+        // done (#34020, #36025).
+        let mut said = false;
         for component in components {
             let name = self.session.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
             match self.run("component.break_link", json!({ "component": component })) {
-                Ok(v) => warned |= v.get("warnings").and_then(Value::as_array).is_some_and(|w| !w.is_empty()),
+                Ok(v) => said |= ["warnings", "notices"].iter().any(|key| v.get(*key).and_then(Value::as_array).is_some_and(|w| !w.is_empty())),
                 Err(why) => {
                     self.set_status(why, true);
                     return;
@@ -3547,7 +3553,7 @@ impl SolveApp {
             }
             broken.push(name);
         }
-        if !warned {
+        if !said {
             self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
         }
     }
