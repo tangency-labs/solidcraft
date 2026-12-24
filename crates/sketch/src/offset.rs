@@ -609,7 +609,10 @@ impl Sketch {
             return None;
         }
         candidate.constraints.clone_from(&self.constraints);
+        let was: std::collections::BTreeMap<&str, Vec2> = self.points.iter().zip(&before).map(|(p, at)| (p.id.as_str(), *at)).collect();
         candidate.refresh_offsets().ok()?;
+        // A rebuilt offset may have other points (#31417): each keeps its place by id.
+        let before: Vec<Vec2> = candidate.points.iter().map(|p| was.get(p.id.as_str()).copied().unwrap_or(p.pos)).collect();
         // Keep the freshly rebuilt offset exact while its attached geometry catches up.
         // Refresh may retire output curves or refine a dependent spline: resolve holds again.
         let hold = crate::Hold {
@@ -693,9 +696,12 @@ impl Sketch {
                 }
             }
         }
-        candidate.refresh_analytic_offsets()?;
+        // An offset of a projected outline that gained or lost an edge follows the whole outline
+        // (#7146), where that gives an offset; where it doesn't, it is refreshed as it is.
+        candidate.offsets_follow_outlines()?;
+        candidate.refresh_analytic_offsets(0..candidate.offsets.len())?;
         candidate.refresh_freeform_offsets()?;
-        candidate.refresh_freeform_chain_offsets()?;
+        candidate.refresh_freeform_chain_offsets_from(&self.freeform_chain_offsets)?;
         // After the analytic lines are put back on their exact parallels: a fitted neighbour
         // can still miss one by more than a profile joins, and the next rebuild would undo a
         // move made anywhere else.
@@ -875,11 +881,11 @@ impl Sketch {
         best
     }
 
-    fn refresh_analytic_offsets(&mut self) -> Result<(), SketchError> {
+    pub(crate) fn refresh_analytic_offsets(&mut self, offsets: std::ops::Range<usize>) -> Result<(), SketchError> {
         // Each curve's first index, as `curve_index` finds it. Built when an offset first needs
         // it, and again after a convex offset, the only step here that adds or removes curves.
         let mut curve_at: Option<std::collections::HashMap<String, usize>> = None;
-        for index in 0..self.offsets.len() {
+        for index in offsets {
             // A driven offset's points are unknowns of the solve, which keeps them one offset;
             // so are those of an offset with free ends or a dimension on its outputs.
             let pinned = !self.offset_is_solved(index);

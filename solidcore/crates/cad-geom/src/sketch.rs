@@ -1157,6 +1157,20 @@ pub fn line_copy(a: Vec2, b: Vec2, distance: f64) -> Option<(Vec2, Vec2)> {
     Some((a + shift, b + shift))
 }
 
+/// The radius and the two ends of the arc about `centre` from `a` to `b` copied `inward` towards the
+/// centre (negative: away from it), as an offset copies it; `None` where the copy has no radius.
+pub fn arc_copy(centre: Vec2, a: Vec2, b: Vec2, inward: f64) -> Option<(f64, Vec2, Vec2)> {
+    let radius = len2d(a - centre) - inward;
+    if !(radius > DIRECTION_EPS && radius.is_finite()) {
+        return None;
+    }
+    Some((
+        radius,
+        centre + unit2(a - centre)? * radius,
+        centre + unit2(b - centre)? * radius,
+    ))
+}
+
 /// Whether a piece cut to run from `start` to `end` on the line from `a` to `b` still runs the
 /// way the line does, by more than `tol`: a copy its neighbours have run over comes out with
 /// its ends reversed, or meeting.
@@ -1167,9 +1181,60 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     })
 }
 
+/// How far an arc about `centre` turns from `from` to `to`, anticlockwise when `ccw`, in 0..2π.
+fn turn(centre: Vec2, from: Vec2, to: Vec2, ccw: bool) -> f64 {
+    let (u, v) = (from - centre, to - centre);
+    let angle = crate::det::atan2(u.x * v.y - u.y * v.x, u.x * v.x + u.y * v.y);
+    (if ccw { angle } else { -angle }).rem_euclid(std::f64::consts::TAU)
+}
+
+/// Whether an arc about `centre` cut to run between `cut`'s two ends still runs the way the arc
+/// between `ends` does, further than `tol`: neighbours that have run over a copy move its two ends
+/// past each other. Both turn anticlockwise when `ccw`, and an end moves less than half a turn.
+pub fn arc_runs_along(centre: Vec2, cut: [Vec2; 2], ends: [Vec2; 2], ccw: bool, tol: f64) -> bool {
+    let moved = |from: Vec2, to: Vec2| {
+        let by = turn(centre, from, to, ccw);
+        if by > std::f64::consts::PI {
+            by - std::f64::consts::TAU
+        } else {
+            by
+        }
+    };
+    let left =
+        turn(centre, ends[0], ends[1], ccw) - moved(ends[0], cut[0]) + moved(ends[1], cut[1]);
+    left * len2d(cut[0] - centre) > tol && left < std::f64::consts::TAU
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quarter arc's copy keeps its centre and its quarter, has no radius left past the centre,
+    /// and is run over once its ends pass each other.
+    #[test]
+    fn an_arcs_copy_runs_along_the_arc_until_it_is_run_over() {
+        let (c, a, b) = (
+            Vec2::new(5.0, 5.0),
+            Vec2::new(0.0, 5.0),
+            Vec2::new(5.0, 0.0),
+        );
+        let (r, from, to) = arc_copy(c, a, b, 2.0).unwrap();
+        assert!((r - 3.0).abs() < 1e-12);
+        assert!(
+            len2d(from - Vec2::new(2.0, 5.0)) < 1e-12 && len2d(to - Vec2::new(5.0, 2.0)) < 1e-12
+        );
+        assert!((arc_copy(c, a, b, -2.0).unwrap().0 - 7.0).abs() < 1e-12);
+        assert!(arc_copy(c, a, b, 5.0).is_none());
+        assert!(arc_runs_along(c, [from, to], [a, b], true, 1e-7));
+        assert!(arc_runs_along(c, [to, from], [b, a], false, 1e-7));
+        assert!(!arc_runs_along(c, [to, from], [a, b], true, 1e-7));
+        assert!(!arc_runs_along(c, [from, from], [a, b], true, 1e-7));
+        // Three quarters of a turn, a little shorter at each end, and then run over.
+        let at = |degrees: f64| c + from_angle(degrees.to_radians()) * 3.0;
+        let ends = [at(0.0), at(270.0)];
+        assert!(arc_runs_along(c, [at(20.0), at(250.0)], ends, true, 1e-7));
+        assert!(!arc_runs_along(c, [at(140.0), at(130.0)], ends, true, 1e-7));
+    }
 
     /// An L of two 1 x 1 legs with a quarter round of radius 0.25 on the corner at the origin:
     /// five square corners, four of them out and the one inside in, and the round's quarter turn,

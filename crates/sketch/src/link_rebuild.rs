@@ -15,8 +15,8 @@ use crate::model::{ConstraintKind, Result, Sketch};
 
 /// Positions closer than this, relative to their distance from the origin, are one place.
 const TOL: f64 = 1e-6;
-/// How near a right angle (radians, a cosine within about 1e-6 of 0) a face-named line may turn
-/// and still say which way it runs ([`face_curve_identities`]).
+/// How near a right angle (radians, a cosine within about 1e-6 of 0) a line may turn and no
+/// longer say which way it runs ([`turned`]).
 const PERPENDICULAR: f64 = 1e-6;
 
 /// Centres of a link's circles closer than this, times one plus the smaller radius, are one
@@ -462,6 +462,33 @@ fn named_curve_identities(
         .collect()
 }
 
+/// Whether a line that ran `was` runs the other way now that it runs `now`: whether the angle
+/// between them ([`cad_geom::vector::angle_between`]) is past a right angle. `None` within
+/// [`PERPENDICULAR`] of one, or where either has no length.
+fn turned(was: Vec2, now: Vec2) -> Option<bool> {
+    cad_geom::vector::angle_between([was.x, was.y, 0.0], [now.x, now.y, 0.0], TOL * TOL)
+        .filter(|angle| (angle - FRAC_PI_2).abs() >= PERPENDICULAR)
+        .map(|angle| angle > FRAC_PI_2)
+}
+
+/// Whether line `c`, which became line `n` by its place, runs the other way now. The new points
+/// its ends became (`ends`, by old point) say so when they are the two ends of `n`; else (`n` is
+/// a piece of the line, or an end found no point) the two directions do ([`turned`]). `false` for
+/// other curves, which are read the same way round, and where neither tells: what follows the line
+/// then keeps the direction it has.
+fn matched_line_turned(c: &LCurve, n: &LCurve, old: &[Vec2], ends: &[Option<usize>], new: &[Vec2]) -> bool {
+    let (LCurve::Line(a0, a1), LCurve::Line(b0, b1)) = (c, n) else { return false };
+    let became = |p: usize| ends.get(p).copied().flatten();
+    match (became(*a0), became(*a1)) {
+        (Some(x), Some(y)) if x == *b0 && y == *b1 => false,
+        (Some(x), Some(y)) if x == *b1 && y == *b0 => true,
+        _ => {
+            let (Some(p), Some(q), Some(u), Some(w)) = (old.get(*a0), old.get(*a1), new.get(*b0), new.get(*b1)) else { return false };
+            turned(*q - *p, *w - *u) == Some(true)
+        }
+    }
+}
+
 /// The curves of a section that exact face names pair with held ones, wherever the faces moved to:
 /// a pair of the same kind of curve is the same curve. No geometry decides which curve is which,
 /// only that the pair is the same kind. A line runs the way it did, or the other way, by the angle
@@ -477,10 +504,7 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
             match (a, b) {
                 (LCurve::Line(a0, a1), LCurve::Line(b0, b1)) => {
                     let (was, now) = (*old.get(*a1)? - *old.get(*a0)?, *lay.pts.get(*b1)? - *lay.pts.get(*b0)?);
-                    let reverse = cad_geom::vector::angle_between([was.x, was.y, 0.0], [now.x, now.y, 0.0], TOL * TOL)
-                        .filter(|angle| (angle - FRAC_PI_2).abs() >= PERPENDICULAR)
-                        .map(|angle| angle > FRAC_PI_2);
-                    Some((i, (j, reverse)))
+                    Some((i, (j, turned(was, now))))
                 }
                 (LCurve::Circle(..), LCurve::Circle(..)) | (LCurve::Ellipse(..), LCurve::Ellipse(..)) => Some((i, (j, Some(false)))),
                 (LCurve::Arc(..), LCurve::Arc(..)) | (LCurve::Conic(..), LCurve::Conic(..)) => Some((i, (j, Some(false)))),
@@ -797,6 +821,9 @@ impl Sketch {
         // construction stays out of profiles (#17732).
         let mut curve_flags: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         let mut reversed = BTreeSet::new();
+        // Lines matched by their place that are read the other way now. Only an offset of two or
+        // more sources turns with them (below).
+        let mut turned_by_place = BTreeSet::new();
         let mut unknown_direction = BTreeSet::new();
         for (k, (j, dir)) in &identities {
             if let (Some(new), Some(old)) = (self.curves.get(first_curve + j), curves.get(*k).and_then(|c| self.curves.get(*c))) {
@@ -823,8 +850,20 @@ impl Sketch {
                 }
                 curve_flags.insert(new.id.clone(), (old.construction, old.centerline));
                 curve_ids.insert(new.id.clone(), old.id.clone());
+                // A line matched by its place can be read the other way round, as one matched by
+                // name can (#36301).
+                if let (Some(c), Some(n)) = (cur.and_then(|cur| cur.get(*k)), lay.curves.get(*j))
+                    && matched_line_turned(c, n, &old_pos, &id_points, &lay.pts)
+                {
+                    turned_by_place.insert(old.id.clone());
+                }
             }
         }
+        // A chain offset whose saved direction no longer fits its line comes out broken, so it
+        // turns with the line. An offset of one source only comes out on the other side, which
+        // may since have been put right by negating its distance, keeping the saved line and
+        // direction: turning it would move that one, so it keeps what it has.
+        let turns = |source: &str, sources: usize| reversed.contains(source) || sources > 1 && turned_by_place.contains(source);
         // Transfer ids before deletion. Pruning must see the retired generated ids,
         // not stable ids still named by offsets, equations, patterns or features.
         let retired: BTreeMap<String, String> = curve_ids.iter().map(|(new, old)| (old.clone(), new.clone())).collect();
@@ -844,13 +883,14 @@ impl Sketch {
             }
         }
         for offset in &mut self.offsets {
+            let count = offset.sources.len();
             for (source, forward) in &mut offset.sources {
                 if unknown_direction.contains(source) {
                     if let Some(temp) = retired.get(source) {
                         source.clone_from(temp);
                     }
                 } else {
-                    *forward ^= reversed.contains(source);
+                    *forward ^= turns(source, count);
                 }
             }
         }
@@ -864,13 +904,14 @@ impl Sketch {
             }
         }
         for offset in &mut self.freeform_chain_offsets {
+            let count = offset.sources.len();
             for (source, forward) in &mut offset.sources {
                 if unknown_direction.contains(source) {
                     if let Some(temp) = retired.get(source) {
                         source.clone_from(temp);
                     }
                 } else {
-                    *forward ^= reversed.contains(source);
+                    *forward ^= turns(source, count);
                 }
             }
         }
