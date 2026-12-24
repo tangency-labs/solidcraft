@@ -393,7 +393,7 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::curved_edge_at components
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_left_by_cuts dot=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_slants dot=2,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::far_edge cross=1
-crates/doc/src/sheet_surface_features.rs:SurfaceSheet::flanges_on cross=3,dot=18,normalized=1
+crates/doc/src/sheet_surface_features.rs:SurfaceSheet::flanges_on_checked cross=3,dot=18,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_markers components=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_panel_at components=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_setup components=1,normalized=1
@@ -1682,7 +1682,6 @@ crates/kernel-solidcore/src/surfaces.rs:extrude_sheet normalized=1
 crates/kernel-solidcore/src/surfaces.rs:imp::apply components=2
 crates/kernel-solidcore/src/surfaces.rs:imp::at cross=1,normalized=5
 crates/kernel-solidcore/src/surfaces.rs:imp::cornered cross=1,dot=1,normalized=1
-crates/kernel-solidcore/src/surfaces.rs:imp::cut_back dot=1
 crates/kernel-solidcore/src/surfaces.rs:imp::cutting_planes cross=2,normalized=1
 crates/kernel-solidcore/src/surfaces.rs:imp::mitre acos=1,dot=1,normalized=1
 crates/kernel-solidcore/src/surfaces.rs:imp::turn_of cross=1,dot=1

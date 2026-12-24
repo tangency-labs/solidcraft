@@ -142,7 +142,7 @@ const MOST_ISLAND_FACES: usize = 64;
 /// whole boundary lies on `face` (each edge between it and another face is one of `face`'s), it
 /// holds no face a picked edge bounds and it has at most [`MOST_ISLAND_FACES`]; `None`
 /// otherwise.
-fn island(
+pub(crate) fn island(
     b: &Brep,
     face: FaceId,
     start: FaceId,
