@@ -6,6 +6,7 @@
 
 use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
 use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
+use solidcraft_feature_mesh_fit::untessellator::{Reconstruction, reconstruct_watched};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
 use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES};
@@ -43,12 +44,30 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
         }
     };
     let watch = Watch::new(&cancelled, &progress);
-    let fitted = solidcraft_kernel::guard("mesh fitting", || {
-        solidcraft_feature_mesh_fit::untessellator::reconstruct_watched(&points, triangles, tolerance, &watch).map_err(|e| match e {
-            Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
-            Error::Refused(why) => KernelError::Invalid(why),
-        })
-    })?;
+    let refused = |e: Error| match e {
+        Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
+        Error::Refused(why) => KernelError::Invalid(why),
+    };
+    let fitted = solidcraft_kernel::guard("mesh fitting", || reconstruct_watched(&points, triangles, tolerance, &watch).map_err(refused))?;
+    let first = built(&fitted);
+    if first.is_ok() || cancelled() {
+        return first;
+    }
+    // A round read by the rows of facets beside it can give faces the kernel's check refuses. The
+    // mesh is then built without such rounds, as it was before they were read, so that what
+    // converted still does. The bar has run its course.
+    let quiet = |_: Stage, _: usize, _: usize| {};
+    let again = Watch::new(&cancelled, &quiet);
+    let second = match solidcraft_kernel::guard("mesh fitting", || fitted.without_rounds_beside(&again).map_err(refused)) {
+        Ok(Some(plain)) => built(&plain),
+        Ok(None) => return first,
+        Err(e) => Err(e),
+    };
+    if cancelled() { second } else { second.or(first) }
+}
+
+/// The fitter's solid as a body, with what was read of the mesh.
+fn built(fitted: &Reconstruction) -> Result<Reconstructed, KernelError> {
     let body = solidcraft_kernel::solid_from_faces(&solid(&fitted.brep))?;
     Ok(Reconstructed {
         body,

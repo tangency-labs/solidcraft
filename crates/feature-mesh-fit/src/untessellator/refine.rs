@@ -512,13 +512,13 @@ const PARTS_TRIED: usize = 4;
 /// cone one of the rows lies along (a sphere has none, and one read from two faces may not hold its corners).
 fn stacked_round(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<(V3, V3)> {
     let rows = |&(origin, axis): &(V3, V3)| bands::stack(facets(tris, mesh), origin, axis, same_circle(mesh)).is_some();
-    if let Some(line) = line_round(round).filter(&rows) {
+    if let Some(line) = line_round(round).filter(rows) {
         return Some(line);
     }
     parted_at_sharpest(tris, mesh).iter().take(PARTS_TRIED).find_map(|part| {
         [Kind::Cylinder, Kind::Cone].into_iter().find_map(|k| {
             let s = fit_region_as(k, part, mesh)?.surface;
-            line_round(&s).filter(|_| holds(part, mesh, &s, mesh.exact())).filter(&rows)
+            line_round(&s).filter(|_| holds(part, mesh, &s, mesh.exact())).filter(rows)
         })
     })
 }

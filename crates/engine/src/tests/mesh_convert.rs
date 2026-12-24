@@ -2467,6 +2467,36 @@ fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
     assert_shaft_with_rounds(&rings, 1, exact);
 }
 
+/// A shaft of radius 8 with a round of 2 mm at its foot in two rows, but only 36 steps round: read as a shaft and a
+/// round, the solid fails the kernel's check, which refused a mesh that converted before. It converts still, whichever
+/// way it is read: a valid solid within 0.05 mm of the mesh's surfaces, as the tolerance asks.
+///
+/// The shaft holds `π 8² 30` = 6031.86 mm³ and the quarter round, its centre 6 out, `π (6² 2 + 6 π 2² / 2 + 2 2³ / 3)`
+/// = 361.38: 6393.24. Its faces are 1980 mm² together (the side 1507.96, the ends 201.06 and 113.10, the round at most
+/// 2 π 8 times its arc's length π, 157.91), so 0.05 mm over them is 99 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_converts_a_shaft_whose_round_the_check_refuses() {
+    let rings = [(0.0, 6.0), (0.586, 7.414), (2.0, 8.0), (32.0, 8.0)];
+    let exact = PI * 64.0 * 30.0 + quarter_round(6.0, 2.0);
+    assert!((exact - 6_393.24).abs() < 0.01, "{exact}");
+    for upside_down in [false, true] {
+        let mut doc = Document::default();
+        let meshes = vec![turned_part(&rings, 36, upside_down)];
+        doc.add_feature(FeatureKind::MeshImport { file: "shaft.stl".into(), meshes }, Some("Imported mesh")).unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+        assert_no_errors(&s);
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "upside down {upside_down}: {:?}", solid.validity());
+        }
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 99.0, "upside down {upside_down}: {got} against {exact}");
+    }
+}
+
 /// #38777: a shaft of radius 20, straight for 10 mm, then a round of 7 mm in 2, 3 or 4 equal rows, 64 steps round. In
 /// two rows the shaft and the first row came back as one ring and the second row and the flat end as another, 20730.48
 /// mm³ in 3 faces and no message.

@@ -48,6 +48,31 @@ pub struct Reconstruction {
     pub tolerance: f64,
     /// Places read as two bands of cylinders or cones whose corners are on one sphere or torus too.
     pub also_round: usize,
+    mesh: mesh::Mesh,
+    /// The painting without the rounds read by the rows of facets beside them, when one was read so.
+    plain: Option<Box<paint::Painted>>,
+}
+
+impl Reconstruction {
+    /// The same mesh with no round read by the rows of facets beside it ([`refine::round_beside_bands`]): a second
+    /// choice, for a caller whose kernel does not build [`Reconstruction::brep`]. None when no round was read so.
+    ///
+    /// # Errors
+    /// As [`reconstruct_watched`].
+    pub fn without_rounds_beside(self, watch: &watch::Watch) -> Result<Option<Self>, watch::Error> {
+        self.plain.map(|painted| joined(self.mesh, *painted, watch)).transpose()
+    }
+}
+
+/// `painted`, a painting of `mesh`, as one closed solid.
+fn joined(mesh: mesh::Mesh, mut painted: paint::Painted, watch: &watch::Watch) -> Result<Reconstruction, watch::Error> {
+    let brep = brep::build_watched(&mesh, &painted, watch)?;
+    if brep.bodies != 1 {
+        return Err(format!("the mesh is {} separate bodies: reconstruct rebuilds one", brep.bodies).into());
+    }
+    // two groups a place
+    let also_round = painted.groups.iter().filter(|g| g.typed_by == refine::ALSO_ROUND).count() / 2;
+    Ok(Reconstruction { brep, tolerance: mesh.exact(), also_round, plain: painted.without_rounds_beside.take(), mesh })
 }
 
 /// `triangles` over `positions` (mm) painted into face groups, each fitted a plane, cylinder,
@@ -102,13 +127,7 @@ pub fn reconstruct_watched(
     mesh.set_tolerance(tolerance.min(deviation::MAX_TOL * mesh.diagonal))?;
     mesh.freeform = freeform::FreeformKinds::NONE;
     let painted = paint::auto_paint_watched(&mesh, watch)?;
-    let brep = brep::build_watched(&mesh, &painted, watch)?;
-    if brep.bodies != 1 {
-        return Err(format!("the mesh is {} separate bodies: reconstruct rebuilds one", brep.bodies).into());
-    }
-    // two groups a place
-    let also_round = painted.groups.iter().filter(|g| g.typed_by == refine::ALSO_ROUND).count() / 2;
-    Ok(Reconstruction { brep, tolerance: mesh.exact(), also_round })
+    joined(mesh, painted, watch)
 }
 
 #[cfg(test)]

@@ -412,6 +412,7 @@ fn trim_to_surface(seed: usize, mut region: Region, kind: Kind, mesh: &Mesh) -> 
 // ── the whole part ──────────────────────────────────────────────────────────
 
 /// A face group: its facets and, once typed, its surface.
+#[derive(Clone)]
 pub struct Group {
     pub id: usize,
     pub tris: Vec<usize>,
@@ -441,6 +442,9 @@ pub struct Painted {
     pub joined: usize,
     /// Groups that lie on one surface, each set with that surface (supergroup.rs).
     pub supergroups: Vec<SuperGroup>,
+    /// The same painting without the rounds read by the rows of facets beside them (refine::round_beside_bands), when
+    /// one was read so.
+    pub without_rounds_beside: Option<Box<Painted>>,
 }
 
 /// Paint every facet the seeds reach, best seed first; then unpainted islands of up to ABSORB_UP_TO facets join the
@@ -656,15 +660,25 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
     super::refine::plausible_types(mesh, &mut out_groups);
     // a shaft and the first row of the round at its end are on one torus too, though not on the round's: the rows of
     // the groups beside it tell
-    if super::refine::round_beside_bands(mesh, &mut out_groups, &mut owner) > 0 {
+    let before = (out_groups.clone(), supergroups.clone(), owner.clone());
+    let read_beside = super::refine::round_beside_bands(mesh, &mut out_groups, &mut owner) > 0;
+    if read_beside {
         drop_empty(&mut out_groups, &mut supergroups, &mut owner);
     }
-    // the arc through the three circles of two bands holds their vertices as the two cones do: unevenly turning
-    // bands are the cones
-    super::refine::part_uneven_bands(mesh, &mut out_groups, &mut owner);
+    let finished = |mut groups: Vec<Group>, supergroups: Vec<SuperGroup>, mut owner: Vec<i64>| {
+        // the arc through the three circles of two bands holds their vertices as the two cones do: unevenly turning
+        // bands are the cones
+        super::refine::part_uneven_bands(mesh, &mut groups, &mut owner);
+        let unpainted = owner.iter().filter(|o| **o < 0).count();
+        Painted { groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups, without_rounds_beside: None }
+    };
+    let mut painted = finished(out_groups, supergroups, owner);
+    if read_beside {
+        let (groups, supergroups, owner) = before;
+        painted.without_rounds_beside = Some(Box::new(finished(groups, supergroups, owner)));
+    }
     pass(21)?;
-    let unpainted = owner.iter().filter(|o| **o < 0).count();
-    Ok(Painted { groups: out_groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups })
+    Ok(painted)
 }
 
 /// Groups left with no facets (a patch split_patches gave to its neighbours) are dropped, the rest renumbered in order
