@@ -91,8 +91,9 @@ fn where_no_size_serves_the_largest_that_builds_is_kept() {
     let (search, _) = search_serving(2164, |_| false, FIT_CANDIDATES);
     assert_eq!(search.found, Some((2164.0 * q, 2164)));
     assert!(search.tried <= FIT_CANDIDATES, "{}", search.tried);
-    let (plain, _) = search_serving(2164, |_| true, FIT_CANDIDATES);
-    let (search, asked) = search_serving(2164, |n| n <= 2157, plain.tried);
+    // twelve blends are too few to follow the estimate on this grid, and reach 2164 by
+    // bisection with the last of them
+    let (search, asked) = search_serving(2164, |n| n <= 2157, 12);
     assert_eq!(search.found, Some((2164.0 * q, 2164)));
-    assert_eq!((search.tried, asked), (plain.tried, 1));
+    assert_eq!((search.tried, asked), (12, 1));
 }
