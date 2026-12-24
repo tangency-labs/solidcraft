@@ -3127,6 +3127,151 @@ fn a_fillet_and_a_shell_after_that_chamfer_saved_by_0_69_0_rebuild() {
     }
 }
 
+/// `distance-angle-chamfer-into-a-slanted-rounded-end-0.69.0.sc` was saved by SolidCraft 0.69.0
+/// (#37076): the 3 degree bar of [`slanted_rounded_bar`], its top one spline, its straight edge
+/// chamfered 0.4 and 30 degrees on round the end. 0.69.0 took the end's upright edge's offsets all
+/// along it and removed 1.379 mm3. It opens as saved and is said to have come out differently; Undo
+/// shows the rebuilt one, 0.4 along the top and 30 degrees to it everywhere.
+///
+/// Before the chamfer the bar is 2674.6423992 mm3. At a wedge `w` the chamfer's other setback is
+/// `e = 0.4 sin 30 / sin(w + 30)` and its triangle `0.4 e sin(w) / 2`: 0.0461880 mm2 along the top
+/// (`w` 90) and 0.0476268 along the upright (93). Integrated along the 20 of straight top less the
+/// round and the lean, the arc (the solid between the faces and the lines from foot to foot) and
+/// the 6 of upright, that is 1.2402132 mm3.
+#[test]
+fn a_distance_and_angle_chamfer_into_a_slanted_rounded_end_saved_by_0_69_0_rebuilds_to_size() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/distance-angle-chamfer-into-a-slanted-rounded-end-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 2673.263014148348;
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.69.0 saved it");
+    run(&mut s, "edit.undo", json!({}));
+    let taken = 2674.6423992422006 - volume(&mut s);
+    assert!((taken - 1.2402132).abs() < 1e-5, "the chamfer takes {taken}");
+}
+
+/// #29740: the mouth of a slanted, rounded pocket through a block, chamfered by a distance and 45
+/// degrees along the picked wall (`flip`: along the block's bottom) and on round the mouth, whose
+/// four flat walls meet the bottom at three different angles. Every wall gets the distance and the
+/// angle asked, and nothing is said.
+#[test]
+fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
+    use solidcraft_kernel::api::record::Vec3;
+    for (distance, flip) in [(0.4, false), (0.005, false), (0.4, true)] {
+        let what = format!("distance {distance}, flip {flip}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [-20, 0, 0], "operation": "new", "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 16.431062, -4.823142], "x_dir": [1, 0, 0], "y_dir": [0, 0.803857, -0.594823]}}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-7.5, -7.5], "p1": [7.5, 7.5], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        // The sketch lies far enough below the block that the low wall reaches the mouth.
+        run(&mut s, "solid.extrude", json!({"distance": 26, "operation": "cut", "targets": ["Block"]}));
+        let before = volume(&mut s);
+        let reply =
+            run(&mut s, "solid.chamfer", json!({"edges": [[7.5, 20, 0]], "distance": distance, "angle": "45 deg", "flip": flip, "body": "Block"}));
+        assert!(reply["warning"].is_null(), "{what}: {reply}");
+        assert_eq!(chamfer_error(&s), None, "{what}");
+        {
+            let state = s.model.state();
+            let body = &state.body("Block").unwrap().body;
+            assert_eq!(body.shell_count(), 1);
+            assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+            assert!(body.topology().open_face_shells().is_empty());
+
+            let query = solidcraft_kernel::query::Query::of(body);
+            let tolerance = distance * 1e-9;
+            // Both rails are on the chamfer's face and on the face beside it, and its normal makes
+            // the angle with the bottom's whose cosine is given.
+            let section = |bottom: Vec3, wall: Vec3, cosine: f64| {
+                let middle = Vec3::new((bottom.x + wall.x) / 2.0, (bottom.y + wall.y) / 2.0, wall.z / 2.0);
+                let face = (0..query.face_count())
+                    .find(|&f| query.face_contains(f, middle, tolerance))
+                    .unwrap_or_else(|| panic!("{what}: no chamfer at {middle:?}"));
+                for rail in [bottom, wall] {
+                    assert!(query.face_contains(face, rail, tolerance), "{what}: {rail:?}");
+                    assert!(query.faces_at(rail, tolerance).iter().any(|&(_, f)| f != face), "{what}: {rail:?}");
+                }
+                let uv = query.face_uv(face, middle, tolerance).unwrap();
+                let normal = query.face_normal(face, uv).unwrap();
+                assert!((normal.z.abs() - cosine).abs() <= 1e-9, "{what}: {normal:?}, not {cosine}");
+            };
+
+            // The mouth's centre: the line through the sketch's centre along the cut, at z = 0.
+            let y = 17.025885 + 4.019285 * 0.594823 / 0.803857;
+            let half = 0.5_f64.sqrt();
+            // The picked wall x = 7.5 is square to the bottom: both setbacks are the distance.
+            section(Vec3::new(7.5 + distance, y, 0.0), Vec3::new(7.5, y, distance), half);
+
+            // The two slanted walls run up along (b, c) in y and z, at y = centre -/+ 7.5 / c, so
+            // their wedges have cos w = -/+ b and sin w = c. The setback on the face the angle is
+            // not measured from is d sin 45 / sin(w + 45) = d / (sin w + cos w). The chamfer
+            // makes 45 degrees with the face it is measured from, so with the bottom
+            // 180 - w - 45 when that is the wall, whose cosine is (sin w - cos w) / sqrt 2.
+            let length = (0.803857_f64 * 0.803857 + 0.594823 * 0.594823).sqrt();
+            let (c, b) = (0.803857 / length, 0.594823 / length);
+            for sign in [-1.0, 1.0] {
+                let edge_y = y + sign * 7.5 / c;
+                let other = distance / (c + sign * b);
+                let (along_bottom, up_wall, cosine) = if flip { (distance, other, half) } else { (other, distance, (c - sign * b) * half) };
+                section(Vec3::new(0.0, edge_y + sign * along_bottom, 0.0), Vec3::new(0.0, edge_y + b * up_wall, c * up_wall), cosine);
+            }
+        }
+        let after = volume(&mut s);
+        assert!(after > 0.0 && after < before, "{what}: {before} -> {after}");
+    }
+}
+
+/// `chamfer-slanted-hole-mouth-0.69.0.sc` was saved by the 0.69.0 release: a 40 x 40 x 20 block
+/// with a radius 6 hole through it, tilted 30 degrees, and a 0.5 mm, 45 degree chamfer round the
+/// hole's oval mouth. No wall there is a plane, so the angle is measured where the wall is
+/// narrowest, wherever the oval's vertices lie (#25530), and is not held along the edge as
+/// beside flat walls (#29740): the design rebuilds as it was saved.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-slanted-hole-mouth-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    // The same mouth chamfered afresh, so the comparison does not rest on the saved result.
+    run(&mut opened, "timeline.delete", json!({"feature": "Chamfer1"}));
+    let point = [3.0, 6.0, 0.0];
+    let reply = run(&mut opened, "solid.chamfer", json!({"edges": [point], "distance": 0.5, "angle": "45 deg", "body": "Block"}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    let fresh = volume(&mut opened);
+    assert!((fresh - saved).abs() <= saved * 1e-9, "{fresh} vs {saved}");
+}
+
+/// A radius 10 ball cut flat at z = 6, its rim (radius 8) chamfered 8 mm at 70 degrees: the chamfer
+/// runs to the middle of the flat, a cone with its apex at (0, 0, 6). It is built a way of its own,
+/// apart from the chamfer held along its edge (#29740), and is kept as 0.69.0 builds it.
+///
+/// The cone z = 6 - r tan 70 meets the ball at r^2 + (6 - r tan 70)^2 = 100. What is left is the
+/// cone above that circle, pi r^2 (r tan 70) / 3, and the ball's cap below it, of height
+/// h = 16 - r tan 70: pi h^2 (30 - h) / 3. Together 490.0767 mm^3.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_distance_angle_chamfer_that_runs_to_an_apex_is_kept() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 6], "length": 40, "width": 40, "height": 20, "operation": "cut", "targets": ["B"]}));
+    let reply = run(&mut s, "solid.chamfer", json!({"edges": [[8, 0, 6]], "distance": 8, "angle": "70 deg", "body": "B"}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert_eq!(chamfer_error(&s), None);
+    let slope = 70.0_f64.to_radians().det_tan();
+    let r = (6.0 * slope + (36.0 * slope * slope + 64.0 * (1.0 + slope * slope)).sqrt()) / (1.0 + slope * slope);
+    let deep = r * slope;
+    let h = 16.0 - deep;
+    let expected = std::f64::consts::PI * (r * r * deep + h * h * (30.0 - h)) / 3.0;
+    let got = volume(&mut s);
+    assert!((got - expected).abs() < 1e-5, "{got}, expected {expected}");
+}
+
 /// Thin shells after the chamfer of #36730 on the bar whose end leans -4.5 degrees, as the
 /// application builds them ("Certify geometry" off): the chamfer turns by a degree where the edge
 /// runs on into the arc, the shell's inner faces come apart there, and the gap is closed only where
@@ -3217,6 +3362,41 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     assert!(body.validity().is_empty(), "{:?}", body.validity());
     let after = volume(&mut s);
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
+}
+
+/// `distance-angle-chamfer-into-a-slanted-rounded-end-then-fillet-0.69.0.sc` was saved by SolidCraft
+/// 0.69.0 (#37076): the 3 degree bar, its straight edge chamfered 0.4 and 45 degrees on round the
+/// end, the distance along the side, and the chamfer's upper edge rounded 0.1. There the chamfer
+/// was the wrong size; at the right one its upper edge turns slightly where the end's round begins.
+/// The design opens as saved and is said to have come out differently, and Undo shows it rebuilt.
+///
+/// Where the chamfer turns the surface by `t` the round takes `r^2 (tan(t / 2) - t / 2)` by the mm.
+/// The chamfer is 45 degrees to the side all along: `t` is 45 degrees over the 17.6 of top, and 42
+/// over the 6 of upright, whose faces meet at 93. The quarter turn of radius 2 between them is
+/// taken at their mean.
+#[test]
+fn a_fillet_after_a_distance_and_angle_chamfer_saved_by_0_69_0_rebuilds() {
+    let file = "src/tests/fixtures/distance-angle-chamfer-into-a-slanted-rounded-end-then-fillet-0.69.0.sc";
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 2672.222288762264;
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.69.0 saved it");
+    run(&mut s, "edit.undo", json!({}));
+    let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    let rounded = volume(&mut s);
+    run(&mut s, "timeline.delete", json!({"feature": "Fillet2"}));
+    let taken = volume(&mut s) - rounded;
+    let by_mm = |degrees: f64| {
+        let half = degrees.to_radians() / 2.0;
+        0.01 * (half.det_tan() - half)
+    };
+    let want = 17.6 * by_mm(45.0) + 6.0 * by_mm(42.0) + PI * (by_mm(45.0) + by_mm(42.0)) / 2.0;
+    assert!((taken - want).abs() < 0.01 * want, "the round takes {taken}, not about {want}");
 }
 
 /// #37602: a 24 × 24 × 18 block with a hole of radius 1.7 through it, 3 from the front, its back
