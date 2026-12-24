@@ -74,16 +74,20 @@ fn a_loft_whose_walls_touch_just_below_the_open_top_shells() {
 }
 
 /// #39327: lofts like the one above that built before its pieces were joined, with these volumes
-/// (0.71.0's, with Certify Geometry on).
+/// (0.71.0's, with Certify Geometry on and off).
 /// Joined, their edges are refused by the body check for a small kink, so the pieces are joined
 /// only when the shell is refused without it.
 #[test]
 fn lofts_whose_edges_are_found_twice_keep_their_shells() {
-    shells_to(&[
-        (Polygon(4, 6.262), Circle(5.511), 23.0, 0.4, false, 330.4729),
-        (Polygon(6, 10.0), Circle(10.0), 23.0, 1.5, false, 2206.4170),
-        (Polygon(8, 10.0), Circle(9.48), 20.0, 0.8, true, 921.4697),
-    ]);
+    let shell = |square: f64| {
+        shells_to(&[
+            (Polygon(4, 6.262), Circle(5.511), 23.0, 0.4, false, square),
+            (Polygon(6, 10.0), Circle(10.0), 23.0, 1.5, false, 2206.4170),
+            (Polygon(8, 10.0), Circle(9.48), 20.0, 0.8, true, 921.4697),
+        ]);
+    };
+    shell(330.4729);
+    solidcraft_kernel::rigor::following_designs(|| shell(330.4732));
 }
 
 /// Shells the loft from the first section to the second, `height` above it, to a wall inside it,
