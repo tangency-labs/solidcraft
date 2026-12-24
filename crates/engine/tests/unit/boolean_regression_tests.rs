@@ -8206,3 +8206,39 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!(left > 0.0 && off > 0.0);
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
+
+/// #38403: a cone whose point goes 4.5e-5 mm (2.3e-5 mm in the second case) into a block, through a
+/// face tilted by about a millionth of a radian. The join was refused because the check for lost
+/// material looked from the cone's point along that face, missed where the line comes through it, and
+/// took the point for outside. The volumes are block + cone - overlap, the overlap being the cone's
+/// tip above the face, under 2e-13 mm³.
+#[test]
+fn a_cone_whose_point_just_enters_a_tilted_face_is_joined() {
+    for (height, left, right, cone_first, volume) in [
+        (14.665482585573576, 14.665369715296984, 14.665504786973218, true, 959456.1014113384),
+        (9.732218249947076, 9.732135489092775, 9.732255139820714, false, 957389.5419224185),
+    ] {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
+        let cone = json!({
+            "base": [0, 0, 62], "radius": 20, "top_radius": 0, "height": height, "axis": "Y",
+            "operation": "new", "body_name": "C"
+        });
+        if cone_first {
+            run("solid.cone", cone.clone());
+        }
+        run("sketch.create", json!({"plane": "XY", "name": "S"}));
+        let (top_left, top_right) = ([-62.0, right + 62.0], [62.0, right + 62.0]);
+        run("sketch.line", json!({"points": [[-62, left], [62, right], top_right, top_left, [-62, left]]}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", json!({"sketch": "S", "distance": 124, "operation": "new", "body_name": "B"}));
+        if !cone_first {
+            run("solid.cone", cone);
+        }
+        run("solid.combine", json!({"operation": "join", "target": "C", "tools": ["B"]}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-3, "{measured} is not {volume}");
+    }
+}
