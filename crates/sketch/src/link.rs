@@ -468,6 +468,12 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// A section linked to a flat-shaded mesh after scan-aware arc fitting was introduced
+    /// (#34018): its loose fit keeps rounded corners as arcs. Absent (`false`) on sections linked
+    /// before this change, which keep the older fit so saved curves and downstream features still
+    /// follow edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scan_fit: bool,
     /// For a numbered edge link: a digest of the sketch planes that placed its source when the
     /// link was last read, set only when nothing in the history turns a body. While the design
     /// still gives the same digest, the direction the link holds tells which edge its number
@@ -540,6 +546,7 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            scan_fit: false,
             read_planes: None,
         }
     }

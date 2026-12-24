@@ -1052,7 +1052,14 @@ pub(crate) fn lay_text_with_missing_in(
     let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
 
     let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).filter(|ch| is_complex_script(*ch)).collect();
-    let (other_data, found) = sketch_fallback_faces(dirs, &lacking, style);
+    let (mut other_data, mut found) = sketch_fallback_faces(dirs, &lacking, style);
+    // A diameter copied from a dimension or imported from DXF needs the same outline offline.
+    // Only installed fallbacks can vary between computers and trigger a saved-font warning.
+    let system_faces = other_data.len();
+    if text.contains('⌀') && metrics.is_missing('⌀') {
+        other_data.push(crate::fonts::drawing_symbols());
+        found.insert('⌀', other_data.len());
+    }
     let mut unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
     let other_metrics = other_data.iter().map(|d| TextMetrics::new(d, style)).collect::<Result<Vec<_>>>()?;
     let mut faces = vec![&metrics];
@@ -1088,7 +1095,7 @@ pub(crate) fn lay_text_with_missing_in(
         let start = style.align.start(laid.width);
         let mut line_missing: Vec<(usize, char)> = Vec::new();
         for run in &laid.runs {
-            if run.face != 0 {
+            if run.face != 0 && run.face <= system_faces {
                 used_fallback = true;
             }
             let (face_metrics, face_scale, face_shear) = (faces[run.face], scales[run.face], shears[run.face]);
@@ -1740,6 +1747,36 @@ mod tests {
         }
         assert_eq!(ob.loops[0].len(), 5);
         assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
+    }
+
+    /// A block 12 high whose left side starts with a handle turned back on it: just past the turn its
+    /// radius is 0.00048, under its limit of 0.0012 (the box diagonal, 12.2, over 10000), and the
+    /// kernel refuses it as drawn. The contour ends 4e-7 from where it began, as a font's rounded
+    /// steps leave it, so a line that long closes it there. The curve before that line meets the
+    /// side all the same, so it is none that the corner has to stay clear of.
+    #[test]
+    fn a_tight_curve_where_the_contour_closes_a_rounding_error_off_gets_its_corner() {
+        let v = Vec2::new;
+        for gap in [0.0, 4e-7] {
+            let mut ob = Outline {
+                replacements: Vec::new(),
+                loops: vec![vec![]],
+                start: Vec2::ZERO,
+                cur: Vec2::ZERO,
+                noise: 12.0 / 500.0,
+                map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+            };
+            ob.cubic(v(-0.05, 0.06), v(-0.2, -8.0), v(-2.0, -12.0));
+            ob.line(v(3.0, -12.0));
+            ob.line(v(3.0, -1.0));
+            ob.cubic(v(2.0, 0.3), v(1.0, 0.2), v(0.0, gap));
+            ob.line(Vec2::ZERO);
+            ob.finish();
+            assert_eq!(ob.loops[0].len(), if gap > 0.0 { 5 } else { 4 });
+            assert!(matches!(ob.loops[0][0], Seg2::Cubic { .. }), "the side bends too far to be a line");
+            let how = text_corners::corner_for(&ob.loops, ob.noise, 12.0).unwrap();
+            assert!(how.is_some(), "no corner with a gap of {gap}");
+        }
     }
 
     #[test]
