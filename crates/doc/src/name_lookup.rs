@@ -452,10 +452,12 @@ pub(crate) fn renumbered_feature_edge(b: &ModelBody, m: &Mesh, name: &str, near:
     if straight == (dir.len() < 0.5) || !runs_along(b, j, dir) {
         return None;
     }
-    // One edge alone: another within reach, or one that could not be measured, leaves a doubt.
+    // One edge alone: another within reach, or one that could not be measured, leaves a doubt. An
+    // edge with no distance (a seam, a pole, a curve that can't be read) is asked by its polyline.
     let reach = pick_reach(b);
     let near_too = |i: usize| match solidcraft_kernel::edge_distance(&b.body, i, near) {
-        Ok(d) => d.is_some_and(|d| d <= reach),
+        Ok(Some(d)) => d <= reach,
+        Ok(None) => edge_near(b, m, i, near),
         Err(_) => true,
     };
     (0..topology.edge_count()).all(|i| i == j || !near_too(i)).then_some(j)
