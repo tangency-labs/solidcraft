@@ -2944,6 +2944,11 @@ pub enum FeatureKind {
         /// face or `depth`. Ribs saved before this option grow to one side (#22902).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         symmetric: bool,
+        /// A mirrored or patterned copy of a one-sided wall along the normal grows to the side
+        /// of the sketch the rib's own wall took, carried to the copy. Ribs saved before this
+        /// decide again at each copy (#37240).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        copies_keep_side: bool,
     },
     /// Move planar faces (at the given points) onto a target plane parallel to them.
     ReplaceFace {
@@ -4566,6 +4571,10 @@ pub enum FeatureKind {
         /// Without it an analytic face is refused, never converted behind the user's back.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         freeform: bool,
+        /// The moves given as expressions, worked out again on every evaluation and added to
+        /// `field`, which holds the moves given as numbers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        driven: Vec<DrivenMove>,
     },
     /// Morph a solid or sheet body (or selected `faces` of it) by mapping a base reference surface
     /// (`base`, optional `base_face` pick) onto a target reference surface (`control`, optional
@@ -5105,6 +5114,34 @@ pub struct EditField {
 pub struct EditKnots {
     pub u: Vec<f64>,
     pub v: Vec<f64>,
+}
+
+/// Points of an Edit Face's field moved by a displacement given as expressions
+/// ([`FeatureKind::EditFace`]), so the edit follows the design's parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct DrivenMove {
+    /// The displacement along X, Y and Z of the body's frame.
+    #[walk(length = ["X offset", "Y offset", "Z offset"])]
+    pub by: [Expr; 3],
+    pub points: Vec<DrivenPoint>,
+}
+
+/// A point a [`DrivenMove`] moves: its u and v index in the field's net and how much of the
+/// displacement it takes (left out: all of it).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DrivenPoint {
+    pub at: [u32; 2],
+    #[serde(default = "whole_weight", skip_serializing_if = "is_whole_weight")]
+    pub weight: f64,
+}
+
+fn whole_weight() -> f64 {
+    1.0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_whole_weight(weight: &f64) -> bool {
+    *weight == 1.0
 }
 
 /// A net shared by every copy of the design (undo states, previews): a net of 65 536 points is
@@ -5690,6 +5727,13 @@ pub struct LoftSection {
     /// How the loft closes at `point`. Without a point it says nothing.
     #[serde(default, skip_serializing_if = "LoftTip::is_pointed")]
     pub tip: LoftTip,
+    /// A flat loop of a 3D sketch instead of a profile (#32026): the ids of the curves of its
+    /// outline, sorted, which find it among the sketch's planar 3D loops (`sketch.inspect`'s
+    /// `profiles_3d`, picked there by index) however they are numbered; its outline and holes
+    /// are the loop's exact curves in its own plane. `profiles` is then the empty index list.
+    /// Designs saved before it have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_3d: Vec<String>,
 }
 
 /// A section of a surface loft: one chain from a sketch (one profile's boundary, or curves
@@ -6285,7 +6329,7 @@ pub enum SolidSweepMotion {
     Path,
     /// In a straight line.
     Slide,
-    /// About an axis, short of a whole turn.
+    /// About an axis, up to a whole turn.
     Turn,
     /// About an axis while rising along it.
     Screw,
@@ -8005,8 +8049,9 @@ pub struct Document {
     #[serde(skip)]
     pub faces_renumbered: bool,
     /// An older build saved this design, and may have named the pieces a join split a body into otherwise
-    /// than this one (#37253): the open compares them with its saved bodies. Never saved; ignored by equality.
-    #[serde(skip)]
+    /// than this one (#37253): the open compares them with its saved bodies. Saved only while that is still to
+    /// be done, so a later open does it; ignored by equality.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pieces_named_before: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
