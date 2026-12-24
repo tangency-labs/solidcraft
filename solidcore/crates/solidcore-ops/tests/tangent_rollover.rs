@@ -5118,7 +5118,11 @@ fn a_boss_foot_round_a_hair_wider_than_its_ledge_is_refused() {
     let p = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
     let e = edge_at(&b, [p, p, 5.0]);
     match blend(&b, Blend::Round, &[e], &[2.51], &[], Corners::Filled) {
-        Err(Error::TooLarge { size, .. }) => assert!(
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            ..
+        }) => assert!(
             size > 0.0 && size <= 2.5,
             "a size that fits the ledge of 2.5: {size}"
         ),
