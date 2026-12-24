@@ -409,6 +409,276 @@ fn pipe_from_a_root_path_moves_with_its_component() {
     assert!(near(b.min.x, 48.0) && near(b.max.x, 52.0), "the reopened pipe stays with its component: {b:?}");
 }
 
+/// A 20 mm cube `Cube` and the plane `Cut` at x = 10, both of the root, and a component `Half`,
+/// active, at the root's origin. Gives the component's placement.
+fn cube_and_plane_with_a_component_beside_them(s: &mut Session) -> u64 {
+    run(s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Cut"}));
+    run(s, "component.create", json!({"name": "Half", "activate": true}))["occurrence"].as_u64().unwrap()
+}
+
+/// Moves a placement 50 mm along x and captures the move.
+fn capture_50_along_x(s: &mut Session, occurrence: u64) {
+    run(s, "occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0], "capture": true, "move_grounded": true}));
+}
+
+/// `body` is 10 x 20 x 20 = 4000 mm3 from x = `from`, in `s` and in the design saved and reopened.
+fn assert_half_cube(s: &Session, body: &str, from: f64, when: &str) {
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (s, how) in [(s, "live"), (&reopened, "reopened")] {
+        let state = s.world_state().unwrap();
+        let b = &state.body(body).unwrap().body;
+        let volume = solidcraft_kernel::measure(b).unwrap().volume;
+        let bounds = b.exact_bounds().unwrap();
+        assert!((volume - 4000.0).abs() < 1e-3, "{when}, {how}: {body} must be 4000 mm3, got {volume} in {bounds:?}");
+        assert!(
+            (bounds.min.x - from).abs() < 1e-6 && (bounds.max.x - from - 10.0).abs() < 1e-6,
+            "{when}, {how}: {body} must start at x {from}: {bounds:?}"
+        );
+    }
+}
+
+/// A Boundary Fill in a component, of a cube and a plane of the root: the half of the cube past
+/// x = 10. When the component is moved and the move is captured, the fill keeps its volume and
+/// moves with the component (#27764), also when it removes the cube, and after reopening.
+#[test]
+fn boundary_fill_of_root_tools_moves_with_its_component() {
+    for remove_tools in [false, true] {
+        let mut s = Session::default();
+        let half = cube_and_plane_with_a_component_beside_them(&mut s);
+        let mut fill = json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "operation": "new", "body_name": "Fill"});
+        fill["remove_tools"] = json!(remove_tools);
+        let made = run(&mut s, "solid.boundary_fill", fill);
+        assert_half_cube(&s, "Fill", 10.0, "as made");
+        capture_50_along_x(&mut s, half);
+        assert_half_cube(&s, "Fill", 60.0, "after the move");
+        // An edit that keeps the tools keeps the place.
+        run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": {"remove_tools": !remove_tools}}));
+        assert_half_cube(&s, "Fill", 60.0, "after an edit");
+    }
+}
+
+/// The fill may name its tool by the feature that makes it: it moves with its component all the
+/// same, and keeps its place when that feature is moved into the component.
+#[test]
+fn boundary_fill_of_a_root_tool_feature_moves_with_its_component() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    let cube = s.model.state().body("Cube").unwrap().feature;
+    let fill = json!({"tools": [], "tool_features": [cube], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"});
+    run(&mut s, "solid.boundary_fill", fill);
+    assert_half_cube(&s, "Fill", 10.0, "as made");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Fill", 60.0, "after the move");
+    let plane = s.doc.features.iter().find(|f| f.name == "Cut").unwrap().id;
+    run(&mut s, "component.move_features", json!({"features": [cube, plane], "component": "Half"}));
+    assert_half_cube(&s, "Fill", 60.0, "with its tool's feature in its component");
+}
+
+/// The plane that cuts the root's cube may be the fill's own component's: it keeps the place it
+/// had on the cube when the fill was made.
+#[test]
+fn boundary_fill_keeps_its_own_plane_on_a_root_tool() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Own"}));
+    run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Own"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+    assert_half_cube(&s, "Fill", 10.0, "as made");
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Fill", 60.0, "after the move");
+}
+
+/// The tool is in a component of its own. A move of either component moves the fill, so moving
+/// both moves it twice, as an extrude of another component's sketch does.
+#[test]
+fn boundary_fill_follows_the_component_of_its_tool_and_its_own() {
+    let mut s = Session::default();
+    let source = run(&mut s, "component.create", json!({"name": "Source", "activate": true}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 20, "corner": [10, 0, 0], "body_name": "Tool"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let half = run(&mut s, "component.create", json!({"name": "Half", "activate": true}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.boundary_fill", json!({"tools": ["Tool"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    capture_50_along_x(&mut s, source);
+    assert_half_cube(&s, "Fill", 60.0, "after the tool's move");
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Fill", 110.0, "after both moves");
+}
+
+/// A fill that cuts takes its cell along too: the component's own 20 mm block keeps the cut it
+/// had before the component was moved.
+#[test]
+fn boundary_fill_cut_by_root_tools_stays_on_its_components_body() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "operation": "new_body", "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.boundary_fill",
+        json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "operation": "cut", "participants": ["Block"]}),
+    );
+    assert_half_cube(&s, "Block", 0.0, "as made");
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Block", 50.0, "after the move");
+}
+
+/// The fill stays where it is shown when its component goes under another one, when the fill is
+/// moved to the root, and when its tool is moved into its component.
+#[test]
+fn boundary_fill_keeps_its_place_when_components_are_reorganised() {
+    let filled = |s: &mut Session| {
+        let half = cube_and_plane_with_a_component_beside_them(s);
+        let fill = run(s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+        run(s, "component.activate", json!({"component": "root"}));
+        capture_50_along_x(s, half);
+        assert_half_cube(s, "Fill", 60.0, "before");
+        (half, fill["feature"].clone())
+    };
+    let mut s = Session::default();
+    let (half, _) = filled(&mut s);
+    let group = run(&mut s, "component.create", json!({"name": "Group", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": group["occurrence"], "translate": [0, 30, 0], "capture": true, "move_grounded": true}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": half, "parent": group["component"]}));
+    assert_half_cube(&s, "Fill", 60.0, "under another component");
+
+    let mut s = Session::default();
+    let (_, fill) = filled(&mut s);
+    run(&mut s, "component.move_features", json!({"features": [fill], "component": "root"}));
+    assert_half_cube(&s, "Fill", 60.0, "moved to the root");
+
+    let mut s = Session::default();
+    filled(&mut s);
+    let tool = s.model.state().body("Cube").unwrap().feature;
+    let plane = s.doc.features.iter().find(|f| f.name == "Cut").unwrap().id;
+    run(&mut s, "component.move_features", json!({"features": [tool, plane], "component": "Half"}));
+    assert_half_cube(&s, "Fill", 60.0, "with its tools in its component");
+}
+
+/// An edit of the tools or planes keeps how far the fill went with its component: another plane at
+/// the same place, one more tool, or tools of another component do not bring it back.
+#[test]
+fn boundary_fill_keeps_its_place_when_its_tools_or_planes_are_edited() {
+    for redefine in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 100, 0], "operation": "new_body", "body_name": "Apart"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Same"}));
+        run(&mut s, "component.create", json!({"name": "Other", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "operation": "new_body", "body_name": "Twin"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let half = cube_and_plane_with_a_component_beside_them(&mut s);
+        let made = run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+        capture_50_along_x(&mut s, half);
+        assert_half_cube(&s, "Fill", 60.0, "before");
+        for (what, tools, plane) in [
+            ("another plane", json!(["Cube"]), "Same"),
+            ("one more tool", json!(["Cube", "Apart"]), "Same"),
+            ("a tool of another component", json!(["Twin"]), "Cut"),
+        ] {
+            let params = json!({"tools": tools, "planes": [plane], "cells": [[15, 10, 10]]});
+            if redefine {
+                run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.boundary_fill", "params": params}));
+            } else {
+                let plane = s.doc.features.iter().find(|f| f.name == plane).unwrap().id;
+                let set = json!({"tools": params["tools"], "planes": [{"type": "construction", "feature": plane}]});
+                run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": set}));
+            }
+            assert_half_cube(&s, "Fill", 60.0, &format!("with {what}, redefine {redefine}"));
+        }
+    }
+}
+
+/// A plane of the root is read where the root has it also inside a plane at an angle to it.
+#[test]
+fn boundary_fill_reads_a_root_plane_inside_an_angled_one() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    let made = run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+    let id = made["feature"].as_u64().unwrap();
+    if let solidcraft_doc::FeatureKind::BoundaryFill { planes, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind {
+        let base = Box::new(planes[0].clone());
+        let angled =
+            json!({"type": "at_angle", "base": serde_json::to_value(base).unwrap(), "axis_origin": [10, 0, 0], "axis_dir": [0, 0, 1], "angle": "0"});
+        planes[0] = serde_json::from_value(angled).unwrap();
+    }
+    s.refresh();
+    assert_half_cube(&s, "Fill", 10.0, "as made");
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Fill", 60.0, "after the move");
+}
+
+/// Once the fill has moved away from its tools, a feature move that would leave only some of them
+/// in its component has no place to keep it at: it is refused, and nothing changes. With the
+/// component where the fill was made, or with all of them moved, it keeps its place.
+#[test]
+fn moving_only_some_tools_of_a_moved_boundary_fill_is_refused() {
+    let id = |s: &Session, name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap().id;
+    let tool = |s: &Session| s.model.state().body("Cube").unwrap().feature;
+    // The cube is the root's: it, or the plane, moves to the fill's component.
+    for (cube_moves, captured) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut s = Session::default();
+        let half = cube_and_plane_with_a_component_beside_them(&mut s);
+        // Away from the root's origin before the fill is made.
+        capture_50_along_x(&mut s, half);
+        run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+        assert_half_cube(&s, "Fill", 10.0, "as made");
+        if captured {
+            capture_50_along_x(&mut s, half);
+        }
+        let at = if captured { 60.0 } else { 10.0 };
+        let moves = if cube_moves { tool(&s) } else { id(&s, "Cut") };
+        let params = json!({"features": [moves], "component": "Half"});
+        if captured {
+            let before = s.doc.to_json();
+            let error = s.execute("component.move_features", &params).unwrap_err().to_string();
+            assert!(error.contains("split"), "{error}");
+            assert_eq!(before, s.doc.to_json());
+        } else {
+            run(&mut s, "component.move_features", params);
+        }
+        assert_half_cube(&s, "Fill", at, &format!("cube {cube_moves}, captured {captured}"));
+    }
+    // The cube is the fill's own component's, the plane the root's: the fill alone moves to the root.
+    for captured in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Cut"}));
+        let half = run(&mut s, "component.create", json!({"name": "Half", "activate": true}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+        let made = run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+        let params = json!({"features": [made["feature"]], "component": "root"});
+        if captured {
+            capture_50_along_x(&mut s, half);
+            let error = s.execute("component.move_features", &params).unwrap_err().to_string();
+            assert!(error.contains("split"), "{error}");
+        } else {
+            run(&mut s, "component.move_features", params);
+        }
+        assert_half_cube(&s, "Fill", if captured { 60.0 } else { 10.0 }, &format!("own cube, captured {captured}"));
+    }
+}
+
+/// An independent copy of a component with such a fill has its own fill, at the same place in the
+/// copy as in the original, and takes it along when the copy is moved. The original stays.
+#[test]
+fn a_copied_component_keeps_its_boundary_fill_of_root_tools() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    capture_50_along_x(&mut s, half);
+    let copied = run(&mut s, "component.paste_new", json!({"component": "Half", "translate": [0, 60, 0]}));
+    let component = copied["component"].as_u64().unwrap();
+    let copy = s.doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+    let body = s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == component).unwrap().name.clone();
+    assert_ne!(body, "Fill");
+    assert_half_cube(&s, "Fill", 60.0, "the original, after the copy");
+    assert_half_cube(&s, &body, 60.0, "the copy");
+    capture_50_along_x(&mut s, copy);
+    assert_half_cube(&s, "Fill", 60.0, "the original, after the copy's move");
+    assert_half_cube(&s, &body, 110.0, "the copy, after its move");
+}
+
 /// An extrude in a child component from a shared root sketch captures the relative sketch frame
 /// at creation time, so joining or moving that component later moves the extruded body rigidly
 /// with the component instead of pulling it back to the root sketch's world placement.
@@ -739,5 +1009,130 @@ fn redefine_reads_a_pick_its_own_feature_removed() {
         run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": command, "params": edited}));
         let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
         assert!((got - want).abs() < 1e-3, "{command}: {got}, want {want}");
+    }
+}
+
+/// What a script reads with `timeline.inspect` in a turned, moved component and sends back through
+/// `timeline.redefine` keeps the feature (#37460).
+///
+/// The component takes its point (x, y, z) to the world point (100 - y, 20 + x, z), so a world
+/// direction (u, v, w) is (v, -u, w) in it: world X is the component's -Y.
+#[test]
+fn redefine_keeps_vectors_sent_back_as_inspected() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A", "grounded": false, "activate": true}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "A:1", "to_matrix": [0, -1, 0, 100, 1, 0, 0, 20, 0, 0, 1, 0]}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [45, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The revolve's axis is the component's X axis: in the world, through (100, 20, 0) along Y.
+    let ring = run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "P", "axis": {"origin": [100, 20, 0], "dir": [0, 1, 0]}, "angle": "90 deg", "operation": "new"}),
+    )["feature"]
+        .clone();
+    let moved =
+        run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [5, 0, 0], "origin": [100, 20, 0], "axis": [1, 0, 0], "angle": "90 deg"}))
+            ["feature"]
+            .clone();
+    let round = run(&mut s, "solid.pattern.circular", json!({"bodies": ["Block"], "axis": {"origin": [100, 50, 0], "dir": [1, 0, 0]}, "count": 2}))
+        ["feature"]
+        .clone();
+    let row =
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}))["feature"].clone();
+    let read = |s: &mut Session, feature: &serde_json::Value| run(s, "timeline.inspect", json!({"feature": feature}))["definition"].clone();
+    let redefine = |s: &mut Session, feature: &serde_json::Value, command: &str, params: serde_json::Value| {
+        run(s, "timeline.redefine", json!({"feature": feature, "command": command, "params": params}));
+    };
+
+    let before = read(&mut s, &ring);
+    let axis = json!({"origin": before["axis"]["origin"], "dir": before["axis"]["dir"]});
+    redefine(&mut s, &ring, "solid.revolve", json!({"sketch": "P", "axis": axis, "angle": "90 deg", "operation": "new"}));
+    assert_eq!(read(&mut s, &ring)["axis"], before["axis"]);
+
+    let before = read(&mut s, &moved);
+    let same =
+        json!({"bodies": ["Block"], "translate": before["translate"], "origin": before["origin"], "axis": before["rotate_axis"], "angle": "90 deg"});
+    redefine(&mut s, &moved, "solid.move", same.clone());
+    let after = read(&mut s, &moved);
+    for key in ["translate", "origin", "rotate_axis"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+
+    let before = read(&mut s, &round);
+    let axis = json!({"origin": before["pattern"]["origin"], "dir": before["pattern"]["axis"]});
+    redefine(&mut s, &round, "solid.pattern.circular", json!({"bodies": ["Block"], "axis": axis, "count": 2}));
+    let after = read(&mut s, &round);
+    assert_eq!((&after["pattern"]["origin"], &after["pattern"]["axis"]), (&before["pattern"]["origin"], &before["pattern"]["axis"]));
+
+    let before = read(&mut s, &row);
+    redefine(&mut s, &row, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": before["pattern"]["dir1"], "count1": 2, "spacing1": 30}));
+    assert_eq!(read(&mut s, &row)["pattern"]["dir1"], before["pattern"]["dir1"]);
+
+    // The move saved (0, -5, 0). `world: true` reads those numbers in the world: (-5, 0, 0).
+    let number = |v: &serde_json::Value| v.as_f64().or_else(|| v.as_str().and_then(|t| t.parse().ok())).unwrap();
+    let translate = |def: serde_json::Value| [0, 1, 2].map(|k| number(&def["translate"][k]));
+    assert_eq!(translate(read(&mut s, &moved)), [0.0, -5.0, 0.0]);
+    run(&mut s, "timeline.redefine", json!({"feature": moved, "command": "solid.move", "params": same, "world": true}));
+    assert_eq!(translate(read(&mut s, &moved)), [-5.0, 0.0, 0.0]);
+    // A value that is not the saved one is read in the world, as before: world (0, 7, 0) is (7, 0, 0).
+    redefine(&mut s, &moved, "solid.move", json!({"bodies": ["Block"], "translate": [0, 7, 0]}));
+    assert_eq!(translate(read(&mut s, &moved)), [7.0, 0.0, 0.0]);
+}
+
+/// `timeline.redefine` says what it did with a value that reads two ways (#37460).
+#[test]
+fn redefine_warns_where_the_two_readings_differ() {
+    let block = |s: &mut Session, component: &str, matrix: serde_json::Value| {
+        run(s, "component.create", json!({"name": component, "grounded": false, "activate": true}));
+        if !matrix.is_null() {
+            run(s, "occurrence.move", json!({"occurrence": format!("{component}:1"), "to_matrix": matrix}));
+        }
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": component}));
+    };
+    let redefine = |s: &mut Session, feature: &serde_json::Value, params: serde_json::Value| {
+        run(s, "timeline.redefine", json!({"feature": feature, "command": "solid.move", "params": params}))["warning"].clone()
+    };
+
+    // Moved 100 along X: the world point (100, 0, 0) is the component's origin (0, 0, 0), and a
+    // direction is the same in both.
+    let mut s = Session::default();
+    block(&mut s, "A", json!([1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 1, 0]));
+    let moved = run(
+        &mut s,
+        "solid.move",
+        json!({"bodies": ["A"], "translate": [0, 5, 0], "origin": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}),
+    )["feature"]
+        .clone();
+    let warning =
+        redefine(&mut s, &moved, json!({"bodies": ["A"], "translate": [0, 5, 0], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let warning = warning.as_str().unwrap();
+    assert!(warning.contains("Kept as saved") && warning.contains("`origin`") && warning.contains("`world: true`"), "{warning}");
+    assert!(!warning.contains("`translate`") && !warning.contains("`axis`"), "{warning}");
+
+    // Turned 90 degrees as well: the component's (0, -5, 0) is the world's (5, 0, 0).
+    let mut s = Session::default();
+    block(&mut s, "A", json!([0, -1, 0, 100, 1, 0, 0, 20, 0, 0, 1, 0]));
+    let moved = run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [5, 0, 0]}))["feature"].clone();
+    // 1e-10 from the saved value: read in the world, where (0, -5, 0) is the component's (-5, 0, 0).
+    let warning = redefine(&mut s, &moved, json!({"bodies": ["A"], "translate": [0, -5.000_000_000_1, 0]}));
+    let warning = warning.as_str().unwrap();
+    assert!(warning.contains("Read in the world") && warning.contains("`translate`"), "{warning}");
+    assert!(!warning.contains("Kept as saved"), "{warning}");
+    let definition = run(&mut s, "timeline.inspect", json!({"feature": moved}))["definition"].clone();
+    let x = &definition["translate"][0];
+    let x = x.as_f64().or_else(|| x.as_str().and_then(|t| t.parse().ok())).unwrap();
+    assert!((x + 5.0).abs() < 1e-6, "{x}");
+
+    // A component at the origin, beside a moved one: both readings agree, so nothing is said.
+    let mut s = Session::default();
+    block(&mut s, "Away", json!([0, -1, 0, 100, 1, 0, 0, 20, 0, 0, 1, 0]));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    block(&mut s, "Home", serde_json::Value::Null);
+    let moved = run(&mut s, "solid.move", json!({"bodies": ["Home"], "translate": [5, 0, 0]}))["feature"].clone();
+    for x in [5.0, 5.000_000_000_1] {
+        assert_eq!(redefine(&mut s, &moved, json!({"bodies": ["Home"], "translate": [x, 0, 0]})), serde_json::Value::Null);
     }
 }

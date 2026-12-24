@@ -117,7 +117,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CORNER_JOIN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: miter (default), butt, partial_overlap or full_overlap; \
+            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: butt (default, a rip: both flanges cut back square by half the gap), partial_overlap or full_overlap; \
              overlap: length expression for partial_overlap only; gap?: length expression (default: sheet rule); body?: sheet body",
             feature_common_doc!(),
         )),
@@ -2255,8 +2255,8 @@ pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, 
     if !beads.is_empty() {
         out["beads"] = Value::Array(beads);
     }
-    // Where stretches of a split edge bend to opposite sides, the blank is cut along their
-    // junction: a cut with no width, from the bend line out, beside the outline.
+    // Cuts with no width, beside the outline: along the junction of stretches of a split edge that
+    // bend to opposite sides, and along the sides of a flange that fills its hole's edge.
     if !sk.slits.is_empty() {
         out["slits"] = Value::Array(sk.slits.iter().map(|[a, b]| json!([pt(a), pt(b)])).collect());
     }
@@ -2554,8 +2554,8 @@ fn surface_dxf_at(
 
 /// What a flat pattern's DXF draws: the flat material, the pockets machined in it, which of its
 /// loops are text, the perforation's holes, the bends, their notes' angles read as `display`, the
-/// rolls' lines (where each starts and ends, and its middle), the cuts with no width along the
-/// junctions of split edges whose stretches bend to opposite sides, and the formed beads.
+/// rolls' lines (where each starts and ends, and its middle), the cuts with no width (see
+/// `SurfaceSheet::slits`), and the formed beads.
 struct FlatDrawing {
     body: String,
     regions: Vec<cad_values::Region2>,
@@ -2696,7 +2696,7 @@ impl FlatDrawing {
                 }
             }
         }
-        // Each junction's cut is cut with the outline, on its layer: out along the junction and
+        // Each cut with no width is cut with the outline, on its layer: out along it and
         // back, as the outline would run round a cut with no width.
         for (a, b) in &self.slits {
             let layer = dxf_layer(&mut file, "OUTLINE", o.one_layer)?;

@@ -31,8 +31,9 @@ impl Wake {
 
     /// Run the app's logic pass now, so a request just sent is served without waiting for a GUI
     /// frame: a window the compositor has stopped giving frames to (off-screen, another
-    /// workspace) would otherwise answer each request once per second (#743).
-    fn run_logic_now(&self) {
+    /// workspace) would otherwise answer each request once per second (#743). A stop signal wakes
+    /// the window the same way (`system_quit`, #35638).
+    pub(crate) fn run_logic_now(&self) {
         let waker = self.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(waker) = waker {
             waker();
@@ -241,8 +242,19 @@ fn listen_on_listener(
     wake: Wake,
 ) -> Option<(u16, server::Stop)> {
     let port = listener.local_addr().ok()?.port();
+    // The token file goes out only once the listener serves: a client finds the app by that file,
+    // and a listener that never started must not be found (#33948).
+    let stop = match hub(ctx, wake).listen_stoppable(listener, token.clone(), tx, patient) {
+        Ok(stop) => stop,
+        Err(e) => {
+            solidcraft_engine::note!("SolidCraft: control server not started: {e}");
+            return None;
+        }
+    };
+    // Only the app's own channel marks its files, so a client looking for the app never finds the
+    // chat's endpoint (`patient`).
     match APP.token_path(port) {
-        Some(path) => match APP.write_token_file(&path, &token) {
+        Some(path) => match APP.write_token_file(&path, &token, !patient) {
             Ok(()) => {
                 solidcraft_engine::note!("SolidCraft: control server listening on 127.0.0.1:{port} (token in {})", path.display());
                 if let Ok(mut files) = TOKEN_FILES.lock() {
@@ -261,13 +273,7 @@ fn listen_on_listener(
             )
         }
     }
-    match hub(ctx, wake).listen_stoppable(listener, token, tx, patient) {
-        Ok(stop) => Some((port, stop)),
-        Err(e) => {
-            solidcraft_engine::note!("SolidCraft: control server not started: {e}");
-            None
-        }
-    }
+    Some((port, stop))
 }
 
 #[cfg(test)]
