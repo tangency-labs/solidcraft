@@ -12459,7 +12459,8 @@ mod drafts {
             y: Vec3::new(1.0, 0.0, 0.0),
         };
         for n in [0.0, -1.4, -0.5] {
-            let rib = extrude_planar_regions(&plane, &[region.clone()], -30.0, -5.0).unwrap();
+            let rib =
+                extrude_planar_regions(&plane, std::slice::from_ref(&region), -30.0, -5.0).unwrap();
             let b = crate::boolean::boolean(obround(), rib, crate::BooleanOp::Union)
                 .unwrap()
                 .unwrap();
