@@ -69,11 +69,24 @@ pub fn run(app: &mut SolveApp, f: &Package) -> Result<(), String> {
     let name = format!("{}.{}", app.session.save_as_name(), solidcraft_engine::io::DESIGN_EXT);
     app.pick_save(&name, &[solidcraft_engine::io::DESIGN_EXT], move |app, path| {
         let Some(path) = path else { return };
-        if let Ok(r) = app.run("file.package", params(&form, &path)) {
-            report(app, &path, &r);
+        let params = params(&form, &path);
+        // The window asks when it opens: notes added since (an Assistant's turn ending) are asked
+        // about here.
+        if form.keep_history && form.notes.is_none() {
+            crate::copy_notes::package(app, params);
+        } else {
+            send(app, params);
         }
     });
     Ok(())
+}
+
+/// Make the package `params` ask for, and say how it went.
+pub(crate) fn send(app: &mut SolveApp, params: Value) {
+    let path = params["path"].as_str().unwrap_or_default().to_owned();
+    if let Ok(r) = app.run("file.package", params) {
+        report(app, &path, &r);
+    }
 }
 
 /// The status once packaged: the links that could not come in are said, each one in the log.
@@ -154,6 +167,32 @@ mod tests {
         assert_eq!(h.app.session.doc.design_notes.entries.len(), 1, "the open design keeps its own");
         asked.keep_history = false;
         assert!(params(&asked, "p.sc").get("design_notes").is_none(), "a package without history holds none anyway");
+    }
+
+    /// #33142: a note added after the window opened, as an Assistant's turn ending adds it, is asked
+    /// about before the package is written; the open design keeps it either way.
+    #[test]
+    fn a_note_added_while_the_package_window_is_open_is_asked_about() {
+        use crate::copy_notes::{Answer, answer};
+        for (given, kept) in [(Answer::Include, Some(1)), (Answer::LeaveOut, Some(0)), (Answer::Cancel, None)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            open(&mut h.app);
+            let Some(Kind::Package(form)) = h.app.dialog.take().map(|d| d.kind) else { panic!("no Package window") };
+            assert_eq!(form.notes, None);
+            let path = h.dir.join("sent.sc");
+            let chosen = path.to_string_lossy().into_owned();
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+            run(&mut h.app, &form).unwrap();
+            h.app.session.doc_mut().design_notes.push(Default::default());
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            assert!(h.app.copy_notes.is_some() && !path.exists(), "{given:?}: nothing goes along unasked");
+            h.frames(2);
+            answer(&mut h.app, given);
+            let sent = path.exists().then(|| solidcraft_engine::io::read_design(&std::fs::read(&path).unwrap()).unwrap().design_notes.entries.len());
+            assert_eq!(sent, kept, "{given:?}");
+            assert_eq!(h.app.session.doc.design_notes.entries.len(), 1, "{given:?}");
+        }
     }
 
     #[test]

@@ -75,6 +75,18 @@ impl PartialEq for GestureStart {
     }
 }
 
+/// Whether `now` is the design `then` after a save left its saved notes out (`file.save_as` with
+/// `design_notes: false`): that gives every step a new design, perhaps named after the file.
+fn left_notes_out(then: &Document, now: &Document) -> bool {
+    if then.design_notes.entries.is_empty() || !now.design_notes.entries.is_empty() || then.features.len() != now.features.len() {
+        return false;
+    }
+    let mut without = then.clone();
+    without.design_notes.clear();
+    without.name.clone_from(&now.name);
+    without == *now
+}
+
 /// Merge the undo steps made since `start_doc` (with the history at `start`) into one, labelled
 /// `label`; how many steps it took in (0: none were made, the history no longer reaches that far, or
 /// they changed several parts of the design, whose steps are each undone in their own part).
@@ -90,7 +102,8 @@ pub(crate) fn merge_undo(undo: &mut Vec<Snapshot>, start_doc: &Arc<Document>, st
         None => Some(0),
         Some(top) => undo.iter().rposition(|step| step.id == top).map(|at| at + 1),
     }
-    .or_else(|| below.rev().find(|&i| trimmed && undo.get(i).is_some_and(|s| Arc::ptr_eq(&s.doc, start_doc))));
+    .or_else(|| below.clone().rev().find(|&i| trimmed && undo.get(i).is_some_and(|s| Arc::ptr_eq(&s.doc, start_doc))))
+    .or_else(|| below.rev().find(|&i| trimmed && undo.get(i).is_some_and(|s| left_notes_out(start_doc, &s.doc))));
     let Some(first) = first.filter(|&f| f < undo.len()) else {
         return 0;
     };
@@ -135,6 +148,32 @@ mod tests {
         assert_eq!(ids(&undo), ids(&steps[2..3]), "joined to the step before it");
         start.fold(&mut undo);
         assert_eq!(ids(&undo), ids(&steps[2..3]), "a gesture that made no step folds nothing");
+    }
+
+    /// #33142: a turn whose start a full history dropped is still merged when a save during it took
+    /// the saved notes out of the steps, which gives each a new design.
+    #[test]
+    fn a_start_is_found_after_a_save_left_the_notes_out() {
+        let base = Document::new("Part");
+        let design = |edits: u64, notes: bool, name: &str| {
+            let mut doc = base.clone();
+            doc.name = name.into();
+            doc.next_id += edits;
+            if notes {
+                doc.design_notes.push(Default::default());
+            }
+            Arc::new(doc)
+        };
+        let start_doc = design(3, true, "Part");
+        // The step on top at the start is gone, as are the notes.
+        let start = UndoMark { depth: 3, top: Some(step().id) };
+        let mut undo: Vec<_> = (2..5).map(|n| Snapshot::with_doc(design(n, false, "Copy"))).collect();
+        let first = undo[1].id;
+        assert_eq!(merge_undo(&mut undo, &start_doc, &start, "Agent"), 2);
+        assert_eq!((undo.len(), undo[1].id, undo[1].label.as_str()), (2, first, "Agent"));
+        // No design of the history is the turn's start: nothing is merged.
+        let mut undo: Vec<_> = (5..8).map(|n| Snapshot::with_doc(design(n, false, "Copy"))).collect();
+        assert_eq!(merge_undo(&mut undo, &start_doc, &start, "Agent"), 0);
     }
 
     /// An open card whose starting step was undone folds the steps it makes after that.

@@ -608,11 +608,14 @@ load servers you configured for them:
   component saved to its own part file, and a package without history, take no notes along; a
   package with history takes the design's own, unless you untick **Include saved notes** in the
   Package window (`file.package` with `design_notes: false`). **Save As** and **Save a Copy** of a
-  saved design with notes ask first: **Include**, **Leave out** or **Cancel**. The copy becomes the
-  open design, so **Leave out** takes the notes out of it too, once the copy is written, and Undo
-  does not bring them back. The file you copied from keeps the notes saved in it; notes added since
-  its last save are then in neither file. A save that fails or is cancelled changes nothing. Save
-  notes stays on or off as it was. A script gives `file.save_as` `design_notes: false`.
+  saved design with notes, and the first save of a duplicate of one, ask first: **Include**,
+  **Leave out** or **Cancel**. The copy becomes the open design, so **Leave out** takes the notes
+  out of it too, once the copy is written, and Undo does not bring them back. The file you copied
+  from keeps the notes saved in it; notes added since its last save are then in neither file. If the
+  copy replaces a file that was there, that file stays beside it as `.bak`, with any notes it had. A
+  save that fails or is cancelled changes nothing. Save notes stays on or off as it was. **Download
+  design** in the browser asks too; there, as with a package, the open design keeps its notes. A
+  script gives `file.save_as` `design_notes: false`.
 
 ## Custom instructions
 

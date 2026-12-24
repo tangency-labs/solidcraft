@@ -217,7 +217,8 @@ pub(crate) fn split_all(app: &mut SolveApp) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        let _ = app.run("file.save_as", json!({"path": path}));
+        // As File › Save As: a design with saved notes asks whether they go along.
+        crate::copy_notes::save_as(app, json!({"path": path}));
     });
 }
 

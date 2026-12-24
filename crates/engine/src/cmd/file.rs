@@ -4974,6 +4974,16 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(also_export(s, &path, &also, saved))
 }
 
+/// Whether the file `cmd` writes keeps the design's saved notes (`design_notes`, on when left out).
+/// Anything but true or false is refused, never read as "keep them": the notes are private.
+fn keeps_notes(cmd: &str, p: &Value) -> Result<bool> {
+    match p.get("design_notes") {
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::Bool(keep)) => Ok(*keep),
+        Some(_) => Err(bad(cmd, "`design_notes` must be true or false")),
+    }
+}
+
 /// The reply of a save that wrote the design, with the files `also_export` asked for written
 /// beside it ([`super::also_export::export_beside`]). Called once the design file is written: an
 /// export that fails is listed with its error in `also_exported`, and the save still succeeded.
@@ -5010,12 +5020,7 @@ fn default_design_format(path: &str) -> &'static str {
 fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, "file.save_as")?.to_string();
     let also = super::also_export::formats("file.save_as", p, s)?;
-    // Anything but true or false is refused, never read as "keep them": the notes are private.
-    let design_notes = match p.get("design_notes") {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(keep)) => *keep,
-        Some(_) => return Err(bad("file.save_as", "`design_notes` must be true or false")),
-    };
+    let design_notes = keeps_notes("file.save_as", p)?;
     if !design_notes && s.path.as_deref().is_some_and(|own| solidcraft_io::vfs::same_file(own, &path)) {
         return Err(bad(
             "file.save_as",
@@ -5049,6 +5054,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     let format = str_(p, "format").unwrap_or(default_design_format(&path));
     let compression = str_(p, "compression").unwrap_or("compact");
     let keep_history = bool_(p, "keep_history").unwrap_or(true);
+    let design_notes = keeps_notes(cmd, p)?;
     let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect();
     if keep_history && !as_mesh.is_empty() {
         return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
@@ -5069,7 +5075,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     // Without history: the bodies only, each exact B-rep or a mesh (#23179).
     let (mut package, breps, meshes, left_out) = if keep_history {
         let (mut package, mut left_out) = (unlinked.session, Vec::new());
-        if !bool_(p, "design_notes").unwrap_or(true) {
+        if !design_notes {
             super::package_flatten::without_design_notes(package.doc_mut(), &mut left_out);
         }
         (package, Vec::new(), Vec::new(), left_out)

@@ -406,7 +406,10 @@ mod tests {
         s.param_check = crate::schema::ParamCheck::Strict;
         assert!(s.execute("file.save", &json!({"design_notes": false})).is_err(), "only file.save_as takes it");
         s.param_check = crate::schema::ParamCheck::default();
-        assert!(s.execute("file.save_as", &json!({"path": dir.join("x.sc"), "design_notes": "no"})).is_err());
+        for command in ["file.save_as", "file.package"] {
+            let e = s.execute(command, &json!({"path": dir.join("x.sc"), "design_notes": "no"})).unwrap_err().to_string();
+            assert!(e.contains("true or false") && !dir.join("x.sc").exists(), "{command}: {e}");
+        }
         let copy = dir.join("with.sc");
         s.execute("file.save_as", &json!({"path": copy})).unwrap();
         assert!(!parts_with_the_words(&copy).is_empty() && session_holds_the_words(&s), "kept unless told otherwise");

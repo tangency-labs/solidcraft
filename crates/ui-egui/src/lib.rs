@@ -1329,8 +1329,8 @@ pub struct SolveApp {
     pub lock_prompts: Vec<open_elsewhere::LockPrompt>,
     /// A Save waiting for "the file changed on disk" to be answered.
     pub disk_prompt: bool,
-    /// A Save As (its parameters) waiting for whether the design's saved notes go along.
-    pub(crate) copy_notes: Option<serde_json::Value>,
+    /// A Save As, Package or download waiting for whether the design's saved notes go along.
+    pub(crate) copy_notes: Option<copy_notes::Question>,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
     pub network_prompt: Option<network_prompt::NetworkPrompt>,
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
@@ -2516,7 +2516,12 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
-        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
+        if self.file_load_holds()
+            || self.file_picker.is_some()
+            || self.saving.is_some()
+            || self.copy_notes.is_some()
+            || edit_in_place::saving_finish_host(self)
+        {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
@@ -7242,7 +7247,8 @@ impl SolveApp {
     fn control_waits(&self) -> bool {
         // A file loading (also when the person can go on working: an agent's open and the edit
         // after it go in that order), a ready file result waiting to land on the active tab, a
-        // save being written, an agent's design change computing, or the agent cursor acting one
+        // save being written or waiting for whether the design's notes go along, an agent's design
+        // change computing, or the agent cursor acting one
         // out: commands that change the design wait their turn (the window, inspection and
         // screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
         // guard, so without the save here it changed the design the save was taken up for (#6003).
@@ -7250,6 +7256,7 @@ impl SolveApp {
             || self.file_picker.is_some()
             || self.insert_design_options.is_some()
             || self.saving.is_some()
+            || self.copy_notes.is_some()
             || self.control_job.is_some()
             || self.chat_jobs.job.is_some()
             || self.agent.busy()

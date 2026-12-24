@@ -1914,6 +1914,10 @@ pub struct Session {
     /// The save under way leaves the design's saved notes out of the file (`file.save_as` with
     /// `design_notes: false`); kept on a copy that saved so, for [`Session::adopt_save`] (#33142).
     pub(crate) leaves_out_notes: bool,
+    /// The design this one was duplicated from (Duplicate), by its file's name or its own: its first
+    /// save writes a second file with what that design holds, its saved notes too (#33142). The
+    /// window's to set and read; not saved.
+    pub duplicate_of: Option<String>,
     /// The provenance stamp a STEP export of this copy carries instead of its own: the design's,
     /// made before the copy was edited (#24613, a file with its threads modelled). `None`: the
     /// session's own stamp.
@@ -2921,6 +2925,7 @@ impl Session {
             stop: Default::default(),
             is_copy: false,
             leaves_out_notes: false,
+            duplicate_of: None,
             stamp_as: None,
             background_checks: false,
             answers_import_checks: true,
@@ -6976,6 +6981,7 @@ impl Session {
             stop: self.stop.clone(),
             is_copy: true,
             leaves_out_notes: false,
+            duplicate_of: None,
             stamp_as: None,
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
@@ -7267,6 +7273,7 @@ impl Session {
             weld_beads: Default::default(),
             is_copy: true,
             leaves_out_notes: false,
+            duplicate_of: None,
             stamp_as: None,
             forms_prototype: None,
             background_checks: false,

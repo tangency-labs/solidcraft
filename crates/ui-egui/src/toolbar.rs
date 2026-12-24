@@ -1244,8 +1244,9 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
     });
 }
 
-/// File > Download design (browser build): the open design as a `.sc` file download.
-pub(crate) fn download_design(app: &mut SolveApp) {
+/// File > Download design (browser build): the open design as a `.sc` file download. A design with
+/// saved notes asks first whether they go along.
+pub fn download_design(app: &mut SolveApp) {
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1254,9 +1255,26 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         app.tree.capture_prompt = Some(crate::browser::DOWNLOAD.into());
         return;
     }
-    let name = format!("{}.{}", app.session.doc.name, solidcraft_engine::io::DESIGN_EXT);
-    let result = app
-        .session
+    crate::copy_notes::download(app);
+}
+
+/// The file name [`download_design`] gives the design.
+pub(crate) fn download_name(app: &SolveApp) -> String {
+    format!("{}.{}", app.session.doc.name, solidcraft_engine::io::DESIGN_EXT)
+}
+
+/// Download the design, with its saved notes or without; the open design keeps them.
+pub(crate) fn send_download(app: &mut SolveApp, notes: bool) {
+    let name = download_name(app);
+    let without = (!notes).then(|| {
+        let mut copy = app.session.scratch();
+        copy.path.clone_from(&app.session.path);
+        copy.doc_mut().design_notes.clear();
+        copy
+    });
+    let result = without
+        .as_ref()
+        .unwrap_or(&app.session)
         .design_container(solidcraft_engine::io::DesignCompression::Fast, false, false)
         .map_err(|e| e.to_string())
         .and_then(|bytes| app.services.download_design.as_ref().map_or(Ok(()), |download| download(&name, &bytes)));
@@ -5506,6 +5524,34 @@ mod header_report_tests {
         assert_eq!(got[0].0, "Plate.sc");
         assert!(solidcraft_engine::io::is_design_container(&got[0].1));
         assert!(h.app.session.path.is_none(), "a download is no save: the design keeps no file");
+    }
+
+    /// #33142: Download design asks whether a design's saved notes go along, and the open design keeps
+    /// them whatever the answer; Cancel downloads nothing.
+    #[test]
+    fn a_download_asks_whether_the_saved_notes_go_along() {
+        use crate::copy_notes::{Answer, answer};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.session.doc_mut().design_notes.push(Default::default());
+        let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::<usize>::new()));
+        let sink = got.clone();
+        h.app.services.download_design = Some(Box::new(move |_, bytes| {
+            let doc = solidcraft_engine::io::read_design(bytes).unwrap();
+            assert_eq!(doc.features.len(), 1);
+            sink.borrow_mut().push(doc.design_notes.entries.len());
+            Ok(())
+        }));
+        for (given, sent) in [(Answer::Include, vec![1]), (Answer::LeaveOut, vec![1, 0]), (Answer::Cancel, vec![1, 0])] {
+            let before = got.borrow().len();
+            download_design(&mut h.app);
+            h.frames(2);
+            assert!(h.app.copy_notes.is_some() && got.borrow().len() == before, "{given:?}: asked first");
+            answer(&mut h.app, given);
+            assert_eq!(*got.borrow(), sent, "{given:?}");
+            assert_eq!(h.app.session.doc.design_notes.entries.len(), 1, "{given:?}");
+        }
     }
 
     /// Ctrl+Shift+S opens Save As in the design workspace (it never saves over the current file),

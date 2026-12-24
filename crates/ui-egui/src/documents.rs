@@ -5023,6 +5023,7 @@ pub fn duplicate(app: &mut SolveApp, i: usize) {
     doc.name = tr!("document.copy_name", name = &doc.name);
     let mut copy = Session::opened_validating(doc, saved.as_ref(), source.validation());
     copy.mark_unsaved();
+    copy.duplicate_of = Some(source.path.as_deref().map_or_else(|| source.doc.name.clone(), crate::open_elsewhere::file_name));
     let cam = app.cam;
     if let Err(e) = open_tab(app, copy) {
         app.set_status(e, true);
