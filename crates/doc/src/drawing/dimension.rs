@@ -93,7 +93,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
 use super::centre_mark::MarkCircle;
-use super::coverage::{edge_makers, face_maker};
+use super::coverage::{edge_makers, face_maker, measures_sketched};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
@@ -2550,7 +2550,8 @@ impl<'a> Lookup<'a> {
     /// now, and told beside the value as `d` reads it ([`DimensionTolerance::beside`]). A tolerance
     /// is only that dimension's, so it isn't shown, and why is said, when the sketch has lost the
     /// dimension or isn't in the model (suppressed), or `d`, reading `measured`, no longer reads its
-    /// value (its diameter shown where the sketch has a radius).
+    /// value (its diameter shown where the sketch has a radius) or measures what wasn't made from the
+    /// sketch ([`measures_sketched`]).
     fn followed(&self, d: &Dimension, measured: Option<Measured>) -> std::result::Result<Option<Annotated>, String> {
         let Some(from @ ModelDimension::Sketch { sketch, constraint }) = &d.tolerance_from else { return Ok(None) };
         let says =
@@ -2568,6 +2569,11 @@ impl<'a> Lookup<'a> {
         let expected = if d.kind.is_angle() { value.abs().rem_euclid(PI) } else { value.abs() };
         if measured.is_some_and(|m| (m.value - expected).abs() > FOLLOWS * expected.max(1.0)) {
             return Err(format!("it no longer reads the value of {}, so that one's tolerance or role isn't shown", from.in_words(self.doc)));
+        }
+        // Another feature's hole of the size, on the same axis, reads that value too.
+        if measured.is_some() && !measures_sketched(self.doc, &d.kind, *sketch, constraint) {
+            let from = from.in_words(self.doc);
+            return Err(format!("it doesn't measure what {from} defines, so that one's tolerance or role isn't shown"));
         }
         Ok(Some(Annotated { tolerance: says.tolerance.map(|t| t.beside(value, expected)), role: says.role }))
     }

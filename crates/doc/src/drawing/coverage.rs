@@ -16,11 +16,16 @@
 //! rolled back; covered when a dimension or note covers it; not covered when a view draws a face it
 //! made, named from exact history; unknown when the faces a view draws of it aren't; not applicable
 //! when only reference parts draw it, or no view draws a face it made.
+//!
+//! The same names say whether a reference was made from a sketch ([`made_from_sketch`]), and so
+//! whether a dimension measures what one of the sketch's defines ([`measures_sketched`], #39134).
 
 use std::collections::{HashMap, HashSet};
 
-use super::dimension::Reference;
-use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Role};
+use solidcraft_sketch::Curve;
+
+use super::dimension::{DimensionKind, Reference};
+use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Role, Rounds};
 use crate::{Document, ModelBody, naming};
 
 /// Where a feature stands with a drawing's dimensions and notes.
@@ -133,6 +138,56 @@ pub fn is_cap(name: &str, feature: u64) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether what `reference` names was made from sketch `sketch`: a feature built on the sketch swept a
+/// face it names from it, whatever later features did to that face. Its size and its place never tell:
+/// another feature's hole may have both.
+pub fn made_from_sketch(doc: &Document, reference: Reference, sketch: u64) -> bool {
+    let edge = |name: &str| EdgeName::parse(name).is_ok_and(|edge| edge.faces.iter().any(|face| swept_from(doc, face, sketch)));
+    match reference {
+        Reference::Edge(named) => edge(&named.name),
+        Reference::Point(point) => point.edges.iter().any(|name| edge(name)),
+        Reference::Face(named) => FaceName::parse(&named.name).is_ok_and(|face| swept_from(doc, &face, sketch)),
+    }
+}
+
+/// Whether `face` follows a curve of sketch `sketch`: a face a feature built on the sketch made, but
+/// not its caps, which lie across the sketch (a hole another feature drills through one has its rim
+/// there). A copy counts as the face it copies, a shell's inner wall as the one it follows, and a
+/// round or a chamfer when one side of the edge it takes does: between two such sides it rounds a
+/// corner of the profile, by a size of its own.
+fn swept_from(doc: &Document, face: &FaceName, sketch: u64) -> bool {
+    match &face.base {
+        Base::Made { role: Role::Start | Role::End | Role::Top | Role::Bottom, .. } => false,
+        Base::Made { feature, .. } => doc.feature(feature.0).is_some_and(|f| f.kind.input_sketches().contains(&sketch)),
+        Base::Blend { rounds: Rounds::Edge(edge), .. } => {
+            let sides = edge.faces.iter().filter(|side| swept_from(doc, side, sketch)).count();
+            sides > 0 && sides < edge.faces.len()
+        }
+        Base::Inner { offsets, .. } => swept_from(doc, offsets, sketch),
+        Base::Blend { rounds: Rounds::Index(_), .. } | Base::BodyFace { .. } | Base::Other(_) => false,
+    }
+}
+
+/// Whether a dimension of `kind` measures what dimension `constraint` of sketch `sketch` defines, by
+/// what its ends were made from ([`made_from_sketch`]), whatever it reads. An end may be of another
+/// feature only where the sketch dimensions from what it doesn't draw itself (its origin, a projected
+/// edge, a construction line), as a hole is placed from the edge of an older plate; one is the sketch's.
+pub fn measures_sketched(doc: &Document, kind: &DimensionKind, sketch: u64, constraint: &str) -> bool {
+    let Ok(profile) = doc.sketch(sketch) else { return false };
+    let Some(dimension) = profile.constraints.iter().find(|c| c.id == constraint) else { return false };
+    let draws = |curve: &Curve| !(curve.construction || curve.centerline || curve.infinite || curve.link.is_some());
+    // What the sketch dimension runs between, in the order of the drawing dimension's ends.
+    let (points, curves) = dimension.kind.indices();
+    let mut drawn: Vec<bool> = points.iter().map(|&p| profile.curves.iter().any(|curve| draws(curve) && curve.kind.uses(p))).collect();
+    drawn.extend(curves.iter().map(|&c| profile.curves.get(c).is_none_or(draws)));
+    let ends = match kind {
+        DimensionKind::Linear { a, b, .. } => vec![a.references(), b.references()],
+        _ => kind.references().into_iter().map(|reference| vec![reference]).collect(),
+    };
+    let made: Vec<bool> = ends.iter().map(|end| end.iter().all(|&reference| made_from_sketch(doc, reference, sketch))).collect();
+    made.contains(&true) && made.iter().enumerate().all(|(at, &made)| made || drawn.get(at) == Some(&false))
 }
 
 /// The design's timeline order, read once for a request: each feature id by its place.
