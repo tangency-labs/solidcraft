@@ -449,6 +449,19 @@ entries in a recovery folder, and the next launch offers to recover each design.
 closing one tab removes only its recovery entry. Older design files are upgraded on open, and files
 from a newer version open with a warning.
 
+On desktop, turn on **Keep previous versions** beside **Autosave every** to keep local
+copies of designs you have saved to disk. A changed design gets a copy at the autosave
+interval. You can also keep the state just before the Assistant's first edit to each
+design in a conversation turn. Read-only questions use no space in the history.
+
+Both kinds share one limit per file path, initially eight copies. Each copy takes the
+space of a full design. The oldest copies expire after a new copy succeeds. Turning
+the feature off leaves existing copies on disk. With the original design active,
+choose **Show previous versions**, open a dated copy, then use **Save As** to keep
+it outside the history folder. Check any relative links after moving a copy.
+Checkpoints are written in the background and can be missed if the app exits during
+an edit or the writer is busy.
+
 **Save** writes a container by default; files named `.json` keep JSON on subsequent saves.
 **Save As** offers a container or plain JSON on
 desktop; **Save As JSON** is also available in the File menu on desktop and web. Both start

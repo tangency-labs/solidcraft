@@ -9,6 +9,55 @@ use std::time::{Duration, Instant};
 use crate::SolveApp;
 use crate::ui_kit;
 
+use recovery::versions::BeforeEdit;
+
+/// One lazy Assistant writer across all tabs. Only one version can wait
+/// behind the active encode. Never block the window on a full queue.
+pub(crate) struct VersionWriter {
+    dir: PathBuf,
+    worker: std::sync::OnceLock<VersionWorker>,
+}
+
+struct VersionWorker {
+    sender: Option<std::sync::mpsc::SyncSender<(BeforeEdit, u32)>>,
+    done: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Drop for VersionWorker {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Ok(done) = self.done.get_mut() {
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+impl VersionWriter {
+    fn new(dir: &Path) -> Self {
+        Self { dir: dir.to_owned(), worker: Default::default() }
+    }
+
+    pub(crate) fn enqueue(&self, before: BeforeEdit, count: u32) {
+        let worker = self.worker.get_or_init(|| {
+            let (send, receive) = std::sync::mpsc::sync_channel::<(BeforeEdit, u32)>(1);
+            let (finish, done) = std::sync::mpsc::channel();
+            let dir = self.dir.clone();
+            let started = crate::worker::spawn("previous versions", move || {
+                for (before, limit) in receive {
+                    if let Err(e) = before.store(&dir, limit) {
+                        log::warn!("previous versions: {e}");
+                    }
+                }
+                let _ = finish.send(());
+            });
+            VersionWorker { sender: started.ok().map(|_| send), done: std::sync::Mutex::new(done) }
+        });
+        if worker.sender.as_ref().is_none_or(|tx| tx.try_send((before, count)).is_err()) {
+            log::warn!("previous versions: Assistant checkpoint skipped, writer busy or unavailable");
+        }
+    }
+}
+
 /// A command that ran at least this long counts as a big operation: autosave right after it.
 pub const BIG_OPERATION_MS: f64 = 1500.0;
 
@@ -18,6 +67,7 @@ const MIN_CADENCE_DELAY: Duration = Duration::from_millis(100);
 
 /// Shared settings and cadence; each tab owns its own entry and change tracking.
 pub struct Autosaves {
+    pub(crate) versions: std::sync::Arc<VersionWriter>,
     pub dir: PathBuf,
     pub interval: Duration,
     pub(crate) active: Option<Autosaver>,
@@ -152,20 +202,20 @@ impl Autosaves {
 impl Autosaves {
     /// Save the active design immediately, including when taking over a recovered entry.
     pub fn save(&mut self, session: &Session) -> EngineResult<bool> {
-        save_slot(&self.dir, &mut self.active, session, true, None)
+        save_slot(&self.dir, &mut self.active, session, true, 0, None)
     }
 
     /// Save a background tab's design now, under that tab's own autosaver. A recovered design
     /// that lands behind keeps an entry of its own before the recovery entry it came from goes.
     pub(crate) fn save_background(&mut self, slot: &mut crate::documents::DocSlot) -> EngineResult<bool> {
-        save_slot(&self.dir, &mut slot.autosave, &slot.session, true, None)
+        save_slot(&self.dir, &mut slot.autosave, &slot.session, true, 0, None)
     }
 }
 
 /// Bring one tab's autosave up to date. `due`: its turn has come. With a UI context, a
 /// worker writes the design and wakes the window when done. Save, close and shutdown
 /// pass no context and wait for the write.
-fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: bool, ctx: Option<&egui::Context>) -> EngineResult<bool> {
+fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: bool, count: u32, ctx: Option<&egui::Context>) -> EngineResult<bool> {
     // Clean tabs need no serialization or entry, even between scheduled saves.
     if !session.is_dirty() {
         if let Some(mut a) = slot.take() {
@@ -182,6 +232,9 @@ fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: b
         *slot = Some(Autosaver::new(dir, SHARED_CADENCE)?);
     }
     let Some(a) = slot.as_mut() else { return Ok(false) };
+    if count > 0 && session.path.is_some() {
+        a.request_version(count);
+    }
     if let Some(ctx) = ctx {
         let ctx = ctx.clone();
         a.tick_with_wake(session, due, move || ctx.request_repaint_of(egui::ViewportId::ROOT))
@@ -193,6 +246,7 @@ fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: b
 /// Autosave every open design on the shared cadence, or a tab after its big operation.
 /// Returns the next cadence delay. In-flight writes wake the window when they finish.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
+    let (keep, _) = crate::prefs::version_limits(app);
     let big = std::mem::take(&mut app.big_operation);
     let a = app.autosave.as_mut()?;
     let now = Instant::now();
@@ -223,7 +277,14 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
         }
         let copy_now = behind && gap_left.is_zero();
         started_copy |= copy_now;
-        let result = save_slot(&a.dir, saver, session, due || big || copy_now, Some(ctx));
+        let result = save_slot(&a.dir, saver, session, due || big || copy_now, if due { keep } else { 0 }, Some(ctx));
+        if keep > 0
+            && session.is_dirty()
+            && session.path.is_some()
+            && let Some(delay) = cadence_delay
+        {
+            repaint = Some(repaint.map_or(delay, |r: Duration| r.min(delay)));
+        }
         let pending = saver.as_ref().is_some_and(Autosaver::has_pending_write);
         if session.is_dirty() && saver.as_ref().is_none_or(|s| !s.caught_up(session)) {
             behind_count += 1;
@@ -275,6 +336,7 @@ pub fn start(app: &mut SolveApp, dir: &std::path::Path, interval: std::time::Dur
         Ok(a) => {
             app.recoverable = recovery::orphans(dir);
             app.autosave = Some(Autosaves {
+                versions: std::sync::Arc::new(VersionWriter::new(dir)),
                 dir: dir.to_path_buf(),
                 interval,
                 active: Some(a),
@@ -321,7 +383,7 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
             }
             continue;
         }
-        if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, None) {
+        if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, 0, None) {
             lost(&slot.session, e.to_string());
         }
         if let Some(saver) = slot.autosave.take() {
@@ -627,6 +689,25 @@ mod tests {
         app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         // Tests control the cadence without relying on how long the command took.
         app.big_operation = false;
+    }
+
+    #[test]
+    fn previous_versions_ignore_early_copies_and_skip_unchanged_ticks() {
+        let (mut app, dir) = app("versions", Duration::MAX);
+        let path = "project/part.sc";
+        app.session.path = Some(path.into());
+        let folder = recovery::versions::folder(&dir, path);
+        app.preferences.previous_versions = true;
+        app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+        app.big_operation = true;
+        tick_and_wait(&mut app);
+        assert!(!folder.exists());
+        app.autosave.as_mut().unwrap().interval = Duration::ZERO;
+        tick_and_wait(&mut app);
+        tick_and_wait(&mut app);
+        assert_eq!(fs::read_dir(folder).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|e| e == "sc")).count(), 1);
+        drop(app);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn entries(dir: &Path) -> Vec<Entry> {

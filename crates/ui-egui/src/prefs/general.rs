@@ -119,6 +119,29 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 }
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.services.browser_files.is_none() {
+                setting::previous_versions(app, ui);
+                if app.preferences.previous_versions {
+                    ui_kit::settings_form(ui, labels, |ui| {
+                        ui_kit::row(ui, tr!(app, "prefs.versions_count"), |ui| {
+                            ui_kit::settings_number(ui, &mut app.preferences.previous_versions_count, 1..=32, 1.0);
+                        });
+                    });
+                    setting::previous_versions_ai(app, ui);
+                    ui_kit::text(ui, tr!(app, "prefs.versions_help"), ui_kit::Text::Note("previous_versions"));
+                }
+                if let (Some(show), Some(saves), Some(path)) = (&app.services.show_in_folder, &app.autosave, &app.session.path)
+                    && ui_kit::button(ui, tr!(app, "prefs.versions_show"), ui_kit::Button::Normal).clicked()
+                {
+                    let folder = solidcraft_engine::recovery::versions::folder(&saves.dir, path);
+                    if folder.is_dir() {
+                        show(&folder.join(".writer").to_string_lossy());
+                    } else {
+                        app.set_status(tr!(app, "prefs.versions_empty").to_string(), false);
+                    }
+                }
+            }
         });
         ui_kit::settings_section(ui, "files", tr!(app, "FILES"), |ui| {
             file_size_rows(app, ui, labels);

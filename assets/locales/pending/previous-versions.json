@@ -1,0 +1,10 @@
+{
+  "en": {
+    "prefs.versions": "Keep previous versions",
+    "prefs.versions_ai": "Before the Assistant edits a design",
+    "prefs.versions_count": "Versions to keep",
+    "prefs.versions_empty": "No previous versions for this design yet.",
+    "prefs.versions_help": "Save copies of named designs on this computer at the autosave interval. Both kinds of copies share the limit. To restore a copy, open it and use Save As.",
+    "prefs.versions_show": "Show previous versions"
+  }
+}

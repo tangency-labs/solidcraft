@@ -2122,6 +2122,16 @@ pub(crate) fn committed_agent_instructions(app: &SolveApp) -> Option<&str> {
     Some(app.preferences.agent_instructions.as_str())
 }
 
+/// A preview in Preferences must never write or prune files before Apply.
+pub(crate) fn version_limits(app: &SolveApp) -> (u32, u32) {
+    let p = app.prefs_window.shell.snapshot().map_or(&app.preferences, |s| &s.prefs);
+    if !p.previous_versions || cfg!(target_arch = "wasm32") {
+        return (0, 0);
+    }
+    let count = p.previous_versions_count.clamp(1, 32);
+    (count, if p.previous_versions_ai { count } else { 0 })
+}
+
 /// Every setting the dialog changes, for Cancel and Restore Defaults.
 #[derive(Clone)]
 pub struct Snapshot {
@@ -9382,6 +9392,28 @@ mod tests {
         for ((label, page), actual) in cases.iter().zip(found) {
             assert_eq!(actual, [*page], "{label} must have exactly one Preferences home");
         }
+    }
+
+    #[test]
+    fn previous_versions_require_apply_and_reset_on_general() {
+        let mut a = SolveApp::new(Default::default(), Default::default());
+        assert_eq!(version_limits(&a), (0, 0));
+        assert_eq!(a.preferences.previous_versions_count, 8);
+        control(&mut a, &serde_json::json!({"open":"General"})).unwrap();
+        a.preferences.previous_versions = true;
+        assert_eq!(version_limits(&a), (0, 0));
+        control(&mut a, &serde_json::json!({"button":"apply"})).unwrap();
+        assert_eq!(version_limits(&a), (8, 8));
+        a.preferences.previous_versions_count = 1;
+        assert_eq!(version_limits(&a), (8, 8));
+        control(&mut a, &serde_json::json!({"button":"cancel"})).unwrap();
+        assert_eq!(version_limits(&a), (8, 8));
+        control(&mut a, &serde_json::json!({"previous_versions_count":4,"previous_versions_ai":false})).unwrap();
+        let mut b = SolveApp::new(Default::default(), Default::default());
+        b.load_prefs(&a.prefs());
+        assert_eq!(version_limits(&b), (4, 0));
+        defaults(&mut b, PAGE_GENERAL);
+        assert_eq!(version_limits(&b), (0, 0));
     }
 
     #[test]

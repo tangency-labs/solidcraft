@@ -20,6 +20,8 @@ use solidcraft_io::design_lock::FileStamp;
 use crate::forms_prototype::draft::{self, Draft};
 use crate::{EngineError, Result, Session};
 
+pub mod versions;
+
 /// The recovery folder: `SOLIDCRAFT_RECOVERY_DIR`, else the platform's per-user data folder.
 /// Spelled with long names (`vfs::long_names`): an agent's commands reach it by this path, and
 /// short (8.3) names are refused there.
@@ -563,6 +565,9 @@ pub struct Autosaver {
     writing: Option<Writing>,
     /// A forced turn that still needs to see the latest design after the current write.
     requested: bool,
+    /// Only a scheduled tick asks to retain a version. Crash copies run more often.
+    version_count: u32,
+    archived: bool,
 }
 
 /// An autosaver going away with a write still running (the app quit without closing it) lets the
@@ -579,7 +584,7 @@ impl Drop for Autosaver {
 /// An autosave a worker thread is writing.
 struct Writing {
     source: SavedSource,
-    done: std::sync::mpsc::Receiver<Result<Vec<String>>>,
+    done: std::sync::mpsc::Receiver<Result<WriteOutcome>>,
 }
 
 #[derive(Clone)]
@@ -650,24 +655,43 @@ fn matches_session(s: &Session, doc: &Arc<Document>, visibility: &crate::Visibil
 
 /// What one autosave writes, taken from the session in an instant.
 struct Snapshot {
+    version_count: u32,
+    reuse: bool,
     dir: PathBuf,
     id: String,
     source: SavedSource,
     draft: Option<Draft>,
 }
 
+struct WriteOutcome {
+    left_out: Vec<String>,
+    archived: bool,
+    reused: bool,
+}
+
 impl Snapshot {
     /// Write the design and its entry (the slow part: serialising and compressing the design).
     /// Returns a line for each drawing left out, as one breaking a rule would keep the copy from
     /// opening ([`drawing::openable`]).
-    fn write(self) -> Result<Vec<String>> {
+    fn write(self) -> Result<WriteOutcome> {
+        let path = file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT);
+        let archive = |name: Option<&str>, bytes: Option<&[u8]>| {
+            let Some(name) = name.filter(|_| self.version_count > 0) else { return false };
+            if let Err(e) = versions::timed(&self.dir, name, self.version_count, &path, bytes) {
+                log::warn!("previous versions: {e}");
+                return false;
+            }
+            true
+        };
+        if self.reuse {
+            return Ok(WriteOutcome { left_out: Vec::new(), archived: archive(self.source.path.as_deref(), None), reused: true });
+        }
         let io = |e: std::io::Error| EngineError::Other(format!("autosave: {e}"));
         let (doc, left_out) = drawing::openable(&self.source.doc);
         let mut design = crate::as_saved(&doc, &self.source.visibility, &self.source.dimension_values);
         if !self.source.linked_bodies {
             design.to_mut().linked_bodies_left_out = true;
         }
-        let path = file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT);
         // An import's STEP is the slowest part to deflate and rarely changes: the copy this one
         // replaces holds it as this writer stores it, so it is read here (on the writer's thread)
         // and its part copied. The first copy has none to read.
@@ -693,7 +717,8 @@ impl Snapshot {
         let meta =
             serde_json::to_vec_pretty(&Written { entry: &entry, saving: self.source.saving }).map_err(|e| EngineError::Other(e.to_string()))?;
         solidcraft_io::write_atomic(&file(&self.dir, &self.id, "json"), &meta, false).map_err(io)?;
-        Ok(left_out)
+        let archived = left_out.is_empty() && archive(entry.path.as_deref(), Some(&bytes));
+        Ok(WriteOutcome { left_out, archived, reused: false })
     }
 }
 
@@ -735,6 +760,8 @@ impl Autosaver {
             has_entry: false,
             writing: None,
             requested: false,
+            version_count: 0,
+            archived: false,
         })
     }
 
@@ -755,8 +782,16 @@ impl Autosaver {
         self.writing.is_none() && self.last_matches(s)
     }
 
+    /// Retain the next tick's result even when a faster recovery write has caught up.
+    pub fn request_version(&mut self, count: u32) {
+        self.version_count = count;
+        self.requested = true;
+    }
+
     fn snapshot(&self, s: &Session) -> Snapshot {
         Snapshot {
+            version_count: 0,
+            reuse: false,
             dir: self.dir.clone(),
             id: self.id.clone(),
             source: SavedSource {
@@ -864,6 +899,7 @@ impl Autosaver {
     /// unsaved, the entry has been dropped).
     fn begin(&mut self, s: &Session) -> Option<Snapshot> {
         self.last_at = Instant::now();
+        let count = std::mem::take(&mut self.version_count);
         if !s.is_dirty() {
             if self.has_entry {
                 for ext in ["json", DRAWINGS_EXT].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
@@ -877,10 +913,17 @@ impl Autosaver {
             crate::crash::rebased(s, s.path.as_deref().map(Path::new), false);
             return None;
         }
-        if self.last_matches(s) {
+        let reuse = self.last_matches(s);
+        if reuse && (count == 0 || self.archived) {
             return None;
         }
-        Some(self.snapshot(s))
+        // A copy already on disk needs no Form capture or second compression.
+        if reuse && let Some(source) = self.last.as_ref() {
+            return Some(Snapshot { dir: self.dir.clone(), id: self.id.clone(), source: source.clone(), draft: None, version_count: count, reuse });
+        }
+        let mut snapshot = self.snapshot(s);
+        snapshot.version_count = count;
+        Some(snapshot)
     }
 
     /// The running write's outcome, once it has one (`wait`: wait for it). True when no write
@@ -905,8 +948,13 @@ impl Autosaver {
 
     /// A write of this source ended with `outcome`: written, an error still names each drawing
     /// it left out.
-    fn written(&mut self, s: &Session, source: SavedSource, outcome: Result<Vec<String>>) -> Result<()> {
-        let left_out = outcome?;
+    fn written(&mut self, s: &Session, source: SavedSource, outcome: Result<WriteOutcome>) -> Result<()> {
+        let WriteOutcome { left_out, archived, reused } = outcome?;
+        self.archived = archived;
+        if reused {
+            // Copying a file changes neither the recovery entry nor the replay journal.
+            return Ok(());
+        }
         self.has_entry = true;
         // Crash replays start from this autosave from here, unless the design changed while it
         // was written: the journal then keeps the commands since its older start.
@@ -1048,6 +1096,79 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    fn versions_at(root: &Path, path: &str) -> Vec<PathBuf> {
+        let mut files: Vec<_> = fs::read_dir(versions::folder(root, path))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "sc"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn previous_versions_rotate_after_success_and_survive_discard() {
+        let root = tempfile::tempdir().unwrap();
+        let path = "one/part.sc";
+        let mut s = Session::default();
+        s.path = Some(path.into());
+        let mut saver = Autosaver::new(root.path(), Duration::MAX).unwrap();
+        let folder = versions::folder(root.path(), path);
+        assert_ne!(folder, versions::folder(root.path(), "two/part.sc"));
+        for n in 1..=10 {
+            Arc::make_mut(&mut s.doc).name = format!("version {n}");
+            saver.request_version(8);
+            assert!(saver.save(&s).unwrap());
+            saver.request_version(8);
+            assert!(!saver.save(&s).unwrap(), "unchanged");
+        }
+        let files = versions_at(root.path(), path);
+        assert_eq!(files.len(), 8);
+        assert!(versions::timed(root.path(), path, 1, &folder.join("missing"), None).is_err());
+        assert_eq!(versions_at(root.path(), path), files, "failed writes must not prune");
+        saver.discard();
+        assert!(orphans(root.path()).is_empty());
+        for (n, file) in files.iter().enumerate() {
+            let doc = solidcraft_io::read_design(&fs::read(file).unwrap()).unwrap();
+            assert_eq!(doc.name, format!("version {}", n + 3));
+        }
+    }
+
+    #[test]
+    fn previous_versions_reuse_crash_copy_and_keep_pre_edit_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        let path = "two/part.sc";
+        let mut a = Autosaver::new(root.path(), Duration::MAX).unwrap();
+        assert!(versions::BeforeEdit::capture(&s).is_none());
+        s.path = Some(path.into());
+        s.execute("parameters.add", &json!({"name":"width","expression":"10 mm"})).unwrap();
+        let folder = versions::folder(root.path(), path);
+        assert!(a.save(&s).unwrap());
+        assert!(!folder.exists(), "an early recovery write is not a version");
+        a.request_version(2);
+        assert!(a.tick(&s, true).unwrap());
+        tick_until_caught_up(&mut a, &s);
+        let file = versions_at(root.path(), path).pop().unwrap();
+        let original = fs::read(design_file(root.path(), &a.id)).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
+        let before = versions::BeforeEdit::capture(&s).unwrap();
+        Arc::make_mut(&mut s.doc).name = "later".into();
+        before.store(root.path(), 2).unwrap();
+        let files = versions_at(root.path(), path);
+        assert_eq!(files.len(), 2);
+        assert!(files[1].to_string_lossy().ends_with("Before-AI.sc"));
+        let doc = solidcraft_io::read_design(&fs::read(&files[1]).unwrap()).unwrap();
+        assert_ne!(doc.name, "later");
+        assert_eq!(doc.params[0].name, "width");
+        fs::write(folder.join("user.sc"), b"mine").unwrap();
+        a.request_version(1);
+        a.save(&s).unwrap();
+        assert_eq!(fs::read(folder.join("user.sc")).unwrap(), b"mine");
+        assert_eq!(versions_at(root.path(), path).len(), 2);
+        assert!(!file.exists());
+    }
 
     fn dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("solidcraft-recovery-{tag}-{}", std::process::id()));

@@ -69,6 +69,10 @@ macro_rules! general_preferences {
             network_locations: bool = false, PAGE_GENERAL => check_id_help("prefs.network_locations", "prefs.network_locations_note");
             /// Those designs' files, in tab order, as the last quit left them.
             open_designs: Vec<String> = Vec::new(), PAGE_GENERAL;
+            /// Retain versions separately from crash recovery for designs saved to disk.
+            previous_versions: bool = false, PAGE_GENERAL => check_id_help("prefs.versions", "prefs.versions_help");
+            previous_versions_ai: bool = true, PAGE_GENERAL => check_id("prefs.versions_ai");
+            previous_versions_count: u32 = 8, PAGE_GENERAL, accept(1..=32);
             /// How strongly a print face stands out in the viewport (#8429): the share of the section
             /// colour in its tint, 0 to 1; its outline follows. 0 draws no highlight.
             print_face_highlight: f32 = 0.2, PAGE_GENERAL, accept(0.0..=1.0);
