@@ -996,3 +996,111 @@ fn a_look_is_lost_only_with_its_face() {
     assert_eq!(said(&boxed(0., 1)), None, "the same faces, found by their place");
     assert_eq!(said(&boxed(500., 1)).as_deref(), Some("the appearance of 2 faces could not be kept"));
 }
+
+/// A 10 x 20 x 30 Block a newer version made with a feature the version before can't read, opened
+/// there, worked on (`later`), saved, and brought back: the file, with that feature built again as
+/// a box `height` tall (#38762). The older version kept the body as `Block Saved Model`.
+fn saved_by_a_version_that_cant_read_it(dir: &std::path::Path, height: f64, later: impl Fn(&mut Session)) -> std::path::PathBuf {
+    use solidcraft_doc::{FeatureKind, newer_file::RawFeature};
+    let boxed = |height: f64| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": height})).unwrap();
+        s
+    };
+    let first = boxed(30.0);
+    let mut unread = (*first.doc).clone();
+    unread.features[0].kind = FeatureKind::NewerFileFeature { raw: RawFeature(Box::new(json!({"type": "gyroid_lattice"}))) };
+    let mut older = Session::opened(unread, None);
+    crate::cmd::open_saved_model::keep_saved_model(&mut older, &first.model.saved(&first.doc).unwrap());
+    let names: Vec<&str> = older.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Box1", "Block Saved Model"], "kept, with no rebuilt body to take away");
+    later(&mut older);
+    let saved = older.model.saved(&older.doc).unwrap();
+    let mut back = (*older.doc).clone();
+    back.features[0].kind = boxed(height).doc.features[0].kind.clone();
+    with_stale_model(dir, "back.sc", &back, &saved)
+}
+
+/// The design opened by a script, and by a window once its rebuild ended, with what each says.
+fn opened_both_ways(path: &std::path::Path) -> [(Session, String); 2] {
+    let mut script = Session::default();
+    let said = warnings(&script.execute("doc.open", &json!({"path": path})).unwrap());
+    let mut window = windowed();
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    let told = window.settle_recheck(true).join("\n");
+    [(script, said), (window, told)]
+}
+
+/// #38762: the body a newer feature makes is there once when the design comes back from a version
+/// that can't read that feature, and what that version put on its copy is on the body.
+#[test]
+fn a_body_an_older_version_kept_is_there_once_when_its_feature_builds_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+    });
+    let rounded = 6000.0 - (4.0 - std::f64::consts::PI) * 20.0;
+    for (mut s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && now[0].0 == "Block" && (now[0].1 - rounded).abs() < 1e-6, "{now:?}: {said}");
+        let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Box1", "Fillet1"], "{said}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!(said.contains("Box1 builds Block again") && said.contains("Block Saved Model, is left out"), "{said}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), 2, "one undo step gives both back");
+        assert!(s.undo.is_empty());
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// Where the feature now builds another shape, the body as it was saved stays, and hides it.
+#[test]
+fn a_body_an_older_version_kept_hides_one_that_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 40.0, |_| {});
+    for (mut s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && (now[0].1 - 6000.0).abs() < 1e-6, "{now:?}: {said}");
+        let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Box1", "Remove Block", "Block Saved Model"], "{said}");
+        assert!(said.contains("hides the rebuilt one") && said.contains("timeline.use_rebuilt"), "{said}");
+        s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+        assert!((volume(&s, "Block") - 8000.0).abs() < 1e-6 && volumes(&s).len() == 1);
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// Two bodies that were both there when the design was saved, the Remove feature deleted by hand,
+/// are both meant: nothing is left out and nothing is said.
+#[test]
+fn a_kept_body_and_its_rebuilt_one_both_shown_when_saved_stay_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+    let remove = s.kept_as_saved()[0].remove.unwrap();
+    s.execute("timeline.delete", &json!({"feature": remove})).unwrap();
+    let two = volumes(&s);
+    assert_eq!(two.len(), 3, "the two Blocks and Other: {two:?}");
+    let path = with_stale_model(dir.path(), "two.sc", &s.doc, &s.model.saved(&s.doc).unwrap());
+    for (s, said) in opened_both_ways(&path) {
+        assert_eq!(volumes(&s), two, "{said}");
+        assert!(!said.contains("again"), "{said}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// An edit made in the window before the rebuild ended leaves one body too.
+#[test]
+fn an_edit_before_the_rebuild_ended_leaves_one_body_of_the_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+    let mut s = windowed();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Other", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    let said = s.settle_recheck(true).join("\n");
+    let mut names: Vec<String> = volumes(&s).into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    assert_eq!(names, ["Block", "Other"], "{said}");
+    crate::wait_for_kept_designs();
+}

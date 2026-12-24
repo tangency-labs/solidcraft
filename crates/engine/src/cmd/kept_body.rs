@@ -229,6 +229,12 @@ impl Session {
                 built.push((k.base, k.rebuilt));
             }
         }
+        self.hide_rebuilt(built);
+    }
+
+    /// Give each saved body (its base feature, and the name of the rebuilt body in its place) a
+    /// Remove feature for the rebuilt one, as [`super::open_saved_model`] adds it.
+    fn hide_rebuilt(&mut self, built: Vec<(u64, String)>) {
         if built.is_empty() {
             return;
         }
@@ -333,6 +339,82 @@ impl Session {
         }
         changed
     }
+}
+
+/// The bodies `doc` keeps as they were saved because the version that saved it last (`saved`, its
+/// model) could not build them, and that `model` builds again: a newer version's feature an older
+/// one can't read (#38762). Both would stand in one place. Only a body whose own feature did not
+/// build there counts: with two bodies in the saved model, both are meant.
+pub(super) fn built_again(doc: &Document, model: &solidcraft_doc::Model, saved: &solidcraft_doc::SavedModel) -> Vec<KeptBody> {
+    let mut kept = kept_as_saved(doc);
+    kept.retain(|k| k.remove.is_none() && model.result(k.base).is_some_and(|r| !r.skipped && r.error.is_none()));
+    if kept.is_empty() {
+        return kept;
+    }
+    let built = saved.built_features();
+    kept.retain(|k| model.state_before(k.base).body(&k.rebuilt).is_some_and(|body| !built.contains(&body.feature)));
+    kept
+}
+
+/// Leave one body of each pair [`built_again`] finds in the design `s` just opened and rebuilt. A
+/// rebuilt body of the same shape as the saved one is used, and what was put on the saved one since
+/// moves to it. Where the shapes differ, or later work would fail on the rebuilt one, the saved body
+/// stays and hides it, as for any body that came out differently. Undo gives both back. Returns what
+/// to say.
+pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedModel) -> Vec<String> {
+    let again = built_again(&s.doc, &s.model, saved);
+    if again.is_empty() {
+        return Vec::new();
+    }
+    let clean = !s.document_differs();
+    let before = crate::Snapshot::of(s, "Leave Out Doubled Bodies");
+    // What each is called before the features that kept it go.
+    let named: Vec<(KeptBody, String, String)> = again
+        .into_iter()
+        .map(|k| {
+            let by = s.model.state_before(k.base).body(&k.rebuilt).map(|b| b.feature);
+            let name = |id: u64| s.doc.feature(id).map_or_else(|| format!("F{id}"), |f| f.name.clone());
+            let (by, base) = (by.map(name).unwrap_or_default(), name(k.base));
+            (k, by, base)
+        })
+        .collect();
+    s.hide_rebuilt(named.iter().map(|(k, _, _)| (k.base, k.rebuilt.clone())).collect());
+    let mut said = Vec::new();
+    for (k, by, base) in named {
+        let rebuilt = s.model.state_before(k.base);
+        let hidden = kept_as_saved(&s.doc).into_iter().find(|now| now.base == k.base);
+        let was = hidden.as_ref().and_then(|now| now.remove).map(|remove| s.model.state_before(remove)).unwrap_or(rebuilt);
+        let same = s
+            .model
+            .result(k.base)
+            .and_then(|r| r.state.body(&k.body))
+            .is_some_and(|body| was.body(&k.rebuilt).is_some() && difference(body, was.body(&k.rebuilt)).is_none());
+        if same {
+            let (doc, kept) = (s.doc.clone(), s.kept_as_saved());
+            let shown = shown_name(&kept, &k).to_string();
+            let used = use_rebuilt(s, &json!({ "bodies": [shown] }));
+            if used.is_ok_and(|reply| reply.get("failing").is_none_or(Value::is_null)) {
+                said.push(format!(
+                    "{by} builds {} again, which the version that saved this design last could not: the copy it kept, {base}, is left out",
+                    k.body
+                ));
+                continue;
+            }
+            s.set_doc((*doc).clone());
+            s.refresh();
+        }
+        said.push(format!(
+            "{by} builds {} again, which the version that saved this design last could not. The body as it was saved is kept, as the base feature {base}, and hides the rebuilt one; {CMD} shows the rebuilt one instead",
+            k.body
+        ));
+    }
+    if s.read_only && clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+    s.undo.push(before);
+    s.trim_undo_history();
+    said
 }
 
 /// Whether two bodies have as many faces and edges and the same volume, wherever they are.
