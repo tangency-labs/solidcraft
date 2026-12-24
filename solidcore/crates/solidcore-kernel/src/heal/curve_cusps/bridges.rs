@@ -31,8 +31,8 @@
 //! **What is held.** Nothing is taken on trust. Every bridged curve passes all tests of its kind
 //! and keeps its ends, and every trim's image is proved within the allowed gap of the edge's curve
 //! over the whole edge, which holds the edge's curve as near to each of its faces' surfaces. The
-//! gap allowed is the edge's own tolerance, or what the caller's [`Growth`] lets it grow to, which
-//! is no less than how far off its edge a trim lay before: a trim proved past the edge's tolerance raises it, and its two vertices', to the gap proved, once
+//! gap allowed is the edge's own tolerance, or what the caller's [`Growth`] lets it grow to: a
+//! trim proved past the edge's tolerance raises it, and its two vertices', to the gap proved, once
 //! the caller has answered that nothing else of the body lies within that. No edge or vertex is
 //! added.
 
@@ -73,10 +73,10 @@ const MOST_REACHES: usize = 64;
 /// How finely a bridge's gap is bounded, as a share of the edge's tolerance: the bound is what the
 /// tolerance is raised to.
 const GAP_FLOOR: f64 = 1e-3;
-/// How far off its edge a trim may lie before it is bridged and still stay about as far off, in the
-/// edge's tolerances ([`SharpEdge::trims_alone`]). Beyond it the trim is no fit of the edge any
-/// more. On the loft of #20595 with both ends open such trims lie 114 tolerances off.
-const MOST_OFF: f64 = 256.0;
+/// How many times its own tolerance an edge may take with the caller's leave, where that is more
+/// than [`Growth::most`]: an edge that came with a wider tolerance than the body's is given as many
+/// of its own as the shell gives an ordinary one of the body's.
+const MOST_GROWTH: f64 = 64.0;
 
 /// Bridges the sharp places of `e`'s trims, and of its curve where that is sharp too, within the
 /// edge's tolerance or what `growth` lets it grow to. The trims made anew; empty where no trim is
@@ -102,10 +102,10 @@ pub(super) fn bridge_sharp_places(
         return Ok(Vec::new());
     };
     let leave = growth.as_ref().map(|g| g.most);
+    let most = leave.map_or(0.0, |most| most.max(MOST_GROWTH * sharp.tolerance));
     let bridge = if sharp.places.is_empty() {
-        sharp.trims_alone(k, b, leave)?.map(|made| (None, made))
+        sharp.trims_alone(k, b, most)?.map(|made| (None, made))
     } else {
-        let most = leave.unwrap_or(0.0);
         let together = sharp.together(k, b, most)?;
         together.map(|(curve, made)| (Some(curve), made))
     };
@@ -234,18 +234,8 @@ impl SharpEdge {
     }
 
     /// The sharp trims, each bridged against the edge's curve as it is, by a gap of at most the
-    /// edge's tolerance or `leave`, the most the caller lets it grow to; `None` where one of them
-    /// cannot be. A trim that lay farther off already may stay as far off, but only with such a
-    /// leave: the edge then takes that gap as its tolerance, once the caller finds it clear.
-    ///
-    /// Pinned by `a_trim_already_off_its_edge_is_not_bridged_without_leave`; without the second
-    /// part, the loft of #20595 with both ends open is refused at 4.15 and 4.35 mm.
-    fn trims_alone(
-        &self,
-        k: &Kernel,
-        b: &mut Brep,
-        leave: Option<f64>,
-    ) -> Result<Option<Vec<Bridged>>> {
+    /// edge's tolerance, or `most` where that is more; `None` where one of them cannot be.
+    fn trims_alone(&self, k: &Kernel, b: &mut Brep, most: f64) -> Result<Option<Vec<Bridged>>> {
         let mut made = Vec::new();
         let sharp = self
             .trims
@@ -253,10 +243,6 @@ impl SharpEdge {
             .iter()
             .filter(|t| !t.places.is_empty());
         for t in sharp {
-            let most = match leave {
-                Some(most) => most.max(self.already_off(k, t)?),
-                None => 0.0,
-            };
             let bridge = self.over_stretches(k, t.places.clone(), |over| {
                 self.bridged_trim(k, b, t, over, &self.curve, most)
             })?;
@@ -266,24 +252,6 @@ impl SharpEdge {
             made.push(bridge);
         }
         Ok(Some(made))
-    }
-
-    /// How far off the edge's curve the trim `t` is proved to lie at most as it is, and the edge's
-    /// tolerance more, within which its bridge follows it; zero where the trim lies more than
-    /// [`MOST_OFF`] tolerances off.
-    fn already_off(&self, k: &Kernel, t: &Trim) -> Result<f64> {
-        let most = MOST_OFF * self.tolerance;
-        let gap = trim_same_parameter_gap_bound_within(
-            k,
-            &t.surface,
-            &self.curve,
-            &Curve::from(t.curve.clone()),
-            self.range,
-            GAP_FLOOR * self.tolerance,
-            [self.tolerance, most],
-            None,
-        )?;
-        Ok(gap.filter(|g| *g <= most).map_or(0.0, |g| g + self.tolerance))
     }
 
     /// The edge's curve and all its trims, bridged over the same stretches; `None` where they
@@ -1003,43 +971,49 @@ mod tests {
         assert_eq!(s.failed(), clean);
     }
 
-    /// (#34749 review) A trim that lies off its straight edge by five tolerances already, where it
-    /// steps, is not bridged without leave: the bridge would lie as far off, and the edge would take
-    /// that as its tolerance though the caller allowed no growth. With leave for less than those
-    /// five tolerances it is bridged, no farther off than it was, once the caller finds that clear.
+    /// (#34749 review) A trim that lies off its straight edge already, where it steps, is not
+    /// bridged without leave: the bridge would lie as far off, and the edge would take that as its
+    /// tolerance though the caller allowed no growth. With leave, an edge may take up to
+    /// [`MOST_GROWTH`] of its own tolerances, though the caller's most is less: a trim five off is
+    /// bridged once the caller finds that clear, and left where the caller does not. One 150 off
+    /// is left either way, and the caller is not asked.
     #[test]
     fn a_trim_already_off_its_edge_is_not_bridged_without_leave() {
-        let mut s = Stepped::cube();
-        let clean = s.failed();
-        let [t0, t1] = s.range();
-        let step = s.along(0) * (5.0 * s.tolerance());
-        s.step_trim(0, 0.5 * (t0 + t1), step);
-        assert!(s.failed().is_superset(&[13].into()));
+        for off in [5.0, 150.0] {
+            let mut s = Stepped::cube();
+            let clean = s.failed();
+            let [t0, t1] = s.range();
+            let step = s.along(0) * (off * s.tolerance());
+            s.step_trim(0, 0.5 * (t0 + t1), step);
+            assert!(s.failed().is_superset(&[13].into()));
 
-        let text = |s: &Stepped| {
-            let trim = eu1::uv_trim_curve(&s.b, s.trims[0].0).unwrap().0.cloned();
-            format!("{trim:?} {}", s.tolerance())
-        };
-        let before = text(&s);
-        let healed = heal(&mut s);
-        assert!(healed.is_empty(), "{healed:?}");
-        assert_eq!(text(&s), before);
+            let text = |s: &Stepped| {
+                let trim = eu1::uv_trim_curve(&s.b, s.trims[0].0).unwrap().0.cloned();
+                format!("{trim:?} {}", s.tolerance())
+            };
+            let before = text(&s);
+            let healed = heal(&mut s);
+            assert!(healed.is_empty(), "{healed:?}");
+            assert_eq!(text(&s), before);
 
-        let (was, most) = (5.0 * s.tolerance(), 2.0 * s.tolerance());
-        let (healed, refused) = heal_within(&mut s, most, false);
-        assert!(healed.is_empty(), "{healed:?}");
-        assert_eq!(refused.len(), 1, "asked for the gap the trim has");
-        assert_eq!(text(&s), before);
+            let (was, most) = (off * s.tolerance(), 2.0 * s.tolerance());
+            let within = off < MOST_GROWTH;
+            let (healed, refused) = heal_within(&mut s, most, false);
+            assert!(healed.is_empty(), "{healed:?}");
+            assert_eq!(refused.len(), usize::from(within), "{refused:?}");
+            assert_eq!(text(&s), before);
 
-        let (healed, asked) = heal_within(&mut s, most, true);
-        assert_eq!(healed.len(), 1);
-        assert_eq!(asked, refused);
-        let [proved] = asked[..] else {
-            panic!("{asked:?}")
-        };
-        assert!(most < proved && proved <= 1.01 * was, "{proved} {was}");
-        assert_eq!(s.tolerance(), proved);
-        assert_eq!(s.failed(), clean);
+            let (healed, asked) = heal_within(&mut s, most, true);
+            assert_eq!(healed.len(), usize::from(within));
+            assert_eq!(asked, refused);
+            let [proved] = asked[..] else {
+                assert_eq!(text(&s), before);
+                continue;
+            };
+            assert!(most < proved && proved <= 1.01 * was, "{proved} {was}");
+            assert_eq!(s.tolerance(), proved);
+            assert_eq!(s.failed(), clean);
+        }
     }
 
     /// (#34749 review) From an edge tolerance of zero or less, or one that is no number, there is no

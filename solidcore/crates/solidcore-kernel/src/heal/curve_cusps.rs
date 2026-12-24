@@ -181,7 +181,8 @@ pub fn heal_curve_cusps(
 
 /// How far [`heal_trim_cusps`] may raise the tolerance of an edge whose bridge does not lie within it.
 pub struct Growth<'a> {
-    /// The most it may grow to, or, where a trim lies farther off its edge already, to that.
+    /// The most it may grow to; an edge that came with a wider tolerance than the body's, to as
+    /// many of its own ([`bridges`]).
     pub most: f64,
     /// Whether the edge, on the curve given, and the vertices at its ends may take a tolerance: it
     /// answers for what lies near them, which the bridge's own proof does not look at.
@@ -196,8 +197,8 @@ pub type MayGrow<'a> = dyn FnMut(&Kernel, &Brep, EdgeId, &Curve, f64) -> Result<
 /// over each such place ([`bridges`]): no edge is split and none added, so the body keeps every
 /// face, edge and vertex. An edge no bridge is proved for is left as it was. The trims made anew.
 ///
-/// A bridge lies within its edge's tolerance, or within what `growth` lets that tolerance grow to,
-/// or, with a `growth`, no farther off its edge than the trim lay before; with none, none grows.
+/// A bridge lies within its edge's tolerance, or within what `growth` lets that tolerance grow to;
+/// with none, none grows.
 ///
 /// # Errors
 /// Cancellation and arena/geometry evaluation failures.

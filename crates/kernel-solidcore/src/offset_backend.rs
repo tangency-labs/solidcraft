@@ -467,18 +467,15 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    // a stop or an internal failure of a thinner wall's try ends the search
-                    // there (taken as found) and is the answer (#34749 review)
-                    let found = FirstFound::default();
-                    let hint = thinner_shell_hint(thickness, &f, first, |t| match attempt(t) {
-                        Ok(_) => found.ends_at(t, None),
-                        Err(refusal) if ends_the_search(&refusal.0) => found.ends_at(t, Some(refusal.0)),
-                        Err(_) => false,
+                    // a stop or an internal failure of a thinner wall's try ends the search as a
+                    // wall that builds does, and is the answer (#34749 review)
+                    let found = crate::par::first_beside(&walls_to_try(thickness, &f), |&wall| match attempt(wall) {
+                        Ok(_) => Some(Ok(wall)),
+                        Err(refusal) if ends_the_search(&refusal.0) => Some(Err(refusal.0)),
+                        Err(_) => None,
                     });
-                    if let Some(end) = found.end() {
-                        return Err(end);
-                    }
-                    hint
+                    let builds = found.transpose()?;
+                    thinner_shell_hint(thickness, &f, first, |wall| builds == Some(wall))
                 }
                 _ => first,
             };
@@ -524,56 +521,26 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
     steps.iter().map(|k| (base * k * 1e6).round() / 1e6).filter(|w| *w > 1e-6 && *w < thickness).collect()
 }
 
+/// The [`thinner_walls`] of a shell of `thickness` refused by `failure`, which may name the largest
+/// wall that does not fold.
+fn walls_to_try(thickness: f64, failure: &SmError) -> Vec<f64> {
+    let largest = match failure {
+        SmError::WallFolds { largest, .. } => *largest,
+        _ => None,
+    };
+    thinner_walls(thickness, largest)
+}
+
 /// Whether `e` is no refusal of the wall: the run was stopped, or failed inside. No other wall is
 /// tried after it, and it is the answer.
 fn ends_the_search(e: &KernelError) -> bool {
     matches!(e, KernelError::Stopped(_) | KernelError::Internal(_))
 }
 
-/// Which of the thinner walls ended the search ([`first_that_builds`]), and with what: `None` for
-/// a wall that builds. The walls are tried beside each other, the thickest first in turn, so the
-/// thickest that ended it is the one the search names. A thinner one that the search itself
-/// stopped answers for nothing.
-#[derive(Default)]
-struct FirstFound(std::sync::Mutex<Option<(f64, Option<KernelError>)>>);
-
-impl FirstFound {
-    /// The try of `wall` ended the search, with `end` where it did not build. Always `true`, the
-    /// search's "found".
-    fn ends_at(&self, wall: f64, end: Option<KernelError>) -> bool {
-        let mut found = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if found.as_ref().is_none_or(|(thickest, _)| wall > *thickest) {
-            *found = Some((wall, end));
-        }
-        true
-    }
-
-    /// The stop or internal failure that ended the search, if one did.
-    fn end(self) -> Option<KernelError> {
-        self.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).and_then(|(_, end)| end)
-    }
-}
-
-/// The first of `walls` that `builds`. Each is a whole shell, so they are built beside each other
-/// ([`crate::par::map_on_threads`]), and one that builds stops those after it: the answer is the
-/// one of trying them in turn. In turn where the kernel counts its work
-/// ([`solidcraft_smlib::stop::within_polls`]), so that the count stays the same.
+/// The first of `walls` that `builds`, each a whole shell, tried beside each other
+/// ([`crate::par::first_beside`]).
 pub(crate) fn first_that_builds(walls: &[f64], builds: impl Fn(f64) -> bool + Sync) -> Option<f64> {
-    use solidcraft_smlib::stop::{Stop, token};
-    if token().is_some_and(|t| t.counts_polls()) {
-        return walls.iter().copied().find(|w| builds(*w));
-    }
-    let tries: Vec<(f64, Stop)> = walls.iter().map(|w| (*w, Stop::new())).collect();
-    let places: Vec<usize> = (0..tries.len()).collect();
-    let built = crate::par::map_on_threads(&places, places.len(), |&i| {
-        let Some((wall, stop)) = tries.get(i) else { return false };
-        let built = !stop.is_stopped() && stop.within(|| builds(*wall));
-        if built {
-            tries.iter().skip(i + 1).for_each(|(_, later)| later.stop());
-        }
-        built
-    });
-    tries.iter().zip(built).find(|(_, built)| *built == Some(true)).map(|((wall, _), _)| *wall)
+    crate::par::first_beside(walls, |wall| builds(*wall).then_some(*wall))
 }
 
 /// The refusal of a shell of `thickness` with a hint that has been tried: the first of the
@@ -584,11 +551,7 @@ pub(crate) fn first_that_builds(walls: &[f64], builds: impl Fn(f64) -> bool + Sy
 /// plain words with what to do: a result that is not a solid at every wall is not a property
 /// of the wall or of how the faces curve, and saying it is would blame valid input.
 pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: KernelError, builds: impl Fn(f64) -> bool + Sync) -> KernelError {
-    let largest = match failure {
-        SmError::WallFolds { largest, .. } => *largest,
-        _ => None,
-    };
-    let walls = thinner_walls(thickness, largest);
+    let walls = walls_to_try(thickness, failure);
     let t = crate::blend::trimmed_mm(thickness);
     if let Some(w) = first_that_builds(&walls, builds) {
         let w = crate::blend::trimmed_mm(w);
