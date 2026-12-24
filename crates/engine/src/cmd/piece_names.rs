@@ -1,0 +1,253 @@
+//! The names of the pieces a join split a body into, in a design an older build saved (#37253).
+//!
+//! A join keeps pieces that touch only along a line or at a point apart as bodies of their own: one
+//! keeps the body's name, the others get `Wheel (1)` and so on. Older builds could give the name to
+//! another piece than this one does, and a later step on `Wheel` would then land on another piece.
+//! As such a design opens, its pieces are compared with the bodies saved after the same step. Where
+//! each saved body is one of the pieces, the join stores which piece keeps the name, as one made now
+//! does ([`solidcraft_doc::Feature::name_kept_by`]): it holds from then on, whatever is undone or
+//! edited. Where that cannot be told, the join stores the names as this build gives them, so no later
+//! edit moves them, and the later steps to check are named.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use solidcraft_doc::{Document, ModelState, SavedModel, SplitBody};
+
+use super::open_saved_model::difference;
+use crate::Session;
+
+/// Give the pieces the joins of `s`, just opened, split bodies into the names its saved model
+/// `saved` has them under, or say which later steps to check. Nothing for a design this build
+/// saved. The record is no unsaved change and no undo step.
+pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
+    if !s.doc.pieces_named_before {
+        return Vec::new();
+    }
+    let clean = !s.document_differs();
+    let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let splits = |s: &Session| ids.iter().any(|id| s.model.result(*id).is_some_and(|r| !r.state.split_off(*id).is_empty()));
+    let (mut unsure, mut sure): (Vec<(u64, SplitBody)>, Vec<(u64, SplitBody)>) = Default::default();
+    if splits(s) {
+        // Also of a model saved while its checks ran: a piece takes a name only where its shape is the
+        // saved one, which a check that ended later doesn't change.
+        let states = saved.and_then(|m| m.states_after().ok()).unwrap_or_default();
+        let mut fresh = false;
+        for (at, id) in ids.iter().enumerate() {
+            // One that has a record was made or settled by a build that stores it: what was done to its
+            // body before is as that build showed it.
+            let stored = s.doc.feature(*id).is_some_and(|f| f.name_kept_by.is_some());
+            if stored && unsure.is_empty() {
+                continue;
+            }
+            let Some(after) = state_after(s, *id).filter(|state| !state.split_off(*id).is_empty()) else { continue };
+            let mut bodies = after.bodies_split_by_join(*id);
+            if bodies.is_empty() && !fresh {
+                // Results taken from a saved model don't say what their faces came from.
+                fresh = true;
+                let mut model = solidcraft_doc::Model::new();
+                model.set_validation(s.validation());
+                model.evaluate_shared(&s.doc);
+                s.model = model;
+                s.refresh();
+                bodies = state_after(s, *id).map(|state| state.bodies_split_by_join(*id)).unwrap_or_default();
+            }
+            for split in bodies {
+                let body = whole(&split).to_string();
+                if !stored && !name_as_saved(s, *id, &split, states.get(at).and_then(Option::as_deref)) {
+                    unsure.push((*id, split));
+                } else {
+                    // Its pieces are as they were saved here, so what was done to it before is too.
+                    let (told, rest) = unsure.into_iter().partition(|(_, earlier)| whole(earlier) == body);
+                    unsure = rest;
+                    sure.extend(told);
+                }
+            }
+        }
+    }
+    // The pieces that cannot be told, or only by a later step, keep the names they are shown with, right
+    // or to be checked. With nothing stored, a change of a count alone could give the name to another piece.
+    for (id, split) in unsure.iter().chain(&sure) {
+        keep_as_named(s, *id, split);
+    }
+    s.doc_mut().pieces_named_before = false;
+    if clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+    // A design whose bodies are all as they were saved has every step where it was.
+    let shown = s.model.state();
+    let same = |m: &SavedModel| {
+        m.final_state()
+            .is_ok_and(|was| was.bodies.len() == shown.bodies.len() && was.bodies.iter().all(|b| difference(b, shown.body(&b.name)).is_none()))
+    };
+    if unsure.is_empty() {
+        return Vec::new();
+    }
+    if saved.is_some_and(same) {
+        // So the pieces have the names they were saved with too.
+        return Vec::new();
+    }
+    // One line for each body, however many steps split it.
+    let bodies: BTreeSet<&str> = unsure.iter().map(|(_, split)| whole(split)).collect();
+    bodies.iter().filter_map(|body| to_check(s, &unsure.iter().filter(|(_, split)| whole(split) == *body).collect::<Vec<_>>())).collect()
+}
+
+/// Whether an older build saved `doc` with a join that may split a body into pieces
+/// and stores no name for them, which [`settle`] has not looked at yet.
+pub(crate) fn unsettled(doc: &Document) -> bool {
+    let unnamed = |f: &solidcraft_doc::Feature| {
+        !f.suppressed && f.name_kept_by.is_none() && solidcraft_doc::records_kept_piece(f) && !solidcraft_doc::names_pieces_by_size(f)
+    };
+    doc.pieces_named_before && doc.features.iter().any(unnamed)
+}
+
+/// The name of the body that was split, which its first piece has.
+fn whole(split: &SplitBody) -> &str {
+    split.pieces.first().map_or("", |(name, _)| name)
+}
+
+/// The state just after feature `id`, where it ran.
+fn state_after(s: &Session, id: u64) -> Option<Arc<ModelState>> {
+    s.model.result(id).filter(|r| !r.skipped && r.error.is_none()).map(|r| r.state.clone())
+}
+
+/// Have the pieces of `split`, a body feature `id` split, named as `was`, the saved state after it,
+/// has them, storing the record that keeps the body's name on its piece. `false`, and nothing
+/// stored, where the saved bodies don't say it.
+fn name_as_saved(s: &mut Session, id: u64, split: &SplitBody, was: Option<&ModelState>) -> bool {
+    let (Some(was), Some(now)) = (was, state_after(s, id)) else { return false };
+    // For each name, the piece that has the shape saved under it: one, and another for each name.
+    let mut order: Vec<usize> = Vec::new();
+    for (at, (name, _)) in split.pieces.iter().enumerate() {
+        let Some(body) = was.body(name) else { return false };
+        let is = |k: &usize| split.pieces.get(*k).is_some_and(|(piece, _)| difference(body, now.body(piece)).is_none());
+        // Nearly always the piece that has the name.
+        let found = if is(&at) {
+            at
+        } else {
+            let mut others = (0..split.pieces.len()).filter(|k| *k != at).filter(is);
+            match (others.next(), others.next()) {
+                (Some(k), None) => k,
+                _ => return false,
+            }
+        };
+        if order.contains(&found) {
+            return false;
+        }
+        order.push(found);
+    }
+    // The record names the first piece alone. Where no name moved, storing it changes none now and
+    // keeps them so when a size or a count changes.
+    let as_named = order.iter().enumerate().all(|(at, k)| at == *k);
+    let Some(face) = order.first().and_then(|k| split.pieces.get(*k)).and_then(|(_, face)| face.clone()) else { return as_named };
+    let record = (split.source, face);
+    if as_named {
+        keep_as_named(s, id, split);
+        return true;
+    }
+    let before = (s.doc.clone(), s.model.clone());
+    let mut doc = (*s.doc).clone();
+    let Some(f) = doc.feature_mut(id) else { return false };
+    keep_record(f, record);
+    s.set_doc(doc);
+    s.refresh();
+    let named = state_after(s, id).is_some_and(|now| split.pieces.iter().all(|(name, _)| difference_free(was, &now, name)));
+    if !named {
+        (s.doc, s.model) = before;
+        s.refresh();
+    }
+    named
+}
+
+/// Store that the pieces of `split`, a body feature `id` split, keep the names they have now, where
+/// a face tells the first of them from the others. It changes no result.
+fn keep_as_named(s: &mut Session, id: u64, split: &SplitBody) {
+    let Some(face) = split.pieces.first().and_then(|(_, face)| face.clone()) else { return };
+    let keep = s.model.pinned_prefix(&s.doc, &[id]);
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        keep_record(f, (split.source, face));
+    }
+    s.model.refingerprint_shared(&s.doc, keep);
+}
+
+/// Store in `f` the piece that keeps the name of the body that feature `record.0` made.
+fn keep_record(f: &mut solidcraft_doc::Feature, record: (u64, String)) {
+    let kept = f.name_kept_by.get_or_insert_default();
+    kept.retain(|(source, _)| *source != record.0);
+    kept.push(record);
+}
+
+fn difference_free(was: &ModelState, now: &ModelState, name: &str) -> bool {
+    was.body(name).is_some_and(|body| difference(body, now.body(name)).is_none())
+}
+
+/// What to say of a body that the features of `splits` split into pieces the saved design may have
+/// named otherwise: the later steps made on one of them. `None` when there is none.
+fn to_check(s: &Session, splits: &[&(u64, SplitBody)]) -> Option<String> {
+    let (first, (_, split)) = (splits.first()?.0, splits.last()?);
+    let names: BTreeSet<&str> = splits.iter().flat_map(|(_, split)| &split.pieces).map(|(name, _)| name.as_str()).collect();
+    let later: Vec<String> = s
+        .doc
+        .features
+        .iter()
+        .skip_while(|f| f.id != first)
+        .filter(|f| !splits.iter().any(|(id, _)| *id == f.id) && on_a_piece(s, f, &names))
+        .map(|f| f.name.clone())
+        .collect();
+    if later.is_empty() {
+        return None;
+    }
+    let by: Vec<&str> = splits.iter().filter_map(|(id, _)| s.doc.feature(*id)).map(|f| f.name.as_str()).collect();
+    let pieces: Vec<&str> = split.pieces.iter().map(|(name, _)| name.as_str()).collect();
+    Some(format!(
+        "{} {} {} into {}. The version of SolidCraft that saved this design may have named these pieces otherwise or kept them as one body, so check that {}",
+        listed(&by),
+        if by.len() == 1 { "splits" } else { "split" },
+        whole(split),
+        listed(&pieces),
+        match later.as_slice() {
+            [one] => format!("{one}, made on one of them, is still on the piece you meant"),
+            several =>
+                format!("{}, made on them, are still on the pieces you meant", listed(&several.iter().map(String::as_str).collect::<Vec<_>>())),
+        },
+    ))
+}
+
+/// `a`, `a and b` or `a, b and c`.
+fn listed(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// Whether feature `f` names, changes or uses up a body called one of `names`.
+fn on_a_piece(s: &Session, f: &solidcraft_doc::Feature, names: &BTreeSet<&str>) -> bool {
+    if f.suppressed {
+        return false;
+    }
+    let other = names.iter().map(|n| (n.to_string(), format!("{n}\u{0}"))).collect();
+    let mut renamed = f.kind.clone();
+    renamed.remap_bodies(&other);
+    renamed != f.kind
+        || f.participants.iter().any(|p| names.contains(p.as_str()))
+        || state_after(s, f.id).is_some_and(|state| state.feature_body_names(f.id).iter().any(|n| names.contains(n)))
+}
+
+/// Take into `doc` the pieces' names stored in `from`, the same design as it was settled beside
+/// the window, for the joins that have none of their own.
+pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
+    let mut taken = false;
+    for f in &from.features {
+        if f.name_kept_by.is_some()
+            && !solidcraft_doc::names_pieces_by_size(f)
+            && let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.name_kept_by.is_none() && !solidcraft_doc::names_pieces_by_size(mine))
+        {
+            mine.name_kept_by.clone_from(&f.name_kept_by);
+            taken = true;
+        }
+    }
+    taken
+}
