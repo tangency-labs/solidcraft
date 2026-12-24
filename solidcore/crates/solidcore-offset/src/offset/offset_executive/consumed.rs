@@ -60,7 +60,7 @@ pub(in crate::offset) fn plane(b: &Brep, id: FaceId) -> Result<Option<Plane>> {
     }))
 }
 
-fn same_plane(a: Plane, b: Plane) -> bool {
+pub(super) fn same_plane(a: Plane, b: Plane) -> bool {
     let magnitude = a.normal.x.abs() * (a.origin.x.abs() + b.origin.x.abs())
         + a.normal.y.abs() * (a.origin.y.abs() + b.origin.y.abs())
         + a.normal.z.abs() * (a.origin.z.abs() + b.origin.z.abs());
@@ -805,7 +805,7 @@ fn cut_neck(
 }
 
 /// The area of the faces `faces` of `b` together.
-fn openings_area(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<f64> {
+pub(super) fn openings_area(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<f64> {
     let mut sum = 0.0;
     for &f in faces {
         sum += crate::mass::integrator::properties::face_area(k, b, f, 1e-10)?;
@@ -814,14 +814,14 @@ fn openings_area(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<f64> {
 }
 
 /// An area within `b`'s tolerance of nothing: the tolerance squared, at least.
-fn tolerance_area(b: &Brep) -> f64 {
+pub(super) fn tolerance_area(b: &Brep) -> f64 {
     let t = b.tolerance();
     t * t
 }
 
 /// The faces of `b` on each of `planes` (several where a cut split one), or `None` where a
 /// plane holds none.
-fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
+pub(super) fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
     let mut out = Vec::new();
     for &p in planes {
         let mut any = false;

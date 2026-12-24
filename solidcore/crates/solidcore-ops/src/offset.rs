@@ -388,6 +388,7 @@ fn offset_refused(
         OffsetFailure::ShellFeatureOverhangsRound { at } => {
             OffsetRefusal::FeatureOverhangsOpening { at }
         }
+        OffsetFailure::ShellWallThinner { wall, at } => OffsetRefusal::WallThinner { wall, at },
         OffsetFailure::ShellVoidsTouch { face, at } => OffsetRefusal::VoidsTouch {
             face: face_index(index(EntityRef::Face(face))),
             at,

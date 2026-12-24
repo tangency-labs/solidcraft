@@ -5669,6 +5669,12 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#38871) An inward shell of a body with a wall that closes up over a
+/// part of its length only (`part_wall`), refused or measured thinner than asked, is made again
+/// with its hollow from the body without the sliver beside that wall. That shell too is kept only
+/// where it lost no hollow and its wall is nowhere thinner than asked; without it, a shell that
+/// is thinner than asked is refused.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -5682,6 +5688,71 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.short_walls.cut_off(false);
+    let first = shell_minding_short_walls(kernel, original, options, faces);
+    if matches!(&first, Err(e) if e.is_cancelled()) || !options.offset.extend_convex_edges {
+        return first;
+    }
+    let wall = -options.offset.distance;
+    // (any failure here but a cancellation leaves the shell, or its refusal, as it is)
+    let given = |e: SolidError| if e.is_cancelled() { Err(e) } else { Ok(None) };
+    let parts = (|| {
+        let mut read = original.clone_standing_for_self_keeping_definitions()?;
+        super::part_wall::find(kernel, &mut read, faces, wall).map(Some)
+    })()
+    .or_else(given)?
+    .unwrap_or_default();
+    if parts.is_empty() {
+        return first;
+    }
+    let mut thin = |made: &Brep| {
+        super::part_wall::too_near(kernel, original, made, faces, wall, &parts).or_else(given)
+    };
+    let at = match &first {
+        Ok(made) => match thin(&made.shell)? {
+            None => return first,
+            at => at,
+        },
+        Err(_) => None,
+    };
+    kernel.short_walls.cut_off(true);
+    let again = shell_minding_short_walls(kernel, original, options, faces);
+    let cut = kernel.short_walls.cut_off(false);
+    let kept = again.and_then(|made| {
+        let shell = &made.shell;
+        let whole = cut
+            && !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+            && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+            && super::part_wall::too_near(kernel, original, shell, faces, wall, &parts)?.is_none();
+        Ok(whole.then_some(made))
+    });
+    match kept {
+        Ok(Some(made)) => return Ok(made),
+        Err(e) if e.is_cancelled() => return Err(e),
+        _ => {}
+    }
+    match at {
+        Some(at) => Err(failed(
+            OP_SHELL,
+            OffsetFailure::ShellWallThinner {
+                wall,
+                at: [at.x, at.y, at.z],
+            },
+        )),
+        None => first,
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the slivers beside walls short over a
+/// part of their length cut off or not, as the kernel says: with the short walls of its inset
+/// taken out, then without where that is refused.
+fn shell_minding_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     kernel.short_walls.leave_alone(false);
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);
@@ -6234,9 +6305,21 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
-        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
-        let was_clipped = clipped.is_some();
-        let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        // (not upstream, solidcraft#38871) the slivers beside walls short over a part of their
+        // length only: asked for by the retry of a shell that was refused or too thin there
+        let slivers = if kernel.short_walls.cuts_off() {
+            super::part_wall::without_slivers(kernel, &attributed, faces, t)?
+        } else {
+            None
+        };
+        let cut_off = slivers.is_some();
+        if cut_off {
+            kernel.short_walls.note_sliver();
+        }
+        let (attributed, faces) = slivers.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let clipped = super::consumed::regularize(kernel, &attributed, &faces, t)?;
+        let was_clipped = cut_off || clipped.is_some();
+        let (mut source, mut open) = clipped.unwrap_or((attributed, faces));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
         // its surface, at a split from the next open face on that surface
         let joined = splits == OpenSplits::Joined

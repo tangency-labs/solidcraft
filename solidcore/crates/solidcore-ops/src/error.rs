@@ -1053,6 +1053,7 @@ impl Error {
                 | OffsetRefusal::ReachUncertified
                 | OffsetRefusal::SideMissesFace { .. }
                 | OffsetRefusal::FeatureOverhangsOpening { .. }
+                | OffsetRefusal::WallThinner { .. }
                 | OffsetRefusal::SeamIncidence { .. }
                 | OffsetRefusal::SheetNonManifold { .. }
                 | OffsetRefusal::SheetClosedBesideOpen
@@ -1325,6 +1326,16 @@ pub enum OffsetRefusal {
     /// tangent face meet.
     FeatureOverhangsOpening {
         /// Where the feature's underside, the open face and the tangent face meet.
+        at: [f64; 3],
+    },
+    /// An inward shell came out with a wall thinner than `wall`, the one asked for, at `at`: a
+    /// wall of the body beside it is so short over a part of its length that its inset closes up
+    /// there (two slots that cross at different heights), and the hollow made without that part
+    /// came out no better (solidcraft#38871).
+    WallThinner {
+        /// The wall asked for.
+        wall: f64,
+        /// A point of the hollow nearer than that to the outside.
         at: [f64; 3],
     },
     /// A closed inset shell at a wall of exactly half a dome's radius (a sphere's cap standing
@@ -1623,6 +1634,18 @@ impl std::fmt::Display for OffsetRefusal {
                  {})): this shell takes the hollow up to the open face under the feature, so the \
                  feature would be held only along the curve where its underside meets the round, \
                  and that is not built",
+                down_to_4_places(*x),
+                down_to_4_places(*y),
+                down_to_4_places(*z)
+            ),
+            OffsetRefusal::WallThinner {
+                wall,
+                at: [x, y, z],
+            } => write!(
+                f,
+                "the wall would come out thinner than {} at ({}, {}, {}), beside a short wall two \
+                 cuts leave where they cross",
+                down_to_4_places(*wall),
                 down_to_4_places(*x),
                 down_to_4_places(*y),
                 down_to_4_places(*z)
@@ -4106,6 +4129,10 @@ mod remedy_tests {
             (offset(OffsetRefusal::TangentGapUncertified), UNSUPPORTED),
             (
                 offset(OffsetRefusal::FeatureOverhangsOpening { at: p }),
+                UNSUPPORTED,
+            ),
+            (
+                offset(OffsetRefusal::WallThinner { wall: 2.0, at: p }),
                 UNSUPPORTED,
             ),
             (

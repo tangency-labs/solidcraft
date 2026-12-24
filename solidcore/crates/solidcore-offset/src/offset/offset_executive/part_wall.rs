@@ -1,0 +1,310 @@
+//! Not upstream: a wall whose inset closes up over a part of its length only
+//! (solidcraft#38871).
+//!
+//! Upstream: none (solidcore-native).
+//!
+//! **The event** is `short_wall`'s: a wall P runs from a reentrant corner, with N1, to a convex
+//! one, with N2, and past one distance its inset P' has shrunk to nothing between N1' and N2',
+//! which meet each other instead. `short_wall` takes the whole of P out. Two slots that cross at
+//! different heights leave a wall that is this short over the lower slot's height only, and goes
+//! on past it above: P stays, the insets of N1 and N2 are not made to meet, N2' is trimmed where
+//! P' crosses it, far past N1', and the piece of N2' that bounds the hollow is missing. N1' then
+//! runs on, and the wall beside N2 comes out thinner than asked.
+//!
+//! **What is done.** Carried on past the reentrant corner, N1 meets N2 and cuts a sliver of
+//! material off between P, N1 and N2, over the height where P is short. The solid without that
+//! sliver has the same inset: the sliver lies between N1' and N2' moved back, so moved out by
+//! `d` it reaches nothing the insets of N1 and N2 do not. In it N1 and N2 meet at one corner.
+//! So the hollow is made from the body without its slivers, and taken from the body itself.
+//!
+//! It is only done where the shell without it is refused, or its hollow is measured nearer than
+//! `d` to the body's walls ([`too_near`], [`wall_room::wall_measured`]): a shell that comes out
+//! right stays as it is.
+//!
+//! Deviations: none (no upstream counterpart). No recursion.
+
+use super::consumed::{faces_on_planes, openings_area, plane, same_plane, tolerance_area};
+use super::short_wall::{closing, Closing};
+use crate::boolean::api_brep::boolean_difference;
+use crate::error::{ignored, Result};
+use crate::geom::axis2_placement::Axis2Placement;
+use crate::intersect::point_class::PointClassType;
+use crate::kernel::Kernel;
+use crate::mass::integrator::properties::brep_volume_default;
+use crate::math::{det, Point3};
+use crate::offset::wall_room::{self, Measured};
+use crate::primitive::api_primitives::create_wedge;
+use crate::query::api_queries::{closest_to_points, face_classify_uv, face_parameters_at_point};
+use crate::query::brep::BrepClassifier;
+use crate::topology::brep::{p1 as bp1, p5 as bp5};
+use crate::topology::topology_traverser::face_edges;
+use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, FaceId};
+
+const OP: &str = "offset::offset_executive::part_wall";
+
+/// How many times the body's tolerance a point must lie nearer than the wall to be too near.
+const CLEAR: f64 = 10.0;
+
+/// The most slivers cut off one body.
+const MOST_CUTS: usize = 64;
+
+/// The sine of the tangency tolerance the offset takes two walls for one smooth wall within.
+fn parallel() -> f64 {
+    det::sin(crate::offset::offset_geometry_creation::OffsetGeometryCreation::default_tangency_tol_radians())
+}
+
+/// The walls of `b`, the faces `open` left out, whose inset by `d` closes up between two of
+/// their straight edges, but not `short_wall`'s: a face of four edges that closes as a whole.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations but operation failures, and the
+/// cancel token.
+pub(super) fn find(k: &Kernel, b: &mut Brep, open: &[FaceId], d: f64) -> Result<Vec<Closing>> {
+    find_in(k, b, open, d, true)
+}
+
+fn find_in(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    d: f64,
+    parts_only: bool,
+) -> Result<Vec<Closing>> {
+    let parallel = parallel();
+    let mut found = Vec::new();
+    for p in bp1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        if open.contains(&p) {
+            continue;
+        }
+        let edges = face_edges(b, p)?;
+        if edges.len() < 4 || (parts_only && edges.len() == 4) {
+            continue;
+        }
+        let mut sides: Vec<(EdgeId, FaceId)> = Vec::new();
+        for e in edges {
+            let faces = edge::faces(b, e, None)?;
+            let [f, g] = faces.as_slice() else { continue };
+            let n = if *f == p { *g } else { *f };
+            if n != p && !open.contains(&n) {
+                sides.push((e, n));
+            }
+        }
+        for (i, &one) in sides.iter().enumerate() {
+            for &two in sides.iter().skip(i.saturating_add(1)) {
+                if one.1 == two.1 {
+                    continue;
+                }
+                let Some(c) = ignored(closing(k, b, p, [one, two], d, parallel))?.flatten() else {
+                    continue;
+                };
+                // the wall runs from the one edge to the other, not on their outer sides
+                let middle = c.corners[0].midpoint(c.corners[1]) + c.along * (c.height / 2.0);
+                if on_face(k, b, p, middle)? {
+                    found.push(c);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `p` lies inside face `f`.
+fn on_face(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Result<bool> {
+    let within = CLEAR * b.tolerance();
+    let Some(uv) = ignored(face_parameters_at_point(k, b, f, p, within))?.flatten() else {
+        return Ok(false);
+    };
+    Ok(ignored(face_classify_uv(k, b, f, uv))? == Some(PointClassType::Face))
+}
+
+/// The body `b` with the slivers beside its closing walls cut off, and its faces `open` found
+/// again on their planes; `None` where none is cut: there is no such wall, or its sliver is no
+/// prism between planes (and a hole's wall) with square ends, or an opening would change.
+///
+/// # Errors
+///
+/// Those of [`find`], the cut and the volumes but operation failures.
+pub(super) fn without_slivers(
+    k: &mut Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    d: f64,
+) -> Result<Option<(Brep, Vec<FaceId>)>> {
+    let mut planes = Vec::new();
+    for &f in open {
+        let Some(p) = plane(b, f)? else {
+            return Ok(None);
+        };
+        if !planes.iter().any(|&q| same_plane(p, q)) {
+            planes.push(p);
+        }
+    }
+    // each plane holds the open faces only: an opening is found again by its plane
+    for f in bp1::faces(b, None)? {
+        if !open.contains(&f) && plane(b, f)?.is_some_and(|p| planes.iter().any(|&q| same_plane(p, q)))
+        {
+            return Ok(None);
+        }
+    }
+    let mut source = b.clone_standing_for_self_keeping_definitions()?;
+    let mut openings = open.to_vec();
+    let mut changed = false;
+    for _ in 0..MOST_CUTS {
+        let mut next = None;
+        for c in find_in(k, &mut source, &openings, d, false)? {
+            if let Some(cut) = ignored(cut_off(k, &source, &c))?.flatten() {
+                next = Some(cut);
+                break;
+            }
+        }
+        let Some(mut cut) = next else { break };
+        let Some(found) = faces_on_planes(&cut, &planes)? else {
+            return Ok(None);
+        };
+        // an opening on the sliver's own end would gain its section
+        let spare = openings_area(k, &mut source, &openings)? * (1.0 + 1e-9) + tolerance_area(&source);
+        if openings_area(k, &mut cut, &found)? > spare {
+            return Ok(None);
+        }
+        source = cut;
+        openings = found;
+        changed = true;
+    }
+    Ok(changed.then_some((source, openings)))
+}
+
+/// `source` without the sliver of `c`, certified by the volume that goes; `None` where the
+/// sliver is not one this makes, or something else goes.
+fn cut_off(k: &mut Kernel, source: &Brep, c: &Closing) -> Result<Option<Brep>> {
+    let Some(area) = c.sliver else {
+        return Ok(None);
+    };
+    let [one, two, tip] = c.corners;
+    let Ok(x) = (two - one).unitize() else {
+        return Ok(None);
+    };
+    let Ok(y) = (tip - one - x * (tip - one).dot(x)).unitize() else {
+        return Ok(None);
+    };
+    let far = c.along * c.height;
+    if !square_end(source, one, two, c)? || !square_end(source, one + far, two + far, c)? {
+        return Ok(None);
+    }
+    // the wedge stands on its own axes' third direction
+    let foot = if x.cross(y).dot(c.along) > 0.0 { one } else { one + far };
+    let at = (tip - one).dot(x);
+    let mut tool = create_wedge(
+        k,
+        Point3::ZERO,
+        [one.distance(two), (tip - one).dot(y), c.height],
+        [at, at],
+        [0.0, c.height],
+    )?;
+    bp5::transform(k, &mut tool, &Axis2Placement::from_stored(foot, x, y), None, false)?;
+    let mut before = source.clone_standing_for_self_keeping_definitions()?;
+    let private = source.clone_standing_for_self_keeping_definitions()?;
+    let mut cut = super::cancel::privately(k, |k| boolean_difference(k, private, tool))?;
+    let (v0, v1) = (
+        brep_volume_default(k, &mut before, 1e-10)?,
+        brep_volume_default(k, &mut cut, 1e-10)?,
+    );
+    let gone = (v0 - v1) - area * c.height;
+    if gone.is_nan() || gone.abs() > 1e-9 * v0.abs() {
+        return Ok(None);
+    }
+    cut.refresh_cached_topology();
+    Ok(Some(cut))
+}
+
+/// Whether the shorter of `c`'s two edges ends on a plane face square to it at `one` or `two`,
+/// the ends of the part where they run beside each other: the sliver ends there too, on that
+/// plane.
+fn square_end(b: &Brep, one: Point3, two: Point3, c: &Closing) -> Result<bool> {
+    let near = CLEAR * b.tolerance();
+    for v in bp1::vertices(b, None)? {
+        let at = vertex::point(b, v)?;
+        if at.distance(one) > near && at.distance(two) > near {
+            continue;
+        }
+        for e in vertex::edges(b, v, None)? {
+            for f in edge::faces(b, e, None)? {
+                if plane(b, f)?.is_some_and(|p| p.normal.cross(c.along).length() <= c.slack) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A point of the hollow of the inward shell `made` of `b` nearer than `d` to one of its walls
+/// (the faces not in `open`): where N1' runs on past N2' beside one of `parts`, or anywhere the
+/// hollow's edges are measured ([`wall_room::wall_measured`]). `None` is no claim.
+///
+/// # Errors
+///
+/// Those of the copies, the classifiers and the measurements but operation failures.
+pub(super) fn too_near(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    d: f64,
+    parts: &[Closing],
+) -> Result<Option<Point3>> {
+    let slack = CLEAR * b.tolerance().max(made.tolerance());
+    let mut tried = Vec::new();
+    for c in parts {
+        let between = c.on[0] + c.on[1];
+        let Ok(way) = between.unitize() else { continue };
+        // half the angle between the two insets: how fast the way between them leaves N2'
+        let sine = way.cross(c.on[1]).length();
+        let mut far = d;
+        while far * sine > 2.0 * slack {
+            for part in [0.5, 0.125, 0.875] {
+                tried.push(c.met + way * far + c.along * (c.height * part));
+            }
+            far /= 2.0;
+        }
+    }
+    let hollow = hollow_points(k, b, made, tried)?;
+    if !hollow.is_empty() {
+        let mut body = b.clone_standing_for_self()?;
+        let walls: Vec<FaceId> = bp1::faces(&body, None)?
+            .into_iter()
+            .filter(|f| !open.contains(f))
+            .collect();
+        let near = ignored(closest_to_points(k, &mut body, BrepId::from_index(0), &walls, &hollow))?;
+        for (p, near) in hollow.iter().zip(near.unwrap_or_default()) {
+            if ignored(near)?.is_some_and(|n| n.distance < d - slack) {
+                return Ok(Some(*p));
+            }
+        }
+    }
+    Ok(match wall_room::wall_measured(k, b, made, open, d)? {
+        Measured::Thin(at) => Some(at),
+        Measured::Kept | Measured::Unknown => None,
+    })
+}
+
+/// Those of `points` that lie in the material of `b` and in none of `made`'s.
+fn hollow_points(k: &Kernel, b: &Brep, made: &Brep, points: Vec<Point3>) -> Result<Vec<Point3>> {
+    use super::cavity::material_at;
+    use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
+    let mut in_body = BrepClassifier::of_brep(b);
+    let mut in_made = BrepClassifier::of_brep(made);
+    let body_zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let made_zone = brep_zone_tol_3d(k, made, SmallTopoType::NormalSize);
+    let mut kept = Vec::new();
+    for p in points {
+        k.check_cancelled(OP)?;
+        if material_at(k, &mut in_made, made_zone, p)? == Some(false)
+            && material_at(k, &mut in_body, body_zone, p)? == Some(true)
+        {
+            kept.push(p);
+        }
+    }
+    Ok(kept)
+}

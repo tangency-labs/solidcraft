@@ -561,10 +561,16 @@ impl InsetCrossings {
 /// that close up between a corner of the void and one of the material, and whether it met any
 /// that it did not. Only a shell asks for it: one that was refused after such a wall was taken
 /// out is made again with those walls left to the merge.
+///
+/// And (tangency-labs/solidcraft#38871) whether the hollow is made from the body without the
+/// slivers beside walls that close up over a part of their length: only the retry of a shell
+/// that was refused or came out thinner than asked beside one.
 #[derive(Debug, Default)]
 pub struct ShortWalls {
     left_alone: Cell<bool>,
     met: Cell<bool>,
+    cut_off: Cell<bool>,
+    slivers: Cell<bool>,
 }
 
 impl ShortWalls {
@@ -584,6 +590,23 @@ impl ShortWalls {
     pub fn leave_alone(&self, leave: bool) -> bool {
         self.left_alone.set(leave);
         self.met.replace(false)
+    }
+
+    /// Whether the slivers beside walls short over a part of their length are cut off.
+    #[must_use]
+    pub fn cuts_off(&self) -> bool {
+        self.cut_off.get()
+    }
+
+    /// Notes that one was cut off.
+    pub fn note_sliver(&self) {
+        self.slivers.set(true);
+    }
+
+    /// Cuts those slivers off from here on, or not. Whether one was since this was last called.
+    pub fn cut_off(&self, cut: bool) -> bool {
+        self.cut_off.set(cut);
+        self.slivers.replace(false)
     }
 }
 

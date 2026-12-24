@@ -786,7 +786,7 @@ pub(crate) fn opening_lost(
 ///
 /// Tested from both sides at the ends, the middle and the quarters of the edges: of every face
 /// of `made` that is not on `b` (and at a point inside it) to the faces of `b`, and of those to
-/// the hollow's. `false` where one of them cannot be measured.
+/// the hollow's. `false` where one of them cannot be measured ([`wall_measured`]).
 ///
 /// # Errors
 /// Those of the evaluations and closest-point solves but operation failures.
@@ -797,10 +797,38 @@ pub(crate) fn wall_kept(
     open: &[FaceId],
     wall: f64,
 ) -> Result<bool> {
+    Ok(matches!(
+        wall_measured(k, b, made, open, wall)?,
+        Measured::Kept
+    ))
+}
+
+/// What [`wall_measured`] found of a shell's wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Measured {
+    /// It is nowhere thinner than asked where it was measured.
+    Kept,
+    /// It is thinner than asked at this point.
+    Thin(Point3),
+    /// Some of it could not be measured, or there is no hollow.
+    Unknown,
+}
+
+/// [`wall_kept`]'s measurement, with the first point it found too near.
+///
+/// # Errors
+/// As [`wall_kept`].
+pub(crate) fn wall_measured(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Measured> {
     let (mut all, mut walls) = (FaceSet::new(), FaceSet::new());
     for f in brep_p1::faces(b, None)? {
         if !all.add(k, b, f)? || !open.contains(&f) && !walls.add(k, b, f)? {
-            return Ok(false);
+            return Ok(Measured::Unknown);
         }
     }
     let mut read = b.clone_standing_for_self_keeping_definitions()?;
@@ -814,7 +842,7 @@ pub(crate) fn wall_kept(
         k.check_cancelled(OP)?;
         let inside = match calculate_an_internal_point(k, &mut result, f) {
             Ok(p) => p,
-            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) if e.is_operation_failure() => return Ok(Measured::Unknown),
             Err(e) => return Err(e),
         };
         if !all.clear_of(k, &objects, inside, on, usize::MAX)? {
@@ -824,15 +852,15 @@ pub(crate) fn wall_kept(
         points.push(inside);
         for p in points {
             if !walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
-                return Ok(false);
+                return Ok(Measured::Thin(p));
             }
         }
         if !hollow.add(k, made, f)? {
-            return Ok(false);
+            return Ok(Measured::Unknown);
         }
     }
     if hollow.faces.is_empty() {
-        return Ok(false);
+        return Ok(Measured::Unknown);
     }
     let result_query = BrepQuery::of_brep(&result);
     let result_identity = result_query.effective_identity();
@@ -842,11 +870,11 @@ pub(crate) fn wall_kept(
             k.check_cancelled(OP)?;
             // (a point of an edge the opening shares is a point of the wall like any other)
             if !hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
-                return Ok(false);
+                return Ok(Measured::Thin(p));
             }
         }
     }
-    Ok(true)
+    Ok(Measured::Kept)
 }
 
 /// The ends, the middle and the quarters of every edge of face `f` that has a curve.
