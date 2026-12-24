@@ -5,7 +5,8 @@
 //!
 //! AP242 Edition 3 is read; the other schemas are told apart by name ([`Schema`]) and refused. How
 //! the elements are used is taken from the MBx-IF recommended practices "AP242 Domain Model XML
-//! Product & Assembly Structure" 4.0; the section numbers below are that document's.
+//! Product & Assembly Structure" 4.0; the section numbers below are that document's. Version 3.1,
+//! which was written for Edition 3, has the same elements and the same rules for a placement.
 //!
 //! What the reader makes of a file:
 //! - a [`Part`] for each view of a part that is placed in an assembly or stands at the top (5.1);

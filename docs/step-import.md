@@ -129,7 +129,7 @@ display on the resulting body.
 
 ## STEP XML
 
-An AP242 Domain Model XML file (`.stpx`, ISO/TS 10303-4442) holds an assembly without its shapes: the parts, their placements, and the names of the files the geometry is in. `doc.open` and `file.insert_step` tell it from a STEP file by its bytes, whatever its name, and read it with `crates/io/src/step_xml.rs`, written from the MBx-IF recommended practices "AP242 Domain Model XML Product & Assembly Structure" 4.0. That module turns the XML into plain values and opens no file; `crates/engine/src/cmd/file_step_xml.rs` finds the part files, reads each once with the STEP import, and makes the components.
+An AP242 Domain Model XML file (`.stpx`, ISO/TS 10303-4442) holds an assembly without its shapes: the parts, their placements, and the names of the files the geometry is in. `doc.open` and `file.insert_step` tell it from a STEP file by its bytes, whatever its name, and read it with `crates/io/src/step_xml.rs`, written from the MBx-IF recommended practices "AP242 Domain Model XML Product & Assembly Structure" 4.0 (and 3.1, for Edition 3). That module turns the XML into plain values and opens no file; `crates/engine/src/cmd/file_step_xml.rs` finds the part files, reads each once with the STEP import, and makes the components.
 
 - **Editions**: AP242 Edition 3 (the schema's `ed-3`). Edition 1 with its Business Object Model, Edition 2, Edition 4 and its draft, ISO 10303-28 XML and any other XML are told apart by name and refused.
 - **Parts**: each view of a part that is placed, or stands at the top of the file, is one component, named after the part (its name, else its number). A part placed nowhere comes in with its newest version that has geometry. One part at the top is the import's own component.
