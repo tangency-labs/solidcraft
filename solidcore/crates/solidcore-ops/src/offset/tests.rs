@@ -3503,8 +3503,9 @@ fn a_shell_moves_a_balls_rim_past_its_poles() {
 
 /// A ball r 5 centred on a corner of the block of
 /// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined: placed about its rims'
-/// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, naming the
-/// gap, and gives no such body.
+/// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, and gives no
+/// such body: the two faces whose offsets part, and a gap past what the kernel joins
+/// (solidcraft#37063).
 #[test]
 fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
     all_fixes();
@@ -3514,7 +3515,20 @@ fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
         .unwrap()
         .unwrap();
     let e = shell_with(&b, &order(&b), &[], -1.0, Contract::Closed).unwrap_err();
-    assert!(e.to_string().contains("a gap in its offset's loops"), "{e}");
+    assert!(
+        matches!(
+            &e,
+            Error::OffsetRefused {
+                face: Some(face),
+                why: crate::OffsetRefusal::LoopGapOpen {
+                    beside: Some(beside),
+                    off,
+                    tolerance,
+                },
+            } if face != beside && off > tolerance
+        ),
+        "{e}"
+    );
 }
 
 /// The half space `n . (p - at) >= 0` as a box, `n` being `(1, 0, -lean)` turned by `turn`
@@ -9414,7 +9428,7 @@ fn the_offset_refusals_are_typed() {
         super::status(up(SM_ERR_OFFSET_EDGE_VANISHES), &none),
         Error::OffsetRefused {
             face: None,
-            why: crate::OffsetRefusal::EdgeVanishes,
+            why: crate::OffsetRefusal::EdgeVanishes { closes: None },
         }
     );
     // the kernel's typed offset refusals (solidcore#2615)
@@ -9454,7 +9468,7 @@ fn the_offset_refusals_are_typed() {
         ),
         Error::OffsetRefused {
             face: None,
-            why: crate::OffsetRefusal::EdgeVanishes,
+            why: crate::OffsetRefusal::EdgeVanishes { closes: None },
         }
     );
     // an unresolved crossing says how it crosses (#14783), no longer a bare status
@@ -9619,6 +9633,21 @@ fn every_other_offset_refusal_says_why_and_where() {
                 clear: 4.5,
             },
         ),
+        // (solidcraft#37063) the face across the gap by the index it is found under, here none
+        (
+            O::LoopGapOpen {
+                face: None,
+                beside: Some(FaceId::from_index(9)),
+                off: 2e-3,
+                tolerance: 3e-4,
+            },
+            None,
+            R::LoopGapOpen {
+                beside: None,
+                off: 2e-3,
+                tolerance: 3e-4,
+            },
+        ),
         // (#17882) the step between an open face and a round tangent to it
         (
             O::ShellTangentCurveUncertified,
@@ -9779,7 +9808,7 @@ fn an_unnamed_offset_refusal_keeps_the_kernels_words() {
         super::by_kind(solidcore::error::ErrorKind::OffsetEdgeVanishes),
         Some(Error::OffsetRefused {
             face: None,
-            why: crate::OffsetRefusal::EdgeVanishes,
+            why: crate::OffsetRefusal::EdgeVanishes { closes: None },
         })
     );
     assert_eq!(super::by_kind(o.kind()), None);
@@ -10845,6 +10874,67 @@ mod drafts {
                 assert!(
                     (got - want).abs() <= bound * want,
                     "{row}: volume {got:.13}, want {want:.13}"
+                );
+            }
+        }
+    }
+
+    /// #32275: a block under 1 mm drafted until its top closes, at k x (100000, -200000, 50000)
+    /// for k = 0, 0.15, 0.3, 0.4, 0.5 and 1 (the issue's table: 15000, 30000, 40000 from the
+    /// origin among them). A 0.3 x 0.3 x 0.2 block leaning in 0.75 per unit of height closes to
+    /// a point: a pyramid, 0.3^2 x 0.2 / 3 = 0.006, with 5 faces, 8 edges and 5 vertices. A
+    /// 0.6 x 0.4 x 0.25 block leaning in 0.8 closes to a ridge 0.2 long; by the prismatoid rule
+    /// (the base, four times the section half way up, the ridge),
+    /// 0.25 / 6 x (0.6 x 0.4 + 4 x 0.4 x 0.2 + 0) = 7/300, with 5 faces, 9 edges and 6 vertices.
+    /// Far out, the neighbours cut each edge of the top that closes at the apex a rounding of the
+    /// coordinates from its first end, and the edge was kept with no length instead of closing:
+    /// the apex rows at k = 0.5 and 1 fail on main. The ridge rows already pass on main and are
+    /// kept as a guard.
+    #[test]
+    fn a_small_blocks_top_drafted_until_it_closes_far_from_the_origin() {
+        all_fixes();
+        // (a, b, c, atan s, volume, [faces, edges, vertices]): each angle the double nearest
+        // atan 0.75 and atan 0.8
+        let rows = [
+            (
+                0.3,
+                0.3,
+                0.2,
+                0.643_501_108_793_284_4,
+                0.3 * 0.3 * 0.2 / 3.0,
+                [5, 8, 5],
+            ),
+            (
+                0.6,
+                0.4,
+                0.25,
+                0.674_740_942_223_552_6,
+                7.0 / 300.0,
+                [5, 9, 6],
+            ),
+        ];
+        for (a, b, c, angle, want, counts) in rows {
+            for k in [0.0, 0.15, 0.3, 0.4, 0.5, 1.0] {
+                let at = [100_000.0 * k, -200_000.0 * k, 50_000.0 * k];
+                let row = format!("{a} x {b} x {c} at {at:?}");
+                let body = make_box(at, [a, b, c]).unwrap();
+                let o = order(&body);
+                let sides = [
+                    side(&body, &o, 0, at[0]),
+                    side(&body, &o, 0, at[0] + a),
+                    side(&body, &o, 1, at[1]),
+                    side(&body, &o, 1, at[1] + b),
+                ];
+                draft(&body, &o, &sides, at, Z, Z, angle)
+                    .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                let report = body.check(crate::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{row}: {}", report.text);
+                assert!(body.is_manifold_solid().unwrap(), "{row}");
+                assert_eq!(body.counts().unwrap(), counts, "{row}");
+                let got = volume(&body);
+                assert!(
+                    (got - want).abs() <= 1e-9 * want,
+                    "{row}: volume {got:.16}, want {want:.16}"
                 );
             }
         }
@@ -21734,6 +21824,126 @@ fn a_dumbbell_with_a_rounded_hole_shrunk_past_its_neck_keeps_the_round() {
     );
 }
 
+/// DM-1.1 (tangency-labs/solidcraft#16449): a face move refused because an edge closes to
+/// nothing names that edge, the two faces beside it and how much of the move it takes. A
+/// 10 x 10 x 15 box, its top moved (0, 0, -20): each vertical side edge is 15 long and shrinks
+/// by the move, so it closes at 15 / 20 = 75 % of it, 15 mm of the 20 mm move, where the top
+/// meets the bottom. The edge named is one of the four, a point on it at z = 7.5 (its middle),
+/// between the two side faces it bounds.
+#[test]
+fn transform_face_names_the_edge_that_closes_and_where() {
+    use crate::error::{EdgeCloses, OffsetRefusal};
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 10.0, 15.0]).unwrap();
+    let o = order(&b);
+    let top = through(&b, &o, [5.0, 5.0, 15.0]);
+    let _ = session::take_failure_code();
+    let refused = transform_face(
+        &b,
+        &o,
+        top,
+        [0.0, 0.0, -20.0],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        0.0,
+    )
+    .expect_err("the top moved past the bottom");
+    // the failure the application reports is the move's own, not one of the reads that name
+    // the edge
+    let code = session::take_failure_code().expect("the refusal's failure code");
+    assert_eq!(code.call, "TransformFace", "{code:?}");
+    let Error::OffsetRefused {
+        why: OffsetRefusal::EdgeVanishes { closes: Some(c) },
+        ..
+    } = &refused
+    else {
+        panic!("not a vanishing edge with its place: {refused:?}");
+    };
+    let EdgeCloses {
+        edge,
+        faces,
+        middle,
+        at,
+        moved,
+        distance,
+        turned,
+        angle,
+    } = **c;
+    assert!(
+        at[0] <= 0.75 && 0.75 <= at[1] && at[1] - at[0] < 1e-9,
+        "at {at:?}"
+    );
+    // the kernel's reach at the enclosure's two ends: about 0.75 of the 20 mm move, no turn
+    assert!(
+        moved[0] <= 15.0 && 15.0 <= moved[1] + 1e-12 && moved[1] - moved[0] < 1e-7,
+        "{moved:?}"
+    );
+    assert!((distance - 20.0).abs() < 1e-12, "{distance}");
+    assert!(turned == [0.0, 0.0] && angle == 0.0, "{turned:?} {angle}");
+    // a vertical side edge: its middle at a corner of the square, halfway up
+    let [x, y, z] = middle;
+    let corner = |v: f64| v.abs() < 1e-9 || (v - 10.0).abs() < 1e-9;
+    assert!(
+        corner(x) && corner(y) && (z - 7.5).abs() < 1e-9,
+        "middle {middle:?}"
+    );
+    // its two faces are the side planes through that corner, and the record edge is between them
+    let side_x = through(&b, &o, [x, 5.0, 7.5]);
+    let side_y = through(&b, &o, [5.0, y, 7.5]);
+    let mut got = faces;
+    got.sort_unstable();
+    let mut want = [side_x, side_y];
+    want.sort_unstable();
+    assert_eq!(got, want, "edge {edge}");
+    let words = refused.to_string();
+    // the low end is within 20 * 1e-9 below 15, so rounded down it reads 14.999999 or 15
+    assert!(
+        words.contains(
+            "closes when the move reaches 15 mm of its 20 mm (a move below 14.999999 mm keeps it)"
+        ) || words.contains(
+            "closes when the move reaches 15 mm of its 20 mm (a move below 15 mm keeps it)"
+        ),
+        "{words}"
+    );
+}
+
+/// DM-1.1: the reads that name the edge a refused move closes are calls of their own, and one
+/// that fails must leave the move's failure code and kernel words, which the application
+/// reports, as the move left them. An Offset Face of the box's top by -20 (into the body
+/// past its 15 mm height) is a read that fails here, with a failure of its own.
+#[test]
+fn a_read_after_a_refused_move_keeps_the_move_s_failure() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 10.0, 15.0]).unwrap();
+    let o = order(&b);
+    let top = through(&b, &o, [5.0, 5.0, 15.0]);
+    // alone, the read leaves its own failure
+    let _ = session::take_failure_code();
+    assert!(offset_faces(&b, &o, &[top], -20.0).is_err());
+    let own = session::failed_so_far();
+    assert!(own.0.is_some_and(|c| c.call != "TransformFace"), "{own:?}");
+    // after the move's refusal, inside `keeping_failure`, it leaves the move's
+    let _ = transform_face(
+        &b,
+        &o,
+        top,
+        [0.0, 0.0, -20.0],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        0.0,
+    )
+    .expect_err("the top moved past the bottom");
+    let refused = session::failed_so_far();
+    assert_eq!(
+        refused.0.map(|c| c.call),
+        Some("TransformFace"),
+        "{refused:?}"
+    );
+    let read = super::keeping_failure(|| offset_faces(&b, &o, &[top], -20.0).ok());
+    assert!(read.is_none());
+    assert_eq!(session::failed_so_far(), refused);
+}
+
 /// solidcore#3762 (review): two 10 x 10 x 6 blocks 4 apart joined by a bar 2 x 2 across, a
 /// neck narrower than two walls of 1.5, shelled sharp and open at the first block's face the
 /// bar stands on (x = 10). That face's plane is a shoulder plane of the neck: cutting the bar
@@ -22463,6 +22673,97 @@ fn a_face_moved_over_a_whole_piece_or_hollow_leaves_one_block() {
     let moved = offset_faces(&b, &order(&b), &picked, -10.0);
     assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
     assert!(rel(volume(&b), 7000.0) <= 1e-9, "{}", volume(&b));
+}
+
+/// solidcraft#38145: a face moved over a piece or hollow lands exactly on a face of it, or of the
+/// next one. The skins lie on each other there, and still neither goes part way into the other: what
+/// was moved over is one with the block. The volumes are the boxes' own: the longer block, and what
+/// sticks out of it.
+#[test]
+fn a_face_moved_over_a_piece_exactly_onto_a_face_leaves_no_hollow() {
+    all_fixes();
+    let slab = |x: f64, size: [f64; 3]| make_box([x, 5.0, 5.0], size).unwrap();
+    let block = |long: f64| make_box([0.0; 3], [long, 20.0, 20.0]).unwrap();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let with = |a: Body, b: Body| op(a, b, crate::BooleanOp::Union);
+    let small = [2.0, 5.0, 5.0];
+    let two = || with(with(block(20.0), slab(22.0, small)), slab(25.0, small));
+    // the same, its faces in another order
+    let two_back = || with(slab(25.0, small), with(slab(22.0, small), block(20.0)));
+    let hollowed = || {
+        op(
+            block(30.0),
+            slab(22.0, [4.0, 5.0, 5.0]),
+            crate::BooleanOp::Subtract,
+        )
+    };
+    let narrow = || {
+        let block = make_box([0.0; 3], [35.0, 15.0, 15.0]).unwrap();
+        let hollow = make_box([15.0, 5.0, 5.0], [5.0; 3]).unwrap();
+        op(block, hollow, crate::BooleanOp::Subtract)
+    };
+    // a piece whose side is flush with the block's
+    let flush = || {
+        with(
+            block(20.0),
+            make_box([22.0, 15.0, 5.0], [4.0, 5.0, 5.0]).unwrap(),
+        )
+    };
+    let piece = 50.0;
+    for (what, b, x, by, want) in vec![
+        (
+            "near face of the second",
+            two(),
+            20.0,
+            5.0,
+            25.0 * 400.0 + piece,
+        ),
+        ("far face of the second", two(), 20.0, 7.0, 27.0 * 400.0),
+        (
+            "near face, pieces first",
+            two_back(),
+            20.0,
+            5.0,
+            25.0 * 400.0 + piece,
+        ),
+        (
+            "far face, pieces first",
+            two_back(),
+            20.0,
+            7.0,
+            27.0 * 400.0,
+        ),
+        (
+            "far face of the only one",
+            with(block(20.0), slab(22.0, small)),
+            20.0,
+            4.0,
+            24.0 * 400.0,
+        ),
+        ("far wall of a hollow", hollowed(), 30.0, -8.0, 22.0 * 400.0),
+        (
+            "far face past a hollow",
+            with(hollowed(), slab(32.0, small)),
+            30.0,
+            4.0,
+            34.0 * 400.0 - 100.0,
+        ),
+        ("a flush piece whole", flush(), 20.0, 8.0, 28.0 * 400.0),
+        (
+            "far wall of a small hollow",
+            narrow(),
+            35.0,
+            -20.0,
+            15.0 * 225.0,
+        ),
+    ] {
+        let o = order(&b);
+        let picked = [through(&b, &o, [x, 10.0, 10.0])];
+        offset_faces(&b, &o, &picked, by).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        let got = volume(&b);
+        assert!(rel(got, want) <= 1e-9, "{what}: {got} not {want}");
+    }
 }
 
 /// The closed hollow of a ball stays when no face moved reaches it (#37378), whether the ball is the

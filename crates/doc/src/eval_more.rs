@@ -186,7 +186,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
             }
             st.bodies.retain(|b| !resolved_bodies.iter().any(|t| *t == b.name));
-            st.surface_sheets.retain(|s| !resolved_bodies.iter().any(|t| *t == s.body));
+            // A body kept as it was saved comes back in the next feature, and its sheet stays for it.
+            let saved = rebuilt_of_saved_body(doc, f);
+            st.surface_sheets.retain(|s| saved == Some(s.body.as_str()) || !resolved_bodies.iter().any(|t| *t == s.body));
             Ok(())
         }
         _ => Err(DocError::Invalid(format!("{} is not evaluated here", f.name))),
@@ -310,6 +312,30 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
         }
     }
     Ok(m)
+}
+
+/// The body the Remove feature `f` takes away only for the next feature to bring it in as it was
+/// saved: opening a design adds the two for a body this version builds differently (the engine's
+/// `kept_as_saved` knows them the same way). `None` for any other Remove, `body.remove_history`'s
+/// included, whose body has no sheet metal features any more.
+pub(super) fn rebuilt_of_saved_body<'a>(doc: &'a Document, f: &'a Feature) -> Option<&'a str> {
+    let FeatureKind::Remove { bodies, .. } = &f.kind else { return None };
+    let base = doc.features.get(doc.feature_index(f.id)? + 1).filter(|g| !g.suppressed)?;
+    let FeatureKind::Import { file, step, components, records, body_index: None, .. } = &base.kind else { return None };
+    let [body] = base.body_names.as_slice() else { return None };
+    if !components.is_empty() || (records.is_none() && step.is_empty()) {
+        return None;
+    }
+    let base_called = |what: &str| base.name.strip_prefix(file.as_str()).is_some_and(|rest| rest.starts_with(what));
+    let called = base_called(" Saved Model");
+    // The base feature may have been renamed since; its Remove still says whose it is.
+    let named = f.name.strip_prefix("Remove ").is_some_and(|rest| rest.starts_with(file.as_str()));
+    if !called && (!named || base_called(" Base")) {
+        return None;
+    }
+    let names = || bodies.iter().map(|b| b.0.as_str());
+    let only = || names().next().filter(|_| called && bodies.len() == 1);
+    names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)
 }
 
 /// A separate rib or web makes one fitted tool. Each cut keeps its own face lineage,
@@ -1419,8 +1445,15 @@ fn edge_picks(f: &Feature, mb: &ModelBody, picks: &[crate::Position], warning: &
 fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&String>, p: Vec3) -> Result<crate::sheet_surface_features::FreeEdge> {
     match name.filter(|n| !n.is_empty()) {
         Some(n) => named_free_edge(st, sk, n, p).ok_or_else(|| DocError::reselect(n.as_str())),
-        None => sk.free_edge_at(p)?.ok_or_else(|| DocError::Invalid("pick a free edge of the sheet".into())),
+        None => sk.free_edge_at(p)?.ok_or_else(|| in_a_corner(sk, p).unwrap_or_else(|| DocError::Invalid("pick a free edge of the sheet".into()))),
     }
+}
+
+/// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner: the edge is there
+/// to see, but the wall beside it takes the room (#24682).
+fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    sk.closes_corner_at(p).then(|| DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z)))
 }
 
 /// The free edge of sheet `sk` along the edge of its body (as `st` has it) that the model's edge
@@ -1983,10 +2016,15 @@ fn no_free_edge(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>,
     }
     match pick {
         Some(p) => {
+            let ours =
+                |sheet: &&crate::SurfaceSheet| sheet_in_exact_component(doc, st, sheet, owner) || sheet_within_component(doc, st, sheet, owner);
+            if let Some(why) = st.surface_sheets.iter().filter(ours).find_map(|sheet| in_a_corner(sheet, p)) {
+                return why;
+            }
             // A generic join can leave a separate solid in the sheet's body. Its edges are
             // real body edges, but are not edges of any sheet panel.
             let disconnected = st.surface_sheets.iter().any(|sheet| {
-                (sheet_in_exact_component(doc, st, sheet, owner) || sheet_within_component(doc, st, sheet, owner))
+                ours(&sheet)
                     && sheet.altered_by.is_some()
                     && st.body(&sheet.body).is_some_and(|mb| {
                         mb.body.lumps().is_ok_and(|pieces| pieces.len() > 1)
