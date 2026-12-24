@@ -1145,11 +1145,18 @@ edges, and the gap's section in place of a segment only one of the two faces hol
 block lofted to a cylinder whose walls touch it, but they are not better everywhere: where the
 circle also touches two of the block's sides, they refuse shells that build without them
 (`a_block_lofted_to_a_circle_two_of_its_sides_touch_shells_closed`,
-`solidcore-ops/src/offset/tests.rs`). So `shell_with_walls` (`solidcore-ops/src/offset.rs`) makes
-the shell without them first. Only where that is refused, its result's checks included, and four
-faces or more meet at a vertex with a curved one among them, is it made once more with them,
-under the same checks. Where the second is refused too, the first refusal is the answer. A shell
-that builds without the rules therefore keeps its result. No other operation takes them.
+`solidcore-ops/src/offset/tests.rs`). So `shell_with` (`solidcore-ops/src/offset.rs`) makes the
+shell without them first (`ShellRules::Usual`). Only where that is refused, its result's checks
+included, and four faces or more meet at a vertex with a curved one among them, is it made once
+more with them (`ShellRules::TouchingWalls`), under the same checks. Where the second is refused
+too, the first refusal is the answer. A caller with other ways of making the shell without the
+rules tries those before them: SolidCraft (`crates/kernel-solidcore/src/offset_backend.rs`) first
+draws the curve ends again where two faces touch (`settling_node_ends`), and with "Certify
+geometry" off it leaves the rules out of the fast run, because the certified run that follows a
+refusal can build the shell without them
+(`a_shell_only_the_certified_run_builds_keeps_the_body_0_70_0_made`,
+`crates/engine/src/tests/robustness.rs`). A shell that builds without the rules therefore keeps
+its result. No other operation takes them.
 
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
