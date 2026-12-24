@@ -881,6 +881,35 @@ fn classify_curve_on_face_in_place(
     Ok(classification.intervals().to_vec())
 }
 
+/// [`classify_curve_on_face_in_place`] of a UV curve (`with_uv_curve`, no data) told whether
+/// the face has a seam ([`crate::query::face::p2::face_has_seam`]; `None`: not known, every
+/// vertex and edge is asked as before), as [`crate::query::face::p2::curve_on_classify_mut_with_seams`].
+fn classify_curve_on_face_in_place_with_seams(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    curve: &Curve,
+    tol: f64,
+    face_has_seam: Option<bool>,
+) -> Result<Vec<CurveInterval<ClassHandle>>> {
+    let mut objects = FaceClassify { brep: b, curve };
+    let init = classification_init(k, &objects, f, curve, true, tol, 0);
+    let mut classification = CurveClassification::with_curve(k, &init)?;
+    // bHasBigGaps, bDoCheck3d: FALSE; bUVSpaceOkay: TRUE (the defaults)
+    crate::query::face::p2::curve_on_classify_mut_with_seams(
+        k,
+        f,
+        &mut objects,
+        true,
+        &mut classification,
+        false,
+        false,
+        true,
+        face_has_seam,
+    )?;
+    Ok(classification.intervals().to_vec())
+}
+
 /// `SmCurveClassification(curve, curve->GetNaturalInterval(), uv_curve, tol, data_size,
 /// data, FALSE, TRUE, this->GetSurface())`.
 fn classification_init<B: FaceBrep>(
@@ -1960,6 +1989,11 @@ pub(crate) fn points_in_face_drawing(
 
         // for all u values of interest - see if any map to inside the face
         let mut classes: Vec<(f64, Vec<CurveInterval<ClassHandle>>, Curve)> = Vec::new();
+        // (not upstream, #18705) whether the face has a seam, asked once for all the iso
+        // lines: on a face without one, no vertex is a pole, so their classifications skip
+        // asking it of each vertex and edge again (the classifications only add UV trims and
+        // gap caches, which do not change which edges have the face on both sides)
+        let seam_known = crate::query::face::p2::face_has_seam(k, b, f);
         let mut ii: u64 = 0;
         while ii < trim_curve_cnt && (classes.len() as u64) < point_count {
             // start in the middle work our way out
@@ -1983,7 +2017,8 @@ pub(crate) fn points_in_face_drawing(
             // classify the isoParameter UVTrimCurve against the face
             let tol = b.face(f)?.tolerance;
             let crv = Curve::from(uv_curve.clone());
-            let intervals = classify_curve_on_face_in_place(k, b, f, &crv, true, tol, 0)?;
+            let intervals =
+                classify_curve_on_face_in_place_with_seams(k, b, f, &crv, tol, seam_known)?;
             if intervals
                 .iter()
                 .any(|ivl| ivl.mid.point_class() == PointClassType::Face)
@@ -6314,5 +6349,148 @@ mod tests {
             dom.contains_point(Point2::new(after_eu.x, after_eu.y), 1e-12),
             "edited trim endpoint escaped domain: {after_eu:?} vs {dom:?}"
         );
+    }
+
+    /// The iso lines `points_in_face_drawing` classifies, told whether the face has a seam
+    /// (and so, on a face without one, passing over the vertices and trim curves whose UV
+    /// hulls the line's does not reach), classify exactly as without the hint: the same
+    /// intervals (to the bit, in their `Debug` form) and the same B-rep after (the UV trims
+    /// and gaps the classification makes). On a holed plate and on a cylinder's side (a face
+    /// with a seam, where the hint is `Some(true)` and nothing is passed over); and
+    /// `points_in_face` gives the same points on fresh copies of each.
+    #[test]
+    fn seam_hinted_iso_line_classification_matches_the_unhinted_one() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            Curve::from(
+                create_line_segment(Point3::new(a.0, a.1, 0.0), Point3::new(b.0, b.1, 0.0))
+                    .unwrap(),
+            )
+        };
+        let square = |x: f64, y: f64, w: f64| {
+            let c = [(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)];
+            c.windows(2).map(|s| line(s[0], s[1])).collect::<Vec<_>>()
+        };
+        let mut curves = square(0.0, 0.0, 100.0);
+        for i in 0..6 {
+            for j in 0..6 {
+                curves.extend(square(
+                    8.0 + 15.0 * f64::from(i),
+                    8.0 + 15.0 * f64::from(j),
+                    6.0,
+                ));
+            }
+        }
+        let mut k = Kernel::default();
+        let plate = create_planar_faces(&mut k, &curves).unwrap();
+        let plate_face = plate.faces().ids().next().unwrap();
+        let cylinder =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let side = cylinder
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    cylinder
+                        .face(f)
+                        .unwrap()
+                        .surface
+                        .as_ref()
+                        .map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+        let cone =
+            crate::primitive::api_primitives::create_cone(&mut k, Point3::ZERO, 5.0, 0.0, 15.0)
+                .unwrap();
+        let cone_side = cone
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    cone.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+        // cylinder & cone sides have seams (cone also has an apex pole); the plate has none
+        assert_eq!(
+            crate::query::face::p2::face_has_seam(&k, &plate, plate_face),
+            Some(false)
+        );
+        assert_eq!(
+            crate::query::face::p2::face_has_seam(&k, &cylinder, side),
+            Some(true)
+        );
+        assert_eq!(
+            crate::query::face::p2::face_has_seam(&k, &cone, cone_side),
+            Some(true)
+        );
+
+        for (brep, f) in [(&plate, plate_face), (&cylinder, side), (&cone, cone_side)] {
+            let dom = brep.face(f).unwrap().uv_domain;
+            let hint = crate::query::face::p2::face_has_seam(&k, brep, f);
+            let (mut plain, mut hinted) = (
+                brep.clone_standing_for_self().unwrap(),
+                brep.clone_standing_for_self().unwrap(),
+            );
+            let tol = brep.face(f).unwrap().tolerance;
+            for i in 0..13 {
+                let u = dom.u_interval().evaluate((f64::from(i) + 0.5) / 13.0);
+                let uv_line = Curve::from(
+                    BSplineCurve::create_line_segment(
+                        2,
+                        Point3::new(u, dom.min().y, 0.0),
+                        Point3::new(u, dom.max().y, 0.0),
+                    )
+                    .unwrap(),
+                );
+                let want =
+                    classify_curve_on_face_in_place(&k, &mut plain, f, &uv_line, true, tol, 0)
+                        .unwrap();
+                let got = classify_curve_on_face_in_place_with_seams(
+                    &k,
+                    &mut hinted,
+                    f,
+                    &uv_line,
+                    tol,
+                    hint,
+                )
+                .unwrap();
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "u = {u}");
+            }
+            // the trims, gaps and tolerances the classifications made
+            assert_eq!(
+                format!("{:?}", hinted.edgeuses()),
+                format!("{:?}", plain.edgeuses())
+            );
+            assert_eq!(
+                format!("{:?}", hinted.vertexuses()),
+                format!("{:?}", plain.vertexuses())
+            );
+            assert_eq!(
+                format!("{:?}", hinted.edges()),
+                format!("{:?}", plain.edges())
+            );
+            assert_eq!(
+                format!("{:?}", hinted.vertices()),
+                format!("{:?}", plain.vertices())
+            );
+
+            // `points_in_face` is deterministic and succeeds across planar/seam/pole faces.
+            let (mut a, mut c) = (
+                brep.clone_standing_for_self().unwrap(),
+                brep.clone_standing_for_self().unwrap(),
+            );
+            let mut ka = Kernel::default();
+            let mut kc = Kernel::default();
+            let pa = points_in_face(&mut ka, &mut a, f, 3).unwrap();
+            let pc = points_in_face(&mut kc, &mut c, f, 3).unwrap();
+            assert_eq!(pa, pc);
+            assert_eq!(pa.uv.len(), 3);
+        }
     }
 }

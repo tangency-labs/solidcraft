@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use solidcore_record::brep::Curve;
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
@@ -22,6 +23,15 @@ const SWEPT_SHARE: f64 = 1e-7;
 const BODY_SHARE: f64 = 1e-11;
 /// The least cosine between the normals of two planes that lie on each other.
 const SAME_WAY: f64 = 1.0 - 1e-12;
+
+/// What the lines of [`overlaps`] are asked for, in a failure's words.
+const LINES: &str = "a moved face's check";
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the swept spaces [`trimmed`] made and the lines [`overlaps`] drew on this thread.
+    pub(crate) static WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
 
 /// Whether the caller's stop flag is set: an error of a step then is the stop, not an answer.
 fn stopped() -> bool {
@@ -46,11 +56,20 @@ fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
 /// stop.
 pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>, moved: &Body) -> Result<Option<Body>> {
     let Some(flat) = faces.iter().map(|&f| Some((f, body.planar_face(f)?))).collect::<Option<Vec<(usize, Plane)>>>() else { return Ok(None) };
-    let mut near = BTreeSet::new();
-    for &f in faces {
-        near.extend(met_by(body, f, faces, moved));
+    let (before, after) = (body.face_boxes(), moved.face_boxes());
+    let swept: Vec<Option<Aabb3>> = faces.iter().map(|&f| swept_box(f, before.as_deref()?, after.as_deref()?, moved)).collect();
+    let mut met: Vec<BTreeSet<usize>> =
+        faces.iter().zip(&swept).map(|(&f, swept)| met_by(body, f, faces, before.as_deref(), swept.as_ref())).collect();
+    if met.iter().all(BTreeSet::is_empty) {
+        return Ok(None);
     }
-    if near.is_empty() {
+    // A face that comes to lie on the plane of one that faces the other way may close a gap to it.
+    if along.is_some_and(|along| !flat.iter().any(|(f, plane)| lands_on_another(body, *f, &plane.offset(along)))) {
+        for (&f, met) in faces.iter().zip(&mut met).filter(|(_, met)| !met.is_empty()) {
+            leave_out_touched(body, f, moved, met);
+        }
+    }
+    if met.iter().all(BTreeSet::is_empty) {
         return Ok(None);
     }
     if let Some(along) = along {
@@ -62,8 +81,18 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
     }
     // A hollow the face passed whole is left standing in the space it emptied as a loose lump.
     let mut through = moved.material_region_count() > body.material_region_count();
-    for (f, plane) in &flat {
-        through = through || ran_through(body, *f, plane, moved)? || overlaps(body, *f, plane, &near, moved)?;
+    for ((f, plane), swept_by_it) in flat.iter().zip(&swept) {
+        if through {
+            break;
+        }
+        // The faces it met, and those met by the moved faces its own way meets: what a face far
+        // from both ran through, that face's own lines find.
+        let beside = |other: &Option<Aabb3>| match (swept_by_it, other) {
+            (Some(a), Some(b)) => !apart(a, b, body.tolerance()),
+            _ => true,
+        };
+        let near: BTreeSet<usize> = swept.iter().zip(&met).filter(|(other, _)| beside(other)).flat_map(|(_, met)| met).copied().collect();
+        through = ran_through(body, *f, plane, moved)? || overlaps(body, *f, plane, &near, swept_by_it.as_ref(), moved)?;
     }
     if through {
         return Err(KernelError::Invalid(format!("{op}: the face would pass through another face of the body; try a smaller distance or angle")));
@@ -92,6 +121,8 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: &B
     let mut spaces = Vec::with_capacity(flat.len());
     let mut space = 0.0;
     for (face, _) in flat {
+        #[cfg(test)]
+        WORK.with(|w| w.set([w.get()[0] + 1, w.get()[1]]));
         let Some(sheet) = unless_stopped(crate::surfaces::face_sheet(body, *face))? else { return Ok(Swept::Untold) };
         let Some(swept) = unless_stopped(crate::offset_backend::thicken(&sheet, along, false))? else { return Ok(Swept::Untold) };
         let Some(volume) = unless_stopped(swept.measured_volume())? else { return Ok(Swept::Untold) };
@@ -174,10 +205,10 @@ fn pieces(moved: &Body, face: usize) -> Vec<usize> {
     history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(is_face)).map(|(i, _)| i).collect()
 }
 
-/// The box from `face` to where it moved. `None` where the faces have no boxes.
-fn swept_box(body: &Body, face: usize, moved: &Body) -> Option<Aabb3> {
-    let after = moved.face_boxes()?;
-    let mut swept = *body.face_boxes()?.get(face)?;
+/// The box from `face` to where it moved, from the faces' boxes in the body and in `moved`.
+/// `None` for a face with no box.
+fn swept_box(face: usize, before: &[Aabb3], after: &[Aabb3], moved: &Body) -> Option<Aabb3> {
+    let mut swept = *before.get(face)?;
     for to in pieces(moved, face).into_iter().filter_map(|f| after.get(f)) {
         swept.add(to.min);
         swept.add(to.max);
@@ -185,19 +216,60 @@ fn swept_box(body: &Body, face: usize, moved: &Body) -> Option<Aabb3> {
     Some(swept)
 }
 
-/// The faces of `body`, other than the moved ones and those beside `face`, whose boxes meet the
-/// box from `face` to where it moved; all of them where the faces have no boxes.
-fn met_by(body: &Body, face: usize, faces: &[usize], moved: &Body) -> Vec<usize> {
+/// Whether two boxes are further than `tol` apart along an axis.
+fn apart(a: &Aabb3, b: &Aabb3, tol: f64) -> bool {
+    [(a.min.x, a.max.x, b.min.x, b.max.x), (a.min.y, a.max.y, b.min.y, b.max.y), (a.min.z, a.max.z, b.min.z, b.max.z)]
+        .iter()
+        .any(|&(lo, hi, from, to)| lo > to + tol || from > hi + tol)
+}
+
+/// The faces of `body`, other than the moved ones and those beside `face`, whose boxes meet
+/// `swept`, the box from `face` to where it moved; all of them where the faces have no boxes.
+fn met_by(body: &Body, face: usize, faces: &[usize], boxes: Option<&[Aabb3]>, swept: Option<&Aabb3>) -> BTreeSet<usize> {
     let beside: BTreeSet<usize> = body.record().edges.iter().map(faces_of).filter(|f| f.contains(&face)).flatten().collect();
     let others = (0..body.face_count()).filter(|f| !faces.contains(f) && !beside.contains(f));
-    let (Some(boxes), Some(swept)) = (body.face_boxes(), swept_box(body, face, moved)) else { return others.collect() };
+    let (Some(boxes), Some(swept)) = (boxes, swept) else { return others.collect() };
     let tol = body.tolerance();
-    let apart = |b: &Aabb3| {
-        [(b.min.x, b.max.x, swept.min.x, swept.max.x), (b.min.y, b.max.y, swept.min.y, swept.max.y), (b.min.z, b.max.z, swept.min.z, swept.max.z)]
-            .iter()
-            .any(|&(lo, hi, from, to)| lo > to + tol || from > hi + tol)
-    };
-    others.filter(|&f| boxes.get(f).is_none_or(|b| !apart(b))).collect()
+    others.filter(|&f| boxes.get(f).is_none_or(|b| !apart(b, swept, tol))).collect()
+}
+
+/// Takes out of `met` the flat faces that `face` can only touch at a corner on its way
+/// ([`cad_geom::plane_geom::swept_through`]): a chamfer's corner slides along the upright edge
+/// between two walls, and the box round the chamfer meets both, though it stays on one side of
+/// each. Only where every face at a corner of the moved one is flat: then all that changed lies
+/// between the outline it had and the one it has.
+fn leave_out_touched(body: &Body, face: usize, moved: &Body, met: &mut BTreeSet<usize>) {
+    let Some(from) = outline_among_flat_faces(body, face) else { return };
+    let pieces: Option<Vec<Vec<Vec3>>> = pieces(moved, face).into_iter().map(|f| outline_among_flat_faces(moved, f)).collect();
+    let Some(to) = pieces.map(|p| p.concat()) else { return };
+    let tol = body.tolerance().max(moved.tolerance());
+    met.retain(|&g| body.planar_face(g).is_none_or(|plane| cad_geom::plane_geom::swept_through(&plane, &from, &to, tol)));
+}
+
+/// Points whose hull holds the flat face `face`: the ends of its straight edges and the control
+/// points of its splines. `None` where it has another edge, or a face at one of its corners is
+/// not flat.
+fn outline_among_flat_faces(body: &Body, face: usize) -> Option<Vec<Vec3>> {
+    let record = body.record();
+    let mut points = Vec::new();
+    let mut corners = BTreeSet::new();
+    for edge in record.edges.iter().filter(|e| faces_of(e).contains(&face)) {
+        corners.extend(edge.vertices);
+        match edge.parameters() {
+            Curve::Line { .. } => {
+                for &v in &edge.vertices {
+                    points.push(Vec3::from(record.vertices.get(v as usize)?.point));
+                }
+            }
+            curve => {
+                for h in crate::body::edge_spline(curve)?.1 {
+                    points.push(h.project().filter(|_| h.w > 0.0)?);
+                }
+            }
+        }
+    }
+    let around: BTreeSet<usize> = record.edges.iter().filter(|e| e.vertices.iter().any(|v| corners.contains(v))).flat_map(faces_of).collect();
+    around.into_iter().all(|f| body.planar_face(f).is_some()).then_some(points)
 }
 
 /// Directions near the moved face's normal, leaning in its plane, that lines are drawn along: off
@@ -214,7 +286,7 @@ const INWARD: [f64; 2] = [0.03, 0.3];
 /// of its way (or a little further in on that face, [`INWARD`]), the part takes a place away twice or fills it twice
 /// ([`solidcore_ops::probe::Probe::layers_along`]). Both leaning lines there must say so, and
 /// `body` itself must not, or it is no fault of the move.
-fn overlaps(body: &Body, face: usize, plane: &Plane, near: &BTreeSet<usize>, moved: &Body) -> Result<bool> {
+fn overlaps(body: &Body, face: usize, plane: &Plane, near: &BTreeSet<usize>, swept: Option<&Aabb3>, moved: &Body) -> Result<bool> {
     let mut from = Vec::new();
     for f in pieces(moved, face) {
         from.extend(unless_stopped(moved.point_inside_face(f))?);
@@ -222,7 +294,7 @@ fn overlaps(body: &Body, face: usize, plane: &Plane, near: &BTreeSet<usize>, mov
             from.extend(unless_stopped(crate::curvature_comb::edge_middle(moved, i))?.flatten());
         }
     }
-    from.extend(swept_box(body, face, moved).map(|b| (b.min + b.max) * 0.5));
+    from.extend(swept.map(|b| (b.min + b.max) * 0.5));
     let mut places = from.clone();
     for &g in near {
         let on = |p: Vec3| -> Result<Option<Vec3>> {
@@ -240,27 +312,34 @@ fn overlaps(body: &Body, face: usize, plane: &Plane, near: &BTreeSet<usize>, mov
         }
     }
     let reach = 2.0 * (body.size() + moved.size());
-    let twice = |b: &Body, p: Vec3, lean: (f64, f64)| -> Result<Option<bool>> {
-        let form = b.ops_body_result("a moved face's check", || KernelError::Failed("a mesh has no faces to check".into()))?;
+    let along = LEANS.map(|(x, y)| plane.normal() + plane.dir_to_world(Vec2::new(x, y)));
+    // The places where every leaning line says `want`, all asked in one session: a session of its
+    // own for each line would box every face of the body again.
+    let all_say = |b: &Body, places: &[Vec3], want: bool| -> Result<Vec<Vec3>> {
+        let form = b.ops_body_result(LINES, || KernelError::Failed("a mesh has no faces to check".into()))?;
         let (ops, order) = &*form;
-        let along = plane.normal() + plane.dir_to_world(Vec2::new(lean.0, lean.1));
-        let layers = ops
-            .probe(order, "a moved face's check", |probe| probe.layers_along([p.x, p.y, p.z], [along.x, along.y, along.z], reach))
-            .map_err(|e| crate::body::ops_failure("a moved face's check", e))?;
-        Ok(layers.map(|[least, most]| least < 0 || most > 1))
+        let said = ops
+            .probe(order, LINES, |probe| {
+                let mut says = |p: Vec3, along: Vec3| {
+                    #[cfg(test)]
+                    WORK.with(|w| w.set([w.get()[0], w.get()[1] + 1]));
+                    let layers = probe.layers_along([p.x, p.y, p.z], [along.x, along.y, along.z], reach);
+                    layers.map(|[least, most]| least < 0 || most > 1) == Some(want)
+                };
+                places.iter().copied().filter(|&p| along.iter().all(|&along| says(p, along))).collect()
+            })
+            .map_err(|e| crate::body::ops_failure(LINES, e))?;
+        // A line cut short by a stop has no answer, which is not a "no".
+        if stopped() {
+            return Err(crate::body::ops_failure(LINES, solidcore_ops::Error::Cancelled));
+        }
+        Ok(said)
     };
-    for p in places {
-        let mut said = 0;
-        for lean in LEANS {
-            if unless_stopped(twice(moved, p, lean))?.flatten() == Some(true) && unless_stopped(twice(body, p, lean))?.flatten() == Some(false) {
-                said += 1;
-            }
-        }
-        if said == LEANS.len() {
-            return Ok(true);
-        }
+    let twice = unless_stopped(all_say(moved, &places, true))?.unwrap_or_default();
+    if twice.is_empty() {
+        return Ok(false);
     }
-    Ok(false)
+    Ok(unless_stopped(all_say(body, &twice, false))?.is_some_and(|p| !p.is_empty()))
 }
 
 /// Whether the moved face came to lie where it cannot. Where it moved into the body it takes

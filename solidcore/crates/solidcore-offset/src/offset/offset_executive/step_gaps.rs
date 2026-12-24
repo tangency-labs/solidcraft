@@ -57,6 +57,32 @@ use crate::topology::{vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "offset::offset_executive::step_gaps";
 
+/// Which gaps in an offset face's loops the gap search closes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LoopGaps {
+    /// Those past ten times the edges' tolerance, as the fork does: a narrower one stays, and
+    /// the edge's and its corner's tolerances grow over it.
+    #[default]
+    PastTenTolerances,
+    /// (not upstream, solidcraft#37182) Those past the edges' tolerance, for a shell whose faces
+    /// did not merge with the narrower ones left. Where a chamfer's edge turns slightly just as
+    /// the face beside it bends into a round, the two corners of the inset lie apart by
+    /// `wall tan(turn) tan(22.5 deg)` for a chamfer of 45 degrees, and the inset of the flat face
+    /// has the short edge between them. A corner grown over both of them on the round's inset
+    /// reaches that edge's other end, and the two faces do not merge.
+    PastTolerance,
+}
+
+impl LoopGaps {
+    /// The widest gap left open beside edges of tolerance `edge_tolerance`.
+    fn left_open(self, edge_tolerance: f64) -> f64 {
+        match self {
+            Self::PastTenTolerances => 10.0 * edge_tolerance,
+            Self::PastTolerance => edge_tolerance,
+        }
+    }
+}
+
 /// The gap search's passes per face (the fork's `lGuard`).
 const MAX_GAP_PASSES: usize = 64;
 
@@ -699,7 +725,9 @@ impl OffsetExecutive {
                         let tol_next = b
                             .edge(eu::edge(b, next)?.ok_or_else(|| null("edge use without edge"))?)?
                             .tolerance;
-                        let tol = 10.0 * max2(max2(tol_this, tol_next), approx_tol);
+                        let tol = self
+                            .loop_gaps
+                            .left_open(max2(max2(tol_this, tol_next), approx_tol));
                         let end = point_at(kernel, b, this, 1.0)?;
                         let start = point_at(kernel, b, next, 0.0)?;
                         if end.distance(start) <= tol {

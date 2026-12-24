@@ -121,7 +121,7 @@ impl OpenSteps {
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
-        let visibility = std::mem::take(&mut doc.visibility);
+        let visibility = doc.take_visibility();
         let doc = Arc::new(doc);
         let marker = doc.marker;
         let stop = marker.unwrap_or(usize::MAX).min(doc.features.len());

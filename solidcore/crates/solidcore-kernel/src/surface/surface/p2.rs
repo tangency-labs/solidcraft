@@ -5109,6 +5109,14 @@ impl Surface {
                 return Ok(());
             }
         }
+        // (not upstream, #36877) two walls read back from records, tangent
+        // along one ruling
+        if let Some(r) =
+            crate::surface::surf_of_extrusion::p2::tangent_ruling(k, self, other, approx_tol_3d)?
+        {
+            *out = SurfaceIntersection::from(r);
+            return Ok(());
+        }
         match self.kind_with_nurb(k)? {
             SurfaceKind::Plane(p) => crate::surface::plane::p2::global_surface_intersect_into(
                 k,

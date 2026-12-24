@@ -292,8 +292,9 @@ impl S3 {
 
     /// The recognised quadric or torus as a revolution chart: closed-form inversion and exact
     /// points for trimming, whatever record (spline, rational spline) the face was stored as.
-    /// `h` bounds the axial extent of cylinders and cones (the face's boundary along the axis);
-    /// `toward` points from a sphere's centre to the face.
+    /// `h` bounds the axial extent of cylinders and cones (the face's boundary along the axis) and
+    /// the tube angle of a torus ([`outer_tube`], or a whole turn); `toward` points from a sphere's
+    /// centre to the face.
     pub fn from_analytic(an: &Analytic, h: [f64; 2], toward: Vec3) -> Option<S3> {
         let rev = match *an {
             Analytic::Cylinder { p, a, r } => {
@@ -353,7 +354,7 @@ impl S3 {
                         x: e1,
                         y: a,
                         r: [minor, minor],
-                        range: [0., TAU],
+                        range: h,
                     },
                     [0., TAU],
                 )
@@ -421,7 +422,9 @@ impl S3 {
     /// Silhouette points of a revolution for direction `d`, traced along the profile: at each
     /// profile parameter the normal is perpendicular to `d` at up to two angles. Returns
     /// polylines of exact points with their chord deviation, and exact circles when `d` is the axis.
-    pub fn rev_silhouette(&self, d: Vec3) -> Vec<(C3, f64)> {
+    /// With each curve come its turns: the parameters where it may pass from in front to behind on
+    /// the surface itself, touching another silhouette there rather than crossing it.
+    pub fn rev_silhouette(&self, d: Vec3) -> Vec<(C3, f64, Vec<f64>)> {
         let S3::Rev(r) = self else { return Vec::new() };
         r.silhouette(d)
     }
@@ -790,6 +793,21 @@ pub(crate) fn ball_sphere(face: &Face) -> Result<Option<Analytic>, HlrError> {
 /// Steps per direction when a face's NURBS form is read back onto its label: along a direction
 /// that turns (at most a turn, in rational quarter arcs) each step stays well within half a turn.
 const FORM_STEPS: usize = 16;
+
+/// The tube angles of a torus that lie on the outside of its axis, where the distance from the axis
+/// is `major + minor cos s >= 0`: a whole turn on a ring torus, and the angles between the two points
+/// where the tube's circle meets the axis when the ring radius is the smaller. Past them the circle
+/// comes round on the other side of the axis and turns into a second, inner sheet, only
+/// `2 major cos s` inside the first: a chart over both has two answers for a point (#38159). A
+/// recognised patch is on the outer sheet, as [`Analytic::distance`] measures it.
+pub(crate) fn outer_tube(major: f64, minor: f64) -> [f64; 2] {
+    if major < minor {
+        let axis = det::acos(-major / minor);
+        [-axis, axis]
+    } else {
+        [0., TAU]
+    }
+}
 
 /// The angle `x` on the turn nearest `near`.
 fn unwrapped(x: f64, near: f64) -> f64 {
@@ -1292,7 +1310,7 @@ impl Rev {
     }
 
     /// cos(theta - phi) = dr (a.d) / (dh rho) along the profile; see `S3::rev_silhouette`.
-    fn silhouette(&self, d: Vec3) -> Vec<(C3, f64)> {
+    fn silhouette(&self, d: Vec3) -> Vec<(C3, f64, Vec<f64>)> {
         let (d1, d2, da) = (d.dot(self.e1), d.dot(self.e2), d.dot(self.a));
         let rho = (d1 * d1 + d2 * d2).sqrt();
         let phi = det::atan2(d2, d1);
@@ -1323,15 +1341,19 @@ impl Rev {
                             range: [0., TAU],
                         },
                         0.,
+                        Vec::new(),
                     ));
                 }
             }
             return out;
         }
+        // Where the profile runs radially (dh = 0), seen square to the axis.
+        let mut level = Vec::new();
         if da.abs() <= 1e-12 {
             // Square to the axis: where the profile runs radially (dh = 0) the normal is the
             // axis, square to d for every angle, so the whole parallel circle is a silhouette.
-            for s0 in self.roots(&ss, 1) {
+            level = self.roots(&ss, 1);
+            for &s0 in &level {
                 let [r, h] = self.rh(s0);
                 if r > 1e-12 {
                     out.push((
@@ -1343,6 +1365,7 @@ impl Rev {
                             range: [0., TAU],
                         },
                         0.,
+                        Vec::new(),
                     ));
                 }
             }
@@ -1354,7 +1377,10 @@ impl Rev {
             // Square to the axis the silhouette is where the meridian plane faces d sideways:
             // h' (d1 cos θ + d2 sin θ) = r' (a.d) = 0 at θ = φ ± π/2 for every profile point.
             // A profile in one half-plane through the axis is then the silhouette turned there,
-            // exactly: the profile curve itself under a rotation.
+            // exactly: the profile curve itself under a rotation. Along d the
+            // surface curves with its parallel circle: the line of sight stays outside the body
+            // where the normal points away from the axis, and enters it where the normal points to
+            // the axis. That changes only where dh = 0, on the parallel circle found above.
             if let Some(at) = self.meridian_angle() {
                 for sign in [1., -1.] {
                     let turn = phi + sign * std::f64::consts::FRAC_PI_2 - at;
@@ -1363,7 +1389,7 @@ impl Rev {
                     let dir = move |v: Vec3| v * c + a.cross(v) * s + a * (a.dot(v) * (1. - c));
                     let point = move |p: Vec3| o + dir(p - o);
                     if let Ok(turned) = self.profile.placed(&point, &dir) {
-                        out.push((turned, 0.));
+                        out.push((turned, 0., level.clone()));
                     }
                 }
                 return out;
@@ -1397,7 +1423,7 @@ impl Rev {
         // One polyline per branch while |c| <= 1.
         for sign in [1., -1.] {
             let mut run: Vec<f64> = Vec::new();
-            let flush = |run: &mut Vec<f64>, out: &mut Vec<(C3, f64)>| {
+            let flush = |run: &mut Vec<f64>, out: &mut Vec<(C3, f64, Vec<f64>)>| {
                 if run.len() >= 2 {
                     for _ in 0..40 {
                         let mut next = Vec::new();
@@ -1433,7 +1459,7 @@ impl Rev {
                         };
                         dev = dev.max(at(sign, 0.5 * (a + b)).dist_to_segment(*pa, *pb));
                     }
-                    out.push((C3::Polyline(pts), dev));
+                    out.push((C3::Polyline(pts), dev, Vec::new()));
                 }
                 run.clear();
             };

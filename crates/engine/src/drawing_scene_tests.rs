@@ -3296,6 +3296,7 @@ fn a_replys_text_and_fonts_keep_to_its_schema() {
         fills: Vec::new(),
         notes: Vec::new(),
         annotation_failures: Vec::new(),
+        auto_marks: Vec::new(),
         balloons: Vec::new(),
         tables: Vec::new(),
         tags: Vec::new(),
@@ -6610,8 +6611,14 @@ fn centre_annotations_respect_the_cumulative_paper_budget() {
     let count = (MAX_RECORDS - assembly.records - 4) / 2;
     let filler = Group { object: front, kind: ObjectKind::View, items: vec![stroke.clone(); count] };
     assembly.add(&filler, &[], Vec2::ZERO, DrawnFor::View).unwrap_or_else(|_| panic!("filler fits"));
-    let mark =
-        |object, kind, count| Mark { object, view: front, kind, group: Some(Group { object, kind, items: vec![stroke.clone(); count] }), why: None };
+    let mark = |object, kind, count| Mark {
+        object,
+        view: front,
+        kind,
+        group: Some(Group { object, kind, items: vec![stroke.clone(); count] }),
+        why: None,
+        rim: None,
+    };
     assembly.add_centre_annotations([mark(1, ObjectKind::CentreMark, 2), mark(2, ObjectKind::CentreLine, 1)]);
     assert_eq!(assembly.annotation_failures.len(), 1);
     let failure = &assembly.annotation_failures[0];
@@ -6912,6 +6919,51 @@ fn excluding_a_shafts_rim_drops_its_centre_line_only() {
     let reference = excluded["exclusions"][0]["reference"].clone();
     run(&mut s, "drawing.auto_center_mark.include", json!({"view": view, "reference": reference}));
     assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 2);
+}
+
+/// The sheet names each automatic centre line by its rim (#34859): a pick on its stroke finds it,
+/// hiding it by that name drops it alone in one undo step, and `include` with `all` brings every
+/// hidden one back in one more.
+#[test]
+fn an_automatic_line_picked_on_the_sheet_hides_alone_and_all_come_back() {
+    let mut s = shaft();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 60, "base": [0, 0, 40], "axis": "X", "body_name": "Pin", "operation": "new"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let view = ids::encode(front);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true}));
+    let lines = |s: &mut Session| settled(s, sheet).auto_marks.iter().filter(|mark| mark.view == front && mark.line).cloned().collect::<Vec<_>>();
+    let shown = lines(&mut s);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    // A point on the first line's stroke, half way along it, picks that line and no other.
+    let picked = &shown[0];
+    let Some(Item::Stroke { path, .. }) = picked.items.first() else { panic!("a centre line is a stroke: {picked:?}") };
+    let seg = path.first().unwrap();
+    let on = seg.mid();
+    assert_eq!(auto_mark_hit(&shown, on, 0.5), Some(0));
+    assert_eq!(auto_mark_hit(&shown, on + Vec2::new(0.0, 30.0), 0.5), None, "away from both lines");
+    let reference = serde_json::to_value(&picked.reference).unwrap();
+    let steps = s.undo.len();
+    let hidden = run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "reference": reference}));
+    assert_eq!(hidden["exclusions"][0]["status"], "ok", "{hidden}");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let left = lines(&mut s);
+    assert_eq!(left.len(), 1);
+    assert_ne!(left[0].reference, picked.reference, "the other line stays");
+    let other = serde_json::to_value(&left[0].reference).unwrap();
+    run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "reference": other}));
+    assert!(lines(&mut s).is_empty());
+    // A rim named twice, or neither way, is refused; so is an include that names none.
+    let both = json!({"view": view, "reference": reference, "edge": [0.0, 7.0710678118654755, 7.0710678118654755]});
+    assert!(s.execute("drawing.auto_center_mark.exclude", &both).is_err());
+    assert!(s.execute("drawing.auto_center_mark.exclude", &json!({"view": view})).is_err());
+    assert!(s.execute("drawing.auto_center_mark.include", &json!({"view": view})).is_err());
+    let steps = s.undo.len();
+    let shown_again = run(&mut s, "drawing.auto_center_mark.include", json!({"view": view, "all": true}));
+    assert_eq!(shown_again["exclusions"], json!([]), "{shown_again}");
+    assert_eq!(s.undo.len(), steps + 1, "every hidden line back in one undo step");
+    assert_eq!(lines(&mut s).len(), 2);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(lines(&mut s).is_empty(), "undo hides both again");
 }
 
 /// A turned view turns the centre line with its shaft: it stays on the axis as the view draws it.
@@ -9384,7 +9436,7 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
             for column in 0..30 {
                 let centre = Vec2::new(35.0 + 10.0 * f64::from(column), 35.0 + 10.0 * f64::from(row));
                 let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group, is_iso_a_sheet(sheet)).unwrap();
-                annotations.push(Mark { object: view, view, kind: ObjectKind::CentreMark, group: Some(group), why: None });
+                annotations.push(Mark { object: view, view, kind: ObjectKind::CentreMark, group: Some(group), why: None, rim: None });
                 let crossing = centre + Vec2::X;
                 assembly.gap_obstacles.lines.push((crossing - Vec2::Y * 0.5, crossing + Vec2::Y * 0.5));
                 let text = centre + Vec2::new(3.0, 3.0);

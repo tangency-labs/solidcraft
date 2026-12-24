@@ -1080,7 +1080,8 @@ pub(crate) fn feature_tooltip(
         let distance = format!("{distance:.6}");
         lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
     }
-    lines.extend(result.map(|r| format!("{:.1} ms", r.ms)));
+    // No time for a feature taken from a design file that keeps none (#33202).
+    lines.extend(result.and_then(FeatureResult::time_ms).map(|ms| format!("{ms:.1} ms")));
     lines.push(tr!("timeline.feature_hint").to_string());
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
 }
@@ -1230,10 +1231,28 @@ pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
 /// saved model is rebuilt beside it, and before the rebuild is taken (seconds).
 const OPEN_REBUILD_IDLE: f32 = 1.5;
 
+/// The feature open for editing: in its window (Edit Feature), or the sketch being drawn on.
+pub(crate) fn editing_feature(app: &SolveApp) -> Option<u64> {
+    app.dialog.as_ref().and_then(|d| d.editing.map(|(id, _)| id)).or(app.session.active_sketch)
+}
+
+/// Keeps the feature last open for editing, so the History marks it after its window closes.
+pub(crate) fn tick_last_edited(app: &mut SolveApp) {
+    if let Some(id) = editing_feature(app) {
+        app.tree.last_edited = Some((app.session.uid, id));
+    }
+}
+
+/// Whether `id` was the last feature open for editing and nothing is open now.
+pub(crate) fn last_edited(app: &SolveApp, id: u64) -> bool {
+    app.tree.last_edited == Some((app.session.uid, id)) && editing_feature(app).is_none()
+}
+
 /// A design that opened as another build's saved model is the user's at once, while this build
 /// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
 /// the window has been idle a moment (no input, no file being read or saved, no feature editor
 /// open), so it never competes with what the user does first, and taken on an idle frame too.
+///
 /// The running rebuild asks for no frames: it wakes the window once when it ends, and a body that
 /// came out differently is said on the status line with the feature that made it.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
@@ -2088,8 +2107,11 @@ impl history_bar::Contents for BarSteps<'_> {
                 icon_accent: self.rows.accents.get(at).copied().flatten(),
                 state: history_bar::StepState {
                     selected: picked.contains(id),
+                    editing: editing_feature(app) == Some(*id),
+                    recent: last_edited(app, *id),
                     highlighted: strip.from_view.contains(&Some(*id)),
-                    rolled_back: rolled,
+                    // Edit Feature rolls back to before the feature it opens, which is not faded for it.
+                    rolled_back: rolled && editing_feature(app) != Some(*id),
                     suppressed: *suppressed,
                     last_done: at + 1 == self.marker,
                 },
@@ -2772,6 +2794,29 @@ mod tests {
         let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
         let ja_expected = solidcraft_ui_text::Locale::for_language("ja").text("cmd.component_capture_position");
         assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
+    }
+
+    /// A design file whose model cache holds every state keeps no evaluation times, so that its
+    /// bytes do not follow how fast the features ran (#33202): a feature taken from it shows no
+    /// time, not "0.0 ms", until it is evaluated again.
+    #[test]
+    fn a_feature_taken_from_a_saved_design_shows_no_time_until_it_is_evaluated_again() {
+        use solidcraft_engine::Session;
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 40, "height": 10, "name": "Block"})).unwrap();
+        let id = s.doc.find_feature("Block").unwrap().id;
+        let time = |s: &Session| {
+            let tip = super::feature_tooltip("Block", "BoxFeature", s.model.result(id), false, None, None);
+            tip.tail.lines().find(|line| line.ends_with(" ms")).map(str::to_owned)
+        };
+        assert!(time(&s).is_some(), "evaluated here: {:?}", s.model.result(id).map(|r| r.ms));
+        let bytes = s.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).unwrap();
+        let kept = solidcraft_engine::io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().geometry().unwrap();
+        let mut reopened = Session::opened(solidcraft_engine::io::read_design(&bytes).unwrap(), Some(&kept));
+        assert_eq!(reopened.model.recomputed, 0, "taken from the file, not evaluated");
+        assert_eq!(time(&reopened), None, "no time is known for a feature taken from the file");
+        reopened.execute("timeline.edit", &json!({"feature": "Block", "set": {"height": "12"}})).unwrap();
+        assert!(time(&reopened).is_some(), "evaluated again: {:?}", reopened.model.result(id).map(|r| r.ms));
     }
 
     fn two_boxes(left: bool) -> Harness {
@@ -4900,6 +4945,68 @@ mod tests {
                     if marker.contains(c.center) && c.fill == t.timeline && c.stroke == egui::Stroke::new(t.space_2, accent.color))));
             }
         }
+    }
+
+    /// The History marks the feature open in its window, and after its window closes it keeps
+    /// marking the one that was last open.
+    #[test]
+    fn the_feature_open_for_editing_is_marked_and_the_last_one_edited_stays_marked() {
+        let mut h = two_boxes(false);
+        let (first, second) = (h.app.session.doc.features[0].clone(), h.app.session.doc.features[1].id);
+        assert!(super::editing_feature(&h.app).is_none() && !super::last_edited(&h.app, first.id));
+        h.call("ui.editFeature", json!({"feature": first.name}));
+        h.settle();
+        assert_eq!(super::editing_feature(&h.app), Some(first.id), "open in its window");
+        assert!(!super::last_edited(&h.app, first.id), "an open one is drawn as open, not as the last");
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(super::editing_feature(&h.app).is_none(), "closed");
+        assert!(super::last_edited(&h.app, first.id) && !super::last_edited(&h.app, second), "the first stays marked");
+    }
+
+    /// Edit Feature rolls the History back to before the feature, whose chip stays at full strength
+    /// while the steps after it are faded.
+    #[test]
+    fn the_chip_of_the_feature_open_for_editing_is_not_faded() {
+        let mut h = two_boxes(false);
+        let first = h.app.session.doc.features[0].name.clone();
+        h.call("ui.editFeature", json!({"feature": first}));
+        h.settle();
+        let t = solidcraft_theme::Tokens::get();
+        let accent = crate::workspace::tab_accent(&t, &h.app.ui.tab);
+        let ctx = crate::fonts::test_context();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::panel_inline(&mut h.app, ui));
+        out.textures_delta.clear();
+        let chips: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.size() == egui::vec2(28.0, 28.0) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chips.len(), 2);
+        assert_eq!((chips[0].fill, chips[0].stroke.color), (accent.color.gamma_multiply(0.4), accent.color), "the open one");
+        assert_eq!(chips[1].stroke.color, t.border.gamma_multiply(0.42), "the step after it");
+    }
+
+    /// Feature numbers start again in every design, so another design's feature with the same
+    /// number carries no mark.
+    #[test]
+    fn the_last_edited_mark_stays_in_its_own_design() {
+        let mut h = two_boxes(false);
+        let first = h.app.session.doc.features[0].clone();
+        h.call("ui.editFeature", json!({"feature": first.name}));
+        h.settle();
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(super::last_edited(&h.app, first.id));
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        let other = h.app.session.doc.features[0].id;
+        assert_eq!(other, first.id, "the same number in the second design");
+        assert!(!super::last_edited(&h.app, other), "nobody edited this one");
     }
 
     /// Boxes named `names`, in that order, nothing selected.

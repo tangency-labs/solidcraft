@@ -1,0 +1,144 @@
+//! Constant-radius rounds of two parallel edges of a convex flat-faced solid that share neither
+//! of their faces: whether the two remove a common part of it.
+//!
+//! Each round removes what lies past its cylinder in the corner its edge's two faces make, on
+//! those faces carried on where the radius is larger than a face. A blend builds each of the two
+//! on its own, with no crease between their cylinders, so where they remove a common point its
+//! faces run through each other.
+
+use crate::vector::{cross, dot, length};
+
+/// A flat face of the solid: its outward unit normal and a point of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Side {
+    /// The outward unit normal.
+    pub normal: [f64; 3],
+    /// A point of the face's plane.
+    pub at: [f64; 3],
+}
+
+/// A straight convex edge of the solid and the outward unit normals of its two faces.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundedEdge {
+    /// The edge's end points.
+    pub ends: [[f64; 3]; 2],
+    /// The outward unit normals of the faces the round rolls on.
+    pub normals: [[f64; 3]; 2],
+}
+
+/// Whether no vertex of a flat-faced solid lies in front of any of its faces by more than `tol`:
+/// the solid is then the convex one those faces' planes bound.
+#[must_use]
+pub fn is_convex(sides: &[Side], vertices: &[[f64; 3]], tol: f64) -> bool {
+    sides
+        .iter()
+        .all(|s| vertices.iter().all(|&v| dot(sub(v, s.at), s.normal) <= tol))
+}
+
+/// Whether the rounds of radius `radius` of `first` and `second`, two parallel edges of the
+/// convex solid bounded by `sides` with the corners `vertices`, remove a common part of it.
+///
+/// It is proved by a point of the solid that one round removes and the other removes or
+/// touches: a vertex both remove by more than `tol`, or a point of one round's line of contact
+/// that the other removes by more than `tol`. So rounds that only just meet are not said to
+/// overlap. `false` as well where one round removes the other's edge and keeps its own: the
+/// other round is then of an edge that is gone.
+#[must_use]
+pub fn rounds_overlap(
+    sides: &[Side],
+    vertices: &[[f64; 3]],
+    first: &RoundedEdge,
+    second: &RoundedEdge,
+    radius: f64,
+    tol: f64,
+) -> bool {
+    let (Some(a), Some(b)) = (Round::new(first, radius), Round::new(second, radius)) else {
+        return false;
+    };
+    if length(cross(a.along, b.along)) > 1e-9
+        || a.removes(b.middle, tol) != b.removes(a.middle, tol)
+    {
+        return false;
+    }
+    let inside = |q: [f64; 3]| sides.iter().all(|s| dot(sub(q, s.at), s.normal) <= tol);
+    let corner = vertices
+        .iter()
+        .any(|&v| a.removes(v, tol) && b.removes(v, tol));
+    let contact = |of: &Round, other: &Round| {
+        of.contacts()
+            .into_iter()
+            .any(|q| inside(q) && other.removes(q, tol))
+    };
+    corner || contact(&a, &b) || contact(&b, &a)
+}
+
+/// The round of one edge, in the plane square to the edge through its middle.
+struct Round {
+    /// The unit direction of the edge.
+    along: [f64; 3],
+    middle: [f64; 3],
+    /// The point of the cylinder's axis level with `middle`.
+    centre: [f64; 3],
+    normals: [[f64; 3]; 2],
+    /// The cosine of the angle between the two normals.
+    cos: f64,
+    radius: f64,
+}
+
+impl Round {
+    fn new(edge: &RoundedEdge, radius: f64) -> Option<Round> {
+        let [p, q] = edge.ends;
+        let [n, m] = edge.normals;
+        let run = sub(q, p);
+        let len = length(run);
+        let cos = dot(n, m);
+        // a zero edge, or two faces in line with each other, has no round
+        if len.is_nan() || len <= 0.0 || cos.is_nan() || cos.abs() >= 1.0 - 1e-12 {
+            return None;
+        }
+        let middle = [0, 1, 2].map(|i| f64::midpoint(at(p, i), at(q, i)));
+        // `radius` behind both faces: (centre - middle) · normal = -radius for each
+        let centre =
+            [0, 1, 2].map(|i| at(middle, i) - (at(n, i) + at(m, i)) * radius / (1.0 + cos));
+        Some(Round {
+            along: run.map(|x| x / len),
+            middle,
+            centre,
+            normals: edge.normals,
+            cos,
+            radius,
+        })
+    }
+
+    /// Whether the round removes `q`: `q` lies in the corner from the axis between the two
+    /// normals, more than `tol` past the cylinder.
+    fn removes(&self, q: [f64; 3], tol: f64) -> bool {
+        let w = sub(q, self.centre);
+        let slide = dot(w, self.along);
+        let w = [0, 1, 2].map(|i| at(w, i) - at(self.along, i) * slide);
+        let [n, m] = self.normals;
+        let (x, y) = (dot(w, n), dot(w, m));
+        // w = α n + β m, with α and β of the signs of these (1 - cos² is positive)
+        x - self.cos * y > 0.0 && y - self.cos * x > 0.0 && length(w) > self.radius + tol
+    }
+
+    /// The points where the cylinder touches the two faces, level with the edge's middle.
+    fn contacts(&self) -> [[f64; 3]; 2] {
+        self.normals
+            .map(|n| [0, 1, 2].map(|i| at(self.centre, i) + at(n, i) * self.radius))
+    }
+}
+
+/// Component `i` (0, 1 or 2) of `v`.
+fn at(v: [f64; 3], i: usize) -> f64 {
+    let [x, y, z] = v;
+    match i {
+        0 => x,
+        1 => y,
+        _ => z,
+    }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|i| at(a, i) - at(b, i))
+}

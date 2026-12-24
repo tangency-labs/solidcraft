@@ -144,6 +144,7 @@ pub use group::GroupMade;
 pub use group::GroupMembers;
 pub use group::GroupOpen;
 pub use group::GroupScale;
+pub use group::GroupText;
 pub use group::MAX_GROUP_CURVES;
 pub use group::MAX_GROUP_NAME;
 pub use group::Released;

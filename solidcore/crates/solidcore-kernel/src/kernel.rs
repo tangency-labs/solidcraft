@@ -462,6 +462,11 @@ pub struct Caches {
     /// upstream's contact. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
     /// kernel option.
     pub(crate) loose_vertex_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38310): whether a round is run on past an end
+    /// where a curved side comes back, and whether one was ([`Kernel::with_rim_reach`]).
+    /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) no_rim_reach: Cell<bool>,
+    pub(crate) took_rim_reach: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
@@ -485,6 +490,8 @@ impl Default for Caches {
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
+            no_rim_reach: Cell::new(false),
+            took_rim_reach: Cell::new(false),
             contacts: ContactReadings::default(),
         }
     }
@@ -506,6 +513,7 @@ impl Caches {
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
+            no_rim_reach: Cell::new(self.no_rim_reach.get()),
             contacts: self.contacts.clone(),
             ..Self::default()
         };
@@ -3055,6 +3063,7 @@ impl Kernel {
                 ),
                 // (a boolean's workers classify as the boolean does)
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
+                no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
                 ..Caches::default()
@@ -3293,6 +3302,29 @@ impl Kernel {
         let out = f(self);
         self.caches.loose_vertex_reach.set(held);
         out
+    }
+
+    /// Runs `f` with rounds run on past an end where a curved side comes back (`on`) or not,
+    /// and gives with its result whether one was; then restores the previous mode
+    /// (tangency-labs/solidcraft#38310).
+    pub fn with_rim_reach<T>(&mut self, on: bool, f: impl FnOnce(&mut Kernel) -> T) -> (T, bool) {
+        let held = self.caches.no_rim_reach.replace(!on);
+        let taken = self.caches.took_rim_reach.replace(false);
+        let out = f(self);
+        self.caches.no_rim_reach.set(held);
+        (out, self.caches.took_rim_reach.replace(taken))
+    }
+
+    /// Whether rounds are run on past an end where a curved side comes back
+    /// ([`Self::with_rim_reach`]).
+    #[must_use]
+    pub fn runs_on_to_rims(&self) -> bool {
+        !self.caches.no_rim_reach.get()
+    }
+
+    /// Notes that a round is run on so ([`Self::with_rim_reach`]).
+    pub fn note_rim_reach(&self) {
+        self.caches.took_rim_reach.set(true);
     }
 
     /// How this kernel's intersections read a contact that could be a touching line or a

@@ -7,6 +7,7 @@ use solidcore_kernel::{Result, SolidError, Vec3};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
+pub mod bridge;
 pub mod extrusion;
 pub mod projection;
 pub mod pull;

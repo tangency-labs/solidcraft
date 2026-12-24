@@ -594,6 +594,316 @@ fn a_parameter_added_while_the_editor_is_open_keeps_the_designs_poses() {
     assert_eq!(occurrence(&session, "B").transform, moved, "the design keeps the pose it had when the editor opened");
 }
 
+/// A block of 2 x 3 x 4 = 24 mm3, a 30 x 20 mm sketch extruded by the parameter `thickness`
+/// (10 mm) and a 1 mm3 cube after it, with the extrude's editor open. The whole design is
+/// 24 + 600 x thickness + 1 mm3: 6025 at 10 mm. The commands make the distance `thickness * 2`.
+fn parameter_editor() -> (Session, Session, Session, Vec<(String, serde_json::Value)>) {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"corner":[-10,0,0],"length":2,"width":3,"height":4,"body_name":"Other"})).unwrap();
+    session.execute("parameters.add", &json!({"name":"thickness","expression":"10 mm"})).unwrap();
+    session.execute("parameters.add", &json!({"name":"spare","expression":"3 mm"})).unwrap();
+    let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[30,20]})).unwrap();
+    session.execute("sketch.finish", &json!({})).unwrap();
+    let feature = session.execute("solid.extrude", &json!({"distance":"thickness","operation":"new"})).unwrap()["feature"].as_u64().unwrap();
+    session.execute("solid.box", &json!({"corner":[-20,0,0],"length":1,"width":1,"height":1})).unwrap();
+    assert_editor_volume(&mut session, 6025.0);
+    let original = session.scratch();
+    // The UI's temporary rollback does not create an undo step.
+    let undo = std::mem::take(&mut session.undo);
+    session.execute("timeline.roll_to", &json!({"position":2})).unwrap();
+    session.undo = undo;
+    let source = session.scratch();
+    let commands = vec![(
+        "timeline.redefine".into(),
+        json!({"feature":feature,"command":"solid.extrude","params":{"sketch":sketch,"profiles":"all","distance":"thickness * 2","operation":"new"}}),
+    )];
+    (session, source, original, commands)
+}
+
+fn parameter(session: &Session, name: &str) -> Option<String> {
+    session.doc.params.iter().find(|param| param.name == name).map(|param| param.expr.clone())
+}
+
+/// #38464: a parameter given another value while the feature editor is open is the user's edit
+/// outside the editor. OK applies the feature edit with the new value and brings the later
+/// features back; Undo takes back the feature edit first, then the value.
+#[test]
+fn a_parameter_value_changed_while_the_editor_is_open_keeps_the_edit() {
+    for change in [json!({"name":"thickness","expression":"15 mm"}), json!({"changes":{"thickness":"15 mm"}})] {
+        let (mut session, source, original, commands) = parameter_editor();
+        let history = session.undo.len();
+        session.execute("parameters.change", &change).unwrap();
+        let prepared = session.scratch().compute_editor_commands(&commands, &source, original).unwrap_or_else(|error| panic!("{change}: {error}"));
+        session.accept_commands(prepared).unwrap();
+        assert_eq!(session.undo.len(), history + 2, "the value and the feature edit are separate undo steps");
+        // 24 + 600 x 30 + 1.
+        assert_editor_volume(&mut session, 18025.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(parameter(&session, "thickness").as_deref(), Some("15 mm"), "undoing the edit keeps the new value");
+        // 24 + 600 x 15 + 1.
+        assert_editor_volume(&mut session, 9025.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(parameter(&session, "thickness").as_deref(), Some("10 mm"));
+        assert_editor_volume(&mut session, 6025.0);
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_editor_volume(&mut session, 9025.0);
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_editor_volume(&mut session, 18025.0);
+    }
+}
+
+/// #38464: Cancel leaves the parameter with its new value and brings the later features back with
+/// it. Each value set meanwhile, and a hide between them, stays an undo step of the whole design.
+#[test]
+fn cancelling_after_a_parameter_value_changed_keeps_the_value() {
+    let (mut session, source, original, _commands) = parameter_editor();
+    let shown = session.visibility.clone();
+    session.execute("parameters.change", &json!({"name":"thickness","expression":"12 mm"})).unwrap();
+    session.execute("browser.visibility", &json!({"items":["XY"],"visible":false})).unwrap();
+    let hidden = session.visibility.clone();
+    session.execute("parameters.change", &json!({"name":"thickness","expression":"15 mm"})).unwrap();
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    assert_eq!(parameter(&session, "thickness").as_deref(), Some("15 mm"), "Cancel does not take the value back");
+    assert_editor_volume(&mut session, 9025.0);
+    session.execute("edit.undo", &json!({})).unwrap();
+    // 24 + 600 x 12 + 1.
+    assert_editor_volume(&mut session, 7225.0);
+    assert_eq!(session.visibility, hidden);
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_editor_volume(&mut session, 7225.0);
+    assert_eq!(session.visibility, shown);
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_editor_volume(&mut session, 6025.0);
+    for volume in [7225.0, 7225.0, 9025.0] {
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_editor_volume(&mut session, volume);
+    }
+}
+
+/// #38464: what else the parameters list does to a parameter (a name, a comment, deleting one
+/// nothing uses) keeps the editor working too. An edit that still names a parameter by its old
+/// name is refused as any unknown name is, and the editor can still be cancelled.
+#[test]
+fn a_parameter_renamed_commented_or_deleted_while_the_editor_is_open_keeps_the_editor() {
+    let (mut session, source, original, mut commands) = parameter_editor();
+    session.execute("parameters.rename", &json!({"name":"thickness","new_name":"depth"})).unwrap();
+    session.execute("parameters.comment", &json!({"name":"depth","comment":"plate"})).unwrap();
+    session.execute("parameters.delete", &json!({"name":"spare"})).unwrap();
+    let live = session.doc.clone();
+    let refused = session.scratch().compute_editor_commands(&commands, &source, original.scratch());
+    let why = refused.err().map(|error| error.to_string()).unwrap_or_default();
+    assert!(why.contains("thickness"), "the old name is refused: {why:?}");
+    assert!(Arc::ptr_eq(&session.doc, &live));
+    // The same edit by the new name goes through.
+    commands[0].1["params"]["distance"] = json!("depth * 2");
+    let prepared = session.scratch().compute_editor_commands(&commands, &source, original.scratch()).unwrap();
+    // 24 + 600 x 20 + 1.
+    let volume = prepared.computed.scratch().execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 12025.0).abs() < 1e-6, "{volume}");
+    drop(prepared);
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    assert_editor_volume(&mut session, 6025.0);
+    assert_eq!(parameter(&session, "depth").as_deref(), Some("10 mm"));
+    assert_eq!(parameter(&session, "spare"), None);
+    for _ in 0..3 {
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_editor_volume(&mut session, 6025.0);
+    }
+    assert_eq!(parameter(&session, "thickness").as_deref(), Some("10 mm"));
+    assert_eq!(parameter(&session, "spare").as_deref(), Some("3 mm"));
+}
+
+/// #38464: a value the edited feature cannot be built with does not hold the editor open. Cancel
+/// brings the later features back with the feature failing, as the value would without the
+/// editor, and OK with a distance that works mends it.
+#[test]
+fn a_parameter_value_that_fails_the_edited_feature_still_closes_the_editor() {
+    let (mut session, source, original, mut commands) = parameter_editor();
+    let feature = commands[0].1["feature"].as_u64().unwrap();
+    session.execute("parameters.change", &json!({"name":"thickness","expression":"0 mm"})).unwrap();
+    commands[0].1["params"]["distance"] = json!("20 mm");
+    let prepared = session.scratch().compute_editor_commands(&commands, &source, original.scratch()).unwrap();
+    // 24 + 600 x 20 + 1.
+    let volume = prepared.computed.scratch().execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 12025.0).abs() < 1e-6, "{volume}");
+    drop(prepared);
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    assert!(session.model.result(feature).unwrap().error.is_some(), "the extrude of 0 mm fails");
+    // The two boxes only: 24 + 1.
+    assert_editor_volume(&mut session, 25.0);
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_editor_volume(&mut session, 6025.0);
+}
+
+/// #38464: a value undone while the editor is open leaves the design as the editor found it, and
+/// Redo after the Cancel brings the value back to the whole design.
+#[test]
+fn a_parameter_value_undone_while_the_editor_is_open_allows_cancel() {
+    let (mut session, source, original, _commands) = parameter_editor();
+    session.execute("parameters.change", &json!({"name":"thickness","expression":"15 mm"})).unwrap();
+    session.execute("edit.undo", &json!({})).unwrap();
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    assert_editor_volume(&mut session, 6025.0);
+    session.execute("edit.redo", &json!({})).unwrap();
+    assert_editor_volume(&mut session, 9025.0);
+}
+
+/// #38464: a value the parameter cannot take, or the one it already has, leaves the design as it
+/// was: no undo step, and OK and Cancel close the editor as if nothing had been typed.
+#[test]
+fn a_refused_or_unchanged_parameter_value_keeps_the_editor() {
+    for (value, accepted) in [("5 deg", false), ("10 mm", true)] {
+        for ok in [true, false] {
+            let (mut session, source, original, commands) = parameter_editor();
+            let history = session.undo.len();
+            let changed = session.execute("parameters.change", &json!({"name":"thickness","expression":value}));
+            assert_eq!(changed.is_ok(), accepted, "{value}");
+            assert!(Arc::ptr_eq(&session.doc, &source.doc), "{value} leaves the design as it was");
+            assert!(!session.same_document_context(&source), "{value} evaluated the design again, which is what closed the editor off");
+            assert_eq!(session.undo.len(), history);
+            if ok {
+                let prepared =
+                    session.scratch().compute_editor_commands(&commands, &source, original).unwrap_or_else(|e| panic!("OK after {value}: {e}"));
+                session.accept_commands(prepared).unwrap();
+                // 24 + 600 x 20 + 1.
+                assert_editor_volume(&mut session, 12025.0);
+                session.execute("edit.undo", &json!({})).unwrap();
+            } else {
+                session.restore_editor(&source, original).unwrap_or_else(|e| panic!("Cancel after {value}: {e}"));
+            }
+            assert_eq!(session.undo.len(), history);
+            assert_editor_volume(&mut session, 6025.0);
+        }
+    }
+}
+
+/// #38464: the edited feature's own input can be changed in the parameters list too. OK applies
+/// what the editor shows, over the list's value; Cancel keeps the list's value.
+#[test]
+fn the_edited_features_own_input_changed_in_the_list_gives_way_to_ok_only() {
+    for ok in [true, false] {
+        let (mut session, source, original, mut commands) = parameter_editor();
+        let (input, ..) = session.doc.all_param_exprs().into_iter().find(|(_, expression, _)| expression == "thickness").unwrap();
+        session.execute("parameters.change", &json!({"name":input,"expression":"15 mm"})).unwrap();
+        if ok {
+            commands[0].1["params"]["distance"] = json!("20 mm");
+            let prepared = session.scratch().compute_editor_commands(&commands, &source, original).unwrap();
+            session.accept_commands(prepared).unwrap();
+            // 24 + 600 x 20 + 1.
+            assert_editor_volume(&mut session, 12025.0);
+            session.execute("edit.undo", &json!({})).unwrap();
+        } else {
+            session.restore_editor(&source, original).unwrap();
+        }
+        // 24 + 600 x 15 + 1.
+        assert_editor_volume(&mut session, 9025.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_editor_volume(&mut session, 6025.0);
+    }
+}
+
+/// #38464: another edit of the design, before or after the parameter's, leaves the editor stale,
+/// and so does a Form started meanwhile.
+#[test]
+fn a_parameter_value_does_not_make_a_stale_editor_current() {
+    let value = ("parameters.change", json!({"name":"thickness","expression":"15 mm"}));
+    let cube = ("solid.box", json!({"corner":[-30,0,0],"length":1,"width":1,"height":1}));
+    let form = ("form.prototype.create", json!({"primitive":"box","size":10,"segments":[1,1,1],"levels":1}));
+    for steps in [[&value, &cube], [&cube, &value], [&value, &form]] {
+        let (mut session, source, original, commands) = parameter_editor();
+        for (id, params) in steps {
+            session.execute(id, params).unwrap();
+        }
+        let doc = session.doc.clone();
+        assert!(session.scratch().compute_editor_commands(&commands, &source, original.scratch()).is_err(), "{}", steps[0].0);
+        assert!(session.restore_editor(&source, original).is_err(), "{}", steps[0].0);
+        assert!(Arc::ptr_eq(&session.doc, &doc));
+    }
+}
+
+/// #38464: a value changed at a position the user rolled to before the editor opened is the
+/// user's own step, however like the editor's rollback it looks: undoing returns to that position.
+#[test]
+fn a_users_own_rolled_back_value_step_survives_an_editors_cancel() {
+    let mut session = Session::default();
+    session.execute("parameters.add", &json!({"name":"side","expression":"1 mm"})).unwrap();
+    session.execute("solid.box", &json!({"length":"side","width":3,"height":4})).unwrap();
+    for _ in 0..2 {
+        session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+    }
+    session.execute("timeline.roll_to", &json!({"position":2})).unwrap();
+    session.execute("parameters.change", &json!({"name":"side","expression":"2 mm"})).unwrap();
+    session.execute("timeline.roll_to", &json!({})).unwrap();
+    let original = session.scratch();
+    let undo = std::mem::take(&mut session.undo);
+    session.execute("timeline.roll_to", &json!({"position":2})).unwrap();
+    session.undo = undo;
+    let source = session.scratch();
+    session.execute("parameters.change", &json!({"name":"side","expression":"3 mm"})).unwrap();
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    // The design when each step was taken, newest first: the editor's value change, the roll to
+    // the end, the first value change and the roll back.
+    let undone = [("2 mm", None), ("2 mm", Some(2)), ("1 mm", Some(2)), ("1 mm", None)];
+    assert_eq!((parameter(&session, "side").as_deref(), session.doc.marker), (Some("3 mm"), None));
+    for (side, marker) in undone {
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((parameter(&session, "side").as_deref(), session.doc.marker), (Some(side), marker));
+    }
+}
+
+/// #38464: a joint's offset follows its parameter through OK and Cancel, and the part keeps the
+/// place a later move of the body it is seated on gave it, not the one the editor's rollback
+/// solved: 3 mm more offset lifts it 3 mm from there.
+#[test]
+fn a_joint_offset_parameter_changed_while_the_editor_is_open_moves_the_part_from_its_own_pose() {
+    for ok in [true, false] {
+        let mut session = Session::default();
+        session.execute("parameters.add", &json!({"name":"gap","expression":"5 mm"})).unwrap();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            session.execute("component.activate", &json!({"component": "root"})).unwrap();
+            session.execute("component.create", &json!({"name": name})).unwrap();
+            session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let component = |s: &Session, name: &str| s.doc.components.iter().find(|c| c.name == name).map(|c| c.id).unwrap();
+        let occurrence = |s: &Session, name: &str| {
+            let component = component(s, name);
+            s.doc.occurrences.iter().find(|o| o.component == component).cloned().unwrap()
+        };
+        let place = |s: &Session| solidcraft_doc::apply_point(&occurrence(s, "B").transform, crate::Vec3::new(20.0, 0.0, 0.0));
+        session.execute("occurrence.ground", &json!({"occurrence": occurrence(&session, "A").id, "grounded": true})).unwrap();
+        session
+            .execute("joint.create", &json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "offset": "gap", "name": "Seat"}))
+            .unwrap();
+        session.execute("component.activate", &json!({"component": "A"})).unwrap();
+        let a = component(&session, "A");
+        let body = session.model.state().bodies.iter().find(|b| b.component == a).map(|b| b.name.clone()).unwrap();
+        session.execute("solid.move", &json!({"bodies": [body], "translate": [30, 0, 0]})).unwrap();
+        let moved = place(&session);
+        let original = session.scratch();
+        let undo = std::mem::take(&mut session.undo);
+        session.execute("timeline.roll_to", &json!({"position": 2})).unwrap();
+        session.undo = undo;
+        let source = session.scratch();
+        assert!((place(&session).x - moved.x).abs() > 1.0, "before the move, B sits where the box was");
+        session.execute("parameters.change", &json!({"name":"gap","expression":"8 mm"})).unwrap();
+        if ok {
+            let prepared = session.scratch().compute_editor_commands(&[], &source, original).unwrap();
+            session.accept_commands(prepared).unwrap();
+        } else {
+            session.restore_editor(&source, original).unwrap();
+        }
+        assert_eq!(session.doc.marker, None);
+        let now = place(&session);
+        let off = [now.x - moved.x, now.y - moved.y, now.z - moved.z - 3.0];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "ok={ok}: {off:?}");
+        session.execute("edit.undo", &json!({})).unwrap();
+        let back = place(&session);
+        let off = [back.x - moved.x, back.y - moved.y, back.z - moved.z];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "ok={ok}, undone: {off:?}");
+    }
+}
+
 #[test]
 fn editor_tab_view_invalidations_allow_apply_and_cancel() {
     for jump in [0, 10_000] {

@@ -83,10 +83,16 @@ pub(crate) struct State {
     previewed: Option<u64>,
 }
 
+/// How long a panel's run is under way before it shows as an operation: a quick one (most field
+/// changes) would only flash a row (#33497).
+const PANEL_RUN_SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A docked panel's action in the control queue (#22032): the design it was queued on, and the
 /// revision the run left it at, which a form the action asks for with `forms.open` opens against.
 struct PanelRun {
     serial: u64,
+    /// When the panel asked for it ([`quiet_panel_run`]).
+    asked: web_time::Instant,
     session: u64,
     reply: std::sync::mpsc::Receiver<Value>,
     source_guard: Option<solidcraft_engine::schema::plugin::FormGuard>,
@@ -3219,7 +3225,14 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     }
     let (request, reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":command,"params":params}));
     app.plugin_menu.pending.push((request.serial, app.session.uid));
-    app.plugin_menu.panel_runs.push(PanelRun { serial: request.serial, session: app.session.uid, reply, source_guard: None, received: None });
+    app.plugin_menu.panel_runs.push(PanelRun {
+        serial: request.serial,
+        asked: web_time::Instant::now(),
+        session: app.session.uid,
+        reply,
+        source_guard: None,
+        received: None,
+    });
     app.control_held.push_back(request);
     Ok(())
 }
@@ -3227,6 +3240,12 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
 /// Whether a request is a run the user started from the Plugins menu, not an agent's.
 pub(crate) fn is_menu_run(app: &SolveApp, serial: u64) -> bool {
     app.plugin_menu.pending.iter().any(|(s, _)| *s == serial)
+}
+
+/// Whether the request with this serial is a panel's run asked for too recently to show as an
+/// operation, waiting or running.
+pub(crate) fn quiet_panel_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.panel_runs.iter().any(|run| run.serial == serial && run.asked.elapsed() < PANEL_RUN_SHOWN_AFTER)
 }
 
 /// A queued run is for the design its dialog was opened on: refused, when its turn comes, if

@@ -5130,6 +5130,89 @@ mod tests {
         }
     }
 
+    /// `section`, of lines at one x, turned by `degrees` about the x axis.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test turns its input, within rounding"
+    )]
+    fn turned(mut section: Vec<Curve>, degrees: f64) -> Vec<Curve> {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let turn = |p: &mut [f64; 3]| {
+            let [x, y, z] = *p;
+            *p = [x, cos * y - sin * z, sin * y + cos * z];
+        };
+        for curve in &mut section {
+            if let Curve::Line { start, end } = curve {
+                turn(start);
+                turn(end);
+            }
+        }
+        section
+    }
+
+    /// Turning every section alike turns the loft with them, so the groove whose sides cross (the
+    /// test above) is refused at every angle, and the open one has one volume at every angle. So
+    /// has the step whose edge turns round with its walls leaving to opposite sides, 6104 mm³ as
+    /// in its own test.
+    #[test]
+    fn a_loft_whose_flat_wall_turns_round_is_judged_alike_at_every_angle() {
+        let groove = |width: f64, degrees: f64| -> Vec<Vec<Curve>> {
+            [(0.0, 10.0), (30.0, width), (60.0, width)]
+                .into_iter()
+                .map(|(x, w)| turned(grooved(x, w, 15.0, 0.0), degrees))
+                .collect()
+        };
+        let step = |degrees: f64| -> Vec<Vec<Curve>> {
+            [(0.0, 8.0, 5.0), (30.0, 12.0, 7.0), (60.0, 8.0, 5.0)]
+                .into_iter()
+                .map(|(x, w, h)| {
+                    let corners = [
+                        [0.0, 0.0],
+                        [10.0, 0.0],
+                        [10.0, h],
+                        [w, h],
+                        [w, 10.0],
+                        [0.0, 10.0],
+                    ];
+                    turned(outline(x, &corners), degrees)
+                })
+                .collect()
+        };
+        let volume = |sections: &[Vec<Curve>]| {
+            let body = loft(sections, 2, true).expect("nothing crosses");
+            body.volume(1.0e-3).expect("volume")
+        };
+        let open = volume(&groove(5.0, 0.0));
+        for degrees in [0.0, 17.0, 90.0] {
+            let message = loft(&groove(0.5, degrees), 2, true)
+                .expect_err("the groove's sides cross")
+                .to_string();
+            assert!(message.contains("walls cross"), "{degrees}: {message}");
+            let got = volume(&groove(5.0, degrees));
+            assert!((got - open).abs() < 0.01, "{degrees}: {got} for {open}");
+            let got = volume(&step(degrees));
+            assert!((got - 6104.0).abs() < 0.01, "{degrees}: {got}");
+        }
+    }
+
+    /// A square of side 20 turned 40 degrees from each section to the next, three sections 30
+    /// apart: its edges turn round through 80 degrees, rightly. Equal turns space the middle
+    /// section at parameter 1/2, so x = 60t, and with tau = 2t - 1 the corners at t are those of
+    /// the middle square under [[a, -b], [b, a]], a = 1 - k tau², b = tau sin 40, k = 1 - cos 40.
+    /// Its area is 400 (a² + b²) = 400 (1 - 2k tau² + k² tau⁴ + k (2 - k) tau²), whose mean over
+    /// tau in [-1, 1] is 400 (1 - 2k²/15). So V = 24000 (1 - 2k²/15) = 23824.85.
+    #[test]
+    fn a_loft_of_a_twisted_square_builds() {
+        let square = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        let sections: Vec<Vec<Curve>> = [(0.0, -40.0), (30.0, 0.0), (60.0, 40.0)]
+            .into_iter()
+            .map(|(x, degrees)| turned(outline(x, &square), degrees))
+            .collect();
+        let body = loft(&sections, 2, true).expect("a twisted square never crosses itself");
+        let got = body.volume(1.0e-3).expect("volume");
+        assert!((got - 23_824.85).abs() < 0.1, "{got}");
+    }
+
     /// A spline beside the axis (its plane misses it), revolved a whole turn, is a valid band
     /// whatever its knots start at: with parameter 0 inside them, the revolution's frame faces
     /// the point there and not the profile's start, from which its angles are measured.

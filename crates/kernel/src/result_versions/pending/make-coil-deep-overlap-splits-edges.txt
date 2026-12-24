@@ -1,0 +1,1 @@
+make: a coil of overlapping turns that makes fewer turns than its section's height spans joins its first and last turn by splitting edges at vertices again, so one that was refused builds (#38452)

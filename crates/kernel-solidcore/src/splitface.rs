@@ -1535,9 +1535,9 @@ fn whole_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
 /// cross the body cuts nothing.
 fn split_by_sheet(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Result<Vec<Body>> {
     let picked: Vec<(usize, bool)> = faces.iter().map(|f| (*f, false)).collect();
-    let c = crate::surfaces::Parts::of(sheet.record(), &picked)?.canonical()?;
+    let c = crate::surfaces::Parts::of_body(sheet, sheet.record(), &picked)?.canonical()?;
     let at = c.faces.iter().position(|p| faces.get(*p) == Some(&face)).ok_or_else(|| failed(SPLIT_BODY, "the tool face is not in its sheet"))?;
-    let (tool, order) = crate::native::smlib_record_ordered(&c.brep)?;
+    let (tool, order) = crate::native::smlib_record_ordered_unchecked(&c.brep, &c.unchecked)?;
     let order = order.ok_or_else(|| failed(SPLIT_BODY, "SMLib numbers the tool sheet's faces unlike its record"))?;
     // SMLib's face `i` is the record's `order.faces[i]` (the same where none is given).
     let k = if order.faces.is_empty() { Some(at) } else { order.faces.iter().position(|f| *f == at) };

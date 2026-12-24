@@ -6,6 +6,7 @@ use solidcore_record::Vec3;
 
 pub mod pull;
 
+pub use kernel::bridge::MAX_SEGMENTS as MAX_BRIDGE_SEGMENTS;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
 pub use kernel::projection::Projection;
 pub use kernel::smooth::{SmoothLevel, Smoothing};
@@ -83,6 +84,22 @@ pub fn smooth_points(
         .into_iter()
         .map(|(id, point)| (id, record_vec3(point)))
         .collect())
+}
+
+/// Bridge: the points of the rings between two openings that `strands` join with `segments`
+/// rows of faces, ring by ring from the first opening, one point per strand. Each strand's
+/// points lie on a curve that leaves and arrives the way the cage's `faces` reach its two ends,
+/// by the share `blend` from 0 (straight strands) to 1.
+pub fn bridge_rings(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    strands: &[[usize; 2]],
+    segments: usize,
+    blend: f64,
+) -> solidcore::Result<Vec<Vec3>> {
+    let points = checked_controls(points)?;
+    let rings = kernel::bridge::bridge_rings(&points, faces, strands, segments, blend)?;
+    Ok(rings.into_iter().map(record_vec3).collect())
 }
 
 fn checked_controls(points: &[Vec3]) -> solidcore::Result<Vec<solidcore::Vec3>> {

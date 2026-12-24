@@ -4384,6 +4384,48 @@ fn a_solid_with_a_void_and_a_face_left_out_keeps_its_cavity() {
     assert_eq!(s.brep.regions[1], Region { shells: vec![1], void: true });
 }
 
+/// Five faces of a cube remain a valid open sheet when its sixth face cannot be read.
+/// The note keeps the shell's id for a listed face that cannot be resolved, and names the face a
+/// readable wrapper stands for.
+#[test]
+fn recovery_keeps_faces_when_excluded_face_provenance_is_unreadable() {
+    struct NoTrims;
+    impl Trims for NoTrims {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("no trims".into())
+        }
+    }
+    for case in 0..4 {
+        let mut w = W::default();
+        let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+        let original = faces[0];
+        let excluded = match case {
+            0 => 999_999, // No entity with this id.
+            1 => w.add("ORIENTED_FACE('',*,$,.T.)"),
+            2 => w.add("ORIENTED_FACE('',*,#999999,.T.)"),
+            _ => w.add(format!("ORIENTED_FACE('',*,#{original},.T.)")),
+        };
+        faces[0] = excluded;
+        let shell = closed_shell(&mut w, &faces);
+        let item = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        let ex = w.file(&[item]);
+        if case < 3 {
+            let reads = read_faces_with(&ex, item, units::Context::default(), &NoTrims).unwrap();
+            assert!(reads.iter().any(|f| f.face == excluded && f.record.is_err()));
+        }
+        let skip = [excluded].into_iter().collect();
+        let s = read_solid_without(&ex, item, units::Context::default(), &NoTrims, &skip).unwrap();
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        assert!(s.sheet);
+        assert_eq!(s.brep.faces.len(), 5);
+        assert_eq!(s.face_origin.iter().copied().collect::<HashSet<_>>(), faces[1..].iter().copied().collect());
+        let source = if case < 3 { excluded } else { original };
+        let reason = if case < 3 { "could not resolve listed face: " } else { "excluded while recovering the remaining faces" };
+        let diagnostic = format!("face #{source} not imported: {reason}");
+        assert!(s.notes.iter().any(|n| n.starts_with(&diagnostic)), "case {case}: {:?}", s.notes);
+    }
+}
+
 /// A solid with a void of no volume: a square at z = 5 written as two triangles on each side,
 /// all four faces round the diagonal they share, as FreeCAD writes a mesh's flat cavity
 /// (#15018's part has 242 of them). Two faces on one side of an edge in one plane have no radial
@@ -11474,6 +11516,129 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
         let Shell::Faces { faces, .. } = &s.brep.shells[0] else { panic!("expected face shell") };
         assert!(faces[0].forward, "expected outward face normal");
     }
+}
+
+/// A closed quadratic rational profile retained by the revolution form must retain its knot
+/// domain too, even when a boundary projection unwraps it one period below that domain.
+#[test]
+fn a_revolution_form_keeps_its_spline_profiles_knot_domain() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let profile = BCurve::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+        homogeneous: vec![
+            [4., 0., 0., 1.],
+            [4. * w, 0., w, w],
+            [3., 0., 1., 1.],
+            [2. * w, 0., w, w],
+            [2., 0., 0., 1.],
+            [2. * w, 0., -w, w],
+            [3., 0., -1., 1.],
+            [4. * w, 0., -w, w],
+            [4., 0., 0., 1.],
+        ],
+    };
+    for forward in [false, true] {
+        let surface = BSurface::PlacedRevolution {
+            profile: Box::new(profile.clone()),
+            origin: [0.; 3],
+            axis: [0., 0., 1.],
+            matrix: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
+            forward,
+        };
+        let extent = if forward { [[-4., 0.], [0., PI]] } else { [[0., PI], [-4., 0.]] };
+        let (form, domain) = crate::kernel::form::surface_within(&surface, extent, 1e-6).unwrap();
+        let natural = solidcore_ops::label::surface_natural(&form);
+        let axis = usize::from(!forward);
+        assert_eq!(domain[axis], [0., 4.]);
+        assert_eq!(natural[axis], Natural::Range(0., 4.));
+    }
+}
+
+/// Four patches of a torus, all using one closed quadratic rational surface. Each boundary
+/// has four cubic rational edges; reversing one face and its bound preserves the solid.
+#[test]
+fn closed_rational_spline_faces_with_cubic_boundaries_close() {
+    let mut w = W::default();
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let circle = [(1., 0., 1.), (1., 1., q), (0., 1., 1.), (-1., 1., q), (-1., 0., 1.), (-1., -1., q), (0., -1., 1.), (1., -1., q), (1., 0., 1.)];
+    let mut rows = Vec::new();
+    let mut weights = Vec::new();
+    for (x, y, a) in circle {
+        let mut row = Vec::new();
+        let mut ws = Vec::new();
+        for (c, z, b) in circle {
+            row.push(w.pt([(3. + c) * x, (3. + c) * y, z]));
+            ws.push(real(a * b));
+        }
+        rows.push(format!("({})", list(&row)));
+        weights.push(format!("({})", ws.join(",")));
+    }
+    let surface = w.add(format!("(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.T.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,2,2,3),(0.,1.,2.,3.,4.),(0.,1.,2.,3.,4.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())", rows.join(","), weights.join(",")));
+    let mut vertices = [[0; 2]; 2];
+    for (i, row) in vertices.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = w.vertex([if i == 0 { 1. } else { -1. } * if j == 0 { 4. } else { 2. }, 0., 0.]);
+        }
+    }
+    let mut ue = [[0; 2]; 2];
+    let mut ve = [[0; 2]; 2];
+    for direction in 0..2 {
+        for fixed in 0..2 {
+            for half in 0..2 {
+                // Elevate each rational quadratic quarter in homogeneous coordinates:
+                // Q0=P0, Q1=(P0+2P1)/3, Q2=(2P1+P2)/3, Q3=P2.
+                let mut hs = Vec::new();
+                for quarter in 0..2 {
+                    let at = 4 * half + 2 * quarter;
+                    let mut h = Vec::new();
+                    for &(c, s, weight) in &circle[at..=at + 2] {
+                        let p = if direction == 0 {
+                            let r = if fixed == 0 { 4. } else { 2. };
+                            [r * c, r * s, 0.]
+                        } else {
+                            let sign = if fixed == 0 { 1. } else { -1. };
+                            [sign * (3. + c), 0., s]
+                        };
+                        h.push([p[0] * weight, p[1] * weight, p[2] * weight, weight]);
+                    }
+                    if quarter == 0 {
+                        hs.push(h[0]);
+                    }
+                    hs.push(std::array::from_fn(|k| (h[0][k] + 2. * h[1][k]) / 3.));
+                    hs.push(std::array::from_fn(|k| (2. * h[1][k] + h[2][k]) / 3.));
+                    hs.push(h[2]);
+                }
+                let pts: Vec<_> = hs.iter().map(|h| w.pt([h[0] / h[3], h[1] / h[3], h[2] / h[3]])).collect();
+                let ws: Vec<_> = hs.iter().map(|h| real(h[3])).collect();
+                let curve = w.add(format!("(BOUNDED_CURVE()B_SPLINE_CURVE(3,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((4,3,4),(0.,1.,2.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))", list(&pts), ws.join(",")));
+                let (a, b) = if direction == 0 {
+                    (vertices[half][fixed], vertices[1 - half][fixed])
+                } else {
+                    (vertices[fixed][half], vertices[fixed][1 - half])
+                };
+                let edge = w.add(format!("EDGE_CURVE('',#{a},#{b},#{curve},.T.)"));
+                if direction == 0 {
+                    ue[half][fixed] = edge;
+                } else {
+                    ve[fixed][half] = edge;
+                }
+            }
+        }
+    }
+    let mut faces = Vec::new();
+    for i in 0..2 {
+        for j in 0..2 {
+            let es = [w.oe(ue[i][j], true), w.oe(ve[1 - i][j], true), w.oe(ue[i][1 - j], false), w.oe(ve[i][j], false)];
+            let same = i != 0 || j != 0;
+            let bound = w.bound(&es, true, same);
+            faces.push(w.face(&[bound], surface, same));
+        }
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    let imported = one_solid(&w.file(&[solid]));
+    assert!(!imported.sheet, "{:?}", imported.notes);
+    assert_eq!(imported.brep.faces.len(), 4);
 }
 
 /// A small cylinder written to STEP and read back passes the kernel's check wherever it stands

@@ -695,8 +695,17 @@ impl ChainRoles<'_> {
 /// the section with the most segments (the one each side spans exactly one segment of) and
 /// answering to the others; its caps `start` and `end`.
 pub(crate) struct SectionRoles<'a> {
-    /// Each section's sketch and loops (outer, then holes), in the order given.
-    pub sections: Vec<(&'a SolvedSketch, Vec<&'a cad_values::Loop2>)>,
+    /// Each section's curves and loops (outer, then holes), in the order given.
+    pub sections: Vec<(SectionCurves<'a>, Vec<&'a cad_values::Loop2>)>,
+}
+
+/// The curves a loft section's segments are named by.
+pub(crate) enum SectionCurves<'a> {
+    /// The sketch's curves each segment lies along, found there.
+    Sketch(&'a SolvedSketch),
+    /// The curve id of each segment, loop after loop: a 3D sketch loop's, whose segments lie in
+    /// the loop's plane rather than the sketch's (#32026).
+    Ids(Vec<String>),
 }
 
 impl SectionRoles<'_> {
@@ -709,11 +718,15 @@ impl SectionRoles<'_> {
     fn of(&self, history: &History) -> Vec<Vec<String>> {
         // Each profile segment (numbered through the sections in order): its section and role.
         let mut segments: Vec<(usize, Option<String>)> = Vec::new();
-        for (k, (sketch, loops)) in self.sections.iter().enumerate() {
-            let curves = crate::config::ExactSketchCurves::new(sketch);
-            for seg in loops.iter().flat_map(|lp| &lp.segs) {
-                let role = curves.find_along(seg).map(|id| if k == 0 { format!("side:{id}") } else { format!("side:s{k}.{id}") });
-                segments.push((k, role));
+        for (k, (curves, loops)) in self.sections.iter().enumerate() {
+            let named = |id: String| if k == 0 { format!("side:{id}") } else { format!("side:s{k}.{id}") };
+            let segs = loops.iter().flat_map(|lp| &lp.segs);
+            match curves {
+                SectionCurves::Sketch(sketch) => {
+                    let curves = crate::config::ExactSketchCurves::new(sketch);
+                    segments.extend(segs.map(|seg| (k, curves.find_along(seg).map(named))));
+                }
+                SectionCurves::Ids(ids) => segments.extend(segs.enumerate().map(|(i, _)| (k, ids.get(i).cloned().map(named)))),
             }
         }
         let lead = self

@@ -119,6 +119,7 @@ fn schemas_and_the_key_check_agree() {
             "solder_mask",
             "split_folder",
             "split_to_files",
+            "stackup",
             "structure",
             "svg_placement",
             "tab",

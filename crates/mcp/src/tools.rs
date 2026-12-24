@@ -482,6 +482,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
                     "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
+                    "transparent": {"type": "boolean", "description": "true: no background, clear pixels around the model (as `solidcraft-cli snapshot --transparent`). Implies source \"model\"; source \"window\" and `labels` are errors"},
                     "isolate": {"type": "array", "description": "This picture only: show just these, as browser.visibility with isolate: true: body names, or occurrence paths ([ids]), not both. Implies source \"model\"", "items": {}},
                     "hide": {"type": "array", "description": "This picture only: leave these out, as browser.visibility with visible: false: body (or other Browser item) names and occurrence paths ([ids]). Applied after `isolate`. Implies source \"model\"", "items": {}},
                     "opacity": {"type": "array", "description": "This picture only: draw these see-through, each entry as browser.opacity's parameters, e.g. [{percent: 25, bodies: [\"Shell\"]}] (paths: [[ids]] for placements; 0 leaves them out). Implies source \"model\"", "items": {"type": "object"}},
@@ -4964,6 +4965,10 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         Some(_) => return Err("screenshot: `labels` must be \"bodies\"".into()),
         None => false,
     };
+    let transparent = a.get("transparent").and_then(Value::as_bool).unwrap_or(false);
+    if transparent && labels {
+        return Err("screenshot: `transparent` and `labels` cannot be used together".into());
+    }
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
     // Bodies hidden, isolated or faded in this picture only: a model render of a copy.
     let shown: Vec<(&str, Value)> =
@@ -4971,6 +4976,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     let window = match str_arg(a, "source") {
         Some("model") => false,
         Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
+        Some("window") if transparent => return Err("screenshot: `transparent` applies to model renders; use source \"model\"".into()),
         Some("window") if !shown.is_empty() => {
             return Err("screenshot: `hide`, `isolate` and `opacity` apply to model renders; use source \"model\"".into());
         }
@@ -4978,7 +4984,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && shown.is_empty(),
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && !transparent && shown.is_empty(),
     };
     if labels && !b.supports_body_labels()? {
         return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
@@ -5021,6 +5027,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         }
         if labels {
             params["labels"] = json!("bodies");
+        }
+        if transparent {
+            params["transparent"] = json!(true);
         }
         for (k, v) in &shown {
             params[*k] = v.clone();

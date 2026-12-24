@@ -37,6 +37,7 @@
 use std::collections::BTreeMap;
 
 use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
+use super::fit_size::{circle_of, support_of, Support};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
@@ -72,6 +73,9 @@ use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "blend::fillet_executive::session::tangent_rollover";
+
+/// The greatest sine between two directions for them to be taken as one.
+const SAME_AXIS: f64 = 1e-9;
 
 /// A reviewed defect of the roll-over ([`BlendFailure::Defect`]), `why` saying why, with
 /// `status` (`SM_ERR`, or `SM_ERR_NULL_POINTER` for upstream's `NER`). Its origin is the
@@ -2026,6 +2030,43 @@ fn in_fan(to: Vec3, n0: Vec3, n1: Vec3, tol: f64) -> Result<bool> {
     Ok(a0 >= tol && a1 >= tol && (a0 + a1 - a01).abs() <= tol)
 }
 
+/// Whether a side of `rollovers` rolls onto the circular rim of a flat ledge square to the
+/// rim's axis, the other face of the filleted edge a circular cylinder about that axis: a
+/// boss's foot on a disc, a whole turn or an arc of one.
+///
+/// # Errors
+/// Those of the topology queries.
+fn rolls_off_coaxial_ledge(
+    target: &Brep,
+    inputs: &Inputs,
+    rollovers: &[Option<Rollover>; 2],
+) -> Result<bool> {
+    let [first, second] = inputs.faces;
+    for (rollover, (ledge, wall)) in rollovers.iter().zip([(first, second), (second, first)]) {
+        let Some(rollover) = rollover.filter(|r| r.onto_edge) else {
+            continue;
+        };
+        let Some(rim) = edge::evaluation_curve(target, rollover.edge)? else {
+            continue;
+        };
+        let Some((centre, axis, _)) = circle_of(&rim) else {
+            continue;
+        };
+        let (Some(Support::Plane(_, normal)), Some(Support::Cylinder(origin, wall_axis, _))) =
+            (support_of(target, ledge)?, support_of(target, wall)?)
+        else {
+            continue;
+        };
+        if normal.cross(axis).length() <= SAME_AXIS
+            && wall_axis.cross(axis).length() <= SAME_AXIS
+            && (origin - centre).cross(axis).length() <= target.tolerance()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// [`carried`]'s trial, which leaves the solver rolled on the faces beyond. A face beyond
 /// without a surface carries nothing; one whose offset by the ball is not proved regular and
 /// not inside out over the face ([`offset_proved_regular`]) neither.
@@ -2104,9 +2145,14 @@ fn carried_rolled(
     // of the fan. The tangency tolerance (10 degrees by default) as the margin only refused a
     // ball a few degrees past the face (the L wall's 6.4 degrees, the lobes' 1.0 at r 6.1),
     // which nothing else builds; there it is the kernel's angle tolerance (`SM_ANG_TOL_RAD`,
-    // 0.5 degrees), as the solver's angle tests take. A ball rolled onto two edges at once keeps
-    // the tangency tolerance, as before.
-    let fan_margin = if sides.onto_edge_only && rollovers.iter().flatten().count() == 1 {
+    // 0.5 degrees), as the solver's angle tests take. The same holds on a flat ledge about a
+    // coaxial wall, the circular case of the straight step (#22150: a ledge 2.5 wide at r 3,
+    // 9.6 degrees past). A ball rolled onto two edges at once keeps the tangency tolerance, as
+    // before.
+    let one_edge = rollovers.iter().flatten().count() == 1;
+    let fan_margin = if one_edge
+        && (sides.onto_edge_only || rolls_off_coaxial_ledge(target, inputs, &rollovers)?)
+    {
         inputs.tangency.min(ANG_TOL_RAD)
     } else {
         inputs.tangency
@@ -4455,9 +4501,7 @@ mod tests {
             .find(|&e| {
                 edge::evaluation_curve(&b, e)
                     .unwrap()
-                    .and_then(|curve| {
-                        crate::blend::fillet_executive::session::fit_size::circle_of(&curve)
-                    })
+                    .and_then(|curve| circle_of(&curve))
                     .is_some_and(|(centre, _, _)| (centre.z - 1.0).abs() < 1e-9)
             })
             .unwrap();

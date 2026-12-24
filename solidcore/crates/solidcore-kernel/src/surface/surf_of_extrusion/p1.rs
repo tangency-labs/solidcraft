@@ -2659,6 +2659,53 @@ mod tests {
         }
     }
 
+    /// The same walls as the plain B-spline surfaces a record holds (#36877).
+    #[test]
+    fn tangent_b_spline_walls_share_only_the_common_ruling() {
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::surf_of_extrusion::p2::tangent_ruling;
+        use crate::surface::surface::Surface;
+        let k = k();
+        // The profile (0, 0), (0, mid), (width, height) swept from x = from
+        // to x = from + 2.
+        let wall = |from: f64, mid: f64, width: f64, height: f64| {
+            let row = |x: f64| {
+                vec![
+                    CPoint::new(x, 0., 0., NOW),
+                    CPoint::new(x, mid, 0., NOW),
+                    CPoint::new(x, width, height, NOW),
+                ]
+            };
+            let net = NurbSurface::new(
+                vec![row(from), row(from + 2.)],
+                1,
+                2,
+                vec![0., 0., 1., 1.],
+                vec![0., 0., 0., 1., 1., 1.],
+            )
+            .unwrap();
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+        let a = wall(0., 1., 2., 4.);
+        // half as wide, 3e-5 above a's y^2 at its far end
+        let b = wall(1., 0.5, 1., 1.00003);
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let r = tangent_ruling(&k, first, second, Some(5e-6))
+                .unwrap()
+                .unwrap();
+            assert_eq!(r.curve_types, [TsectCurveType::Tangent]);
+            // the ruling y = z = 0 over the shared x in [1, 2]
+            let span = r.curves_3d[0].natural_interval();
+            let start = r.curves_3d[0].evaluate_point(&k, span.min()).unwrap();
+            let end = r.curves_3d[0].evaluate_point(&k, span.max()).unwrap();
+            assert_eq!(start.x.min(end.x), 1.);
+            assert_eq!(start.x.max(end.x), 2.);
+        }
+        // coincident walls have no certified gap
+        let same = wall(1., 0.5, 1., 1.);
+        assert!(tangent_ruling(&k, &a, &same, Some(5e-6)).unwrap().is_none());
+    }
+
     /// check-once: a face whose surface is an extrusion (a plane or cylinder fillet's round
     /// among them) has a content digest, so the incremental body check keeps it clean: the same
     /// for its copy, another for another extrusion.

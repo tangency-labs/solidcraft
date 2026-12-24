@@ -262,6 +262,11 @@ const KICAD_IMPORT: &[OptionSpec] = &[
             default: 1,
         },
     },
+    OptionSpec {
+        param: "stackup",
+        label: "Stackup dimensions",
+        kind: OptionKind::Choice { choices: &[("off", "General thickness"), ("exact", "Exact stackup")], default: 0 },
+    },
     OptionSpec { param: "color", label: "Board color", kind: OptionKind::Color { default: [13, 84, 46] } },
     OptionSpec {
         param: "thickness",

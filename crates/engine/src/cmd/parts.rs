@@ -18,6 +18,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::thread_forms::{self, ThreadItem};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::threads as kernel_threads;
 
 use super::CommandSpec;
@@ -3356,18 +3357,55 @@ fn resolve_insert_pick(
         if let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&body.body, face)
             && let Some(on) = body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten()
         {
-            let wall = HoleWall { at: on, seat: on, axis: None, ends: None, open: true, radius: 0.0 };
+            // A round rim with no cylinder under it (a countersink right through a wall) seats on
+            // its centre: a whole-rim click picks every arc of it, and they name one hole.
+            let centre = match pick.kind {
+                BorePickKind::Edge => round_loop_centre(&body.body, face, pick.index),
+                BorePickKind::Face => None,
+            };
+            let at = centre.unwrap_or(on);
+            let wall = HoleWall { at, seat: at, axis: None, ends: None, open: true, radius: 0.0 };
             // The rim of a hole that opens into a cross bore: its round face has one circular rim only, so
             // the part is joined to that rim by name and follows the hole (#34468).
             let named = matches!(pick.kind, BorePickKind::Edge)
                 .then(|| pick_cylinder_face(body, pick, None))
                 .flatten()
                 .and_then(|round| named_bore_origin(s, placed, st, source, *component, path, &wall, round, cmd))
+                // At a hole's floor the wall's end points into the material: the face's own way counts.
+                .filter(|origin| points_along(s, origin, placed.path_transform(*component, path), normal.vec(), cmd))
                 .map(SeatOrigin::Named);
             return Ok((wall, path.clone(), named.unwrap_or(SeatOrigin::At(Some(normal.vec())))));
         }
     }
     Err(bad(cmd, format!("pick {} must be on a cylindrical face, rim, or flat face", index + 1)))
+}
+
+/// Whether the named origin's z points along `outward`, a world direction at the placement `at`.
+fn points_along(s: &Session, origin: &Value, at: Option<solidcraft_doc::Mat>, outward: Vec3, cmd: &str) -> bool {
+    let Some(inv) = at.and_then(|m| solidcraft_doc::mat_inverse(&m)) else { return false };
+    let want: [f64; 3] = solidcraft_doc::apply_vector(&inv, outward).into();
+    super::joints::origin_param(s, Some(origin), cmd)
+        .ok()
+        .and_then(|o| solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &o).ok())
+        .is_some_and(|m| solidcraft_kernel::points::same_direction([m[2][0], m[2][1], m[2][2]], want))
+}
+
+/// The centre of the circle `edge` lies on, when the whole loop of face `face` that holds it is
+/// arcs of that circle.
+fn round_loop_centre(body: &solidcraft_kernel::Body, face: usize, edge: usize) -> Option<Vec3> {
+    let circle = solidcraft_kernel::edge_circle(body, edge)?;
+    let on_circle = |e: usize| {
+        let tol = body.edge_tolerance(e).unwrap_or(0.0).max(body.tolerance());
+        solidcraft_kernel::edge_circle(body, e).is_some_and(|c| (c.center - circle.center).len() <= tol && (c.radius - circle.radius).abs() <= tol)
+    };
+    body.topology()
+        .face_loops(face)?
+        .iter()
+        .any(|l| {
+            matches!(l, TopoLoop::Edges(edges)
+                if edges.iter().any(|&(e, _)| e as usize == edge) && edges.iter().all(|&(e, _)| on_circle(e as usize)))
+        })
+        .then_some(circle.center)
 }
 
 /// The cylindrical face a bore pick is on: the face itself, or the round one of the picked rim's faces.
@@ -5862,6 +5900,78 @@ mod tests {
         let at = json!([[21.7, 15, 20], [21.7, 15, 0]]);
         let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 6, "at": at}));
         assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "one screw per hole: {r}");
+    }
+
+    /// #36082: a hole tapered right through a plate has no cylinder to seat on, and its rim is two
+    /// arcs that one click picks together. They are one hole, seated on its centre.
+    #[test]
+    fn both_arcs_of_a_tapered_holes_rim_get_one_fastener_on_its_axis() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"}));
+        // Two circles of radius 5 on the top face, each drawn as two half arcs, cut down with a
+        // 45 degree taper: radius 3 on the bottom face.
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        for x in [10, 30] {
+            for (from, through, to) in [(x + 5, 20, x - 5), (x - 5, 10, x + 5)] {
+                run(&mut s, "sketch.arc.three_point", json!({"start": [from, 15], "through": [x, through], "end": [to, 15]}));
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": -2, "taper": "-45 deg", "operation": "cut"}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Plate"}));
+        // The arc of a top rim whose middle is at (x, y, 2).
+        let arc = |x: f64, y: f64| {
+            let edge = edges["edges"].as_array().into_iter().flatten().find(|e| {
+                e["mid"].as_array().is_some_and(|m| m.iter().zip([x, y, 2.0]).all(|(a, b)| a.as_f64().is_some_and(|a| (a - b).abs() < 1e-6)))
+            });
+            let index = edge.and_then(|e| e["index"].as_u64()).unwrap_or_else(|| panic!("no arc at ({x}, {y}): {edges}"));
+            json!({"type": "edge", "body": "Plate", "index": index, "point": [x, y, 2]})
+        };
+        let picks = json!([arc(10.0, 20.0), arc(10.0, 10.0), arc(30.0, 20.0), arc(30.0, 10.0)]);
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 8, "picks": picks}));
+        let comp = r["component"].as_u64().unwrap_or(0);
+        assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "one screw per hole: {r}");
+        let st = s.world_state().unwrap();
+        let mut seated: Vec<f64> = Vec::new();
+        for b in st.bodies.iter().filter(|b| s.doc.model_body_component(b) == comp) {
+            let (lo, hi) = (b.mesh().bounds().min, b.mesh().bounds().max);
+            // The 3 mm head on the top face (z = 2), the 8 mm shank below it.
+            assert!((hi.z - 5.0).abs() < 1e-6 && (lo.z + 6.0).abs() < 1e-6, "{lo:?} {hi:?}");
+            assert!(((lo.y + hi.y) / 2.0 - 15.0).abs() < 1e-6, "{lo:?} {hi:?}");
+            seated.push((lo.x + hi.x) / 2.0);
+        }
+        seated.sort_by(f64::total_cmp);
+        assert!(seated.len() == 2 && seated.iter().zip([10.0, 30.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{seated:?}");
+    }
+
+    /// A blind hole that starts inside a bore of nearly its own diameter has one round end, its floor.
+    /// A screw picked on the floor's rim stands on it, on the centre and out of the hole: the wall's
+    /// end there points into the block.
+    #[test]
+    fn a_screw_on_the_floor_of_a_hole_from_a_cross_bore_points_out_of_the_hole() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 30, "body_name": "Block"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [20, -1, 20], "axis": [0, 1, 0], "diameter": 6, "height": 32, "operation": "cut", "targets": ["Block"]}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": [20, 15, 8], "diameter": 5.9, "height": 12, "operation": "cut", "targets": ["Block"]}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Block"}));
+        let on_floor = |e: &&Value| {
+            let mid: Vec<f64> = e["mid"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+            matches!(mid[..], [x, y, z] if (z - 8.0).abs() < 1e-6 && (Vec3::new(x - 20.0, y - 15.0, 0.0).len() - 2.95).abs() < 1e-6)
+        };
+        let rim = edges["edges"].as_array().into_iter().flatten().find(on_floor).unwrap_or_else(|| panic!("no rim on the floor: {edges}"));
+        let pick = json!({"type": "edge", "body": "Block", "index": rim["index"], "point": rim["mid"]});
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 8, "picks": [pick]}));
+        let comp = r["component"].as_u64().unwrap_or(0);
+        let st = s.world_state().unwrap();
+        let screw = st.bodies.iter().find(|b| s.doc.model_body_component(b) == comp).unwrap();
+        let (lo, hi) = (screw.mesh().bounds().min, screw.mesh().bounds().max);
+        // The 3 mm head stands on the floor (z = 8), the 8 mm shank below it.
+        assert!((hi.z - 11.0).abs() < 1e-6 && lo.z.abs() < 1e-6, "{lo:?} {hi:?}");
+        assert!(((lo.x + hi.x) / 2.0 - 20.0).abs() < 1e-6 && ((lo.y + hi.y) / 2.0 - 15.0).abs() < 1e-6, "{lo:?} {hi:?}");
     }
 
     /// Every family's sketches are fully defined when the part is inserted and when it is resized.

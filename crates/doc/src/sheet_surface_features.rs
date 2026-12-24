@@ -880,6 +880,25 @@ impl SurfaceSheet {
         Ok(best.map(|(_, e)| e))
     }
 
+    /// Whether the sheet closes a corner at the point `p` (the body's coordinates): a rip runs along
+    /// an edge of a planar panel within twice the thickness of `p`, as [`SurfaceSheet::free_edge_at`]
+    /// reads a pick, so that edge isn't free.
+    pub fn closes_corner_at(&self, p: Vec3) -> bool {
+        let Ok(dev) = self.develop() else { return false };
+        let Ok(folded) = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places) else { return false };
+        let t = self.sheet.thickness;
+        let panels = self.sheet.panels.iter().zip(&folded.places).enumerate();
+        panels.filter(|(_, (panel, _))| matches!(panel.surface, Surface::Plane)).any(|(i, (panel, place))| {
+            let Some(q) = place.as_ref().map(|place| place.inverse().point(p)) else { return false };
+            let at = Vec2::new(q.x, q.y);
+            let ripped = |a: Vec2, b: Vec2| self.joint_along(i, a, b, true).is_some_and(|j| matches!(j.kind, JointKind::Rip(_)));
+            (-t..=2.0 * t).contains(&q.z)
+                && panel.region.outer.segs.iter().any(|s| {
+                    matches!(*s, Seg2::Line { a, b } if ripped(a, b)) && s.point_at(s.closest_param(at).clamp(0.0, 1.0)).dist(at) <= t * 2.0 + 1e-3
+                })
+        })
+    }
+
     /// Whether the edge of the sheet's outline nearest the point `p` (the body's coordinates),
     /// on a face of a planar panel or its rim within twice the thickness of `p` as
     /// [`SurfaceSheet::free_edge_at`] reads a pick, is a curve (an arc or a free-form edge) rather
@@ -5253,6 +5272,11 @@ impl LapBand {
     /// The point of the band's inner line `s` along the rip from its start.
     pub(crate) fn inner(&self, s: f64) -> Vec2 {
         self.start + self.way * s + self.into * self.cut
+    }
+
+    /// The band's part from `lo` to `hi` along the rip from its start.
+    pub(crate) fn stretch(&self, lo: f64, hi: f64) -> Region2 {
+        cad_geom::loop_lines::band_beside(self.start, self.way, (lo, hi), self.into * self.cut)
     }
 
     /// Whether both ends of the edge `a`–`b` lie in the band, within a rounding.

@@ -1238,7 +1238,7 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
             let at = match groups.iter().position(|g| g.side == key) {
                 Some(at) => at,
                 None => {
-                    groups.push(Group { side: key, empty: Vec::new(), faces: Vec::new() });
+                    groups.push(Group { side: key, empty: Vec::new(), faces: Vec::new(), from: Vec::new() });
                     groups.len() - 1
                 }
             };
@@ -1247,9 +1247,18 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                 group.empty.push(s);
             }
             group.faces.push((index(f)?, same == agrees));
+            group.from.push(s);
         }
     }
-    let mut regions = record_regions(&region_shells, &region_of, &groups, material)?;
+    let mut regions = match record_regions(&region_shells, &region_of, &groups, material) {
+        Err(refused @ ExportError::Unsupported(_)) => {
+            if !part_pockets(&mut groups, &region_of, &faces)? {
+                return Err(refused);
+            }
+            record_regions(&region_shells, &region_of, &groups, material)?
+        }
+        other => other?,
+    };
     let shells: Vec<Vec<(u32, bool)>> = groups.into_iter().map(|g| g.faces).collect();
     // Shells renumbered in first appearance walking the regions.
     let mut order: Vec<u32> = Vec::new();
@@ -1305,6 +1314,59 @@ struct Group {
     side: Side,
     empty: Vec<usize>,
     faces: Vec<(u32, bool)>,
+    /// The empty runtime shell each of `faces` is used from.
+    from: Vec<usize>,
+}
+
+/// Closed pockets of empty space that one boundary of material faces together (two cavities
+/// that share an edge: the material keeps one shell round both, each pocket its own), given a
+/// record shell each: every group facing bounded regions only, whose faces from each region
+/// close up by themselves (each edge used an even number of times), is parted by region.
+/// Whether any was.
+fn part_pockets(groups: &mut Vec<Group>, region_of: &[usize], faces: &[Face]) -> Res<bool> {
+    let mut parted = Vec::new();
+    let mut any = false;
+    for g in groups.drain(..) {
+        let mut parts: Vec<(usize, Group)> = Vec::new();
+        for (&face, &s) in g.faces.iter().zip(&g.from) {
+            let region = *region_of.get(s).ok_or_else(|| invalid("shell region"))?;
+            let slot = if let Some(slot) = parts.iter().position(|p| p.0 == region) {
+                slot
+            } else {
+                parts.push((region, Group { side: g.side, empty: Vec::new(), faces: Vec::new(), from: Vec::new() }));
+                parts.len().checked_sub(1).ok_or_else(|| invalid("shell"))?
+            };
+            let part = &mut parts.get_mut(slot).ok_or_else(|| invalid("shell"))?.1;
+            if !part.empty.contains(&s) {
+                part.empty.push(s);
+            }
+            part.faces.push(face);
+            part.from.push(s);
+        }
+        let mut closed = parts.len() > 1 && parts.iter().all(|p| p.0 != 0);
+        for (_, part) in &parts {
+            let mut odd = HashSet::new();
+            for &(f, _) in &part.faces {
+                for l in &faces.get(f as usize).ok_or_else(|| invalid("face"))?.loops {
+                    let Loop::Edges(uses) = l else { continue };
+                    for &(e, _) in uses {
+                        if !odd.remove(&e) {
+                            odd.insert(e);
+                        }
+                    }
+                }
+            }
+            closed &= odd.is_empty();
+        }
+        if closed {
+            any = true;
+            parted.extend(parts.into_iter().map(|p| p.1));
+        } else {
+            parted.push(g);
+        }
+    }
+    *groups = parted;
+    Ok(any)
 }
 
 /// The record's regions, each listing its record shells (`groups` by index), outer first.

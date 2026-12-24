@@ -22,6 +22,92 @@ fn near(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol * b.abs().max(1.0)
 }
 
+/// #38453: the tip a block leaves of a cone (#32208's intersect) at size 1000 and 2000 measures.
+/// The cone of radius 15s and height 20s based at (30s, 20s, 0), the block 60s x 40s x 25s from
+/// z = 20s - d: the tip is a cone of height d = 0.00002 and radius 15d/20, volume pi/3 r^2 d
+/// (4.7e-15), its centroid a quarter of the way up from the disc. As built, turned by an exact
+/// rotation and turned and moved by (100000, -200000, 50000), as #32208's poses. The disc lies
+/// in the middle of the block face's plane, whose uv domain is as wide as the face: its trim
+/// points, 79000 out at size 2000, were rounded to half a millionth of the disc, the integral
+/// along its trim was no more exact than that, and the step control, held to 1e-9, halved its
+/// pieces past their limit (status 1022) in all three poses at size 2000 (the app's own tip,
+/// its cone's seam elsewhere, failed so at 1000 too). The bounds: every length was built at
+/// world points up to 2.4e5, each off by a few rounding units there (about 3e-11, 1.5e-6 of
+/// d), so the volume, a product of three of them, holds to 1e-5 with room, and the centroid,
+/// along each axis, to a thousandth of d.
+#[test]
+fn a_cone_tip_a_block_leaves_far_out_on_its_face_measures() {
+    all_fixes();
+    let rot = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0, 0.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut far = rot;
+    far[3] = [100_000.0, -200_000.0, 50_000.0, 1.0];
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    // a point moved as `Body::transform` moves it: the row `[x, y, z, 1]` times the matrix
+    let moved = |m: &[[f64; 4]; 4], p: [f64; 3]| -> [f64; 3] {
+        let mut q = [0.0; 3];
+        for (j, out) in q.iter_mut().enumerate() {
+            *out = p[0] * m[0][j] + p[1] * m[1][j] + p[2] * m[2][j] + m[3][j];
+        }
+        q
+    };
+    let d = 0.00002_f64;
+    let mut failures = Vec::new();
+    for scale in [1000.0_f64, 2000.0] {
+        for (pose, m) in [("origin", identity), ("turned", rot), ("turned+far", far)] {
+            let label = format!("scale {scale} {pose}");
+            let (r0, h) = (15.0 * scale, 20.0 * scale);
+            let cone =
+                solidcore_ops::make_cone([30.0 * scale, 20.0 * scale, 0.0], r0, 0.0, h).unwrap();
+            let block = make_box(
+                [0.0, 0.0, h - d],
+                [60.0 * scale, 40.0 * scale, 25.0 * scale],
+            )
+            .unwrap();
+            cone.transform(&m).unwrap();
+            block.transform(&m).unwrap();
+            let tip = match solidcore_ops::boolean::boolean(
+                cone,
+                block,
+                solidcore_ops::boolean::BooleanOp::Intersect,
+            ) {
+                Ok(Some(tip)) => tip,
+                other => {
+                    failures.push(format!("{label}: intersect {other:?}"));
+                    continue;
+                }
+            };
+            let r = r0 / h * d;
+            let volume = PI / 3.0 * r * r * d;
+            let centroid = moved(&m, [30.0 * scale, 20.0 * scale, h - 0.75 * d]);
+            match tip.mass_properties(1e-8) {
+                Ok(p) => {
+                    let off = (0..3)
+                        .map(|i| (p.centroid[i] - centroid[i]).abs())
+                        .fold(0.0, f64::max);
+                    if (p.volume - volume).abs() > 1e-5 * volume || off > 1e-3 * d {
+                        failures.push(format!(
+                            "{label}: volume {:e} (want {volume:e}), centroid {:?} {off:e} off",
+                            p.volume, p.centroid
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("{label}: {e:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// #25627 (stress corpus S3569): the cylinder r 20 x 60, its top rim rounded 2, a notch r 2.4
 /// cut down through the round, and an unequal chamfer (4 by 2) on the notch's edge, as
 /// SolidCraft 0.54.0 builds it (its exact B-rep, exported with `export-snapshot --record`).

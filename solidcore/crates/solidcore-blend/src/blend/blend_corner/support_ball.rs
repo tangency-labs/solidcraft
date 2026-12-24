@@ -755,7 +755,7 @@ impl FilletCorner {
 }
 
 /// The vertex use of `fv` at the end of a rail of geometry `g`.
-fn rail_vertexuse(
+pub(super) fn rail_vertexuse(
     pseudo: &FilletBrep,
     fv: VertexId,
     g: FilletGeomId,
@@ -769,7 +769,7 @@ fn rail_vertexuse(
 /// each vertex use of a round's rail there, solved onto `centre` on both its offset
 /// surfaces (as the Ball places its contacts). Returns the uv of `fv`'s own rail side on its
 /// face, from the first rail there.
-fn sections_through(
+pub(super) fn sections_through(
     k: &Kernel,
     pseudo: &mut FilletBrep,
     solvers: &dyn BallSolvers,

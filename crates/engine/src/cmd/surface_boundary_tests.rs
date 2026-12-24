@@ -649,6 +649,101 @@ fn a_bow_that_turns_tightly_into_the_keel_lofts() {
     assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
 }
 
+/// #37172: two sheets lofted through five fit point splines, each cut by a slanted plane, and
+/// Boundary Surface with G2 across the gap between the cut edges. The sheets are splines, so the
+/// face's second derivatives have a kink where a cut edge crosses one of their knot lines, and
+/// the cross-boundary tangent's fit was refused there ("a curve that turns very sharply") with
+/// both edges nearly straight. It builds: one face.
+#[test]
+fn g2_between_cut_edges_that_cross_knot_lines_builds() {
+    let mut s = Session::default();
+    let sections = [
+        [-60.033418, -33.048077, -25.4, -27.276923, -28.866582],
+        [-72.733418, -48.923077, -44.45, -49.501923, -54.266582],
+        [-72.733418, -52.098077, -50.8, -59.026923, -66.966582],
+        [-60.033418, -42.573077, -44.45, -55.851923, -66.966582],
+        [-34.633418, -20.348077, -25.4, -39.976923, -54.266582],
+    ];
+    for side in ["Left", "Right"] {
+        let mut drawn = Vec::new();
+        for (k, (offset, ys)) in [-127.0, -63.5, 0.0, 63.5, 127.0].into_iter().zip(sections).enumerate() {
+            let name = format!("{side} {k}");
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": offset, "name": name}));
+            let points: Vec<[f64; 2]> = [-127.0, -63.5, 0.0, 63.5, 127.0].into_iter().zip(ys).map(|(x, y)| [x, y]).collect();
+            let curve = first(&run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"]);
+            run(&mut s, "sketch.finish", json!({}));
+            drawn.push(json!({"sketch": name, "curves": [curve]}));
+        }
+        run(&mut s, "surface.loft", json!({"sections": drawn, "body_name": side}));
+    }
+    run(&mut s, "surface.trim", json!({"body": "Left", "plane": {"origin": [-25.4, 0, 50.8], "normal": [1, 0.4, 0]}, "keep": [-88.9, 0, 58.858195]}));
+    run(&mut s, "surface.trim", json!({"body": "Right", "plane": {"origin": [25.4, 0, 50.8], "normal": [1, 0.4, 0]}, "keep": [88.9, 0, 61.410805]}));
+    let made = run(
+        &mut s,
+        "surface.boundary",
+        json!({"u": [
+            {"body": "Left", "edges": [[-25.4, 0, 48.828873]], "continuity": "g2"},
+            {"body": "Right", "edges": [[25.4, 0, 54.295127]], "continuity": "g2"},
+        ], "body_name": "Mid"}),
+    );
+    let faces = run(&mut s, "model.faces", json!({"body": first(&made["created_bodies"])}));
+    assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
+    let (face, total) = areas(&mut s, &first(&made["created_bodies"]));
+    assert!(face > 0.0 && total > face, "the surface can be measured: {face} of {total}");
+}
+
+/// #37172: two lofted sheets through the same splines, each cut by its own slanted plane, joined
+/// with G1 on both cut edges. A surface here either measures, or is refused because an edge
+/// would need a tolerance past the kernel's limit; it is never made and then unusable.
+#[test]
+fn g1_between_cut_edges_is_measurable_or_refused() {
+    let mut s = Session::default();
+    let sections = [
+        (-127.0, [-18.8827, 18.8005, -6.9145, -11.5583, -0.0486]),
+        (0.0, [1.96, 9.1164, 4.1378, 1.7108, 9.7574]),
+        (127.0, [-9.0935, -1.2428, 14.8972, 8.5962, 3.9259]),
+    ];
+    for side in ["L", "R"] {
+        let mut drawn = Vec::new();
+        for (k, (offset, ys)) in sections.into_iter().enumerate() {
+            let name = format!("{side}{k}");
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": offset, "name": name}));
+            let points: Vec<[f64; 2]> = [-127.0, -63.5, 0.0, 63.5, 127.0].into_iter().zip(ys).map(|(x, y)| [x, y]).collect();
+            let curve = first(&run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"]);
+            run(&mut s, "sketch.finish", json!({}));
+            drawn.push(json!({"sketch": name, "curves": [curve]}));
+        }
+        run(&mut s, "surface.loft", json!({"sections": drawn, "body_name": side}));
+    }
+    run(
+        &mut s,
+        "surface.trim",
+        json!({"body": "L", "plane": {"origin": [-36.540199086251555, 0, 0], "normal": [1, -0.547, -0.21]}, "keep": [-127, 0.0, 1.96]}),
+    );
+    run(
+        &mut s,
+        "surface.trim",
+        json!({"body": "R", "plane": {"origin": [36.540199086251555, 0, 0], "normal": [1, 0.373, -0.0]}, "keep": [127, 0.0, 9.7574]}),
+    );
+    let made = s.execute(
+        "surface.boundary",
+        &json!({"u": [
+            {"body": "L", "edges": [[-38.61656582525309, -0.669949830467886, -8.142400865407737]], "continuity": "g1"},
+            {"body": "R", "edges": [[36.509017233227745, 0.083597461189855, -1.5401041048422823]], "continuity": "g1"},
+        ], "body_name": "Mid"}),
+    );
+    match made {
+        Ok(made) => {
+            let (face, total) = areas(&mut s, &first(&made["created_bodies"]));
+            assert!(face > 0.0 && total > face, "the surface can be measured: {face} of {total}");
+        }
+        Err(e) => {
+            let e = e.to_string();
+            assert!(e.contains("past the kernel's limit of 1 mm"), "{e}");
+        }
+    }
+}
+
 #[cfg(feature = "solidcore")]
 /// #26358: a network through drawn 3D splines states how far its sides are from the splines. Each
 /// side was proved against the straight lines between the spline's display points (24 a span,

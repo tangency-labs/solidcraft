@@ -98,6 +98,11 @@ impl Profile {
         self.complete_outer.as_deref()
     }
 
+    /// Complete hole boundaries, certified independently of the outer boundary's coverage.
+    pub fn whole_hole_boundaries(&self) -> Option<&[Vec<String>]> {
+        self.complete_holes.as_deref()
+    }
+
     /// Whether `p` is in the profile: what `region.contains(p)` answers, from the loops sampled
     /// once. A point clearly outside the outer loop's box ([`hull_box`]) is answered without
     /// sampling anything, so the profiles away from the cursor cost a box test.

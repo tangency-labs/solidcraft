@@ -1438,9 +1438,10 @@ fn splits_one_surface(k: &Kernel, target: &mut Brep, e: EdgeId) -> Result<bool> 
 }
 
 /// The pieces of edge `e`'s curve from `e` on past its end `at`, `e` first, and the vertex the
-/// last one ends at: at a vertex whose only other edges are one that splits a surface
-/// ([`splits_one_surface`]) and one other, that other edge is `e`'s own curve run on, split only
-/// by the surface's parameterisation.
+/// last one ends at. At a vertex with one other edge, that edge is `e`'s own curve run on between
+/// the same two faces (#37799: a slanted rim is two edges that meet at its highest point). So is
+/// the one other edge at a vertex where the second splits a surface ([`splits_one_surface`]),
+/// split only by the surface's parameterisation.
 ///
 /// # Errors
 /// Those of the topology lookups and the seam test.
@@ -1456,15 +1457,16 @@ fn run_across_splits(
         let last = pieces.last().copied().unwrap_or(e);
         let mut others = crate::topology::vertex::edges(target, at, None)?;
         others.retain(|&x| x != last);
-        let &[a, b] = others.as_slice() else {
-            break;
-        };
-        let next = match (
-            splits_one_surface(k, target, a)?,
-            splits_one_surface(k, target, b)?,
-        ) {
-            (true, false) => b,
-            (false, true) => a,
+        let next = match *others.as_slice() {
+            [a] => a,
+            [a, b] => match (
+                splits_one_surface(k, target, a)?,
+                splits_one_surface(k, target, b)?,
+            ) {
+                (true, false) => b,
+                (false, true) => a,
+                _ => break,
+            },
             _ => break,
         };
         let (start, end) = edge::start_end_vertices(target, next)?;
@@ -1478,8 +1480,8 @@ fn run_across_splits(
     Ok((pieces, at))
 }
 
-/// Edge `e` with every piece its curve runs on into at either end across a split of its faces'
-/// surfaces ([`run_across_splits`]), and the vertices the whole of it ends at (none for a closed
+/// Edge `e` with every piece its curve runs on into at either end ([`run_across_splits`]),
+/// and the vertices the whole of it ends at (none for a closed
 /// edge).
 ///
 /// # Errors

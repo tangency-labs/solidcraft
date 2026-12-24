@@ -275,8 +275,8 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
-    OffsetKeptApart, RailFit, SweepOrientation, ThickWall, TrimKeep,
+    ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, FirstFace, OffsetCause,
+    OffsetCorners, OffsetKeptApart, RailFit, SweepOrientation, ThickWall, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};
@@ -351,6 +351,13 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
 /// until it is dropped.
 #[cfg(feature = "solidcore")]
 pub type ChamferCornerScope = solidcraft_kernel_solidcore::ChamferCornerScope;
+/// `[width, asked]` of a chamfer built narrower than asked (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[must_use]
+pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
+    None
+}
+
 /// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]

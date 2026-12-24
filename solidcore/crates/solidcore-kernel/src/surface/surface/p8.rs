@@ -552,6 +552,10 @@ fn boundary_intersections(
 // when the profiles separate across the overlap. Only use the generator
 // proof on the domain it covers.
 fn extrusions_touch_only_at_boundary(a: &Surface, b: &Surface, tol: f64) -> bool {
+    use crate::surface::bspline_coincide::extrusion::{tangent_end, wall};
+    if let (Some((c, ea)), Some((d, eb))) = (wall(a), wall(b)) {
+        return tangent_end(&c, ea, &d, eb, tol).is_some();
+    }
     let (SurfaceKind::SurfOfExtrusion(a), SurfaceKind::SurfOfExtrusion(b)) = (a.kind(), b.kind())
     else {
         return false;
@@ -561,7 +565,7 @@ fn extrusions_touch_only_at_boundary(a: &Surface, b: &Surface, tol: f64) -> bool
     };
     a.step_uv_domain().u_interval() == c.natural_interval()
         && b.step_uv_domain().u_interval() == d.natural_interval()
-        && crate::surface::bspline_coincide::extrusion::tangent_end(c, ea, d, eb, tol).is_some()
+        && tangent_end(c, ea, d, eb, tol).is_some()
 }
 
 /// A regular cone's rulings preclude a shared open patch with a torus. This also covers

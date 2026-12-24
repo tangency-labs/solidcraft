@@ -55,3 +55,27 @@ fn a_crowned_circle_saved_by_0_70_0_says_it_came_out_differently() {
     run(&mut opened, "edit.undo", json!({}));
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
+
+/// #38273: `boundary-inward-corner-0.70.0.sc`, a Boundary Surface saved by 0.70.0 through a flat
+/// loop of two lines, a cubic spline and an arc of radius 12.672595 with an inward corner between
+/// the last two. 0.70.0's face lies folded over itself beside that corner, 487.007 mm² of it, and
+/// its corners have a tolerance to match, which hid the difference from this build's flat face:
+/// it opened with the new face without a word. It is kept as saved now, with a note, and Undo
+/// shows the new one.
+///
+/// The flat face's area is the loop's, by Green's theorem: 390.612324 for the four corners, and
+/// 11.822158 and 72.468077 between the spline, the arc and their chords.
+#[test]
+fn a_sheet_folded_at_an_inward_corner_by_0_70_0_opens_as_saved_and_says_so() {
+    let sheet = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("B").unwrap().body).unwrap().area;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-inward-corner-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = sheet(&s);
+    assert!((saved - 487.007).abs() < 1e-3, "0.70.0's own face: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((sheet(&s) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((sheet(&s) - 474.902559).abs() < 1e-4, "rebuilt: {}", sheet(&s));
+}

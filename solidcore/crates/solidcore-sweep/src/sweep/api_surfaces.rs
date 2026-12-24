@@ -68,6 +68,7 @@ use crate::primitive::primitive_creation::p3::RepeatedSweepOptions;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
+use crate::sweep::skin_flat_walls::wall_flatness;
 use crate::topology::{Brep, FaceId};
 
 const OP_SKIN_PRIMITIVE: &str = "sweep::api_surfaces::create_skin_primitive";
@@ -280,13 +281,30 @@ pub fn create_loft_primitive(
 /// The stations between the first and the last section at which a straight wall is measured.
 const WALL_STATIONS: i32 = 32;
 
-/// The coordinate of `p` along `axis`, and the other two.
-fn along_and_across(p: &Vec3, axis: usize) -> (f64, [f64; 2]) {
-    match axis {
-        0 => (p.x, [p.y, p.z]),
-        1 => (p.y, [p.x, p.z]),
-        _ => (p.z, [p.x, p.y]),
-    }
+/// The part of `p` square to the unit direction `d`.
+fn square_to(p: Vec3, d: Vec3) -> Vec3 {
+    p - d * p.dot(d)
+}
+
+/// The unit direction that every row of `rows` runs along as a straight line, each within `bound`
+/// of it, taken from the longest reach of any row. `None` when a row leaves it (a curved or a
+/// twisted wall) or no row is longer than `bound`.
+fn straight_along(rows: &[Vec<Vec3>], bound: f64) -> Option<Vec3> {
+    let (length, d) = rows
+        .iter()
+        .filter_map(|row| Some((*row.first()?, row)))
+        .flat_map(|(first, row)| {
+            row.iter()
+                .filter_map(move |p| (*p - first).length_and_unit())
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let straight = rows.iter().all(|row| {
+        row.first().is_some_and(|first| {
+            row.iter()
+                .all(|p| square_to(*p - *first, d).length() <= bound)
+        })
+    });
+    (length > bound && straight).then_some(d)
 }
 
 /// The ranges between the knots of `s` along the profile.
@@ -315,8 +333,9 @@ fn station_row(s: &BSplineSurface, v: (f64, f64), station: i32) -> Option<(Vec<V
 }
 
 /// Which way the wall next to the straight wall `s` over `v` leaves it at `corner`, an end of
-/// that wall at `station`: the offset, square to `axis`, of the first control point of the next
-/// wall's profile curve that is off the straight wall's line. That point is the curve's leading
+/// that wall at `station`: the offset, square to the wall's direction `d`, of the first control
+/// point of the next wall's profile curve that is off the straight wall's line by more than twice
+/// the `bound` it is straight to. That point is the curve's leading
 /// term there, so the curve starts to that side also where it is tangent to the wall. `None`
 /// unless just one wall of `nets` ends within `near` of the corner and leaves the line.
 fn leaves_to(
@@ -325,10 +344,9 @@ fn leaves_to(
     v: (f64, f64),
     station: i32,
     (corner, slack): (&Vec3, f64),
-    axis: usize,
+    (d, bound): (Vec3, f64),
     near: f64,
-) -> Option<[f64; 2]> {
-    let (_, [b, c]) = along_and_across(corner, axis);
+) -> Option<Vec3> {
     let own = station_row(s, v, station)?.0;
     let mut found = None;
     for (net, span) in nets {
@@ -349,9 +367,8 @@ fn leaves_to(
             return None;
         }
         found = Some(row.iter().find_map(|p| {
-            let (_, [y, z]) = along_and_across(p, axis);
-            let (y, z) = (y - b, z - c);
-            (y.abs().max(z.abs()) > 4.0 * (slack + off)).then_some([y, z])
+            let out = square_to(*p - *corner, d);
+            (out.length() > (4.0 * (slack + off)).max(2.0 * bound)).then_some(out)
         })?);
     }
     found
@@ -360,11 +377,13 @@ fn leaves_to(
 /// Refuse the skin when two walls pass through each other where the straight wall between them,
 /// a span of `s`, reverses.
 ///
-/// A span is straight and parallel to an axis when all controls in each row share the other two
-/// coordinates, within twice the evaluation's error bound (rounding alone separates that far two
-/// coordinates that are equal): it is then a line to within that bound, also between rows, far
-/// under what the neighbours must leave it by. Opposite endpoint orders at two evaluated
-/// stations, each clear of the bound, prove by continuity that its ends meet between them; a
+/// A span is straight, whichever way it points, when the controls of every row lie on lines of
+/// one direction ([`straight_along`]), within what a flat wall may stand off its plane
+/// ([`wall_flatness`]: sections turned or drawn to a few decimals do not put their corners
+/// exactly in line) or the evaluation's error bound if that is larger: its profile is then that
+/// line's direction at every station, also between rows, so it cannot turn but end for end. A
+/// twisted wall's rows point different ways and it is left alone. Opposite endpoint orders along
+/// that direction at two evaluated stations, each clear of the bound, prove by continuity that its ends meet between them; a
 /// control polygon that merely turns back proves nothing. Where they meet, the walls on either
 /// side of it leave one point. If both leave to the same side of the line, their order along it
 /// swaps there, so they pass through each other. If they leave to opposite sides, as at a step
@@ -406,59 +425,57 @@ fn refuse_crossing_walls(
         let Some((rows, slack)) = s.piece_points(&box_uv) else {
             continue;
         };
-        for axis in 0..3 {
-            let straight = rows.iter().all(|row| {
-                row.first().is_some_and(|first| {
-                    let (_, [b, c]) = along_and_across(first, axis);
-                    row.iter().all(|p| {
-                        let (_, [y, z]) = along_and_across(p, axis);
-                        (y - b).abs().max((z - c).abs()) <= 2.0 * slack
-                    })
-                })
-            });
-            if !straight {
+        let bound = (8.0 * slack).max(wall_flatness(near));
+        let Some(d) = straight_along(&rows, bound) else {
+            continue;
+        };
+        // Whether the walls beside this one leave it to the same side at `station`.
+        let same_side = |station: i32| -> Result<bool> {
+            let mut walls = Vec::new();
+            for net in nets {
+                walls.extend(profile_spans(net)?.into_iter().map(|span| (net, span)));
+            }
+            let Some((row, slack)) = station_row(s, (v0, v1), station) else {
+                return Ok(false);
+            };
+            let to = |corner: Option<&Vec3>| {
+                leaves_to(
+                    &walls,
+                    s,
+                    (v0, v1),
+                    station,
+                    (corner?, slack),
+                    (d, bound),
+                    near,
+                )
+            };
+            Ok(to(row.first())
+                .zip(to(row.last()))
+                .is_some_and(|(a, b)| a.dot(b) > 0.0))
+        };
+        // The last station with a clear width, and whether that width was positive.
+        let mut before: Option<(i32, bool)> = None;
+        for station in 0..WALL_STATIONS {
+            let Some((row, slack)) = station_row(s, (v0, v1), station) else {
+                continue;
+            };
+            let Some((first, last)) = row.first().zip(row.last()) else {
+                continue;
+            };
+            let width = (*last - *first).dot(d);
+            if width.abs() <= (4.0 * slack).max(bound) {
                 continue;
             }
-            // Whether the walls beside this one leave it to the same side at `station`.
-            let same_side = |station: i32| -> Result<bool> {
-                let mut walls = Vec::new();
-                for net in nets {
-                    walls.extend(profile_spans(net)?.into_iter().map(|span| (net, span)));
+            let forward = width > 0.0;
+            if let Some((earlier, was)) = before {
+                if was != forward && same_side(earlier)? && same_side(station)? {
+                    return Err(SolidError::invalid_input(
+                        OP_SKIN_PRIMITIVE,
+                        "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
+                    ));
                 }
-                let Some((row, slack)) = station_row(s, (v0, v1), station) else {
-                    return Ok(false);
-                };
-                let to = |corner: Option<&Vec3>| {
-                    leaves_to(&walls, s, (v0, v1), station, (corner?, slack), axis, near)
-                };
-                Ok(to(row.first())
-                    .zip(to(row.last()))
-                    .is_some_and(|([a, b], [c, d])| a * c + b * d > 0.0))
-            };
-            // The last station with a clear width, and whether that width was positive.
-            let mut before: Option<(i32, bool)> = None;
-            for station in 0..WALL_STATIONS {
-                let Some((row, slack)) = station_row(s, (v0, v1), station) else {
-                    continue;
-                };
-                let Some((first, last)) = row.first().zip(row.last()) else {
-                    continue;
-                };
-                let width = along_and_across(last, axis).0 - along_and_across(first, axis).0;
-                if width.abs() <= 4.0 * slack {
-                    continue;
-                }
-                let forward = width > 0.0;
-                if let Some((earlier, was)) = before {
-                    if was != forward && same_side(earlier)? && same_side(station)? {
-                        return Err(SolidError::invalid_input(
-                            OP_SKIN_PRIMITIVE,
-                            "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
-                        ));
-                    }
-                }
-                before = Some((station, forward));
             }
+            before = Some((station, forward));
         }
     }
     Ok(())

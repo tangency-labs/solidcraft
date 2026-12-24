@@ -1493,6 +1493,32 @@ pub fn point_3d_classify(
     .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_3d_classify_cached(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
+) -> Result<()> {
+    point_3d_classify_edit_cached(
+        k,
+        b.into(),
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        point_cache,
+    )
+    .map(|_| ())
+}
+
 /// [`point_3d_classify`], also giving the face's (u, v) the point was dropped to and classified
 /// at: `None` where the drop found none or fell outside the UV domain (`pc` stays unknown).
 ///
@@ -1537,7 +1563,7 @@ pub fn point_3d_classify_at(
 #[allow(clippy::too_many_arguments)]
 pub fn point_3d_classify_edit(
     k: &Kernel,
-    mut b: BrepEdit<'_>,
+    b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     src_zone_tol_3d: f64,
@@ -1545,9 +1571,36 @@ pub fn point_3d_classify_edit(
     pc: &mut PointClassification<EntityRef>,
     opts: Point3dClassifyOptions<'_>,
 ) -> Result<Option<Point2>> {
+    point_3d_classify_edit_cached(
+        k,
+        b,
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn point_3d_classify_edit_cached(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
+) -> Result<Option<Point2>> {
     let uv_domain = fp2::uv_domain(&b, f)?;
     // HANG-29: refuse coordinates the point classification cannot handle
-    crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+    if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
+        crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+    }
 
     // init output - SM_PC_UNKNOWN is used for OUTSIDE the face's trim boundary
     pc.set_class_object(PointClassType::Unknown, None);
@@ -1625,7 +1678,7 @@ pub fn point_3d_classify_edit(
 
     // else pass the call along to PointClassify to classify the UVPoint (`point_classify`
     // on the lent B-rep: the same call, no kept face cache)
-    super::p2::point_classify_live(
+    super::p2::point_classify_live_cached(
         k,
         b.reborrow(),
         f,
@@ -1644,6 +1697,7 @@ pub fn point_3d_classify_edit(
                 .and_then(|l| l.trimmed.then_some(&mut l.cache)),
         },
         None,
+        point_cache,
     )?;
 
     // PointClassify set the gap to that of the surface point; use the distance between

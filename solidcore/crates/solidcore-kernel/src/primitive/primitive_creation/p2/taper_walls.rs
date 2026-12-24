@@ -72,6 +72,9 @@
 //! A reflex corner that reaches a line wall across the section splits the section into two
 //! loops there (the straight skeleton's split event), each going on and closing on its own;
 //! the fork ran the walls through each other (solidcraft#33619).
+//! A round whose radius the draft uses up before the far end is its cone to the apex, and
+//! the walls it joined meet in a sharp corner from there up; the fork refused it
+//! (solidcraft#38114).
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // the fork's NaN-safe tests
 
@@ -163,6 +166,10 @@ pub struct Wall {
     hi: f64,
     /// Arc: the span ends, `lo` to `hi`.
     breaks: Vec<f64>,
+    /// (not in the fork, solidcraft#38114) Arc: the fraction of the height at which its
+    /// radius is used up, where that is not past the far end ([`runs_out`]). Its cone ends in
+    /// its apex there.
+    apex: Option<f64>,
 }
 
 /// A corner (or smooth joint) between the curve before and the curve after it
@@ -817,14 +824,18 @@ fn seam_curve(seam: &Seam) -> Result<BSplineCurve> {
 /// the far end's (`f = 1`), NURBS `v` round the angles `lo..hi` in the cone's equal
 /// spans of at most a quarter turn. Its normal is the ruled wall's. `None` for a line's
 /// wall, or when the height is not along the axis (an oblique wall is no cone of
-/// revolution about it).
+/// revolution about it). A round that runs out ([`runs_out`]) is its cone to the apex: `u`
+/// ends there.
 fn draft_cone(k: &Kernel, w: &Wall, h: Vec3) -> Result<Option<Cone>> {
     if !on_cone(w, h) {
         return Ok(None);
     }
+    let (h, r1) = match w.apex {
+        Some(f) => (f * h, 0.0),
+        None => (h, w.radius - w.shrink),
+    };
     let along = h.dot(w.axis);
     let r0 = w.radius;
-    let r1 = w.radius - w.shrink;
     // the profile's end (f = 0) at the base when the height runs along the axis, else at
     // the top with the linear direction run top to bottom (the cone's `inside_out`)
     let down = along < 0.0;
@@ -1111,7 +1122,7 @@ fn read_walls(
     input: &WallsInput<'_>,
 ) -> Result<core::result::Result<Vec<Wall>, CornerRefusal>> {
     let canon = input.composite.canonical();
-    let mut walls = Vec::new();
+    let mut walls: Vec<Wall> = Vec::new();
     for (pc, &sense) in canon.curves.iter().zip(&canon.senses) {
         let w = match read_wall(k, input, pc, sense)? {
             Ok(w) => w,
@@ -1122,16 +1133,55 @@ fn read_walls(
                 }));
             }
         };
-        if w.arc && w.radius - w.shrink <= input.tol {
+        walls.push(w);
+    }
+    // the arcs the draft uses up: a round between two walls ends in its cone's apex
+    // (solidcraft#38114), any other is refused
+    let mut apexes = Vec::new();
+    for (i, (w, pc)) in walls.iter().zip(&canon.curves).enumerate() {
+        if !(w.arc && w.radius - w.shrink <= input.tol) {
+            continue;
+        }
+        if !runs_out(&walls, i, input)? {
             let corner = pc.evaluate_point(k, pc.natural_interval().mid())?;
             return Ok(Err(CornerRefusal {
                 reason: TaperCornerRefusal::WallCloses,
                 corner,
             }));
         }
-        walls.push(w);
+        apexes.push((i, min2(w.radius / w.shrink, 1.0)));
+    }
+    for (i, f) in apexes {
+        walls.get_mut(i).ok_or_else(|| defect(WALL_INDEX))?.apex = Some(f);
     }
     Ok(Ok(walls))
+}
+
+/// (not in the fork, solidcraft#38114) Whether arc wall `i` of `walls`, whose radius the
+/// draft uses up, is a round between its neighbours: under a half turn, joined to each
+/// without a corner, and drafted along its axis, so that its wall is a cone. The neighbours
+/// stay tangent to that cone all the way up, each offset by what the radius loses, so at the
+/// apex both pass through its axis and cross there. From half a turn on they are parallel or
+/// turn away from each other. A neighbour about the same axis is a piece of the same round,
+/// which ends with it, so nothing is left to meet there.
+fn runs_out(walls: &[Wall], i: usize, input: &WallsInput<'_>) -> Result<bool> {
+    let count = walls.len();
+    let w = at_ref(walls, i)?;
+    if !(w.end_ang - w.start_ang < PI - EFF_ZERO_SQRT) || !on_cone(w, input.height * input.normal) {
+        return Ok(false);
+    }
+    let before = at_ref(walls, (i + count - 1) % count)?;
+    let after = at_ref(walls, (i + 1) % count)?;
+    for (a, b) in [(before, w), (w, after)] {
+        let turn = input
+            .normal
+            .ccw_angle_between(tangent_at(a, b.start)?, tangent_at(b, b.start)?)?;
+        if !(turn.abs() <= EFF_ZERO_SQRT) {
+            return Ok(false);
+        }
+    }
+    let same_axis = |o: &Wall| o.arc && o.center.distance(w.center) <= input.tol;
+    Ok(!same_axis(before) && !same_axis(after))
 }
 
 /// The unit normal of the profile's plane, on the side of `d`, the direction the height
@@ -1467,7 +1517,8 @@ impl Sections<'_> {
     /// chord of at most `2 reach` is at most a half circle on it, `PI reach` long, and the
     /// long one at least `2 PI r - PI reach`, more than `PI reach` while the radius `r` there
     /// is over `reach` (an arc of radius at most `reach` lies within `2 reach` of `q` either
-    /// way, and `read_walls` refuses one whose radius falls to `tol`). A crossing that is
+    /// way, and one whose radius falls to `tol` closes at its own apex, [`runs_out`], or is
+    /// refused by `read_walls`). A crossing that is
     /// missing, or a value that is NaN, is not closed.
     ///
     /// Crossings all within `tol` of `q` but not all within `reach` are within the
@@ -1695,11 +1746,12 @@ struct PcurveFrame {
     v_scale: f64,
 }
 
-/// A wall face's loop: its edges' curves, pcurves and orientations, and each edge's seam
-/// (for a refusal's corner).
+/// A wall face's loop: its edges' curves (`None` for a cone's apex, a side of the surface
+/// that is one point), pcurves and orientations, and each edge's seam (for a refusal's
+/// corner).
 #[derive(Default)]
 struct EdgeLoop {
-    curves: Vec<BSplineCurve>,
+    curves: Vec<Option<BSplineCurve>>,
     pcurves: Vec<BSplineCurve>,
     orientations: Vec<OrientType>,
     of: Vec<Seam>,
@@ -1707,10 +1759,30 @@ struct EdgeLoop {
 
 impl EdgeLoop {
     fn push(&mut self, curve: BSplineCurve, pcurve: BSplineCurve, orient: OrientType, of: Seam) {
-        self.curves.push(curve);
+        self.curves.push(Some(curve));
         self.pcurves.push(pcurve);
         self.orientations.push(orient);
         self.of.push(of);
+    }
+
+    /// The sides of a round that runs out ([`runs_out`]), `end` and `start` its seams from the
+    /// profile to its cone's apex: rulings of the cone at the ends of its `v` range, straight
+    /// in the surface's parameters, and the apex between them (`u1`, all of `v`).
+    fn apex_sides(
+        &mut self,
+        [start, end]: [&Seam; 2],
+        [u0, u1]: [f64; 2],
+        [v0, v1]: [f64; 2],
+    ) -> Result<()> {
+        let up = iso_pcurve(u0, v1, u1, v1, 0.0, 1.0)?;
+        self.push(seam_curve(end)?, up, OrientType::Same, *end);
+        self.curves.push(None);
+        self.pcurves.push(iso_pcurve(u1, v0, u1, v1, 0.0, 1.0)?);
+        self.orientations.push(OrientType::Opposite);
+        self.of.push(*end);
+        let down = iso_pcurve(u0, v0, u1, v0, 0.0, 1.0)?;
+        self.push(seam_curve(start)?, down, OrientType::Opposite, *start);
+        Ok(())
     }
 
     /// A seam's curve and pcurve on wall `w`; `Some(corner)` when the pcurve cannot be
@@ -2014,7 +2086,13 @@ fn split_event(
 /// (a pyramid whose apex lands on the far end). A wall closing at the far end with the
 /// section still open there (the far cap would pinch), a section that closes with walls
 /// still apart, a closure within the tolerance of one point but beyond its bound
-/// ([`Sections::closed_at`]), and an arc shrinking to its centre are still refused.
+/// ([`Sections::closed_at`]), and an arc shrinking to its centre that is no round between
+/// its neighbours ([`runs_out`]) are still refused.
+///
+/// (not in the fork, solidcraft#38114) A round that runs out closes at its cone's apex, on
+/// the far end too: the section goes on through a sharp corner there. Nothing is followed
+/// past the lowest such height before that round has closed, as its section has no radius
+/// there.
 #[allow(clippy::too_many_lines)] // one fork routine
 fn walls_closing_at_apexes(
     a: &mut impl PrimitiveCreationAccess,
@@ -2080,6 +2158,8 @@ fn walls_closing_at_apexes(
         *v.get_mut(i).ok_or_else(|| defect(WALL_INDEX))? = x;
         Ok(())
     };
+    // the walls that have ended in their cones' apexes
+    let mut ran_out = vec![false; count];
     let mut f_cur = 0.0;
     // (each event closes a stretch, or splits one at a reflex corner, which it uses up: a
     // split adds a stretch and a corner of a convex kind, so the events are bounded by the
@@ -2090,6 +2170,20 @@ fn walls_closing_at_apexes(
         // halved to the root
         let mut f_event = 2.0;
         let mut w_event = 0;
+        // the lowest height at which a live round runs out, which ends the search
+        let mut top = 1.0;
+        let mut round = None;
+        for w in 0..sections.wall_of.len() {
+            if !at(&live, w)? {
+                continue;
+            }
+            if let Some(f) = sections.wall(w)?.apex {
+                if round.is_none() || f < top {
+                    top = f;
+                    round = Some(w);
+                }
+            }
+        }
         for w in 0..sections.wall_of.len() {
             if !at(&live, w)? {
                 continue;
@@ -2105,13 +2199,13 @@ fn walls_closing_at_apexes(
                 return sections.refuse_apart(w, f_cur);
             };
             let mut f_lo = f_cur;
-            let mut f_hi = 1.0;
+            let mut f_hi = top;
             let mut closes = false;
             for k in 1..=SECTION_STEPS {
                 if closes {
                     break;
                 }
-                let f = f_cur + (1.0 - f_cur) * f64::from(k) / f64::from(SECTION_STEPS);
+                let f = f_cur + (top - f_cur) * f64::from(k) / f64::from(SECTION_STEPS);
                 let mut s = start;
                 let Some(l) = sections.length(w, f, &mut s, len)? else {
                     return sections.refuse_apart(w, f);
@@ -2128,7 +2222,10 @@ fn walls_closing_at_apexes(
             if !closes {
                 // a wall reaching the far end with no length closes there: its event is
                 // the far end itself
-                if len <= if wall.arc { tol / wall.radius } else { tol } && 1.0 < f_event {
+                if top >= 1.0
+                    && len <= if wall.arc { tol / wall.radius } else { tol }
+                    && 1.0 < f_event
+                {
                     f_event = 1.0;
                     w_event = w;
                 }
@@ -2165,7 +2262,7 @@ fn walls_closing_at_apexes(
         }
         // (not in the fork, solidcraft#33619) a reflex corner reaching another stretch of its
         // section below that: the section splits there, into two loops
-        let below = if f_event > 1.0 { 1.0 } else { f_event };
+        let below = min2(f_event, top);
         if let Some(split) =
             split_event(&sections, &live, &prev, &next, winding, f_cur, below, tol)?
         {
@@ -2173,20 +2270,42 @@ fn walls_closing_at_apexes(
             f_cur = split.f;
             continue;
         }
-        if f_event > 1.0 {
+        // a round runs out first, also where another wall closes within the tolerance of its
+        // apex: that wall's event follows from there
+        let round = round.filter(|_| (top - f_event) * input.height.abs() <= tol);
+        if f_event > 1.0 && round.is_none() {
             break;
         }
-        let w = w_event;
+        let w = round.unwrap_or(w_event);
         let w_in = at(&sections.ins, w)?;
         if sections.wall(w)?.point {
             return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+        }
+        if round.is_some() {
+            // still between the walls it was drawn between: with one of them closed before it,
+            // its section meets the next one at a corner
+            for p in [w_in, at(&sections.outs, w)?] {
+                let piece = at_ref(&sections.pieces, p)?;
+                if piece.kind != PieceKind::Ruling || piece.seam.f0 > 0.0 {
+                    return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                }
+            }
+            *ran_out
+                .get_mut(at(&sections.wall_of, w)?)
+                .ok_or_else(|| defect(WALL_INDEX))? = true;
         }
         // a wall closing within the tolerance of the far end closes on it: the section must
         // then shrink there to a point or a ridge, the far end's apex or ridge with no far
         // cap, as where the walls close lower; a section left open would pinch the far cap,
         // and is refused there
-        let far_end = (1.0 - f_event) * input.height.abs() <= tol;
-        let f = if far_end { 1.0 } else { f_event };
+        let far_end = round.is_none() && (1.0 - f_event) * input.height.abs() <= tol;
+        let f = if round.is_some() {
+            top
+        } else if far_end {
+            1.0
+        } else {
+            f_event
+        };
         // the wall ends at its apex
         let (Some(xa), Some(xb)) = (
             sections.at(w_in, f)?,
@@ -2246,7 +2365,9 @@ fn walls_closing_at_apexes(
                     return sections.refuse(TaperCornerRefusal::Apart, at(&sections.ins, wa)?);
                 };
                 if ea.distance(eb) > tol {
-                    return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                    // they close where the rest of the section is open: refused where they
+                    // meet, at its height (as `walls_meet`)
+                    return Ok(refuse(TaperCornerRefusal::WallCloses, apex + f * h));
                 }
                 let end = 0.5 * (ea + eb);
                 sections.pieces.push(Piece {
@@ -2441,7 +2562,12 @@ fn walls_closing_at_apexes(
             .iter()
             .map(|seam| (seam, ref0))
             .chain(at_ref(&ends, i)?.iter().map(|seam| (seam, ref1)));
-        (w.lo, w.hi) = cone_face_angles(w, chains, n, h).unwrap_or((lo0, hi1));
+        (w.lo, w.hi) = if at(&ran_out, i)? {
+            // its seams are the cone's rulings at its ends (at the apex there is no angle)
+            (w.start_ang, w.end_ang)
+        } else {
+            cone_face_angles(w, chains, n, h).unwrap_or((lo0, hi1))
+        };
         w.breaks.clear();
         // an arc's wall on its cone: the cone's own equal spans (its seams' pcurves are cut
         // where they cross from one to the next) (the fork's tangency-labs/smlib@3ae7bfa)
@@ -2503,7 +2629,8 @@ fn walls_closing_at_apexes(
         let face = {
             let k = a.kernel(kernel_brep)?;
             let low = wall_curve(w, 0.0, h)?;
-            let high = wall_curve(w, 1.0, h)?;
+            // (none for a round that closes at its apex: nothing reads it)
+            let high = wall_curve(w, if w.apex.is_some() { 0.0 } else { 1.0 }, h)?;
             // an arc's wall is its cone (as an undrafted arc's is its cylinder), any other
             // the surface ruled between its ends (the fork's tangency-labs/smlib@3ae7bfa)
             let cone = if w.arc { draft_cone(k, w, h)? } else { None };
@@ -2533,7 +2660,8 @@ fn walls_closing_at_apexes(
             let frame = PcurveFrame {
                 n,
                 h,
-                u: [u0, u1],
+                // (the cone of a round that runs out ends at its apex: `u` at the full height)
+                u: [u0, w.apex.map_or(u1, |f| u0 + (u1 - u0) / f)],
                 v0,
                 v_scale,
             };
@@ -2577,7 +2705,9 @@ fn walls_closing_at_apexes(
             let stretches: Vec<usize> = (0..wall_of.len())
                 .filter(|&t| wall_of.get(t) == Some(&i))
                 .collect();
-            if stretches.len() < 2 {
+            if at(&ran_out, i)? {
+                edges.apex_sides([&s0, &e0], [u0, u1], [v0, domain.v_max()])?;
+            } else if stretches.len() < 2 {
                 for seam in w_ends {
                     if let Some(corner) = edges.seam(w, seam, &frame, OrientType::Same)? {
                         return Ok(refuse(TaperCornerRefusal::NotExact, corner));
@@ -2671,6 +2801,9 @@ fn walls_closing_at_apexes(
             } = edges;
             // every pcurve must lift onto its curve
             for ((c, pc), seam) in curves.iter().zip(&pcurves).zip(&of) {
+                let Some(c) = c else {
+                    continue;
+                };
                 let ivl = c.natural_interval();
                 for step in 0..=8 {
                     let t = ivl.evaluate(f64::from(step) / 8.0);
@@ -2686,7 +2819,7 @@ fn walls_closing_at_apexes(
             far_curves.extend(top_curves.into_iter().map(Curve::from));
             let face_curves = FaceCurvesInput {
                 loops: vec![curves.len()],
-                curves_3d: Some(curves.into_iter().map(|c| Some(Curve::from(c))).collect()),
+                curves_3d: Some(curves.into_iter().map(|c| c.map(Curve::from)).collect()),
                 uv_curves: Some(pcurves.into_iter().map(Curve::from).collect()),
                 orientations,
                 loop_points: Vec::new(),

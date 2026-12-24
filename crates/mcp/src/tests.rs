@@ -1088,6 +1088,13 @@ fn agent_builds_box_fillet_hole() {
     if renders() {
         tool(&mut s, "screenshot", json!({"path": shot.to_string_lossy(), "width": 64, "height": 64}));
         assert!(std::fs::metadata(&shot).unwrap().len() > 100);
+        // `transparent: true` leaves the background out, as `solidcraft-cli snapshot --transparent`:
+        // some pixels are clear, where the ordinary picture has none.
+        let clear = dir.join("shot-transparent.png");
+        tool(&mut s, "screenshot", json!({"path": clear.to_string_lossy(), "width": 64, "height": 64, "transparent": true}));
+        let least_alpha = |path: &std::path::Path| image::open(path).unwrap().into_rgba8().pixels().map(|p| p[3]).min().unwrap();
+        assert_eq!(least_alpha(&clear), 0, "a transparent picture has clear pixels");
+        assert_eq!(least_alpha(&shot), 255, "the ordinary picture has its backdrop everywhere");
     }
     let design = dir.join("part.solidcraft");
     tool(&mut s, "save", json!({"path": design.to_string_lossy()}));
@@ -4144,6 +4151,10 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
             use crate::Backend;
             let hide = json!({"hide": ["Shell"], "path": path});
             assert_eq!(remote.call("ui.render", hide).unwrap_err(), crate::backend::PICTURE_SHOWN_NOT_ADVERTISED);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
+            // Nor a transparent background.
+            let clear = json!({"transparent": true, "path": path});
+            assert_eq!(remote.call("ui.render", clear).unwrap_err(), crate::backend::TRANSPARENT_NOT_ADVERTISED);
             assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
         }
     }

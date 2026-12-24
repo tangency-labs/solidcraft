@@ -2987,3 +2987,55 @@ fn faceted_rebuilt_planar_face_splits_loops_sharing_a_vertex() {
         assert_volume(&mut k, &mut { result.body }, want_vol, 1e-6);
     }
 }
+
+/// `part` raised by `lift` and added to `mesh` as a shell of its own.
+fn add_shell(mesh: &mut TriMesh, part: &TriMesh, lift: f64) {
+    let n = u32::try_from(mesh.positions.len()).unwrap();
+    mesh.positions
+        .extend(part.positions.iter().map(|p| *p + Vec3::new(0., 0., lift)));
+    mesh.triangles
+        .extend(part.triangles.iter().map(|t| t.map(|i| i + n)));
+}
+
+/// A 20 x 20 x 2 plate with a twelve-sided post of radius 6 through or on it. The post's section
+/// is 12 / 2 · 6² · sin 30° = 108 mm², so the plate (800 mm³) and a post of height `h` that
+/// shares `s` of it with the plate hold 800 + 108 h − 108 s.
+#[test]
+fn a_post_through_a_plate_is_united_with_it() {
+    let plate = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    let outline = circular_points(Vec2::ZERO, 6., 12, 0.);
+    for (what, lift, height, shared) in [
+        ("level with the plate's far side", 0., 8., 2.),
+        ("out of both sides", -1., 8., 2.),
+        ("flush with both sides", 0., 2., 2.),
+        ("ending inside the plate", 1., 8., 1.),
+        ("standing on the plate", 2., 8., 0.),
+    ] {
+        let mut mesh = plate.clone();
+        add_shell(&mut mesh, &prism(&[&outline], height), lift);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+        assert!(!result.overlapping, "{what}");
+        let mut body = result.body;
+        assert_eq!(regions_and_shells(&mut k, &body), (2, 2), "{what}");
+        assert_volume(&mut k, &mut body, 800. + 108. * (height - shared), 1e-6);
+    }
+}
+
+/// A 10 mm cube with a 6 mm cubic cavity (1000 − 216 = 784 mm³) and a 2 x 2 post from 2 mm
+/// below it to 3 mm into the cavity: the post's 28 mm³ share 2 x 2 x 2 = 8 mm³ with the wall,
+/// and the cavity stays one.
+#[test]
+fn a_post_through_the_wall_of_a_hollow_part_is_united_with_it() {
+    let mut mesh = prism(&[&rectangle(0., 0., 10., 10.)], 10.);
+    let mut cavity = prism(&[&rectangle(2., 2., 6., 6.)], 6.);
+    for t in &mut cavity.triangles {
+        t.swap(1, 2);
+    }
+    add_shell(&mut mesh, &cavity, 2.);
+    add_shell(&mut mesh, &prism(&[&rectangle(4., 4., 2., 2.)], 7.), -2.);
+    let mut k = Kernel::default();
+    let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+    assert!(!result.overlapping);
+    assert_volume(&mut k, &mut { result.body }, 784. + 28. - 8., 1e-6);
+}

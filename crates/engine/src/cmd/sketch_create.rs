@@ -575,6 +575,20 @@ fn text(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch is being edited"))?;
     let exprs = text_exprs(&src);
     let (l, curves, guide, warnings) = sketch_store::update(s, id, |_, _, sk| {
+        // While a group is open for editing its contents, a new text's path must not change a
+        // curve outside that group.
+        if let Some(open) = sk.open_group_now()
+            && let LinkSource::Text { style, .. } = &src
+            && let Some(path_id) = style.path.as_deref()
+            && let Some((_, inside)) = sk.open_contents()
+            && let Some(ci) = sk.curve_index(path_id)
+            && !inside.get(ci).copied().unwrap_or(false)
+        {
+            return Err(bad(
+                cmd,
+                format!("`{path_id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+            ));
+        }
         // A text needs nothing outside its sketch (a path is one of its curves).
         let (geom, missing) = sk.text_source_geometry_with_missing(&src).map_err(|e| bad(cmd, e.to_string()))?;
         if geom.is_empty() {
@@ -619,14 +633,23 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
     sk.link(link).filter(|source| source.kind == LinkKind::Text).map(|source| source.id.as_str())
 }
 
+pub(super) enum TextTarget {
+    InPlace,
+    /// A new text, with its new path ID when its path is also copied.
+    Copy {
+        path: Option<String>,
+        grouped: bool,
+    },
+}
+
 /// Transform a text source as a unit; generated outlines remain linked and editable.
-pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: f64, center: Vec2, copy: bool) -> Result<Vec<usize>> {
+pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: f64, center: Vec2) -> Result<Vec<usize>> {
     let (sin, cos) = rotation.det_sin_cos();
     let place = move |q: Vec2| {
         let q = q - center;
         center + Vec2::new(q.x * cos - q.y * sin, q.x * sin + q.y * cos) + translate
     };
-    transform_text(sk, "sketch.move", link, &place, rotation, 1.0, copy)
+    transform_text(sk, "sketch.move", link, &place, rotation, 1.0, TextTarget::InPlace)
 }
 
 /// Place a text source as a unit: its baseline start goes where `place` takes it, its angle
@@ -639,12 +662,18 @@ pub(super) fn transform_text(
     place: &dyn Fn(Vec2) -> Vec2,
     rotation: f64,
     factor: f64,
-    copy: bool,
+    target: TextTarget,
 ) -> Result<Vec<usize>> {
-    let Some(LinkSource::Text { text, at, height, angle, font, color, style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
+    let Some(LinkSource::Text { text, at, height, angle, font, color, mut style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
         return Err(bad(cmd, "the selected source is not text"));
     };
-    if style.path.is_some() {
+    let copy = matches!(target, TextTarget::Copy { .. });
+    if let TextTarget::Copy { path: Some(path), grouped } = target {
+        if grouped && sk.text_path_swaps_ends(&path, rotation) {
+            style.reverse = !style.reverse;
+        }
+        style.path = Some(path);
+    } else if style.path.is_some() {
         return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
     }
     let moved = place(at);
@@ -662,8 +691,8 @@ pub(super) fn transform_text(
         exprs.height = None;
     }
     let (at, height, angle) = (moved, height * factor, angle + rotation);
-    let geom = solidcraft_sketch::text_geometry_styled(font.as_deref(), &text, at, height, angle, &style, None)?;
     let source = LinkSource::Text { text, at, height, angle, font, color, style, exprs };
+    let geom = sk.text_source_geometry(&source)?;
     let link = if copy {
         sk.add_link(LinkKind::Text, source, &geom)?
     } else {
@@ -745,7 +774,30 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
         }
         _ => return Err(bad(cmd, format!("`{l}` is not text"))),
     };
+    let existing = sk.link_curves(&l);
+    if let Some(why) = existing.iter().filter_map(|&ci| sk.curves.get(ci)).find_map(|c| sk.group_refusal(&c.id)) {
+        return Err(bad(cmd, why));
+    }
+    if let Some(open) = sk.open_group_now()
+        && let Some((_, inside)) = sk.open_contents()
+        && let Some(cid) =
+            existing.iter().find(|&&ci| !inside.get(ci).copied().unwrap_or(false)).and_then(|&ci| sk.curves.get(ci)).map(|c| c.id.clone())
+    {
+        return Err(bad(cmd, format!("`{cid}` is outside group {}, which is open for editing its contents: close the group first", open.label())));
+    }
     let src = text_source(doc, design, p, cmd, Some(old))?;
+    if let Some(open) = sk.open_group_now()
+        && let LinkSource::Text { style, .. } = &src
+        && let Some(path_id) = style.path.as_deref()
+        && let Some((_, inside)) = sk.open_contents()
+        && let Some(ci) = sk.curve_index(path_id)
+        && !inside.get(ci).copied().unwrap_or(false)
+    {
+        return Err(bad(
+            cmd,
+            format!("`{path_id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+        ));
+    }
     let (geom, missing) = sk.text_source_geometry_with_missing(&src).map_err(|e| bad(cmd, e.to_string()))?;
     if geom.is_empty() {
         return Err(bad(cmd, "the text makes no outline"));
@@ -759,6 +811,25 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
     let exprs = text_exprs(&src);
     sk.update_link(&l, &geom)?;
     sk.set_link_source(&l, src);
+    // Saving an open group closes it on load. Reject an edit that would lose the group then.
+    if let Some(group) = sk.open_group_now()
+        && group.texts.iter().any(|t| t.link == l)
+    {
+        let mut closed = sk.clone();
+        closed.close_group(&group.id)?;
+        if !closed.is_closed_group_text_link(&l) {
+            return Err(bad(cmd, "the text and its path must both belong to the group"));
+        }
+        // On load, only listed members are recaptured. Record a path drawn since opening
+        // when this edit makes it a dependency of an existing member.
+        if let Some(LinkSource::Text { style, .. }) = closed.link(&l).map(|link| &link.source)
+            && let Some(path) = &style.path
+            && let Some(open) = sk.groups.iter_mut().find(|b| b.is_open())
+            && !open.curves.contains(path)
+        {
+            open.curves.push(path.clone());
+        }
+    }
     let curves = ids_of(sk, &sk.link_curves(&l));
     Ok((TextChange { link: l, curves, guide, exprs }, warnings))
 }

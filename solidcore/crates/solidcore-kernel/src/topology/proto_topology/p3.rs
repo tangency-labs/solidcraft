@@ -452,6 +452,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         crossing: Option<(O, f64)>,
         along: [bool; 2],
     ) -> Result<(Option<ProtoVertexId>, bool)> {
+        let along = along.map(|along| if along { Along::Edge } else { Along::No });
         self.find_or_create_proto_vertex_crossing_in(k, geometry, pc1, pc2, crossing, None, along)
     }
 
@@ -464,7 +465,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc2: &mut PointClassification<O>,
         crossing: Option<(O, f64)>,
         crossing_domain: Option<Extent1d>,
-        along: [bool; 2],
+        along: [Along; 2],
     ) -> Result<(Option<ProtoVertexId>, bool)> {
         // Skip PtXSects that don't classify to Region, Face, Edge, or Vertex in both Breps
         if !can_imprint(pc1.point_class()) {
@@ -3757,14 +3758,17 @@ fn crossing_curve_domain<O: ClassObject>(
 /// the tangents' bound alone: a boss 1.5e-5 past the edge of a half torus's flat face
 /// (tangency-labs/solidcraft#18274) crosses that edge twice, and is joined at one point. Where
 /// the curve crosses only a face, the edge's own curve proves no reach and leaves `limit`, as
-/// for a point with no curve. Any other point has the ball of its tolerance.
+/// for a point with no curve. Not upstream (tangency-labs/solidcraft#38217): an edge the interval
+/// lies along outside the other B-rep's face ([`Along::Outside`]) gives no crossing where the
+/// other edge's crossing there is proved to a reach short of `limit`. Any other point has the
+/// ball of its tolerance.
 #[allow(clippy::too_many_arguments)] // the point, what fixes it and how well
 fn crossing_region<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ProtoBrep<O>,
     crossing: Option<(O, f64)>,
     crossing_domain: Option<Extent1d>,
-    along: [bool; 2],
+    along: [Along; 2],
     pc1: &PointClassification<O>,
     pc2: &PointClassification<O>,
     position: Vec3,
@@ -3792,11 +3796,11 @@ fn crossing_region<O: ClassObject>(
         let crossed = [(edge1, pc1), (edge2, pc2)]
             .into_iter()
             .zip(along)
-            .any(|((edge, pc), along)| edge.is_some() && !along && !own(pc));
+            .any(|((edge, pc), along)| edge.is_some() && along != Along::Edge && !own(pc));
         for ((edge, pc), along) in [(edge1, pc1), (edge2, pc2)].into_iter().zip(along) {
             // (not upstream, tangency-labs/solidcore#3339: an interval running along a seam
             // ends where it leaves it, not where it crosses it)
-            if along {
+            if along == Along::Edge {
                 continue;
             }
             // (not upstream, tangency-labs/solidcraft#32231: a curve does not cross itself)
@@ -3805,21 +3809,23 @@ fn crossing_region<O: ClassObject>(
                 continue;
             }
             if let Some((e, s)) = edge {
-                crossings.push((Some((curve, t, crossing_domain)), e, s, pc));
+                let outside = along == Along::Outside;
+                crossings.push((Some((curve, t, crossing_domain)), e, s, pc, outside));
             }
         }
     } else {
         let on_face = |pc: &PointClassification<O>| pc.point_class() == PointClassType::Face;
         match (edge1, edge2) {
-            (Some((a, t)), Some((e, s))) => crossings.push((Some((a, t, None)), e, s, pc2)),
-            (Some((e, s)), None) if on_face(pc2) => crossings.push((None, e, s, pc1)),
-            (None, Some((e, s))) if on_face(pc1) => crossings.push((None, e, s, pc2)),
+            (Some((a, t)), Some((e, s))) => crossings.push((Some((a, t, None)), e, s, pc2, false)),
+            (Some((e, s)), None) if on_face(pc2) => crossings.push((None, e, s, pc1, false)),
+            (None, Some((e, s))) if on_face(pc1) => crossings.push((None, e, s, pc2, false)),
             _ => {}
         }
     }
-    // (the edge's direction, the reach along it, the edge and its parameter)
-    let mut worst: Option<(Vec3, f64, &Curve, f64)> = None;
-    for (curve, edge, s, pc) in crossings {
+    // (the edge's direction, the reach along it, the edge and its parameter, whether the
+    // interval lies along it outside the other face)
+    let mut reaches = Vec::new();
+    for (curve, edge, s, pc, outside) in crossings {
         let Some(along) = edge_direction(k, geometry, pc)? else {
             continue;
         };
@@ -3844,6 +3850,18 @@ fn crossing_region<O: ClassObject>(
             }
             None => limit,
         };
+        reaches.push((along, reach, edge, s, outside));
+    }
+    // (not upstream, tangency-labs/solidcraft#38217: the other edge fixes the end of a run
+    // outside its face, where its crossing is proved)
+    let fixed = reaches
+        .iter()
+        .any(|&(_, reach, _, _, outside)| !outside && reach < limit);
+    let mut worst: Option<(Vec3, f64, &Curve, f64)> = None;
+    for (along, reach, edge, s, outside) in reaches {
+        if outside && fixed {
+            continue;
+        }
         if worst.is_none_or(|(_, old, _, _)| reach > old) {
             worst = Some((along, reach, edge, s));
         }
@@ -3861,10 +3879,22 @@ fn crossing_region<O: ClassObject>(
     ))
 }
 
-/// Not upstream (tangency-labs/solidcore#3339): whether an interval whose end classifies as
-/// `end` and middle as `mid` runs along a seam that end lies on, inside the other B-rep's
-/// face (`other_mid`): both on the same edge, one with the same face on every use. A seam bounds no material (docs/booleans.md, "Seams and
-/// poles"), so the face pair that classified the run is the only one that meets it there,
+/// Not upstream: how an interval that ends on an edge lies to it there ([`runs_along_seam`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Along {
+    /// Not known to lie along it: the interval's curve crosses the edge.
+    No,
+    /// Along it, and it does not cross it there.
+    Edge,
+    /// Along it outside the other B-rep's face, as far as an edge of that face: the crossing of
+    /// the two edges, where that is proved ([`crossing_region`]).
+    Outside,
+}
+
+/// Not upstream (tangency-labs/solidcore#3339): how an interval whose end classifies as
+/// `end` and middle as `mid` runs along a seam that end lies on ([`Along::Edge`]), inside the
+/// other B-rep's face (`other_mid`): both on the same edge, one with the same face on every
+/// use. A seam bounds no material (docs/booleans.md, "Seams and poles"), so the face pair that classified the run is the only one that meets it there,
 /// and where the run leaves the seam is where its curve does, known to its own tolerance:
 /// an intersection curve running within the tolerance of the seam does not cross it at
 /// that end, and its angle to the seam fixes no reach along it ([`crossing_region`]).
@@ -3876,6 +3906,18 @@ fn crossing_region<O: ClassObject>(
 /// edge: a ring joined on the rim of a disc of its radius, overlapping it by 0.01, made the
 /// two ends of the 0.01 of seam the bodies share one proto vertex, and refused the join.
 ///
+/// Not upstream (tangency-labs/solidcraft#38217): the piece of the run outside the other
+/// B-rep's face (`other_mid` unclassified) that ends on an edge of that face is
+/// [`Along::Outside`]. It lies along the same edge as the piece inside, and both end at one
+/// point, the crossing of the two edges. A face pair on one plane classifies a copy of the
+/// edge's curve, so the copy is not known for the edge's own ([`on_edge_curve`]). Counted as a
+/// crossing of the edge, it gave the point the capture distance along it, though the piece
+/// inside had the true reach: the corner of a slot's wall 3.6e-4 along that edge was made one
+/// with it. It is a class of its own, since a sheet's edge run by its own curve against the
+/// other B-rep has no middle classified either: [`crossing_region`] must still see that the
+/// curve is the edge's own there, and prove the crossing by the chords where the tangents
+/// prove none (tangency-labs/solidcraft#32231).
+///
 /// # Errors
 ///
 /// Those of the edge's use walk.
@@ -3885,26 +3927,26 @@ fn runs_along_seam<O: ClassObject>(
     mid: &PointClassification<O>,
     other_end: &PointClassification<O>,
     other_mid: &PointClassification<O>,
-) -> Result<bool> {
+) -> Result<Along> {
     let Some(e) = end.edge_object() else {
-        return Ok(false);
+        return Ok(Along::No);
     };
     if mid.edge_object() != Some(e) {
-        return Ok(false);
+        return Ok(Along::No);
     }
     if other_end.point_class() == PointClassType::Vertex {
-        return Ok(true);
+        return Ok(Along::Edge);
     }
-    if other_mid.point_class() != PointClassType::Face {
-        return Ok(false);
-    }
+    let along = match (other_mid.point_class(), other_end.point_class()) {
+        (PointClassType::Face, _) => Along::Edge,
+        (PointClassType::Unknown, PointClassType::Edge) => Along::Outside,
+        _ => return Ok(Along::No),
+    };
     let faces = geometry.edge_use_faces(e)?;
-    Ok(match faces.split_first() {
-        Some((first, rest)) => {
-            first.is_some() && !rest.is_empty() && rest.iter().all(|f| f == first)
-        }
-        None => false,
-    })
+    let one_face = faces.split_first().is_some_and(|(first, rest)| {
+        first.is_some() && !rest.is_empty() && rest.iter().all(|f| f == first)
+    });
+    Ok(if one_face { along } else { Along::No })
 }
 
 /// Not upstream (WR-410; the SolidCraft fork's `sm_CrossingSine`): the sine of the angle
@@ -4394,6 +4436,8 @@ mod tests {
         /// The points `brep_point_3d_classify` was asked about: vertex `1000 + i` is at
         /// `points[i]`.
         points: Vec<Point3>,
+        /// The face of each use of any edge.
+        use_faces: Vec<Option<H>>,
     }
 
     impl Pool {
@@ -4417,6 +4461,7 @@ mod tests {
                 deleted: Vec::new(),
                 closed_loop: None,
                 points: Vec::new(),
+                use_faces: Vec::new(),
             }
         }
     }
@@ -4468,7 +4513,7 @@ mod tests {
             Ok(Vec::new())
         }
         fn edge_use_faces(&self, _edge: H) -> Result<Vec<Option<H>>> {
-            Ok(Vec::new())
+            Ok(self.use_faces.clone())
         }
         fn edge_start_vertex(&self, _edge: H) -> Result<Option<H>> {
             Ok(Some(vtx(0)))
@@ -4660,7 +4705,16 @@ mod tests {
         let half = |own: Option<usize>, pc1: &PointClassification<H>, pc2: &_| {
             let crossing = own.map(|i| (H(i, ClassObjectKind::Curve), 0.5));
             let region = crossing_region(
-                &k, &pool, crossing, None, [false; 2], pc1, pc2, p, 1e-5, limit,
+                &k,
+                &pool,
+                crossing,
+                None,
+                [Along::No; 2],
+                pc1,
+                pc2,
+                p,
+                1e-5,
+                limit,
             )
             .unwrap();
             0.5 * (region.b - region.a).length()
@@ -4677,6 +4731,123 @@ mod tests {
         ] {
             assert!((found - limit).abs() < 1e-12, "{found}");
         }
+    }
+
+    /// A sheet's edge run along up to an edge of the other B-rep's face
+    /// (tangency-labs/solidcraft#38217): the piece inside that face does not cross the edge it
+    /// lies along, and the piece outside it is told apart. A piece outside that ends on no
+    /// edge, one whose middle is on another edge, and one along an edge between two faces are
+    /// not known to run along it.
+    #[test]
+    fn a_run_along_a_sheet_s_edge_is_told_apart_inside_and_outside_the_other_face() {
+        let pc = |class: PointClassType, o: Option<H>| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(class, o);
+            pc
+        };
+        let (sheet, next) = (H(60, ClassObjectKind::Face), H(61, ClassObjectKind::Face));
+        let (own, other) = (
+            pc(PointClassType::Edge, Some(edg(10))),
+            pc(PointClassType::Edge, Some(edg(11))),
+        );
+        let inside = pc(PointClassType::Face, Some(next));
+        let outside = pc(PointClassType::Unknown, None);
+        let mut pool = Pool::new();
+        pool.use_faces = vec![Some(sheet); 2];
+        for (mid, other_end, other_mid, along) in [
+            (&own, &other, &inside, Along::Edge),
+            (&own, &other, &outside, Along::Outside),
+            (&own, &inside, &outside, Along::No),
+            (&own, &other, &other, Along::No),
+            (&other, &other, &outside, Along::No),
+        ] {
+            assert_eq!(
+                runs_along_seam(&pool, &own, mid, other_end, other_mid).unwrap(),
+                along,
+                "{mid:?} {other_end:?} {other_mid:?}"
+            );
+        }
+        pool.use_faces = vec![Some(sheet), Some(next)];
+        assert_eq!(
+            runs_along_seam(&pool, &own, &own, &other, &outside).unwrap(),
+            Along::No
+        );
+    }
+
+    /// The end of a run along a line outside the other sheet, whose edge is a circle of radius
+    /// `r` = 0.08 that the line cuts a cap of depth `d` off (tangency-labs/solidcraft#38217). The
+    /// two cross at the angle `acos(1 - d / r)`, twice, `2 h` apart, `h = sqrt(2 r d - d^2)`.
+    ///
+    /// At `d = r` they cross squarely, known to the tolerance 1e-5: a copy of the line, whose
+    /// piece outside counted as crossing the line itself, gave the capture distance.
+    ///
+    /// At `d` = 1.8e-5 the tangents prove no reach: the circle turns parallel to the line before
+    /// it is twice the tolerance off it. The line's own curve is told from its copy: by the chords
+    /// the crossing is known short of `h`, so the two crossings are two points, as where the run
+    /// is not known to lie along the line (tangency-labs/solidcraft#32231). The copy has the
+    /// tangents alone and keeps the capture distance, along the line.
+    #[test]
+    fn a_run_outside_the_other_sheet_ends_where_its_edge_crosses_the_other_edge() {
+        let k = Kernel::default();
+        let (r, tol, limit) = (0.08_f64, 1e-5_f64, 5e-3_f64);
+        // half the region's length and its direction, for the run on curve `run`
+        let region = |d: f64, run: usize, along: Along| {
+            let h = (2.0 * r * d - d * d).sqrt();
+            let line = || {
+                Curve::from(Line::from_points(
+                    Point3::new(-0.17, r - d, 0.0),
+                    Point3::new(0.17, r - d, 0.0),
+                    3,
+                ))
+            };
+            let circle = crate::curve::ellipse::Ellipse::new(
+                &k,
+                Point3::new(0.0, 0.0, 0.0),
+                // (its seam off both crossings)
+                Vec3::new(0.6, 0.8, 0.0),
+                Vec3::new(-0.8, 0.6, 0.0),
+                Extent1d::from_min_max(0.0, 360.0),
+                r,
+                r,
+                &crate::curve::ellipse::EllipseOptions::default(),
+            )
+            .unwrap();
+            let mut pool = Pool::new();
+            // (edge 10 on the line, edge 11 on the circle, and the line's copy)
+            pool.curves = vec![line(), Curve::from(circle), line()];
+            let p = Point3::new(-h, r - d, 0.0);
+            let on = |i: usize| {
+                let ivl = pool.curves[i].natural_interval();
+                let t = pool.curves[i]
+                    .drop_point(&k, &ivl, p, None, 1e-9, None, SolverOperation::Minimize)
+                    .unwrap()
+                    .parameter;
+                let mut pc = PointClassification::new(tol);
+                pc.set_class_object(PointClassType::Edge, Some(edg(10 + i)));
+                pc.set_t_param(t, false);
+                pc
+            };
+            let (pc1, pc2) = (on(0), on(1));
+            let crossing = Some((H(run, ClassObjectKind::Curve), pc1.t_param()));
+            let along = [along, Along::No];
+            let c = crossing_region(&k, &pool, crossing, None, along, &pc1, &pc2, p, tol, limit)
+                .unwrap();
+            let half = (c.b - c.a) * 0.5;
+            (half.length(), half / half.length())
+        };
+        let (own, copy) = (0, 2);
+        for run in [own, copy] {
+            let (reach, _) = region(r, run, Along::Outside);
+            assert!((tol..1.1 * tol).contains(&reach), "{run}: {reach}");
+        }
+        let d = 1.8e-5;
+        let h = (2.0 * r * d - d * d).sqrt();
+        let (reach, dir) = region(d, own, Along::Outside);
+        assert!((tol..h - tol).contains(&reach), "{reach} against {h}");
+        assert_eq!((reach, dir), region(d, own, Along::No));
+        let (reach, dir) = region(d, copy, Along::Outside);
+        assert!((reach - limit).abs() < 1e-12, "{reach}");
+        assert!(dir.cross(Vec3::X).length() < 1e-12, "{dir:?}");
     }
 
     fn region_pc(o: H) -> PointClassification<H> {

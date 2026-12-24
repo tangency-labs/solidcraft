@@ -42,7 +42,7 @@ const FLAT_SHARE: f64 = 0.01;
 /// taking the plane moves it by no more. A skin's edges are its walls' boundary curves, on the
 /// B-spline, so they lie within that hundredth of the tolerance of the plane: far inside their
 /// tolerance (the skin is checked after, in the tests).
-fn wall_flatness(tol: f64) -> f64 {
+pub(crate) fn wall_flatness(tol: f64) -> f64 {
     let share = tol * FLAT_SHARE;
     if share.is_finite() && share > 0.0 {
         share

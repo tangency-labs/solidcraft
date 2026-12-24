@@ -239,6 +239,11 @@ pub fn find_style_in(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> 
     if want.is_empty() {
         return Ok(None);
     }
+    // No folders to walk (the browser has none): nothing can be found. The search and the answer it keeps read the clock,
+    // and the browser's `std` has none: `Instant::now` panics there, so a named font stopped the page instead of being refused.
+    if dirs.is_empty() {
+        return Ok(None);
+    }
     let key = lookup_key(dirs, &want, bold, italic);
     let open = |(path, index, face_bold, face_italic): FoundFace, stamp: Option<FileStamp>| {
         let bytes = read_font_stamped(&path, stamp).map_err(|e| SketchError::Invalid(format!("font file `{}`: {e}", path.display())))?;
@@ -1106,6 +1111,17 @@ fn read_font_stamped(path: &Path, known: Option<FileStamp>) -> std::result::Resu
 mod tests {
     use super::*;
     use ttf_parser::name_id;
+
+    /// The browser has no font folders: a named font is not found, and nothing is searched or kept for it. The search reads the
+    /// clock (`Instant::now`), which panics in the browser's `std`; here the kept answer it leaves is what shows it ran.
+    #[test]
+    fn a_font_searched_for_in_no_folders_is_not_found_without_a_search() {
+        let name = "No Folders Test Sans";
+        assert!(find_style_in(&[], name, false, false).unwrap().is_none());
+        assert!(find_style_in(&[], name, true, true).unwrap().is_none());
+        let kept = lookups().lock().unwrap();
+        assert!(!kept.keys().any(|(_, kept_name, _, _)| *kept_name == normalize(name)), "a search ran for a font with no folders to look in");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

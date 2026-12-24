@@ -47,12 +47,10 @@ use crate::query::face::p2::{
     face_vertices, point_classify_indexed, FaceVertexIndex, PointClassifyOptions,
 };
 use crate::surface::surface::SurfaceKind;
-use crate::topology::brep::p1::HealLoopHandle;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::face::p1::SeamProblem;
 use crate::topology::face::p2 as fp2;
-use crate::topology::face::p4::{has_seam_problem_in_brep_mut, HasSeamProblemOptions};
+use crate::topology::face::p4::face_seam_problem;
 use crate::topology::{
     vertex as tv, vertexuse as tvu, Brep, FaceId, FaceuseId, VertexId, VertexuseId, VertexuseOwner,
 };
@@ -463,20 +461,7 @@ fn face_seams(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> Resul
 
     // Test = FALSE when pFace->Edges intersects pFace->PeriodicSurface->Seam (run at
     // every level; status ignored)
-    let problem = crate::error::ignored(has_seam_problem_in_brep_mut::<HealLoopHandle>(
-        k,
-        b,
-        f,
-        HasSeamProblemOptions::default(),
-    ))?
-    .map_or(
-        SeamProblem {
-            crossed: SurfParamType::Neither,
-            missing: SurfParamType::Neither,
-            near_miss: SurfParamType::Neither,
-        },
-        |c| c.problem,
-    );
+    let problem = face_seam_problem(k, b, f)?;
     // 29: Face OuterLoop boundaries cannot cross a periodic surface seam
     let ok = !cx.rep.need(2) || problem.crossed == SurfParamType::Neither;
     rtn &= cx.rep.this_bool(b, C, this, 29, ok)?;

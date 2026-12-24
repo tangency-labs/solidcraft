@@ -118,3 +118,70 @@ fn a_far_ball_patch_extends_by_the_same_small_distance_as_at_the_origin() {
         .unwrap());
     }
 }
+
+/// The zone of a sphere between two circles through the same two points, as a dip in a round's
+/// radius leaves it (`law_corners::sphere_zone`), extended a wall past both its sides: down to a
+/// zone 1e-6 rad wide, where the wall is 100,000 widths, and away from the origin.
+///
+/// The circles through both points are the sphere's sections by the planes through their line,
+/// so the end of the extension is one of those, and the length across is the arc between the two
+/// ends of the circle across the zone's middle: taken here as a sum of 4000 chords, short of the
+/// arc by the part `(1 / 4000)^2 / 24` of it at most (it turns under 1 rad).
+#[test]
+fn a_ball_zone_extends_past_both_its_circles_whatever_its_width() {
+    use crate::blend::law_corners::sphere_zone;
+    use crate::surface::implicit::{lies_on, Implicit};
+    let kk = k();
+    let (r, wall) = (2.0, 0.2);
+    for at in [Vec3::ZERO, Vec3::new(500.0, -300.0, 80.0)] {
+        for width in [1e-6, 1e-3, 0.3] {
+            // the two points a quarter turn apart, as on a square edge's round
+            let (one, two) = (at + Vec3::Y * r, at + Vec3::Z * r);
+            let middle = |t: f64| {
+                let (sin, cos) = crate::math::det::sin_cos(t);
+                at + (Vec3::new(0.0, 0.5f64.sqrt(), 0.5f64.sqrt()) * cos + Vec3::X * sin) * r
+            };
+            let zone = sphere_zone(at, r, one, two, middle(0.1), middle(0.1 + width)).unwrap();
+            let kept = zone.net().gw_nurb().unwrap().clone();
+            let s = Surface::from(zone);
+            let what = format!("{width} at {at:?}");
+            let e = s
+                .extended_sides(&kk, &BoxSide::ALL, Continuity::Natural, wall)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let SurfaceKind::BallPatch(out) = e.surface.kind() else {
+                panic!("{what}: not a ball patch");
+            };
+            let sphere = Implicit::Sphere {
+                centre: at,
+                radius: r,
+            };
+            assert!(lies_on(out.net(), &sphere).unwrap(), "{what}");
+            let new = out.net().gw_nurb().unwrap();
+            let same = kept.cpts().iter().flatten().all(|p| {
+                new.cpts()
+                    .iter()
+                    .flatten()
+                    .any(|q| p.x == q.x && p.y == q.y && p.z == q.z && p.w == q.w)
+            });
+            assert!(same, "{what}: the source's net moved");
+            assert_eq!(e.sides[2], SideExtension::Collapsed, "{what}");
+            assert_eq!(e.sides[3], SideExtension::Collapsed, "{what}");
+            let u = new.u_knots();
+            for (side, from, to) in [(0, 0.0, u[0]), (1, 1.0, u[u.len() - 1])] {
+                assert!(
+                    matches!(e.sides[side], SideExtension::Extended(_)),
+                    "{what}: {:?}",
+                    e.sides
+                );
+                let point = |i: i32| {
+                    let t = from + (to - from) * f64::from(i) / 4000.0;
+                    out.net()
+                        .evaluate_point(crate::geom::vector2d::Point2::new(t, 0.5))
+                        .unwrap()
+                };
+                let sum: f64 = (0..4000).map(|i| point(i).distance(point(i + 1))).sum();
+                assert!((sum - wall).abs() < 1e-7, "{what}: side {side}: {sum}");
+            }
+        }
+    }
+}

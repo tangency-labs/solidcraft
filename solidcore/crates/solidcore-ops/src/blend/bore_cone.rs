@@ -6,7 +6,9 @@
 //! ([`solidcore::blend::bore_cone`]); this turns the section about the axis, checks that the
 //! part's material within it is the chamfer's alone, and cuts it.
 
-use solidcore::blend::bore_cone::{between_a_bore_and_a_ball, plan, BoreCone, BoreSizes};
+use solidcore::blend::bore_cone::{
+    between_a_bore_and_a_ball, plan, rim_chamfer_estimate_of, BoreCone, BoreSizes,
+};
 use solidcore::topology::{Brep, EdgeId};
 
 use super::{blend_expect, done, first_faces, Along};
@@ -92,6 +94,25 @@ pub(super) fn chamfer_through_bore(
         return Ok(None);
     };
     cut_by_cone(body, snapshot, seen, &cone, expect, contract).map(Some)
+}
+
+/// About where the largest equal chamfer lies of `body`'s edges `edges` (through `order`), where every
+/// one is the rim of a bore through a ball ([`rim_chamfer_estimate_of`]): where a search for the
+/// largest size starts ([`crate::largest_that_fits_near`]). `None` for any other edges.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+pub fn chamfer_size_estimate(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+) -> Result<Option<f64>> {
+    read_body("chamfer_size_estimate", body, |_, b| {
+        let Some(picked) = picked(b, &order.edges, edges) else {
+            return Ok(Ok(None));
+        };
+        Ok(Ok::<_, Error>(rim_chamfer_estimate_of(b, &picked)?))
+    })?
 }
 
 /// The cut of `snapshot` (a copy of `body`, `seen` its count when copied) by `cone`'s section

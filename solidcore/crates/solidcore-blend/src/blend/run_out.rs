@@ -570,6 +570,67 @@ impl RunOut {
             })
             .collect()
     }
+
+    /// Whether the slab `s` of `b` shows everything the faces at the picked edges' ends do behind
+    /// the slab's face (tangency-labs/solidcraft#38092). The slab starts a thousandth of the
+    /// reach behind that face, so an opening let into the face less deep than that is not in it:
+    /// a hole beside a wall that only nicks the wall. The part within the slab is then a uniform
+    /// prism, and moved past the face it would fill the opening. `false` where a face at such an
+    /// end reaches behind the slab's face by more than the zone tolerance and not into the slab
+    /// by more than that.
+    ///
+    /// The depth is that of the face's tight box once `b`, the caller's own copy of the part, is
+    /// turned so that the normal is z.
+    ///
+    /// # Errors
+    /// Those of the topology walks, the turn and the faces' boxes.
+    pub fn slab_shows_ends(&self, k: &mut Kernel, b: &mut Brep, s: &BackingSlab) -> Result<bool> {
+        use crate::topology::proto_topology::p1::api_transform::{api_rotate, TransformObject};
+        let Some((_, normal)) = s.x.cross(s.y).length_and_unit() else {
+            return Ok(false);
+        };
+        let along = self.x.cross(self.y);
+        let [from, to] = self.picks;
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let across = normal.cross(up);
+        let axis = match across.length_and_unit() {
+            Some((sine, axis)) if sine > EFF_ZERO => axis,
+            // along z already, or against it
+            _ => Vec3::new(1.0, 0.0, 0.0),
+        };
+        let degrees = det::atan2(across.length(), normal.dot(up)).to_degrees();
+        let gap = (self.origin - s.origin).dot(normal);
+        let zone = brep_zone_tol_3d(k, b, SmallTopoType::default());
+        let mut at_ends: Vec<FaceId> = Vec::new();
+        for v in b.vertex_list().to_vec() {
+            let p = vertex::point(b, v)? - self.origin;
+            let t = p.dot(along);
+            if p.cross(along).length() <= self.tolerance
+                && t >= from - self.tolerance
+                && t <= to + self.tolerance
+            {
+                for f in vertex::faces(b, v)? {
+                    if !at_ends.contains(&f) {
+                        at_ends.push(f);
+                    }
+                }
+            }
+        }
+        api_rotate(
+            k,
+            Some(TransformObject::Brep(&mut *b)),
+            self.origin,
+            axis,
+            degrees,
+        )?;
+        for f in at_ends {
+            let depth = self.origin.z - face_bounding_box(k, b, f, true)?.min().z;
+            if depth > zone && depth <= gap + zone {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Whether `b`, the part within slab `s`, is a uniform prism along the slab's normal, within

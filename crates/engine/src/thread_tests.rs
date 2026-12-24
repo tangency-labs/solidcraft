@@ -6475,6 +6475,19 @@ fn scale_threads_identity_scale_and_unthreaded_body_keep_records_without_warning
     assert_no_scale_warning(&r_local, &far_keep, id_local);
     assert_eq!(far_keep.model.state().threads.len(), 1);
 
+    // Turned a quarter turn about Z, the first factor acts along Y, and the thread is judged by
+    // that direction: 10000 mm out along Y its axis shifts by 5e-9 mm and it is dropped, the same
+    // distance out along X it does not move and is kept.
+    for (base, face, kept) in [([0.0, 1e4, 0.0], [4.0, 10_000.0, 5.0], false), ([1e4, 0.0, 0.0], [10_004.0, 0.0, 5.0], true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": 4, "height": 20, "body_name": "Pin"}));
+        run(&mut s, "solid.thread", json!({"face": face, "designation": "M8"}));
+        run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [0, 0, 0], "factors": ["1 + 5e-13", "1", "1"], "name": "Stretch"}));
+        let quarter = json!([[0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]);
+        run(&mut s, "timeline.edit", json!({"feature": "Stretch", "set": {"turn": quarter}}));
+        assert_eq!(s.model.state().threads.len(), usize::from(kept), "pin at {base:?}");
+    }
+
     // Scaling an unthreaded body emits no warning.
     let mut plain = Session::default();
     run(&mut plain, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));

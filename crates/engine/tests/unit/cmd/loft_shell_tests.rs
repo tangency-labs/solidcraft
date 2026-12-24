@@ -103,6 +103,59 @@ fn a_wall_refused_by_0_70_0_builds_when_its_design_is_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// #38173: a 31.016 x 47.809 block, 10 long, lofted over 46.051 to a circle as wide as the block's
+/// short side (radius 15.508), with a cylinder of that radius, 10 long, on its end, shelled 0.125
+/// with no opening. The cylinder's seam ends 1.6e-14 mm beside the loft's end arc, and moving the
+/// arc's vertex by that much was enough to have the wall refused.
+///
+/// The wall `t` inside a solid of area `A` holds `A t - t^2 (M + E) + t^3 c`, where `M` is the mean
+/// curvature integrated over the faces and `E` sums `tan(a / 2)` along the edges that turn by `a`,
+/// less along the hollow ones (the two strips beside an edge overlap in a kite of that area).
+/// - `A` is the solid's own area, measured before the shell.
+/// - `M` is pi 10 for the cylinder (1 / 2R over 2 pi R 10) and 64.162 for the loft's ruled walls.
+/// - `E` is 2 (31.016 + 47.809) + 4 * 10 for the block's square edges, 2 pi R for the end's rim, and
+///   99.611 for the edges of the loft: against the block, along its four corners, and, hollow,
+///   against the cylinder.
+/// - `c` is 1 for each corner of the block's end, pi for the rim's roundness and -0.207 for the
+///   loft's Gaussian curvature. The corners at the loft's two ends are left out: `t^3` is 0.002.
+///
+/// The loft's three figures are quadratures over its rulings. The wall comes to 1319.363 mm3, and
+/// a wall 1e-6 mm thicker would be 0.01 mm3 more.
+#[test]
+fn a_block_lofted_to_a_cylinder_as_wide_as_itself_shells_thin() {
+    let (width, height, radius, t) = (31.016, 47.809, 15.508, 0.125);
+    let pi = std::f64::consts::PI;
+    let mut s = crate::session();
+    let on = |s: &mut Session, x: f64, name: &str| {
+        run(s, "sketch.create", json!({"plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": name}));
+    };
+    let measured = |s: &mut Session, what: &str| {
+        let said = run(s, "inspect.measure", json!({}));
+        assert_eq!(said["bodies"][0]["closed"], Value::Bool(true), "{said}");
+        said["bodies"][0][what].as_f64().unwrap()
+    };
+    run(&mut s, "solid.box", json!({"corner": [-10, 0, 0], "length": 10, "width": width, "height": height, "operation": "new", "body_name": "A"}));
+    on(&mut s, 0.0, "R");
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [width, height]}));
+    run(&mut s, "sketch.finish", json!({}));
+    on(&mut s, 46.051, "O");
+    run(&mut s, "sketch.circle.center", json!({"center": [radius, 23.904], "radius": radius}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "R"}, {"sketch": "O"}], "operation": "join", "targets": ["A"]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [46.051, radius, 23.904], "axis": [1, 0, 0], "radius": radius, "height": 10, "operation": "join", "targets": ["A"]}),
+    );
+    let area = measured(&mut s, "area_mm2");
+    run(&mut s, "solid.shell", json!({"thickness": t, "faces": [], "body": "A"}));
+    let got = measured(&mut s, "volume_mm3");
+    let curved = 10.0 * pi + 64.162;
+    let edges = 2.0 * (width + height) + 40.0 + 2.0 * pi * radius + 99.611;
+    let want = area * t - t * t * (curved + edges) + t * t * t * (4.0 + pi - 0.207);
+    assert!((got - want).abs() < 0.01, "{got} mm³, not {want}");
+}
+
 /// Two insides that nearly touch cross along two curves with the same ends, one of which is the
 /// wall's edge. Along the other, this 0.3 mm wall is up to 0.363 mm thick and the solid 0.408 mm³
 /// too large, with nothing else to show it: such a wall is refused or right, never that. The

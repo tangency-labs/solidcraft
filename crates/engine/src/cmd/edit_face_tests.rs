@@ -69,6 +69,60 @@ fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9)
 }
 
+/// A loft of two control-point splines offset by 0.5 mm: nothing cuts the offset, so its face
+/// is its surface's whole box and reads as untrimmed. One side of it is a fit to the offset that
+/// lies 10^-8 off the surface's side, which is no trim.
+#[test]
+fn an_offset_of_a_loft_of_two_splines_is_not_trimmed() {
+    let mut s = Session::default();
+    let spline = |s: &mut Session, plane: &str, name: &str, points: Value| {
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        let r = run(s, "sketch.spline.control_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        r["curves"][0].clone()
+    };
+    let a = spline(&mut s, "XY", "S1", json!([[0, 0], [10, 7.76], [20, 2.06], [30, 0]]));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+    let b = spline(&mut s, "Up", "S2", json!([[0, 1.78], [10, 8.87], [20, 5.39], [30, 2.29]]));
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "S1", "curves": [a]}, {"sketch": "S2", "curves": [b]}], "body_name": "Skin"}));
+    run(&mut s, "surface.offset", json!({"body": "Skin", "faces": [[0, 0, 0]], "distance": 0.5, "body_name": "Off"}));
+    let r = run(&mut s, "model.control_net", json!({"body": "Off", "face": {"index": 0}}));
+    assert_eq!(r["trimmed"], json!(false));
+}
+
+/// `ruled-far-on-offset-0.70.0.sc` was saved by the 0.70.0 release CLI from these commands: a
+/// control-point spline through (0,0), (8,6), (22,3), (32,0) in sketch `S1` on XY, another
+/// through (0,2), (9,9), (21,6), (32,3) in sketch `S2` on a plane `Up` 25 mm above it,
+/// `surface.loft` of the two (`Skin`), `surface.offset` of its face by 0.5 (`Off`), and
+/// `surface.ruled` 4 mm wide on the edge of `Off` at (13.09, 2.98, 0.06), its far curve's 42
+/// handles (`far`) moved to ((60 + 13 i) / 20, -6, 1) for i from 0 to 41 (`Strip`).
+///
+/// The strip's far curve takes as many points as its edge's curve, so it rebuilds only while the
+/// offset's edge is the curve it was saved on: every step builds again, the handles are where
+/// they were put, and the strip's area is the one it opened with.
+#[test]
+fn a_ruled_strip_with_moved_handles_on_an_offset_saved_by_0_70_0_rebuilds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-far-on-offset-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let area = |s: &mut Session| {
+        let r = run(s, "inspect.measure", json!({}));
+        let strip = r["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "Strip"));
+        strip.and_then(|b| b["area_mm2"].as_f64()).unwrap_or_else(|| panic!("no Strip: {r}"))
+    };
+    let saved = area(&mut s);
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+    let rebuilt = area(&mut s);
+    assert!((rebuilt - saved).abs() < 1e-6, "{saved} mm² saved, {rebuilt} mm² rebuilt");
+    let r = run(&mut s, "model.control_net", json!({"body": "Strip", "face": {"index": 0}}));
+    let net: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+    for i in 0..42 {
+        let handle = [f64::from(60 + 13 * i) / 20.0, -6.0, 1.0];
+        assert!(net.iter().flatten().any(|&p| near(p, handle)), "no point at {handle:?}: {r}");
+    }
+}
+
 /// An inner point moved: the edited net is the old one with that point displaced and every other
 /// point (each side's row with it) where it was, one face as before, and undo takes it back.
 #[test]

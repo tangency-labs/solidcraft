@@ -1320,7 +1320,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _d1: f64,
         _side: crate::ChamferSide,
-        _flip: bool,
+        _first: crate::FirstFace,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

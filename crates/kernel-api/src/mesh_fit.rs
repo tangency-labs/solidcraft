@@ -31,6 +31,9 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation the kernel certified.
     pub kind: ReconstructionKind,
+    /// Parts of the mesh may still run through each other in `body`, their shared volume
+    /// counted twice.
+    pub overlapping: bool,
 }
 
 /// What a mesh repair did, and what it could not put right ([`MeshFit::repair_mesh`]).

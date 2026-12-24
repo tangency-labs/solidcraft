@@ -3028,6 +3028,12 @@ fn classify_remaining(
 /// Differences only: a union or an intersection keeps the earlier passes'
 /// selection, where an undecided face of the primary stays and one of the other
 /// operand is not copied.
+///
+/// Of two coincident faces a difference keeps one copy at most ([`coincident_keep`]). A pair no
+/// common edge mated is not merged into one face, so with both kept the result has that wall
+/// twice. The primary's is the copy that stays, decided here or not, as in
+/// [`resolve_tangent_patches`]; the other operand's is made only where the primary's is deleted
+/// (tangency-labs/solidcraft#38338: a hole's column less a part whose pin touches the hole's wall).
 fn decide_live_faces(
     kernels: &BooleanKernels<'_>,
     primary: &mut Brep,
@@ -3040,7 +3046,8 @@ fn decide_live_faces(
         return Ok(());
     }
     for (pending, reverse) in candidates.iter().zip([false, true]) {
-        let (source, opposite, source_k, opposite_k, keep, delete) = if reverse {
+        // `gone`: the partners that are deleted, for a face of the other operand
+        let (source, opposite, source_k, opposite_k, keep, delete, gone) = if reverse {
             (
                 &mut *other,
                 &mut *primary,
@@ -3048,6 +3055,7 @@ fn decide_live_faces(
                 &*kernels.primary,
                 &mut faces.other_keep,
                 &mut faces.other_delete,
+                Some(&faces.delete),
             )
         } else {
             (
@@ -3057,6 +3065,7 @@ fn decide_live_faces(
                 kernels.other(),
                 &mut faces.keep,
                 &mut faces.delete,
+                None,
             )
         };
         let pending: Vec<_> = pending
@@ -3133,12 +3142,16 @@ fn decide_live_faces(
                             };
                             let first_equal = a0 == b0;
                             let second_equal = a1 == b1;
-                            coincident_keep(
+                            let keep_copy = coincident_keep(
                                 operation,
                                 first_equal && second_equal,
                                 first_equal && !second_equal,
                                 None,
-                            )
+                            );
+                            match gone {
+                                Some(gone) => keep_copy.map(|k| k && gone.contains(&partner)),
+                                None => keep_copy,
+                            }
                         }
                         _ => None,
                     };
@@ -5065,6 +5078,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!((faces.keep, faces.other_keep), before);
+    }
+
+    /// #38338: two boxes that share a face, both faces undecided. Cut from each other they face
+    /// opposite ways, so the difference keeps one copy: the primary's, whether it was decided or
+    /// left undecided (it then stays), and the other's only where the primary's is deleted. With
+    /// both kept the wall would be there twice. Two that face the same way both go.
+    #[test]
+    fn a_coincident_pair_left_undecided_keeps_one_copy() {
+        use crate::primitive::api_primitives::create_box;
+        // the face of `b` in the plane x = 10
+        let at_ten = |k: &Kernel, b: &Brep| -> FaceId {
+            let faces = bp::faces(b, None).unwrap();
+            let on = |f: &FaceId| {
+                let points = face_boundary_points(k, b, *f).unwrap();
+                points.iter().all(|p| (p.x - 10.0).abs() < 1e-9)
+            };
+            faces.into_iter().find(on).unwrap()
+        };
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut beside = create_box(&mut k, Point3::new(10.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let mut inside = create_box(&mut k, Point3::new(5.0, 0.0, 0.0), 5.0, 10.0, 10.0).unwrap();
+        let (fa, fb, fi) = (at_ten(&k, &a), at_ten(&k, &beside), at_ten(&k, &inside));
+        let kernels = BooleanKernels {
+            primary: &mut k,
+            other: None,
+        };
+        let mut decided = |other: &mut Brep, candidates: [Vec<FaceId>; 2], mut faces: Faces| {
+            decide_live_faces(
+                &kernels,
+                &mut a,
+                other,
+                BooleanOperation::Difference,
+                &mut faces,
+                &candidates,
+            )
+            .unwrap();
+            faces
+        };
+
+        let both = decided(&mut beside, [vec![fa], vec![fb]], Faces::default());
+        assert_eq!(both.keep, vec![fa]);
+        assert!(both.delete.is_empty() && both.other_keep.is_empty());
+        assert_eq!(both.other_delete, vec![fb]);
+
+        let left = decided(&mut beside, [Vec::new(), vec![fb]], Faces::default());
+        assert!(left.keep.is_empty() && left.other_keep.is_empty());
+        assert_eq!(left.other_delete, vec![fb]);
+
+        let deleted = Faces {
+            delete: vec![fa],
+            ..Faces::default()
+        };
+        let made = decided(&mut beside, [vec![fa], vec![fb]], deleted);
+        assert_eq!((made.delete, made.other_keep), (vec![fa], vec![fb]));
+        assert!(made.keep.is_empty() && made.other_delete.is_empty());
+
+        let same = decided(&mut inside, [vec![fa], vec![fi]], Faces::default());
+        assert!(same.keep.is_empty() && same.other_keep.is_empty());
+        assert_eq!((same.delete, same.other_delete), (vec![fa], vec![fi]));
     }
 
     #[test]

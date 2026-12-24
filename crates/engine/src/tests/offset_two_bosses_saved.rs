@@ -1,5 +1,6 @@
-//! Offset Face on a plate where two bosses stand close together, rounded at their feet (#36575), and
-//! the offset of a short side between a corner and a hole (#37004).
+//! Offset Face on a plate where two bosses stand close together, rounded at their feet (#36575),
+//! the offset of a short side between a corner and a hole (#37004), and the shell of a block with a
+//! slot turned a few degrees (#38217).
 
 use super::*;
 use cad_geom::det::DetMath;
@@ -131,6 +132,66 @@ fn a_shell_beside_a_short_side_saved_by_0_69_0_says_it_came_out_differently() {
     assert!(said.contains("came out differently"), "{said}");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), right) < 1e-9, "rebuilt: {} against {right}", volume(&mut s));
+}
+
+/// The volume of the block `3 x 2.4 x 2` of #38217, its slot shelled 0.2 with the bottom open. The
+/// slot, z 0.8 to 1, is the outline's part inside the block. The cavity is the block less 0.2 at
+/// each side and at the top, `2.6 x 2 x 1.8`, less the slot grown 0.2 on every side, 0.6 high: the
+/// outline with its sides moved out 0.2, cut at x = y = 0.2.
+fn block_with_a_turned_slot_shelled(outline: [[f64; 2]; 4]) -> f64 {
+    // a line `a x + b y = c`: one side of the outline (it runs counterclockwise), moved out `by`
+    let side = |i: usize, by: f64| {
+        let ([px, py], [qx, qy]) = (outline[i], outline[(i + 1) % 4]);
+        let (dx, dy) = (qx - px, qy - py);
+        let l = (dx * dx + dy * dy).sqrt();
+        [dy / l, -dx / l, (dy * px - dx * py) / l + by]
+    };
+    let meet = |[a, b, c]: [f64; 3], [d, e, f]: [f64; 3]| {
+        let t = a * e - b * d;
+        [(c * e - b * f) / t, (a * f - c * d) / t]
+    };
+    let area = |p: &[[f64; 2]]| (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum::<f64>() / 2.0;
+    let (left, front) = (|at: f64| [1.0, 0.0, at], |at: f64| [0.0, 1.0, at]);
+    // the fourth side leaves the block at x = 0 and comes back through y = 0; grown, it is at x < 0
+    let slot = area(&[
+        meet(side(0, 0.0), front(0.0)),
+        meet(side(0, 0.0), side(1, 0.0)),
+        meet(side(1, 0.0), left(0.0)),
+        meet(side(2, 0.0), left(0.0)),
+        meet(side(2, 0.0), front(0.0)),
+    ]);
+    let grown = area(&[meet(side(0, 0.2), front(0.2)), meet(side(0, 0.2), side(1, 0.2)), meet(side(1, 0.2), left(0.2)), [0.2, 0.2]]);
+    3.0 * 2.4 * 2.0 - 0.2 * slot - (2.6 * 2.0 * 1.8 - 0.6 * grown)
+}
+
+/// #38217: a slot turned 3.4° in the side of a small block, whose shell was refused. Its long side,
+/// moved out by the wall, ends 0.2 along itself from the front wall's inside, `0.2 (sec 3.4° - 1)`
+/// = 3.6e-4 short of the front face, and that corner was made one with the point where the side
+/// crosses the front face.
+#[test]
+fn a_block_with_a_slot_turned_a_few_degrees_shells_to_its_closed_form() {
+    let outline = [[0.9056939, -1.0182164], [0.7652798, 1.3275957], [-0.0232989, 1.1128643], [0.1071233, -1.0660167]];
+    let right = block_with_a_turned_slot_shelled(outline);
+    assert!((right - 5.457_352).abs() < 1e-6, "{right}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 2.4000000000000004, "height": 2, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0.8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K0"}));
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "K0", "distance": 0.2, "operation": "cut"}));
+    run(&mut s, "solid.shell", json!({"faces": [[1.5, 1.2, 0]], "thickness": 0.2}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!((&m["body_count"], &m["bodies"][0]["faces"], &m["bodies"][0]["closed"]), (&json!(1), &json!(20), &json!(true)), "{m}");
+    assert!(rel(volume(&mut s), right) < 1e-9, "{} against {right}", volume(&mut s));
+
+    // `turned-slot-shell-0.69.0.sc`: the same steps saved by SolidCraft 0.69.0, which built them
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/turned-slot-shell-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), right) < 1e-9, "as saved: {} against {right}", volume(&mut s));
+    s.settle_recheck(true);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), right) < 1e-9, "rebuilt: {} against {right}", volume(&mut s));
 }

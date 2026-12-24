@@ -957,6 +957,8 @@ crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curva
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	3	proven	(i + 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	half_quadratic_roots	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	has_corner	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
+crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	runs_out	int-rem	1	proven	(i + count - 1) % count	at_ref(walls, i)? succeeded just above, so walls is not empty and count > 0
+crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	runs_out	int-rem	2	proven	(i + 1) % count	at_ref(walls, i)? succeeded just above, so walls is not empty and count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	seam_pcurve	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	2	proven	(i + 1) % count	inside for i in 0..count, so count > 0
