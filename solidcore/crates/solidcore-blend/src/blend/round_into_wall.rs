@@ -952,6 +952,51 @@ pub fn run_no_further(
     }))
 }
 
+/// The feet of the walls standing on a flat face, by how each wall stands ([`feet_on`]).
+struct Feet {
+    /// The feet of walls ruled along the face's normal.
+    feet: Vec<EdgeId>,
+    /// Those walls, one per foot of [`Self::feet`].
+    walls: Vec<Wall>,
+    /// The feet among [`Self::feet`] whose wall is a plane.
+    planar: Vec<Foot>,
+    /// The feet of plane walls at any other slope.
+    slanted: Vec<Foot>,
+}
+
+/// The concave edges of the flat face `f` (outward normal `up`) that are not in `picked`, with
+/// the one wall each is the foot of.
+fn feet_on(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, picked: &[EdgeId]) -> Result<Feet> {
+    let mut out = Feet {
+        feet: Vec::new(),
+        walls: Vec::new(),
+        planar: Vec::new(),
+        slanted: Vec::new(),
+    };
+    for g in face4::edges(b, f, None, false, None)? {
+        if picked.contains(&g) || !is_concave_edge(k, b, g)? {
+            continue;
+        }
+        let others: Vec<FaceId> = edge::faces(b, g, None)?
+            .into_iter()
+            .filter(|w| *w != f)
+            .collect();
+        let [w] = others.as_slice() else {
+            continue;
+        };
+        if let Some(wall) = wall_of(k, b, *w, up)? {
+            if matches!(wall, Wall::Plane) {
+                out.planar.push((g, *w));
+            }
+            out.feet.push(g);
+            out.walls.push(wall);
+        } else if outward_plane(k, b, *w).is_ok() {
+            out.slanted.push((g, *w));
+        }
+    }
+    Ok(out)
+}
+
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
 /// application sweeps from it (the module docs). Empty where there is none.
 ///
@@ -990,38 +1035,62 @@ pub fn plan(
             };
             // the concave edges of the face not picked whose walls are ruled along its normal;
             // and (T-7242) those whose wall is a plane at any slope, each with that wall
-            let mut feet = Vec::new();
-            let mut walls = Vec::new();
-            let mut planar: Vec<Foot> = Vec::new();
-            let mut slanted: Vec<Foot> = Vec::new();
-            for g in face4::edges(b, f, None, false, None)? {
-                if picked.contains(&g) || !is_concave_edge(k, b, g)? {
-                    continue;
-                }
-                let others: Vec<FaceId> = edge::faces(b, g, None)?
-                    .into_iter()
-                    .filter(|w| *w != f)
-                    .collect();
-                let [w] = others.as_slice() else {
-                    continue;
-                };
-                if let Some(wall) = wall_of(k, b, *w, up)? {
-                    if matches!(wall, Wall::Plane) {
-                        planar.push((g, *w));
-                    }
-                    feet.push(g);
-                    walls.push(wall);
-                } else if outward_plane(k, b, *w).is_ok() {
-                    slanted.push((g, *w));
-                }
-            }
+            let Feet {
+                mut feet,
+                mut walls,
+                planar,
+                slanted,
+            } = feet_on(k, b, f, up, picked)?;
             if feet.is_empty() && slanted.is_empty() {
                 continue;
             }
-            let found = if feet.is_empty() {
+            let mut found = if feet.is_empty() {
                 Some(Vec::new())
             } else {
                 loops(b, &feet)?
+            };
+            // a wall as wide as the face it stands on (a post touching both long rims of a bar)
+            // parts that face in two, and its feet close only over both parts: the faces of the
+            // picked edges in this face's plane, facing the same way, are one face to the wall
+            let mut on = vec![f];
+            if found.is_none() && slanted.is_empty() {
+                let mut all = (feet.clone(), walls.clone());
+                let mut parts = Vec::new();
+                let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b);
+                for &q in picked {
+                    for g in edge::faces(b, q, None)? {
+                        if g == f || parts.contains(&g) {
+                            continue;
+                        }
+                        let Ok((o, n)) = outward_plane(k, b, g) else {
+                            continue;
+                        };
+                        if n.dot(up) <= 0.0
+                            || n.cross(up).length() > SQUARE
+                            || (o - origin).dot(up).abs() > tolerance
+                        {
+                            continue;
+                        }
+                        let more = feet_on(k, b, g, up, picked)?;
+                        if more.slanted.is_empty() {
+                            all.0.extend(more.feet);
+                            all.1.extend(more.walls);
+                            parts.push(g);
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    if let Some(closed) = loops(b, &all.0)? {
+                        found = Some(closed);
+                        (feet, walls) = all;
+                        seen.extend(parts.iter().copied());
+                        on.extend(parts);
+                    }
+                }
+            }
+            // whether a picked edge bounds the face (or a part of it)
+            let beside = |b: &Brep, q: EdgeId| -> Result<bool> {
+                Ok(edge::faces(b, q, None)?.iter().any(|g| on.contains(g)))
             };
             // feet that close no loop: those on planes are carried on as half-spaces (open
             // runs), the rest are not planned. A run of walls all square to the face is planned
@@ -1062,7 +1131,7 @@ pub fn plan(
                     for i in 0..=SAMPLES {
                         let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
                         for &q in picked {
-                            if edge::faces(b, q, None)?.contains(&f) {
+                            if beside(b, q)? {
                                 near = near.min(edge_closest_point(k, b, q, p)?.closest.distance);
                             }
                         }
@@ -1105,7 +1174,7 @@ pub fn plan(
                 // lies inside the loop, the walls' solid outside it
                 let mut outside = false;
                 for &q in picked {
-                    if edge::faces(b, q, None)?.contains(&f) {
+                    if beside(b, q)? {
                         let mut points = Vec::new();
                         for i in 0..EDGE_SAMPLES {
                             let s = (f64::from(i) + 0.5) / f64::from(EDGE_SAMPLES);

@@ -879,6 +879,8 @@ impl FilletCorner {
     /// (WR-710), [`SolidError::Unsupported`] with the reason [`MIXED_CORNER_RAILS_CROSS`] for a 3x2
     /// mixed-convexity corner whose two filleted edges leave the vertex along one
     /// tangent, so their rails cross before the corner. [`SolidError::Unsupported`] with
+    /// the reason [`MIXED_CORNER_RAILS_CROSS`] too for a vertex whose every edge is filleted,
+    /// a convex and a concave one leaving it so along one face; with
     /// the reason [`MIXED_CORNER_OF_FOUR_EDGES`] for a convex and a concave blend at a
     /// vertex of four edges that are not the blend corner's Mixed one (#10876). Those of
     /// the Mixed classification ([`crate::blend::blend_corner::mixed::classify_mixed`]),
@@ -1598,6 +1600,20 @@ impl FilletCorner {
                         c.chamfer = is_chamfer_corner; // SetChamfer
                         Some(c)
                     } else {
+                        // Not upstream: as for the 3x2 corner above (#2256), where a convex
+                        // and a concave edge of one face leave the vertex along one tangent,
+                        // the face closes to a point there and the rails cross before the
+                        // corner. A post as wide as its bar touches the bar's rim so, twice
+                        // over: the rim comes in, touches the foot and leaves again. The
+                        // corner patch over the four sections, set back from the vertex, stood
+                        // out past the bar's side.
+                        if rails_cross_beside_a_closing_face(k, b, vertex, solver_eus, tan_tol_deg)?
+                        {
+                            return Err(SolidError::Unsupported {
+                                operation: OP_CREATE,
+                                reason: MIXED_CORNER_RAILS_CROSS,
+                            });
+                        }
                         Some(make(FilletCornerKind::ConcaveNByN))
                     }
                 }
@@ -3016,6 +3032,38 @@ fn mixed_corner_rails_cross(
     };
     let ang = ignored(d1.angle_between(d2))?;
     Ok(ang.is_some_and(|a| rad_to_deg(a) < ang_tol_deg))
+}
+
+/// Not upstream: whether two of the filleted edges at `vertex`, one convex and one concave,
+/// bound one face there and leave the vertex along one tangent within `ang_tol_deg` degrees, so
+/// that face closes to a point between two rails that cross (as [`mixed_corner_rails_cross`]
+/// has it for the two edges of a 3x2 corner). An edge closed at the vertex leaves it twice.
+///
+/// # Errors
+///
+/// Those of the convexity tests, the topology reads and the curves' evaluations.
+fn rails_cross_beside_a_closing_face(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    let along = det::cos(ang_tol_deg.to_radians());
+    let mut blended = Vec::with_capacity(solver_eus.len());
+    for &eu in solver_eus {
+        let e = eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))?;
+        let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
+        let ends = crate::blend::foot_touching_rim::leaving_ends(k, b, e, vertex)?;
+        blended.push((concave, edge::faces(b, e, None)?, ends));
+    }
+    Ok(blended.iter().enumerate().any(|(i, (concave0, faces0, ends0))| {
+        blended.iter().skip(i + 1).any(|(concave1, faces1, ends1)| {
+            concave0 != concave1
+                && faces0.iter().any(|f| faces1.contains(f))
+                && ends0.iter().any(|d0| ends1.iter().any(|d1| d0.dot(*d1) > along))
+        })
+    }))
 }
 
 /// An endpoint tangent for the face-closing test: an unevaluable tangent cannot match,
