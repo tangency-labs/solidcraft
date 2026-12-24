@@ -17,7 +17,7 @@ use serde_json::Value;
 use solidcraft_doc::ModelState;
 use solidcraft_doc::weld::{MAX_WELDS, TYPES, WeldRecord, WeldSettings, WeldSpans};
 use solidcraft_doc::weld_build::WeldNotice;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const CMD: &str = "weld.export";
@@ -127,9 +127,10 @@ struct Side {
 
 /// What the intermittent weld `w` lays on its arrow side and on its other side of `world` (mm): the
 /// lengths its builder laid, so without the ones left out and what the joint's end or its From/To
-/// cuts off. None where that is not known: a weld that does not build or is suppressed lays none.
-fn deposited(s: &Session, w: &WeldRecord, world: &Arc<ModelState>) -> [Option<f64>; 2] {
-    if w.suppressed {
+/// cuts off. None where that is not known: a weld that does not build, is suppressed or is bodies now
+/// (`converted`, [`Session::converted_welds`]) lays none.
+fn deposited(s: &Session, w: &WeldRecord, world: &Arc<ModelState>, converted: &BTreeSet<u64>) -> [Option<f64>; 2] {
+    if w.suppressed || converted.contains(&w.id) {
         return [None; 2];
     }
     let told = s.weld_built_on(w.id, world).or_else(|| crate::weld_beads::told_on(&w.settings, world));
@@ -372,6 +373,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let status_of = |weld: &WeldRecord| statuses.as_ref().and_then(|all| all.iter().find(|status| status.id == weld.id));
+    let converted = s.converted_welds();
     let mut entries = Vec::new();
     let mut world = None;
     for w in chosen {
@@ -394,7 +396,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         if w.settings.spans.is_some() && world.is_none() {
             world = Some(s.world_state()?);
         }
-        let lengths = world.as_ref().filter(|_| w.settings.spans.is_some()).map_or([None; 2], |state| deposited(s, w, state));
+        let lengths = world.as_ref().filter(|_| w.settings.spans.is_some()).map_or([None; 2], |state| deposited(s, w, state, &converted));
         entries.push(entry(w, laid.as_deref(), lengths, status, s.doc.weld_execution_class.map(|c| c.name().to_owned())));
     }
     let welds = entries.len();

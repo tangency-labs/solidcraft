@@ -406,8 +406,8 @@ fn the_deposited_length_is_the_one_laid_on_the_joint() {
     }
 }
 
-/// #39390: a length that isn't known is empty: a weld on no part, one suppressed, and one a gusset
-/// stands in.
+/// #39390: a length that isn't known is empty: a weld on no part, one suppressed, one a gusset
+/// stands in, one converted to bodies, and one whose part is gone, still drawn as it last built.
 #[test]
 fn a_length_that_is_not_known_is_left_empty() {
     let spans = Some(WeldSpans { count: 5, length_mm: 40., pitch_mm: 60. });
@@ -419,7 +419,19 @@ fn a_length_that_is_not_known_is_left_empty() {
     let mut crossed = tee(json!({"spans": {"count": 5, "length_mm": 40, "pitch_mm": 60}}));
     let gusset = json!({"length": 10, "width": 40, "height": 40, "corner": [15, 5, 10], "operation": "new", "body_name": "Gusset"});
     run_command(&mut crossed, "solid.box", gusset);
-    for (what, s) in [("lost", &mut lost), ("suppressed", &mut suppressed), ("crossed", &mut crossed)] {
+    let row = || json!({"spans": {"count": 5, "length_mm": 40, "pitch_mm": 60}});
+    let mut converted = tee(row());
+    run_command(&mut converted, "weld.to_bodies", json!({}));
+    assert_eq!(converted.converted_welds().len(), 1);
+    let mut gone = tee(row());
+    let drawn = |s: &Session| s.with_weld_beads(s.world_state().unwrap());
+    drawn(&gone);
+    run_command(&mut gone, "solid.remove", json!({"bodies": ["Web"]}));
+    drawn(&gone);
+    assert!(gone.weld_shows_last_good(gone.doc.welds[0].id));
+    for (what, s) in
+        [("lost", &mut lost), ("suppressed", &mut suppressed), ("crossed", &mut crossed), ("converted", &mut converted), ("gone", &mut gone)]
+    {
         assert_eq!(sides_listed(s).iter().map(|side| side.2).collect::<Vec<_>>(), [None], "{what}");
     }
 }

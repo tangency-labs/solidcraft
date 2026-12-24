@@ -878,7 +878,8 @@ impl Session {
         if held.early.contains(&id) {
             return None;
         }
-        let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.settings == weld.settings)?;
+        // (the last good beads of a weld that does not build now are no bead of it)
+        let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.failed.is_none() && b.settings == weld.settings)?;
         untouched(built, world).then(|| built.notices.clone())
     }
 
