@@ -1875,7 +1875,22 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         let end_end_close = this_end[0].closer_than(xsect_tol_3d, other_end[0]);
 
         // ThisStartPoint drop to OtherEdge->Curve
-        let start_guess = if start_start_close {
+        // At a closed seam the same point has two parameters. Choose the
+        // representative from the direction into this arc, not endpoint order:
+        // reversed traversal starts at the other curve's upper end and ends at
+        // its lower end. Choosing the opposite representative trims the
+        // complementary arc even though both endpoints still agree.
+        // A perpendicular tie (dot exactly zero) tells nothing about direction. It goes to
+        // the end representative because the reversal test below, which also sees such a
+        // tie when both ends sit on the seam, reads `<= 0.0` as reversed: the guess and
+        // the reversal then agree about one and the same arc.
+        let start_guess = if start_start_close && start_end_close {
+            Some(if this_start[1].dot(other_start[1]) <= 0.0 {
+                other_end_guess
+            } else {
+                other_start_guess
+            })
+        } else if start_start_close {
             Some(other_start_guess)
         } else if start_end_close {
             Some(other_end_guess)
@@ -1893,7 +1908,13 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         );
 
         // ThisEndPoint drop to OtherEdge->Curve
-        let end_guess = if end_end_close {
+        let end_guess = if end_start_close && end_end_close {
+            Some(if this_end[1].dot(other_end[1]) <= 0.0 {
+                other_start_guess
+            } else {
+                other_end_guess
+            })
+        } else if end_end_close {
             Some(other_end_guess)
         } else if end_start_close {
             Some(other_start_guess)
@@ -5767,5 +5788,161 @@ mod tests {
         let off_pole = Point3::new(50.0 + 3.74e-6, 1.0e-8, r - 2.8e-12);
         let kept = onto_seam(&k, &ball, pole_v, off_pole).unwrap();
         assert_eq!(kept, ball.vertex(pole_v).unwrap().point);
+    }
+
+    /// Test geometry for a fillet's two edges: one B-rep and edge per handle.
+    struct PairGeo {
+        breps: [Brep; 2],
+        edges: [EdgeId; 2],
+    }
+
+    impl ClassGeometry<H> for PairGeo {
+        fn curve(&self, _o: H) -> Option<&Curve> {
+            None
+        }
+        fn surface(&self, _o: H) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _o: H) -> Option<&Volume> {
+            None
+        }
+        fn point(&self, _o: H) -> Option<Point3> {
+            None
+        }
+        fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+            Some((self.breps.get(o.0)?, EntityRef::Edge(*self.edges.get(o.0)?)))
+        }
+    }
+
+    impl ClassGeometryMut<H> for PairGeo {
+        fn curve_mut(&mut self, _o: H) -> Option<&mut Curve> {
+            None
+        }
+        fn topology_entity_mut(&mut self, o: H) -> Option<(&mut Brep, EntityRef)> {
+            let e = *self.edges.get(o.0)?;
+            Some((self.breps.get_mut(o.0)?, EntityRef::Edge(e)))
+        }
+    }
+
+    fn point_at(k: &Kernel, c: &Curve, t: f64) -> Point3 {
+        c.evaluate(k, t, 1, true, true).expect("evaluation")[0]
+    }
+
+    /// The first closed edge of a body (a circle of a cylinder), with its curve and interval.
+    fn closed_edge(k: &Kernel, b: &Brep) -> (EdgeId, Curve, Extent1d) {
+        for &e in b.edge_list() {
+            let (Ok(Some(c)), Ok(ivl)) = (edge::curve(b, e), edge::interval(b, e)) else {
+                continue;
+            };
+            let at = |t: f64| {
+                c.evaluate(k, t, 1, true, true)
+                    .ok()
+                    .and_then(|v| v.first().copied())
+            };
+            if let (Some(p), Some(q)) = (at(ivl.min()), at(ivl.max())) {
+                if ivl.max() > ivl.min() && p.distance(q) < 1e-9 {
+                    return (e, c.copy(k).expect("a copy of the circle"), ivl);
+                }
+            }
+        }
+        panic!("a cylinder has a closed edge");
+    }
+
+    /// Fillet geometry of `this` edge from a closed `other` edge: `other` is a circle of
+    /// radius 10 whose seam is at `seam`; `this` is a quarter of a circle of radius 9
+    /// that is tangent to it at the seam, so it starts (or ends) on the seam but its
+    /// midpoint is 0.27 off `other`. Returns the seam, the centre of `other` and the
+    /// curve `this` gets, sampled at 0, 1/4, 1/2, 3/4 and 1 of its interval.
+    fn quarter_arc_result(reversed: bool, seam_at_end: bool) -> (Point3, Point3, [Point3; 5]) {
+        use crate::primitive::api_primitives::create_cylinder;
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let a = create_cylinder(&mut k, origin, 10.0, 5.0).expect("cylinder");
+        let (a_edge, a_curve, a_ivl) = closed_edge(&k, &a);
+        let seam = point_at(&k, &a_curve, a_ivl.min());
+        let across = point_at(&k, &a_curve, 0.5 * (a_ivl.min() + a_ivl.max()));
+        let centre = (seam + across) * 0.5;
+        // the smaller circle, moved so that its own seam is the larger one's
+        let b0 = create_cylinder(&mut k, origin, 9.0, 5.0).expect("cylinder");
+        let (_, c0, i0) = closed_edge(&k, &b0);
+        let shift = seam - point_at(&k, &c0, i0.min());
+        let mut b = create_cylinder(&mut k, shift, 9.0, 5.0).expect("cylinder");
+        let (b_edge, mut b_curve, b_ivl) = closed_edge(&k, &b);
+        // reversed: `this` runs against `other`'s direction
+        if reversed {
+            b_curve
+                .reverse_parameterization(&k, &b_ivl)
+                .expect("reversed circle");
+        }
+        let quarter = 0.25 * (b_ivl.max() - b_ivl.min());
+        let this_ivl = if seam_at_end {
+            Extent1d::from_min_max(b_ivl.max() - quarter, b_ivl.max())
+        } else {
+            Extent1d::from_min_max(b_ivl.min(), b_ivl.min() + quarter)
+        };
+        b.edge_mut(b_edge).expect("edge").curve = Some(b_curve);
+        edge::set_interval(&mut b, b_edge, &this_ivl).expect("interval");
+
+        let classification = |i: usize, ivl: &Extent1d| {
+            let mut cc = CurveClassification::new(&k);
+            cc.set_fillet_data(Some(H(1 - i, K::Other)), true);
+            cc.set_size(&k, 1).expect("one interval");
+            let slot = cc.at_mut(0).expect("interval 0");
+            slot.set_interval(ivl);
+            slot.mid
+                .set_class_object(PointClassType::Edge, Some(H(i, K::Edge)));
+            cc
+        };
+        let other_cc = classification(0, &a_ivl);
+        let this_cc = classification(1, &this_ivl);
+        let mut geo = PairGeo {
+            breps: [a, b],
+            edges: [a_edge, b_edge],
+        };
+        set_do_filleting_geometry_mut(&k, &mut geo, 0, &this_cc, Some(&other_cc), 4)
+            .expect("fillet geometry");
+        let got = edge::curve(&geo.breps[1], b_edge)
+            .expect("edge")
+            .expect("a curve");
+        let ivl = edge::interval(&geo.breps[1], b_edge).expect("interval");
+        let at = |f: f64| point_at(&k, got, ivl.min() + f * (ivl.max() - ivl.min()));
+        (seam, centre, [0.0, 0.25, 0.5, 0.75, 1.0].map(at))
+    }
+
+    /// The arc a fillet's edge gets from a closed edge's seam is the short one into the
+    /// arc, whichever way it runs. `this` starts (or ends) at the seam, within tolerance
+    /// of both ends of the closed edge, and its midpoint is off the closed edge by more
+    /// than the tolerance, so the midpoint correction (#3683) does not apply and the
+    /// representative is the guess alone. By endpoint order alone (as before) a reversed
+    /// arc that starts at the seam gets the start end (parameter 0) and one that ends at
+    /// the seam gets the end end, which trims the complementary three quarters of the
+    /// circle. The two unreversed cases are unchanged by the direction test.
+    #[test]
+    fn a_closed_seam_takes_the_end_of_the_other_curve_that_the_arc_runs_into() {
+        for (reversed, seam_at_end) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (seam, centre, pts) = quarter_arc_result(reversed, seam_at_end);
+            let case = format!("reversed {reversed}, seam at end {seam_at_end}");
+            // the result is an arc of the closed curve (radius 10 about its centre)
+            for p in pts {
+                assert!(
+                    (p.distance(centre) - 10.0).abs() < 1e-6,
+                    "{case}: {p:?} off the curve"
+                );
+            }
+            // it keeps the seam at its seam end
+            let seam_end = if seam_at_end { pts[4] } else { pts[0] };
+            assert!(
+                seam_end.distance(seam) < 1e-5,
+                "{case}: seam end {seam_end:?}"
+            );
+            // and is the short arc (about 84 degrees; its midpoint is 7.2 from the seam,
+            // the complementary arc's 18.7)
+            let d = pts[2].distance(seam);
+            assert!(
+                d < 10.0,
+                "{case}: the complementary arc, midpoint {d} from the seam"
+            );
+        }
     }
 }

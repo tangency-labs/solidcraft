@@ -18,7 +18,7 @@ use crate::schema::parameters::{
     ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
     ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
     ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
-    ParameterRow, ParameterUser, SwitchedFeature,
+    ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -46,14 +46,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHANGE_CONTRACT)
         .output(output_schema_for::<ParamChanged>)
         .params(
-        "name, expression (number or text), unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
+        "name, expression (number or text), value?: another name for expression (read when expression is not given as a number or text), \
+         unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
          docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
          or sets `new` when the expression is just `new`); or delete: name; or changes: {name: expression, …} (existing \
          parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
-         restored: features whose earlier result for the same inputs was reused (e.g. a value set back), switched?: [{feature, name, suppressed}] \
+         restored: features whose earlier result for the same inputs was reused (e.g. a value set back), warnings?: [{feature, warning}] (the \
+         features whose warning the change gave, changed or ended: the warning now, null when it ended), switched?: [{feature, name, suppressed}] \
          (the configuration rules that switch a feature's suppression and read a parameter whose value changed run in their order, as on \
          activation; driven parameters and restrictions wait for a configuration edit or activation)",
     ),
@@ -72,7 +74,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("new")
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<ParamAdded>)
-        .params("name, expression, unit?: as parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool"),
+        .params(
+            "name, expression, value?: another name for expression (read when expression is not given as a number or text), unit?: as \
+             parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool",
+        ),
     CommandSpec::new("parameters.rename", "Rename Parameter", crate::checked!("parameters.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -325,6 +330,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new() });
     }
     let mut name = param_name(cmd, p)?.to_string();
+    let warned = WarnedFeature::before(&s.model.results);
     let mut renamed: Option<ParamRename> = None;
     let mut changed_through: Option<String> = None;
     if let Some(new) = str_(p, "new_name") {
@@ -344,6 +350,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(cmd, "`expression` must be a number or text"));
     };
+    if let Some(e) = e.as_deref().filter(|_| !is_text(s, &name, str_(p, "unit"))) {
+        crate::cmd::features::typed(e).map_err(|why| bad(cmd, why.to_string()))?;
+    }
     // `name = expression` names the value being changed (#4071): the parameter (a dimension's
     // `d7`, a feature input's) is renamed, references following, and takes the expression. A
     // text parameter's text is only text.
@@ -422,6 +431,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         recomputed: s.model.last_recomputed,
         restored: s.model.last_restored,
         errors: failing(s),
+        warnings: WarnedFeature::changed(&warned, &s.model.results),
         name,
         expression: e,
     };
@@ -633,10 +643,14 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         if let Some((new, _)) = expr::definition(&e).filter(|_| !is_text(s, name.trim(), None)) {
             return Err(bad(cmd, format!("`changes.{name}`: `{new} = …` would rename `{name}`; change it on its own to rename it")));
         }
+        if !is_text(s, name.trim(), None) {
+            crate::cmd::features::typed(&e).map_err(|why| bad(cmd, format!("`changes.{name}`: {why}")))?;
+        }
         list.push((name.trim().to_string(), e));
     }
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
     super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
+    let warned = WarnedFeature::before(&s.model.results);
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
@@ -650,7 +664,15 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
-    let body = ParamChangedBody::Many { changed, recomputed: s.model.last_recomputed, restored: s.model.last_restored, errors: failing(s), switched };
+    let warnings = WarnedFeature::changed(&warned, &s.model.results);
+    let body = ParamChangedBody::Many {
+        changed,
+        recomputed: s.model.last_recomputed,
+        restored: s.model.last_restored,
+        errors: failing(s),
+        warnings,
+        switched,
+    };
     reply(cmd, ParamChanged { body, param_warnings: Vec::new() })
 }
 
@@ -711,7 +733,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn group_input<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
-    serde_json::from_value(p.clone()).map_err(|why| bad(cmd, why.to_string()))
+    crate::schema::read(cmd, p)
 }
 
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
@@ -761,6 +783,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.add";
     let name = param_name(cmd, p)?.to_string();
     let e = expr_arg(p, "expression").or_else(|| expr_arg(p, "value")).ok_or_else(|| bad(cmd, "`expression` must be a number or text"))?;
+    if !str_(p, "unit").is_some_and(solidcraft_doc::text_params::is_text_unit) {
+        crate::cmd::features::typed(&e).map_err(|why| bad(cmd, why.to_string()))?;
+    }
     let solved = s.solved_sketches();
     s.doc_mut().add_user_param(&name, &e, str_(p, "unit"), str_(p, "comment"))?;
     s.settle_value_edit(&solved)?;
@@ -928,13 +953,16 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`include_model` must be true or false")),
     };
-    // Without `include_model` the feature inputs and sketch dimensions are left out; the reply
+    // Without `include_model` the feature inputs and sketch dimensions, driven ones included, are left out; the reply
     // counts them, and says why when nothing was written (#28815).
     let (users, not_exported) = if include_model {
         (None, 0)
     } else {
         let listed = s.doc.param_rows();
-        (Some(listed.iter().filter(|r| r.source == "user").count()), listed.iter().filter(|r| matches!(r.source, "feature" | "sketch")).count())
+        (
+            Some(listed.iter().filter(|r| r.source == "user").count()),
+            listed.iter().filter(|r| matches!(r.source, "feature" | "sketch" | "driven")).count(),
+        )
     };
     // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).
     let text = match format.as_str() {
@@ -1053,7 +1081,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let defaults = expr::Defaults::for_unit(unit.unwrap_or(""), doc_len);
     let refs = expr::references(&e);
     let lookup = |n: &str| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
-    let r = expr::eval_with_defaults(&e, &lookup, defaults).and_then(|v| match kind {
+    let r = crate::cmd::features::typed(&e).and_then(|()| expr::eval_with_defaults(&e, &lookup, defaults)).and_then(|v| match kind {
         Some(k) => v.to_kind_in(k, defaults).map(|x| (x, k)),
         None => v.kind().map(|k| (v.v, k)).ok_or_else(|| solidcraft_doc::DocError::Expr(format!("the result is {}", v.describe()))),
     });
