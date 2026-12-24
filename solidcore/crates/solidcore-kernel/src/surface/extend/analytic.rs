@@ -115,8 +115,8 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::math::{gamma, NOW};
 use crate::nurbs::srf_basic::{Direction, Surface as Net};
-use crate::nurbs::srf_tool::p1::extract_iso_crv;
-use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit};
+use crate::nurbs::srf_tool::p1::{decompose_to_bez, extract_iso_crv};
+use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit, SupportKind};
 use crate::surface::offset_surface::{
     arc_spans, generator_is_circle, OffsetSurface, WeightedPoint, SS_UNKNOWN,
 };
@@ -449,6 +449,36 @@ pub(super) fn revolution_turned_on(
     .map(Some)
 }
 
+/// How far (mm) a form may be from the torus fitted to it for its spans to be read
+/// ([`torus_of_a_span`]): the torus taken is one the whole form is proved on ([`lies_on`]).
+const FITTED: f64 = 1e-6;
+
+/// The torus that one of `form`'s spans holds in its control circles
+/// ([`AnalyticSupport::derive`]) and that all of `form` is proved to lie on ([`lies_on`]). A form
+/// carried on keeps the spans it had, each an arc of equal end weights, and gets new ones of
+/// unequal end weights beside them, so that it is no longer read as a whole.
+///
+/// # Errors
+///
+/// Those of the Bezier decomposition and of the proof; a cancellation.
+fn torus_of_a_span(k: &Kernel, form: &BSplineSurface) -> Result<Option<Implicit>> {
+    let Some(net) = form.gw_nurb() else {
+        return Ok(None);
+    };
+    for span in decompose_to_bez(net)?.iter().flatten() {
+        let span = BSplineSurface::from_gw_nurb(span);
+        let implicit = match AnalyticSupport::derive(k, SupportKind::Torus, &span) {
+            Ok(support) => support.implicit(),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        if lies_on(form, &implicit)? {
+            return Ok(Some(implicit));
+        }
+    }
+    Ok(None)
+}
+
 /// A torus held as a B-spline without its label, or an offset surface of one, read off its form
 /// ([`TorusForm::read`]): what a torus is once it was carried on by its own net
 /// ([`Surface::extended_sides_keeping_parameters`]). A second extension then starts from a short span of unequal
@@ -473,7 +503,8 @@ pub struct TorusForm {
 
 impl TorusForm {
     /// The torus `s` is, where it is held as a B-spline (or is an offset surface of one) of
-    /// rational quadratic spans of positive weights proved to be one ([`analytic_of`], exact).
+    /// rational quadratic spans of positive weights proved to be one ([`analytic_of`], exact, or by
+    /// the numbers of one of its spans, [`torus_of_a_span`]).
     /// `None` for any other surface, a labelled torus too, and for a torus that meets its axis
     /// (its tube's circle passes over the axis there, and its turn is not read off the points'
     /// distance from it).
@@ -507,8 +538,16 @@ impl TorusForm {
         if !arcs {
             return Ok(None);
         }
-        let implicit = match crate::surface::recognise::analytic_of_form(k, &form, 0.0)? {
+        let implicit = match crate::surface::recognise::analytic_of_form(k, &form, FITTED)? {
             Some(found) if found.exact => found.implicit,
+            // the numbers fitted to a form carried on are a few last places off, which the
+            // extension's proof does not take: a span the first extension left as it was has them
+            Some(found) if matches!(found.implicit, Implicit::Torus { .. }) => {
+                match torus_of_a_span(k, &form)? {
+                    Some(implicit) => implicit,
+                    None => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         };
         let Implicit::Torus {
