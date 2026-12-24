@@ -32,7 +32,8 @@
 //! along a flat one is looked at in every piece of it: a narrow bump can lie between those points. So is one that
 //! lies in a flat face's plane, by its area: it can be folded over itself there. Last,
 //! the faces that are not the same surface in the same place must have the same area together, and a solid
-//! the same volume: a face folded over itself inside its own outline covers the same points. Rounding that
+//! the same volume: a face folded over itself inside its own outline covers the same points. The volume is
+//! compared too where a face points the other way: a cavity turned inside out lies where it did. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances. A body can state a tolerance
 //! far looser than its edges need, though, and a face could then change by all of it unseen (#38810): where the
 //! edges are found to lie together and on their faces, the faces are compared once more, to [`SNUG`].
@@ -165,9 +166,10 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 
 /// The area, volume or centre of mass that differs between bodies `a` and `b` whose corners, edges and faces lie in
 /// the same places, said in plain words. Only the faces that are not the same surface in the same
-/// place in the order are measured, and none where all of those are planes, cylinders, cones,
-/// spheres and tori, which cannot fold between the same edges. A body that cannot be measured is
-/// not said to differ.
+/// place in the order have their area measured, and none where all of those are planes, cylinders,
+/// cones, spheres and tori, which cannot fold between the same edges. The volume is measured then
+/// too only where a face points the other way ([`points_another_way`]). A body that cannot be
+/// measured is not said to differ.
 ///
 /// What may differ follows from the faces lying within `tol` of each other. Moving a face's rim by
 /// `tol` changes its area by up to `tol` times the rim's length. Moving the face itself changes it
@@ -185,24 +187,33 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 /// centre also moves with its faces, by up to `tol`.
 fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
     let [of_a, of_b] = other_surfaces(a, b, tol);
-    if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
-        return None;
-    }
-    let area = |x: &solidcraft_kernel::Body, faces: &[usize]| faces.iter().map(|i| x.face_area(*i).ok().flatten()).sum::<Option<f64>>();
-    let (area_a, area_b) = (area(a, &of_a)?, area(b, &of_b)?);
-    // An edge's length by its points at a quarter, half and three quarters of it.
-    let length = |e: &usize| edge_points(a, *e).windows(2).map(|w| if let [p, q] = w { 2.0 * dist(*p, *q) } else { 0.0 }).sum::<f64>();
-    let edges = face_edges(a);
-    let around: f64 = of_a.iter().filter_map(|i| edges.get(*i)).flatten().map(length).sum();
-    let area_tol = tol * (1.0 + std::f64::consts::PI) * around + 1e-5 * area_a.max(area_b);
-    if (area_a - area_b).abs() > area_tol {
-        return Some(format!("{CHANGED_AREA}{area_a:.3} mm² saved, {area_b:.3} mm² rebuilt"));
-    }
+    // The area that may differ; `None` where no face can fold, and only a turned one is looked for.
+    let area_tol = if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
+        if !points_another_way(a, b, &of_a, tol) {
+            return None;
+        }
+        None
+    } else {
+        let area = |x: &solidcraft_kernel::Body, faces: &[usize]| faces.iter().map(|i| x.face_area(*i).ok().flatten()).sum::<Option<f64>>();
+        let (area_a, area_b) = (area(a, &of_a)?, area(b, &of_b)?);
+        // An edge's length by its points at a quarter, half and three quarters of it.
+        let length = |e: &usize| edge_points(a, *e).windows(2).map(|w| if let [p, q] = w { 2.0 * dist(*p, *q) } else { 0.0 }).sum::<f64>();
+        let edges = face_edges(a);
+        let around: f64 = of_a.iter().filter_map(|i| edges.get(*i)).flatten().map(length).sum();
+        let area_tol = tol * (1.0 + std::f64::consts::PI) * around + 1e-5 * area_a.max(area_b);
+        if (area_a - area_b).abs() > area_tol {
+            return Some(format!("{CHANGED_AREA}{area_a:.3} mm² saved, {area_b:.3} mm² rebuilt"));
+        }
+        Some(area_tol)
+    };
+    #[cfg(test)]
+    MEASURED.with(|n| n.set(n.get() + 1));
     let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
     let volume_tol = tol * ma.area.max(mb.area) + 1e-6 * ma.volume.abs().max(mb.volume.abs()).max(1.0);
     if (ma.volume - mb.volume).abs() > volume_tol {
         return Some(format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume));
     }
+    let area_tol = area_tol?;
     let reach = ma.bbox.min.dist(ma.bbox.max).max(mb.bbox.min.dist(mb.bbox.max));
     let least = |x: f64, y: f64| x.abs().min(y.abs());
     // (a sheet has no volume, and its centre is its area's)
@@ -212,6 +223,55 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     };
     let at = |p: solidcraft_kernel::api::record::Vec3| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
     (ma.centroid.dist(mb.centroid) > centre_tol + BASE_TOL).then(|| format!("{CHANGED_CENTRE}{} saved, {} rebuilt", at(ma.centroid), at(mb.centroid)))
+}
+
+/// For each face of `body`, whether the first shell that holds it uses it forward; `None` for a face
+/// in no shell.
+fn forward_uses(body: &solidcraft_kernel::Body) -> Vec<Option<bool>> {
+    let mut out = vec![None; body.face_count()];
+    for shell in body.topology().shells() {
+        let solidcraft_kernel::api::topology::TopoShell::Faces { faces, .. } = shell else { continue };
+        for (face, forward) in faces {
+            if let Some(slot) = usize::try_from(face).ok().and_then(|f| out.get_mut(f)) {
+                slot.get_or_insert(forward);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a face of `a` may point the other way than the face of `b` it lies on. `others` are the
+/// faces that are not the same surface in the same place in the order ([`other_surfaces`]). Any
+/// other face is held to the one in its place. One of `others` does where, at a point inside it, no
+/// nearby face of `b` that holds the point has a normal on the same side. One with no such point, or
+/// on no nearby face, may too: measuring the volume then settles it.
+fn points_another_way(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, others: &[usize], tol: f64) -> bool {
+    let (forward_a, forward_b) = (forward_uses(a), forward_uses(b));
+    let turned = (0..a.face_count()).filter(|i| others.binary_search(i).is_err()).any(|i| {
+        let same_form = a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| x.form == y.form);
+        // A shell's use of a face is about its form, which may run against its surface.
+        if same_form { forward_a.get(i) != forward_b.get(i) } else { a.face_sense(i).zip(b.face_sense(i)).is_some_and(|(p, q)| p != q) }
+    });
+    if turned || others.is_empty() {
+        return turned;
+    }
+    let (edges_a, edges_b) = (face_edges(a), face_edges(b));
+    let (query, on_b) = (solidcraft_kernel::query::Query::of(a), Target::faces(b, &edges_b));
+    let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+    // By the queries made ready once: `Body::face_normal_at` reads the whole body for each point.
+    let normal = |q: &solidcraft_kernel::query::Query, face: usize, p: [f64; 3]| q.face_normal(face, q.face_uv(face, v(p), tol + BASE_TOL)?);
+    // Whether face `i` points the same way as a face of `b` at `p`; `None` where that can't be read.
+    let same_way = |i: usize, near: &[usize], p: [f64; 3]| {
+        let n = normal(&query, i, p)?;
+        let there = near.iter().filter(|m| on_b.query.face_contains(**m, v(p), tol + BASE_TOL)).filter_map(|m| normal(&on_b.query, *m, p));
+        there.map(|m| solidcraft_kernel::directions_aligned(n.into(), m.into(), 0.0, false)).reduce(|x, y| x || y)
+    };
+    others.iter().any(|&i| {
+        let marks: Vec<[f64; 3]> = edges_a.get(i).into_iter().flatten().flat_map(|e| edge_points(a, *e)).collect();
+        let near = centre_of(&marks).map(|c| on_b.near(c)).unwrap_or_default();
+        let mut inside = on_surface(a, i, &edges_a, false).into_iter().filter(|p| query.face_contains(i, v(*p), tol));
+        inside.find_map(|p| same_way(i, &near, p)) != Some(true)
+    })
 }
 
 /// The vertices of `body` that only split one curve in two: two edges end there, each once, and
@@ -382,6 +442,8 @@ thread_local! {
     pub(crate) static SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many points the comparison put to them.
     pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many pairs of bodies had their volumes measured with every corner, edge and face in place.
+    static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many features the last rebuild taken on this thread evaluated here (tests read it).
     static TAKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -2283,7 +2345,11 @@ mod tests {
         s.execute("solid.extrude", &json!({"distance": 5})).unwrap();
         s.execute("solid.box", &json!({"body_name": "Block", "corner": [100, 0, 0], "length": 10, "width": 20, "height": 30})).unwrap();
         s.execute("solid.fillet", &json!({"edges": [[110, 10, 30]], "radius": 2})).unwrap();
-        s.execute("parameters.change", &json!({"name": width, "expression": "-10"})).unwrap();
+        // A width the sketch cannot take: `parameters.change` refuses it, so it is set in the design.
+        let mut doc = (*s.doc).clone();
+        doc.change_param(&width, "-10", None, None).unwrap();
+        s.set_doc(doc);
+        s.refresh();
         let failed = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).count();
         assert_eq!(failed(&s), 2, "the sketch and its extrusion");
         let mut shown = Session::with_model(s.doc.clone(), solidcraft_doc::Visibility::default(), s.model.clone());
@@ -2627,6 +2693,104 @@ mod tests {
             .count();
         assert!(moved > 100, "the faces come back in another order: {moved}");
         assert!(solves <= 2 * probes, "{solves} solves for {probes} points");
+    }
+
+    /// `body` with the faces round its cavity (its second shell) pointing the other way, as 0.69.0
+    /// read a cavity a STEP file writes inside out: it adds the cavity to the volume.
+    #[cfg(feature = "solidcore")]
+    fn cavity_turned(body: &solidcraft_kernel::Body) -> solidcraft_kernel::Body {
+        let mut record = body.record().clone();
+        let [_, solidcraft_kernel::api::record::brep::Shell::Faces { faces, .. }] = record.shells.as_mut_slice() else {
+            panic!("one outer shell and one cavity")
+        };
+        for face in faces {
+            face.forward = !face.forward;
+        }
+        solidcraft_kernel::Body::from_record(record.canonical().unwrap().brep).unwrap()
+    }
+
+    /// A 20 mm cube hollowed to a 1 mm wall with nothing open: its cavity is an 18 mm cube.
+    #[cfg(feature = "solidcore")]
+    fn hollow_cube() -> Session {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Cube", "length": 20, "width": 20, "height": 20})).unwrap();
+        s.execute("solid.shell", &json!({"faces": [], "thickness": 1})).unwrap();
+        s
+    }
+
+    /// #37070: a cavity that was filled and is now hollow has every face where it was, pointing
+    /// the other way. The saved volume is `20³ + 18³`, the rebuilt one `20³ - 18³`.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_cavity_turned_inside_out_is_said_with_both_volumes() {
+        let s = hollow_cube();
+        let state = s.model.state();
+        let rebuilt = state.body("Cube").unwrap();
+        let mut saved = rebuilt.clone();
+        saved.body = cavity_turned(&rebuilt.body);
+        let said = |a, b| difference(a, Some(b));
+        assert_eq!(said(&saved, rebuilt).as_deref(), Some("volume 13832.000 mm³ saved, 2168.000 mm³ rebuilt"));
+        assert_eq!(said(rebuilt, &saved).as_deref(), Some("volume 2168.000 mm³ saved, 13832.000 mm³ rebuilt"));
+        super::MEASURED.with(|n| n.set(0));
+        assert_eq!((said(rebuilt, rebuilt), said(&saved, &saved)), (None, None));
+        assert_eq!(super::MEASURED.with(std::cell::Cell::get), 0, "a body that did not change is not measured");
+    }
+
+    /// #37070 where the faces come back in another order too, so their normals tell the cavity
+    /// turned: a 30 x 30 x 5 mm plate with four holes of radius 2, hollowed to a 1 mm wall. It
+    /// holds `4500 - 80 pi` round a cavity of `28 * 28 * 3 - 4 * 9 pi * 3`.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_cavity_turned_inside_out_is_said_with_its_faces_in_another_order() {
+        let hollow = |reversed: bool| {
+            let mut s = plate(2, reversed);
+            s.execute("solid.shell", &json!({"faces": [], "thickness": 1})).unwrap();
+            s
+        };
+        let (s, t) = (hollow(false), hollow(true));
+        let (one, other) = (s.model.state(), t.model.state());
+        let (one, other) = (one.body("Plate").unwrap(), other.body("Plate").unwrap());
+        let moved = (0..one.body.face_count())
+            .filter(|i| {
+                !one.body.face_exact(*i).zip(other.body.face_exact(*i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, 1e-6))
+            })
+            .count();
+        assert!(moved > 0, "the faces come back in another order");
+        super::MEASURED.with(|n| n.set(0));
+        assert_eq!(difference(one, Some(other)), None);
+        assert_eq!(super::MEASURED.with(std::cell::Cell::get), 0, "faces in another order that point the same way are not measured");
+        let mut saved = one.clone();
+        saved.body = cavity_turned(&one.body);
+        let (outer, cavity) = (4500.0 - 80.0 * std::f64::consts::PI, 2352.0 - 108.0 * std::f64::consts::PI);
+        let want = format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", outer + cavity, outer - cavity);
+        assert_eq!(difference(&saved, Some(other)), Some(want));
+    }
+
+    /// Opening a design whose saved model has the cavity filled says so. The saved body can't be
+    /// kept: a base feature reads its cavity hollow, which the same comparison notices, so the
+    /// design shows the rebuilt one.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn opening_a_design_saved_with_its_cavity_filled_says_it_came_out_differently() {
+        let mut old = hollow_cube();
+        let state = Arc::make_mut(&mut old.model.results.last_mut().unwrap().state);
+        state.bodies[0].body = cavity_turned(&state.bodies[0].body);
+        let mut saved = old.model.saved(&old.doc).expect("saved model");
+        // As an older build saved it: this build takes none of its features' results.
+        for f in saved.records["features"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("results");
+        }
+        let validation = old.validation();
+        let Ok(mut shown) = Session::opened_from_another_build((*old.doc).clone(), &saved, validation) else { panic!("the saved model shows") };
+        let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Cube").unwrap().body).unwrap().volume;
+        let (filled, hollow) = (8000.0 + 5832.0, 8000.0 - 5832.0);
+        assert!((volume(&shown) - filled).abs() < 1e-6, "shown as saved: {}", volume(&shown));
+        shown.recheck = super::Recheck::start(shown.doc.clone(), Some(saved), shown.model.state(), validation);
+        let said = shown.settle_recheck(true);
+        let [line] = said.as_slice() else { panic!("one line: {said:?}") };
+        assert!(line.starts_with("Cube came out differently") && line.contains("volume 13832.000 mm³ saved, 2168.000 mm³ rebuilt"), "{line}");
+        assert!(line.ends_with("(it did not come back the same): it is shown as rebuilt"), "{line}");
+        assert!((volume(&shown) - hollow).abs() < 1e-6, "shown as rebuilt: {}", volume(&shown));
     }
 
     /// A dome stitched to a flat plate that runs on under it, the plate's face first or the dome's,
