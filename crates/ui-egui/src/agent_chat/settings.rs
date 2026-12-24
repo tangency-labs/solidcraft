@@ -2326,7 +2326,7 @@ mod card_tests {
             command: "solidcraft-fixture-agent --acp".into(),
             ..Default::default()
         }];
-        h.app.preferences.agent_hidden_discovered.push("removed-agent".into());
+        h.app.preferences.agent_hidden_discovered.insert("removed-agent".to_owned());
         h.call("ui.resize", json!({"width":1600,"height":1400}));
         h.call("ui.prefs", json!({"open":"Assistant"}));
         h.app.prefs_window.shell.filter = "Agents".into();
