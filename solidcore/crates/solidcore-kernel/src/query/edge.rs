@@ -601,7 +601,7 @@ fn on_torus(brep: &Brep, eu: EdgeuseId) -> Result<bool> {
         .face(face)?
         .surface
         .as_ref()
-        .is_some_and(|s| matches!(s.kind(), crate::surface::surface::p2::SurfaceKind::Torus(_))))
+        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Torus(_))))
 }
 
 /// Whether the faces of two loop edge uses may lie on different surfaces, so that their
