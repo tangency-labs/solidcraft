@@ -163,7 +163,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&GROUP_CONTRACT)
         .output(output_schema_for::<TimelineGroupMade>)
-        .params("name?; features?: [id|name]; joints?: [id|name]; groups?: [folder ids]; parent?: folder id (features and joints leave any other timeline folder)"),
+        .params("name?; features?: [id|name]; joints?: [id|name]; groups?: [folder ids]; parent?: folder id (left out: the innermost folder that already holds all the features and groups given, else the top level; null: the top level) (features and joints leave any other timeline folder)"),
     CommandSpec::new("timeline.ungroup", "Remove Feature Folders", crate::checked!("timeline.ungroup", ungroup))
         .icon("folder")
         .doc_only()
@@ -553,6 +553,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
     // undoing it again) takes the results it has.
     let was = Snapshot {
+        id: snap.id,
         part: snap.part,
         numbers: snap.numbers.clone(),
         steps: snap.steps,
@@ -636,6 +637,8 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.prune_sheet_sketch_edit();
     s.pending_moves = snap.pending_moves;
     s.exploded = snap.exploded;
+    // A view deleted since has no id to name: the placements decide, as they did before this was kept.
+    s.exploded_view = snap.exploded_view.filter(|id| s.doc.assembly.exploded.iter().any(|v| v.id == *id));
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
@@ -1099,6 +1102,36 @@ fn not_contiguous(folders: &[solidcraft_doc::TimelineGroup], id: ObjectId, cmd: 
     bad(cmd, format!("timeline folder `{name}` must contain one contiguous run of features"))
 }
 
+/// Why the new folder `made` cannot be made: the folder `broken` of `folders` would not hold one
+/// run of features. A folder around the new one, or the new one itself, was given features that
+/// are not next to each other; any other folder would lose features from between those it keeps.
+fn cannot_group(folders: &[solidcraft_doc::TimelineGroup], made: ObjectId, broken: ObjectId, cmd: &str) -> EngineError {
+    match split_folder(folders, made, broken) {
+        Some(name) => bad(
+            cmd,
+            format!(
+                "grouping these features would split timeline folder `{name}`: it would keep features on both sides of them. Make the new folder inside `{name}` instead (`parent`: {broken})"
+            ),
+        ),
+        None => not_contiguous(folders, broken, cmd),
+    }
+}
+
+/// The name of the folder `broken` when making the folder `made` would split it: `broken` is
+/// neither `made` nor a folder around it, so it only lost features.
+fn split_folder(folders: &[solidcraft_doc::TimelineGroup], made: ObjectId, broken: ObjectId) -> Option<&str> {
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = folders.iter().map(|folder| (folder.id, folder.parent)).collect();
+    let mut at = Some(made);
+    for _ in 0..=folders.len() {
+        let Some(id) = at else { break };
+        if id == broken {
+            return None;
+        }
+        at = parents.get(&id).copied().flatten();
+    }
+    folders.iter().find(|folder| folder.id == broken).map(|folder| folder.name.as_str())
+}
+
 /// The design's folders once `folder` is added, taking its features and joints out of any other
 /// folder and becoming the parent of the folders `groups` (whose features and joints it then holds
 /// through them), and the first folder that would no longer be one run of features, if any.
@@ -1164,11 +1197,10 @@ impl Session {
         let trial = solidcraft_doc::TimelineGroup { id: TRIAL_FOLDER, name: String::new(), parent, features: features.to_vec(), joints: Vec::new() };
         let (folders, broken) = folders_with(&self.doc, trial, &[]);
         let broken = broken?;
-        if broken == TRIAL_FOLDER {
-            return Some("The features aren't next to each other in the history".into());
-        }
-        let name = folders.iter().find(|folder| folder.id == broken).map_or("", |folder| folder.name.as_str());
-        Some(format!("Folder {name} would no longer hold one run of features"))
+        Some(match split_folder(&folders, TRIAL_FOLDER, broken) {
+            Some(name) => format!("Grouping these features would split folder {name}"),
+            None => "The features aren't next to each other in the history".into(),
+        })
     }
 }
 
@@ -1188,7 +1220,9 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let id = s.doc_mut().new_object_id()?;
     let parent = match p.get("parent") {
-        Some(Value::Null) | None => None,
+        // Features of one folder are grouped inside it: a folder outside it would split it (#35975).
+        None => solidcraft_doc::common_timeline_group(&s.doc.timeline_groups, &features, &groups),
+        Some(Value::Null) => None,
         Some(_) => Some(timeline_group_id_field(s, p, "parent", cmd)?),
     };
     if let Some(parent) = parent
@@ -1199,7 +1233,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let folder = solidcraft_doc::TimelineGroup { id, name: name.clone(), parent, features, joints };
     let (folders, broken) = folders_with(&s.doc, folder, &groups);
     if let Some(broken) = broken {
-        return Err(not_contiguous(&folders, broken, cmd));
+        return Err(cannot_group(&folders, id, broken, cmd));
     }
     s.doc_mut().timeline_groups = folders;
     reply(cmd, TimelineGroupMade { group: id, name, parent, groups, param_warnings: Vec::new() })
@@ -1460,10 +1494,13 @@ fn step_marker(s: &mut Session, cmd: &str, direction: i32) -> Result<Value> {
     let n = s.doc.features.len();
     let at = s.doc.marker.unwrap_or(n);
     let to = if direction < 0 { at.saturating_sub(1) } else { at.saturating_add(1).min(n) };
-    s.doc_mut().marker = match to {
-        k if k < n => Some(k),
-        _ => None,
-    };
+    set_marker(
+        s,
+        match to {
+            k if k < n => Some(k),
+            _ => None,
+        },
+    );
     s.clear_selection();
     reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
 }
@@ -1479,6 +1516,15 @@ fn roll_to_start(s: &mut Session, _p: &Value) -> Result<Value> {
 /// for the same reason.
 fn roll_to_end(s: &mut Session, _p: &Value) -> Result<Value> {
     move_marker(s, &json!({"position": "end"}), "timeline.roll_to_end")
+}
+
+/// Put the history marker at `marker`. A marker that stays leaves the design untouched: borrowing it
+/// mutably would copy it, and the command would then count as a change that adds an undo step and
+/// ends what Redo can bring back (#33710).
+fn set_marker(s: &mut Session, marker: Option<usize>) {
+    if s.doc.marker != marker {
+        s.doc_mut().marker = marker;
+    }
 }
 
 /// `timeline.rollback` and `timeline.roll_to`, refusing in the name of the one asked for (#4712).
@@ -1512,10 +1558,13 @@ fn move_marker(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
             }
         },
     };
-    s.doc_mut().marker = match pos {
-        Some(k) if k < n => Some(k),
-        _ => None,
-    };
+    set_marker(
+        s,
+        match pos {
+            Some(k) if k < n => Some(k),
+            _ => None,
+        },
+    );
     s.clear_selection();
     reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
 }
@@ -1578,6 +1627,17 @@ fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<BodyNamePins> {
             Some((f.id, made(f), state.pattern_left_out(f.id).to_vec(), state.pattern_body_layout(f.id).cloned()))
         })
         .collect()
+}
+
+/// Whether an edit of the pattern `f` finds the names of its copies stored by their places
+/// (`Feature::pattern_names_by_place`): a Join says so itself, and without one they always are
+/// when its result has places for them.
+fn names_by_place(s: &Session, f: &Feature) -> bool {
+    match f.kind {
+        FeatureKind::Pattern { join: true, .. } => f.pattern_names_by_place,
+        FeatureKind::Pattern { .. } => s.model.result(f.id).is_some_and(|r| r.state.pattern_body_layout(f.id).is_some()),
+        _ => false,
+    }
 }
 
 /// The sheet metal changes a later feature drops, as (feature that made the change, feature that
@@ -2337,7 +2397,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         error: r.and_then(|r| r.error.clone()),
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
-        note: r.and_then(solidcraft_doc::FeatureResult::info_note),
+        note: r.and_then(|r| r.info_note(&s.doc)),
         report: feature_report(s, &f.kind, f.id),
     })
 }
@@ -2843,7 +2903,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             Some(exprs) => {
                 let mut v = [0.0; 3];
                 for (slot, e) in v.iter_mut().zip(exprs.iter()) {
-                    *slot = s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("`at`: {err}")))?;
+                    *slot = crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length)
+                        .map_err(|err| bad(cmd, format!("`at`: {err}")))?;
                 }
                 v.into()
             }
@@ -2936,7 +2997,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::Pattern { bodies: old, .. } = &f.kind {
         if set.get("body_names").is_some() {
             nf.pattern_names_in_order = nf.pins_every_body_name();
+            nf.pattern_names_by_place = false;
         } else {
+            nf.pattern_names_by_place = names_by_place(s, &f);
             if f.pins_every_body_name() && !f.pattern_names_in_order {
                 let pinned: Vec<String> = s
                     .model
@@ -3186,7 +3249,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             turn,
             tangent_chain,
             edge_radii,
-            overflow,
+            overflow: _,
             saved_radii: _,
         } => {
             let to = target.unwrap_or(BlendTarget::Chamfer);
@@ -3210,6 +3273,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             }
             let (distance2, flip) = match style {
                 FilletStyle::Constant => (None, false),
+                FilletStyle::FullRound => return Err("cannot convert a full round to a chamfer".into()),
                 FilletStyle::TwoDistance { distance2, flip } => (Some(distance2.clone()), *flip),
                 FilletStyle::Chord => return Err("cannot convert a chord-length fillet to a chamfer".into()),
                 FilletStyle::Curvature => return Err("cannot convert a curvature (G2) fillet to a chamfer".into()),
@@ -3221,9 +3285,6 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 FilletTurn::Auto => {}
                 FilletTurn::Mitre => warnings.push("dropped fillet turn setting (`mitre`), which chamfer does not support".into()),
                 FilletTurn::Swept => warnings.push("dropped fillet turn setting (`swept`), which chamfer does not support".into()),
-            }
-            if *overflow != FilletOverflow::NEW {
-                warnings.push("dropped fillet overflow setting (`roll_past`), which chamfer does not support".into());
             }
             Ok((
                 BlendTarget::Fillet,
@@ -3239,11 +3300,13 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     // Made now, so measured as a new chamfer is.
                     measure: solidcraft_doc::ChamferMeasure::NEW,
                     corner: solidcraft_doc::ChamferCorner::Mitre,
+                    // As a new chamfer: past the far edge, which is also what `roll_past` asks.
+                    overflow: FilletOverflow::NEW_CHAMFER,
                 },
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner } => {
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
@@ -4786,7 +4849,10 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
                     *key = "fillet.distance2".into();
                 }
             }
-            solidcraft_doc::FilletStyle::Constant | solidcraft_doc::FilletStyle::Chord | solidcraft_doc::FilletStyle::Curvature => {}
+            solidcraft_doc::FilletStyle::Constant
+            | solidcraft_doc::FilletStyle::FullRound
+            | solidcraft_doc::FilletStyle::Chord
+            | solidcraft_doc::FilletStyle::Curvature => {}
         }
     }
     // Every segment's angle and height has the same label ("Segment angle", "Segment height"), so
@@ -5917,17 +5983,22 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // A hole's and a primitive's `targets` are the bodies it takes part in: an edit that names
     // them changes them (#17623), rather than the old participants overriding them. An explicitly
     // empty `targets: []` on a Hole clears stored participants back to automatic scoping (#25466).
-    let targets_are_participants = matches!(
-        old.kind,
-        FeatureKind::Hole { .. }
-            | FeatureKind::Box { .. }
-            | FeatureKind::Cylinder { .. }
-            | FeatureKind::Sphere { .. }
-            | FeatureKind::Torus { .. }
-            | FeatureKind::Cone { .. }
-            | FeatureKind::Wedge { .. }
-    ) && params.get("participants").is_none()
-        && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
+    // A hole's `body` given alone is the one body drilled, as `solid.hole` reads it (#36994).
+    let hole_body = matches!(old.kind, FeatureKind::Hole { .. })
+        && params.get("participants").is_none()
+        && params.get("body").and_then(Value::as_str).is_some_and(|b| !b.trim().is_empty());
+    let targets_are_participants = hole_body
+        || matches!(
+            old.kind,
+            FeatureKind::Hole { .. }
+                | FeatureKind::Box { .. }
+                | FeatureKind::Cylinder { .. }
+                | FeatureKind::Sphere { .. }
+                | FeatureKind::Torus { .. }
+                | FeatureKind::Cone { .. }
+                | FeatureKind::Wedge { .. }
+        ) && params.get("participants").is_none()
+            && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
     // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
     // touches: the old participants are no scope of its, and none are kept.
     let all_touched = params.get("all_bodies_touched").and_then(Value::as_bool) == Some(true)
@@ -6076,6 +6147,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    let shown_by_join = newly_shown_by_join(s, &trial, &model_before, idx);
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
     // each old seed whose component stays in the new list. A component it copied from two of its
     // placements (#34451) is named once, and stays listed once for each of them.
@@ -6351,6 +6423,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         std::collections::HashMap::new()
     };
+    let placed = names_by_place(s, &old);
     let pattern_pinned: Vec<String> = if matches!(old.kind, FeatureKind::Pattern { .. })
         && params.get("body_name").is_none()
         && params.get("body_names").is_none()
@@ -6414,7 +6487,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
                 slot.pattern_names_in_order = slot.pins_every_body_name();
+                slot.pattern_names_by_place = false;
             } else if params.get("body_name").is_none() {
+                slot.pattern_names_by_place = placed;
                 if !pattern_pinned.is_empty() && pattern_pinned.len() != slot.body_names.len() {
                     slot.body_names = pattern_pinned;
                 }
@@ -6494,6 +6569,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
         return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
+    // The pieces of a joined Pattern keep their names, for the checks below. The names given with the
+    // edit are kept as they are.
+    s.note_pattern_pieces();
+    if params.get("body_name").is_none() && params.get("body_names").is_none() {
+        trial.take_noted_patterns(s);
+        if trial.follow_pattern_names(id) {
+            built_alone += trial.model.last_recomputed;
+            trial.refresh();
+        }
+    }
+    s.forget_noted_pattern(id);
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
     // counters read as "nothing was rebuilt" (#5694).
@@ -6565,6 +6651,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
     s.doc = trial.doc;
+    if !shown_by_join.is_empty() {
+        s.visibility.hidden_bodies.retain(|n| !shown_by_join.contains(n));
+        s.refresh_display();
+    }
     // The component left behind may have been the active one, and gone with the edit.
     if let super::extrude_component::Change::Leave { from, to } = &ownership
         && s.active_component == *from
@@ -6626,6 +6716,29 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         super::features::append_extrude_advice(s, &params, &mut result);
     }
     Ok(result)
+}
+
+/// The hidden bodies the edited Join shows, as a new one does: the ones its constructor just
+/// showed in `trial` because they took in a shown body (#28150). Each only when it holds a body
+/// that was shown and that the feature at `idx` did not take in before the edit: a joined body
+/// hidden since then stays hidden, even where the edit takes in another hidden body.
+fn newly_shown_by_join(s: &Session, trial: &Session, before: &solidcraft_doc::ModelState, idx: usize) -> Vec<String> {
+    let shown: Vec<String> = s.visibility.hidden_bodies.iter().filter(|n| !trial.visibility.hidden_bodies.contains(n)).cloned().collect();
+    if shown.is_empty() {
+        return shown;
+    }
+    // The feature as it was, at its place: the history may be rolled back to before it.
+    let mut old = s.scratch();
+    old.doc_mut().marker = Some(idx.saturating_add(1));
+    old.refresh();
+    let (was, now) = (old.model.state(), trial.model.state());
+    let newly_taken: Vec<_> =
+        before.bodies.iter().filter(|b| s.body_visible(&b.name) && now.body(&b.name).is_none() && was.body(&b.name).is_some()).collect();
+    if newly_taken.is_empty() {
+        return Vec::new();
+    }
+    let holds = |h: &String| now.body(h).is_some_and(|hb| newly_taken.iter().any(|b| hb.body.meets(&b.body).unwrap_or(true)));
+    shown.into_iter().filter(holds).collect()
 }
 
 /// An Endplate Connector keeps its type through a redefine: its variant, its mark unless one is
