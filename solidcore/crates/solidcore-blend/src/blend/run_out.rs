@@ -21,6 +21,11 @@
 //! A bore or a rib can also connect the piece to unpicked spans. Keep the extension
 //! on a side only if all of them remain sharp ([`RunLimits::preserves_stops`]).
 //!
+//! The prism is carried on past an end of its edge only where the part falls away there. Where
+//! a face of a convex edge goes on past the end under the blend's band (the edge's other face
+//! has left it and turned back beside it), the part stands solid past that end, and the blend
+//! ends at the vertex, in the plane square to the edge ([`RunOut::ends_square`]).
+//!
 //! [`plan_past_swallowed_edges`] plans a convex chain whose mitred bands swallow a short edge of
 //! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
 //! the chain's blends is the union of what their prisms take off.
@@ -141,9 +146,11 @@ pub struct RunOut {
     pub y: Vec3,
     /// The section.
     pub section: RunOutSection,
-    /// Start of the full prism along x × y from the origin, before the part.
+    /// Start of the full prism along x × y from the origin: before the part, or 0, the edge's
+    /// start, where the run ends square there ([`RunOut::ends_square`]).
     pub from: f64,
-    /// End of the full prism along x × y from the origin, past the part.
+    /// End of the full prism along x × y from the origin: past the part, or the edge's length
+    /// where the run ends square at the edge's end.
     pub to: f64,
     /// Each end of the picked group and the range to keep sharp beyond it.
     stops: [Option<Stop>; 2],
@@ -185,6 +192,10 @@ pub struct RunOut {
     /// the section is turned a whole turn about it, not carried along the edge's line, and
     /// [`RunOut::from`] and [`RunOut::to`] are not read.
     pub about: Option<RevolveAxis>,
+    /// Whether the run ends at the edge's start, and at its end, in the plane square to the
+    /// edge there ([`RunOut::from`] or [`RunOut::to`] is that end): a face of the edge goes on
+    /// past it ([`faces_go_on_past_ends`]), so the prism's flat face there is the blend's end.
+    pub ends_square: [bool; 2],
 }
 
 /// An axis a run-out's section is turned about ([`RunOut::about`]).
@@ -515,10 +526,11 @@ pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
 /// finite, the faces are too close to flat or to folded for the section, no face at an edge's
 /// ends is curved or a face of the edge is too narrow for the blend's contact line ([`fits`]),
 /// or two edges' lines come within their sections' reaches of each other and they do not carry
-/// one prism ([`one_prism`]).
+/// one prism ([`one_prism`]). A convex edge's run ends square at an end past which a face of the
+/// edge goes on ([`RunOut::ends_square`]).
 ///
 /// # Errors
-/// The kernel's errors from the wedges and the bounding box.
+/// The kernel's errors from the wedges, the faces' regions and the bounding box.
 pub fn plan(
     k: &Kernel,
     b: &mut Brep,
@@ -1765,6 +1777,17 @@ fn plan_ending(
         }
     }
     for (p, w) in plans.iter_mut().zip(&wedges) {
+        // a concave edge's fill ends where its faces, carried on, close it
+        if !w.concave {
+            let [at_start, at_end] = faces_go_on_past_ends(k, b, w, p.reach, tolerance)?;
+            if at_start {
+                p.from = 0.0;
+            }
+            if at_end {
+                p.to = (w.end - w.start).length();
+            }
+            p.ends_square = [at_start, at_end];
+        }
         bound_run(k, b, &wedges, w, p)?;
     }
     Ok(Some(plans))
@@ -2396,6 +2419,7 @@ pub(crate) fn one(
         tolerance,
         cut_together: false,
         about: None,
+        ends_square: [false; 2],
     })
 }
 
@@ -2420,6 +2444,50 @@ fn fits(
 ) -> Result<bool> {
     Ok(ends_curved(k, b, w, reach, tolerance, narrow_counts)?
         && band_on_its_faces(k, b, w, reach, tolerance, &[])?)
+}
+
+/// For each end of the convex edge `w` (its start, its end), whether a face of the edge goes on
+/// under the blend past that end: the side of the blend's section on that face (from the edge's
+/// line to the contact line, `reach` in), carried `reach` past the end along the edge's line,
+/// lies wholly in the face, read in the face's own plane as [`holds_contact_line`] reads it
+/// ([`segment_in_region`]). The edge ends there although its face does not: its other face
+/// leaves it and turns back beside it (a post touching the wall along a line, the air between
+/// the two walls closing to a point at the end). No edge at such an end is concave to
+/// [`straight_wedge`], which reads that knife edge as tangent, yet the part does not fall away
+/// past it: it stands solid under the face, and the section carried on would cut a groove in
+/// it along the edge's line that no blend of the edge takes (tangency-labs/solidcore#3795).
+/// The blend ends at that vertex instead, in the plane square to its edge
+/// ([`RunOut::ends_square`]), as the blend corner's End does where a rail never reaches its
+/// side edge and that edge is nearest the rail at the vertex.
+fn faces_go_on_past_ends(
+    k: &Kernel,
+    b: &Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<[bool; 2]> {
+    let length = (w.end - w.start).length();
+    let band = (reach - tolerance).max(0.0);
+    let mut goes_on = [false; 2];
+    for (&face, &into) in w.faces.iter().zip(&w.into) {
+        let frame = Frame {
+            origin: [w.start.x, w.start.y, w.start.z],
+            x_axis: [w.along.x, w.along.y, w.along.z],
+            y_axis: [into.x, into.y, into.z],
+        };
+        let regions = match planar_face_regions(k, b, &frame, tolerance, |f, _| Ok(f == face)) {
+            Ok(read) => read.regions,
+            Err(SolidError::Unsupported { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        for (held, past) in goes_on.iter_mut().zip([-reach, length + reach]) {
+            let (a, z) = (Vec2::new(past, 0.0), Vec2::new(past, band));
+            *held |= regions
+                .iter()
+                .any(|r| segment_in_region(r, a, z, tolerance / 2.0) == Some(true));
+        }
+    }
+    Ok(goes_on)
 }
 
 /// [`fits`]' first test: a face at one of `w`'s ends that is not one of its two faces is curved,
