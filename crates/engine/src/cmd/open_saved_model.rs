@@ -6,6 +6,7 @@
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
 //! A body a link's Import feature made is shown as rebuilt instead: it is the linked file's, and a
 //! saved copy in front of it would stop its component following the file through Update Links.
+//! Where a step on it fails now it is kept as saved all the same, and that is said.
 //! A design whose rebuild matches is left exactly as it opened.
 //! A body an older version kept as saved, because it could not read the feature that makes it, is
 //! there twice once that feature builds again: one of the two is left out
@@ -1082,11 +1083,9 @@ fn no_longer_builds(step: &Refused) -> String {
     format!("{} built when this design was saved and no longer builds in this version of SolidCraft: {}", step.name, step.error)
 }
 
-/// The bodies of `rebuilt` that the saved model `saved` shows the step `feature` used up: those
-/// it works on, by name or by the features that made them, that the saved model does not have,
-/// and the pieces split from them since.
-fn used_up(doc: &Document, feature: u64, saved: &ModelState, rebuilt: &ModelState) -> BTreeSet<String> {
-    let Some(f) = doc.feature(feature) else { return BTreeSet::new() };
+/// The bodies of `rebuilt` the step `feature` works on, by name or by the features that made them.
+fn worked_on(doc: &Document, feature: u64, rebuilt: &ModelState) -> Vec<String> {
+    let Some(f) = doc.feature(feature) else { return Vec::new() };
     let mut names = f.kind.input_bodies();
     if let FeatureKind::Combine { tool_features: by, .. }
     | FeatureKind::BoundaryFill { tool_features: by, .. }
@@ -1094,7 +1093,14 @@ fn used_up(doc: &Document, feature: u64, saved: &ModelState, rebuilt: &ModelStat
     {
         names.extend(by.iter().flat_map(|id| rebuilt.feature_body_names(id.0)).map(str::to_string));
     }
-    let mut used: BTreeSet<String> = names.into_iter().filter(|name| saved.body(name).is_none() && rebuilt.body(name).is_some()).collect();
+    names
+}
+
+/// The bodies of `rebuilt` that the saved model `saved` shows the step `feature` used up: those
+/// it works on that the saved model does not have, and the pieces split from them since.
+fn used_up(doc: &Document, feature: u64, saved: &ModelState, rebuilt: &ModelState) -> BTreeSet<String> {
+    let mut used: BTreeSet<String> =
+        worked_on(doc, feature, rebuilt).into_iter().filter(|name| saved.body(name).is_none() && rebuilt.body(name).is_some()).collect();
     add_split_pieces(&mut used, saved, rebuilt);
     used
 }
@@ -1384,12 +1390,23 @@ fn keep_bodies(
         )
     };
     // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
-    // front of it would hide what Update Links brings from the file, so it is shown as rebuilt.
+    // front of it would hide what Update Links brings from the file, so it is shown as rebuilt. Not
+    // where a step on it fails now: without that step the design has other material (#39700).
+    let mut kept_linked: Vec<(&str, String)> = Vec::new();
     let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
         let linked = linked_component(&before.doc, body).or_else(|| rebuilt.body(&body.name).and_then(|b| linked_component(&before.doc, b)));
-        if let Some(component) = linked {
+        let step = refused.iter().find(|step| worked_on(&before.doc, step.feature, &rebuilt).contains(&body.name));
+        if let (Some(component), Some(step)) = (&linked, step) {
+            kept_linked.push((
+                &body.name,
+                format!(
+                    "{} is kept as saved because {} no longer builds, so what Update Links brings to the linked component {component} does not show on it; Use Rebuilt Body lets it follow its file again",
+                    body.name, step.name
+                ),
+            ));
+        } else if let Some(component) = linked {
             warnings.push(format!(
                 "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt, \
                  not kept as saved, so the linked component {component} still follows its file",
@@ -1468,6 +1485,7 @@ fn keep_bodies(
             !failed.contains(&(index - 1))
         });
     };
+    warnings.extend(kept_linked.into_iter().filter(|(body, _)| kept.iter().any(|k| k.body == *body)).map(|(_, line)| line));
     // What names the kept bodies' faces (a print face, a face's appearance, a configured face, a
     // joint) moves to the base features' faces, certified on the faces as they are now.
     let now = s.model.state();
@@ -2541,6 +2559,57 @@ mod tests {
         assert!(said.contains("B is left out: Combine2 had used it up"), "{said}");
         assert!(said.contains("C is left out: Combine1 had used it up"), "{said}");
         assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), ["A"]);
+    }
+
+    /// #39700: an Intersect on an inserted STEP file's body, a 10 mm box, built when the design was
+    /// saved and is refused now. The body is kept as saved, the tool is left out, and it is said that
+    /// the link does not reach the body meanwhile. Without a refused step the body is shown as rebuilt.
+    #[test]
+    fn a_linked_body_whose_step_is_refused_is_kept_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.export_step", &json!({"path": path})).unwrap();
+        let design = |side: f64| {
+            let mut s = Session::default();
+            s.execute("file.insert_step", &json!({"path": path})).unwrap();
+            let a = s.model.state().bodies[0].name.clone();
+            s.execute("solid.box", &json!({"body_name": "B", "length": side, "width": side, "height": side, "operation": "new"})).unwrap();
+            s.execute("solid.combine", &json!({"target": a, "tools": ["B"], "operation": "intersect"})).unwrap();
+            (s, a)
+        };
+        let volumes = |s: &Session| {
+            let state = s.model.state();
+            state.bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume.round())).collect::<Vec<_>>()
+        };
+        // Saved with the 4 mm corner the two boxes share, 64 mm³.
+        let (saved, a) = design(4.0);
+        assert!(super::linked_component(&saved.doc, saved.model.state().body(&a).unwrap()).is_some());
+        let (model, state) = (saved.model.saved(&saved.doc).unwrap(), saved.model.state());
+        let built: std::collections::BTreeSet<u64> = saved.model.results.iter().map(|r| r.id).collect();
+        let keep = |s: &mut Session| {
+            let opened = s.doc.clone();
+            super::keep_bodies(s, (&model, &opened), &state, &built, None).0.join(" ")
+        };
+
+        let (mut refused, _) = design(4.0);
+        let mut doc = (*refused.doc).clone();
+        let combine = doc.features.last().unwrap().id;
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName(a.clone()));
+        }
+        refused.set_doc(doc);
+        refused.refresh();
+        assert_eq!(volumes(&refused), [(a.clone(), 1000.0), ("B".to_string(), 64.0)]);
+        let said = keep(&mut refused);
+        assert_eq!(volumes(&refused), [(a.clone(), 64.0)], "{said}");
+        assert!(said.contains("no longer builds") && said.contains("B is left out") && said.contains("what Update Links brings"), "{said}");
+
+        let (mut other, _) = design(5.0);
+        let said = keep(&mut other);
+        assert_eq!(volumes(&other), [(a, 125.0)], "{said}");
+        assert!(said.contains("it is shown as rebuilt, not kept as saved") && !said.contains("what Update Links brings"), "{said}");
     }
 
     /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
