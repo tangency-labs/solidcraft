@@ -1010,6 +1010,10 @@ fn rail_hermite(us: &[f64], ys: &[f64], i: usize, t: f64) -> Option<f64> {
         Some((w1 + w2) / (w1 / dl + w2 / dr))
     };
     let (y0, y1) = (*ys.get(i)?, *ys.get(i + 1)?);
+    if t >= 1.0 {
+        // the section's own value: a weight far below its neighbour's is lost in the difference
+        return Some(y1);
+    }
     let h = us.get(i + 1)? - us.get(i)?;
     let d = secant(i)?;
     let (m0, m1) = (slope(i)?, slope(i + 1)?);
@@ -2828,6 +2832,29 @@ mod tests {
                 .points
                 .iter()
                 .all(|p| (p[2] - 10.0).abs() < 1e-12));
+        }
+    }
+
+    /// A section and the same one with its homogeneous points scaled by 1e-20: the same curve, its
+    /// weights far below the other's. Every station between is that curve, the last one too, whose
+    /// weights rounded to zero.
+    #[test]
+    fn rail_stations_keep_a_section_of_tiny_weights() {
+        let line = |w: f64| {
+            vec![SectionCurve {
+                degree: 1,
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![[0.0, 0.0, 0.0, w], [w, 0.0, 0.0, w]],
+            }]
+        };
+        for f in [0.0, 0.5, 1.0] {
+            let station = interpolate_rail_station(&line(1.0), &line(1e-20), f).unwrap();
+            for (p, x) in station[0].points.iter().zip([0.0, 1.0]) {
+                assert!(
+                    p[3] > 0.0 && (p[0] / p[3] - x).abs() < 1e-12,
+                    "at {f}: {p:?}"
+                );
+            }
         }
     }
 
