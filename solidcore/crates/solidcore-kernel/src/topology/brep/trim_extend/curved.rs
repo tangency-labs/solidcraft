@@ -38,8 +38,9 @@
 //!   times the distance past every side: the trim is grown there first and its new curves
 //!   sampled against the box. The sides crossed are continued as far as that. A Tangent or
 //!   Curvature trim is then grown again on the surface continued as asked (and on past that as
-//!   itself, where only the geodesics that find its corners run). Every trim is refused if it
-//!   runs past the surface it is built on.
+//!   itself, where only the geodesics that find its corners run). A side the trim is then
+//!   found to pass as well is continued too: every trim is refused only if it runs past a side
+//!   already continued.
 //! - The face is built again on that surface from its loops' 3D curves (its pcurves the face
 //!   constructor's drops of them), facing the way the old face did (turned over,
 //!   [`face_p1::turn_over`], where the surface's normal turned), and the result is checked
@@ -236,14 +237,16 @@ pub fn extend_trim_on_surface(
     extended(k, b, f, e, distance, how, false)
 }
 
-/// [`extend_trim_on_surface`] only where both neighbours, carried on, meet the moved edge in the
-/// loop's order, refused otherwise: for a caller that has another extension for a face whose
-/// corners are not so (one that is its surface's whole box).
+/// [`extend_trim_on_surface`] for a caller that has another extension for a face this one does not
+/// fit (one that is its surface's whole box), whose result there stays what it was: only where
+/// both neighbours, carried on, meet the moved edge in the loop's order, and the grown trim passes
+/// no side of the surface but those the first look told. Refused otherwise.
 ///
 /// # Errors
 ///
 /// As [`extend_trim_on_surface`], and `Unsupported` for any neighbour that never meets the moved
-/// edge.
+/// edge, [`ExtendRefusal::PastContinuation`] for a side found passed only once the others are
+/// continued.
 pub fn extend_trim_carried_on_surface(
     k: &mut Kernel,
     b: &Brep,
@@ -340,27 +343,37 @@ fn extended(
         (own.clone(), trial)
     } else {
         // each side crossed continued as asked as far as the probe's
-        let on = grown(k, &own, &crossed, how, GROWTH * distance)?;
-        let trim = if how == Continuity::Natural {
+        let mut sides = crossed;
+        loop {
+            let on = grown(k, &own, &sides, how, GROWTH * distance)?;
             // continued as itself, the surface past the sides crossed is the probe's
-            trial
-        } else {
-            // the geodesics the corners are found on run on past it: there the surface
-            // continued on as itself (the face does not reach it)
-            let work = grown(
-                k,
-                &on,
-                &BoxSide::ALL,
-                Continuity::Natural,
-                GROWTH * distance,
-            )?;
-            grow(k, &work)?
-        };
-        let on_whole = on.natural_uv_domain_with_nurb(k)?;
-        if !sides_crossed(k, &on, &on_whole, trim.fresh(), tol)?.is_empty() {
-            return Err(too_long(ExtendRefusal::PastContinuation));
+            let again = if how == Continuity::Natural {
+                None
+            } else {
+                // the geodesics the corners are found on run on past it: there the surface
+                // continued on as itself (the face does not reach it)
+                let work = grown(
+                    k,
+                    &on,
+                    &BoxSide::ALL,
+                    Continuity::Natural,
+                    GROWTH * distance,
+                )?;
+                Some(grow(k, &work)?)
+            };
+            let on_whole = on.natural_uv_domain_with_nurb(k)?;
+            let fresh = again.as_ref().unwrap_or(&trial).fresh();
+            let past = sides_crossed(k, &on, &on_whole, fresh, tol)?;
+            if past.is_empty() {
+                break (on, again.unwrap_or(trial));
+            }
+            // past a side already continued: the continuation is too short. Another side is
+            // one the first look could not tell ([`sides_crossed`]), continued too
+            if carried_only || past.iter().any(|side| sides.contains(side)) {
+                return Err(too_long(ExtendRefusal::PastContinuation));
+            }
+            sides.extend(past);
         }
-        (on, trim)
     };
     let crosses = if trim.carried {
         crosses_itself(k, &trim.outer, tol)?
@@ -551,6 +564,9 @@ fn analytic_source(s: &Surface) -> bool {
 /// of the derivative across it square to the derivative along it (on a skewed parameterisation
 /// the whole derivative runs partly along the side, and would read a point out across it as
 /// nearer).
+///
+/// A point past a corner of a skewed box can have its foot on one of the two sides only, the
+/// other then not told: it shows once that side is continued.
 fn sides_crossed<'a>(
     k: &Kernel,
     s: &Surface,
