@@ -65,3 +65,33 @@ fn reopen_and_recompute_twice(certify: bool) {
         whole(&mut s, &format!("certify {certify}, {time} reopening, recomputed"));
     }
 }
+
+/// #38418: `join-to-a-box-with-its-top-above-its-edges-refused-0.70.0.sc`, saved by SolidCraft 0.70.0
+/// (`solidcraft-cli run --allow-errors --save`), imports the 20 x 20 x 10 mm box of
+/// `box_top_face_above_its_edges.step`, whose top plane stands 0.0055 mm above its edges, and
+/// combines it with a square post `Lid`, `Side` wide, from z = 5 to 25 at its middle. At 30 mm the post
+/// swallows that top and 0.70.0 joined the two. At 5 mm it refused them, and that is what it saved:
+/// the box (400 x 10.0055) and the post (500) apart. Rebuilt, they are one part of
+/// 4000 + 25 x 15 = 4375 mm^3, less than 400 x 0.0055 = 2.2 more.
+#[test]
+fn a_join_to_an_import_0_70_0_refused_for_its_loose_edges_builds_when_opened() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/join-to-a-box-with-its-top-above-its-edges-refused-0.70.0.sc");
+    solidcraft_kernel::forget_recent_step_imports();
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let holds = |s: &mut Session, bodies: usize, volume: f64, give: f64, when: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().unwrap().len(), bodies, "{when}: {m}");
+        let got = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - volume).abs() < give, "{when}: {got} against {volume}");
+    };
+    assert!(s.model.results.iter().any(|r| r.name == "Combine1" && r.error.is_some()), "0.70.0 refused the join");
+    holds(&mut s, 2, 4502.2, 1e-6, "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    holds(&mut s, 2, 4502.2, 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, 1, 4375.0, 2.3, "rebuilt");
+}
