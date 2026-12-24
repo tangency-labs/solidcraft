@@ -110,7 +110,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
         // `name = expression` is checked by its right-hand side, read as the user parameter
         // `sketch.dimension` defines will hold it (a bare number in the design's unit) (#7567).
         if on_sheet {
-            super::sketch::no_paper_definition(cmd, &e)?;
+            super::no_paper_definition(cmd, &e)?;
         }
         let rhs = match definition(&e) {
             Some((name, "")) => return Err(bad(cmd, format!("{role}: `{name} =` needs a value after the `=`"))),
