@@ -7785,6 +7785,28 @@ fn an_elliptic_ring_whose_seam_is_opposite_its_splines_start_keeps_its_volume() 
     }
 }
 
+/// Rings of an elliptic tube on one closed rational spline surface whose first and last control
+/// points come out of the writer's arithmetic a rounding apart, their faces' seam away from the
+/// spline's start (#38249). One is a ring of revolution in three faces, which came in closed with
+/// 115.9774 mm³; the other is stretched along two axes and tilted, in two faces, and came in as
+/// open surfaces. The volume is Pappus' 2π · M · π · a · b, times the stretch, with M, a, b and the
+/// stretch as the files were written from them.
+#[test]
+fn elliptic_rings_whose_splines_ends_are_a_rounding_apart_are_whole_solids() {
+    for (text, faces, want) in [
+        (include_str!("../../../../tests/step-regressions/elliptic_ring_ends_a_rounding_apart.step"), 3, 132.398945298),
+        (include_str!("../../../../tests/step-regressions/elliptic_ring_stretched_ends_a_rounding_apart.step"), 2, 44.484154720),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!(m.faces, faces);
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
+}
+
 /// A sector of a cylinder (radius 5, height 10) about z, `sweep` radians from `start` on the
 /// wall's frame: a pie slice of the cylinder, its two sides through the axis.
 fn cylinder_sector(start: f64, sweep: f64) -> String {
