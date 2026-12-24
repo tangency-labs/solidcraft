@@ -437,7 +437,7 @@ fn a_shell_of_four_turned_slots_is_still_made() {
 /// (solidcraft#38534). By hand as above: the block, less the slots' union layer by layer, is
 /// 31435.489. The hollow is the block moved in by 3 (49.232891 x 21.394986) from 3 up to the top,
 /// less the slots grown by 3, 13147.003, which leaves 18288.486. The slot through the whole block
-/// parts the hollow in two, 7769.778 and 5377.225, and both reach the open face. The larger was
+/// parts the hollow in two, 7748.890 and 5398.113, and both reach the open face. The larger was
 /// left solid without a word. A shell may be refused, but never so.
 #[test]
 fn a_shell_that_loses_one_of_the_hollows_under_its_open_face_is_refused() {

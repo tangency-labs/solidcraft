@@ -5642,8 +5642,8 @@ pub struct SimpleShell {
 /// (not upstream, solidcraft#38534) An inward shell that kept such a wall because a wall beside
 /// it goes first is held to the thin wall check and to
 /// [`crate::offset::wall_room::opening_partly_lost`]. Where it is refused or fails one, the shell
-/// is made again with that wall taken out all the same, as it was made before, and kept where it
-/// lost no hollow and keeps the wall. Where that is refused too its refusal stands.
+/// is made again with that wall taken out all the same, as it was made before, and held to the
+/// same two checks. Where that is refused too its refusal stands.
 ///
 /// # Errors
 ///
@@ -5692,7 +5692,7 @@ pub fn shell_brep_simple_reporting(
     kernel.short_walls.set_none_stay(false);
     let made = before?;
     let shell = &made.shell;
-    if !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+    if !wall_room::opening_partly_lost(kernel, original, shell, faces, wall)?
         && wall_room::wall_kept(kernel, original, shell, faces, wall)?
     {
         return Ok(made);
