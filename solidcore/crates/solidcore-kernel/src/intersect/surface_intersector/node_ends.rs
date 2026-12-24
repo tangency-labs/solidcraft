@@ -544,7 +544,7 @@ fn side_ahead(
     };
     let sine = n1.cross(n2).length() / (n1.length() * n2.length());
     // (a sine that is not a number does not say that they touch)
-    if !(sine <= TOUCHING) {
+    if sine.is_nan() || sine > TOUCHING {
         return Ok(None);
     }
     let (Some(p1), Some(p2)) = (
@@ -553,7 +553,8 @@ fn side_ahead(
     ) else {
         return Ok(None);
     };
-    if !(p1.distance(p2) <= tol_3d) {
+    let apart = p1.distance(p2);
+    if apart.is_nan() || apart > tol_3d {
         return Ok(None);
     }
     Ok(Some(Target {

@@ -8228,10 +8228,7 @@ fn two_pipes_parting_from_one_circle_far_from_the_origin_are_combined() {
             run("sketch.create", json!({"plane": "XZ", "name": "sT"}));
             run("sketch.circle.center", json!({"center": [c, 0], "radius": r}));
             run("sketch.finish", json!({}));
-            run(
-                "solid.revolve",
-                json!({"sketch": "sT", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "T"}),
-            );
+            run("solid.revolve", json!({"sketch": "sT", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "T"}));
             run(
                 "solid.cylinder",
                 json!({
