@@ -42,9 +42,9 @@ fn open_section(frame: &Frame, at: Point2) -> SolidError {
 /// `tol`) into closed loops, and a loop inside an odd number of others is a hole of the smallest
 /// loop holding it.
 ///
-/// A planar face of `b` lying in the plane (every vertex within `tol` of it) is its own section
-/// there and is taken whole: the section curves along its edges are left out (they are only some
-/// of its edges, an open run). A section curve given twice (the plane through a blend's tangent
+/// A planar face of `b` lying in the plane (parallel to it, every vertex within `tol` of it) is
+/// its own section there and is taken whole: the section curves along its edges are left out
+/// (they are only some of its edges, an open run). A section curve given twice (the plane through a blend's tangent
 /// seam gives the seam from both faces) is taken once.
 ///
 /// # Errors
@@ -93,7 +93,12 @@ pub fn plane_section_regions(
     // itself. The section gives only some of such a face's edges, an open run; the runs along
     // those faces' edges are left out and the faces taken whole.
     let in_plane = planar_face_regions(k, b, frame, tol, |face, normal| {
-        if normal.is_none() {
+        let Some(normal) = normal else {
+            return Ok(false);
+        };
+        // A face across the plane is not in it, though all its vertices may be: a cap bounded by
+        // one closed edge has one vertex, and the plane may pass through it.
+        if normal.dot(n).abs() < 1.0 - 1e-9 {
             return Ok(false);
         }
         let loops = face_get_boundary_loops(b, face)?;
