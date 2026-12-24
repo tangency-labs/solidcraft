@@ -602,6 +602,20 @@ mod tests {
         check_skin_face_unfolded(&k, &disc, face).expect("a disc does not fold");
     }
 
+    /// Two loops of a face along one edge (here the disc's one loop, listed twice) are by themselves
+    /// no proof of a fold.
+    #[test]
+    fn two_loops_along_one_edge_are_no_fold() {
+        let mut k = Kernel::default();
+        let mut disc = create_planar_circle(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0).expect("disc");
+        let face = *disc.face_list().first().expect("face");
+        let rim = *disc.face(face).expect("face").loops.first().expect("loop");
+        disc.face_mut(face).expect("face").loops.push(rim);
+        assert_eq!(disc.face(face).expect("face").loops.len(), 2);
+        assert!(!planar_face_edges_cross(&k, &disc, face).expect("edges"));
+        check_skin_face_unfolded(&k, &disc, face).expect("no fold is proved");
+    }
+
     /// A check that fails proves no fold, so the wall stays; a cancellation goes on.
     #[test]
     fn a_wall_that_cannot_be_judged_is_not_refused() {
