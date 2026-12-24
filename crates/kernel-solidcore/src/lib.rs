@@ -295,6 +295,7 @@ pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
+pub use blend::blend_edges_along;
 pub use blend::built_fit_note;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;

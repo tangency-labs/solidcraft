@@ -687,3 +687,36 @@ fn a_plane_through_a_point_keeps_its_frame() {
         Err(Error::Argument)
     );
 }
+
+/// The box edge along X at y 30, z 20 runs from x 0 to x 40. Beside (43, 30.5, 20) it runs along
+/// X, 0.5 across and 3 past its end; the farther end is the root of 43² + 0.5² away. The rim of
+/// the cylinder of radius 5 about (60, 0) runs along Y beside (66, 0, 10), 1 across, and closed.
+#[test]
+fn an_edge_runs_beside_a_point_past_its_end() {
+    let body = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let edge = box_edge_at_y30_z20(&record);
+    let b = edge_beside(&body, &order, &record, edge, [43.0, 30.5, 20.0])
+        .unwrap()
+        .unwrap();
+    assert_along(b.direction, X, 1e-12);
+    assert!((b.across - 0.5).abs() < 1e-9 && (b.past - 3.0).abs() < 1e-9);
+    assert!((b.to_end.unwrap() - 1849.25_f64.sqrt()).abs() < 1e-9);
+
+    let body = make_cylinder([60.0, 0.0, 0.0], 5.0, 10.0).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let rim = edge_where(
+        &record,
+        |c| matches!(c, Curve::Circle { frame, .. } if frame.origin[2] == 10.0),
+    );
+    let b = edge_beside(&body, &order, &record, rim, [66.0, 0.0, 10.0])
+        .unwrap()
+        .unwrap();
+    assert_along(b.direction, Y, 1e-9);
+    assert!((b.across - 1.0).abs() < 1e-9 && b.past < 1e-4);
+    assert_eq!(b.to_end, None);
+    assert_eq!(
+        edge_beside(&body, &order, &record, 99, ORIGIN),
+        Err(Error::Argument)
+    );
+}

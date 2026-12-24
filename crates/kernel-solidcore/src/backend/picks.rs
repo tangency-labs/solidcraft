@@ -3,7 +3,7 @@
 
 use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
-use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle, FacePicks, PieceSides};
+use solidcraft_kernel_api::picks::{CylinderFace, EdgeBeside, EdgeCircle, FacePicks, PieceSides};
 
 use super::Solidcore;
 use crate::Result;
@@ -56,6 +56,10 @@ impl FacePicks for Solidcore {
 
     fn edge_distance(&self, body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
         crate::curvature_comb::edge_distance(body, edge, at)
+    }
+
+    fn edge_beside(&self, body: &Body, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>> {
+        crate::curvature_comb::edge_beside(body, edge, at)
     }
 
     fn edge_middle(&self, body: &Body, edge: usize) -> Result<Option<Vec3>> {

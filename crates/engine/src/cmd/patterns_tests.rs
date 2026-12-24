@@ -3140,6 +3140,84 @@ fn a_patterned_round_of_a_hole_rim_rounds_the_other_holes_rim() {
     assert!((v - want).abs() < 1e-3, "{v} {want}");
 }
 
+/// #37045: a round patterned to a hole whose size was changed takes that hole's rim, which passes
+/// 0.1 from the copied point. The box 40 × 20 × 10 has holes of radius R = 2 and 2.1 through it,
+/// 10 apart: 8000 − (4 + 4.41) × 10π. A round of radius r = 0.5 takes 2π (r² (R + r / 2) −
+/// (π r² / 4)(R + r − 4r / 3π)) off a rim, by Pappus: 0.7118 and 0.7455 mm³. It leaves 7734.335.
+#[test]
+fn a_round_patterned_to_a_hole_of_another_size_rounds_its_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
+    for (x, diameter) in [(-10, 4.0), (0, 4.2)] {
+        run(&mut s, "solid.hole", json!({"position": [x, 0, 10], "direction": [0, 0, -1], "diameter": diameter, "depth": 10}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[-8, 0, 10]], "radius": 0.5}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fillet1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10}));
+    let round = |rim: f64| 2.0 * PI * (0.25 * (rim + 0.25) - PI / 16.0 * (rim + 0.5 - 2.0 / (3.0 * PI)));
+    let want = 8000.0 - 84.1 * PI - round(2.0) - round(2.1);
+    let v = volume(&mut s);
+    assert!((v - want).abs() < 1e-3, "{v} {want}");
+}
+
+/// #37045: a round or chamfer of 1 on an upright edge, mirrored in a plane 0.01 off the middle of
+/// the box, lands 0.02 off the edge across from it and still takes that edge. Each chamfer takes a
+/// prism of 1 × 1 / 2 × 10 off the box of 8000, each round (1 − π / 4) × 10.
+#[test]
+fn a_blend_mirrored_in_a_plane_off_the_middle_takes_the_edge_across() {
+    for (command, size, each) in [("solid.chamfer", "distance", 5.0), ("solid.fillet", "radius", 10.0 - 2.5 * PI)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
+        let mut blend = json!({"edges": [[-20, -10, 5]], "name": "Blend"});
+        blend[size] = json!(1);
+        run(&mut s, command, blend);
+        run(&mut s, "solid.mirror", json!({"features": ["Blend"], "plane": {"origin": [0.01, 0, 0], "normal": [1, 0, 0]}}));
+        let v = volume(&mut s);
+        assert!((v - (8000.0 - 2.0 * each)).abs() < 1e-3, "{command}: {v}");
+    }
+}
+
+/// #37045: a round or chamfer of 1 on an edge 10 high, mirrored to an edge 4 high: its point, 5 up,
+/// is 1 past that edge's end and as near to the two level edges that end there. It takes the
+/// upright one. The step takes 5 × 20 × 6 off the box of 8000: 7400. A chamfer takes 1 / 2 off the
+/// section of both edges and a round 1 − π / 4, along 10 + 4.
+#[test]
+fn a_blend_mirrored_to_a_shorter_edge_takes_that_edge() {
+    for (command, size, section) in [("solid.chamfer", "distance", 0.5), ("solid.fillet", "radius", 1.0 - PI / 4.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
+        run(&mut s, "solid.box", json!({"corner": [15, -11, 4], "length": 6, "width": 22, "height": 7, "operation": "cut"}));
+        let v = volume(&mut s);
+        assert!((v - 7400.0).abs() < 1e-6, "the step: {v}");
+        let mut blend = json!({"edges": [[-20, -10, 5]], "name": "Blend"});
+        blend[size] = json!(1);
+        run(&mut s, command, blend);
+        run(&mut s, "solid.mirror", json!({"features": ["Blend"], "plane": "YZ"}));
+        let v = volume(&mut s);
+        assert!((v - (7400.0 - 14.0 * section)).abs() < 1e-3, "{command}: {v}");
+    }
+}
+
+/// #37045: the next edge along the same line is not the copy's. Grooves 3 deep and 0.5 high part
+/// the upright edges at x = ±20 into one 2 high and one from 2.5 up. The lower right one is rounded
+/// already, so a mirror of the lower left one's round is refused, though the upper right edge is
+/// 1.5 from its point, on its line. Two grooves of 3 × 20 × 0.5 leave 7940, two rounds of 1 along
+/// 2 take 4 − π off that.
+#[test]
+fn a_fillet_mirrored_onto_a_rounded_corner_leaves_the_next_edge_along_its_line() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
+    for x in [17, -21] {
+        run(&mut s, "solid.box", json!({"corner": [x, -11, 2], "length": 4, "width": 22, "height": 0.5, "operation": "cut"}));
+    }
+    for x in [20, -20] {
+        run(&mut s, "solid.fillet", json!({"edges": [[x, -10, 1]], "radius": 1}));
+    }
+    let why = s.execute("solid.mirror", &json!({"features": ["Fillet2"], "plane": "YZ"})).unwrap_err().to_string();
+    assert!(why.contains("Fillet2 has no edge at (20.000, -10.000, 1.000) to round"), "{why}");
+    let v = volume(&mut s);
+    assert!((v - (7936.0 + PI)).abs() < 1e-3, "{v}");
+}
+
 /// #37045: the same mirror onto a corner still sharp rounds it.
 #[test]
 fn a_fillet_mirrored_onto_the_sharp_image_of_its_corner_rounds_it() {

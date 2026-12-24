@@ -76,6 +76,18 @@ pub enum ChamferSide {
     Angle(f64),
 }
 
+impl ChamferSide {
+    /// The least a chamfer `d` back along its first face reaches along the other, whatever angle
+    /// the faces meet at ([`cad_geom::arc_fit::chamfer_least_setback`]).
+    #[must_use]
+    pub fn least_setback(self, d: f64) -> f64 {
+        match self {
+            ChamferSide::Distance(other) => other,
+            ChamferSide::Angle(angle) => cad_geom::arc_fit::chamfer_least_setback(d, angle),
+        }
+    }
+}
+
 /// The chamfer of a thread's end, as the thread knows it: the cone through the circle
 /// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
 /// circle `depth` down the crest's wall. Millimetres.
