@@ -7751,7 +7751,7 @@
   "ui.design_properties.author": "Yazar",
   "ui.design_properties.description": "Açıklama",
   "ui.design_properties.exports": "STEP, IGES ve 3MF dışa aktarımları, biçim bunun için bir alan sunuyorsa bu bilgileri de aktarır.",
-  "ui.design_properties.finish": "Bitir",
+  "ui.design_properties.finish": "Yüzey işlemi",
   "ui.design_properties.license": "Lisans",
   "ui.design_properties.material": "Malzeme",
   "ui.design_properties.not_text": "Metin olarak kaydedilmedi; buraya yapılan bir giriş değerin yerini alır.",
