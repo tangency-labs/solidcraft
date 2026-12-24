@@ -426,6 +426,8 @@ fn drawing_bounds(_s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The most a drawing may be simplified by, in mm: `simplify` is brought inside this.
 const MAX_SIMPLIFY_MM: f64 = 100.0;
+/// The most `tolerance` joins ends across, mm.
+const MAX_JOIN_MM: f64 = 10.0;
 
 /// The join tolerance the insert commands use when the caller gives none, in mm of the drawing's
 /// place.
@@ -713,7 +715,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let r = (super::find_command("sketch.create").ok_or_else(|| bad(cmd, "sketch.create"))?.run)(s, &cp)?;
         created = r.get("sketch").and_then(Value::as_u64);
     }
-    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
+    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, MAX_JOIN_MM);
     let f = placement(pivot, Vec2::new(k, k), angle, off);
     // `simplify` is measured on the drawing as it is drawn, so it means the same at any size
     // factor: the preview, imported at scale 1, then simplifies exactly as the confirmed command
@@ -754,6 +756,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             let first = sk.points.len();
             let (cs, texts) = add_geometry(sk, geom, &f, k, tol)?;
             let added = first..sk.points.len();
+            let gap = small_gap(sk, &added, drawing_span * k);
             let ids = ids_of(sk, &cs);
             // As a group: the curves keep their shape about an origin where the placement puts the
             // file's origin (or the drawing's middle), its axis along the insert angle.
@@ -798,10 +801,10 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
                 }
             }
-            Ok(((ids, texts, to_fix.len(), made), Left::Unsolved))
+            Ok(((ids, texts, to_fix.len(), made, gap), Left::Unsolved))
         })
     };
-    let ((curves, texts, n_fixed, made), report) = match place(s, &geom) {
+    let ((curves, texts, n_fixed, made, gap), report) = match place(s, &geom) {
         // The drawing could not be added with its long splines kept whole (#10875), whatever the reason:
         // too many points or curves for the sketch, no room left for a group's axis. Nothing the drawing
         // imported before may be refused, so it is read as it was before, each SPLINE past the point cap
@@ -823,6 +826,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         }
         r => r?,
     };
+    warnings.extend(gap);
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
     }
@@ -849,6 +853,27 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// A warning for a drawing whose outline comes in open by a hair (#38823): how many ends of the
+/// curves at the points `added` touch no other curve, and how far apart the nearest two are. None
+/// where those two are no small gap in a drawing `span` mm across, or more than `tolerance` can
+/// close: a drawing may be open on purpose.
+fn small_gap(sk: &solidcraft_sketch::Sketch, added: &std::ops::Range<usize>, span: f64) -> Option<String> {
+    let open: Vec<usize> = solidcraft_sketch::loose_ends(sk).open.into_iter().filter(|p| added.contains(p)).collect();
+    let (p, _, apart) = solidcraft_sketch::nearest_two(sk, &open)?;
+    if apart > (span * 0.01).min(MAX_JOIN_MM) {
+        return None;
+    }
+    let at = sk.point(p)?;
+    let apart = format!("{apart:.6}");
+    Some(format!(
+        "{} ends of the drawing's curves touch no other curve, so an outline may be open. The nearest two are {} mm apart, at ({:.3}, {:.3}): a `tolerance` above that joins them",
+        open.len(),
+        apart.trim_end_matches('0').trim_end_matches('.'),
+        at.x,
+        at.y
+    ))
 }
 
 /// The `layers` of a DXF insert: `None` when not given.
@@ -1018,7 +1043,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => Some(v.as_str().and_then(AirfoilFormat::parse).ok_or_else(|| bad(cmd, "`format` must be \"selig\" or \"lednicer\""))?),
     };
-    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
+    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, MAX_JOIN_MM);
     let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let airfoil = solidcraft_io::read_airfoil(&text, format).map_err(|e| airfoil_error(p, e.to_string()))?;
     if airfoil.points.len() > solidcraft_sketch::MAX_SPLINE_POINTS {
@@ -1620,6 +1645,28 @@ mod tests {
     use solidcraft_io::Geom2;
 
     use crate::Session;
+
+    /// #38823: an outline open by a hair says so, with the gap a larger `tolerance` closes. A
+    /// drawing that closes, one made to be open and a short line on its own say nothing.
+    #[test]
+    fn a_small_gap_in_a_drawing_is_said() {
+        let dxf = |lines: &[[f64; 4]]| {
+            let line = |[a, b, c, d]: &[f64; 4]| format!("0\nLINE\n8\n0\n10\n{a}\n20\n{b}\n11\n{c}\n21\n{d}\n");
+            format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", lines.iter().map(line).collect::<String>())
+        };
+        let said = |p: serde_json::Value| {
+            let r = Session::default().execute("sketch.insert_dxf", &p).unwrap();
+            r.get("warnings").and_then(|w| w.as_array()).and_then(|w| w.first()).and_then(|w| w.as_str()).unwrap_or_default().to_string()
+        };
+        let plate = |gap: f64| dxf(&[[0.0, 0.0, 40.0, 0.0], [40.0, gap, 40.0, 20.0], [40.0, 20.0, 0.0, 20.0], [0.0, 20.0, 0.0, 0.0]]);
+        let w = said(json!({"text": plate(0.001)}));
+        assert!(w.starts_with("2 ends of the drawing's curves") && w.contains("0.001 mm apart, at (40.000, 0.00"), "{w}");
+        assert_eq!(said(json!({"text": plate(0.001), "tolerance": 0.01})), "");
+        assert_eq!(said(json!({"text": plate(0.0)})), "");
+        // Ends far apart, and the two ends of one short line.
+        assert_eq!(said(json!({"text": dxf(&[[0.0, 0.0, 40.0, 0.0], [40.0, 0.0, 40.0, 20.0]])})), "");
+        assert_eq!(said(json!({"text": dxf(&[[0.0, 0.0, 40.0, 0.0], [10.0, 10.0, 10.1, 10.0]])})), "");
+    }
 
     /// A `simplify` of 1e9 or more is brought inside its range, as 1000 is, not read as left out:
     /// two lines that meet end to end come in as one, and with `three_d` it is refused.

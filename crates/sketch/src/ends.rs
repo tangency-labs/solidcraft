@@ -55,6 +55,33 @@ impl EndReport {
     }
 }
 
+/// The two of `points` (point indices) that lie nearest each other, and how far apart they are:
+/// among a sketch's open ends, the gap a drawing's rounding most likely left. The two ends of one
+/// curve are no gap. None without two others.
+pub fn nearest_two(sk: &Sketch, points: &[usize]) -> Option<(usize, usize, f64)> {
+    // ponytail: looks at this many points past each along x, so thousands of ends above one
+    // another may hide the nearest pair; a grid would find it.
+    const AHEAD: usize = 2_000;
+    let own: std::collections::HashSet<(usize, usize)> = sk.curves.iter().filter_map(|c| c.kind.ends()).flat_map(|(a, b)| [(a, b), (b, a)]).collect();
+    let mut by_x: Vec<(usize, Vec2)> =
+        points.iter().filter_map(|&p| Some((p, sk.point(p)?))).filter(|(_, v)| v.x.is_finite() && v.y.is_finite()).collect();
+    by_x.sort_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)));
+    let mut best: Option<(usize, usize, f64)> = None;
+    for (i, &(p, a)) in by_x.iter().enumerate() {
+        for &(q, b) in by_x.iter().skip(i + 1).take(AHEAD) {
+            let least = best.map_or(f64::INFINITY, |(_, _, d)| d);
+            if a.dist(Vec2::new(b.x, a.y)) >= least {
+                break;
+            }
+            let apart = a.dist(b);
+            if apart < least && !own.contains(&(p, q)) {
+                best = Some((p, q, apart));
+            }
+        }
+    }
+    best
+}
+
 /// Curves profiles are made of (the ones `find_profiles` reads).
 fn profile_curve(sk: &Sketch, ci: usize) -> bool {
     sk.curves.get(ci).is_some_and(|c| !(c.construction || c.centerline || c.infinite))
