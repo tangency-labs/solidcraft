@@ -402,6 +402,49 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
     }
 }
 
+/// A closed 30 x 20 x 10 mm box whose edge `y = 0, z = 10` the top splits at x = 6 and 12 and the
+/// front at x = 18 and 24, the sides joined by four zero-area facets. It converts to the box, 6000
+/// mm3 and six planes, with Repair mesh first and without (#38555).
+#[test]
+fn a_box_with_a_strip_of_zero_area_facets_converts_with_and_without_repair() {
+    for repair in [false, true] {
+        let mut doc = Document::default();
+        // The eight corners, then x = 6, 12, 18 and 24 along the split edge.
+        let positions = vec![
+            0., 0., 0., 30., 0., 0., 30., 20., 0., 0., 20., 0., 0., 0., 10., 30., 0., 10., 30., 20., 10., 0., 20., 10., 6., 0., 10., 12., 0., 10.,
+            18., 0., 10., 24., 0., 10.,
+        ];
+        let triangles = vec![
+            0, 3, 2, 0, 2, 1, 4, 6, 7, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7, 0, 1, 5, 0, 5, 11, 0, 11, 10, 0, 10, 4, 6, 4, 8, 6, 8,
+            9, 6, 9, 5, 4, 10, 8, 8, 10, 11, 8, 11, 9, 9, 11, 5,
+        ];
+        doc.add_feature(
+            FeatureKind::MeshImport {
+                file: "strip-box.stl".into(),
+                meshes: vec![MeshData {
+                    name: "Mesh".into(),
+                    positions: positions.into(),
+                    triangles: triangles.into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh(), "repair {repair}");
+        assert!(solid.validity().is_empty(), "repair {repair}");
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        assert_eq!(measurement.merged.face_types.get("plane"), Some(&6), "repair {repair}");
+        assert!((measurement.volume - 6000.).abs() < 1e-6, "repair {repair}: {}", measurement.volume);
+    }
+}
+
 /// A 10 x 20 x 30 mm box mesh with its top missing, one side facet given twice and a stray
 /// facet beside it: what downloaded STL files often look like (#22922).
 fn damaged_box() -> Session {

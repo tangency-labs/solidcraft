@@ -856,6 +856,133 @@ fn chained_collinear_slivers_are_resolved_in_either_order() {
     }
 }
 
+/// A 30 x 20 x 10 mm box whose edge `y = 0, z = 10` is split at `top` by the top face and at
+/// `front` by the front face, the two joined by the zero-area triangles of `strip`, each given by
+/// the `x` of its corners along that edge.
+fn box_with_split_edge(
+    top: &[f64],
+    front: &[f64],
+    strip: &[[f64; 3]],
+) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let mut positions = Vec::new();
+    for z in [0., 10.] {
+        for (x, y) in [(0., 0.), (30., 0.), (30., 20.), (0., 20.)] {
+            positions.push(Vec3::new(x, y, z));
+        }
+    }
+    let mut at = |x: f64| -> u32 {
+        let p = Vec3::new(x, 0., 10.);
+        let i = positions.iter().position(|q| *q == p).unwrap_or_else(|| {
+            positions.push(p);
+            positions.len() - 1
+        });
+        u32::try_from(i).unwrap()
+    };
+    let mut triangles = vec![
+        [0, 3, 2],
+        [0, 2, 1],
+        [4, 6, 7],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+        [0, 1, 5],
+    ];
+    // `4, 6, 7` is the top's other half; the rest of the top fans from corner 6.
+    let top: Vec<u32> = [0.]
+        .iter()
+        .chain(top)
+        .chain(&[30.])
+        .map(|&x| at(x))
+        .collect();
+    triangles.extend(top.windows(2).map(|w| [6, w[0], w[1]]));
+    let front: Vec<u32> = [0.]
+        .iter()
+        .chain(front)
+        .chain(&[30.])
+        .map(|&x| at(x))
+        .collect();
+    triangles.extend(front.windows(2).map(|w| [0, w[1], w[0]]));
+    triangles.extend(strip.iter().map(|t| t.map(&mut at)));
+    (positions, triangles)
+}
+
+/// The box's volume is 30 x 20 x 10 = 6000 mm3 and it has six faces however its edge is split.
+/// In the first case the two middle slivers share the long side `6`-`24`, which no other
+/// triangle runs (#38555).
+#[test]
+fn a_strip_split_at_different_points_on_each_side_closes() {
+    type Case = (&'static [f64], &'static [f64], &'static [[f64; 3]]);
+    let cases: [Case; 5] = [
+        (
+            &[6., 12.],
+            &[18., 24.],
+            &[
+                [0., 18., 6.],
+                [6., 18., 24.],
+                [6., 24., 12.],
+                [12., 24., 30.],
+            ],
+        ),
+        (&[10.], &[20.], &[[0., 20., 10.], [10., 20., 30.]]),
+        (
+            &[8., 24.],
+            &[16., 20.],
+            &[
+                [0., 16., 8.],
+                [8., 16., 20.],
+                [8., 20., 24.],
+                [24., 20., 30.],
+            ],
+        ),
+        (&[6.], &[], &[[0., 30., 6.]]),
+        (
+            &[5., 10., 15., 20.],
+            &[],
+            &[
+                [0., 30., 5.],
+                [5., 30., 10.],
+                [10., 30., 15.],
+                [15., 30., 20.],
+            ],
+        ),
+    ];
+    for (top, front, strip) in cases {
+        let (positions, triangles) = box_with_split_edge(top, front, strip);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
+        assert_eq!(result.body.face_list().len(), 6, "{top:?} {front:?}");
+        assert_volume(&mut k, &mut { result.body }, 6000., 1e-6);
+    }
+}
+
+/// The same box with its corner at `x = 12` raised 1 mm: the triangles there have area, so they
+/// are faces, not a strip. Moving a corner up 1 mm adds a third of the area, seen from above, of
+/// the loop of its neighbours `(30, 20)`, `(6, 0)`, `(24, 0)`, `(30, 0)`, which is 240 mm2:
+/// 80 mm3 more than the box.
+#[test]
+fn a_bent_edge_keeps_its_triangles() {
+    let (mut positions, triangles) = box_with_split_edge(
+        &[6., 12.],
+        &[18., 24.],
+        &[
+            [0., 18., 6.],
+            [6., 18., 24.],
+            [6., 24., 12.],
+            [12., 24., 30.],
+        ],
+    );
+    let raised = Vec3::new(12., 0., 10.);
+    for p in positions.iter_mut().filter(|p| **p == raised) {
+        p.z = 11.;
+    }
+    let mut k = Kernel::default();
+    let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
+    assert_volume(&mut k, &mut { result.body }, 6080., 1e-6);
+}
+
 /// A closed tetrahedron with a fin on one edge: two triangles on the same three corners, running
 /// opposite ways. The fin adds no surface and no volume, so it is removed and the tetrahedron
 /// converts. The same triangle given twice the same way is not a fin, and stays refused.
