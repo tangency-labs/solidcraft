@@ -36204,10 +36204,28 @@ fn eval_feature(
     let kept =
         forced || matches!(f.kind, FeatureKind::Chamfer { .. }) || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
-    if let (Err(_), Some((st0, warning0)), true) = (&result, before_keeping, kept) {
-        let _rolling = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast);
-        let (mut rolled_st, mut rolled_warning) = (st0, warning0);
-        JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+    if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
+        let mut again = |f: &Feature, overflow: kernel::FilletOverflow| {
+            let _scope = kernel::fillet_overflow_scope(overflow);
+            let (mut again_st, mut again_warning) = (st0.clone(), warning0.clone());
+            JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+            let made = eval_feature_kind(
+                doc,
+                vals,
+                f,
+                &mut again_st,
+                &mut again_warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+            );
+            made.ok().map(|()| (again_st, again_warning))
+        };
         // A Chamfer's own choice is held again around each of its blends ([`blend_raw`]), so the
         // retry is of the chamfer that cuts past.
         let mut past = f.clone();
@@ -36218,26 +36236,20 @@ fn eval_feature(
             }
             _ => KEEP_EDGES_ROLLED_PAST,
         };
-        let rolled = eval_feature_kind(
-            doc,
-            vals,
-            &past,
-            &mut rolled_st,
-            &mut rolled_warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-        );
-        if rolled.is_ok() {
+        if let Some((rolled_st, rolled_warning)) = kept.then(|| again(&past, kernel::FilletOverflow::RollPast)).flatten() {
             *st = rolled_st;
             *warning = rolled_warning;
             append_warning(warning, note.to_string());
-            result = rolled;
+            result = Ok(());
+        } else if overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::left_a_ride) {
+            // Refused both ways, and a round's contact line left its face partway across a sharp
+            // edge: it rolls on that edge there (#16948). Asked last, so a fillet that builds
+            // without keeps its result; one that fails here too keeps its refusal.
+            if let Some((ridden_st, ridden_warning)) = again(f, kernel::FilletOverflow::RideEdges) {
+                *st = ridden_st;
+                *warning = ridden_warning;
+                result = Ok(());
+            }
         }
     }
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
