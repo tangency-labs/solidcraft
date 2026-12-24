@@ -1725,8 +1725,8 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Warning added to a `file.insert_step` reply when the caller's stop interrupted waiting for
-/// SMLib's check of the imported parts while the check itself keeps running.
+/// Warning added to a `file.insert_step` or `doc.open` reply when the caller's stop interrupted
+/// waiting for SMLib's check of the imported parts while the check itself keeps running.
 const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of the imported parts; the check is still running";
 
 /// Wait for SMLib's check of the parts the import that answered `out` read, which runs on after
@@ -2600,7 +2600,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A new, unsaved design holding the file's bodies.
         let stem = import::file_stem_name(std::path::Path::new(path)).unwrap_or_else(|| "Untitled".into());
-        let (mut fresh, r) = if solidcraft_io::is_kicad_path(path) {
+        let (mut fresh, mut r) = if solidcraft_io::is_kicad_path(path) {
             // KiCad is read into a fresh design here, as a mesh file is.
             let mut fresh = Session::new(Document::new(&stem));
             fresh.set_validation(s.validation());
@@ -2631,7 +2631,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
         fresh.undo.clear();
         fresh.opened_from_import();
+        // Asked of the session that opens, before the new design's takes its place: a window's
+        // file loader answers at the speed of the read.
+        let answers_checks = s.answers_import_checks();
         s.replace_design(fresh);
+        if answers_checks && solidcraft_io::is_step_path(path) {
+            add_import_check_warnings(s, &mut r);
+        }
         let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
         let r: ImportedFile = reply_from(r, "the import")?;
         return reply(OpenResult::File(OpenedFile {

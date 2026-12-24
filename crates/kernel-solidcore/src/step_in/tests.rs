@@ -2957,8 +2957,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
 }
 
 /// What the import's warning ends with for a part refused for its edges' tolerances.
-const REBUILD_FACES: &str =
-    "; its edges lie too far off their faces: in the program that made the file, rebuild the faces there so that they meet, then export it again";
+const REBUILD_FACES: &str = "; its edges lie too far off their faces: in the program that made the file, rebuild the faces at those edges so that they meet, then export it again";
 
 /// [`bezier_block`] (split at 1 µm) with the top's edge from (0, 0, 10) to (20, 0, 10) bowed `bow`
 /// mm above the flat top at its middle, its ends on it: a cubic with control heights (0, h, h, 0)
@@ -3004,7 +3003,7 @@ fn cylinder_off_its_rims(wall: f64, top: f64) -> String {
 /// an edge has for its gap depends on the edge and its face:
 /// - a straight edge or a circle off a plane four times, once it is trimmed: 1000 / 4, 2.5e-4 mm;
 /// - a circle off a cylinder's wall three times: 1000 / 3, 3.33e-4 mm;
-/// - a spline bowed off a plane twice: 1000 / 2, 5e-4 mm (a later operation trims this edge and is
+/// - a spline bowed off a plane twice: 1000 / 2, 5e-4 mm (a fillet or shell trims this edge and is
 ///   refused from 2.5e-4 mm, which the import's check doesn't see).
 ///
 /// The gap in the reader's note is no measure of it: it is an upper bound on a circle (up to 1.5 times

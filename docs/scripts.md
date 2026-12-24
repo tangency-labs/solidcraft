@@ -74,7 +74,8 @@ With this option, `run`, `eval` and its alias `inspect` exit with status 1 if
 the STEP, mesh or point cloud reader reports any warning, even a minor repair.
 A STEP part that the check of the imported parts repaired, or finds needs repair,
 is a warning too. That check ends after the read, and the command waits for it
-with or without this option.
+with or without this option. Without it, a part that needs repair is still
+named on stderr.
 The warning still appears on stderr. The command stops before it runs a script
 or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
 This applies to a positional input file or `--in`. Imports inside scripts keep
