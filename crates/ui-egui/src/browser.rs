@@ -490,7 +490,7 @@ pub struct TreeState {
     pub timeline_reveal: Option<u64>,
     /// The feature last open for editing (or its sketch), kept after its window closes so the
     /// History still shows where it was.
-    pub last_edited: Option<u64>,
+    pub last_edited: Option<(u64, u64)>,
     /// Show components marked out of the History bar anyway (#10393). Held by the session; the
     /// History controls' menu carries the switch.
     pub history_show_hidden: bool,

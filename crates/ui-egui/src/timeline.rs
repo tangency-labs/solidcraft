@@ -1238,13 +1238,13 @@ pub(crate) fn editing_feature(app: &SolveApp) -> Option<u64> {
 /// Keeps the feature last open for editing, so the History marks it after its window closes.
 pub(crate) fn tick_last_edited(app: &mut SolveApp) {
     if let Some(id) = editing_feature(app) {
-        app.tree.last_edited = Some(id);
+        app.tree.last_edited = Some((app.session.uid, id));
     }
 }
 
 /// Whether `id` was the last feature open for editing and nothing is open now.
 pub(crate) fn last_edited(app: &SolveApp, id: u64) -> bool {
-    app.tree.last_edited == Some(id) && editing_feature(app).is_none()
+    app.tree.last_edited == Some((app.session.uid, id)) && editing_feature(app).is_none()
 }
 
 /// A design that opened as another build's saved model is the user's at once, while this build
@@ -4937,6 +4937,25 @@ mod tests {
         h.settle();
         assert!(super::editing_feature(&h.app).is_none(), "closed");
         assert!(super::last_edited(&h.app, first.id) && !super::last_edited(&h.app, second), "the first stays marked");
+    }
+
+    /// Feature numbers start again in every design, so another design's feature with the same
+    /// number carries no mark.
+    #[test]
+    fn the_last_edited_mark_stays_in_its_own_design() {
+        let mut h = two_boxes(false);
+        let first = h.app.session.doc.features[0].clone();
+        h.call("ui.editFeature", json!({"feature": first.name}));
+        h.settle();
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(super::last_edited(&h.app, first.id));
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        let other = h.app.session.doc.features[0].id;
+        assert_eq!(other, first.id, "the same number in the second design");
+        assert!(!super::last_edited(&h.app, other), "nobody edited this one");
     }
 
     /// Boxes named `names`, in that order, nothing selected.
