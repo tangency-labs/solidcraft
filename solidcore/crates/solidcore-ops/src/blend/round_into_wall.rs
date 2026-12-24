@@ -57,10 +57,15 @@ pub(super) enum Pieces<'a> {
     Either,
 }
 
+/// The picked edges found again on the part without the walls: those through their middles, all
+/// the pieces, and points along what was asked for outside the walls given back, none of which may
+/// lie on an edge of the blended body.
+type Found = (Option<Vec<usize>>, Option<Vec<usize>>, Vec<Vec3>);
+
 /// What [`blend_and_give_back`] built.
 enum GivenBack {
     /// The body, and the faces the blend made by index in its face list.
-    Built(Body, Vec<usize>),
+    Built(Box<Body>, Vec<usize>),
     /// Nothing: the blend left part of the edges asked for sharp.
     Sharp,
     /// Nothing: the blend or a boolean was refused.
@@ -608,9 +613,6 @@ fn build(
         .map(|c| c.tolerance)
         .chain(spheres.iter().map(|w| w.tolerance))
         .fold(0.0_f64, f64::max);
-    // the edges through the middles, all the pieces, and points along what was asked for outside
-    // the walls given back: none may lie on an edge of the blended body
-    type Found = (Option<Vec<usize>>, Option<Vec<usize>>, Vec<Vec3>);
     let picked_again = |without: &Body| -> Result<Found> {
         let samples = with_body("blend_into_walls", without, |k, b| {
             Ok(Ok::<_, Error>(edge_samples(k, b)?))
@@ -695,7 +697,7 @@ fn build(
             split,
         );
         match (first, pieces) {
-            (Ok(GivenBack::Built(out, made)), _) => return Ok(Some((out, made))),
+            (Ok(GivenBack::Built(out, made)), _) => return Ok(Some((*out, made))),
             (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })), _) => return Err(e),
             (Ok(GivenBack::Refused) | Err(_), Pieces::WhereSharp(missed)) => {
                 if every.as_ref().is_some_and(|every| every != at) {
@@ -736,7 +738,7 @@ fn build(
         without, &at, kept, &asked, tolerance, expect, kind, size, options, split,
     )?;
     Ok(match last {
-        GivenBack::Built(out, made) => Some((out, made)),
+        GivenBack::Built(out, made) => Some((*out, made)),
         GivenBack::Sharp | GivenBack::Refused => None,
     })
 }
@@ -831,7 +833,7 @@ fn blend_and_give_back(
         Ok(Ok(Some(made)))
     })??;
     Ok(match made {
-        Some(made) => GivenBack::Built(out, made),
+        Some(made) => GivenBack::Built(Box::new(out), made),
         None => GivenBack::Refused,
     })
 }
