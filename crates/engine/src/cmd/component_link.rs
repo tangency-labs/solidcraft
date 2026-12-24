@@ -3329,6 +3329,7 @@ fn evaluate_parsed_design(
         }
     }
     record_failing_feature_warnings(&part, &shown, &mut load_warnings);
+    record_left_out_welds(&part, &shown, &mut load_warnings);
     // A failing feature of its own, or of a design it links and reads as it opens (saved without
     // that design's bodies): the notes of those reads come up with the design's own. Without
     // `allow_failing_features` a design with either is refused, so a default read skips the notes.
@@ -3375,6 +3376,19 @@ fn record_failing_feature_warnings(part: &Session, shown: &str, warnings: &mut V
         if let Some(err) = r.error.as_deref() {
             warnings.push(format!("{shown}: {FAILING_FEATURE_NOTE} `{}` ({err})", r.name));
         }
+    }
+}
+
+/// A link does not bring the design's welds yet (#36843): say so, or their beads are missing
+/// without a word. A weld converted to a body comes in as that body.
+fn record_left_out_welds(part: &Session, shown: &str, warnings: &mut Vec<String>) {
+    let converted = part.converted_welds();
+    let left_out: Vec<String> = part.doc.welds.iter().filter(|w| !w.suppressed && !converted.contains(&w.id)).map(|w| w.name()).collect();
+    if !left_out.is_empty() {
+        warnings.push(format!(
+            "{shown}: a linked design doesn't bring its welds yet: {} left out (weld.to_bodies in that design makes their beads bodies, which do come in)",
+            left_out.join(", ")
+        ));
     }
 }
 
