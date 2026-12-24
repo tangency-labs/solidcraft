@@ -12814,8 +12814,8 @@ fn a_longer_text_names_the_letters_its_combine_leaves_loose() {
 
     retext(&mut s, &link, "KLMNO");
     let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-    assert_eq!(bodies, ["Plate", "Body4", "Body5"], "the warning changes no body");
-    let said = "letters left as separate bodies: `Body4`, `Body5` of the text \"KLMNO\" \
+    assert_eq!(bodies, ["Plate", "Body1 (4)", "Body1 (5)"], "the warning changes no body");
+    let said = "letters left as separate bodies: `Body1 (4)`, `Body1 (5)` of the text \"KLMNO\" \
                 (extrude the text with the operation Join, and new letters join too)";
     let warning = feature_warning(&s, "Word");
     assert_eq!(warning.matches(said).count(), 1, "{warning}");
@@ -12837,8 +12837,8 @@ fn letters_another_feature_uses_are_not_called_loose() {
     run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Body1", "Body2", "Body3"], "operation": "join", "name": "Raised"}));
     retext(&mut s, &link, "KLMN");
     let quiet = "letters left as separate bodies";
-    assert!(feature_warning(&s, "Raised").contains("separate bodies: `Body4` of the text \"KLMN\""), "{}", feature_warning(&s, "Raised"));
-    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Body4"], "operation": "join", "name": "Last"}));
+    assert!(feature_warning(&s, "Raised").contains("separate bodies: `Body1 (4)` of the text \"KLMN\""), "{}", feature_warning(&s, "Raised"));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Body1 (4)"], "operation": "join", "name": "Last"}));
     s.refresh();
     assert!(!feature_warning(&s, "Raised").contains(quiet) && !feature_warning(&s, "Last").contains(quiet));
     run(&mut s, "timeline.delete", json!({"feature": "Last"}));
@@ -12868,11 +12868,11 @@ fn letters_a_join_of_all_bodies_takes_in_are_not_called_loose() {
     target_features.clear();
     let mut s = Session::new(doc);
     let state = s.model.state();
-    assert!(state.body("Body4").is_none() && state.body("Body5").is_none(), "the slab joined them");
+    assert!(state.body("Body1 (4)").is_none() && state.body("Body1 (5)").is_none(), "the slab joined them");
     assert!(!feature_warning(&s, "Word").contains(quiet), "{}", feature_warning(&s, "Word"));
     run(&mut s, "timeline.suppress", json!({"feature": "Cover", "suppressed": true}));
     s.refresh();
-    assert!(feature_warning(&s, "Word").contains("`Body4`, `Body5`"), "{}", feature_warning(&s, "Word"));
+    assert!(feature_warning(&s, "Word").contains("`Body1 (4)`, `Body1 (5)`"), "{}", feature_warning(&s, "Word"));
 }
 
 /// Letters left apart on purpose and bodies that are no letters are not named, and neither is
