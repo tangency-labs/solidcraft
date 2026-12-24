@@ -12839,9 +12839,11 @@ fn a_longer_text_names_the_letters_its_combine_leaves_loose() {
     let adopted = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
     assert_eq!(adopted.last_recomputed, 0);
     assert_eq!(warned(&adopted).matches(said).count(), 1, "{}", warned(&adopted));
-    // A file that kept only the last state, without the bodies each feature made.
-    let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
-    let (mut thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).unwrap();
+    // A file with no room for the sketch's state, from before the bodies each feature made were
+    // kept: the sketch is evaluated again, and only then is it known which bodies the text made.
+    let mut thinned = saved;
+    assert_eq!(s.doc.features[1].name, "Words");
+    thinned.records["features"][1].as_object_mut().unwrap().remove("state").unwrap();
     for state in thinned.records["states"].as_array_mut().unwrap() {
         state.as_object_mut().unwrap().remove("feature_bodies");
     }

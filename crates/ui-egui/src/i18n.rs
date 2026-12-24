@@ -1019,7 +1019,7 @@ mod tests {
                 "letters left as separate bodies: {bodies} of the text {text} (extrude the text with the operation Join, and new letters join too)"
             );
             assert_eq!(Locale::for_language("en").diagnostic(&english), english);
-            for language in ["de", "es", "fr"] {
+            for language in ["ar", "de", "es", "fr", "he", "ja", "vi", "zh"] {
                 let said = Locale::for_language(language).diagnostic(&format!("{before}{english}"));
                 assert!(said.starts_with(before) && !said.contains("letters left"), "{language}: {said}");
                 assert!(said.contains(bodies) && said.contains(text), "{language}: {said}");
