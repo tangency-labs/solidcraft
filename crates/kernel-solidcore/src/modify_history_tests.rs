@@ -499,6 +499,23 @@ fn transform_face_tracks_the_retrimmed_cap_and_the_stationary_floor() {
     }
 }
 
+/// DM-1.1 (tangency-labs/solidcraft#16449): the top of the 40 x 30 x 20 block moved down 25 is
+/// refused, and the words say where: the 20 long side edges close at 20 / 25 = 80 % of the
+/// move, 20 mm of the 25 mm, at a corner of the block halfway up (z = 10).
+#[test]
+fn transform_face_refusal_names_the_edge_that_closes_and_how_far_the_move_gets() {
+    let b = cube();
+    let top = Vec3::new(20.0, 15.0, 20.0);
+    let e = crate::transform_face(&b, top, Vec3::Z * -25.0, top, Vec3::Z, 0.0).unwrap_err().to_string();
+    // the enclosure's low end is within 25 * 1e-9 below 20, so the bound reads 19.999999 or 20
+    assert!(
+        e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 19.999999 mm keeps it)")
+            || e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 20 mm keeps it)"),
+        "{e}"
+    );
+    assert!(e.contains(", 10), between faces "), "{e}");
+}
+
 #[test]
 fn transform_face_noop_records_identity_over_the_rounded_input() {
     let b = cube();
@@ -1398,8 +1415,11 @@ mod smlib {
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
             (typed(Why::NotCertified { distance: -0.5 }), "the kernel could not tell whether a face moved in that far would fold over itself"),
-            (typed(Why::EdgeVanishes), "an edge of the wall closes to nothing"),
-            (SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes }), "an edge of the wall closes to nothing"),
+            (typed(Why::EdgeVanishes { closes: None }), "an edge of the wall closes to nothing"),
+            (
+                SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes { closes: None } }),
+                "an edge of the wall closes to nothing",
+            ),
             (typed(Why::Unsound { what: Unsoundness::NotManifoldSolid }), "the walls offset from this body do not close into a solid"),
             (
                 typed(Why::LoopGapUncertified),
@@ -1433,6 +1453,74 @@ mod smlib {
             }
             assert_eq!(thinner_shell_hint(2.4, &failure, first.clone(), |_| false), first, "{failure:?}");
         }
+    }
+
+    /// #37063: a wall that parts two faces at their corner is refused with both faces and what
+    /// helps, as invalid input, which no certified run repeats. A half and a quarter of the wall
+    /// are tried however wide the gap is, and the first that builds is named.
+    #[test]
+    fn a_shell_that_parts_two_faces_names_both_and_a_thinner_wall_that_builds() {
+        use crate::offset_backend::gap_refusal;
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as SmError;
+        let said = |off: f64, thickest: f64| {
+            let why = Why::LoopGapOpen { beside: Some(7), off, tolerance: 3e-4 };
+            let failure = SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: Some(18), why }, diagnostic: "offset::…".into() };
+            let tried = std::sync::Mutex::new(Vec::new());
+            let first = crate::KernelError::Failed("first".into());
+            let e = gap_refusal(0.4, &failure, first, |w| {
+                tried.lock().unwrap().push(w);
+                w <= thickest
+            });
+            assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 7 no longer meet at their corner")), "{e}");
+            assert!(e.to_string().contains("round or shape that corner after the Shell"), "{e}");
+            let mut tried = tried.into_inner().unwrap();
+            tried.sort_by(f64::total_cmp);
+            (tried, e.to_string())
+        };
+        // a gap just past the tolerance, and one a hundred times it
+        for off in [5e-4, 3e-2] {
+            let (_, e) = said(off, 0.2);
+            assert!(e.contains("; a wall of 0.2 mm builds;"), "{e}");
+            let (tried, e) = said(off, 0.1);
+            assert!(tried == [0.1, 0.2] && e.contains("; a wall of 0.1 mm builds;"), "{tried:?} {e}");
+            let (tried, e) = said(off, 0.0);
+            assert!(tried == [0.1, 0.2] && !e.contains("builds"), "{tried:?} {e}");
+        }
+    }
+
+    /// #38609 review: a block of 23 x 35 x 32 mm with a ball of radius 6.612 mm on its corner. A
+    /// closed shell of 2.735 mm parts two faces at a corner by far more than the kernel joins, and
+    /// half that wall builds all the same: the refusal names it.
+    #[test]
+    fn a_ball_on_a_corner_is_refused_with_the_thinner_wall_that_builds() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(23.0, 35.0, 32.0)).unwrap();
+        let ball = crate::sphere(Vec3::new(23.425, 34.634, 30.327), 6.612).unwrap();
+        let part = crate::boolean(&block, &ball, crate::BoolOp::Union).unwrap().unwrap();
+        let e = offset_backend::shell(&part, &[], 2.735).unwrap_err();
+        assert!(e.to_string().contains("no longer meet at their corner") && e.to_string().contains("; a wall of 1.3675 mm builds;"), "{e}");
+        let made = offset_backend::shell(&part, &[], 1.3675).unwrap();
+        assert!(made.validity().is_empty(), "{:?}", made.validity());
+        assert_eq!(made.shell_count(), 2, "an outside and a cavity");
+    }
+
+    /// #37063: a cube rounded on every edge, whose corner patches run to a point where they meet
+    /// the rounds unevenly. Moved in by 0.4 mm, patch 18 and the round beside it part by 3.2e-3 mm,
+    /// ten times what the kernel joins there. The fast run says so at once, naming both, and leaves
+    /// nothing for a certified run: main refused it after both and two thinner walls each.
+    #[test]
+    fn a_cube_whose_corner_patch_parts_from_its_round_is_refused_naming_both() {
+        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
+        let text = include_str!("../../../solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step");
+        let cube = crate::step_import(text).unwrap().bodies.remove(0).body;
+        let retry = CertifiedRetry::follows(true);
+        let e = with_rigor(Rigor::Fast, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
+        assert!(!retry.worded_by_rigor(), "{e}");
+        drop(retry);
+        assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 6 no longer meet at their corner")), "{e}");
+        assert!(!e.to_string().contains("builds"), "{e}");
+        let shared = cube.edge_faces_and_points().into_iter().any(|(faces, _)| faces.contains(&18) && faces.contains(&6));
+        assert!(shared, "the two faces share an edge");
     }
 
     /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
@@ -1532,8 +1620,9 @@ mod smlib {
         };
         let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
         let refusal = closed_shell_refusal(&b, 3.0);
-        let vanishes =
-            |r: &solidcore_ops::Error| matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes, .. });
+        let vanishes = |r: &solidcore_ops::Error| {
+            matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes { .. }, .. })
+        };
         assert!(
             matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if vanishes(refusal)),
             "{refusal:?}"

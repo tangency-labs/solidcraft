@@ -5202,7 +5202,7 @@ fn a_boolean_looks_for_crease_turns_only_where_its_faces_can_touch() {
 
 /// Two tubes of radius 40 mitred on x + z = 80: the upright one, and the level one along x,
 /// each as `upright` and `level` give them, joined.
-fn mitred_elbow(upright: &Body, level: &Body) -> Body {
+pub(crate) fn mitred_elbow(upright: &Body, level: &Body) -> Body {
     let outline = Loop2 {
         segs: vec![
             Seg2::Line { a: Vec2::new(-50.0, 130.0), b: Vec2::new(90.0, -10.0) },
@@ -5927,7 +5927,7 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
         (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
         (OffsetRefusal::FacesApart, "a smaller distance may work"),
-        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes { closes: None }, "a smaller distance may work"),
     ];
     for (why, expected) in cases {
         let error = crate::offset_backend::refused("offset faces", None, refusal(why));
@@ -5939,7 +5939,7 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
         (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
         (OffsetRefusal::FacesApart, "a smaller distance may work"),
-        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes { closes: None }, "a smaller distance may work"),
     ] {
         let error = crate::offset_backend::refused("offset faces", None, diagnostic(why.clone()));
         assert!(error.to_string().contains(expected), "{error}");
@@ -6310,6 +6310,41 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }
 
+/// #28764: a half turn of a Bézier from a blunt nose on the axis (leaving it square) to a sharp tip on
+/// it, stitched to its mirror image in the plane of the profile, closes into the whole body of
+/// revolution, as it does with its copy turned half round the axis and with the profile run the
+/// other way. The stitch measured the gap between the two halves' edges on the far side by
+/// dropping points of one onto the other face, each drop starting where the last landed: the
+/// first landed on the nose's pole, where the face's angle parameter can be anything, came
+/// back at the angle of the near edge, and the drops along the far edge stayed at the pole,
+/// a local minimum on a blunt nose, so a gap of 3.9 mm was measured between coincident edges
+/// and they were left open. The volume is pi times the integral of r^2 dx along the Bézier:
+/// 997.33100113962.
+#[test]
+fn stitch_a_half_turned_blunt_nose_to_its_mirror_image() {
+    for pts in [
+        [(-10.0, 0.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (6.0, 4.0), (10.0, 0.0)],
+        [(10.0, 0.0), (6.0, 4.0), (5.0, 6.0), (-5.0, 6.0), (-10.0, 4.0), (-10.0, 0.0)],
+    ] {
+        let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        for (i, (x, y)) in pts.iter().enumerate() {
+            p[i] = Vec2::new(*x, *y);
+        }
+        let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
+        let half = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, PI).unwrap();
+        let mirror = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let image = transform_matrix(&half, mirror).unwrap();
+        let turned = transform(&half, Vec3::ZERO, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), PI).unwrap();
+        for (what, other) in [("mirror image", &image), ("turned copy", &turned)] {
+            let s = stitch(&[&half, other], 0.0).unwrap();
+            let m = measure(&s).unwrap();
+            assert!(!s.is_surface(), "{pts:?} with its {what}: left open");
+            assert_eq!((m.faces, m.edges, m.shells), (2, 2, 1), "{pts:?} with its {what}");
+            assert!((m.volume - 997.33100113962).abs() < 1e-6, "{pts:?} with its {what}: volume {}", m.volume);
+        }
+    }
+}
+
 /// #28775: a Bézier turned past a quarter turn about an axis it does not reach, offset by Offset
 /// Surface. The offset of the B-spline was fitted across the circles' full-multiplicity knots and
 /// missed half the face tolerance, so the face was refused. The face offsets as a surface of
@@ -6399,19 +6434,19 @@ fn a_refusal_to_move_faces_keeps_its_cause() {
     let refused = |why| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face: Some(4), why });
     let cause = |why| call_error(&refused(why)).offset;
     assert_eq!(cause(Why::FaceCloses { largest: 1.0 }), Some(Cause::FaceCloses));
-    assert_eq!(cause(Why::EdgeVanishes), Some(Cause::EdgeVanishes));
+    assert_eq!(cause(Why::EdgeVanishes { closes: None }), Some(Cause::EdgeVanishes));
     assert_eq!(cause(Why::LoopGapUncertified), Some(Cause::LoopGap));
     assert_eq!(cause(Why::Unsound { what: Unsoundness::Check { failures: 2, first: None } }), Some(Cause::FailsCheck));
     assert_eq!(cause(Why::Unsound { what: Unsoundness::NotManifoldSolid }), Some(Cause::NotManifold));
     assert_eq!(cause(Why::SeamOpened), None);
     let with_diagnostic = solidcraft_smlib::Error::RefusedWithDiagnostic {
-        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes },
+        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes { closes: None } },
         diagnostic: "a diagnostic".into(),
     };
     assert_eq!(call_error(&with_diagnostic).offset, Some(Cause::EdgeVanishes));
     assert_eq!(call_error(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)).offset, None);
     // The words are the library's own, as before.
-    assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
+    assert_eq!(call_error(&refused(Why::EdgeVanishes { closes: None })).words, refused(Why::EdgeVanishes { closes: None }).to_string());
 }
 
 /// A face SMLib's refusal names, by its index among the faces of the copy it was given, is told
@@ -6423,11 +6458,11 @@ fn a_refusal_names_its_face_in_the_record_s_numbering() {
     use crate::offset_backend::{on_face, record_face, refused_face};
     use solidcore_ops::error::OffsetRefusal as Why;
     use solidcraft_smlib::history::Order;
-    let refused = |face| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face, why: Why::EdgeVanishes });
+    let refused = |face| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face, why: Why::EdgeVanishes { closes: None } });
     assert_eq!(refused_face(&refused(Some(4))), Some(4));
     assert_eq!(refused_face(&refused(None)), None);
     let diagnosed = solidcraft_smlib::Error::RefusedWithDiagnostic {
-        refusal: solidcore_ops::Error::OffsetRefused { face: Some(2), why: Why::EdgeVanishes },
+        refusal: solidcore_ops::Error::OffsetRefused { face: Some(2), why: Why::EdgeVanishes { closes: None } },
         diagnostic: "a diagnostic".into(),
     };
     assert_eq!(refused_face(&diagnosed), Some(2));
