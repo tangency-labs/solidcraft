@@ -177,7 +177,7 @@ fn a_saved_loft_keeps_its_cut_through_every_edit() {
     let was = area(&mut s, "L");
     run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"continuity": ["g1", "g0"]}}));
     assert!(!steady(&s, "Loft"));
-    let params = json!({"sections": sections(), "body_name": "L", "name": "Loft"});
+    let params = json!({"sections": sections(), "continuity": ["g0", "g0"], "body_name": "L", "name": "Loft"});
     run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params}));
     assert!(!steady(&s, "Loft"));
     let now = area(&mut s, "L");
@@ -197,10 +197,15 @@ fn a_loft_through_planar_sketches_moved_by_a_hair_does_not_change_the_surface() 
         for (name, z, points) in [("A", 0.0, vec![[0.37, 0.11], [17.3, 5.7]]), ("B", 20.0, vec![[0.0, 3.1], [4.0, 9.3], [11.0, 6.2], [19.0, 12.4]])] {
             run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
             let points: Vec<_> = points.iter().map(|[x, y]| [x + by, *y]).collect();
-            run(&mut s, "sketch.line", json!({"points": points}));
+            let ids: Vec<_> = (1..points.len()).map(|i| format!("s{i}")).collect();
+            run(&mut s, "sketch.line", json!({"points": points, "ids": ids}));
             run(&mut s, "sketch.finish", json!({}));
         }
-        run(&mut s, "surface.loft", json!({"sections": [{"sketch": "A"}, {"sketch": "B"}], "body_name": "L"}));
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections": [{"sketch": "A", "curves": ["s1"]}, {"sketch": "B", "curves": ["s1", "s2", "s3"]}], "body_name": "L"}),
+        );
         areas.push(area(&mut s, "L"));
     }
     assert!(alike(&areas), "{areas:?}");
