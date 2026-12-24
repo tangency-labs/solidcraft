@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 
 use crate::blend::carried_face::{plane_normal, SQUARE};
 use crate::blend::fillet_solver::p5::is_concave_edge;
-use crate::blend::run_out::{holds_contact_line, loops_in_box};
+use crate::blend::run_out::{bars, holds_contact_line, loops_in_box, RunOut, RunOutKind};
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge, CORNER};
 use crate::math::{det, Vec2};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
@@ -38,7 +38,9 @@ pub struct Consume {
     /// Those of `beyond` across a picked edge that no other picked edge runs on from, on that face,
     /// at both its ends: such a pick is answered only by a new edge of the face. One that others
     /// run on from (the top of a corner cut between two picked rims) is answered by their meeting.
-    pub answer: Vec<FaceId>,
+    /// With each such pick, what its own round takes over its own length, where that is known: a
+    /// pick the blend leaves nothing of there is gone with its face, and needs no answer.
+    pub answer: Vec<(FaceId, Option<RunOut>)>,
     /// A point on each picked edge not on a swallowed face, its middle: found again on the part
     /// with the faces taken out.
     pub kept: Vec<Point3>,
@@ -90,7 +92,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
         return Ok(None);
     }
     let mut beyond = BTreeSet::new();
-    let mut answer = BTreeSet::new();
+    let mut answer = Vec::new();
     let mut kept = Vec::new();
     let mut lines = Vec::new();
     for &e in picked {
@@ -100,7 +102,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
             for f in faces.into_iter().filter(|f| !swallowed.contains(f)) {
                 beyond.insert(f);
                 if !runs_on(b, e, f, picked, &swallowed)? {
-                    answer.insert(f);
+                    answer.push((f, own_round(k, b, e, size)?));
                 }
             }
             continue;
@@ -144,13 +146,29 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
     Ok(Some(Consume {
         swallowed: swallowed.into_iter().collect(),
         beyond: beyond.into_iter().collect(),
-        answer: answer.into_iter().collect(),
+        answer,
         kept,
         sharp,
         tolerance,
         outside: part * part * part * 1e-12,
         concave,
     }))
+}
+
+/// What the round of radius `size` of `e` takes off, from where the edge starts to where it ends;
+/// `None` where that is no prism ([`bars`]).
+fn own_round(k: &Kernel, b: &mut Brep, e: EdgeId, size: f64) -> Result<Option<RunOut>> {
+    let Some([start, _, end]) = points_on(k, b, e)? else {
+        return Ok(None);
+    };
+    let Some(mut p) = bars(k, b, &[e], RunOutKind::Round, &[size])?.and_then(|mut p| p.pop())
+    else {
+        return Ok(None);
+    };
+    let along = p.x.cross(p.y);
+    let [a, z] = [start, end].map(|q| (q - p.origin).dot(along));
+    [p.from, p.to] = [a.min(z), a.max(z)];
+    Ok(Some(p))
 }
 
 /// Where `e` starts, its middle and where it ends; `None` without a curve or an end vertex.

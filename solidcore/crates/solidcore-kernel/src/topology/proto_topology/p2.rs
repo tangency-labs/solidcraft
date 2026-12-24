@@ -256,8 +256,10 @@ fn seam_projection_offset(axis: box3::Box3, centre: Point3, point: Point3, error
 
 /// `sdTolFactor` of `CanCombineVertexDefinitions`: the distance allowed between two
 /// combinable vertex definitions, in units of their summed tolerances. Upstream's, kept
-/// for definitions an inexact solve placed (`exactly_placed`).
-const VD_TOL_FACTOR: f64 = 5.0;
+/// for definitions an inexact solve placed (`exactly_placed`). The curve classification reads
+/// it too, to tell whether a short run's vertex would be combined with the points beside it
+/// (`CurveClassification::run_vertex_is_crowded`).
+pub(crate) const VD_TOL_FACTOR: f64 = 5.0;
 
 /// Not upstream: the distance allowed between two combinable definitions (vertex or edge)
 /// that are both exactly placed (`exactly_placed`), in units of their summed tolerances.
@@ -471,13 +473,17 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         tolerance: f64,
         boundary_intersections: bool,
     ) -> Result<PointClassification<O>>;
-    /// Not upstream (#34101): `point` classified on the face or edge `topo` alone: the
-    /// face, one of its edges or vertices, or the edge or one of its ends. Read by
+    /// Not upstream (#34101, #33496): `point` classified on the face or edge `topo` alone:
+    /// the face, one of its edges or vertices, or the edge or one of its ends. Read by
     /// [`ProtoTopologyManager::edge_definition_split`] when the whole B-rep's
-    /// classification found `found`, an object `topo` is not connected to. `None` unless
+    /// classification found `found`, an object `topo` is not connected to. `other_class`
+    /// is the other operand's whole-B-rep classification at `point`, used on same-shell
+    /// back-to-back slits to avoid punching an interior vertex loop onto a slit face when
+    /// the other operand only grazes `point` along an edge or vertex. `None` unless
     /// `found` lies on another shell of the B-rep than `topo` (two solids touching
-    /// there), or when the point is not on `topo` within `tolerance`; the default (an
-    /// owner with no B-rep behind its handles) has no such classification.
+    /// there) or across a back-to-back slit on the same shell, or when the point is not
+    /// on `topo` within `tolerance`; the default (an owner with no B-rep behind its
+    /// handles) has no such classification.
     ///
     /// # Errors
     ///
@@ -488,6 +494,7 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         _k: &Kernel,
         _topo: O,
         _found: Option<O>,
+        _other_class: PointClassType,
         _point: Point3,
         _tolerance: f64,
     ) -> Result<Option<PointClassification<O>>> {
@@ -1064,7 +1071,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// B-rep at that position too, when that B-rep is on no seam of its own there
     /// (`VertexDefinition::kept_on_seam_in`, `PointClassification::set_src_on_seam`). The
     /// merge there would put the vertex between the position and the split point, beside
-    /// the seam, and the two B-reps' vertices become one vertex of the result. A definition
+    /// the seam, and the two B-reps' vertices become one vertex of the result. Where the
+    /// split point is the position but for rounding, the vertex stays on the edge. A definition
     /// that was not resolved, or with a seam on both sides, is imprinted as upstream.
     ///
     /// # Errors
