@@ -2559,11 +2559,12 @@ fn dimension_tool_reads_a_torus_outline_as_its_tube_radius() {
     assert_eq!(dims(&h), before);
 }
 
-/// A cone's or a sphere's outline picked after an edge makes no dimension with it: the second pick
-/// is refused with the reason, and the edge stays picked. Part of a cone (cut along its axis, one
-/// outline left) is refused by the engine as not a whole cone.
+/// A cone's outline picked after an edge makes no dimension with it: the second pick is refused
+/// with the reason, and the edge stays picked. A sphere's outline after a straight edge is taken
+/// (#35223): the dimension runs from the flat face beside the edge to the sphere's far side. Part
+/// of a cone (cut along its axis, one outline left) is refused by the engine as not a whole cone.
 #[test]
-fn dimension_tool_refuses_a_cone_or_sphere_outline_after_an_edge_and_part_of_a_cone() {
+fn dimension_tool_takes_a_sphere_outline_after_an_edge_but_refuses_a_cone_and_part_of_one() {
     use crate::drawing_workspace::dimension::{picked_shapes, refusal};
     let cone =
         ("solid.cone", json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"}));
@@ -2581,10 +2582,17 @@ fn dimension_tool_refuses_a_cone_or_sphere_outline_after_an_edge_and_part_of_a_c
     let mut h = side_on_dimensioning(&[block, ball], &[]);
     let edge = first_line(&mut h, (100.0, 180.0), (0.05, 0.0), 600, |s| s["kind"] == "edge");
     let outline = first_line(&mut h, (150.0, 180.0), (-0.05, 0.0), 600, |s| s["kind"] == "silhouette");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, edge.0, edge.1);
     click_paper(&mut h, outline.0, outline.1);
-    assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked, the sphere's outline is refused");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.measures_nothing")));
+    let status = h.app.status.as_ref().map(|s| s.0.clone());
+    assert_eq!(picked_shapes(&h.app).len(), 2, "the sphere's outline is taken after the edge: {status:?}");
+    click_paper(&mut h, 140.0, 200.0);
+    assert_eq!(refusal(&h.app), None);
+    // The block's left face is at x = -40 and the ball of radius 10 at x = 0 reaches x = 10.
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["faces"].is_object(), "{read}");
+    assert!((read["value"].as_f64().unwrap() - 50.0).abs() < 1e-9, "{read}");
     // Half a cone: cut along its axis, its upper outline left.
     let cut = ("solid.box", json!({"corner": [-5, -10, -10], "length": 110, "width": 20, "height": 10, "operation": "cut"}));
     let mut h = side_on_dimensioning(&[cone, cut], &[(140.0, 180.75)]);
@@ -2806,6 +2814,33 @@ fn centre_line_tool_joins_two_holes_and_drops_a_hole_clicked_again() {
     assert_eq!(read["status"], json!("ok"), "both ends name a hole's centre: {read}");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes the marks and the line back");
+}
+
+/// Regression for #35481: on the Center Line placing card (no OK button), Apply stays disabled
+/// with 0 or 1 picked holes, becomes enabled once 2 holes are picked, and clicking the card's
+/// Apply button keeps the centerline and clears the picks for the next set.
+#[test]
+fn centre_line_tool_enables_apply_button_once_two_holes_are_picked() {
+    use crate::drawing_workspace::centre_line::picked;
+    let (mut h, _) = bolt_circle_plate();
+    h.frames(2);
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(0.0), "0 holes: Apply disabled");
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    h.frames(2);
+    assert_eq!(picked(&h.app), 1);
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(0.0), "1 hole: Apply disabled");
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    h.frames(2);
+    assert_eq!(picked(&h.app), 2);
+    assert_eq!(centre_records(&h), (2, 1, 0));
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(1.0), "2 holes: Apply enabled");
+    let apply_rect = crate::scenario::rect_of("dialog:apply").expect("Apply button is drawn on the card");
+    h.step(&json!({"click": [apply_rect.center().x, apply_rect.center().y]})).unwrap();
+    h.frames(2);
+    assert_eq!(picked(&h.app), 0, "clicking Apply keeps the set and starts the next one");
+    assert_eq!(centre_records(&h), (2, 1, 0), "the centerline and marks stay on the sheet");
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "Center Line tool stays in hand");
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(0.0), "after Apply: disabled until next 2 picks");
 }
 
 /// Picks stand only for the sheet and design revision they were made on: after an undo or on
@@ -10671,4 +10706,53 @@ fn balloon_tool_points_at_the_edge_drawn_on_a_section() {
     let balloons = h.app.session.drawing("drawing.inspect").unwrap().balloons.clone();
     assert_eq!(balloons.len(), 1, "{:?}", status(&h));
     assert_eq!(balloons[0].edge, bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0), "it points at the flange's rim");
+}
+
+/// A circle or an arc picked with a straight edge is measured from its centre, or from the far side
+/// by the panel's choice (#35223). A doorstop 40 wide, 30 high and round above that with radius 20:
+/// from the bottom edge the centre reads 30 and the far side 50. The near side, the circle's lowest
+/// point, isn't on the arc, so it is refused before the click.
+#[test]
+fn dimension_tool_measures_to_the_far_side_of_a_round_top() {
+    use crate::drawing_workspace::dimension::{RoundEnd, picked_shapes, refusal, set_round_end};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 40, "width": 10, "height": 30, "body_name": "Stop"})).unwrap();
+    let top = json!({"radius": 20, "height": 10, "base": [20, 0, 30], "axis": "Y", "operation": "join", "targets": ["Stop"]});
+    h.app.run("solid.cylinder", top).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let click = |h: &mut Harness, x: f64, y: f64| {
+        let at = on_screen(x, y);
+        h.step(&json!({"move": at})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+    };
+    // At 1:1 the part (x 0..40, z 0..50) is centred on (140, 150): its bottom edge at y = 125 and the
+    // round top's centre at (140, 155). The arc is picked 60 degrees up from there.
+    for (end, value) in [(RoundEnd::Centre, 30.0), (RoundEnd::Far, 50.0)] {
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        click(&mut h, 130.0, 125.0);
+        click(&mut h, 150.0, 155.0 + 10.0 * 3.0_f64.sqrt());
+        assert_eq!(picked_shapes(&h.app).len(), 2, "{end:?}: {:?}", status(&h));
+        assert!(set_round_end(&mut h.app, RoundEnd::Near), "the choice is offered");
+        h.step(&json!({"move": on_screen(220.0, 150.0)})).unwrap();
+        h.frames(2);
+        assert!(refusal(&h.app).is_some(), "the arc doesn't reach its near side");
+        assert!(set_round_end(&mut h.app, end));
+        click(&mut h, 220.0, 150.0);
+        let added = h.app.session.drawing("drawing.inspect").unwrap().dimensions.clone();
+        let newest = added.iter().map(|d| d.id).find(|&id| {
+            let id = solidcraft_engine::doc::ids::encode(id);
+            let read = h.app.run("drawing.dimension.inspect", json!({"dimension": id})).unwrap();
+            (read["value"].as_f64().unwrap() - value).abs() < 1e-6
+        });
+        assert!(newest.is_some(), "{end:?}: a dimension reading {value} was placed: {:?}", status(&h));
+    }
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 2);
 }
