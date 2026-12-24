@@ -199,14 +199,6 @@ pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
 /// is measured at the samples, as before, as a vertex past [`VERTEX_GROWTH_RATIO`] keeps its
 /// tolerance.
 pub(crate) const EDGE_GROWTH_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
-/// An edge's tolerance over its gap once the kernel attaches a trim to it: the zone, half the
-/// tolerance, is raised to at least twice the gap (`set_uv_trim_curve`), more than the
-/// [`pcurve::SURFACE_GAP_MARGIN`] the reader gives it.
-pub(crate) const TRIMMED_GAP_FACTOR: f64 = 4.0;
-/// The gap, in body tolerances, from which an edge off its face can't be modelled on: the record
-/// check takes no edge tolerance of `LARGE_SMALL_SIZE_RATIO` times the body's or more (`SmBrep`
-/// Test #59), and an edge the kernel trims has [`TRIMMED_GAP_FACTOR`] times its gap (#37379).
-pub(crate) const REFUSED_GAP_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO / TRIMMED_GAP_FACTOR;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
@@ -1117,9 +1109,8 @@ impl<'t> Assembly<'t> {
     }
 
     /// What the body's notes say of the edges off their faces' surfaces: how many, the largest gap
-    /// and where that edge runs. From a gap of [`REFUSED_GAP_RATIO`] times the body's tolerance on,
-    /// the tolerance the edge has once it is trimmed is one the check refuses: the faces themselves
-    /// have to be put right, and the note says so.
+    /// and where that edge runs. It does not say whether the part can be modelled on: the largest
+    /// gap may be a proved upper bound, and only the check of the finished body decides (#37379).
     fn raised_edges_note(&self) -> Option<String> {
         // The first edge of the largest gap.
         let (&worst, &most) = self.raised_edges.iter().reduce(|a, b| if b.1 > a.1 { b } else { a })?;
@@ -1128,20 +1119,11 @@ impl<'t> Assembly<'t> {
             let [a, b] = e.vertices;
             Some(format!(", the edge from ({}) to ({})", at(a)?, at(b)?))
         });
-        let mut note = format!(
+        Some(format!(
             "{} edges lie off their faces' surfaces (up to {most:.3e} mm{}): their tolerances cover the gaps",
             self.raised_edges.len(),
             place.unwrap_or_default()
-        );
-        let limit = REFUSED_GAP_RATIO * self.tol;
-        let past = self.raised_edges.values().filter(|&&gap| gap >= limit).count();
-        if past > 0 {
-            note += &format!(
-                "; {past} of them by {limit:.2e} mm or more, too far for a part accurate to {} mm: in the program that made the file, rebuild the faces there so that they meet, then export it again",
-                self.tol
-            );
-        }
-        Some(note)
+        ))
     }
 
     /// The edges and vertices of `bound` hold `deviation` (mm): how far, as their producer states
