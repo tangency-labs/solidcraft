@@ -432,7 +432,7 @@ pub(crate) fn lapped_solid(
                 let Some(one) = union.ok().flatten().filter(|one| one.volume_at(0.0).is_some()) else {
                     return solid_of(&folded, pieces, forms, perforations, work, name);
                 };
-                let names = crate::sheet::carried_from(&had, &names, &one);
+                let names = crate::sheet::carried_joined(&had, &names, &one);
                 (one, names)
             }
         });
