@@ -895,7 +895,7 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
         let world = s.world_state().unwrap();
         let body = &world.body("ArcLeaf").unwrap().body;
         assert_eq!(solidcraft_kernel::failing_check(body).unwrap(), solidcraft_kernel::Checked::Passed);
-        let corners: Vec<_> = body.record().vertices.iter().map(|v| Vec3::from(v.point)).collect();
+        let corners: Vec<_> = body.try_record().unwrap().vertices.iter().map(|v| Vec3::from(v.point)).collect();
         assert!(corners.iter().any(|c| (*c - crossing).length() < 1e-6), "no corner at {crossing:?}: {corners:?}");
     }
 
