@@ -1340,6 +1340,8 @@ pub(super) struct Gap {
     pub(super) b: Member,
     /// Zero where they overlap or the gap is within the measurement's precision of zero.
     pub(super) mm: f64,
+    /// Absolute error in this member pair's minimum, including other body pairs.
+    pub(super) error: f64,
     /// The nearest points (world), on a's body and on b's.
     pub(super) at: (Vec3, Vec3),
     /// The bodies (indices in [`ContactGeometry`]) those points are on.
@@ -1350,8 +1352,16 @@ impl ContactGeometry {
     /// The gap between the nearest bodies of each pair of set members in `s`, up to
     /// `cutoff`, nearest first. The exact solid query charges its polls to `budget`.
     pub(super) fn gaps(&self, s: &Session, cutoff: f64, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
+        self.gaps_at_precision(s, cutoff, self.gap_precision(), work, budget)
+    }
+
+    /// Report clearances with a target width of 10 µm per metre of body size.
+    pub(super) fn reported_gaps(&self, s: &Session, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
+        self.gaps_at_precision(s, f64::INFINITY, self.scale() * 1e-5, work, budget)
+    }
+
+    fn gaps_at_precision(&self, s: &Session, cutoff: f64, precision: f64, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
         let frames = self.frames(s)?;
-        let precision = self.gap_precision();
         let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
         for (a, b, oa, ob) in &self.pairs {
             let key = member_pair(&oa.0, &ob.0);
@@ -1368,10 +1378,15 @@ impl ContactGeometry {
             let gap = solidcraft_kernel::solid_gap_at((&ba.body, fa), (&bb.body, fb), precision, reach, &mut remaining);
             *work += allowed - remaining;
             match gap? {
-                BodyGap::Within { distance, at: [pa, pb] } if closest.is_none_or(|g| distance <= g.mm) => {
-                    nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm: distance, at: (pa, pb), bodies: (*a, *b) });
+                BodyGap::Within { distance, error, at: [pa, pb] } => {
+                    if closest.is_none_or(|g| distance <= g.mm) {
+                        let error = closest.map_or(error, |g| error.max(g.error));
+                        nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm: distance, error, at: (pa, pb), bodies: (*a, *b) });
+                    } else if let Some(g) = nearest.get_mut(&key) {
+                        g.error = g.error.max(error);
+                    }
                 }
-                BodyGap::Apart | BodyGap::Within { .. } => {}
+                BodyGap::Apart => {}
                 _ => return Err(limit(OUT_OF_GAP_WORK)),
             }
         }

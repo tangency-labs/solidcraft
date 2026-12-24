@@ -248,7 +248,8 @@ pub struct SweepResult {
     pub refine_mm: f64,
     /// `brep`: distances between the parts' solids.
     pub gap_method: &'static str,
-    /// Absolute accuracy of the measured gaps, in millimetres.
+    /// With `report_gaps`, the largest certified absolute error bound on the reported gaps,
+    /// in millimetres. With contact checks alone, the requested gap precision.
     pub gap_tolerance_mm: f64,
     /// How many pairs of parts were checked.
     pub pairs: usize,

@@ -860,7 +860,7 @@ pub fn solid_gap_at(
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         };
         match a.0.solid_gap(&b.0, &placement, remaining) {
-            Ok(Some(gap)) => Ok(BodyGap::Within { distance: gap.distance, at: gap.witness.map(Vec3::from) }),
+            Ok(Some(gap)) => Ok(BodyGap::Within { distance: gap.distance, error: gap.error, at: gap.witness.map(Vec3::from) }),
             Ok(None) => Ok(BodyGap::Apart),
             Err(solidcore_ops::Error::ContactUndecided { .. } | solidcore_ops::Error::OutOfFuel { .. }) => Ok(BodyGap::WorkLimit),
             Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("gap measurement cancelled".into())),

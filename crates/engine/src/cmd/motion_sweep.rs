@@ -560,12 +560,13 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
 
     let mut samples: Vec<SweepSample> = Vec::new();
     let mut nearest: BTreeMap<String, Nearest> = BTreeMap::new();
+    let mut report_error = 0.0_f64;
     let mut record = |t: &Session, v: f64, work: &mut usize, geometry: &ContactGeometry| -> Result<()> {
         if !report_gaps {
             samples.push(SweepSample { value: shown(v), gap: None });
             return Ok(());
         }
-        let gaps = geometry.gaps(t, f64::INFINITY, work, budget)?;
+        let gaps = geometry.reported_gaps(t, work, budget)?;
         let gap = match gaps.first() {
             Some(g) => SampleGap {
                 min_gap_mm: Some(g.mm),
@@ -576,6 +577,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         };
         samples.push(SweepSample { value: shown(v), gap: Some(gap) });
         for g in &gaps {
+            report_error = report_error.max(g.error);
             for (me, other) in [(&g.a.1, &g.b.1), (&g.b.1, &g.a.1)] {
                 if nearest.get(me).is_none_or(|x| g.mm < x.mm) {
                     nearest.insert(me.clone(), Nearest { mm: g.mm, at: shown(v), to: other.clone() });
@@ -961,7 +963,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         ran_out: ran,
         overlapping: overlapping.into_values().collect(),
         pairs,
-        gap_precision: geometry.gap_precision(),
+        gap_precision: if report_gaps { report_error } else { geometry.gap_precision() },
         doc: t.doc,
     })
 }

@@ -47,8 +47,8 @@ pub struct BodyDistance {
 pub enum BodyGap {
     /// The gap is beyond the requested cutoff.
     Apart,
-    /// Distance and witness points on or in the two solids.
-    Within { distance: f64, at: [Vec3; 2] },
+    /// Distance, its absolute error bound, and witness points on or in the two solids.
+    Within { distance: f64, error: f64, at: [Vec3; 2] },
     /// The search did not decide the gap within its work allowance.
     WorkLimit,
 }

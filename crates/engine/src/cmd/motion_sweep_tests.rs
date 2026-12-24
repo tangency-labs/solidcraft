@@ -63,12 +63,12 @@ fn a_door_swings_until_it_meets_the_block() {
     let touch = Vec3::new(num(&by["at"][0]), num(&by["at"][1]), num(&by["at"][2]));
     assert!((touch.x - 80.0).abs() < 0.05 && (touch.y - 30.0).abs() < 0.05 && (0.0..=50.0).contains(&touch.z), "{touch:?}");
     assert_eq!(r["gap_method"], "brep");
-    // The part-size read is its box diagonal. The door is the larger part.
-    let scale = Vec3::new(100.0, 4.0, 50.0).len();
-    assert!((num(&r["gap_tolerance_mm"]) - scale * 1.25e-7).abs() < 1e-12, "{r}");
+    // The reported error must bound the measured gap at the starting pose.
+    let accuracy = num(&r["gap_tolerance_mm"]);
     let samples = r["samples"].as_array().cloned().unwrap_or_default();
     assert!(samples.len() > 2, "{r}");
-    assert!((num(&samples[0]["min_gap_mm"]) - 26.0).abs() < 1e-9, "the door starts 26 mm below the block: {}", samples[0]);
+    let start_error = (num(&samples[0]["min_gap_mm"]) - 26.0).abs();
+    assert!(start_error <= accuracy && start_error < 1e-9, "the door starts 26 mm below the block: {}", samples[0]);
     for w in samples.windows(2) {
         assert!(num(&w[1]["min_gap_mm"]) < num(&w[0]["min_gap_mm"]) && num(&w[1]["value"]) > num(&w[0]["value"]), "{w:?}");
     }
@@ -917,7 +917,8 @@ fn check_clearance_samples(r: &Value, distance: impl Fn(f64) -> f64) {
     for sample in r["samples"].as_array().unwrap() {
         let expected = distance(num(&sample["value"]));
         let measured = num(&sample["min_gap_mm"]);
-        assert!((measured - expected).abs() <= accuracy, "{sample}: expected {expected} mm within {accuracy} mm");
+        let error = (measured - expected).abs();
+        assert!(error <= accuracy && error < 2e-6, "{sample}: expected {expected} mm within the reported {accuracy} mm and 2 nm");
     }
 }
 

@@ -102,6 +102,8 @@ pub struct Contact {
 pub struct PlacedGap {
     /// Distance at the requested precision and inclusive cutoff.
     pub distance: f64,
+    /// Absolute error bound for the reported distance in model units.
+    pub error: f64,
     /// The two witness points in operand order.
     pub witness: [[f64; 3]; 2],
 }
@@ -214,6 +216,7 @@ impl GapPlacement {
         };
         Ok(Some(PlacedGap {
             distance,
+            error: round_up((distance - bound.lo.max(0.0)).max(bound.hi - distance)),
             witness: at.map(|point| translated_point(point.to_array(), self.origin)),
         }))
     }
