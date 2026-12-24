@@ -74,7 +74,7 @@ fn a_shell_keeps_the_walls_of_a_closed_hollow_that_touches_a_slot() {
 /// were lost without a word, at 2 only once such a wall built at all: 3474 left. The shell is right
 /// or refused.
 ///
-/// The volumes left are by hand, as above. For 2 that is 7911 - 4229 = 3682.
+/// The volumes left are by hand, as above. For 2 that is 7943 - 4261 = 3682.
 #[test]
 fn a_shell_keeps_the_walls_of_a_closed_hollow_that_touches_a_pocket_at_a_corner() {
     for (wall, right) in [(1.99, 3665.5808), (2.0, 3682.0), (2.01, 3696.0964)] {
