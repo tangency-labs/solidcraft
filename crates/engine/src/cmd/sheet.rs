@@ -117,7 +117,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CORNER_JOIN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: butt (default), partial_overlap or full_overlap; \
+            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: butt (default, a rip: both flanges cut back square by half the gap), partial_overlap or full_overlap; \
              overlap: length expression for partial_overlap only; gap?: length expression (default: sheet rule); body?: sheet body",
             feature_common_doc!(),
         )),
@@ -465,6 +465,14 @@ fn flange_edges(s: &Session, p: &Value, cmd: &str) -> Result<Vec<FlangeEdge>> {
                     check_expr(s, e, kind, cmd, &format!("edges[{i}].segments[{j}].{k}"))?;
                 }
             }
+            // A junction relief's width and depth are lengths of this segment's own.
+            if let Some(relief) = &seg.relief {
+                for (k, e) in [("width", &relief.width), ("depth", &relief.depth)] {
+                    if let Some(e) = e {
+                        check_expr(s, e, Kind::Length, cmd, &format!("edges[{i}].segments[{j}].relief.{k}"))?;
+                    }
+                }
+            }
         }
         edges.push(edge);
     }
@@ -517,7 +525,7 @@ pub(crate) fn flange_edge(i: usize, v: &Value) -> std::result::Result<FlangeEdge
 /// still has there, so they are read here; the angle and height expressions are checked by the
 /// handler. Every refusal says which segment it is about, never clamps a value.
 pub(crate) fn flange_segments(i: usize, v: &Value) -> std::result::Result<Vec<FlangeSegment>, String> {
-    let list = format!("edges[{i}].segments must list segments {{from, to, angle?, height?, flip?}}");
+    let list = format!("edges[{i}].segments must list segments {{from, to, angle?, height?, flip?, relief?}}");
     let a = v.as_array().ok_or_else(|| list.clone())?;
     if a.is_empty() || a.len() > MAX_SEGMENTS {
         return Err(format!("edges[{i}].segments must list 1…{MAX_SEGMENTS} segments"));
@@ -526,8 +534,8 @@ pub(crate) fn flange_segments(i: usize, v: &Value) -> std::result::Result<Vec<Fl
     let mut last_to = 0.0;
     for (j, seg) in a.iter().enumerate() {
         let o = seg.as_object().ok_or_else(|| format!("edges[{i}].segments[{j}]: {list}"))?;
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "from" | "to" | "angle" | "height" | "flip")) {
-            return Err(format!("edges[{i}].segments[{j}]: unknown key `{k}` (a segment takes from, to, angle, height and flip)"));
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "from" | "to" | "angle" | "height" | "flip" | "relief")) {
+            return Err(format!("edges[{i}].segments[{j}]: unknown key `{k}` (a segment takes from, to, angle, height, flip and relief)"));
         }
         let fraction = |k: &str| -> std::result::Result<f64, String> {
             o.get(k)
@@ -559,8 +567,45 @@ pub(crate) fn flange_segments(i: usize, v: &Value) -> std::result::Result<Vec<Fl
         };
         let angle = own("angle")?;
         let height = own("height")?;
+        // The relief this segment asks for at the junction after it. Its shape is read here so an
+        // unknown one is refused with the segment named; its width and depth are expressions, and
+        // the handler checks what they are.
+        let relief = match o.get("relief").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let r = v.as_object().ok_or_else(|| format!("edges[{i}].segments[{j}].relief must be {{shape, width?, depth?}}"))?;
+                if let Some(k) = r.keys().find(|k| !matches!(k.as_str(), "shape" | "width" | "depth")) {
+                    return Err(format!("edges[{i}].segments[{j}].relief: unknown key `{k}` (a relief takes shape, width and depth)"));
+                }
+                let shape = match r.get("shape") {
+                    None | Some(Value::Null) => {
+                        return Err(format!("edges[{i}].segments[{j}].relief needs a shape (straight, rectangular, obround, tear or notch)"));
+                    }
+                    Some(Value::String(shape)) => shape.clone(),
+                    Some(_) => return Err(format!("edges[{i}].segments[{j}].relief.shape must be straight, rectangular, obround, tear or notch")),
+                };
+                // Refused here, where the segment is known, rather than at the build: neither name is
+                // one a junction takes.
+                if solidcraft_doc::sheet::JunctionShape::parse(&shape).is_none() {
+                    if shape.trim().eq_ignore_ascii_case("round") {
+                        return Err(format!(
+                            "edges[{i}].segments[{j}].relief.shape: a round relief is a closed hole and does not part the junction; use obround with a depth of half its width"
+                        ));
+                    }
+                    return Err(format!("edges[{i}].segments[{j}].relief.shape must be straight, rectangular, obround, tear or notch"));
+                }
+                let length = |k: &str| -> std::result::Result<Option<solidcraft_doc::Expr>, String> {
+                    if r.get(k).is_none_or(Value::is_null) {
+                        return Ok(None);
+                    }
+                    expr(v, k).map(Some).ok_or_else(|| format!("edges[{i}].segments[{j}].relief: `{k}` {}", expr_problem(r.get(k))))
+                };
+                let (width, depth) = (length("width")?, length("depth")?);
+                Some(solidcraft_doc::FlangeRelief { shape, width, depth })
+            }
+        };
         last_to = to;
-        out.push(FlangeSegment { from, to, angle, height, flip });
+        out.push(FlangeSegment { from, to, angle, height, flip, relief });
     }
     if (last_to - 1.0).abs() > sheet::SEGMENT_JOIN_EPS {
         let n = out.len() - 1;
@@ -1726,6 +1771,14 @@ pub(super) fn typed_rule_units<'a>(
     now: &str,
 ) -> std::result::Result<(String, Vec<(&'static str, String)>), String> {
     use solidcraft_doc::expr::{self, Kind, Value as Quantity};
+    let typed = |k: &str| {
+        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
+    };
+    let fields: Vec<_> = fields.into_iter().collect();
+    // A typed value is checked as one typed anywhere else (#37974); one the rule had stays.
+    if let Some((k, why)) = fields.iter().filter(|(k, ..)| typed(k)).find_map(|(k, e, _)| Some((k, expr::thousands_separator(e)?))) {
+        return Err(format!("{k}: {why}"));
+    }
     let design = s.doc.rule_units();
     if now == design {
         return Ok((design, Vec::new()));
@@ -1737,9 +1790,6 @@ pub(super) fn typed_rule_units<'a>(
         } else {
             vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")))
         }
-    };
-    let typed = |k: &str| {
-        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
     };
     let (mut kept, mut retyped) = (Vec::new(), false);
     for (k, e, kind) in fields {
@@ -1919,9 +1969,17 @@ fn library_k_and_radius(
     if let Some(min) = entry.min_bend_radius_mm(v.thickness)
         && v.bend_radius < min - 1e-9
     {
+        // In the design's own length unit; a millimetre design says it to a thousandth of one.
+        let show = |mm: f64| match s.doc.design_length(mm) {
+            (unit, shown) if unit != "mm" => shown,
+            _ => format!("{mm:.3} mm"),
+        };
         notes.push(format!(
-            "the bend radius {:.3} mm is under {}'s published minimum of {min:.3} mm at {:.3} mm thick",
-            v.bend_radius, entry.rule.material, v.thickness
+            "the bend radius {} is under {}'s published minimum of {} at {} thick",
+            show(v.bend_radius),
+            entry.rule.material,
+            show(min),
+            show(v.thickness)
         ));
     }
     Ok(())
@@ -2202,8 +2260,8 @@ pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, 
     if !beads.is_empty() {
         out["beads"] = Value::Array(beads);
     }
-    // Where stretches of a split edge bend to opposite sides, the blank is cut along their
-    // junction: a cut with no width, from the bend line out, beside the outline.
+    // Cuts with no width, beside the outline: along the junction of stretches of a split edge that
+    // bend to opposite sides, and along the sides of a flange that fills its hole's edge.
     if !sk.slits.is_empty() {
         out["slits"] = Value::Array(sk.slits.iter().map(|[a, b]| json!([pt(a), pt(b)])).collect());
     }
@@ -2501,8 +2559,8 @@ fn surface_dxf_at(
 
 /// What a flat pattern's DXF draws: the flat material, the pockets machined in it, which of its
 /// loops are text, the perforation's holes, the bends, their notes' angles read as `display`, the
-/// rolls' lines (where each starts and ends, and its middle), the cuts with no width along the
-/// junctions of split edges whose stretches bend to opposite sides, and the formed beads.
+/// rolls' lines (where each starts and ends, and its middle), the cuts with no width (see
+/// `SurfaceSheet::slits`), and the formed beads.
 struct FlatDrawing {
     body: String,
     regions: Vec<cad_values::Region2>,
@@ -2643,7 +2701,7 @@ impl FlatDrawing {
                 }
             }
         }
-        // Each junction's cut is cut with the outline, on its layer: out along the junction and
+        // Each cut with no width is cut with the outline, on its layer: out along it and
         // back, as the outline would run round a cut with no width.
         for (a, b) in &self.slits {
             let layer = dxf_layer(&mut file, "OUTLINE", o.one_layer)?;

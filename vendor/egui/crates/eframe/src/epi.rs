@@ -23,10 +23,7 @@ use static_assertions::assert_not_impl_any;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
-pub use winit::{
-    event_loop::{EventLoopBuilder, EventLoopProxy},
-    window::WindowAttributes,
-};
+pub use winit::{event_loop::EventLoopBuilder, window::WindowAttributes};
 
 /// Hook into the building of an event loop before it is run
 ///
@@ -35,16 +32,6 @@ pub use winit::{
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 pub type EventLoopBuilderHook = Box<dyn FnOnce(&mut EventLoopBuilder<UserEvent>)>;
-
-/// SolidCraft: hook run with the event loop's proxy just before the loop starts, so the app can
-/// wake the loop for its own events from other threads (e.g. a control channel that must be
-/// served while the window is off-screen).
-///
-/// The callback receives the proxy once, and should keep a clone for its threads. Not called on
-/// the web. A [`NativeOptions`] clone will not include any `event_loop_ready` hook.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
-pub type EventLoopReadyHook = Box<dyn FnOnce(&EventLoopProxy<UserEvent>) + Send>;
 
 /// Hook into the building of a the native window.
 ///
@@ -96,6 +83,9 @@ pub struct CreationContext<'s> {
     #[cfg(feature = "wgpu_no_default_features")]
     pub wgpu_render_state: Option<egui_wgpu::RenderState>,
 
+    /// See [`Self::embedded_views`].
+    pub(crate) embedded_views: crate::EmbeddedViews,
+
     /// The root [`winit::window::Window`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) window: Option<std::sync::Arc<winit::window::Window>>,
@@ -107,6 +97,14 @@ pub struct CreationContext<'s> {
     /// Raw platform display handle for window
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) raw_display_handle: Result<RawDisplayHandle, HandleError>,
+}
+
+impl CreationContext<'_> {
+    /// The [`EmbeddedViews`](crate::EmbeddedViews) of the root window, which report where egui
+    /// placed the views that the platform draws, such as web views.
+    pub fn embedded_views(&self) -> &crate::EmbeddedViews {
+        &self.embedded_views
+    }
 }
 
 #[expect(unsafe_code)]
@@ -147,6 +145,7 @@ impl CreationContext<'_> {
             raw_window_handle: Err(HandleError::NotSupported),
             #[cfg(not(target_arch = "wasm32"))]
             raw_display_handle: Err(HandleError::NotSupported),
+            embedded_views: crate::EmbeddedViews::detached(),
         }
     }
 
@@ -294,37 +293,19 @@ pub trait App {
     /// This function does not return a value. Any changes to the input should be made directly to `_raw_input`.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw_input: &mut egui::RawInput) {}
 
-    /// Decide whether a window event that egui would answer with a repaint should paint a frame.
+    /// A hook for inspecting or changing the output of each pass of the root viewport, before
+    /// eframe acts on it and paints the frame.
     ///
-    /// eframe calls this before it schedules the repaint for the event. The event is still
-    /// delivered to egui the next time a frame runs, so returning `Some(false)` only skips that
-    /// frame: call [`egui::Context::request_repaint`] (or return `Some(true)`) when the app needs
-    /// to react now. `None` keeps eframe's default.
+    /// It is the counterpart of [`Self::raw_input_hook`]. eframe calls it right after the pass,
+    /// before it handles the output's commands and before it paints
+    /// [`egui::FullOutput::shapes`]. It isn't called while the window is hidden, because then
+    /// no pass runs.
     ///
-    /// This lets an app ignore pointer motion that cannot change anything it shows, instead of
-    /// painting every frame the pointer moves.
-    ///
-    /// Only the root viewport's events are put to the app: the event does not say which window
-    /// it came from, so another window's keep eframe's default.
-    ///
-    /// Only native windows have winit events; the web backend never calls this.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn repaint_on_window_event(&mut self, _event: &winit::event::WindowEvent) -> Option<bool> {
-        None
-    }
-
-    /// Decide whether a device event that eframe would answer with a repaint should paint a
-    /// frame. This is [`Self::repaint_on_window_event`] for events that come from a device
-    /// rather than a window; on some platforms pointer motion arrives here
-    /// ([`winit::event::DeviceEvent::MouseMotion`]) instead of as a window event, so an app that
-    /// ignores pointer motion must answer both. Only motion delivered to the root viewport is put
-    /// to the app.
-    ///
-    /// Only native windows have winit events; the web backend never calls this.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn repaint_on_device_event(&mut self, _event: &winit::event::DeviceEvent) -> Option<bool> {
-        None
-    }
+    /// Use it to act on output that must be handled before the frame is painted, such as placing
+    /// the embedded views ([`egui::PlatformOutput::embedded_views`]) that the pass reserved rects
+    /// for with [`egui::EmbeddedView`]: the code that shows a view moves it there, or hides it
+    /// when its view is missing from the output.
+    fn output_hook(&mut self, _ctx: &egui::Context, _output: &mut egui::FullOutput) {}
 }
 
 /// Options controlling the behavior of a native window.
@@ -398,16 +379,6 @@ pub struct NativeOptions {
     #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
     pub event_loop_builder: Option<EventLoopBuilderHook>,
 
-    /// SolidCraft: hook into the start of the event loop with its proxy.
-    ///
-    /// Specify a callback here to keep the loop's proxy, so your threads can wake it with their
-    /// own [`UserEvent`]s (see [`UserEvent::RunLogicNow`]). The app's logic pass then runs for
-    /// the request at once, instead of waiting for the compositor's next frame.
-    ///
-    /// Note: A [`NativeOptions`] clone will not include any `event_loop_ready` hook.
-    #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
-    pub event_loop_ready: Option<EventLoopReadyHook>,
-
     /// Hook into the building of a window.
     ///
     /// Specify a callback here in case you need to make platform specific changes to the
@@ -477,6 +448,22 @@ pub struct NativeOptions {
     /// Defaults to true.
     pub clipboard_shortcuts: bool,
 
+    /// On Windows, run any due win32 timers (`WM_TIMER`) right before each repaint.
+    ///
+    /// Windows delivers the inertia of a precision touchpad flick through such a timer,
+    /// but timers only run once nothing else, not even a repaint, is pending.
+    /// Without this, the inertia stalls while egui animates the scroll,
+    /// and then arrives all at once, as one big jump.
+    /// See <https://github.com/emilk/egui/issues/4350>.
+    ///
+    /// The touchpad timer can't be singled out, so this runs the due timers of
+    /// all windows on the thread. Turn this off if that causes problems.
+    ///
+    /// Has no effect on other platforms.
+    ///
+    /// Defaults to true.
+    pub dispatch_timers_before_paint: bool,
+
     /// Android application for `winit`'s event loop.
     ///
     /// This value is required on Android to correctly create the event loop. See
@@ -496,9 +483,6 @@ impl Clone for NativeOptions {
 
             #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
             event_loop_builder: None, // Skip any builder callbacks if cloning
-
-            #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
-            event_loop_ready: None, // Skip the ready hook if cloning
 
             #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
             window_builder: None, // Skip any builder callbacks if cloning
@@ -538,9 +522,6 @@ impl Default for NativeOptions {
             event_loop_builder: None,
 
             #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
-            event_loop_ready: None,
-
-            #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
             window_builder: None,
 
             centered: false,
@@ -561,6 +542,8 @@ impl Default for NativeOptions {
             dithering: true,
 
             clipboard_shortcuts: true,
+
+            dispatch_timers_before_paint: true,
 
             #[cfg(target_os = "android")]
             android_app: None,
@@ -800,6 +783,9 @@ pub struct Frame {
     /// taken by the app. See [`Frame::request_activation_token`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) activation_token: Option<String>,
+
+    /// See [`Self::embedded_views`].
+    pub(crate) embedded_views: crate::EmbeddedViews,
 }
 
 // Implementing `Clone` would violate the guarantees of `HasWindowHandle` and `HasDisplayHandle`.
@@ -847,7 +833,14 @@ impl Frame {
             wgpu_render_state: None,
             #[cfg(feature = "wgpu_no_default_features")]
             wgpu_surface_config: None,
+            embedded_views: crate::EmbeddedViews::detached(),
         }
+    }
+
+    /// The [`EmbeddedViews`](crate::EmbeddedViews) of the root window, which report where egui
+    /// placed the views that the platform draws, such as web views.
+    pub fn embedded_views(&self) -> &crate::EmbeddedViews {
+        &self.embedded_views
     }
 
     /// True if you are in a web environment.
@@ -1159,18 +1152,47 @@ pub trait Storage {
 }
 
 /// Get and deserialize the [RON](https://github.com/ron-rs/ron) stored at the given key.
+///
+/// Returns `None` if the key is missing or deserialization fails.
+/// Use [`try_get_value`] to distinguish between these cases.
 #[cfg(feature = "ron")]
 pub fn get_value<T: serde::de::DeserializeOwned>(storage: &dyn Storage, key: &str) -> Option<T> {
-    profiling::function_scope!(key);
-    let value = storage.get_string(key)?;
-    match ron::from_str(&value) {
-        Ok(value) => Some(value),
+    match try_get_value(storage, key) {
+        Ok(value) => value,
         Err(err) => {
-            // This happens on when we break the format, e.g. when updating egui.
+            // This happens when we break the format, e.g. when updating egui.
             log::debug!("Failed to decode RON: {err}");
             None
         }
     }
+}
+
+/// Get and deserialize the [RON](https://github.com/ron-rs/ron) stored at the given key.
+///
+/// Returns `Ok(None)` if the key is missing, or `Ok(Some(value))` on success.
+/// Unlike [`get_value`], this function returns deserialization errors.
+///
+/// # Errors
+///
+/// Returns an error if the stored value cannot be deserialized as `T`.
+///
+/// # Example
+///
+/// ```
+/// fn load_count(storage: &dyn eframe::Storage) -> eframe::Result<u32, ron::error::SpannedError> {
+///     Ok(eframe::try_get_value(storage, "count")?.unwrap_or_default())
+/// }
+/// ```
+#[cfg(feature = "ron")]
+pub fn try_get_value<T: serde::de::DeserializeOwned>(
+    storage: &dyn Storage,
+    key: &str,
+) -> Result<Option<T>, ron::error::SpannedError> {
+    profiling::function_scope!(key);
+    storage
+        .get_string(key)
+        .map(|value| ron::from_str(&value))
+        .transpose()
 }
 
 /// Serialize the given value as [RON](https://github.com/ron-rs/ron) and store with the given key.
@@ -1185,3 +1207,69 @@ pub fn set_value<T: serde::Serialize>(storage: &mut dyn Storage, key: &str, valu
 
 /// [`Storage`] key used for app
 pub const APP_KEY: &str = "app";
+
+#[cfg(all(test, feature = "ron"))]
+mod tests {
+    use super::{Storage, get_value, set_value, try_get_value};
+
+    #[derive(Default)]
+    struct MemoryStorage(std::collections::HashMap<String, String>);
+
+    impl Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn try_get_value_missing_key() {
+        let storage = MemoryStorage::default();
+        assert!(
+            matches!(try_get_value::<u32>(&storage, "missing"), Ok(None)),
+            "a missing key should not be an error"
+        );
+        assert_eq!(get_value::<u32>(&storage, "missing"), None);
+    }
+
+    #[test]
+    fn try_get_value_valid_value() {
+        let mut storage = MemoryStorage::default();
+        set_value(&mut storage, "value", &42_u32);
+        assert_eq!(try_get_value::<u32>(&storage, "value").unwrap(), Some(42));
+        assert_eq!(get_value::<u32>(&storage, "value"), Some(42));
+    }
+
+    #[test]
+    fn try_get_value_stored_none() {
+        let mut storage = MemoryStorage::default();
+        set_value(&mut storage, "value", &None::<u32>);
+        assert_eq!(
+            try_get_value::<Option<u32>>(&storage, "value").unwrap(),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn try_get_value_invalid_value() {
+        let mut storage = MemoryStorage::default();
+        for value in ["(", "\"not a number\""] {
+            storage.set_string("value", value.to_owned());
+            let expected = ron::from_str::<u32>(value);
+            let actual = try_get_value::<u32>(&storage, "value");
+            assert!(expected.is_err(), "invalid test input: {value}");
+            assert_eq!(actual, expected.map(Some));
+            assert_eq!(get_value::<u32>(&storage, "value"), None);
+            assert_eq!(storage.get_string("value").as_deref(), Some(value));
+        }
+    }
+}
