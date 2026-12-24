@@ -6,9 +6,12 @@
 //! The faces do not bound one another there, so each is a sheet of its own along that edge: the
 //! first keeps the edge with every other face that has a place round it, and each of the rest
 //! gets a copy of the edge. The two copies have the same curve, interval and vertices, so no
-//! point moves. Only a declared surface model is read so: a solid's shell with such an edge
-//! bounds no material that could be told, and stays refused. So does a surface model's shell that
-//! is closed without the faces lying on it: read as sheets, what it encloses would be lost.
+//! point moves. Closed shells that share a wall, each listing it, are two solids there: each has
+//! the wall's edges with its own two faces, and is closed as the file says.
+//!
+//! Only a declared surface model is read so: a solid's shell with such an edge bounds no material
+//! that could be told, and stays refused. So does a surface model's shell that is closed without
+//! the faces lying on it: read as sheets, what it encloses would be lost.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,7 +32,7 @@ struct Use {
 
 impl Assembly<'_> {
     /// Gives each face that lies on another along an edge of three or more uses an edge of its
-    /// own there ([`self`]). `pcs` and `forms` are the faces' pcurves and forms. Returns how many
+    /// own there, and each closed shell one for its two faces ([`self`]). `pcs` and `forms` are the faces' pcurves and forms. Returns how many
     /// edges were added. An edge whose uses have an order is left as it is, and so is one that
     /// has none for another reason, or one of a shell of `shells` that is closed without the faces
     /// lying on it: the read then refuses it by that reason.
@@ -45,10 +48,32 @@ impl Assembly<'_> {
                 curves += 1;
             }
         }
+        let mut closed: BTreeMap<usize, usize> = BTreeMap::new();
+        for (k, shell) in shells.iter().enumerate().filter(|(_, s)| self.closed(s)) {
+            closed.extend(shell.iter().map(|(f, _)| (*f as usize, k)));
+        }
+        // the edges to copy, each with the two uses a closed shell has of it
+        let mut whole = Vec::new();
         let mut parted = Vec::new();
-        for (e, uses) in uses {
+        for (e, mut uses) in uses {
             if uses.len() <= 2 || self.ordered(e, &uses, pcs, forms)? {
                 continue;
+            }
+            let mut of: BTreeMap<usize, Vec<Use>> = BTreeMap::new();
+            for u in &uses {
+                if let Some(k) = closed.get(&u.face) {
+                    of.entry(*k).or_default().push(*u);
+                }
+            }
+            of.retain(|_, own| own.len() == 2);
+            if !of.is_empty() {
+                uses.retain(|u| !closed.get(&u.face).is_some_and(|k| of.contains_key(k)));
+                // where no other face has the edge, the first shell keeps it
+                let keeps = usize::from(uses.is_empty());
+                whole.extend(of.into_values().skip(keeps).map(|own| (e, own)));
+                if uses.len() <= 2 || self.ordered(e, &uses, pcs, forms)? {
+                    continue;
+                }
             }
             let mut kept: Vec<Use> = Vec::new();
             let mut apart = Vec::new();
@@ -71,15 +96,18 @@ impl Assembly<'_> {
                 parted.retain(|(_, u)| !shell.iter().any(|(f, _)| *f as usize == u.face));
             }
         }
-        let added = parted.len();
-        for (e, u) in parted {
+        whole.extend(parted.into_iter().map(|(e, u)| (e, vec![u])));
+        let added = whole.len();
+        for (e, own_uses) in whole {
             let own = index(self.edges.len())?;
             let edge = self.edges.get(e as usize).cloned().ok_or("edge reference")?;
             self.edges.push(edge);
-            let Some(Bound::Edges(es)) = self.faces.get_mut(u.face).and_then(|f| f.loops.get_mut(u.bound)) else {
-                return Err("loop reference".into());
-            };
-            es.get_mut(u.at).ok_or("edge reference")?.0 = own;
+            for u in own_uses {
+                let Some(Bound::Edges(es)) = self.faces.get_mut(u.face).and_then(|f| f.loops.get_mut(u.bound)) else {
+                    return Err("loop reference".into());
+                };
+                es.get_mut(u.at).ok_or("edge reference")?.0 = own;
+            }
         }
         Ok(added)
     }

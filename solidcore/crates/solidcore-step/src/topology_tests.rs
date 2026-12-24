@@ -4512,6 +4512,54 @@ fn faces_of_a_surface_that_lie_on_each_other_are_separate_along_their_edge() {
     }
 }
 
+/// Two boxes 10 by 10, one 5 and one 7 high, the second on the first, as two closed shells of one
+/// surface model: the wall between them is listed in each, facing opposite ways, on the same four
+/// edges. Each edge of the wall had four faces with no order round it, so the model was refused, and
+/// read face by face it lost one copy of the wall. Each shell is a solid of its own now: 500 + 700
+/// mm3, 12 + 12 edges, on 12 corners.
+#[test]
+fn two_closed_shells_that_share_a_wall_are_two_solids() {
+    let mut w = W::default();
+    let at = |i: usize| [if i & 1 == 0 { 0.0 } else { 10.0 }, if i & 2 == 0 { 0.0 } else { 10.0 }, [0.0, 5.0, 12.0][i >> 2]];
+    let corners: Vec<(u64, V)> = (0..12).map(|i| (w.vertex(at(i)), at(i))).collect();
+    let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
+    let mut shells = Vec::new();
+    for low in [0, 4] {
+        let mut faces = Vec::new();
+        // each face's corners, counter-clockwise seen from outside, and its normal
+        for (ring, z, x) in [
+            ([0, 2, 3, 1], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+            ([4, 5, 7, 6], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0, 1, 5, 4], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([2, 6, 7, 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0, 4, 6, 2], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([1, 3, 7, 5], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ] {
+            let ring = ring.map(|i| i + low);
+            let mut uses = Vec::new();
+            for (k, &p) in ring.iter().enumerate() {
+                let q = ring[(k + 1) % 4];
+                let key = (p.min(q), p.max(q));
+                let e = *edges.entry(key).or_insert_with(|| w.line_edge(corners[key.0], corners[key.1], true, 1.0));
+                uses.push(w.oe(e, p == key.0));
+            }
+            let bound = w.bound(&uses, true, true);
+            let plane = w.plane(at(ring[0]), z, x);
+            faces.push(w.face(&[bound], plane, true));
+        }
+        shells.push(closed_shell(&mut w, &faces));
+    }
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(&shells)));
+    let s = one_solid(&w.file(&[model]));
+    assert!(!s.sheet);
+    assert_eq!(counts(&s.brep), [3, 2, 12, 24, 12]);
+    assert!(s.brep.edges.iter().all(|e| e.uses.len() == 2));
+    assert!(s.notes.iter().any(|n| n.starts_with("4 edges shared by faces that lie on each other")), "{:?}", s.notes);
+    let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+    let volume = body.volume(1e-9).unwrap();
+    assert!((volume - 1200.0).abs() < 1e-6, "{volume}");
+}
+
 /// A closed box with its top face written twice, in a surface model: the second lies on the first
 /// along all four edges. With edges of its own the box would be read as open sheets and its inside
 /// lost without a word, so the faces are not parted.

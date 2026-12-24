@@ -1587,7 +1587,7 @@ impl<'t> Assembly<'t> {
             let parted = self.part_stacked_faces(&shells, &pcs, &face_forms)?;
             if parted > 0 {
                 notes.push(format!(
-                    "{parted} edges shared by faces that lie on each other copied, so that each such face has its own there and the faces are separate sheets along it"
+                    "{parted} edges shared by faces that lie on each other copied, so that each such face, or each closed shell with such a wall, has its own there and is separate along it"
                 ));
             }
         }
