@@ -1930,11 +1930,17 @@ pub(super) struct Lookup<'a> {
 /// gives none ([`section_plane`]).
 pub(super) type SectionPlane = std::result::Result<Plane, String>;
 
+/// `plane` in the frame of a body placed by `frame`: what the kernel reads the body's edges against.
+/// `None` when the placement flattens it.
+fn plane_in_body(frame: &Mat, plane: &Plane) -> Option<Plane> {
+    mat_inverse(frame).and_then(|back| map_plane(&back, plane))
+}
+
 /// Where body `b`'s edge `index`, placed by `frame`, crosses `plane` (both in the design's frame),
 /// from the edge's exact curve, by the kernel: none for an edge the kernel holds no exact curve of.
 fn edge_plane_crossings(b: &ModelBody, frame: &Mat, index: usize, plane: &Plane) -> std::result::Result<Vec<Vec3>, String> {
     let Some(exact) = b.body.edge_exact(index) else { return Ok(Vec::new()) };
-    let local = mat_inverse(frame).and_then(|back| map_plane(&back, plane)).ok_or("its body isn't placed")?;
+    let local = plane_in_body(frame, plane).ok_or("its body isn't placed")?;
     // The interval is in the parameter of the form the kernel holds the edge as, when it has one.
     let curve = exact.form.as_ref().unwrap_or(&exact.curve);
     let hits = solidcraft_kernel::curves::piece_plane_crossings(&[(curve, exact.interval)], &local).map_err(|e| e.to_string())?;
@@ -2282,14 +2288,6 @@ struct NamedEdges {
     exact: bool,
     body: usize,
     frame: Mat,
-}
-
-impl Edges {
-    /// `plane` in the frame its body is placed in: what the kernel reads the body's edges against.
-    /// `None` when the placement flattens it.
-    fn in_body(&self, plane: &Plane) -> Option<Plane> {
-        mat_inverse(&self.frame).and_then(|back| map_plane(&back, plane))
-    }
 }
 
 /// One body's face names, read once for the leads a lost reference lists: the edge each blend face
@@ -2784,7 +2782,7 @@ impl<'a> Lookup<'a> {
         let face_on = || Status::Unmeasurable(format!("edge `{}` isn't a circle in this view (it isn't parallel to it)", edge.name));
         let (index, line) = piece;
         let through = Plane { origin: *line.first().ok_or_else(face_on)?, ..*basis };
-        let local = found.in_body(&through).ok_or_else(face_on)?;
+        let local = plane_in_body(&found.frame, &through).ok_or_else(face_on)?;
         let body = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let pieces = body.body.planar_edges_within(&local, &[*index], &mut 0).pop().flatten().ok_or_else(face_on)?;
         let not_round = || Status::Unmeasurable(format!("edge `{}` isn't a circle or an arc", edge.name));
@@ -2827,8 +2825,8 @@ impl<'a> Lookup<'a> {
         let index = found.indices.first().ok_or_else(|| Status::lost(format!("edge `{}` no longer exists", edge.name)))?;
         let body = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         // A placement is rigid, so the plane's coordinates are the same in the body's frame.
-        let local = mat_inverse(&found.frame).and_then(|back| map_plane(&back, basis));
-        let local = local.ok_or_else(|| Status::Unmeasurable(format!("edge `{}` can't be read where its body is placed", edge.name)))?;
+        let local = plane_in_body(&found.frame, basis)
+            .ok_or_else(|| Status::Unmeasurable(format!("edge `{}` can't be read where its body is placed", edge.name)))?;
         let curves = crate::project::projected_edge(body, &local, *index).map_err(|e| Status::Unmeasurable(e.to_string()))?;
         if curves.is_empty() || curves.iter().any(|curve| matches!(curve, LinkGeom::Point(_))) {
             return Err(Status::Unmeasurable(format!("edge `{}` is seen end on in this view, so it has no line there", edge.name)));

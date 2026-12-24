@@ -121,6 +121,24 @@ fn release(h: &mut Harness, at_point: egui::Pos2) {
     h.frames(3);
 }
 
+/// A drag on a sheet that can't be saved says why and is let go: the sheet shows the sketch as it is
+/// saved, and there is nothing to undo.
+#[test]
+fn a_drag_on_a_sheet_that_cant_be_saved_goes_back() {
+    for place in PLACES {
+        let mut h = sketching(place);
+        h.app.run("sketch.line", json!({"points": [[10, 10], [30, 25]]})).unwrap();
+        h.frames(3);
+        let (saved, steps) = (lines(&h), h.app.session.undo.len());
+        press_and_move(&mut h, [30.0, 25.0], [40.0, 10.0]);
+        assert!(h.app.session.sheet_sketch_drag().is_some(), "{place:?}: the drag is under way");
+        crate::viewport::save_sketch_drag(&mut h.app, &json!({"cancel": "a value it can't read"}));
+        assert!(h.app.session.sheet_sketch_drag().is_none(), "{place:?}: the drag is let go");
+        assert!(h.app.status.is_some(), "{place:?}: the status line says why");
+        assert_eq!((lines(&h), h.app.session.undo.len()), (saved, steps), "{place:?}");
+    }
+}
+
 /// While a point is dragged on a sheet the design isn't touched and nothing is rebuilt: only the sketch
 /// in hand is solved. Letting go saves the drag in one step, still without rebuilding the model.
 #[test]
