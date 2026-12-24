@@ -4855,6 +4855,24 @@ mod tests {
         assert!((got - whole).abs() < 2e-3 * whole, "{got} vs {whole}");
     }
 
+    /// #37535: `surface-sweep-crossing-0.71.0.sc`, a circle of radius 1 swept by SolidCraft 0.71.0
+    /// along 20 up y, a sharp corner, 5 along x, three quarters of a turn of radius 3 and 13 up,
+    /// crossing itself 2 from the corner, lost walls to that corner's mitre. It opens showing what
+    /// it saved; the rebuild has every wall, says so, and Undo shows it: 2π × (20 + 5 + 4.5π + 13).
+    #[test]
+    fn a_surface_sweep_crossing_itself_saved_by_0_71_without_walls_rebuilds_once() {
+        let mut s = opened_0_62_0("surface-sweep-crossing-0.71.0.sc");
+        let saved = area(&s, "T");
+        let whole = std::f64::consts::TAU * (38.0 + 4.5 * std::f64::consts::PI);
+        assert!(saved < 0.9 * whole, "shown as saved: {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("T came out differently"), "{said}");
+        assert!((area(&s, "T") - saved).abs() < 1e-9 * whole, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        let got = area(&s, "T");
+        assert!((got - whole).abs() < 2e-3 * whole, "{got} vs {whole}");
+    }
+
     /// A cylindrical wall's seam is used twice by its face; only the two circular rims are open.
     #[test]
     fn stitch_does_not_count_a_periodic_seam_as_open() {

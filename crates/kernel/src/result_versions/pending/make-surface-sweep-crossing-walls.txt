@@ -1,0 +1,1 @@
+make: a Surface Sweep whose path comes back close to one of its sharp corners keeps the walls that are not that corner's (#37535)

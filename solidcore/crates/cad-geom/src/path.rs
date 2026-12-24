@@ -395,6 +395,144 @@ impl PathSpan {
         Some(walked)
     }
 
+    /// Whether, further than `from` along `spans` (each starting where the one before ends, lengths
+    /// measured from the first's start), the path has a point both no more than `clear` beyond the
+    /// plane through `corner` square to the unit `normal`, on the side the normal points to, and no
+    /// further than `within` from `corner`: whether it comes back to where a mitre there cuts.
+    ///
+    /// Both distances change no faster than the arc length, so each step goes as far as the path
+    /// still needs. A step is at least a sixteenth of `clear`, so only a point that far inside both
+    /// limits is certain to be found. `true` where that cannot be measured.
+    #[must_use]
+    pub fn comes_back(
+        spans: &[PathSpan],
+        from: f64,
+        corner: Vec3,
+        normal: Vec3,
+        clear: f64,
+        within: f64,
+    ) -> bool {
+        /// The most steps taken; past them the path counts as coming back.
+        const MOST: usize = 4096;
+        let least = clear / 16.0;
+        if least.is_nan() || least <= 0.0 {
+            return true;
+        }
+        let mut walked = 0.0;
+        let mut at = from;
+        let mut steps = 0;
+        for span in spans {
+            let span = span.plain();
+            let Some(length) = span.length() else {
+                return true;
+            };
+            while at < walked + length {
+                let f = if length > 0.0 {
+                    (at - walked) / length
+                } else {
+                    1.0
+                };
+                let Some((p, _)) = span.along(f) else {
+                    return true;
+                };
+                let beyond = crate::vector::dot((p - corner).into(), normal.into());
+                let short = (beyond - clear).max(len3(p - corner) - within);
+                if short <= 0.0 || steps >= MOST {
+                    return true;
+                }
+                steps += 1;
+                at += short.max(least);
+            }
+            walked += length;
+        }
+        false
+    }
+
+    /// The path of `spans` split at each length of `at` along it (from the first span's start):
+    /// each part with the lengths it runs from and to. A split at a joint falls between the two
+    /// spans, and one within 10⁻⁶ of an end or of the split before it is left out. `None` for a
+    /// path with a free-form span, which is not split here.
+    #[must_use]
+    pub fn split_by_length(
+        spans: &[PathSpan],
+        at: &[f64],
+    ) -> Option<Vec<(f64, f64, Vec<PathSpan>)>> {
+        const JOINT: f64 = 1e-6;
+        let mut at: Vec<f64> = at.to_vec();
+        at.sort_by(f64::total_cmp);
+        let mut next = at.into_iter().peekable();
+        let mut parts = Vec::new();
+        let mut part = Vec::new();
+        let (mut from, mut walked) = (0.0, 0.0);
+        for span in spans {
+            let mut rest = span.plain();
+            if !matches!(rest, PathSpan::Line { .. } | PathSpan::Arc { .. }) {
+                return None;
+            }
+            let length = rest.length()?;
+            // how much of this span is in parts already closed
+            let mut done = 0.0;
+            while let Some(x) = next.next_if(|x| *x <= walked + length - JOINT) {
+                if x - from <= JOINT {
+                    continue;
+                }
+                if x - (walked + done) > JOINT {
+                    let (head, tail) = rest.split((x - walked - done) / (length - done))?;
+                    part.push(head);
+                    rest = tail;
+                    done = x - walked;
+                }
+                parts.push((from, x, std::mem::take(&mut part)));
+                from = x;
+            }
+            part.push(rest);
+            walked += length;
+        }
+        parts.push((from, walked, part));
+        Some(parts)
+    }
+
+    /// A sketch line or arc as the line or arc in space it is; any other span as it is.
+    fn plain(&self) -> PathSpan {
+        match *self {
+            PathSpan::Curve {
+                plane,
+                seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
+            } => PathSpan::of_sketch(&plane, &seg),
+            other => other,
+        }
+    }
+
+    /// A line or an arc cut in two the share `f` of the way along it; `None` for any other span.
+    fn split(&self, f: f64) -> Option<(PathSpan, PathSpan)> {
+        let (mid, _) = self.along(f)?;
+        match *self {
+            PathSpan::Line { a, b } => {
+                Some((PathSpan::Line { a, b: mid }, PathSpan::Line { a: mid, b }))
+            }
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => Some((
+                PathSpan::Arc {
+                    a,
+                    center,
+                    axis,
+                    angle: angle * f,
+                },
+                PathSpan::Arc {
+                    a: mid,
+                    center,
+                    axis,
+                    angle: angle * (1.0 - f),
+                },
+            )),
+            PathSpan::Curve { .. } | PathSpan::Bezier(_) => None,
+        }
+    }
+
     /// Whether `p` lies on or beyond the plane through `corner` square to `normal`, on the side
     /// the normal points to, and no further than `reach` from the corner: what a mitre there cuts
     /// away of a wall, whose path may cross the plane again further off.
@@ -669,6 +807,47 @@ mod tests {
         let s = PathSpan::length_until_beyond([round], Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 1.0);
         let (s, want) = (s.unwrap(), std::f64::consts::FRAC_PI_3);
         assert!(s >= want - 1e-12 && s <= want + 1.0 / 16.0, "{s}");
+    }
+
+    /// A path from the origin 10 along x, then 3 up y, then 10 back: past length 4 it is at
+    /// least 4 from the origin until the way back, which ends at (0, 3), 3 from it and 0 beyond
+    /// a plane square to x. So it comes back within 3.5 and 1 of the plane, not within 2.5.
+    /// Split 4 and 11.5 along (on the first span, and half way up the second, which is 10 to 13
+    /// along), it is three parts, 0–4, 4–11.5 and 11.5–23; a split at the joint 10 along cuts no
+    /// span, and one at the end is left out.
+    #[test]
+    fn a_path_that_comes_back_is_found_and_split_by_length() {
+        let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let line = |a: Vec3, b: Vec3| PathSpan::Line { a, b };
+        let path = [
+            line(p(0.0, 0.0), p(10.0, 0.0)),
+            line(p(10.0, 0.0), p(10.0, 3.0)),
+            line(p(10.0, 3.0), p(0.0, 3.0)),
+        ];
+        let x = p(1.0, 0.0);
+        assert!(PathSpan::comes_back(&path, 4.0, Vec3::ZERO, x, 1.0, 3.5));
+        assert!(!PathSpan::comes_back(&path, 4.0, Vec3::ZERO, x, 1.0, 2.5));
+        let parts = PathSpan::split_by_length(&path, &[11.5, 4.0]).unwrap();
+        let ran: Vec<(f64, f64, usize)> = parts.iter().map(|(a, b, s)| (*a, *b, s.len())).collect();
+        assert_eq!(ran, [(0.0, 4.0, 1), (4.0, 11.5, 2), (11.5, 23.0, 2)]);
+        let joint = PathSpan::split_by_length(&path, &[10.0, 23.0]).unwrap();
+        let ran: Vec<(f64, f64, usize)> = joint.iter().map(|(a, b, s)| (*a, *b, s.len())).collect();
+        assert_eq!(ran, [(0.0, 10.0, 1), (10.0, 23.0, 2)]);
+        // a half circle of radius 2 (2π long) cut in the middle: two quarters
+        let round = PathSpan::Arc {
+            a: Vec3::ZERO,
+            center: p(0.0, 2.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: std::f64::consts::PI,
+        };
+        let parts = PathSpan::split_by_length(&[round], &[std::f64::consts::PI]).unwrap();
+        let ends: Vec<Vec3> = parts
+            .iter()
+            .flat_map(|(_, _, s)| s)
+            .map(PathSpan::end)
+            .collect();
+        assert_eq!(ends.len(), 2);
+        assert!(len3(ends[0] - p(2.0, 2.0)) < 1e-12 && len3(ends[1] - p(0.0, 4.0)) < 1e-12);
     }
 
     /// A mitre at the origin whose normal is x, reaching 2: a point on its plane or beyond it is
