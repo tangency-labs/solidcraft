@@ -46,6 +46,45 @@ fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
     chord / (2.0 * crate::math::det::sin(wedge / 2.0))
 }
 
+/// The radius of the round of edge `e` of `b` whose band is the band of an equal chamfer
+/// `distance` back along each face, at the edge's middle: both reach `r tan(wedge / 2)` from the
+/// edge. Not finite where the faces are tangent along the edge.
+///
+/// # Errors
+/// Those of reading the faces' normals along the edge.
+pub fn chamfer_radius(k: &Kernel, b: &mut Brep, e: EdgeId, distance: f64) -> Result<f64> {
+    Ok(radius_of_band(distance, wedge_at_middle(k, b, e)?))
+}
+
+/// [`chamfer_radius`] between faces whose outward normals are `wedge` apart.
+fn radius_of_band(width: f64, wedge: f64) -> f64 {
+    width / crate::math::det::tan(wedge / 2.0)
+}
+
+/// How far back along the second face of edge `e` of `b` a chamfer reaches that starts `distance`
+/// back along the first and leans `angle` to it, at the edge's middle. Not positive, or not
+/// finite, where it does not meet the second face.
+///
+/// # Errors
+/// Those of reading the faces' normals along the edge.
+pub fn chamfer_second(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    distance: f64,
+    angle: f64,
+) -> Result<f64> {
+    Ok(second_leg(distance, angle, wedge_at_middle(k, b, e)?))
+}
+
+/// [`chamfer_second`] between faces whose outward normals are `wedge` apart: the chamfer's section
+/// is a triangle with the angle `pi - wedge` at the edge and `angle` at the first face, so
+/// `wedge - angle` is left at the second, and the sides are as the sines across from them.
+fn second_leg(distance: f64, angle: f64, wedge: f64) -> f64 {
+    use crate::math::det::sin;
+    distance * sin(angle) / sin(wedge - angle)
+}
+
 /// The islands of `b` whose rim reaches into the band of the round of radius `r` on each
 /// picked edge `e` (each found once).
 ///
@@ -423,7 +462,7 @@ pub(crate) fn in_material(k: &Kernel, b: &Brep, points: &[Point3]) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{band_width, probe_step, radius_of_chord};
+    use super::{band_width, probe_step, radius_of_band, radius_of_chord, second_leg};
 
     /// A twentieth of the depth, clear of the far face's zone where that is too little, and
     /// never past the middle.
@@ -451,6 +490,27 @@ mod tests {
             let chord = 2.0 * d * crate::math::det::cos(wedge / 2.0);
             let w = band_width(radius_of_chord(chord, wedge), wedge);
             assert!((w - d).abs() < 1e-12, "{degrees}: {w}");
+        }
+    }
+
+    /// The round standing for a chamfer has the chamfer's own distance for its band.
+    #[test]
+    fn a_chamfers_band_is_its_distance_wide() {
+        for degrees in [30.0_f64, 90.0, 150.0] {
+            let wedge = degrees.to_radians();
+            let w = band_width(radius_of_band(3.0, wedge), wedge);
+            assert!((w - 3.0).abs() < 1e-12, "{degrees}: {w}");
+        }
+    }
+
+    /// At a square edge a chamfer 3 back at 30 degrees reaches 3 tan 30 = sqrt(3) along the
+    /// other face. Where the faces meet at 60 degrees (normals 120 apart), one 3 back at 60
+    /// degrees closes an equilateral triangle, 3 along both.
+    #[test]
+    fn a_chamfers_angle_gives_its_reach_along_the_second_face() {
+        for (angle, wedge, reach) in [(30.0_f64, 90.0_f64, 3.0_f64.sqrt()), (60.0, 120.0, 3.0)] {
+            let got = second_leg(3.0, angle.to_radians(), wedge.to_radians());
+            assert!((got - reach).abs() < 1e-12, "{angle} at {wedge}: {got}");
         }
     }
 }

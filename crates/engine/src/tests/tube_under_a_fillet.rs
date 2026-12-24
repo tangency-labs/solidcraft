@@ -91,6 +91,39 @@ fn a_chamfer_over_a_hole_that_nicks_the_wall_is_built() {
     assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
 }
 
+/// The same with a wider hole and chamfer: a wall leaning 68.69° over the floor, a hole of radius
+/// 1.195 with its axis 2.0895 from the foot, cut from below up to 2.317 above the floor, and a
+/// chamfer of 4.24. The hole's near side is 0.8945 from the foot, where the wall is 2.2931 up, so
+/// the hole nicks it. By hand: the chamfer's triangle, 4.24² sin 68.69° / 2 along 30, less the
+/// hole's column, is 238.1553 mm³.
+#[test]
+fn a_chamfer_over_a_wide_hole_that_nicks_the_wall_is_built() {
+    let mut s = Session::default();
+    let lean = 68.69_f64.to_radians();
+    let (radius, axis, size) = (1.195, 2.0895, 4.24);
+    let top = [-10.0 * lean.det_cos(), 10.0 * lean.det_sin()];
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-25, -12], [25, -12], [25, top[1]], top, [0, 0], [-25, 0]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+    run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 16.317, "base": [12, -axis, -14], "axis": [0, 0, 1], "operation": "cut"}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": size}));
+    // the hole's column in strips across it, up to the wall or to the chamfer, as above
+    let strips = 20_000_u32;
+    let column: f64 = (0..strips)
+        .map(|i| {
+            let across = radius * (2.0 * (f64::from(i) + 0.5) / f64::from(strips) - 1.0);
+            let y = axis - across;
+            let height = (y * lean.det_tan()).min((size - y) * lean.det_sin() / (1.0 - lean.det_cos()));
+            2.0 * (radius * radius - across * across).sqrt() * height * 2.0 * radius / f64::from(strips)
+        })
+        .sum();
+    let added = volume(&mut s) - before;
+    let expected = 0.5 * size * size * lean.det_sin() * 30.0 - column;
+    assert!((expected - 238.1553).abs() < 1e-3, "by hand: {expected}");
+    assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
+}
+
 /// `chamfer-filled-tube-bore-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`):
 /// the block under a wall that leans over its floor, with a tube of radius 0.5 standing 0.2 above
 /// the floor, a bore of radius 0.25 from 5 below the floor up through the wall, and a chamfer of

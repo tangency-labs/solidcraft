@@ -12,6 +12,7 @@
 use cad_geom::Aabb3;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
+use super::band_features::{holes_read_when_finished, holes_refused};
 use super::{CarriedFace, FillPastRim, RimBound};
 
 /// A boolean of [`CarryOnOps::boolean`].
@@ -203,12 +204,15 @@ fn blended_within<O: CarryOnOps>(
 
 /// Whether the material `added` to the body reaches behind `c`'s other face, where a blend adds none
 /// ([`CarriedFace::behind_other`]): the slab cut a bore through that face in two, and the blend
-/// filled the end past the slab as a pocket. `false` where the other face is no plane, or where a
-/// step fails.
-fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, room: f64) -> bool {
-    let Some(behind) = c.behind_other(room) else {
-        return false;
-    };
+/// filled the end past the slab as a pocket. `None` where that cannot be read: the other face is no
+/// plane, or a step fails.
+fn fills_behind_other<O: CarryOnOps>(
+    ops: &O,
+    c: &CarriedFace,
+    added: &O::Body,
+    room: f64,
+) -> Option<bool> {
+    let behind = c.behind_other(room)?;
     let plane = Plane {
         origin: v(c.origin),
         x: Vec3::new(behind.x.x, behind.x.y, behind.x.z),
@@ -219,12 +223,16 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
         holes: vec![],
     };
     let [from, to] = behind.along;
-    let Ok(space) = ops.extrude(&plane, &[region], from, to) else {
-        return false;
-    };
-    space
-        .iter()
-        .any(|s| matches!(ops.boolean(added, s, CarryOnBool::Intersect), Ok(Some(_))))
+    let space = ops.extrude(&plane, &[region], from, to).ok()?;
+    let mut all_read = !space.is_empty();
+    for s in &space {
+        match ops.boolean(added, s, CarryOnBool::Intersect) {
+            Ok(Some(_)) => return Some(true),
+            Ok(None) => {}
+            Err(_) => all_read = false,
+        }
+    }
+    all_read.then_some(false)
 }
 
 /// A concave blend on one straight edge whose contact line runs off the flat face it rolls on,
@@ -246,6 +254,14 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
 /// ([`fills_behind_other`]), gives way to the next. `Ok(None)` where no face builds and none
 /// failed at a later step.
 ///
+/// Where no face builds, each whose chamfer was refused for a hole it would fill is tried once
+/// more, and the hole read on the finished part. The blend adds that material on a body whose
+/// carried face has no openings, and what stands over them is then left out: a hole through that
+/// face that also cuts a little into the other face leaves a pocket there, which is filled at
+/// first and open in the end. What is left out stands over an opening or past the face's outline,
+/// so a hole of the other face is filled in the end exactly where material is kept behind that
+/// face. A face where some is, or where that cannot be read, gives way again.
+///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
 pub fn carry_on<O: CarryOnOps>(
@@ -255,8 +271,10 @@ pub fn carry_on<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
-    // `Err(None)`: the face does not apply.
-    let carry = |c: &CarriedFace| -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
+    // `Err(None)`: the face does not apply. `holes_last`: holes are read on the finished part.
+    let carry = |c: &CarriedFace,
+                 holes_last: bool|
+     -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
         let plane = Plane {
             origin: v(c.origin),
             x: v(c.along),
@@ -280,7 +298,12 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
+        let rounded = if holes_last {
+            holes_read_when_finished(|| blend(&carried))
+        } else {
+            blend(&carried)
+        }
+        .map_err(|_| None)?;
         let rolled_onto_other = ops
             .rolled_off_other_face(c, &carried, &rounded)
             .map_err(failed("checking the rolled face"))?;
@@ -356,7 +379,8 @@ pub fn carry_on<O: CarryOnOps>(
                 (joined, added, false)
             }
         };
-        if added.is_some_and(|added| fills_behind_other(ops, c, &added, room.room)) {
+        let filled = added.and_then(|added| fills_behind_other(ops, c, &added, room.room));
+        if filled.unwrap_or(holes_last) {
             return Err(None);
         }
         let joined = ops
@@ -383,13 +407,22 @@ pub fn carry_on<O: CarryOnOps>(
         }
     };
     let mut first = None;
+    let mut over_holes = Vec::new();
     for c in found {
-        match carry(c) {
+        let refused = holes_refused();
+        match carry(c, false) {
             Ok(b) => return Ok(Some(b)),
+            Err(None) if holes_refused() != refused => over_holes.push(c),
             Err(None) => {}
             Err(Some(f)) => {
                 first.get_or_insert(f);
             }
+        }
+    }
+    // (one that fails here leaves the refusal that names the hole)
+    for c in over_holes {
+        if let Ok(b) = carry(c, true) {
+            return Ok(Some(b));
         }
     }
     first.map_or(Ok(None), Err)

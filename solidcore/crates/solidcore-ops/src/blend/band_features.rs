@@ -1,6 +1,6 @@
-//! Holes and bosses standing inside a round's band (SCX's `kept-hole-in-rim-band-loses-void`,
-//! `concave-band-boss-lost`, `concave-fill-hole-filled`; solidcraft#33635, #33636, #33637):
-//! a safety net until the kernel keeps them.
+//! Holes and bosses standing inside a round's or a chamfer's band (SCX's
+//! `kept-hole-in-rim-band-loses-void`, `concave-band-boss-lost`, `concave-fill-hole-filled`;
+//! solidcraft#33635, #33636, #33637): a safety net until the kernel keeps them.
 //!
 //! The kernel keeps a feature whose footprint is an inner loop of a face a round rolls on
 //! (`FilletSession::keep_features_in_bands`), but not every one: a hole's void lost under a
@@ -14,16 +14,53 @@
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
-//! Only rounds of one size along each edge (constant radius, chord length, and
-//! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
-//! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
+//! Only blends of one size along each edge without setbacks or edge turns are watched (rounds of
+//! constant radius, of a chord length, and curvature-continuous ones, solidcraft#36692; chamfers
+//! by one distance, by two, and by a distance and an angle), and only when an island reaches into
+//! a band. Every blend that keeps its islands, and every refusal, is as before.
+//!
+//! A chamfer made on a body that only stands in for the asked one, of which a part is kept, may
+//! fill a hole there that the finished part keeps open. Its caller reads the finished part
+//! instead ([`holes_read_when_finished`]).
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
+use solidcore::blend::band_islands::{
+    chamfer_radius, chamfer_second, chord_radius, holds_more, islands_in_band,
+};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
+use solidcore::{Brep, Kernel};
 
 use crate::body::Body;
 use crate::{Error, Order, PointClass, Result};
+
+thread_local! {
+    /// How many chamfers this thread has refused for a hole ([`holes_refused`]).
+    static HOLES_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`holes_read_when_finished`] is running on this thread.
+    static HOLES_READ_LATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How many chamfers this thread has refused because they would fill a hole inside their band (a
+/// count that only grows): a caller that sees it unchanged across a refused chamfer knows that
+/// no hole was the reason.
+pub(super) fn holes_refused() -> u64 {
+    HOLES_REFUSED.with(std::cell::Cell::get)
+}
+
+/// `f`, with the chamfers it makes on this thread not refused for a hole they fill, for a caller
+/// that keeps only a part of what they add and reads there whether a hole is filled. A boss is
+/// watched as ever, and so is all a round would lose.
+pub(super) fn holes_read_when_finished<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            HOLES_READ_LATER.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(HOLES_READ_LATER.with(|c| c.replace(true)));
+    f()
+}
 
 /// What a feature inside a round's band is ([`Error::BandFeatureLost`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,8 +71,52 @@ pub enum BandFeatureKind {
     Boss,
 }
 
-/// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
-/// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
+/// The sizes of a watched blend, which its bands are read from.
+#[derive(Clone, Copy)]
+pub(super) enum Sizes<'a> {
+    /// [`super::blend`]'s: a radius, a chord's width or a chamfer's distance as the kind reads
+    /// it, one for every edge or one an edge.
+    Blend(super::Blend, &'a [f64]),
+    /// [`super::chamfer_sides`]' distance along one face, and its second size.
+    Sides(f64, super::ChamferSecond),
+}
+
+impl Sizes<'_> {
+    /// Whether they are a chamfer's.
+    fn of_chamfer(self) -> bool {
+        matches!(
+            self,
+            Sizes::Blend(super::Blend::Chamfer, _) | Sizes::Sides(..)
+        )
+    }
+
+    /// The radius of the round whose band on edge `e` of `b`, the `i`th picked, is as wide as
+    /// this blend's: of a chamfer's two sides, the wider one's.
+    fn radius(self, k: &Kernel, b: &mut Brep, i: usize, e: EdgeId) -> solidcore::Result<f64> {
+        match self {
+            Sizes::Blend(kind, sizes) => {
+                let i = if sizes.len() == 1 { 0 } else { i };
+                let size = sizes.get(i).copied().unwrap_or(0.0);
+                match kind {
+                    super::Blend::Chord => chord_radius(k, b, e, size),
+                    super::Blend::Chamfer => chamfer_radius(k, b, e, size),
+                    // a curvature-continuous round's rails are those of the ball of its radius
+                    super::Blend::Round | super::Blend::Curvature => Ok(size),
+                }
+            }
+            Sizes::Sides(first, second) => {
+                let second = match second {
+                    super::ChamferSecond::Distance(d) => d,
+                    super::ChamferSecond::Angle(a) => chamfer_second(k, b, e, first, a)?,
+                };
+                chamfer_radius(k, b, e, first.max(second))
+            }
+        }
+    }
+}
+
+/// A blend of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
+/// `sizes`, refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
 /// when no island reaches into a band, for the caller to blend as before.
 ///
 /// Where one does, each island's probe is classified against the body (a hole's in its void,
@@ -49,14 +130,13 @@ pub enum BandFeatureKind {
 ///
 /// # Errors
 /// Those of `normal`; [`Error::BandFeatureLost`]; the classifications'.
-pub(super) fn round_over(
+pub(super) fn blend_over<T>(
     body: &Body,
     order: Option<&Order>,
-    kind: super::Blend,
     edges: &[usize],
-    sizes: &[f64],
-    normal: impl FnOnce(&Body, &Order) -> Result<super::Blended>,
-) -> Result<Option<super::Blended>> {
+    sizes: Sizes<'_>,
+    normal: impl FnOnce(&Body, &Order) -> Result<T>,
+) -> Result<Option<T>> {
     let order = order.cloned().unwrap_or_else(|| body.own_order());
     // first, without a copy: a face the round rolls on that holds more than a plain face's
     // boundary ([`holds_more`]); none, and the blend is made as before
@@ -82,24 +162,10 @@ pub(super) fn round_over(
     let Ok(picks) = super::each_once(&input.edges, edges) else {
         return Ok(None);
     };
-    let one = sizes.len() == 1;
-    let mut picked: Vec<(EdgeId, f64)> = picks
-        .iter()
-        .enumerate()
-        .map(|(i, &e)| {
-            (
-                e,
-                sizes.get(if one { 0 } else { i }).copied().unwrap_or(0.0),
-            )
-        })
-        .collect();
     let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
-        // the band of a chord's round is its circle's; a curvature-continuous round's rails are
-        // those of the ball of its radius
-        if kind == super::Blend::Chord {
-            for (e, size) in &mut picked {
-                *size = chord_radius(k, b, *e, *size)?;
-            }
+        let mut picked: Vec<(EdgeId, f64)> = Vec::new();
+        for (i, &e) in picks.iter().enumerate() {
+            picked.push((e, sizes.radius(k, b, i, e)?));
         }
         let found = islands_in_band(k, b, &picked)?;
         Ok((!found.is_empty()).then_some(found))
@@ -110,6 +176,7 @@ pub(super) fn round_over(
         Ok(None) | Err(_) => return Ok(None),
     };
     // each island watched by its probe: a hole's in its void, a boss's in its material
+    let holes_later = sizes.of_chamfer() && HOLES_READ_LATER.with(std::cell::Cell::get);
     let mut watched = Vec::new();
     for island in islands {
         let kind = match copy.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
@@ -117,6 +184,9 @@ pub(super) fn round_over(
             Ok(PointClass::Inside) => BandFeatureKind::Boss,
             _ => continue,
         };
+        if holes_later && kind == BandFeatureKind::Hole {
+            continue;
+        }
         watched.push((kind, island));
     }
     if watched.is_empty() {
@@ -139,6 +209,9 @@ pub(super) fn round_over(
             BandFeatureKind::Boss => now == PointClass::Outside,
         };
         if lost {
+            if sizes.of_chamfer() && *kind == BandFeatureKind::Hole {
+                HOLES_REFUSED.with(|c| c.set(c.get().wrapping_add(1)));
+            }
             return Err(Error::BandFeatureLost {
                 kind: *kind,
                 at: [island.at.x, island.at.y, island.at.z],

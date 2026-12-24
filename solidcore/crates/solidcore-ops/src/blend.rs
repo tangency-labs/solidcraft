@@ -3774,17 +3774,18 @@ fn blend_impl_tried(
             )
         })
     };
-    // a round over a hole or boss inside its band: refused where it would lose it
+    // a blend over a hole or boss inside its band: refused where it would lose it
     // ([`band_features`], solidcraft#33635-#33637, #36692)
-    let over = if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
-        && setbacks.is_empty()
+    let over = if setbacks.is_empty()
         && edge_turns.is_empty()
         && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
     {
         // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
-        // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
-        band_features::round_over(body, order, kind, edges, sizes, |copy, copy_order| {
-            build(copy, Some(copy_order), sizes)
+        // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did; and
+        // the plain path's second try of a chamfer
+        let watched = band_features::Sizes::Blend(kind, sizes);
+        band_features::blend_over(body, order, edges, watched, |copy, copy_order| {
+            held_or_one_offset(copy, || build(copy, Some(copy_order), sizes))
         })
     } else {
         Ok(None)
@@ -10189,9 +10190,27 @@ fn chamfer_sides_impl(
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
-    match chamfer_sides_by_executives(
-        body, order, edges, along, distance, second, contract, in_turn,
-    ) {
+    let build = |body: &Body, order: Option<&crate::Order>| {
+        chamfer_sides_by_executives(
+            body, order, edges, along, distance, second, contract, in_turn,
+        )
+    };
+    // refused where it would lose a hole or boss inside its band, as the chamfer of one distance
+    // ([`band_features`]); a turn's is watched by the whole of them
+    let over = if in_turn == InTurn::No {
+        let sizes = band_features::Sizes::Sides(distance, second);
+        band_features::blend_over(body, order, edges, sizes, |copy, copy_order| {
+            build(copy, Some(copy_order))
+        })
+    } else {
+        Ok(None)
+    };
+    let made = match over {
+        Ok(Some(())) => Ok(()),
+        Err(e) => Err(e),
+        Ok(None) => build(body, order),
+    };
+    match made {
         Err(refused) if equal && in_turn == InTurn::No => {
             let each = vec![distance; edges.len()];
             cut_where_refused(body, order, edges, &each, contract, None, refused).map(|_| ())

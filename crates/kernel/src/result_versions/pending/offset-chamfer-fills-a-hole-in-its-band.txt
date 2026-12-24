@@ -1,0 +1,1 @@
+offset: a chamfer put back by a face move, as in the chamfer: one over a blind hole or a pin beside its edge keeps the hole open, or is refused naming what it would remove

@@ -1232,6 +1232,119 @@ fn a_rim_round_that_lost_a_hole_saved_by_0_67_1_reopens_to_its_refusal() {
     assert!((volume(&mut s) - unrounded).abs() < 1e-6 * unrounded, "the rebuild keeps the hole: {}", volume(&mut s));
 }
 
+/// A floor 30 x 65 x 12 under z 0 with a wall 30 x 25 x 22 standing on it from y 0 on (39900 mm3),
+/// and a blind hole of radius 1, 3 deep, in the floor, its axis `off` from the wall.
+fn wall_beside_a_hole(s: &mut Session, off: f64) {
+    run(s, "solid.box", json!({"corner": [0, -40, -12], "length": 30, "width": 65, "height": 12, "body_name": "B"}));
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 25, "height": 22, "operation": "join", "targets": ["B"]}));
+    run(s, "solid.cylinder", json!({"radius": 1, "height": 3.4, "base": [10, -off, -3], "axis": [0, 0, 1], "operation": "cut", "targets": ["B"]}));
+}
+
+/// The volume of [`wall_beside_a_hole`] with a chamfer along the wall's foot, `floor` back along
+/// the floor and `wall` up the wall, and the hole open through it: 39900, the chamfer's prism
+/// `floor wall / 2` along 30, less the hole. The chamfer's face is flat, so over a hole wholly
+/// under it the column through it is as high on the whole as at the hole's axis.
+fn chamfered_beside_a_hole(off: f64, floor: f64, wall: f64) -> f64 {
+    39900.0 + 15.0 * floor * wall - PI * (3.0 + wall * (1.0 - off / floor))
+}
+
+/// A chamfer along a wall's foot wider than a blind hole beside the wall filled the hole to its
+/// floor with no message (40035 for the first), whichever way its size is given. It is the
+/// chamfer first and the hole after it. A hole clear of the chamfer is as it was.
+#[test]
+fn a_chamfer_along_a_walls_foot_keeps_a_hole_beside_the_wall_open() {
+    for (off, size, floor, wall) in [
+        (1.002, json!({"distance": 3}), 3.0, 3.0),
+        (1.002, json!({"distance": 5}), 5.0, 5.0),
+        (1.2, json!({"distance": 3}), 3.0, 3.0),
+        (1.2, json!({"distance": 3, "distance2": 2}), 3.0, 2.0),
+        (1.2, json!({"distance": 3, "angle": 45}), 3.0, 3.0),
+    ] {
+        let mut s = Session::default();
+        wall_beside_a_hole(&mut s, off);
+        let mut params = size.clone();
+        params["body"] = json!("B");
+        params["edges"] = json!([[3, 0, 0]]);
+        run(&mut s, "solid.chamfer", params);
+        let (got, expected) = (volume(&mut s), chamfered_beside_a_hole(off, floor, wall));
+        assert!((got - expected).abs() < 1e-4, "{off}, {size}: {got} against {expected}");
+    }
+    let mut s = Session::default();
+    wall_beside_a_hole(&mut s, 6.0);
+    run(&mut s, "solid.chamfer", json!({"body": "B", "edges": [[3, 0, 0]], "distance": 3}));
+    let (got, expected) = (volume(&mut s), 39900.0 + 135.0 - 3.0 * PI);
+    assert!((got - expected).abs() < 1e-6, "clear of the chamfer: {got} against {expected}");
+}
+
+/// The same with a hole only 0.4193 deep: a block 40 x 30 x 10 with a wall 40 x 10 x 12 on it
+/// (16800 mm3), and a chamfer of 4 (320 mm3) over a hole of radius 1.3317, 2.4932 from the wall.
+#[test]
+fn a_chamfer_keeps_a_shallow_hole_open() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, -12.4932, 9.5807], "radius": 1.3317, "height": 20, "axis": "Z", "operation": "cut"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 4}));
+    let expected = 16800.0 + 320.0 - PI * 1.3317 * 1.3317 * (0.4193 + 4.0 - 2.4932);
+    let got = volume(&mut s);
+    assert!((got - expected).abs() < 1e-4, "{got} against {expected}");
+}
+
+/// A blind hole in the floor and another in the wall, both under one chamfer of 3. Built with the
+/// floor carried on, the chamfer fills the hole in the wall, and with the wall carried on, the one
+/// in the floor. So it is refused, naming a hole, and the part stays as it was.
+#[test]
+fn a_chamfer_over_holes_in_the_floor_and_the_wall_is_refused() {
+    let mut s = Session::default();
+    wall_beside_a_hole(&mut s, 1.2);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 1, "height": 3.4, "base": [20, 3, 1.2], "axis": [0, -1, 0], "operation": "cut", "targets": ["B"]}),
+    );
+    let before = volume(&mut s);
+    assert!((before - (39900.0 - 6.0 * PI)).abs() < 1e-6, "two holes, each 3 deep: {before}");
+    let e = s.execute("solid.chamfer", &json!({"body": "B", "edges": [[3, 0, 0]], "distance": 3})).unwrap_err().to_string();
+    assert!(e.contains("hole inside its band"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+}
+
+/// A pin 2 high beside the wall stands out of a chamfer of 3 there. The chamfer took it away with
+/// no message; it is refused, naming the pin, and the part stays as it was.
+#[test]
+fn a_chamfer_that_would_take_a_pin_away_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -40, -12], "length": 30, "width": 65, "height": 12, "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 25, "height": 22, "operation": "join", "targets": ["B"]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 0.5, "height": 3, "base": [10, -2, -1], "axis": [0, 0, 1], "operation": "join", "targets": ["B"]}),
+    );
+    let before = volume(&mut s);
+    let e = s.execute("solid.chamfer", &json!({"body": "B", "edges": [[3, 0, 0]], "distance": 3})).unwrap_err().to_string();
+    assert!(e.contains("boss inside its band"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+}
+
+/// `chamfer-filled-hole-beside-a-wall-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save`): [`wall_beside_a_hole`] with the hole 0.002 clear of the wall, and a chamfer of 3,
+/// which filled the hole: 39900 + 135. Opened, it is shown as saved. The rebuild says it came out
+/// differently and keeps the saved one. Undo shows the rebuild, with the hole.
+#[test]
+fn a_chamfer_0_69_0_filled_a_hole_with_says_so_when_opened() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-filled-hole-beside-a-wall-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 40035.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - 40035.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let (rebuilt, expected) = (volume(&mut s), chamfered_beside_a_hole(1.002, 3.0, 3.0));
+    assert!((rebuilt - expected).abs() < 1e-4, "{rebuilt} against {expected}");
+}
+
 /// The two rounds meet at the end of the bar, removing two square corners less
 /// their quarter circles. Moving a wall changes both radii, even after reopening.
 #[test]

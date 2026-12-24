@@ -33271,6 +33271,98 @@ fn chord_and_curvature_rounds_that_would_lose_a_boss_or_a_hole_are_refused() {
     }
 }
 
+/// A chamfer of the step's foot of [`stepped_block`] over a blind hole, or over a boss that stands
+/// out of it, inside its band is refused as the round is (the tests above), naming what would be
+/// lost, and leaves the body as it was. It filled the hole and took the boss away with no error:
+/// 3 back along both faces, by one distance, by two, and by a distance and an angle.
+#[test]
+fn a_chamfer_that_would_lose_a_boss_or_a_hole_is_refused() {
+    all_fixes();
+    let at = [20.0, 12.0, 20.0];
+    let up = [0.0, 0.0, 1.0];
+    for (what, from, height, op) in [
+        (
+            blend::BandFeatureKind::Boss,
+            20.0,
+            2.0,
+            solidcore_ops::BooleanOp::Union,
+        ),
+        (
+            blend::BandFeatureKind::Hole,
+            18.0,
+            5.0,
+            solidcore_ops::BooleanOp::Subtract,
+        ),
+    ] {
+        for second in [
+            None,
+            Some(ChamferSecond::Distance(2.8)),
+            Some(ChamferSecond::Angle(PI / 4.0)),
+        ] {
+            let b = solidcore_ops::boolean::boolean(
+                stepped_block(),
+                make_cylinder([20.0, 12.0, from], 0.5, height).unwrap(),
+                op,
+            )
+            .unwrap()
+            .unwrap();
+            let before = volume(&b);
+            let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+            let made = match second {
+                None => {
+                    blend(&b, Blend::Chamfer, &[foot], &[3.0], &[], Corners::Filled).map(|_| ())
+                }
+                Some(second) => chamfer_sides_facing(&b, &[foot], 3.0, second, up),
+            };
+            match made {
+                Err(Error::BandFeatureLost { kind, at: p }) => {
+                    assert_eq!(kind, what, "{second:?}");
+                    let d = Vec3::new(p[0] - at[0], p[1] - at[1], p[2] - at[2]).length();
+                    assert!(d < 1e-6, "{second:?} {what:?}: {p:?}");
+                }
+                other => panic!("{second:?} {what:?}: {other:?}"),
+            }
+            assert_eq!(
+                volume(&b).to_bits(),
+                before.to_bits(),
+                "{second:?} {what:?}"
+            );
+        }
+    }
+}
+
+/// The chamfer of the test above, 3 back along both faces, where it loses nothing, is built as
+/// before with its whole prism, `3 * 3 / 2 * 40` = 180: with a hole of radius 0.5 clear of its
+/// band (out to y 13) at y 13.6, and over a boss of that radius at y 11, 0.25 high, which the
+/// chamfer covers (it is 1.5 high at y 11.5), less the boss's own volume.
+#[test]
+fn a_chamfer_keeps_what_it_does_not_lose() {
+    all_fixes();
+    for (y, from, height, op, inside) in [
+        (13.6, 18.0, 5.0, solidcore_ops::BooleanOp::Subtract, 0.0),
+        (
+            11.0,
+            20.0,
+            0.25,
+            solidcore_ops::BooleanOp::Union,
+            PI * 0.25 * 0.25,
+        ),
+    ] {
+        let b = solidcore_ops::boolean::boolean(
+            stepped_block(),
+            make_cylinder([20.0, y, from], 0.5, height).unwrap(),
+            op,
+        )
+        .unwrap()
+        .unwrap();
+        let before = volume(&b);
+        let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+        blend(&b, Blend::Chamfer, &[foot], &[3.0], &[], Corners::Filled).unwrap();
+        let added = volume(&b) - before;
+        assert!((added - (180.0 - inside)).abs() < 1e-6, "y {y}: {added}");
+    }
+}
+
 /// #36692: a boss and a hole clear of the band are left to the chord-length and
 /// curvature-continuous rounds as before: the step's foot of [`stepped_block`] (40 long, its
 /// band 3 wide, out to y 13) with a boss or a blind hole of radius 0.5 at y 13.6 takes the
