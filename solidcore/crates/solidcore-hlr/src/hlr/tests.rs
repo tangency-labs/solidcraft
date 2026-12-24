@@ -7257,7 +7257,7 @@ fn a_ball_corner_is_its_labels_sphere_and_needs_its_form() {
 #[test]
 fn placement_grid_matches_linear_scan_on_many_body_scene() {
     // 81 small boxes on a 9x9 grid at two depths plus 1 large plate behind them (spanning all
-    // 10x10 = 100 grid cells > 64, exercising both `buckets` and `large` in `PlacementIndex`).
+    // 10x10 = 100 grid cells > 64, exercising both `buckets` and `large` in `ScreenGrid`).
     // Both solids are symmetric about the origin so `def.offset == Vec3::ZERO`.
     let unit = prepare(&cuboid([-3., -3., -2.], [3., 3., 2.]), &Options::default()).unwrap();
     let plate = prepare(
@@ -7289,7 +7289,7 @@ fn placement_grid_matches_linear_scan_on_many_body_scene() {
         for i in 0..12 {
             for j in 0..10 {
                 let p = Vec3::new(-95. + i as f64 * 17.5, -95. + j as f64 * 21.0, z);
-                let (mut t1, mut t2) = (0, 0);
+                let (mut t1, mut t2) = (RayTests::default(), RayTests::default());
                 let a =
                     classify_point_counted(&ctx_indexed, 81, &[], ctx_indexed.eps_own, p, &mut t1);
                 let b =
@@ -9062,4 +9062,197 @@ fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
     // Apart once, two long runs in: every crossing (about one per unit) cuts both.
     let apart = splits_of(&zigzag(Some(2 * 1024 + 7)));
     assert!(apart.iter().all(|&s| s + 10 >= n), "{apart:?}");
+}
+
+/// A strip 100 wide and 4 thick wound `turns` times round a 600 column, 2600 high, in `steps`
+/// steps whose sides are each two flat triangles: 8 `steps` + 2 plane faces.
+fn faceted_strip(steps: usize, turns: f64, start: f64) -> Brep {
+    let ring = |k: usize| {
+        let t = k as f64 / steps as f64;
+        let (sin, cos) = det::sin_cos(start + t * turns * std::f64::consts::TAU);
+        [(300., -50.), (300., 50.), (296., 50.), (296., -50.)]
+            .map(|(r, w)| [r * cos, r * sin, 50. + 2500. * t + w])
+    };
+    let vertices: Vec<[f64; 3]> = (0..=steps).flat_map(ring).collect();
+    let mut loops: Vec<Vec<usize>> =
+        vec![vec![3, 2, 1, 0], (0..4).map(|j| 4 * steps + j).collect()];
+    for k in 0..steps {
+        for j in 0..4 {
+            let (a, b) = (4 * k + j, 4 * k + (j + 1) % 4);
+            loops.extend([vec![a, b, b + 4], vec![a, b + 4, a + 4]]);
+        }
+    }
+    let mut edges = Vec::new();
+    let mut edge_of = std::collections::BTreeMap::new();
+    let faces = loops
+        .iter()
+        .map(|l| {
+            let uses = (0..l.len())
+                .map(|i| {
+                    let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                    let edge = *edge_of.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                        edges.push(Edge {
+                            vertices: [a as u32, b as u32],
+                            curve: Curve::Line {
+                                start: vertices[a],
+                                end: vertices[b],
+                            },
+                        });
+                        (edges.len() - 1, a)
+                    });
+                    EdgeUse {
+                        edge: edge.0 as u32,
+                        forward: edge.1 == a,
+                    }
+                })
+                .collect();
+            let [o, u, v] = [l[0], l[1], l[2]].map(|i| vertices[i]);
+            Face {
+                loops: vec![uses],
+                surface: Surface::Plane {
+                    origin: o,
+                    u_axis: [u[0] - o[0], u[1] - o[1], u[2] - o[2]],
+                    v_axis: [v[0] - o[0], v[1] - o[1], v[2] - o[2]],
+                },
+                forward: true,
+            }
+        })
+        .collect();
+    Brep {
+        shells: vec![Shell {
+            vertices,
+            edges,
+            faces,
+        }],
+    }
+}
+
+/// A visibility ray meets a few faces of a body however many it has. Two strips wound round a
+/// column as a double helix, each side in flat triangles, are drawn with twice and four times
+/// the facets: the rays grow with the facets, the faces each is tested against do not (13 to 43
+/// here). Before the faces had a grid a ray was tested against every face of a body it reached.
+/// Seen from the top, along the strips' sides, many points are left uncertain and are told
+/// inside their body or outside it by rays of their own.
+#[test]
+fn a_visibility_ray_does_not_test_every_face_of_a_faceted_body() {
+    let views = [
+        View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap(),
+        View::new(Vec3::new(1., 1., -1.), Vec3::new(0., 0., 1.)).unwrap(),
+        View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap(),
+    ];
+    for view in &views {
+        for steps in [25usize, 50, 100] {
+            let defs = [0., std::f64::consts::PI].map(|start| {
+                prepare(&faceted_strip(steps, 1.5, start), &Options::default()).unwrap()
+            });
+            let scene = [identity(0, [0.; 3]), identity(1, [0.; 3])];
+            let d = hidden_lines(&defs, &scene, view, &Options::default(), &never).unwrap();
+            assert!(d.unsupported.is_empty());
+            let faces = 2 * (8 * steps + 2);
+            let per_ray = d.stats.face_box_tests as f64 / d.stats.rays as f64;
+            assert!(
+                per_ray < 50.,
+                "{per_ray} of {faces} faces a ray: {:?}",
+                d.stats
+            );
+        }
+    }
+}
+
+/// A placement is accepted with a rotation up to 1e-9 from one, and the exact tests see a point
+/// that much, times its distance from the body's origin, from where the scene does. That is more
+/// than the box of a face a thousand times smaller than that distance is grown. The grid over a
+/// body's faces is asked where the exact tests look, so a ray at the side of such a face, there
+/// also the side of a cell, meets the faces a scan of every face finds. Nothing is gridded before
+/// a ray asks.
+#[test]
+fn the_face_grid_finds_what_testing_every_face_finds_under_a_rotation_at_its_tolerance() {
+    // Squares of 0.1 on a board of 2400: one at each corner, and six on the left side of each
+    // inner column of the grid's 6 by 6 cells, 4e-7 inside it.
+    let size = 0.1;
+    let mut corners = Vec::new();
+    for x in [-1200., 1200. - size] {
+        corners.extend([-1200., 1200. - size].map(|y| [x, y]));
+    }
+    let sides = [1, 2, 3, 4, 5].map(|k| -1200. + 400. * k as f64 + 4e-7);
+    let rows = [-1100., -700., -300., 300., 700., 1100.];
+    for x in sides {
+        corners.extend(rows.map(|y| [x, y]));
+    }
+    let shells = corners
+        .iter()
+        .map(|&[x, y]| {
+            let vertices = vec![
+                [x, y, 0.],
+                [x + size, y, 0.],
+                [x + size, y + size, 0.],
+                [x, y + size, 0.],
+            ];
+            let edges = (0..4usize)
+                .map(|a| Edge {
+                    vertices: [a as u32, ((a + 1) % 4) as u32],
+                    curve: Curve::Line {
+                        start: vertices[a],
+                        end: vertices[(a + 1) % 4],
+                    },
+                })
+                .collect();
+            let face = Face {
+                loops: vec![(0..4)
+                    .map(|edge| EdgeUse {
+                        edge,
+                        forward: true,
+                    })
+                    .collect()],
+                surface: Surface::Plane {
+                    origin: [x, y, 0.],
+                    u_axis: [1., 0., 0.],
+                    v_axis: [0., 1., 0.],
+                },
+                forward: true,
+            };
+            Shell {
+                vertices,
+                edges,
+                faces: vec![face],
+            }
+        })
+        .collect();
+    let defs = [prepare(&Brep { shells }, &Options::default()).unwrap()];
+    assert_eq!(defs[0].offset, Vec3::ZERO);
+    let e = 4.9e-10;
+    let turned = Placement {
+        body: 0,
+        rotation: [
+            Vec3::new(1., e, 0.),
+            Vec3::new(e, 1., 0.),
+            Vec3::new(0., 0., 1.),
+        ],
+        translation: Vec3::ZERO,
+    };
+    let scene = [turned];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let opts = Options::default();
+    let gridded = context(&defs, &scene, &view, &opts, &never).unwrap();
+    let scanned = context(&defs, &scene, &view, &opts, &never).unwrap();
+    assert!(gridded.face_grids.iter().all(|g| g.get().is_none()));
+    for g in &scanned.face_grids {
+        assert!(g.set(FaceGrid { seen: None }).is_ok());
+    }
+    let (mut met, mut all) = (RayTests::default(), RayTests::default());
+    let (mut hidden, mut visible) = (0, 0);
+    for x in sides {
+        for y in rows {
+            for step in -20..=20 {
+                let p = Vec3::new(x + 1e-7 * step as f64, y + 0.5 * size, -50.);
+                let a = classify_point_counted(&gridded, 0, &[], gridded.eps_own, p, &mut met);
+                let b = classify_point_counted(&scanned, 0, &[], scanned.eps_own, p, &mut all);
+                assert_eq!(a, b, "at {p:?}");
+                hidden += usize::from(b == Visibility::Hidden);
+                visible += usize::from(b == Visibility::Visible);
+            }
+        }
+    }
+    assert!(hidden > 100 && visible > 100, "{hidden}, {visible}");
+    assert!(met.boxes * 4 < all.boxes, "{} of {}", met.boxes, all.boxes);
 }
