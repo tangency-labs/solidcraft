@@ -736,13 +736,13 @@ thread_local! {
     static LISTED_BEFORE: Cell<usize> = const { Cell::new(0) };
 }
 
-/// [`super::edge_points`] before #28211, word for word but for the counter. The refusal of a pick
-/// that several edges are as near to is worded by [`tied_edges`] in both, so that its words stay
-/// the same here (#12906).
+/// [`super::edge_points`] before #28211, word for word but for the counter and the list's limit,
+/// which follows the handler's (#35335). The refusal of a pick that several edges are as near to
+/// is worded by [`tied_edges`] in both, so that its words stay the same here (#12906).
 fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
-    if a.is_empty() || a.len() > 1000 {
-        // The words of the refusal changed with #35866; the limit did not.
+    if a.is_empty() || a.len() > crate::schema::MAX_EDGE_PICKS {
+        // The words of the refusal changed with #35866, the limit with #35335.
         return Err(bad(cmd, crate::schema::edge_count_message(a.len())));
     }
     let verb = match cmd {
@@ -1172,8 +1172,8 @@ fn edge_index_errors_come_at_the_same_pick() {
         (fillet(vec![index("Block", 0), json!({"body": "Block", "index": -1})]), "edge `index` must be a number"),
         (fillet(vec![index("Block", 1), json!([500, 500, 500]), index("Block", 2)]), "edge pick 2 of 3: no edge at [500, 500, 500]"),
         (json!({"edges": [index("Block", 0), index("Rod", 0)], "radius": 1, "body": "Rod"}), "but `body` is `Rod`"),
-        (json!({"edges": vec![index("Block", 0); 1001], "radius": 1}), "the selection has 1001 edges and one feature takes at most 1000"),
-        (json!({"edges": [], "radius": 1}), "select 1…1000 edges"),
+        (json!({"edges": vec![index("Block", 0); 4097], "radius": 1}), "the selection has 4097 edges and one feature takes at most 4096"),
+        (json!({"edges": [], "radius": 1}), "select 1…4096 edges"),
     ];
     for (p, says) in cases {
         let (_, _, out) = same(&s, &p, "solid.fillet");
@@ -1185,38 +1185,38 @@ fn edge_index_errors_come_at_the_same_pick() {
     assert_eq!((before, after), (2, 1));
 }
 
-/// #35866: the top and bottom faces of a plate with many rounded slots stand for 1368 edges, more
-/// than one Chamfer or Fillet takes. The refusal names both numbers and the way out, in the
+/// #35866: the faces of a plate with many rounded slots stand for more edges than one Chamfer or
+/// Fillet takes (the issue's 1368 are taken since #35335 raised the limit to 4096). The refusal names both numbers and the way out, in the
 /// handler and the strict schema alike, and a list of exactly the limit is still taken.
 #[test]
 fn too_many_edges_name_the_count_and_the_limit() {
     let mut s = two_bodies();
     let limit = crate::schema::MAX_EDGE_PICKS;
-    assert_eq!(limit, 1000);
+    assert_eq!(limit, 4096);
     for cmd in ["solid.chamfer", "solid.fillet"] {
-        let p = json!({"edges": vec![index("Block", 0); 1368], "radius": 1, "distance": 1});
+        let p = json!({"edges": vec![index("Block", 0); 5000], "radius": 1, "distance": 1});
         let e = s.execute(cmd, &p).unwrap_err().to_string();
-        assert!(e.contains("the selection has 1368 edges") && e.contains("at most 1000"), "{cmd}: {e}");
+        assert!(e.contains("the selection has 5000 edges") && e.contains("at most 4096"), "{cmd}: {e}");
         assert!(e.contains("one face at a time"), "{cmd}: the way out: {e}");
         let strict: Vec<String> = crate::schema::issues(cmd, &p).into_iter().map(|i| i.message).collect();
-        assert!(strict.iter().any(|m| m.contains("1368 edges") && m.contains("1000")), "{cmd}: {strict:?}");
+        assert!(strict.iter().any(|m| m.contains("5000 edges") && m.contains("4096")), "{cmd}: {strict:?}");
         let full = json!({"edges": vec![index("Block", 0); limit], "radius": 1, "distance": 1});
         assert!(super::edge_points(&s, &full, cmd).is_ok(), "{cmd}: {limit} edges are taken");
         let over = json!({"edges": vec![index("Block", 0); limit + 1], "radius": 1, "distance": 1});
         let e = super::edge_points(&s, &over, cmd).map(|_| ()).unwrap_err().to_string();
-        assert!(e.contains("1001 edges") && e.contains("at most 1000"), "{cmd}: {e}");
+        assert!(e.contains("4097 edges") && e.contains("at most 4096"), "{cmd}: {e}");
         // The strict schema draws the line at the same count, with the same words.
         let about_edges =
             |p: &Value| -> Vec<String> { crate::schema::issues(cmd, p).into_iter().map(|i| i.message).filter(|m| m.contains("edges")).collect() };
         assert!(about_edges(&full).is_empty(), "{cmd}: {:?}", about_edges(&full));
         let strict = about_edges(&over);
-        assert!(strict.iter().any(|m| m.contains("1001 edges") && m.contains("at most 1000")), "{cmd}: {strict:?}");
+        assert!(strict.iter().any(|m| m.contains("4097 edges") && m.contains("at most 4096")), "{cmd}: {strict:?}");
         let strict = about_edges(&json!({"edges": [], "radius": 1, "distance": 1}));
-        assert!(strict.iter().any(|m| m.contains("select 1…1000 edges")), "{cmd}: {strict:?}");
+        assert!(strict.iter().any(|m| m.contains("select 1…4096 edges")), "{cmd}: {strict:?}");
     }
     // An empty list keeps its words: nothing is picked yet.
     let e = super::edge_points(&s, &json!({"edges": [], "distance": 1}), "solid.chamfer").map(|_| ()).unwrap_err().to_string();
-    assert!(e.contains("select 1…1000 edges"), "{e}");
+    assert!(e.contains("select 1…4096 edges"), "{e}");
 }
 
 #[test]
@@ -2088,6 +2088,98 @@ fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
     assert!(rounded < saved - 1.0, "the rounds take material off: {rounded} against {saved}");
 }
 
+/// #22150: a boss of radius 3, 8 tall, stands 0.5 mm out of the side x = 6 of a block 20 tall
+/// (axis at x = 3.5), and the arc round its top is rounded 2 mm, wider than the top's 0.5. The
+/// ball's contact on the top lies 1 mm from the axis, inside the block, so the round takes the
+/// whole top and ends on the block's side. `h` over the ball's centre (z = 6) the boss is left
+/// within `p = 1 + sqrt(4 - h^2)` of its axis, in front of the side the segment
+/// `A(p) = p^2 acos(2.5 / p) - 2.5 sqrt(p^2 - 6.25)`, up to `h = sqrt(1.75)` where `p = 2.5`. The
+/// round takes `2 A(3)` less the integral of `A(p(h))` up to there, 1.3521686191. The block and
+/// the boss are `6 24 20 + 8 A(3)`. It was refused as larger than the faces beside its edges.
+#[test]
+fn a_round_wider_than_a_boss_top_takes_it_and_ends_on_the_block_side() {
+    for overflow in ["roll_past", "keep_edges"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [6, 24]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [3.5, 4], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S", "profiles": [{"point": [1, 12]}, {"point": [3.5, 4]}], "distance": 20, "body_name": "Part"}),
+        );
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"point": [6.25, 4]}], "distance": 8, "operation": "join"}));
+        let before = valid_volume(&mut s, "Part");
+        let segment = 9.0 * (2.5_f64 / 3.0).det_acos() - 2.5 * 2.75_f64.sqrt();
+        assert!((before - (2880.0 + 8.0 * segment)).abs() < 1e-6, "{before}");
+        run(&mut s, "solid.fillet", json!({"edges": [[6.5, 4, 8]], "radius": "2 mm", "overflow": overflow, "body": "Part"}));
+        let taken = before - valid_volume(&mut s, "Part");
+        assert!((taken - 1.3521686191).abs() < 1e-6, "{overflow}: {taken}");
+    }
+}
+
+/// #22150: a slot (9 wide, ends of radius 4.5 about x = -3 and 3) cut into the wall of a bore of
+/// radius 19 about y, 0.5 mm from the bore's flat floor y = 20, and the slot's rim rounded 1 mm.
+/// The ball's contact on the bore's wall lies 0.5 mm under the floor, so along the slot's near side
+/// the round takes the whole strip and ends on the floor. It was refused as running off a face into
+/// the material. What it takes is the material above the floor farther than 1 from every point at
+/// least 20 from the bore's axis and at least 1 outside the slot, integrated apart from the kernel
+/// over the slot's rim: 6.23072 to 2e-6.
+#[test]
+fn a_slot_rim_round_wider_than_the_strip_to_the_bore_floor_ends_on_the_floor() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 58, "corner": [-30, 13, -31], "body_name": "Part"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Bore"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 19}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "direction": "negative", "distance": 15, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 37], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Slot"}));
+    run(&mut s, "sketch.line", json!({"points": [[-3, 20.5], [3, 20.5]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [3, 20.5], "end": [3, 29.5], "through": [7.5, 25]}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 29.5], [-3, 29.5]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-3, 29.5], "end": [-3, 20.5], "through": [-7.5, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "direction": "negative", "distance": 19.7, "operation": "cut"}));
+    let before = valid_volume(&mut s, "Part");
+    let (end, corner) = (17.4570902503, 17.8905);
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[-7.5, 25, end], [0, 20.5, 19], [6.3978, 22.0496, corner], [6.3978, 27.9504, corner], [0, 29.5, 19]], "radius": "1 mm", "body": "Part"}),
+    );
+    let taken = before - valid_volume(&mut s, "Part");
+    assert!((taken - 6.23072).abs() < 5e-5, "{taken}");
+}
+
+/// The two shapes above, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save --allow-errors`):
+/// each round built narrow and was then widened past the face beside it, which that release
+/// refused, so the file keeps the edge sharp. Opening shows it as saved. The rebuild now makes
+/// the round, says the body came out differently, and keeps the saved one; Undo shows it rounded,
+/// with the volume taken off that the tests above derive.
+#[test]
+fn rounds_wider_than_the_face_beside_them_refused_by_0_69_0_build_when_opened() {
+    let error = |s: &Session| s.model.results.iter().find_map(|r| r.error.clone());
+    for (name, taken, within) in [
+        ("boss-round-wider-than-its-top-refused-0.69.0.sc", 1.3521686191, 1e-6),
+        ("slot-rim-round-wider-than-the-strip-refused-0.69.0.sc", 6.23072, 5e-5),
+    ] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": fixture(name)}));
+        assert_eq!(s.model.recomputed, 0, "{name}: shown as saved at once");
+        assert!(error(&s).is_some(), "{name}: 0.69.0 refused the round");
+        let saved = valid_volume(&mut s, "Part");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Part came out differently"), "{name}: {said}");
+        assert_eq!(error(&s), None, "{name}: the round builds now");
+        assert!((valid_volume(&mut s, "Part") - saved).abs() < 1e-6, "{name}: kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(error(&s), None, "{name}");
+        let off = saved - valid_volume(&mut s, "Part");
+        assert!((off - taken).abs() < within, "{name}: {off}");
+    }
+}
+
 /// The part of #38631: a 7 mm high L with a 5 mm step at x = 20 and a boss on the lower ledge, flush
 /// with its wall y = 10. The boss's foot ends at x = `foot`. The step's outer corner is rounded
 /// 4 mm, then its inner corner.
@@ -2260,96 +2352,36 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
     }
 }
 
-/// #22150: a boss of radius 3, 8 tall, stands 0.5 mm out of the side x = 6 of a block 20 tall
-/// (axis at x = 3.5), and the arc round its top is rounded 2 mm, wider than the top's 0.5. The
-/// ball's contact on the top lies 1 mm from the axis, inside the block, so the round takes the
-/// whole top and ends on the block's side. `h` over the ball's centre (z = 6) the boss is left
-/// within `p = 1 + sqrt(4 - h^2)` of its axis, in front of the side the segment
-/// `A(p) = p^2 acos(2.5 / p) - 2.5 sqrt(p^2 - 6.25)`, up to `h = sqrt(1.75)` where `p = 2.5`. The
-/// round takes `2 A(3)` less the integral of `A(p(h))` up to there, 1.3521686191. The block and
-/// the boss are `6 24 20 + 8 A(3)`. It was refused as larger than the faces beside its edges.
+/// #35335: one fillet rounds the 1,024 upright edges of 256 studs; it took at most 1,000 edges.
+/// A 132 × 132 × 3 plate with 16 × 16 studs 4 × 4 × 3 on it, 8 apart, is 52272 + 256 × 48 =
+/// 64560 mm³. Each upright edge rounded with r = 0.5 takes off r²(1 − π/4) × 3, so the 1,024 take
+/// 768(1 − π/4) and leave 63792 + 192π. One edge more than the limit is refused, naming it.
 #[test]
-fn a_round_wider_than_a_boss_top_takes_it_and_ends_on_the_block_side() {
-    for overflow in ["roll_past", "keep_edges"] {
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [6, 24]}));
-        run(&mut s, "sketch.circle.center", json!({"center": [3.5, 4], "radius": 3}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(
-            &mut s,
-            "solid.extrude",
-            json!({"sketch": "S", "profiles": [{"point": [1, 12]}, {"point": [3.5, 4]}], "distance": 20, "body_name": "Part"}),
-        );
-        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"point": [6.25, 4]}], "distance": 8, "operation": "join"}));
-        let before = valid_volume(&mut s, "Part");
-        let segment = 9.0 * (2.5_f64 / 3.0).det_acos() - 2.5 * 2.75_f64.sqrt();
-        assert!((before - (2880.0 + 8.0 * segment)).abs() < 1e-6, "{before}");
-        run(&mut s, "solid.fillet", json!({"edges": [[6.5, 4, 8]], "radius": "2 mm", "overflow": overflow, "body": "Part"}));
-        let taken = before - valid_volume(&mut s, "Part");
-        assert!((taken - 1.3521686191).abs() < 1e-6, "{overflow}: {taken}");
-    }
-}
-
-/// #22150: a slot (9 wide, ends of radius 4.5 about x = -3 and 3) cut into the wall of a bore of
-/// radius 19 about y, 0.5 mm from the bore's flat floor y = 20, and the slot's rim rounded 1 mm.
-/// The ball's contact on the bore's wall lies 0.5 mm under the floor, so along the slot's near side
-/// the round takes the whole strip and ends on the floor. It was refused as running off a face into
-/// the material. What it takes is the material above the floor farther than 1 from every point at
-/// least 20 from the bore's axis and at least 1 outside the slot, integrated apart from the kernel
-/// over the slot's rim: 6.23072 to 2e-6.
-#[test]
-fn a_slot_rim_round_wider_than_the_strip_to_the_bore_floor_ends_on_the_floor() {
+fn one_fillet_rounds_the_1024_upright_edges_of_256_studs() {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 58, "corner": [-30, 13, -31], "body_name": "Part"}));
-    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Bore"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 19}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "direction": "negative", "distance": 15, "operation": "cut"}));
-    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 37], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Slot"}));
-    run(&mut s, "sketch.line", json!({"points": [[-3, 20.5], [3, 20.5]]}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [3, 20.5], "end": [3, 29.5], "through": [7.5, 25]}));
-    run(&mut s, "sketch.line", json!({"points": [[3, 29.5], [-3, 29.5]]}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [-3, 29.5], "end": [-3, 20.5], "through": [-7.5, 25]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "direction": "negative", "distance": 19.7, "operation": "cut"}));
-    let before = valid_volume(&mut s, "Part");
-    let (end, corner) = (17.4570902503, 17.8905);
+    run(&mut s, "solid.box", json!({"length":132, "width":132, "height":3, "corner":[0,0,0], "operation":"new", "name":"A", "body_name":"A"}));
+    run(&mut s, "solid.box", json!({"length":4, "width":4, "height":3, "corner":[4,4,3], "operation":"join", "name":"B", "targets":["A"]}));
     run(
         &mut s,
-        "solid.fillet",
-        json!({"edges": [[-7.5, 25, end], [0, 20.5, 19], [6.3978, 22.0496, corner], [6.3978, 27.9504, corner], [0, 29.5, 19]], "radius": "1 mm", "body": "Part"}),
+        "solid.pattern.rectangular",
+        json!({"features":["B"], "dir1":[1,0,0], "count1":16, "spacing1":8, "dir2":[0,1,0], "count2":16, "spacing2":8}),
     );
-    let taken = before - valid_volume(&mut s, "Part");
-    assert!((taken - 6.23072).abs() < 5e-5, "{taken}");
-}
+    let edges: Vec<[f64; 3]> = (0..16)
+        .flat_map(|j| (0..16).map(move |i| (4.0 + 8.0 * f64::from(i), 4.0 + 8.0 * f64::from(j))))
+        .flat_map(|(x, y)| [[x, y, 4.5], [x + 4.0, y, 4.5], [x, y + 4.0, 4.5], [x + 4.0, y + 4.0, 4.5]])
+        .collect();
+    assert_eq!(edges.len(), 1024);
 
-/// The two shapes above, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save --allow-errors`):
-/// each round built narrow and was then widened past the face beside it, which that release
-/// refused, so the file keeps the edge sharp. Opening shows it as saved. The rebuild now makes
-/// the round, says the body came out differently, and keeps the saved one; Undo shows it rounded,
-/// with the volume taken off that the tests above derive.
-#[test]
-fn rounds_wider_than_the_face_beside_them_refused_by_0_69_0_build_when_opened() {
-    let error = |s: &Session| s.model.results.iter().find_map(|r| r.error.clone());
-    for (name, taken, within) in [
-        ("boss-round-wider-than-its-top-refused-0.69.0.sc", 1.3521686191, 1e-6),
-        ("slot-rim-round-wider-than-the-strip-refused-0.69.0.sc", 6.23072, 5e-5),
-    ] {
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        run(&mut s, "doc.open", json!({"path": fixture(name)}));
-        assert_eq!(s.model.recomputed, 0, "{name}: shown as saved at once");
-        assert!(error(&s).is_some(), "{name}: 0.69.0 refused the round");
-        let saved = valid_volume(&mut s, "Part");
-        let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("Part came out differently"), "{name}: {said}");
-        assert_eq!(error(&s), None, "{name}: the round builds now");
-        assert!((valid_volume(&mut s, "Part") - saved).abs() < 1e-6, "{name}: kept as saved");
-        run(&mut s, "edit.undo", json!({}));
-        assert_eq!(error(&s), None, "{name}");
-        let off = saved - valid_volume(&mut s, "Part");
-        assert!((off - taken).abs() < within, "{name}: {off}");
-    }
+    let too_many = json!({"edges": vec![[0.0, 0.0, 4.5]; crate::schema::MAX_EDGE_PICKS + 1], "radius":0.5, "body":"A"});
+    let refused = s.execute("solid.fillet", &too_many).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("the selection has 4097 edges and one feature takes at most 4096"), "{refused}");
+
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius":0.5, "body":"A"}));
+    let value = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(value["body_count"], 1);
+    let volume = value["total"]["volume_mm3"].as_f64().unwrap();
+    let expected = 63792.0 + 192.0 * std::f64::consts::PI;
+    assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
 }
 
 /// #28674: the triangular upper prism changes the turn at each upright
