@@ -406,25 +406,12 @@ impl Body {
     /// body is as it was where the supports can't be carried: an offset that was built is never
     /// refused for them.
     pub(crate) fn with_unmoved_planar_sources(self, input: &Body, landed: &[Plane]) -> Self {
-        #[allow(clippy::print_stderr)]
-        match self.clone().map_planar_sources(&[input], None, None, &[], false, landed) {
-            Ok(named) => {
-                eprintln!(
-                    "PROBE mapped: at {:?} of {:?}\n input {:?}\n in {:?}\n out {:?}\n named {:?}",
-                    Resolution::of(&self),
-                    Resolution::of(input),
-                    input.face_sources(),
-                    actual_planes(input),
-                    actual_planes(&self),
-                    named.face_sources()
-                );
-                named
-            }
-            Err(e) => {
-                eprintln!("PROBE unmapped: {e:?} for {:?}", input.face_sources());
-                self
-            }
-        }
+        // The faces stay as the offset made them: pieces of one cap it left side by side are not
+        // joined here, so an offset gives the same faces with or without the names.
+        let protected = self.regularization_protected || input.regularization_protected;
+        let kept = Body { regularization_protected: true, ..self.clone() };
+        kept.map_planar_sources(&[input], None, None, &[], false, landed)
+            .map_or(self, |named| Body { regularization_protected: protected, ..named })
     }
 
     /// `landed`: planes that name no face of the result, whatever support lies on them.
