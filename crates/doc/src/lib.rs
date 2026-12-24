@@ -22,6 +22,8 @@ pub use body_transfer::validate_body_transfer;
 pub mod canvas;
 mod clipboard;
 pub use clipboard::ClonePlacements;
+pub use clipboard::FaceMap;
+pub use clipboard::FrozenFaces;
 pub use clipboard::clone_expression;
 pub use clipboard::plane_expressions;
 pub use clipboard::remap_plane_clone;
@@ -366,13 +368,14 @@ pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step
 pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
 pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
-pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
+pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use joint_params::JointValueParam;
+pub use lineage::SplitBody;
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;

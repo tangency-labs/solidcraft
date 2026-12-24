@@ -1584,6 +1584,23 @@ impl OffsetExecutive {
                 coarsest,
                 kernel.uncertified(),
             )?;
+            // (not upstream) a net whose sliver end the check would refuse is made again over the
+            // domain without it, as a shrink that ended there would have left the face
+            if let Some(mut domain) =
+                domain_without_sliver_ends(kernel, &approximation, approximation_tol_3d)?
+            {
+                let mut cut = offset.clone();
+                cut.trim_with_domain(kernel, &mut domain)?;
+                let (net, bound, _) = offset_sheet_surface(
+                    kernel,
+                    &cut,
+                    approximation_tol_3d,
+                    coarsest,
+                    kernel.uncertified(),
+                )?;
+                fix.push((f, net, bound));
+                continue;
+            }
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
         }
@@ -5931,6 +5948,112 @@ fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
         && (cpts.iter().all(|p| same(p.x, first.x)) || cpts.iter().all(|p| same(p.y, first.y)))
 }
 
+/// The domain of `net`, an offset face's certified net, without its sliver ends (not upstream):
+/// `None` where `net` passes the check's internal pole test
+/// ([`crate::surface::surface::assert_valid::has_internal_pole`], at the check's own tolerance), or
+/// where no end of it is a sliver.
+///
+/// A sliver end is the span (or spans) at one end of a direction whose control points all lie
+/// within `tolerance` of the end row's: with positive weights the surface over it lies in their
+/// hull, so no point of it is further than that from the row, and the face ends where it did
+/// within `tolerance` without it. An extension a rounding wide, or a trim straying by rounding
+/// past the joint of one, leaves such a span in the base, which the net then carries. Only a net
+/// that fails the test is asked, and the body check refuses a face on such a net: a face whose
+/// net passes keeps it as it is.
+///
+/// # Errors
+///
+/// Those of the net's queries and of the test.
+fn domain_without_sliver_ends(
+    kernel: &Kernel,
+    net: &Surface,
+    tolerance: f64,
+) -> Result<Option<Extent2d>> {
+    use crate::surface::surface::assert_valid::has_internal_pole;
+    let SurfaceKind::BSpline(part) = net.kind() else {
+        return Ok(None);
+    };
+    let Some(nurb) = part.gw_nurb() else {
+        return Ok(None);
+    };
+    if !has_internal_pole(kernel, net, part, crate::geom::tol::ZONE_TOL_3D / 10.0)? {
+        return Ok(None);
+    }
+    Ok(sliver_free_domain(nurb, tolerance))
+}
+
+/// The domain of `nurb` without the end spans whose control points all lie within `tolerance` of
+/// the row at that end ([`domain_without_sliver_ends`]); `None` where it has none.
+fn sliver_free_domain(nurb: &crate::nurbs::srf_basic::Surface, tolerance: f64) -> Option<Extent2d> {
+    let rational = nurb.is_rational();
+    let points: Vec<Vec<Vec3>> = nurb
+        .rows()
+        .map(|row| {
+            row.iter()
+                .map(|c| Vec3::new(c.x, c.y, c.z) * if rational { 1.0 / c.w } else { 1.0 })
+                .collect()
+        })
+        .collect();
+    let across: Vec<Vec<Vec3>> = (0..points.first().map_or(0, Vec::len))
+        .map(|j| {
+            points
+                .iter()
+                .filter_map(|row| row.get(j).copied())
+                .collect()
+        })
+        .collect();
+    let (p, q) = nurb.degrees();
+    let (u0, u1) = without_sliver_ends(nurb.u_knots(), p, &points, tolerance);
+    let (v0, v1) = without_sliver_ends(nurb.v_knots(), q, &across, tolerance);
+    let whole = nurb.parameter_bounds();
+    (u0 != whole.ul || u1 != whole.ur || v0 != whole.vb || v1 != whole.vt)
+        .then(|| Extent2d::from_points(Point2::new(u0, v0), Point2::new(u1, v1)))
+}
+
+/// The ends of the clamped `knots` of degree `degree`, whose control rows are `rows`, moved in
+/// past each end span all of whose rows lie within `tolerance` of the row at that end, point for
+/// point; the middle always keeps a span ([`domain_without_sliver_ends`]).
+fn without_sliver_ends(
+    knots: &[f64],
+    degree: usize,
+    rows: &[Vec<Vec3>],
+    tolerance: f64,
+) -> (f64, f64) {
+    let near = |a: &[Vec3], b: &[Vec3]| {
+        a.iter()
+            .zip(b)
+            .all(|(a, b)| (*a - *b).length() <= tolerance)
+    };
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return (0.0, 0.0);
+    };
+    // the rows within `tolerance` of each end's, counted from that end
+    let low = rows.iter().take_while(|r| near(r, first)).count();
+    let high = rows.iter().rev().take_while(|r| near(r, last)).count();
+    let interior =
+        |t: f64| knots.first().is_some_and(|k| t > *k) && knots.last().is_some_and(|k| t < *k);
+    // the span ending at `knots[i]` has rows up to `i - 1`, so those before `knots[low]` are slivers
+    let from = knots
+        .get(low)
+        .copied()
+        .filter(|&t| low > degree && interior(t));
+    let to = knots
+        .len()
+        .checked_sub(high + 1)
+        .and_then(|i| knots.get(i).copied())
+        .filter(|&t| high > degree && interior(t));
+    let (lo, hi) = (
+        knots.first().copied().unwrap_or(0.0),
+        knots.last().copied().unwrap_or(0.0),
+    );
+    let (a, z) = (from.unwrap_or(lo), to.unwrap_or(hi));
+    if a < z {
+        (a, z)
+    } else {
+        (lo, hi)
+    }
+}
+
 /// The UV trims the uses of face `f`'s loops hold, each with its use.
 fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
     let mut held = Vec::new();
@@ -5988,6 +6111,28 @@ mod tests {
     use crate::surface::plane::Plane;
     use crate::surface::side::BoxSide;
     use crate::topology::{Edge, Edgeuse, Face, Faceuse, ShellId, Vertex, Vertexuse};
+
+    /// A net's sliver end is the end spans whose control rows all lie within the tolerance of the
+    /// row at that end: with knots `0, 0, 0, h, 1, 1, 1` (degree 2) and rows at `x`, the first
+    /// span's three rows within the tolerance end the net at `h`, and one of them past it keeps
+    /// the whole net. The same from the high end; and a net all of whose rows coincide keeps its
+    /// domain.
+    #[test]
+    fn a_sliver_end_is_a_span_whose_rows_lie_within_the_tolerance() {
+        let rows = |xs: &[f64]| -> Vec<Vec<Vec3>> {
+            xs.iter()
+                .map(|&x| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)])
+                .collect()
+        };
+        let low = [0.0, 0.0, 0.0, 1e-6, 1.0, 1.0, 1.0];
+        let high = [0.0, 0.0, 0.0, 1.0 - 1e-6, 1.0, 1.0, 1.0];
+        let ends = |knots: &[f64], xs: &[f64]| without_sliver_ends(knots, 2, &rows(xs), 1e-5);
+        assert_eq!(ends(&low, &[0.0, 4e-6, 9e-6, 1.0]), (1e-6, 1.0));
+        assert_eq!(ends(&low, &[0.0, 4e-6, 2e-5, 1.0]), (0.0, 1.0));
+        assert_eq!(ends(&high, &[0.0, 1.0 - 9e-6, 1.0, 1.0]), (0.0, 1.0 - 1e-6));
+        assert_eq!(ends(&high, &[0.0, 1.0 - 2e-5, 1.0, 1.0]), (0.0, 1.0));
+        assert_eq!(ends(&low, &[0.0, 0.0, 0.0, 0.0]), (0.0, 1.0));
+    }
 
     #[test]
     fn planar_inset_reports_a_trim_build_failure() {

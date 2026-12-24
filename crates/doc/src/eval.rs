@@ -981,6 +981,16 @@ impl ModelBody {
         out
     }
 
+    /// The display edges of the open loop display edge `edge` lies on, `edge` first, then each one
+    /// round the loop ([`kernel::open_loop_of_edge`], read from the record's topology): every edge
+    /// of the body that bounds one face (a sheet's boundary, or a hole's in it) and runs on from it
+    /// round to it again. `None` for an edge of two faces, open edges that branch or end before the
+    /// loop closes, and a mesh body: a pick then takes the edge alone. What a click on an open edge
+    /// takes in an input with the open-loop chain.
+    pub fn open_loop(&self, edge: usize) -> Option<Vec<usize>> {
+        kernel::open_loop_of_edge(&self.body, edge)
+    }
+
     /// The display plan of this body at the viewport's display quality
     /// ([`crate::display_quality::current`]; at Normal, the same tolerance and angle as
     /// [`ModelBody::mesh`]), made once per level; `None` when the body has no plan (a mesh body,
@@ -5319,6 +5329,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     }
     if matches!(
         f.kind,
+        FeatureKind::SurfaceFillet { trim: crate::FilletTrim::None, .. } | FeatureKind::SurfaceChamfer { trim: crate::FilletTrim::None, .. }
+    ) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+    {
+        // Saved rounds and bevels alone, in a design with placed bodies, which were left where
+        // the first surface is modelled rather than where it is shown (#37978), rebuild once.
+        "seam-round-alone-where-shown-37978".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
         FeatureKind::Unstitch { .. }
             | FeatureKind::ReverseNormal { .. }
             | FeatureKind::SurfaceRuled { face: Some(_), .. }
@@ -6738,6 +6757,9 @@ fn chain_fingerprint(
     // where an end opens into a countersink (#33713), so one saved before rebuilds once. A thread
     // without chamfered ends or without `cone_tip` keeps the key it had.
     let fp = if !rolled_back && !f.suppressed && thread_has_cone_tips(f) { fp ^ thread_cone_tip_salt() } else { fp };
+    // A Pattern or Mirror that replays a Hole starts a copy that lands in the hole's own bore on
+    // the floor (#6307), which no result number covers: a saved one rebuilds once.
+    let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
@@ -6762,6 +6784,26 @@ fn thread_cone_tip_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "thread-cone-tip-countersink-33713".hash(&mut h);
     h.finish()
+}
+
+/// The salt a Pattern or Mirror that replays a Hole adds to its fingerprint (a saved model's old
+/// fingerprint is the new one XOR this). A suppressed Hole among the replayed sources still
+/// salts, as the torus rule does: over-salting costs one rebuild.
+fn copy_hole_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "copy-hole-own-bore-6307".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Pattern or Mirror of features, one of whose replayed sources (nested copies
+/// included) is a Hole.
+fn copy_replays_hole(doc: &Document, f: &Feature) -> bool {
+    let features = match &f.kind {
+        FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => features,
+        FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => features,
+        _ => return false,
+    };
+    replayed_sources(doc, features).iter().any(|g| matches!(g.kind, FeatureKind::Hole { .. }))
 }
 
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
@@ -10694,6 +10736,26 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.placed_body(st, &from.body);
             reads.placed_body(st, &to.body);
         }
+        // A T-spline Surface finds each attached side's chain where its body is shown from this
+        // feature's component, as a blend finds its rims; a side along sketch curves reads its
+        // sketches mapped into this feature's frame, as a sweep's path does.
+        FeatureKind::SurfaceTspline { attached, start, sewn, .. } => {
+            // A fill finds its rim, and a replacement its face, where its body is shown from this
+            // feature's component, as an attached side finds its chain.
+            if let Some(body) = start.as_ref().and_then(|start| start.target(sewn.as_ref())) {
+                reads.placed_body(st, body);
+            }
+            for a in attached {
+                match &a.to {
+                    crate::tspline_surface::AttachTo::Edges { body, .. } => reads.placed_body(st, body),
+                    crate::tspline_surface::AttachTo::Curves { curves } => {
+                        for c in curves {
+                            read_mapped_sketch(&mut reads, c.sketch.0);
+                        }
+                    }
+                }
+            }
+        }
         // An extension keeps its points on the bodies they lie on (#32918) and reads a body or
         // face it extends up to where it is shown from the sheet: moving the sheet's part or the
         // target's extends it again. One saved before it keeps its points in the frame of its
@@ -10736,8 +10798,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, other);
             }
         }
-        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
-            frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+        // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
+        // the two are placed relative to that.
+        FeatureKind::SurfaceFillet { a, b, trim, .. } | FeatureKind::SurfaceChamfer { a, b, trim, .. } => {
+            if *trim != crate::FilletTrim::None {
+                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+            }
             reads.placed_body(st, &a.body);
             reads.placed_body(st, &b.body);
         }
@@ -12858,15 +12924,27 @@ impl Model {
                 if f.suppressed && !rolled_back {
                     reserved.extend(f.body_names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).map(str::to_string));
                 }
+                // A sketch the feature is built from failed earlier in this pass: the feature fails naming
+                // that sketch, with its error, as one using a failed parameter does (#9075), not as a
+                // sketch that must come earlier in the timeline. Never cached: the cache key holds
+                // neither the sketch's name nor its error (a rename, another failing value).
+                let failed_sketch = if failed.is_empty() {
+                    None
+                } else {
+                    f.kind.input_sketches().into_iter().find_map(|id| failed.get(&id)).map(|(name, e)| format!("sketch `{name}` failed: {e}"))
+                };
                 // A feature that names its pieces as later features pick them (saved before format 14)
-                // has a result only while those picks are what they were.
+                // has a result only while those picks are what they were. One whose sketch failed
+                // stands while it would fail with the same words: evaluated again, it would have
+                // every feature after it looked up again too, and those a large design's cache has
+                // no room for built again, at every refresh (#37961).
                 if reuse
                     && !unkept
-                    && (failed.is_empty() || f.kind.input_sketches().iter().all(|id| !failed.contains_key(id)))
                     && let Some(old) = self
                         .results
                         .get(i)
                         .filter(current)
+                        .filter(|old| failed_sketch.is_none() || old.skipped || old.error == failed_sketch)
                         .filter(|old| moved.is_empty() || old.skipped || reads_none_of(f, &state, &moved, feature_component))
                         .filter(|old| old.skipped || legacy_current(eval_doc, f, &state, &old.state))
                         .filter(|old| old.skipped || stamps.hold(&old.state, feature_component))
@@ -12874,7 +12952,9 @@ impl Model {
                         // (`empty_boolean_targets`): it stands only while they are as they were, as
                         // a cached, rolled back or primed result does.
                         .filter(|old| {
-                            old.error.is_none() || self.component_keys.get(&f.id) == Some(&component_digests.reachable_digest(eval_doc, f, &state))
+                            old.error.is_none()
+                                || failed_sketch.is_some()
+                                || self.component_keys.get(&f.id) == Some(&component_digests.reachable_digest(eval_doc, f, &state))
                         })
                 {
                     let before_reuse = stepper.is_some().then(|| state.clone());
@@ -12933,15 +13013,6 @@ impl Model {
                 if state.reserved_body_names != reserved {
                     Arc::make_mut(&mut state).reserved_body_names.clone_from(&reserved);
                 }
-                // A sketch the feature is built from failed earlier in this pass: the feature fails naming
-                // that sketch, with its error, as one using a failed parameter does (#9075), not as a
-                // sketch that must come earlier in the timeline. Never cached: the cache key holds
-                // neither the sketch's name nor its error (a rename, another failing value).
-                let failed_sketch = if failed.is_empty() {
-                    None
-                } else {
-                    f.kind.input_sketches().into_iter().find_map(|id| failed.get(&id)).map(|(name, e)| format!("sketch `{name}` failed: {e}"))
-                };
                 if let Some(e) = failed_sketch {
                     recomputed += 1;
                     reuse &= unkept_error;
@@ -13735,9 +13806,19 @@ impl Model {
                 };
                 let lost_projections = lost_projections.filter(|_| error.is_some());
                 let refused_faces = refused_faces.filter(|_| error.is_some());
+                // Evaluated here while the design's own stop was set (its tab closed): the kernel
+                // refuses each call at once, which says nothing about the feature (#37271). Such a
+                // result is evaluated again, and no model is saved with it.
+                let cut_short = cached.is_none() && kernel::stop_token().is_some_and(|token| token.is_cancelled());
                 // A panic is no result to reuse: the kernel was replaced after it. Work its watcher
                 // stopped may have been cut short (a boolean that gave up): it is not kept either.
-                if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) && (!replayed || self.kept.0.is_some()) {
+                if !self.no_cache
+                    && !watched.cancelled()
+                    && !cut_short
+                    && !internal
+                    && !(unretried && error.is_some())
+                    && (!replayed || self.kept.0.is_some())
+                {
                     let whole = CachedEval {
                         error: error.clone(),
                         error_code: error_code.clone(),
@@ -13787,7 +13868,7 @@ impl Model {
                     refused_faces,
                     ms,
                     skipped: false,
-                    stale: false,
+                    stale: cut_short,
                     fingerprint: fp,
                     results,
                     unkept: false,
@@ -15960,6 +16041,16 @@ pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
 pub fn names_pieces_by_size(f: &Feature) -> bool {
     feature_operation(f) == Some(Operation::Cut)
         || matches!(&f.kind, FeatureKind::Combine { operation: Operation::Cut, .. } | FeatureKind::Hole { .. })
+}
+
+/// Whether feature `f` made now saves which piece keeps a body's name
+/// ([`crate::Feature::name_kept_by`]): a cut or a hole ([`names_pieces_by_size`]), and a join, a
+/// pattern, or a mirror, which can keep pieces that only touch as bodies of their own (#37253).
+pub fn records_kept_piece(f: &Feature) -> bool {
+    names_pieces_by_size(f)
+        // `feature_operation` leaves a Combine's operation out.
+        || matches!(&f.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } | FeatureKind::Combine { operation: Operation::Join, .. })
+        || feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join
 }
 
 pub fn feature_operation(f: &Feature) -> Option<Operation> {
@@ -18235,6 +18326,18 @@ fn hole_on_surface_hit_by(
         }
     }
     (best.unwrap_or(p), false)
+}
+
+/// Whether a copy's start `at` lies on a face of a bore hole `src` itself drilled: the floor, a step
+/// or the tip of an earlier copy, or of the hole, under the copy's spot ([`hole_on_surface_in`]
+/// found it; the caller asks only for a start found by going on along the axis). `st` is a finished
+/// model: a body the running feature has changed has no names of its own until the feature ends.
+fn starts_on_own_bore(st: &ModelState, src: &Feature, at: Vec3, scope: &[String]) -> bool {
+    let prefix = format!("F{}:", src.id);
+    st.bodies
+        .iter()
+        .filter(|b| in_hole_scope(scope, b))
+        .any(|b| crate::naming::face_name_at_body(b, at).is_some_and(|name| name.trim_start_matches(crate::naming::LEGACY_MARK).starts_with(&prefix)))
 }
 
 /// The model's scale for [`hole_axis_misses`]: a millionth of the size of its largest body (taken
@@ -25603,7 +25706,7 @@ fn profile_with_transform(sketch: &SolvedSketch, relative: &Mat) -> Result<Solve
 
 /// Stored coordinates are converted once into the feature consumer frame: the sketch's plane
 /// (its planar curves are read through it, #16168) and its 3D wires.
-fn path_in_frame<'a>(doc: &Document, sketch: &'a SolvedSketch, consumer: u64) -> Result<std::borrow::Cow<'a, SolvedSketch>> {
+pub(crate) fn path_in_frame<'a>(doc: &Document, sketch: &'a SolvedSketch, consumer: u64) -> Result<std::borrow::Cow<'a, SolvedSketch>> {
     let owner = doc.feature(sketch.feature).map(|f| f.component).unwrap_or(0);
     let inverse =
         crate::mat_inverse(&doc.component_transform(consumer)).ok_or_else(|| DocError::Invalid("path consumer frame is not invertible".into()))?;
@@ -31489,10 +31592,24 @@ impl ReplayHistory<'_> {
 /// Name resolution for live copies and the timeline inputs for historical seeds.
 struct ReplayInputs<'a> {
     named_from: Option<&'a ModelState>,
+    /// The model before any copy was made, for hole copies made in more than one step.
+    uncopied: Option<&'a ModelState>,
+    /// The hole copies cut so far: their source, and where and along what they start.
+    drilled: std::cell::RefCell<Vec<(u64, Vec3, Vec3)>>,
     history: &'a ReplayHistory<'a>,
 }
 
 impl<'a> ReplayInputs<'a> {
+    /// Note the copies of hole `src` just cut, by the axes they were drilled on.
+    fn note_drilled(&self, src: &Feature, axes: &[Vec<(Vec3, Vec3)>]) {
+        self.drilled.borrow_mut().extend(axes.iter().flatten().map(|&(at, dir)| (src.id, at, dir)));
+    }
+
+    /// Whether a copy of hole `src` cut so far starts at `at`, to within `eps`, along `dir`.
+    fn has_drilled(&self, src: &Feature, at: Vec3, dir: Vec3, eps: f64) -> bool {
+        self.drilled.borrow().iter().any(|&(id, p, d)| id == src.id && p.dist(at) <= eps && d.dist(dir) <= 1e-9)
+    }
+
     /// The model as it was before `src` ran: recorded for this pass, or else found in the earlier
     /// results. Earlier evaluation results also survive saved-model reloads.
     fn before<'s>(&self, sources: Option<&'s SourceStates>, src: &Feature) -> Result<&'s ModelState>
@@ -31547,6 +31664,18 @@ fn moves_since(doc: &Document, st: &ModelState, src: &Feature, own: u64, within:
         return None;
     }
     motion_after(doc, st, src, own, doc.feature_index(src.id)?, within)
+}
+
+/// Whether a Move between hole `src` and timeline index `within` moved one of the bodies it
+/// drills (its participants; every body where it names none, or `"*"`).
+fn hole_body_moved_between(doc: &Document, st: &ModelState, src: &Feature, within: Option<usize>) -> bool {
+    let (Some(from), to) = (doc.feature_index(src.id), within.unwrap_or(doc.features.len())) else {
+        return false;
+    };
+    let scope = hole_drill_scope(src);
+    st.moved
+        .iter()
+        .any(|(id, r)| doc.feature_index(*id).is_some_and(|i| i > from && i < to) && (scope.is_empty() || r.bodies.iter().any(|b| scope.contains(b))))
 }
 
 /// A moved copy, a frame member, a body Pattern or Mirror: a source whose copies are made of its
@@ -31863,6 +31992,18 @@ fn replay_planned(
                 let moved = spots.into_iter().map(|spot| HoleSpot { at: crate::apply_point(&carry, spot.at), ..spot }).collect();
                 (moved, crate::apply_vector(&carry, dir), Some(carry))
             };
+            // A Move between the hole and this copier is folded into the copies' transforms
+            // (`moves_since`), not into `carried_to`: the model before the hole is in the frame
+            // the hole was drawn in, so a copy's spot is carried back there to be probed, and
+            // what it finds is carried forward again. No inverse: no re-probe.
+            let moved_since = match moves_since(doc, st, src, own, doc.feature_index(f.id)) {
+                Some(c) => crate::mat_inverse(&c).map(|back| Some((c, back))),
+                // No one motion: either nothing of the hole's moved (the model before the hole is
+                // in the copies' frame), or a Move moved only some of its bodies, or left them in
+                // different frames, and the hole's own may have moved: no re-probe there.
+                None if hole_body_moved_between(doc, st, src, doc.feature_index(f.id)) => None,
+                None => Some(None),
+            };
             let prefixes: Vec<_> = spots.iter().map(|spot| spot.point.map(hole_point_role)).collect();
             let shown = if inputs.named_from.is_some() { targets_as_shown(st, src, targets)? } else { from };
             let st: &ModelState = &shown;
@@ -31925,6 +32066,34 @@ fn replay_planned(
             let named = |b: &ModelBody, q: Vec3| (scope.is_empty() || scope.contains(&b.name)).then(|| box_dist(b, q));
             let keys = if placements.iter().any(|p| !p.skipped.is_empty()) { pattern_members::hole_keys(st, src) } else { Vec::new() };
             let mut slot_stride: Option<usize> = None;
+            // Copies over the hole's own bore are probed again in the model before the hole, which
+            // is in the copies' frame only when no body transfer carried the hole; a Move since is
+            // undone by `moved_since` below, and a motion that can't be undone (no inverse, or a
+            // Move of only some of the hole's bodies) turns the re-probe off.
+            let reprobe_own_bore = carried_to.is_none() && carried_frames.is_none() && moved_since.is_some();
+            let moved_since = moved_since.flatten();
+            let own_bore_eps = hole_surface_eps(st);
+            // The bores the model had before this feature's first copy, shown as `st` is.
+            let uncopied = std::cell::OnceCell::new();
+            let on_own_bore = |at: Vec3| {
+                starts_on_own_bore(st, src, at, hole_scope(src))
+                    || uncopied
+                        .get_or_init(|| inputs.uncopied.and_then(|before| targets_as_shown(before, src, targets).ok()))
+                        .as_ref()
+                        .is_some_and(|before| starts_on_own_bore(before, src, at, hole_scope(src)))
+            };
+            // How far the hole's own floor lies below its start, both probed from its first spot: the
+            // start in the model `before` the hole, the floor in the model after it.
+            let own_floor = std::cell::OnceCell::new();
+            let own_floor_depth = |before: &ModelState| -> Option<f64> {
+                *own_floor.get_or_init(|| {
+                    let after = inputs.history.results.iter().find(|r| r.id == src.id && !r.skipped)?;
+                    let spot = spots.first()?.at;
+                    let start = hole_on_surface_in(before, spot, dir, hole_scope(src), from_inside);
+                    let floor = hole_on_surface_in(after.state.as_ref(), spot, dir, hole_scope(src), from_inside);
+                    Some(kernel::affine::distance_along(start.into(), dir.into(), floor.into()))
+                })
+            };
             let mut frame_and_dir = |placement: &PatternPlacement| -> Result<(Mat, Vec3)> {
                 let base = carried_frames
                     .as_ref()
@@ -31989,6 +32158,54 @@ fn replay_planned(
                     let mut exit_of = Vec::with_capacity(count);
                     for (moved_spot, prefix) in moved.by_ref().take(count) {
                         let at = starts.next().unwrap_or_else(|| hole_on_surface_in(st, moved_spot, d, hole_scope(src), from_inside));
+                        // A copy over the open mouth of a bore this hole already drilled (a mirror of
+                        // the hole and its earlier mirror across the same plane) starts where the hole
+                        // started, not on the floor of that bore, so it drills the same bore again.
+                        // Only a start found by going on along the drilling direction from the spot
+                        // counts: a copy whose spot lies in material below the bore's floor (a pattern
+                        // that continues the hole down its own axis) is found by going back, and
+                        // starts on that floor. A copy whose spot lies inside an earlier bore of the
+                        // hole (a pattern along the axis with a spacing under the depth) is also kept
+                        // on the floor: the re-probed start is taken only when the spot lies on a face
+                        // in the model before the hole, or the start was found by going on along the
+                        // drilling direction, that is, when the spot is on or above the hole's entry face.
+                        let at = if reprobe_own_bore
+                            && kernel::affine::distance_along(moved_spot.into(), d.into(), at.into()) > own_bore_eps
+                            && let named = on_own_bore(at)
+                            && (named || inputs.drilled.borrow().iter().any(|(id, _, _)| *id == src.id))
+                        {
+                            // The model before the hole is where the hole was drawn: carry the spot back
+                            // there past the Moves since, and the start found there forward again.
+                            let (spot, back_dir) = match &moved_since {
+                                Some((_, back)) => (
+                                    crate::apply_point(back, moved_spot),
+                                    kernel::affine::directed_unit(crate::apply_vector(back, d).into()).map_or(d, Vec3::from),
+                                ),
+                                None => (moved_spot, d),
+                            };
+                            inputs
+                                .before(sources, src)
+                                .ok()
+                                .and_then(|before| {
+                                    let (first, on_face) = hole_on_surface_hit(before, spot, back_dir, hole_scope(src), from_inside);
+                                    let first = moved_since.as_ref().map_or(first, |(forward, _)| crate::apply_point(forward, first));
+                                    // A bore this feature has just drilled has no name yet: it is
+                                    // known by where that copy started, and by the hole's own depth
+                                    // (another source may have cut deeper there since).
+                                    let own = named
+                                        || inputs.has_drilled(src, first, d, own_bore_eps)
+                                            && own_floor_depth(before).is_some_and(|depth| {
+                                                (kernel::affine::distance_along(first.into(), d.into(), at.into()) - depth).abs() <= own_bore_eps
+                                            });
+                                    own.then_some((first, on_face))
+                                })
+                                .filter(|&(first, on_face)| {
+                                    on_face || kernel::affine::distance_along(moved_spot.into(), d.into(), first.into()) > own_bore_eps
+                                })
+                                .map_or(at, |(first, _)| first)
+                        } else {
+                            at
+                        };
                         if record_probes && moved_spot != at {
                             let mut seg = solidcraft_geom::Aabb3::EMPTY;
                             seg.add(moved_spot);
@@ -32262,6 +32479,7 @@ fn replay_planned(
             *missed += m + cut.iter().filter(|c| **c == CopyCut::Missed).count();
             *total += t + (instances.len() - unsure.len());
         }
+        inputs.note_drilled(src, &axes);
         let short = std::cell::Cell::new(None);
         let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches, &exits, &short)?;
         if unthreaded > 0 {
@@ -32325,6 +32543,7 @@ fn replay_planned(
             *total += t + (entry.instances.len() - unsure.len());
         }
         for entry in &batch.entries {
+            inputs.note_drilled(entry.src, &entry.axes);
             let short = std::cell::Cell::new(None);
             let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches, &entry.exits, &short)?;
             if unthreaded > 0 {
@@ -32365,7 +32584,10 @@ fn replay_planned(
     // A hole placed from edges names those edges too (#16799): the second hole's edge names
     // mean the original's edges, which the first hole's copy has already cut into.
     let named_from = plan.iter().any(|(src, _, _)| src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())).then(|| st.clone());
-    let inputs = ReplayInputs { named_from: named_from.as_ref(), history };
+    // The copies of one hole source are cut before the next source's are placed, and the bodies cut
+    // so far have no face names until this feature ends: a bore is known by the model before it.
+    let uncopied = (plan.len() > 1 && plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Hole { .. }))).then(|| st.clone());
+    let inputs = ReplayInputs { named_from: named_from.as_ref(), uncopied: uncopied.as_ref(), drilled: Default::default(), history };
     // A boolean can remove or produce bodies. Observe their identities after each placement.
     // New-body sources have known output slots and can be replayed as a group.
     let track_identity = produced.is_some() && !number_members;

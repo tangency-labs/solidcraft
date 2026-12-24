@@ -613,6 +613,23 @@ pub(crate) fn edited_body_live(model: &solidcraft_doc::Model, id: u64) -> Option
     changed.next().is_none().then_some(name)
 }
 
+/// The body a fillet, chamfer or dogbone that names none rounded, where it changed only that one.
+fn edited_blend_body(origin: &Source<'_>, f: &Feature) -> Option<String> {
+    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Dogbone { .. })
+        .then(|| origin.model.edited_body(f.id))
+        .flatten()
+}
+
+/// The body each edge of a fillet or chamfer that rounds several bodies was picked on, one for
+/// one. Empty for any other feature, and where the body of an edge isn't known.
+fn blend_edge_bodies(origin: &Source<'_>, f: &Feature) -> Vec<String> {
+    let (FeatureKind::Fillet { edges, body: None, .. } | FeatureKind::Chamfer { edges, body: None, .. }) = &f.kind else {
+        return Vec::new();
+    };
+    let picks = solidcraft_doc::blend_picks(&origin.model.state_before(f.id), &None, &solidcraft_doc::plain(edges));
+    if picks.len() == edges.len() { picks.into_iter().map(|pick| pick.body).collect() } else { Vec::new() }
+}
+
 #[derive(Clone)]
 enum ExternalBodyChange {
     Freeze { body: Box<solidcraft_doc::ModelBody>, src_idx: usize, feat_name: String },
@@ -1348,7 +1365,15 @@ fn build_to(
         f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
         // A copied cut chooses anew which piece keeps a body's name (#29302): the original's
         // record names its bodies' features and faces after the original.
-        f.name_kept_by = old.name_kept_by.as_ref().map(|_| Vec::new());
+        // The copy of a join's record (#37253) names the copies of its features, so its pieces are
+        // named as the original's.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match solidcraft_doc::names_pieces_by_size(old) {
+            true => Vec::new(),
+            false => {
+                let faces = |face: &str| solidcraft_doc::remap_topology(face, &features, &BTreeMap::new());
+                record.iter().filter_map(|(id, face)| Some((*features.get(id)?, faces(face)))).collect()
+            }
+        });
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.
@@ -1369,7 +1394,21 @@ fn build_to(
         {
             *body = Some(BodyName(name));
         }
-        f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, frozen_faces)?;
+        let frozen_by_body: BTreeMap<&str, &solidcraft_doc::FaceMap> =
+            frozen_info.iter().map(|(body, info)| (body.as_str(), &info.face_map)).collect();
+        let picked = solidcraft_doc::FrozenFaces::of_bodies(frozen_faces, &frozen_by_body);
+        // A split's or replacement's plane may lie on another body than the one it changes.
+        let edited = external::feature_body_field(&f.kind)
+            .filter(|_| !matches!(f.kind, FeatureKind::Split { .. } | FeatureKind::ReplaceFace { .. }))
+            .map(ToString::to_string)
+            .or_else(|| edited_blend_body(origin, old));
+        let edge_bodies = if edited.is_none() && frozen_info.len() > 1 { blend_edge_bodies(origin, old) } else { Vec::new() };
+        let picked = match &edited {
+            Some(body) => picked.on(body),
+            None => picked.edges_on(&edge_bodies),
+        };
+        f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
+            .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
         // The copy's kept material takes the names the copied features after it use (#29393).
         if let Some(names) = kept.get(&old.id) {
             f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
@@ -2146,19 +2185,14 @@ fn build_to(
             return Err(bad(CMD, format!("copy geometry differs for body {}", body.name)));
         }
     }
-    // What the source placement hides, its copy hides (#25107).
+    // What marks the source placement's bodies (hidden, locked, see-through), marks its copy's (#25107).
+    let marks = crate::occurrences::BodyMarks::of(&s.visibility);
     if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none())
-        && !s.visibility.hidden_bodies.is_empty()
+        && !marks.is_empty()
     {
         let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
         let before = s.placed_body_names();
-        scratch.hide_copied_bodies(
-            &before,
-            &s.visibility.hidden_bodies,
-            (&from, &clone_path),
-            |b| bodies.get(b).cloned(),
-            |o| occurrences.get(&o).copied(),
-        );
+        scratch.mark_copied_bodies(&before, &marks, (&from, &clone_path), |b| bodies.get(b).cloned(), |o| occurrences.get(&o).copied());
     }
     // A sketch the browser hides or shows in a particular way, and a plane dragged to a size of its own,
     // are so in the copy too.
