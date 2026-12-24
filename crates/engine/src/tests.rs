@@ -2386,11 +2386,14 @@ mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod bore_rim_box_side;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
+mod chamfer_foot_v_top_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_post_seam_saved;
+mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
@@ -2410,9 +2413,13 @@ mod fillet_cone_run_out_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
+mod fillet_reduce_failed;
 mod flush_join_loft;
+mod flush_side_that_dips;
+mod flush_side_that_dips_saved;
 mod g2_setback_corner_saved;
 mod gltf_import;
+mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
@@ -2428,6 +2435,7 @@ mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;
+mod leaning_loft_shell_saved;
 mod loft_ring;
 mod loft_spacing;
 mod match_surface_gap_saved;
@@ -2444,12 +2452,14 @@ mod offset_blunt_rounds_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
 mod offset_flanged_plate;
+mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
+mod patch_round_holes;
 mod path_scope;
 mod patterned_cut_saved;
 mod pin_tilted_past_side_join_refused_saved;
@@ -2462,12 +2472,17 @@ mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
+mod round_beside_seam_saved;
 mod round_both_pieces_saved;
+mod round_end_at_square_crease_saved;
 mod round_under_taller_wall_saved;
+mod rounded_boxes_join;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_lost_pocket_saved;
+mod short_pin_under_a_blend;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
@@ -2478,13 +2493,18 @@ mod step_import_options;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod sweep_into_itself;
+mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
 mod thickened_loft_steps_saved;
+mod thickened_slot_cover_saved;
 mod thin_lens_saved;
+mod thin_lofts_join_refused_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
+mod tspline_sheets_saved;
 mod tube_under_a_fillet;
+mod varying_round_curved_side_saved;
 mod window_round_saved;
 mod xz_plane;
 
@@ -11961,6 +11981,165 @@ fn a_hole_in_a_placed_component_redefined_with_its_stored_to_point_keeps_the_pla
     assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { to_ref: Some(_), .. }), "{:?}", f.kind);
 }
 
+/// #34482: in an inch design, hole/cylinder/cone reference-edge distances, reference-circle
+/// offsets, and hole `position` (`at`) expressions written as non-literal formulas (`3/8`, `1/2`,
+/// `1 - w`) must be evaluated in inches during both command execution and feature rebuild, not
+/// millimetres.
+#[cfg(feature = "solidcore")]
+#[test]
+fn hole_references_with_fractions_in_inch_design_build_in_inches() {
+    let cylinder_axes = |s: &Session, body_name: &str| -> Vec<[f64; 2]> {
+        let body = s.model.state().body(body_name).unwrap().body.clone();
+        body.record()
+            .faces
+            .iter()
+            .filter_map(|f| match &f.surface {
+                solidcraft_kernel::api::record::brep::Surface::Cylinder { frame, .. } => Some([frame.origin[0], frame.origin[1]]),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Exact #34482 repro: Single hole placed by two edge references ("3/8" and "1/2").
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [25.4, 12.7, 12.7],
+            "diameter": "0.25 in",
+            "depth": "0.25 in",
+            "references": [
+                {"edge": [25.4, 0, 12.7], "distance": "3/8"},
+                {"edge": [50.8, 12.7, 12.7], "distance": "1/2"}
+            ]
+        }),
+    );
+    let axes = cylinder_axes(&s, "Body1");
+    assert!(!axes.is_empty(), "expected a cylindrical hole face");
+    for [x, y] in &axes {
+        assert!((x - 38.1).abs() < 1e-6 && (y - 9.525).abs() < 1e-6, "expected hole axis at (38.1, 9.525), got ({x}, {y})");
+    }
+
+    // 2. Reference-circle offset with fractions ("1/4", "1/8") relative to the hole rim at (38.1, 9.525).
+    // Rim point is at (38.1 + 3.175, 9.525, 12.7) = (41.275, 9.525, 12.7).
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [25.4, 12.7, 12.7],
+            "diameter": "0.125 in",
+            "depth": "0.25 in",
+            "references": [
+                {"circle": [41.275, 9.525, 12.7], "offset": ["-1/2", "1/4"]}
+            ]
+        }),
+    );
+    let axes = cylinder_axes(&s, "Body1");
+    let shifted_ok = axes.iter().any(|&[x, y]| (x - 25.4).abs() < 1e-6 && (y - 15.875).abs() < 1e-6);
+    assert!(shifted_ok, "expected circle-offset hole at (25.4, 15.875), got {axes:?}");
+
+    // 3. Cylinder and Cone placed by edge references ("3/8", "1/2") in an inch design.
+    for (cmd, params, body_name) in [
+        (
+            "solid.cylinder",
+            json!({
+                "base": [25.4, 12.7, 12.7],
+                "axis": [0, 0, 1],
+                "radius": "0.1 in",
+                "height": "0.5 in",
+                "operation": "new",
+                "body_name": "Pin",
+                "references": [
+                    {"edge": [25.4, 0, 12.7], "distance": "3/8"},
+                    {"edge": [50.8, 12.7, 12.7], "distance": "1/2"}
+                ]
+            }),
+            "Pin",
+        ),
+        (
+            "solid.cone",
+            json!({
+                "base": [25.4, 12.7, 12.7],
+                "axis": [0, 0, 1],
+                "radius": "0.1 in",
+                "top_radius": "0.05 in",
+                "height": "0.5 in",
+                "operation": "new",
+                "body_name": "Tip",
+                "references": [
+                    {"edge": [25.4, 0, 12.7], "distance": "3/8"},
+                    {"edge": [50.8, 12.7, 12.7], "distance": "1/2"}
+                ]
+            }),
+            "Tip",
+        ),
+    ] {
+        let mut sc = Session::default();
+        run(&mut sc, "document.units", json!({"units": "in"}));
+        run(&mut sc, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]}));
+        run(&mut sc, cmd, params);
+        let b = sc.model.state().body(body_name).unwrap().body.clone();
+        let c = solidcraft_kernel::measure(&b).unwrap().centroid;
+        assert!((c.x - 38.1).abs() < 1e-5 && (c.y - 9.525).abs() < 1e-5, "{cmd}: expected centre (38.1, 9.525), got ({}, {})", c.x, c.y);
+    }
+
+    // 4. Hole placed by `position` expressions ("1/2", "3/8", "1/2") in an inch design.
+    let mut s2 = Session::default();
+    run(&mut s2, "document.units", json!({"units": "in"}));
+    run(&mut s2, "parameters.add", json!({"name": "w", "expression": "0.25 in"}));
+    run(&mut s2, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]}));
+    run(
+        &mut s2,
+        "solid.hole",
+        json!({
+            "position": ["1 - w", "3/8", "1/2"],
+            "diameter": "0.25 in",
+            "depth": "0.25 in"
+        }),
+    );
+    let axes2 = cylinder_axes(&s2, "Body1");
+    assert!(!axes2.is_empty(), "expected a cylindrical hole face from position expressions");
+    for [x, y] in &axes2 {
+        assert!((x - 19.05).abs() < 1e-6 && (y - 9.525).abs() < 1e-6, "expected hole axis at (19.05, 9.525), got ({x}, {y})");
+    }
+}
+
+/// #34482: `hole-reference-fraction-0.67.1.sc` was saved by pre-fix 0.67.1 from the inch design
+/// above, when the `"3/8"` and `"1/2"` reference distances were rebuilt as millimetres (hole axis
+/// at (50.3, 0.375)). Opened now, the saved model shows first, `settle_recheck(true)` says Body1
+/// came out differently while keeping it as saved, and Undo gives the inch-correct hole at
+/// (38.1, 9.525).
+#[cfg(feature = "solidcore")]
+#[test]
+fn hole_references_with_fractions_saved_by_0_67_1_says_it_came_out_differently() {
+    let hole_axis = |s: &Session| -> [f64; 2] {
+        let body = s.model.state().body("Body1").unwrap().body.clone();
+        body.record()
+            .faces
+            .iter()
+            .find_map(|f| match &f.surface {
+                solidcraft_kernel::api::record::brep::Surface::Cylinder { frame, .. } => Some([frame.origin[0], frame.origin[1]]),
+                _ => None,
+            })
+            .expect("cylindrical hole face")
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hole-reference-fraction-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = hole_axis(&opened);
+    assert!((saved[0] - 50.3).abs() < 1e-6 && (saved[1] - 0.375).abs() < 1e-6, "shown as 0.67.1 saved it: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    let kept = hole_axis(&opened);
+    assert!((kept[0] - saved[0]).abs() < 1e-6 && (kept[1] - saved[1]).abs() < 1e-6, "kept as saved: {kept:?}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = hole_axis(&opened);
+    assert!((rebuilt[0] - 38.1).abs() < 1e-6 && (rebuilt[1] - 9.525).abs() < 1e-6, "after Undo, hole sits at (38.1, 9.525): {rebuilt:?}");
+}
+
 /// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
 /// face pick again: it takes the face's name, as a hole made to that point does (#8527).
 #[test]
@@ -16954,6 +17133,138 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.len(), 4);
     assert_eq!(s.undo.first().unwrap().label, "rec-2");
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
+}
+
+/// The undo history's byte budget, as it was worked out before each step's design was first
+/// compared with the one counted before it: what [`Session::trim_undo_history_with`] evicts.
+fn undo_evictions_counted_afresh(live: &Arc<Document>, undo: &[Snapshot], max_steps: usize, max_bytes: usize, min_steps: usize) -> usize {
+    let mut evict = undo.len().saturating_sub(max_steps);
+    let remaining = &undo[evict..];
+    if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
+        let mut seen_docs = std::collections::HashSet::new();
+        let mut seen_steps = std::collections::HashSet::new();
+        let mut seen_records = std::collections::HashSet::new();
+        seen_docs.insert(Arc::as_ptr(live) as usize);
+        let _ = collect_doc_import_payloads(live, &mut seen_steps, &mut seen_records);
+        let mut retained = 0usize;
+        for (offset_from_end, step) in remaining.iter().rev().enumerate() {
+            let added = if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
+                collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+            } else {
+                0
+            };
+            if offset_from_end + 1 > min_steps && added > 0 && retained.saturating_add(added) > max_bytes {
+                evict += remaining.len() - offset_from_end;
+                break;
+            }
+            retained = retained.saturating_add(added);
+        }
+    }
+    evict
+}
+
+/// Trimming the undo history keeps and drops the steps it did when every step's imports were
+/// hashed: for histories whose designs share their imports with the live design and with each
+/// other (as a drag's steps do), hold new ones, repeat a design, or have none, at every budget,
+/// least step count and depth tried.
+#[test]
+fn undo_trim_keeps_the_steps_it_did_when_every_design_was_hashed() {
+    let payload = |i: usize| -> Arc<str> { Arc::from(format!("P{i:03}{}", "A".repeat(100 + 50 * i))) };
+    let records = |i: usize| {
+        solidcraft_kernel::SharedRecords::new(solidcraft_kernel::ImportRecords::new(
+            Vec::new(),
+            Vec::new(),
+            vec![format!("R{i:03}{}", "B".repeat(80 + 40 * i))],
+            "synthetic".into(),
+        ))
+    };
+    let import = |doc: &mut Document, step: Arc<str>, records: Option<solidcraft_kernel::SharedRecords>| {
+        let name = format!("I{}", doc.features.len());
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::Import {
+                file: format!("{name}.step"),
+                step,
+                components: Vec::new(),
+                skip: Vec::new(),
+                records,
+                body_index: None,
+            },
+            Some(&name),
+        )
+        .unwrap();
+    };
+    let steps: Vec<Arc<str>> = (0..6).map(payload).collect();
+    let recs: Vec<_> = (0..3).map(records).collect();
+    // The live design: three imports, one of them with its records.
+    let mut live = Document::new("live");
+    import(&mut live, steps[0].clone(), None);
+    import(&mut live, steps[1].clone(), Some(recs[0].clone()));
+    import(&mut live, Arc::from(""), None);
+    let live = Arc::new(live);
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut cases = 0;
+    for round in 0..240 {
+        let len = 1 + next(24);
+        let mut undo: Vec<Snapshot> = Vec::new();
+        for k in 0..len {
+            let doc = match next(6) {
+                // A drag's step: the live design's imports, in a design of its own.
+                0 | 1 => Arc::new((*live).clone()),
+                // The design of the step before (or the live one) again.
+                2 => undo.last().map_or_else(|| live.clone(), |s: &Snapshot| s.doc.clone()),
+                // No imports.
+                3 => Arc::new(Document::new("none")),
+                // The live design's imports and more, shared or new.
+                _ => {
+                    let mut doc = (*live).clone();
+                    for _ in 0..1 + next(2) {
+                        let step = if next(3) == 0 { payload(next(6)) } else { steps[next(steps.len())].clone() };
+                        let rec = match next(3) {
+                            0 => Some(recs[next(recs.len())].clone()),
+                            1 => Some(records(next(3))),
+                            _ => None,
+                        };
+                        import(&mut doc, step, rec);
+                    }
+                    Arc::new(doc)
+                }
+            };
+            let mut snap = Snapshot::with_doc(doc);
+            snap.label = format!("step-{k}");
+            undo.push(snap);
+        }
+        for (max_steps, max_bytes, min_steps) in
+            [(MAX_UNDO, 0, 0), (MAX_UNDO, 200, 1), (MAX_UNDO, 600, 2), (8, 900, 4), (MAX_UNDO, 2000, 3), (5, 1 << 20, 4)]
+        {
+            let expected = undo_evictions_counted_afresh(&live, &undo, max_steps, max_bytes, min_steps);
+            let mut s = Session { doc: live.clone(), undo: undo.clone(), ..Default::default() };
+            assert_eq!(s.trim_undo_history_with(max_steps, max_bytes, min_steps), expected, "round {round}: {max_steps} {max_bytes} {min_steps}");
+            let kept: Vec<&str> = s.undo.iter().map(|step| step.label.as_str()).collect();
+            let want: Vec<&str> = undo[expected..].iter().map(|step| step.label.as_str()).collect();
+            assert_eq!(kept, want, "round {round}");
+            cases += usize::from(expected > undo.len().saturating_sub(max_steps));
+        }
+    }
+    // Some of them evicted steps for their bytes.
+    assert!(cases > 50, "{cases}");
+    // A drag's history: every step shares the live design's imports. None is evicted, however
+    // small the budget, and none would be if every design were hashed.
+    let undo: Vec<Snapshot> = (0..MAX_UNDO).map(|_| Snapshot::with_doc(Arc::new((*live).clone()))).collect();
+    let mut s = Session { doc: live.clone(), undo: undo.clone(), ..Default::default() };
+    assert_eq!(undo_evictions_counted_afresh(&live, &undo, MAX_UNDO, 0, MIN_UNDO_STEPS), 0);
+    assert_eq!(s.trim_undo_history_with(MAX_UNDO, 0, MIN_UNDO_STEPS), 0);
+    // Once the live design has none of them, the newest step holds them all: the others add
+    // nothing, and the steps past the least count stay.
+    let mut s = Session { doc: Arc::new(Document::new("empty")), undo, ..Default::default() };
+    let expected = undo_evictions_counted_afresh(&s.doc.clone(), &s.undo, MAX_UNDO, 1, MIN_UNDO_STEPS);
+    assert_eq!(s.trim_undo_history_with(MAX_UNDO, 1, MIN_UNDO_STEPS), expected);
+    assert_eq!(s.undo.len(), MAX_UNDO);
 }
 
 /// Refs #7946: closing a rounded gasket path must keep every segment of the pipe.
