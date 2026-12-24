@@ -887,7 +887,14 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                     return Err(bad(cmd, "not supported yet: corners, offset, setbacks or extensions on a flange from a profile sketch"));
                 }
             }
+            // Editing a dimension must not change how an older flange
+            // closes its corners, including in the trial build.
+            let balance_returns = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+                Some(FeatureKind::SheetFlange { balance_returns, .. }) => *balance_returns,
+                _ => edges.len() > 1,
+            };
             let kind = |profile: Option<SketchId>| FeatureKind::SheetFlange {
+                balance_returns,
                 edges: edges.clone(),
                 height: height.clone(),
                 angle: angle.clone(),
@@ -954,6 +961,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                     s,
                     &json!({}),
                     FeatureKind::SheetFlange {
+                        balance_returns: edges.len() > 1,
                         edges,
                         height,
                         angle,

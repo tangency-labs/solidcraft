@@ -2504,6 +2504,7 @@ pub(super) fn sheet_eval(
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetFlange {
+            balance_returns,
             edges,
             height,
             angle,
@@ -2804,8 +2805,11 @@ pub(super) fn sheet_eval(
                 made.push(joints);
             }
             let mut open = Vec::new();
+            // Only the new bends can be paired. A later flange must never
+            // change an earlier corner or override an explicit lap.
+            let first = if *balance_returns && made.len() > 1 && corners.is_empty() { made.iter().flatten().next().copied() } else { None };
             for (k, joints) in made.iter().enumerate() {
-                open.extend(sk.close_flange_corners(joints).map_err(named(k))?);
+                open.extend(sk.close_return_corners(joints, first).map_err(named(k))?);
             }
             // A side laid on square no other bend met carries on the edge beside it again, now
             // that every corner of the feature is closed (#19833).

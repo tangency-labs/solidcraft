@@ -51,7 +51,7 @@ fn rip_edges(dev: &Development, panel: usize, joint: usize) -> Vec<Seg2> {
 /// A straight rip along a joint's anchors, `length` long, the sheet turning `turn` across it.
 fn rip_along(joint: &Joint, length: f64, turn: f64, lap: Lap) -> JointKind {
     let line = |a: &Anchor| vec![a.origin, a.origin + a.dir * length];
-    JointKind::Rip(Rip { edges: (line(&joint.a), line(&joint.b)), curves: (Vec::new(), Vec::new()), turns: vec![turn, turn], lap })
+    JointKind::Rip(Rip { edges: (line(&joint.a), line(&joint.b)), curves: (Vec::new(), Vec::new()), turns: vec![turn, turn], lap, divider: None })
 }
 
 fn bend(angle: f64, datum: Datum, span: (f64, f64)) -> Bend {
@@ -968,7 +968,7 @@ fn half_round_sheet(exact: bool, lap: Lap) -> Sheet {
         joints: vec![Joint {
             a: Anchor { panel: 0, origin: Vec2::new(r, 23.0), dir: Vec2::new(-1.0, 0.0) },
             b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::Y },
-            kind: JointKind::Rip(Rip { edges: (along, round), curves, turns: vec![-FRAC_PI_2; n], lap }),
+            kind: JointKind::Rip(Rip { edges: (along, round), curves, turns: vec![-FRAC_PI_2; n], lap, divider: None }),
         }],
         corners: Vec::new(),
         cuts: Vec::new(),

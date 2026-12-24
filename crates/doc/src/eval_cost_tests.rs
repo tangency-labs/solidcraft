@@ -5759,6 +5759,7 @@ fn a_flange_lays_its_sheet_out_once() {
     let mut model = Model::new();
     model.evaluate(&doc);
     let flange = |p: Vec3| FeatureKind::SheetFlange {
+        balance_returns: false,
         edges: vec![FlangeEdge::at(p)],
         height: "20 mm".into(),
         angle: "90 deg".into(),
@@ -5806,6 +5807,7 @@ fn flanged_sheets_and_boxes(sheets: usize, boxes: usize) -> (Document, Model) {
         let picks = [Vec3::new(x + 75.0, 0.0, 2.5), Vec3::new(x + 75.0, 100.0, 2.5), Vec3::new(x, 50.0, 2.5), Vec3::new(x + 150.0, 50.0, 2.5)];
         let names = crate::sheet::sheet_edge_names(&model.state(), &picks);
         let flange = FeatureKind::SheetFlange {
+            balance_returns: false,
             edges: picks.iter().map(|p| FlangeEdge::at(*p)).collect(),
             height: "20 mm".into(),
             angle: "90 deg".into(),
@@ -20336,6 +20338,7 @@ fn a_replaced_body_keeps_its_own_edge_table() {
 /// A 20 mm flange at 90 degrees on the free edge of a sheet at `p`.
 fn sheet_flange(p: Vec3) -> FeatureKind {
     FeatureKind::SheetFlange {
+        balance_returns: false,
         edges: vec![FlangeEdge::at(p)],
         height: "20 mm".into(),
         angle: "90 deg".into(),

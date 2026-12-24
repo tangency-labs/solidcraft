@@ -85,6 +85,100 @@ fn flat_area(f: &Value) -> f64 {
     loops("outline") - loops("cutouts")
 }
 
+/// Three returns on the lips of a guard. The two outside lips are two degrees
+/// flatter than the middle one. Intersecting the return planes alone leaves
+/// one leg taking almost the whole cut near the coplanar position.
+#[test]
+fn nearly_coplanar_returns_share_the_mitre_in_either_order() {
+    use solidcraft_feature_sheet_metal::{JointKind, Lap};
+    use solidcraft_geom::prelude::*;
+
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Section"}));
+    run(&mut s, "sketch.line", json!({"points":[[-80,51.961524227],[-50,0],[50,0],[80,51.961524227]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type":"contour","sketch":"Section","curves":["l1","l2","l3"],"distance":40}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({
+            "edges":[{"point":[-65.360844,40,-26.605762],"angle":43}, [0,40,0], {"point":[65.360844,40,-26.605762],"angle":43}],
+            "angle":45, "height":16
+        }),
+    );
+    let parents = s.model.state().surface_sheets[0].sheet.panels.len();
+    let points = [[-58.191001, 49.996663, -34.667945], [0.0, 49.545942, -10.581475], [58.191001, 49.996663, -34.667945]];
+    for angle in [47.5, 43.0, 52.0] {
+        let mut area = None;
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let mut trial = s.scratch();
+            let edges = order.map(|i| points[i]);
+            run(&mut trial, "sheet.flange", json!({"edges":edges,"angle":angle,"height":12}));
+            assert!(no_errors(&trial));
+            let state = trial.model.state();
+            let body = &state.bodies[0].body;
+            assert_eq!(body.shell_count(), 1);
+            assert!(body.validity().is_empty());
+            let joints = &state.surface_sheets[0].sheet.joints;
+            let inclination = |trim: &[cad_values::Vec2], panel| {
+                let bend = joints.iter().find(|j| j.b.panel == panel && matches!(j.kind, JointKind::Bend(_))).unwrap();
+                let direction = (trim[1] - trim[0]).normalized().unwrap();
+                direction.dot(bend.b.dir).abs().clamp(0.0, 1.0).det_acos().to_degrees()
+            };
+            let mut corners = 0;
+            for j in joints.iter().filter(|j| j.a.panel >= parents && j.b.panel >= parents) {
+                let JointKind::Rip(rip) = &j.kind else { continue };
+                assert!(matches!(rip.lap, Lap::Miter { .. }));
+                let a = inclination(&rip.edges.0, j.a.panel);
+                let b = inclination(&rip.edges.1, j.b.panel);
+                assert!((a - b).abs() < 3.0, "{angle}°, {order:?}: {a}° and {b}°");
+                corners += 1;
+            }
+            assert_eq!(corners, 2, "{angle}°, {order:?}");
+            let blank = flat(&mut trial);
+            assert_eq!(blank["outline"].as_array().unwrap().len(), 1);
+            let measured = flat_area(&blank);
+            assert!(measured > 0.0);
+            if let Some(first) = area {
+                assert!(rel(first, measured) < 1e-7, "{angle}°: {first} and {measured}");
+            }
+            area = Some(measured);
+            run(&mut trial, "sheet.export_dxf", json!({}));
+            if angle == 47.5 && order == [0, 1, 2] {
+                let mut record: Value = serde_json::from_str(&trial.doc.to_json()).unwrap();
+                let reopen = |v: &Value| {
+                    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap());
+                    s.refresh();
+                    assert!(no_errors(&s));
+                    s
+                };
+                let mut fresh = reopen(&record);
+                assert!(rel(flat_area(&flat(&mut fresh)), measured) < 1e-7);
+                // Before this change both corners were open. Replaying an
+                // older feature must not move either side of that blank.
+                let last = record["features"].as_array_mut().unwrap().last_mut().unwrap();
+                assert_eq!(last.as_object_mut().unwrap().remove("balance_returns"), Some(json!(true)));
+                let id = last["id"].clone();
+                let mut old = reopen(&record);
+                let open = |s: &Session| {
+                    let joints = &s.model.state().surface_sheets[0].sheet.joints;
+                    !joints.iter().any(|j| j.a.panel >= parents && j.b.panel >= parents)
+                };
+                assert!(open(&old));
+                run(
+                    &mut old,
+                    "timeline.redefine",
+                    json!({
+                        "feature":id,"command":"sheet.flange","params":{"edges":edges,"angle":angle,"height":14}
+                    }),
+                );
+                assert!(open(&old));
+                assert!(no_errors(&old));
+            }
+        }
+    }
+}
+
 fn flat_size(s: &mut Session) -> (f64, f64) {
     let f = flat(s);
     let v = |i: usize| f["flat_size_mm"][i].as_f64().unwrap_or(f64::NAN);

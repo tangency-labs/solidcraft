@@ -308,4 +308,117 @@ impl Rigid3 {
         let trace = self.x.dot(other.x) + self.y.dot(other.y) + self.z.dot(other.z);
         det::acos(((trace - 1.0) / 2.0).clamp(-1.0, 1.0))
     }
+
+    /// Travel along a local line to put the nearest point of a normal
+    /// extrusion at a signed distance from a plane. The line has already
+    /// been inset by `inset` in the plane normal's in-chart direction.
+    #[must_use]
+    pub fn offset_to_plane(
+        &self,
+        line: (Vec2, Vec2),
+        plane: (Vec3, Vec3),
+        depth: f64,
+        distance: f64,
+        inset: f64,
+    ) -> Option<f64> {
+        let (point, normal) = plane;
+        let rate = normal.dot(self.vector(line.1.extend(0.0)));
+        if rate.abs() <= FRAME_TOL {
+            return None;
+        }
+        let near = (depth * normal.dot(self.z)).min(0.0);
+        let delta = normal.dot(point - self.point(line.0.extend(0.0))) + distance
+            - near
+            - inset * normal.cross(self.z).len();
+        let travel = delta / rate;
+        travel.is_finite().then_some(travel)
+    }
+}
+
+/// The dividing plane between two rays in different charts. Translating
+/// the plane changes the intersection points but not these directions.
+#[derive(Clone, Copy, Debug)]
+pub struct RayBisector {
+    /// Unit normal pointing toward the first ray.
+    pub normal: Vec3,
+    /// Intersection direction in each chart, pointing into its chosen half.
+    pub directions: [Vec2; 2],
+    /// Mean direction of the two intersections in space.
+    pub line: Vec3,
+    /// Signed turn between the faces about that direction, first face on the left.
+    pub turn: f64,
+}
+
+/// Bisect two rays directed away from a corner. Each ray has a unit
+/// direction in its chart and a direction into the desired half of it.
+/// Returns none for parallel planes, a tilt beyond `max_tilt` radians or
+/// when the directions do not select a unique oriented intersection.
+#[must_use]
+pub fn bisect_rays(
+    frames: [Rigid3; 2],
+    rays: [Vec2; 2],
+    into: [Vec2; 2],
+    max_tilt: f64,
+) -> Option<RayBisector> {
+    let [a, b] = frames;
+    if !(0.0..=std::f64::consts::PI).contains(&max_tilt) || a.z.dot(b.z) < det::cos(max_tilt) {
+        return None;
+    }
+    a.z.cross(b.z).normalized()?;
+    let normal = (a.vector(rays[0].extend(0.0)) - b.vector(rays[1].extend(0.0))).normalized()?;
+    let cut = |frame: Rigid3, inward: Vec2| {
+        let line = frame.z.cross(normal).normalized()?;
+        let local = frame.inverse().vector(line);
+        let dir = Vec2::new(local.x, local.y);
+        let side = dir.dot(inward);
+        (side.abs() > FRAME_TOL).then_some((dir * side.signum(), line * side.signum()))
+    };
+    let ((da, la), (db, lb)) = (cut(a, into[0])?, cut(b, into[1])?);
+    // Opposite halves part as they leave the corner. Averaging their
+    // directions would invent a seam even for an arbitrarily small tilt.
+    if la.dot(lb) <= 0.0 {
+        return None;
+    }
+    let line = (la + lb).normalized()?;
+    let way = if da.perp().dot(rays[0]) > 0.0 {
+        line
+    } else {
+        -line
+    };
+    let across = (-b.z).cross(way);
+    let turn = det::atan2(across.dot(a.z), across.dot(way.cross(a.z)));
+    Some(RayBisector {
+        normal,
+        directions: [da, db],
+        line,
+        turn,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swapping_the_rays_preserves_the_divider_and_reverses_its_normal() {
+        let a = Rigid3::IDENTITY;
+        let b = Rigid3::frame(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, 1.0, 0.1).normalized().unwrap(),
+        )
+        .unwrap();
+        let x = bisect_rays([a, b], [Vec2::X, Vec2::Y], [Vec2::Y, Vec2::X], 0.2).unwrap();
+        let y = bisect_rays([b, a], [Vec2::Y, Vec2::X], [Vec2::X, Vec2::Y], 0.2).unwrap();
+        assert!((x.normal + y.normal).len() < 1e-12);
+        assert!(x.directions[0].dist(y.directions[1]) < 1e-12);
+        assert!(x.directions[1].dist(y.directions[0]) < 1e-12);
+        assert!(bisect_rays([a, b], [Vec2::X; 2], [Vec2::Y; 2], 0.2).is_none());
+        assert!(bisect_rays([a, b], [Vec2::X, Vec2::Y], [Vec2::Y, -Vec2::X], 0.2).is_none());
+        assert!(bisect_rays([a, b], [Vec2::X, Vec2::Y], [Vec2::Y, Vec2::X], 0.01).is_none());
+        assert!(
+            a.offset_to_plane((Vec2::ZERO, Vec2::X), (Vec3::ZERO, Vec3::Y), 1.0, 0.1, 0.0)
+                .is_none()
+        );
+    }
 }
