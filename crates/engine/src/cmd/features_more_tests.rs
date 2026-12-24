@@ -12850,3 +12850,79 @@ fn a_primitive_given_a_radius_and_a_diameter_that_disagree_is_refused() {
     let e = s.execute("solid.cylinder", &json!({"radius": 5, "diameter": 10.01, "height": 10})).unwrap_err().to_string();
     assert!(e.contains("diameter"), "{e}");
 }
+
+/// Issue #39015: 24 rods, eight along each axis on a 16 mm grid without its middle one, joined
+/// into one body. A rod is two mirrored halves turned by 107.92 degrees where 107.92021 would
+/// stand it upright, so the axes of crossing rods miss each other by up to 5.5e-5 mm. The join was
+/// refused since 0.70.0: the end discs of rods 16 mm apart lie on parallel planes 2.9e-5 mm apart,
+/// and that offset was taken for a step to be resolved.
+///
+/// The volume: a rod is a cylinder of radius 3, 58 long, with two heads, 2248 pi / 3 (the head
+/// adds pi (3 * 36 + 152 / 3 - 45)). Where three rods cross, 20 times, they share between them
+/// (16 - 8 (2 - sqrt 2)) r^3 more than once; where two do, in the 6 middles of the grid's sides,
+/// 16 r^3 / 3. The halves are mirror images 2 |z| 3.25e-6 apart z from the middle, which adds
+/// 4 r * 49 * 3.25e-6 = 0.0019 a rod, 0.046 in all.
+///
+/// The faces of a rod: a cone, a cylinder, and three flat rings and discs at each head (the
+/// outer disc, the head's inner ring, and the half's own end disc, of which a sliver looks out
+/// of the other half); and the tube, two halves each cut in two by the outer crossing and a
+/// sliver of each half beside the other's, 6. That is 2 (1 + 1 + 3) + 6 = 16 a rod.
+#[test]
+fn twenty_four_crossing_rods_a_hair_out_of_line_join_into_one_body() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 6], [3, 6], [5, 4], [5, 3], [36, 3], [36, 0], [0, 0]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "profiles": "all", "axis": "X", "angle": "360 deg", "operation": "new"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-16, 16, 56], "axis": [2, 3, -2], "angle": "107.92 deg"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [0, 0, 1]}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": "3", "spacing1": "16", "dir2": [0, 1, 0], "count2": "3", "spacing2": "-16"}),
+    );
+    run(&mut s, "solid.remove", json!({"bodies": ["Body1 (5)"]}));
+    run(
+        &mut s,
+        "solid.mirror",
+        json!({"bodies": ["Body1", "Body1 (2)", "Body1 (3)", "Body1 (4)", "Body1 (6)", "Body1 (7)", "Body1 (8)", "Body1 (9)"], "plane": {"origin": [0, 0, 28.0], "normal": [0, 0, 1]}}),
+    );
+    for (target, tool) in [
+        ("Body1 (3) (2)", "Body1 (3)"),
+        ("Body1 (6) (2)", "Body1 (6)"),
+        ("Body1 (9) (2)", "Body1 (9)"),
+        ("Body1 (2) (2)", "Body1 (2)"),
+        ("Body1", "Body1 (5)"),
+        ("Body1 (8)", "Body1 (8) (2)"),
+        ("Body1 (7) (2)", "Body1 (7)"),
+        ("Body1 (4) (2)", "Body1 (4)"),
+    ] {
+        run(&mut s, "solid.combine", json!({"target": target, "tools": [tool], "operation": "join", "keep_tools": false}));
+    }
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"bodies": ["Body1 (9) (2)", "Body1 (6) (2)", "Body1 (3) (2)", "Body1 (2) (2)", "Body1 (8)", "Body1 (7) (2)", "Body1 (4) (2)", "Body1"], "axis": {"origin": [0, 0, 28.0], "dir": [0, 1, 0]}, "count": "2", "angle": "90"}),
+    );
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"bodies": ["Body1 (3) (2)", "Body1 (6) (2)", "Body1 (9) (2)", "Body1 (8)", "Body1 (2) (2)", "Body1", "Body1 (4) (2)", "Body1 (7) (2)"], "axis": {"origin": [0, 0, 28.0], "dir": [1, 0, 0]}, "count": "2", "angle": "90"}),
+    );
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": "Body1 (9) (2)", "tools": ["Body1 (7) (2) (3)", "Body1 (8) (2)", "Body1 (9) (2) (3)", "Body1 (8)", "Body1 (7) (2)", "Body1 (6) (2)", "Body1 (4) (2) (3)", "Body1 (3) (2) (2)", "Body1 (3) (2)", "Body1 (3)", "Body1 (2) (2)", "Body1 (2)", "Body1 (4) (2) (2)", "Body1 (2) (2) (2)", "Body1", "Body1 (4) (2)", "Body1 (6) (2) (2)", "Body1 (2) (2) (3)", "Body1 (6) (2) (3)", "Body1 (3) (2) (3)", "Body1 (9) (2) (2)", "Body1 (8) (3)", "Body1 (7) (2) (2)"], "operation": "join", "keep_tools": false}),
+    );
+    let m = measure(&mut s);
+    assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+    let name = s.model.state().bodies[0].name.clone();
+    let joined = solidcraft_kernel::measure(&s.model.state().body(&name).unwrap().body).unwrap();
+    assert_eq!(joined.shells, 1);
+    assert_eq!(joined.merged.faces, 24 * 16);
+    let r3 = 27.0;
+    let three = (16.0 - 8.0 * (2.0 - 2.0_f64.sqrt())) * r3;
+    let expected = 24.0 * 2248.0 / 3.0 * std::f64::consts::PI - 20.0 * three - 6.0 * 16.0 * r3 / 3.0;
+    assert!((joined.volume - expected).abs() < 0.05, "{} mm3, expected {expected}", joined.volume);
+}

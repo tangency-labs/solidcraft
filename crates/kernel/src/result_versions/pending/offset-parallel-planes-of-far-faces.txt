@@ -1,0 +1,1 @@
+offset: an offset or shell whose boolean meets parallel flat faces a hair out of line but far apart works at the bodies' own tolerances, not a finer one (#39015)

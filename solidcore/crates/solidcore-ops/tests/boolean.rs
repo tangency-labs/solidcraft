@@ -19199,3 +19199,88 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
         assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
     }
 }
+
+/// #39015: rods made of two halves that meet in the middle, each half turned from its own end
+/// along an axis tilted by 3.25e-6, so the halves meet in a ring whose centre lies 9.4e-5 off
+/// the rod's line and the axes of crossing rods miss each other by 1.7e-5. Two such rods 16
+/// apart have exactly parallel end discs, on planes 16 * 1.8045e-6 = 2.9e-5 apart though the
+/// discs are 4 apart; their join was made at a finer tolerance for that offset, and the rod that
+/// crosses both then did not join ("the check refuses the body"). Two apart rods keep their
+/// tolerance, and the three are one valid solid.
+///
+/// The volume: a half is a polygon turned about its axis, a rod of radius 3 and length 36 and a
+/// head round its first 5: radius 6 for 3, then a cone from 6 down to 4 over 2. The head adds
+/// pi (36 * 3 + 2 (36 + 24 + 16) / 3 - 9 * 5). The halves overlap from -7 to 7, so a
+/// rod is pi 9 * 58 plus its two heads, 2 pi (3 * 36 + 152 / 3 - 45) = 2 pi * 113.6667, together
+/// 749.3333 pi. Two crossing cylinders of radius r share 16 r^3 / 3 = 144, twice here. The
+/// halves are each other's mirror image, so z from the middle their axes are 2 |z| 3.25e-6
+/// apart and one sticks out of the other by a lune of 2 r times that: over z from -7 to 7,
+/// 4 r * 49 * 3.25e-6 = 0.0019 a rod more.
+#[test]
+fn rods_whose_far_end_discs_are_a_hair_out_of_line_keep_their_tolerance_and_join() {
+    type Turn = fn([f64; 3]) -> [f64; 3];
+    all_fixes();
+    let to_x: Turn = |[x, y, z]| [z, y, -x];
+    let to_y: Turn = |[x, y, z]| [x, -z, y];
+    let half = |turn: Turn, middle: [f64; 3], side: f64| {
+        let end = turn([0.0, 0.0, 29.0 * side]);
+        let origin = [0, 1, 2].map(|i| middle[i] + end[i]);
+        let axis = unit(turn([
+            2.706_687_678_932_784_3e-6,
+            -1.804_454_925_202_758_6e-6,
+            -side,
+        ]));
+        // square to the axis, or the end discs were shallow cones
+        let across = turn([5.0 / 13.0, -12.0 / 13.0, 0.0]);
+        let lean = across[0] * axis[0] + across[1] * axis[1] + across[2] * axis[2];
+        let across = unit([0, 1, 2].map(|i| across[i] - lean * axis[i]));
+        let at = |[along, out]: [f64; 2]| {
+            [0, 1, 2].map(|i| origin[i] + along * axis[i] + out * across[i])
+        };
+        let outline = [
+            [0.0, 0.0],
+            [36.0, 0.0],
+            [36.0, 3.0],
+            [5.0, 3.0],
+            [5.0, 4.0],
+            [3.0, 6.0],
+            [0.0, 6.0],
+        ];
+        let profile: Vec<Curve> = (0..outline.len())
+            .map(|i| Curve::Line {
+                start: at(outline[i]),
+                end: at(outline[(i + 1) % outline.len()]),
+            })
+            .collect();
+        revolve(&profile, origin, axis, TAU, true).unwrap()
+    };
+    let join = |a, b, what: &str| {
+        boolean(a, b, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+            .unwrap()
+    };
+    let rod = |turn: Turn, middle: [f64; 3], first: f64| {
+        join(
+            half(turn, middle, first),
+            half(turn, middle, -first),
+            "two halves",
+        )
+    };
+    let one = rod(to_x, [0.0, 0.0, 12.0], 1.0);
+    let other = rod(to_x, [0.0, 16.0, 12.0], 1.0);
+    let across = rod(to_y, [16.0, 0.0, 12.0], -1.0);
+
+    let kept = one.tolerance().unwrap().min(other.tolerance().unwrap());
+    let apart = join(one, other, "two rods apart");
+    assert_eq!(apart.solid_count().unwrap(), 2);
+    let after = apart.tolerance().unwrap();
+    assert!(after >= kept, "tolerance {after}, each rod's was {kept}");
+
+    let joined = join(apart, across, "the rod across both");
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let expected = 3.0 * (2248.0 / 3.0) * PI - 2.0 * 144.0;
+    let v = volume(&joined);
+    assert!((v - expected).abs() < 0.01, "{v}, expected {expected}");
+}

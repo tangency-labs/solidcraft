@@ -1,0 +1,1 @@
+boolean: bodies with parallel flat faces a hair out of line but far apart keep their tolerances instead of being joined, cut, or intersected at a finer one (#39015)
