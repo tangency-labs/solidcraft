@@ -185,28 +185,35 @@ impl SmoothFaces {
         &self.members
     }
 
-    /// The faces, which each is joined to and their record indices, with the one of record index
-    /// `face` first, as the kernel takes them. None where it is not among them.
-    fn from_face(&self, face: usize) -> Option<(Vec<FaceId>, Vec<Vec<usize>>, Vec<usize>)> {
+    /// The faces with the one of record index `face` first. None where it is not among them.
+    fn starting_at(&self, face: usize) -> Option<FacesInOrder> {
         let first = self.members.iter().position(|&m| m == face)?;
         let others = (0..self.members.len()).filter(|&i| i != first);
         let order: Vec<usize> = std::iter::once(first).chain(others).collect();
         let at = |i: &usize| order.iter().position(|o| o == i);
         let joined = order.iter().filter_map(|&i| self.joined.get(i));
-        Some((
-            order
+        Some(FacesInOrder {
+            ids: order
                 .iter()
                 .filter_map(|&i| self.faces.get(i).copied())
                 .collect(),
-            joined
+            joined: joined
                 .map(|to| to.iter().filter_map(at).collect())
                 .collect(),
-            order
+            records: order
                 .iter()
                 .filter_map(|&i| self.members.get(i).copied())
                 .collect(),
-        ))
+        })
     }
+}
+
+/// A region's faces as the kernel takes them: the faces, which of them each is joined to (places
+/// among them) and their record indices.
+struct FacesInOrder {
+    ids: Vec<FaceId>,
+    joined: Vec<Vec<usize>>,
+    records: Vec<usize>,
 }
 
 /// The kernel faces of `face`'s region (module notes), `face` first.
@@ -552,7 +559,12 @@ fn across_faces(
         OffsetSide::Left => Side::Left,
         OffsetSide::Right => Side::Right,
     };
-    let Some((ids, joined, records)) = on.from_face(face) else {
+    let Some(FacesInOrder {
+        ids,
+        joined,
+        records,
+    }) = on.starting_at(face)
+    else {
         return Err(Error::Argument);
     };
     read_body("offset_across_faces", &on.body, |k, b| {
