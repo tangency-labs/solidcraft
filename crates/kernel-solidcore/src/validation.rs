@@ -795,15 +795,20 @@ fn edge_fails_curve_shape_test(body: &Body, e: usize) -> std::result::Result<Opt
 /// operands' checks count a fault on it twice where the result counts it once; per curve, a
 /// near-kink the stitch itself made cannot ride on the count the merge leaves spare. A history
 /// the stitch could not prove, an edge whose near-kink verdict cannot be had, an operand whose
-/// check could not run: all refuse (`Ok(false)`); a cancelled local check is passed up as one.
+/// check could not run: all refuse (`Ok(false)`); a cancelled check is passed up as one.
 pub(crate) fn carried_curve_faults_of_stitch(
     sewn: &Record,
     h: Option<&crate::history::History>,
     operands: &[&Record],
     detail: &str,
 ) -> std::result::Result<bool, solidcraft_smlib::Error> {
-    let checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> =
-        operands.iter().map(|r| solidcraft_smlib::Brep::from_record(r, true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
+    let mut checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> = Vec::new();
+    for r in operands {
+        match solidcraft_smlib::Brep::from_record(r, true).and_then(|s| s.check_owned(CheckLevel::All)) {
+            Err(cancelled @ solidcraft_smlib::Error::Cancelled(_)) => return Err(cancelled),
+            check => checks.push(check),
+        }
+    }
     if !carried_curve_faults(detail, &checks) {
         return Ok(false);
     }
