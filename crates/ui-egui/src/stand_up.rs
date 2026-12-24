@@ -437,6 +437,17 @@ pub fn leave(app: &mut SolveApp) {
     clear_offer(app);
 }
 
+/// "Don't ask again", in the dialog or the note: keeps the file as it opened, ends the offers that
+/// wait in the other tabs and turns the offer off. Preferences › Design turns it back on, for files
+/// opened after that.
+fn never(app: &mut SolveApp) {
+    leave(app);
+    for slot in app.docs.background_mut() {
+        slot.stand_up = Parked::default();
+    }
+    app.preferences.offer_stand_up = false;
+}
+
 /// Drops the offer, made or still waiting for its estimate: it was answered, or the design it was
 /// for was closed or replaced in its tab.
 pub(crate) fn clear_offer(app: &mut SolveApp) {
@@ -486,8 +497,7 @@ pub(crate) fn take_offer(app: &mut SolveApp, presenting: bool) -> Parked {
 }
 
 /// Puts back the offer parked with the design now shown. One parked with another session (the
-/// slot's design was replaced meanwhile) is dropped, as is any once offers are turned off ("Don't
-/// ask again" in another tab).
+/// slot's design was replaced meanwhile) is dropped, as is any while offers are turned off.
 pub(crate) fn restore_offer(app: &mut SolveApp, parked: Parked) {
     if parked.session != Some(app.session.uid) || !app.preferences.offer_stand_up {
         return;
@@ -564,11 +574,7 @@ pub(crate) fn note_act(app: &mut SolveApp, index: usize) {
                 app.set_status(e, true);
             }
         }
-        // As the dialog's Don't ask again: Preferences › Design turns the offer back on.
-        1 => {
-            leave(app);
-            app.preferences.offer_stand_up = false;
-        }
+        1 => never(app),
         _ => leave(app),
     }
 }
@@ -615,10 +621,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         ui_kit::Action::Cancel => leave(app),
-        ui_kit::Action::Apply => {
-            leave(app);
-            app.preferences.offer_stand_up = false;
-        }
+        ui_kit::Action::Apply => never(app),
         ui_kit::Action::None if closed => leave(app),
         ui_kit::Action::None => {}
     }

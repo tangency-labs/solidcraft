@@ -53,7 +53,7 @@ pub struct DocSlot {
     /// What is picked in its browser, kept while another design is shown (#6990).
     picks: crate::browser::BrowserPicks,
     /// The offer to stand up a file just brought into it, kept while another design is shown (#6990).
-    stand_up: crate::stand_up::Parked,
+    pub(crate) stand_up: crate::stand_up::Parked,
     pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     link_stamps: Vec<(u64, crate::linked_source::Stamp)>,

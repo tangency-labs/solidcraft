@@ -482,12 +482,19 @@ fn files_opened_together_are_each_offered_in_their_own_tab() {
 /// "Don't ask again" ends the offers waiting in the other tabs too.
 #[test]
 fn dont_ask_again_in_one_tab_ends_the_offers_waiting_in_the_others() {
-    let mut h = two_plates_opened(|_| {});
-    h.run(&json!([{"click": {"handle": "stand_up:never"}}])).unwrap();
-    h.frames(3);
-    show_tab(&mut h, 0);
-    assert!(h.app.stand_up.is_none(), "asked again in the first plate's tab");
-    assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
+    // Turned back on in Preferences, the offer is for files opened after that.
+    for turned_back_on in [false, true] {
+        let mut h = two_plates_opened(|_| {});
+        h.run(&json!([{"click": {"handle": "stand_up:never"}}])).unwrap();
+        h.frames(3);
+        if turned_back_on {
+            let r = h.call("ui.prefs", json!({"offer_stand_up": true}));
+            assert_eq!(r["ok"], json!(true), "{r}");
+        }
+        show_tab(&mut h, 0);
+        assert!(h.app.stand_up.is_none(), "asked again in the first plate's tab (turned back on: {turned_back_on})");
+        assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
+    }
 }
 
 /// An offer goes with the design it was for (#6990). Left over the next design, its "Stand it up"
