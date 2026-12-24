@@ -3330,6 +3330,76 @@ fn path_pattern_says_nothing_of_copies_apart_or_meant_to_overlap() {
     }
 }
 
+/// Skipping copies of such a row doesn't make it a crowd: with 2 and 4 of five left out, the others
+/// are twice the spacing apart and overlap still, on a straight edge and round a disc alike.
+#[test]
+fn path_pattern_says_nothing_of_a_groove_with_copies_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 10, 5], "direction": [0, 0, -1], "diameter": 5, "depth": 3, "name": "Hole"}));
+    let straight = json!({"features": ["Hole"], "path_body": "Plate", "path_edges": [[30, 0, 5]], "count": 5, "spacing": 2,
+                          "orientation": "path", "skip": [2, 4]});
+    let reply = run(&mut s, "solid.pattern.path", straight);
+    assert_eq!(reply["warning"], Value::Null, "straight: {reply}");
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 5, "base": [0, 0, 0], "body_name": "Disc"}));
+    run(&mut s, "solid.hole", json!({"position": [17, 0, 5], "direction": [0, 0, -1], "diameter": 3, "depth": 3, "name": "Hole"}));
+    let round = json!({"features": ["Hole"], "path_body": "Disc", "path_edges": [[20, 0, 5]], "count": 5, "spacing": 1.5,
+                       "orientation": "path", "skip": [2, 4]});
+    let reply = run(&mut s, "solid.pattern.path", round);
+    assert_eq!(reply["warning"], Value::Null, "round: {reply}");
+}
+
+/// A cut 1.4 mm along X and 3 mm along Y, copied without turning every 1.98 mm: the spacing alone
+/// makes copies overlap along Y, not along X. Those are never named, whichever stretch comes first.
+/// With 10 mm before the corner, instance 6 is 9.9 mm on and 7 is 1.88 mm past the corner: from Y to X
+/// they are 1.88 mm apart along X and clear; from X to Y 0.1 and 1.88 mm, so they overlap.
+#[test]
+fn path_pattern_names_no_pair_on_a_straight_stretch() {
+    for (edges, named) in [([[40, 20, 5], [20, 40, 5]], None), ([[20, 0, 5], [40, 20, 5]], Some("instances 6 and 7 overlap (1 is"))] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1.4, "width": 3, "height": 3, "corner": [20, 8, 3], "operation": "cut", "targets": ["Plate"], "name": "Cut"}),
+        );
+        let pattern = json!({"features": ["Cut"], "path_body": "Plate", "path_edges": edges, "count": 15, "spacing": 1.98, "start": 30,
+                             "orientation": "identical"});
+        let reply = run(&mut s, "solid.pattern.path", pattern);
+        match named {
+            Some(text) => assert!(reply["warning"].as_str().is_some_and(|w| w.contains(text)), "{reply}"),
+            None => assert_eq!(reply["warning"], Value::Null, "{reply}"),
+        }
+    }
+}
+
+/// A plate that was moved after the cut has no material left where the original was cut from it. The
+/// holes at (38, 3) and (37, 2) share only what lies left of X = 38.1: that is in the moved plate, not
+/// in the block below, which starts at X = 38.2.
+#[test]
+fn path_pattern_names_no_overlap_in_a_plate_moved_away() {
+    for (moved, warns) in [(false, true), (true, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 5, "corner": [38.2, 0, -5], "operation": "new", "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spot"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [38, 3], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Spot", "distance": -10, "operation": "cut", "targets": ["Plate", "Block"], "name": "Cut"}));
+        if moved {
+            run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 50]}));
+        }
+        let pattern = json!({"features": ["Cut"], "path_sketch": "Guide", "path": ["l1", "l2"], "count": 2, "spacing": 4, "start": 38,
+                             "orientation": "path"});
+        let reply = run(&mut s, "solid.pattern.path", pattern);
+        assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("instances 1 and 2 overlap")), warns, "moved {moved}: {reply}");
+    }
+}
+
 /// The original counts too. On a 40 mm square plate a hole at (38, 3) is copied 4 mm on round the
 /// corner (40, 0): 2 mm up the next side and 3 mm in from it, at (37, 2), 1.41 mm from the original.
 #[test]

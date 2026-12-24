@@ -33669,7 +33669,10 @@ fn replay_planned(
         {
             let _frames = ToolFrames::install(doc, src, st);
             if let (Ok(before), Ok(now)) = (targets_as_shown(before, &scoped, &targets), targets_as_shown(st, &scoped, &targets)) {
-                let before: Vec<&ModelBody> = miss_scope(&before, &scoped, &targets).collect();
+                // Nor is that of one body among them that a Move carried alone.
+                let since = doc.feature_index(src.id);
+                let carried = |b: &ModelBody| st.moved.iter().any(|(id, r)| doc.feature_index(*id) > since && r.bodies.contains(&b.name));
+                let before: Vec<&ModelBody> = miss_scope(&before, &scoped, &targets).filter(|b| !carried(b)).collect();
                 let now: Vec<&ModelBody> = miss_scope(&now, &scoped, &targets).collect();
                 crowd.overlapping(&before, &now, &mut overlapping);
             }

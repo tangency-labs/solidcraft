@@ -20,25 +20,41 @@ const NAMED_PAIRS: usize = 6;
 const COMPARED_PAIRS: usize = 32;
 /// The most pairs of instances whose boxes meet that are looked for.
 const NEAR_PAIRS: usize = 4096;
+/// The most pairs of instances whose boxes are looked at for that.
+const VISITED_PAIRS: usize = 1_000_000;
+/// The most straight stretches a cut is tried on for a groove.
+const TRIED_STRETCHES: usize = 16;
 /// The most points two tools share that are tried in a body's material.
 const POINTS_PER_PAIR: usize = 8;
 /// The most faces of a tool whose round faces' axes are tried.
 const PROBED_FACES: usize = 8;
 
-/// One instance of a cut: its number (1 is the original), its tools with their exact boxes, and
-/// the box round them all.
+/// One instance of a cut: its number (1 is the original), how it is placed from the original, its
+/// tools with their exact boxes, and the box round them all.
 struct Instance {
     number: usize,
+    transform: crate::Mat,
     tools: Vec<(Body, Aabb3)>,
     bounds: Aabb3,
 }
 
 impl Instance {
     /// `None` without tools, or with one that has no exact box (a mesh).
-    fn new(number: usize, bodies: impl Iterator<Item = Body>) -> Option<Self> {
+    fn new(number: usize, transform: crate::Mat, bodies: impl Iterator<Item = Body>) -> Option<Self> {
         let tools = bodies.map(|b| more::exact_box(&b).map(|bounds| (b, bounds))).collect::<Option<Vec<_>>>()?;
         let bounds = tools.iter().map(|(_, b)| *b).reduce(|a, b| a.union(&b))?;
-        Some(Instance { number, tools, bounds })
+        Some(Instance { number, transform, tools, bounds })
+    }
+
+    /// Whether `other` lies on one straight stretch of the path with this one: it is this one moved
+    /// without turning, by as many times the `spacing` as their numbers differ. Such a pair is not
+    /// closer together than the spacing.
+    fn in_line_with(&self, other: &Instance, spacing: f64) -> bool {
+        let ([ax, ay, az, a], [bx, by, bz, b]) = (&self.transform, &other.transform);
+        let same = |u: &[f64; 4], v: &[f64; 4]| u.iter().zip(v).all(|(u, v)| (u - v).abs() <= 1e-9);
+        let at = |t: &[f64; 4]| Vec3::new(t[0], t[1], t[2]);
+        let along = self.number.abs_diff(other.number) as f64 * spacing;
+        same(ax, bx) && same(ay, by) && same(az, bz) && (at(a).dist(at(b)) - along).abs() <= 1e-6 * along.max(1.0)
     }
 }
 
@@ -91,8 +107,8 @@ pub(super) struct Crowd {
 }
 
 impl Crowd {
-    /// `None` when no two instances are near, or when the spacing alone makes neighbours overlap, as
-    /// on a straight path: such a pattern is meant to (a groove made of round cuts).
+    /// `None` when no two instances are near but those on one straight stretch, or when the spacing
+    /// alone makes neighbours overlap: such a pattern is meant to (a groove made of round cuts).
     pub(super) fn find(pattern: &PatternKind, vals: &BTreeMap<String, Value>, built: &ReplayBuilt, placements: &[PatternPlacement]) -> Option<Self> {
         let spacing = spacing_of(pattern, vals)?;
         let copies: Vec<(&PatternPlacement, Vec<Body>)> = placements
@@ -108,12 +124,12 @@ impl Crowd {
             bodies.iter().map(|b| super::kernel::transform_matrix(b, back).ok()).collect()
         });
         let instances: Vec<Instance> = original
-            .and_then(|bodies| Instance::new(1, bodies.into_iter()))
+            .and_then(|bodies| Instance::new(1, crate::IDENTITY, bodies.into_iter()))
             .into_iter()
-            .chain(copies.into_iter().filter_map(|(p, bodies)| Instance::new(p.slot.number, bodies.into_iter())))
+            .chain(copies.into_iter().filter_map(|(p, bodies)| Instance::new(p.slot.number, p.transform, bodies.into_iter())))
             .collect();
-        let (mut near, mut cut_short) = near_pairs(&instances);
-        if near.is_empty() || neighbours_overlap_when_straight(&instances, spacing) {
+        let (mut near, mut cut_short) = near_pairs(&instances, spacing);
+        if near.is_empty() || is_groove(&instances, spacing) {
             return None;
         }
         let apart = |&(a, b): &(usize, usize)| match (instances.get(a), instances.get(b)) {
@@ -156,15 +172,29 @@ impl Crowd {
     }
 }
 
-/// The pairs of `instances` whose boxes meet, swept along x, the lower number first, and whether
-/// there are more than [`NEAR_PAIRS`].
-fn near_pairs(instances: &[Instance]) -> (Vec<(usize, usize)>, bool) {
+/// The pairs of `instances` whose boxes meet, the lower number first, without those on one straight
+/// stretch, and whether there may be more ([`NEAR_PAIRS`], [`VISITED_PAIRS`]). They are swept along
+/// the axis the instances spread most along, so a row along any axis is passed quickly.
+fn near_pairs(instances: &[Instance], spacing: f64) -> (Vec<(usize, usize)>, bool) {
+    let Some(all) = instances.iter().map(|i| i.bounds).reduce(|a, b| a.union(&b)) else { return (Vec::new(), false) };
+    let spread = all.max - all.min;
+    let on: fn(Vec3) -> f64 = if spread.x >= spread.y && spread.x >= spread.z {
+        |p| p.x
+    } else if spread.y >= spread.z {
+        |p| p.y
+    } else {
+        |p| p.z
+    };
     let mut order: Vec<(usize, &Instance)> = instances.iter().enumerate().collect();
-    order.sort_by(|(_, a), (_, b)| a.bounds.min.x.total_cmp(&b.bounds.min.x));
-    let mut near = Vec::new();
+    order.sort_by(|(_, a), (_, b)| on(a.bounds.min).total_cmp(&on(b.bounds.min)));
+    let (mut near, mut visited) = (Vec::new(), 0usize);
     for (k, (i, a)) in order.iter().enumerate() {
-        for (j, b) in order.iter().skip(k + 1).take_while(|(_, b)| b.bounds.min.x <= a.bounds.max.x) {
-            if a.bounds.meets(&b.bounds) {
+        for (j, b) in order.iter().skip(k + 1).take_while(|(_, b)| on(b.bounds.min) <= on(a.bounds.max)) {
+            visited += 1;
+            if visited > VISITED_PAIRS {
+                return (near, true);
+            }
+            if a.bounds.meets(&b.bounds) && !a.in_line_with(b, spacing) {
                 if near.len() == NEAR_PAIRS {
                     return (near, true);
                 }
@@ -175,20 +205,46 @@ fn near_pairs(instances: &[Instance]) -> (Vec<(usize, usize)>, bool) {
     (near, false)
 }
 
-/// Whether an instance's tools overlap themselves moved by the `spacing`, toward the next instance
-/// of the neighbours whose distance is nearest to it: a pair on a straight stretch, if there is one.
-fn neighbours_overlap_when_straight(instances: &[Instance], spacing: f64) -> bool {
-    let straight = instances
-        .windows(2)
-        .filter_map(|pair| match pair {
-            [a, b] if b.number == a.number + 1 => Some((a, b.bounds.center() - a.bounds.center())),
+/// Whether the spacing alone makes neighbours overlap, on every straight stretch that two instances
+/// next to each other lie on. A cut that isn't round can overlap itself along one stretch and not
+/// along another. Where no two lie on one, as round a circle, the two whose distance is nearest to
+/// what their numbers give stand for a stretch.
+fn is_groove(instances: &[Instance], spacing: f64) -> bool {
+    let pairs = || {
+        instances.windows(2).filter_map(|pair| match pair {
+            [a, b] => {
+                let gap = b.bounds.center() - a.bounds.center();
+                (gap.len() > 1e-9 && b.number > a.number).then_some((a, b, gap))
+            }
             _ => None,
         })
-        .min_by(|(_, g), (_, h)| (g.len() - spacing).abs().total_cmp(&(h.len() - spacing).abs()));
-    let Some((a, gap)) = straight.filter(|(_, g)| g.len() > 1e-9) else { return false };
-    let next = gap * (spacing / gap.len());
+    };
+    // Each stretch once: the instances on it are turned and set apart the same way.
+    let mut stretches: Vec<(&Instance, Vec3)> = Vec::new();
+    for (a, b, gap) in pairs().filter(|(a, b, _)| a.in_line_with(b, spacing)) {
+        let step = gap * (spacing / gap.len());
+        let known = |(c, other): &(&Instance, Vec3)| {
+            step.dist(*other) <= 1e-6 * spacing
+                && a.transform.iter().take(3).flatten().zip(c.transform.iter().take(3).flatten()).all(|(u, v)| (u - v).abs() <= 1e-9)
+        };
+        if !stretches.iter().any(known) {
+            if stretches.len() == TRIED_STRETCHES {
+                break;
+            }
+            stretches.push((a, step));
+        }
+    }
+    if stretches.is_empty() {
+        let off = |(a, b, gap): &(&Instance, &Instance, Vec3)| (gap.len() / b.number.abs_diff(a.number) as f64 - spacing).abs();
+        stretches.extend(pairs().min_by(|one, other| off(one).total_cmp(&off(other))).map(|(a, _, gap)| (a, gap * (spacing / gap.len()))));
+    }
+    !stretches.is_empty() && stretches.iter().all(|(a, step)| overlaps_itself(a, *step))
+}
+
+/// Whether an instance's tools share material with themselves moved by `step`.
+fn overlaps_itself(a: &Instance, step: Vec3) -> bool {
     a.tools.iter().any(|(tool, _)| {
-        let Ok(moved) = super::kernel::transform_matrix(tool, super::translation(next)) else { return false };
+        let Ok(moved) = super::kernel::transform_matrix(tool, super::translation(step)) else { return false };
         let Some(moved_box) = more::exact_box(&moved) else { return false };
         a.tools.iter().any(|(other, other_box)| super::shares_material(other, Some(other_box), &moved, Some(&moved_box), &[]))
     })
