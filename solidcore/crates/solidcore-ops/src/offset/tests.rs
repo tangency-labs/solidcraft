@@ -22594,6 +22594,67 @@ fn a_flat_moved_in_leaves_a_rod_on_a_leaning_or_an_inner_wall() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #33940: a rod on a wall whose side is one face with a face of the body stands out of the wall
+/// all the same. A rod of radius 2 (its axis at z = 3.5, along y or against it) stands 2.5 out of
+/// an inner wall of an L, 10 high, and reaches 0.5 over the new top at z = 5. A groove from
+/// z = 1.5 to 5.5, 4 deep in the wall, takes the rod's one side, 1 from its axis, at the axis or
+/// past it; or the L's own side is flush with the rod's. The move keeps all of the rod that is
+/// there, or is refused: it does not take the rod's top away.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_in_never_cuts_a_rod_whose_side_is_one_with_a_groove() {
+    all_fixes();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let rod = |x: f64, along: bool| {
+        let (at, turn) = if along {
+            ([x, -3.5, 14.0], -PI / 2.0)
+        } else {
+            ([x, 3.5, -22.5], PI / 2.0)
+        };
+        let b = make_cylinder(at, 2.0, 8.5).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], turn).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    let with_rod = |x: f64, along: bool| {
+        let l = op(
+            make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap(),
+            make_box([0.0; 3], [20.0, 40.0, 10.0]).unwrap(),
+            union,
+        );
+        op(l, rod(x, along), union)
+    };
+    // (the rod outside the wall, less the segment of it past `c` from its axis)
+    let left = |c: f64| 2.5 * (4.0 * PI - (4.0 * (c / 2.0).acos() - c * (4.0 - c * c).sqrt()));
+    let mut wrong = Vec::new();
+    let mut check = |name: String, b: Body, want: f64| {
+        let (b, _) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+        let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), -5.0, Contract::Closed);
+        let right = match &got {
+            Ok(v) => rel(*v, want) < 1e-9,
+            Err(e) => matches!(e, Error::OffsetRefused { .. }),
+        };
+        if !right {
+            wrong.push(format!("{name}: {got:?}, expected {want} or a refusal"));
+        }
+    };
+    for along in [true, false] {
+        for c in [1.0, 0.0, -1.0] {
+            for (side, from) in [("right", 29.25 + c), ("left", 29.25 - c - 6.0)] {
+                let groove = make_box([from, 16.0, 1.5], [6.0, 9.0, 4.0]).unwrap();
+                let b = op(with_rod(29.25, along), groove, cut);
+                let want = 6000.0 - 6.0 * 4.0 * 3.5 + left(c);
+                check(format!("groove {side}, {c}, along {along}"), b, want);
+            }
+        }
+        let past = make_box([40.0, -1.0, -1.0], [9.0, 50.0, 30.0]).unwrap();
+        let flush = op(with_rod(39.0, along), past, cut);
+        check(format!("flush, along {along}"), flush, 6000.0 + left(1.0));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #33705: the top of a 20 x 20 x 10 block, its edge at y = 20 chamfered 1.5, moved 6 in past
 /// closed cylindrical cavities. The layer from z = 4 up goes, so a cavity in it goes with it and
 /// 20 20 4 is left; one the new top cuts is left as a pocket below z = 4:

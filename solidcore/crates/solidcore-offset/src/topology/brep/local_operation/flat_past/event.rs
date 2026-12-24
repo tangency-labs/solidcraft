@@ -55,6 +55,7 @@ use crate::surface::implicit::AnalyticSupport;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2::is_convex_radial_sector;
+use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
 use crate::topology::{Brep, EdgeId, FaceId, LoopuseId};
@@ -226,22 +227,68 @@ fn in_layer(
     Ok(out)
 }
 
+/// Whether the face `f` goes down from its edge `e`: the edge is convex, along it `f` is as
+/// steep as the face beyond or steeper, and nothing of `f` is above it. The cut side of a rod
+/// can be one face with a groove's side in the wall the rod is on; the rod's end and its round
+/// rise from that side, so they are not the wall's (#33940).
+fn goes_down(k: &Kernel, b: &mut Brep, m: &Moved<'_>, e: EdgeId, f: FaceId) -> Result<bool> {
+    if !convex(k, b, e)? {
+        return Ok(false);
+    }
+    let Some([top, ..]) = heights(k, b, e, m.origin, m.way)? else {
+        return Ok(false);
+    };
+    for other in face4::edges(b, f, None, false, None)? {
+        let at = heights(k, b, other, m.origin, m.way)?;
+        if at.is_some_and(|[low, ..]| low < top - m.tol) {
+            return Ok(false);
+        }
+    }
+    let interval = edge::interval(b, e)?;
+    for eu in edge::edgeuses(b, e, None, None)? {
+        let Some(fu) = eu1::faceuse(b, eu)? else {
+            continue;
+        };
+        let region = eu1::faceuse_region(b, fu)?;
+        let out = match region {
+            Some(r) => b.region(r)?.is_void() != 0,
+            None => false,
+        };
+        if !out || eu1::face(b, eu)? != Some(f) {
+            continue;
+        }
+        let Some(beyond) = eu1::radial(b, eu)? else {
+            return Ok(false);
+        };
+        for t in [0.25, 0.5, 0.75] {
+            let t = interval.evaluate(t);
+            let steep = |b: &mut Brep, eu| -> Result<f64> {
+                let at = evaluate_binormal(k, b, eu, t, false, &BinormalOptions::default())?;
+                Ok(at.face_normal.unitize_or_z().dot(m.way))
+            };
+            if steep(b, eu)? < steep(b, beyond)? - PARALLEL {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Whether something stands out of the body in the layer (a rod on a wall): it is not behind
 /// the moved faces, though it is one piece with what is. The body itself goes down from the
-/// moved faces over convex edges, each face as steep as the one above it or steeper (`own`: a
-/// chamfer, the wall below it). What is joined to it at an edge that is not convex stands out
+/// moved faces over convex edges ([`goes_down`], `own`: a chamfer, the wall below it). What is joined to it at an edge that is not convex stands out
 /// where it is the first of the body met from the old plane down; under a bolt's head, or in a
 /// groove, the body is met first. But what ends before the new plane between two walls that face
 /// each other (a rung between two legs, a slot's floor) has nothing left to stand on: it goes
 /// with the layer.
 fn stands_out(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<bool> {
-    let steep = |b: &Brep, f| Ok(outward(k, b, f)?.map_or(f64::MIN, |(_, n)| n.dot(m.way)));
     let mut own = m.beside.clone();
     let mut next = 0;
     while let Some(&g) = own.get(next) {
         next += 1;
         for (e, f) in in_layer(k, b, m, depth, g)? {
-            if !own.contains(&f) && steep(b, f)? >= steep(b, g)? - PARALLEL && convex(k, b, e)? {
+            if !own.contains(&f) && goes_down(k, b, m, e, f)? {
                 own.push(f);
             }
         }
