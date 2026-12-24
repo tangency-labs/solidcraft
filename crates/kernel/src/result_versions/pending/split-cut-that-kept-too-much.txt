@@ -1,0 +1,1 @@
+split: a cut or intersection whose result still has an operand's vertex where it can hold nothing, outside the other body or inside the one taken away, is refused (#38504)
