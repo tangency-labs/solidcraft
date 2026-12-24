@@ -6843,8 +6843,8 @@ fn window_blends_of_several_edges_in_one_feature_take_what_each_takes_alone() {
     ] {
         // (31 from the first window's middle, the walls between two are 1 thick)
         for centres in [&[0.0][..], &[-17.0, 17.0], &[0.0, 31.0]] {
-            // the chamfer a hair past the corner cuts on a second window is refused, as a
-            // feature an edge is (the test below)
+            // the chamfer a hair past the corner cuts on a second window is refused, or built as
+            // if the ceilings went on (the test below)
             if kind == Blend::Chamfer && centres.len() > 1 {
                 continue;
             }
@@ -6873,9 +6873,9 @@ fn window_blends_of_several_edges_in_one_feature_take_what_each_takes_alone() {
 
 /// Two windows' top and bottom edges chamfered in one feature. At 2.8 the chamfers build as if
 /// the ceilings went on, and take [`window_chamfer_removed`] each. At 2.6001, a hair past the
-/// corner cuts, the second window's chamfer is refused once the first's are built, in one
-/// feature as in a feature an edge: in one feature the part is then untouched, never a wrong
-/// solid.
+/// corner cuts, they build the same way or are refused: built, they take the same
+/// [`window_chamfer_removed`] each; refused (the second window's chamfer once the first's are
+/// built, as in a feature an edge), the part is untouched, never a wrong solid.
 #[test]
 fn two_close_windows_chamfered_in_one_feature_are_right_or_untouched() {
     fixes();
@@ -6893,9 +6893,16 @@ fn two_close_windows_chamfered_in_one_feature_are_right_or_untouched() {
         );
         let b = wall_with_close_windows(0.0, CORNER_CUT_AT, &centres);
         let before = b.volume(1e-10).unwrap();
-        let got = window_blends_removed(&b, &mids, Blend::Chamfer, 2.6001, true, "2.6001");
-        assert!(got.is_err(), "{centres:?}: {got:?}");
-        assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9);
+        match window_blends_removed(&b, &mids, Blend::Chamfer, 2.6001, true, "2.6001") {
+            Ok(removed) => {
+                let expected = 4.0 * window_chamfer_removed(0.0, 2.6001);
+                assert!(
+                    (removed - expected).abs() < 1e-6,
+                    "{centres:?}: {removed}, expected {expected}"
+                );
+            }
+            Err(_) => assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9),
+        }
     }
 }
 

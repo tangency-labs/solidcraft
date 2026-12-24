@@ -1244,6 +1244,8 @@ const FIT_CANDIDATES: usize = solidcore_ops::FIT_CANDIDATES;
 fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
     // Set when a candidate returns the cancel: that stops the search, whatever its words.
     let stopped = std::cell::Cell::new(false);
+    // Set when a candidate builds: the body and its edges are good input.
+    let built = std::cell::Cell::new(false);
     let cancelled = || {
         stopped.set(true);
         crate::watch::cancelled_error("the search for the largest size that fits")
@@ -1264,12 +1266,19 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
         if crate::watch::cancelled() {
             return Err(cancelled());
         }
+        if outcome.is_ok() {
+            built.set(true);
+        }
         outcome
     };
     let refusal = |e: &KernelError| match e {
         _ if stopped.get() => solidcore_ops::FitRefusal::Stop,
         KernelError::TooLarge(why) => solidcore_ops::FitRefusal::TooLarge { named: named_fit(why) },
         KernelError::Failed(_) | KernelError::Wrapper { .. } => solidcore_ops::FitRefusal::Failed,
+        // Refused as bad input after the same edges took another size: it failed at this size
+        // alone. A strip's round at 3.605 mm "narrows to a point, so no fillet of any size fits",
+        // while 3.604 and 3.606 build (#38284).
+        KernelError::Invalid(_) if built.get() => solidcore_ops::FitRefusal::Failed,
         // Not a size the blend could not take: bad input, or the kernel's own fault.
         _ => solidcore_ops::FitRefusal::Stop,
     };
@@ -4436,6 +4445,72 @@ mod tests {
         assert!(radius > 0.0 && radius < 2.5, "{radius}");
         assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
         assert!(search.tried <= 22, "{} blends", search.tried);
+    }
+
+    /// The two scripts of #38284, step by step as the CLI runs them: a strip that ends in a taller
+    /// round boss as wide as it, one long top edge rounded with `fit: reduce`. As reported, a few
+    /// sizes failed by themselves between sizes that build: 5.20 mm on the first strip (its check
+    /// refused the solid), where the search settled at 5.19 mm, and 3.605 mm on the second (refused
+    /// as bad input), which refused that strip whole. The steps past such a size have their own
+    /// tests beside the search (`sizes_that_fail_between_sizes_that_build_do_not_end_the_search`).
+    /// The sizes are those that build next under the strip's width, as 0.70.0 found them.
+    ///
+    /// The volume is worked out by hand: at `y` in from the side the round goes down to
+    /// `r - sqrt(r^2 - (r - y)^2)`, at most the strip's height, over the strip's length up to the
+    /// boss's circle there (midpoint rule in `y = r u^2`).
+    #[test]
+    fn a_strip_ending_in_a_taller_boss_is_rounded_as_large_as_its_width_lets_it() {
+        for ([length, width, height], at, asked, largest) in
+            [([19.233, 6.548, 5.18], 2.885023234342813, 16.8737, 6.51), ([36.248, 3.621, 8.035], 16.311440933229996, 4.3456, 3.608)]
+        {
+            let boss = width / 2.0;
+            let strip = crate::build::box_solid(Vec3::ZERO, Vec3::new(length, width, height)).unwrap();
+            let drum = crate::build::cylinder(Vec3::new(length, boss, 0.0), Vec3::Z, boss, height + 5.0).unwrap();
+            let body = crate::boolean(&strip, &drum, crate::BoolOp::Union).unwrap().unwrap();
+            let edge = [Vec3::new(at, 0.0, height)];
+            let refused = fillet(&body, &edge, asked).unwrap_err();
+            assert!(matches!(refused, KernelError::TooLarge(_)), "{asked}: {refused}");
+            let hint = named_fit(&refused.to_string());
+            let (radii, rounded) = fillet_max_each(&body, &edge, asked, FilletTurn::Mitre, hint).unwrap().expect("a size that builds");
+            assert!(matches!(radii[..], [r] if (r - largest).abs() < 1e-9), "{asked}: {radii:?}, not {largest}");
+            assert!(rounded.validity().is_empty(), "{asked}: {:?}", rounded.validity());
+            let (n, r) = (20_000, largest);
+            let removed: f64 = (0..n)
+                .map(|i| {
+                    let u = (f64::from(i) + 0.5) / f64::from(n);
+                    let y = r * u * u;
+                    let depth = (r - (r * r - (r - y).det_powi(2)).max(0.0).sqrt()).min(height);
+                    let end = length - (boss * boss - (y - boss).det_powi(2)).max(0.0).sqrt();
+                    depth * end * 2.0 * r * u / f64::from(n)
+                })
+                .sum();
+            let whole = length * width * height + PI * boss * boss * (height + 5.0) - PI * boss * boss / 2.0 * height;
+            let left = crate::measure(&rounded).unwrap().volume;
+            assert!((left - (whole - removed)).abs() < 1e-8 * whole, "{asked}: {left}, by hand {}", whole - removed);
+        }
+    }
+
+    /// A candidate refused as bad input ends the search as an error only while nothing has built
+    /// of the same edges: after that it is a size that fails by itself, and the search goes on past
+    /// it. Up to 3.608 builds, 3.605 is refused so (#38284's second strip).
+    #[test]
+    fn a_size_refused_as_bad_input_between_sizes_that_build_does_not_end_the_search() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let bad = || KernelError::Invalid("a face beside its edge narrows to a point".into());
+        let search = largest_that_fits(4.3456, None, |r| match r {
+            r if (r - 3.605).abs() < 1e-9 => Err(bad()),
+            r if r < 3.6085 => Ok(body.clone()),
+            _ => Err(KernelError::TooLarge(format!("too large; {}", largest_fit_note("radius", 3.611)))),
+        })
+        .unwrap();
+        assert_eq!(search.found.map(|f| f.0), Some(3608.0 * 0.001));
+        let calls = std::cell::Cell::new(0);
+        let refused = largest_that_fits(4.3456, None, |_| {
+            calls.set(calls.get() + 1);
+            Err(bad())
+        });
+        assert!(matches!(refused, Err(KernelError::Invalid(_))));
+        assert_eq!(calls.get(), 1, "bad input for the first size is bad input for all");
     }
 
     /// A search that builds a candidate reports it and no refusal.

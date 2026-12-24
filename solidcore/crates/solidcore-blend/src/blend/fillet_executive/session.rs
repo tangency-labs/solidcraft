@@ -147,6 +147,16 @@ pub const CORNER_FIT_SIZED: &str = "Fillet Error: a round meeting a corner whose
 /// back (#36093 review).
 pub const CORNER_EDGES_FIT_SIZED: &str = "Fillet Error: a round meeting a corner whose edges could not be computed is larger than its faces allow: its rail leaves the face it rolls on";
 
+/// (#10843) Whether `comment`, a refusal's for want of room, is of a failure that was only given
+/// a size ([`BOUNDARY_OVERFLOW_SIZED`], [`CORNER_EDGES_FIT_SIZED`]). A caller that treats a
+/// blend that failed and one that has no room in two ways goes on treating these as failures: a
+/// face move's put-back keeps their explanation, and a blend that takes a face nearly whole is
+/// built another way ([`FilletSession::failure_sized`]).
+#[must_use]
+pub fn sizes_a_failure(comment: &str) -> bool {
+    comment == BOUNDARY_OVERFLOW_SIZED || comment == CORNER_EDGES_FIT_SIZED
+}
+
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -4559,6 +4569,15 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn polygons_near_their_limit(&self) -> bool {
         self.executive.polygons_near_their_limit
+    }
+
+    /// Not the fork's (#10843): whether the session's refusal for want of room is a failure that
+    /// was only given a size ([`sizes_a_failure`]). The size helps whoever reads the refusal; a
+    /// caller with another way to build a blend that failed still takes it.
+    #[must_use]
+    pub fn failure_sized(&self) -> bool {
+        self.executive.error.code == crate::blend::fillet_geom::p1::FilletErrorType::NoRoom as i32
+            && sizes_a_failure(&self.executive.error.comment)
     }
 
     /// `GetFitRadius`, `GetFitEdge`, `GetFitKind` (the fork's, tangency-labs/smlib#79
@@ -13980,6 +13999,76 @@ mod rails_fit_seam_tests {
             "unexpected fit radius: {}",
             s.executive.fit_radius
         );
+    }
+
+    /// #33590's plate, 10 wide (y = 0 to 10), 25 high and up to x = 35, its left side the arc
+    /// through (0, 10), (-7.5, 5) and (0, 0), which leaves 134.76 degrees of its circle open
+    /// (`solidcore-ops`' `blend` tests build the same); with its bottom edge along y = z = 0, which
+    /// ends on that arc, and its vertex at (35, 10, 25), which no blend of that edge reaches.
+    fn plate_with_an_arc_turning_back(k: &mut Kernel) -> (Brep, EdgeId, VertexId) {
+        let (x, r) = (-25.0 / 12.0, 65.0 / 12.0);
+        let end = det::atan2(5.0, -x).to_degrees();
+        let curves = [
+            line((0.0, 0.0), (35.0, 0.0)),
+            line((35.0, 0.0), (35.0, 10.0)),
+            line((35.0, 10.0), (0.0, 10.0)),
+            Curve::from(create_arc(Vec3::new(x, 5.0, 0.0), r, end, 360.0 - end).unwrap()),
+        ];
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let b = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 25.0, true).unwrap();
+        let at = |v: Option<VertexId>| b.vertex(v.unwrap()).unwrap().point;
+        let along_the_bottom = |e: &EdgeId| {
+            let (s, t) = crate::topology::edge::start_end_vertices(&b, *e).unwrap();
+            [at(s), at(t)]
+                .iter()
+                .all(|p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9)
+        };
+        let edge = b.edge_list().iter().copied().find(along_the_bottom);
+        let away = |v: &VertexId| at(Some(*v)).distance(Point3::new(35.0, 10.0, 25.0)) < 1e-9;
+        let vertex = b.vertex_list().iter().copied().find(away);
+        let (edge, vertex) = (edge.unwrap(), vertex.unwrap());
+        (b, edge, vertex)
+    }
+
+    /// #36093 review: a round whose ends take all of the turn its end face leaves open is refused
+    /// at no corner, so it is sized over the rounds of every corner, whatever vertex the error info
+    /// holds from an earlier note. The round of 10.2 on the plate's bottom, 10 wide, is refused so
+    /// and names 10 less the fit margin; with a note at another vertex left on the session before
+    /// the call, it names the same size on the same edge. Read as the refusal's own, that vertex
+    /// had no round to ask, and no size was named.
+    #[test]
+    fn the_refusal_for_the_open_turn_names_its_size_whatever_vertex_was_noted_before() {
+        use crate::blend::fillet_geom::p1::{FilStatus, FilletErrorType};
+        let named = |noted_before: bool| {
+            let mut k = solidcraft_kernel();
+            let (mut b, edge, away) = plate_with_an_arc_turning_back(&mut k);
+            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+            s.prepare_constant_radius_edges(&mut k, &[edge], 10.2, 1, 1, 1.0)
+                .unwrap();
+            if noted_before {
+                s.executive.error.note_vertex_error(
+                    Some(FilletObject::Topology(
+                        FilletBody::Target,
+                        EntityRef::Vertex(away),
+                    )),
+                    None,
+                    FilStatus::Failure,
+                    FilletErrorType::VertexProblem,
+                    Some("an earlier note"),
+                );
+            }
+            let result = s.do_fillet(&mut k);
+            assert!(result.is_err(), "{result:?}");
+            let refusal = &s.error_info().comment;
+            assert!(
+                refusal.contains("all of the turn that face leaves open"),
+                "another refusal: {refusal}"
+            );
+            s.fit_size().map(|fit| (fit.size, fit.edge == Some(edge)))
+        };
+        let (size, on_the_edge) = named(false).unwrap();
+        assert!(9.98 < size && size < 10.0 && on_the_edge, "{size}");
+        assert_eq!(named(true), Some((size, true)), "after an earlier note");
     }
 
     #[test]

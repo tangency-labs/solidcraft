@@ -129,9 +129,7 @@ use crate::blend::feature_executive::{
     RebuildBrepType,
 };
 use crate::blend::fillet_executive::p1::is_radius_supported;
-use crate::blend::fillet_executive::session::{
-    FilletSession, BOUNDARY_OVERFLOW_SIZED, CORNER_EDGES_FIT_SIZED,
-};
+use crate::blend::fillet_executive::session::{sizes_a_failure, FilletSession};
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_removal::ring::RingFilletRemoval;
 use crate::blend::fillet_removal::FilletRemoval;
@@ -6524,8 +6522,8 @@ fn round_reaches(
 /// Whether the fillet's refusal `code` with `comment`, met while a face move puts its blends
 /// back, is a refusal for want of room ([`OffsetFacesRefusal::NoRoom`], a bare `NoRoom` to the
 /// caller) rather than a blend not put back, whose explanation the caller keeps. The crease
-/// trim's sized boundary overflow ([`BOUNDARY_OVERFLOW_SIZED`]) and the sized refusal of a
-/// round at a corner whose edges could not be computed ([`CORNER_EDGES_FIT_SIZED`]) are
+/// trim's sized boundary overflow and the sized refusal of a round at a corner whose edges
+/// could not be computed ([`sizes_a_failure`]) are
 /// `NoRoom` since #10843 only so a fillet can name the size that builds; here the blend keeps
 /// its own size, so they stay a blend not put back, with their explanation, as before (#36093
 /// review). The smooth corner's sized refusal
@@ -6535,9 +6533,7 @@ fn round_reaches(
 /// `the_sized_corner_refusal_keeps_its_explanation_in_a_face_move` and
 /// `the_smooth_corner_refusal_stays_no_room_in_a_face_move`.
 fn put_back_has_no_room(code: i32, comment: &str) -> bool {
-    code == FilletErrorType::NoRoom as i32
-        && comment != BOUNDARY_OVERFLOW_SIZED
-        && comment != CORNER_EDGES_FIT_SIZED
+    code == FilletErrorType::NoRoom as i32 && !sizes_a_failure(comment)
 }
 
 #[cfg(test)]
@@ -6546,7 +6542,9 @@ mod tests {
 
     use super::*;
     use crate::blend::fillet_executive::api::fillet_edges;
-    use crate::blend::fillet_executive::session::CORNER_FIT_SIZED;
+    use crate::blend::fillet_executive::session::{
+        BOUNDARY_OVERFLOW_SIZED, CORNER_EDGES_FIT_SIZED, CORNER_FIT_SIZED,
+    };
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::attribute::AttributeStore;
     use crate::math::{Point3, Vec3};

@@ -6,7 +6,7 @@
 //! holds the grid, the order of the candidates and the budget. It reads no clock, so the size
 //! found is the same on every computer and however busy it is.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::math::det;
 
@@ -14,6 +14,15 @@ use crate::math::det;
 /// to 10,000 sizes (14), with room for the estimates and the exploration below a failed first
 /// midpoint.
 pub const FIT_CANDIDATES: usize = 22;
+
+/// How many sizes [`largest_that_fits`] tries past one that failed as an operation before it
+/// settles under it ([`past_a_failure`]).
+const TRIES_PAST_A_FAILURE: usize = 2;
+
+/// How far past such a size the first of them lies at most, in steps of the grid. The bands of
+/// sizes that fail between sizes that build are 1 to 4 steps wide on the strips of
+/// SolidCraft #38284 (a round a hair wider than the strip is high).
+const STEPS_PAST_A_FAILURE: u64 = 8;
 
 /// How a candidate of [`largest_that_fits`] failed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,6 +84,21 @@ pub fn candidate_under(bound: f64, size: f64, past: f64) -> Option<f64> {
     (n >= 1.0 && candidate > past * (1.0 + 1e-9) && candidate < size).then_some(candidate)
 }
 
+/// The grid index to try past `failed`, a size that failed as an operation, before a search that
+/// has built the size just under it settles there: [`STEPS_PAST_A_FAILURE`] up, or half way to
+/// the least larger size refused as too large (`end`, the size asked, where none is) if that is
+/// nearer. `refused` holds each index refused, and whether it was as too large. `None` where
+/// that size has been tried, or none is left between the two.
+fn past_a_failure(failed: u64, refused: &BTreeMap<u64, bool>, end: u64) -> Option<u64> {
+    let too_large = refused
+        .range(failed.saturating_add(1)..)
+        .find(|(_, too_large)| **too_large)
+        .map_or(end, |(n, _)| *n);
+    let up = (too_large.saturating_sub(failed) / 2).min(STEPS_PAST_A_FAILURE);
+    let next = failed.saturating_add(up);
+    (!refused.contains_key(&next)).then_some(next)
+}
+
 /// The largest size n·q below `size` (q: [`fit_step`], three significant digits of it) at which
 /// `blend` builds, over at most `budget` blends. `refusal` says how a candidate failed. A
 /// candidate refused ([`FitRefusal::TooLarge`] or [`FitRefusal::Failed`]) narrows the search: a size that does not build is not one
@@ -102,6 +126,15 @@ pub fn candidate_under(bound: f64, size: f64, past: f64) -> Option<f64> {
 /// Building is not monotone in the size: a narrow band of sizes can build between sizes that fail,
 /// so a search that found nothing has not shown that nothing smaller builds.
 ///
+/// The other way round, a narrow band can fail between sizes that build. A round of a strip's top
+/// edge fails its check from 0.012 to 0.03 mm past the strip's height, and builds again up to the
+/// strip's width; the search, led to the height by the refusal's estimate, settled there
+/// (SolidCraft #38284: 5.19 mm, where 6.51 builds). So a search about to settle under a size that
+/// failed as an operation ([`FitRefusal::Failed`]: it says nothing of larger ones) first tries up
+/// to [`TRIES_PAST_A_FAILURE`] sizes a little past it ([`past_a_failure`]), and goes on from one
+/// that builds. Under a size refused as too large it settles as before, with no try more.
+/// The size found is never smaller for these tries, which come after everything else.
+///
 /// The budget is `budget` candidates and nothing else. It reads no clock: a time limit would
 /// make the size depend on how fast the computer is and how busy it is, and a model that keeps
 /// the reduced size would change with it.
@@ -124,11 +157,16 @@ pub fn largest_that_fits<B, E>(
     }
     let q = fit_step(size);
     // Sizes n·q for n in [0, hi): hi is too large (it is the request, or above it), lo works.
-    let mut hi = (size / q).ceil() as u64;
+    let end = (size / q).ceil() as u64;
+    let mut hi = end;
     let mut lo = 0u64;
     let mut best: Option<B> = None;
     let mut smallest_refused: Option<(f64, E)> = None;
     let mut attempted = BTreeSet::new();
+    // The indices refused, and whether as too large (else the blend failed as an operation).
+    let mut refused: BTreeMap<u64, bool> = BTreeMap::new();
+    // Sizes tried past the failure the search is about to settle under.
+    let mut tries_past = 0;
     // The step on the grid at or below an estimate (a hair over, so 1.24 / 0.001 is 1240), for an
     // estimate that says where the largest size lies: one at least 1% below the size refused. An
     // estimate a margin below it (2.99 for 3: the kernel names the size less a margin where the
@@ -146,10 +184,27 @@ pub fn largest_that_fits<B, E>(
     let (mut led, mut tried) = (0, 0);
     let mut failed_hint = false;
     let last = u32::try_from(budget.saturating_sub(1)).unwrap_or(u32::MAX);
-    while hi - lo > 1 && tried < budget {
+    while tried < budget {
+        let past = if hi - lo > 1 {
+            None
+        } else {
+            // Nothing is left between `lo` and `hi`. Where `lo` builds and `hi` failed as an
+            // operation, a size past it may build too.
+            let failed = best.is_some() && refused.get(&hi) == Some(&false);
+            if !failed || tries_past >= TRIES_PAST_A_FAILURE {
+                break;
+            }
+            tries_past += 1;
+            match past_a_failure(hi, &refused, end) {
+                None => break,
+                next => next,
+            }
+        };
         let cap =
             2u64.saturating_pow(last.saturating_sub(u32::try_from(tried).unwrap_or(u32::MAX)));
-        let guided = if led < 6 && hi - lo <= cap && (best.is_some() || !failed_hint) {
+        let guided = if past.is_some() {
+            None
+        } else if led < 6 && hi - lo <= cap && (best.is_some() || !failed_hint) {
             match next_hint
                 .take()
                 .filter(|h| lo < *h && *h < hi && !attempted.contains(h))
@@ -160,7 +215,9 @@ pub fn largest_that_fits<B, E>(
         } else {
             None
         };
-        let (n, from_hint) = if let Some(g) = guided {
+        let (n, from_hint) = if let Some(n) = past {
+            (n, false)
+        } else if let Some(g) = guided {
             led += 1;
             g
         } else {
@@ -188,14 +245,15 @@ pub fn largest_that_fits<B, E>(
                 let step = n - lo;
                 lo = n;
                 best = Some(b);
+                tries_past = 0;
                 // Estimates below the working band failed without narrowing exploration.
-                // Only refusals above this validated success bound its upward refinement.
+                // Only refusals above this validated success bound its upward refinement
+                // (the size asked where there is none: `hi` is one of them, or it).
                 hi = attempted
                     .range(n.saturating_add(1)..)
                     .next()
                     .copied()
-                    .unwrap_or(hi)
-                    .min(hi);
+                    .unwrap_or(end);
                 // Climb from a built estimate, doubling the step each time one builds.
                 climb = if from_hint {
                     Some(1)
@@ -211,10 +269,13 @@ pub fn largest_that_fits<B, E>(
                     FitRefusal::Failed => None,
                     FitRefusal::Stop => return Err(e),
                 };
+                refused.insert(n, named.is_some());
                 // The initial midpoint can fail below a working band. Keep the upper
                 // interval for exploration, as with an unvalidated estimate. Its width
                 // fits in 14 bits, within the remaining calls' initial cap of 2^21.
-                if best.is_some() || (!from_hint && tried > 1) {
+                if past.is_some() {
+                    // A size past the bound: the bound and the size under it stand.
+                } else if best.is_some() || (!from_hint && tried > 1) {
                     hi = n;
                 } else if from_hint {
                     // A failed estimate is not evidence for another estimate chain.

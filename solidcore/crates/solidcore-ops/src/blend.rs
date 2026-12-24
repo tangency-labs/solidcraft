@@ -1397,6 +1397,9 @@ struct PolygonLimit {
     /// Some taken nearly whole, within the fit margin of the limit
     /// ([`FilletSession::polygons_near_their_limit`]).
     near: bool,
+    /// Refused as too large, though by a failure that was only given a size
+    /// ([`FilletSession::failure_sized`]).
+    failure_sized: bool,
 }
 
 impl ConcaveTrim {
@@ -2112,6 +2115,7 @@ fn pass_on(
         let mut limit = p.trim.limit.get();
         limit.at |= s.polygons_taken_at_their_limit();
         limit.near |= s.polygons_near_their_limit();
+        limit.failure_sized |= s.failure_sized();
         p.trim.limit.set(limit);
         ran
     };
@@ -4977,7 +4981,9 @@ fn blend_routes(
     // (not upstream) blends that take a polygon face nearly whole, a strip of it narrower than
     // the fit margin left, which the traced build failed to make: each blend alone, the bodies
     // intersected, which keeps the strip ([`taken_whole::at_limit_apart`]). Refusals are not
-    // this: they say what to change
+    // this: they say what to change. A failure that was only given a size (#10843) is: the
+    // rounds of a block lower than their radius fail at its corners, and are built here
+    let sized = limit.get().failure_sized;
     let blended = match blended {
         Err(failed)
             if in_turn == InTurn::No
@@ -4989,12 +4995,9 @@ fn blend_routes(
                 && !any_swept(turn, edge_turns)
                 && !matches!(
                     failed,
-                    Error::Cancelled
-                        | Error::OutOfFuel { .. }
-                        | Error::ChangedMeanwhile
-                        | Error::TooLarge { .. }
-                        | Error::NoRoom
-                ) =>
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                )
+                && (sized || !matches!(failed, Error::TooLarge { .. } | Error::NoRoom)) =>
         {
             let note = crate::session::note();
             match crate::attempts::run_opt("ops.blend.taken_whole_near_limit", || {
@@ -6773,6 +6776,7 @@ fn blend_session(
         let (mut all, noted) = (limit.get(), trim.limit.get());
         all.at |= noted.at;
         all.near |= noted.near;
+        all.failure_sized |= noted.failure_sized;
         limit.set(all);
         ran?
     };

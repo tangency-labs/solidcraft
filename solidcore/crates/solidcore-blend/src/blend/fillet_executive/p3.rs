@@ -4525,16 +4525,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// contact line that passes over the whole of that face
     /// ([`NoRoomReason::EndPassesOverEndFace`]: the drum from about 5.9), and ends that take all
     /// of the turn it leaves open ([`END_TAKES_THE_OPEN_TURN`], noted at no corner, so every
-    /// round of the session is asked). A round refused for want of room already is sized at its
-    /// bound too, not only past it: the bound is open, so a round as wide as its face is refused
-    /// and the size just under it builds. Pinned by
-    /// `issue_2401_refusal_sizes`'s
+    /// round of the session is asked, whatever vertex an earlier note left in the error info).
+    /// A round refused for want of room already is sized at its bound too, not only past it: the
+    /// bound is open, so a round as wide as its face is refused and the size just under it builds.
+    /// Pinned by `issue_2401_refusal_sizes`'s
     /// `an_overflow_into_a_wider_drum_whose_corner_fails_names_where_the_round_stays_on_its_faces`
     /// and `blend_room`'s
     /// `a_round_whose_corner_edge_misses_the_drum_names_where_it_stays_on_its_faces` and
     /// `a_round_into_a_tall_round_end_names_where_it_stays_on_its_faces`, and `blend`'s
     /// `a_round_past_the_arc_it_ends_on_names_the_size_that_builds`: without it, those
-    /// radii are refused with no size. The refusal at the corner's edges has its own comment
+    /// radii are refused with no size. That an earlier note's vertex is not read is pinned by the
+    /// session's `the_refusal_for_the_open_turn_names_its_size_whatever_vertex_was_noted_before`.
+    /// The refusal at the corner's edges has its own comment
     /// ([`CORNER_EDGES_FIT_SIZED`]), so a face move keeps the explanation it gave before #10843;
     /// the smooth corner's keeps `main`'s ([`CORNER_FIT_SIZED`]), a bare `NoRoom` there.
     ///
@@ -4550,7 +4552,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // there, an edge where a round meets a side face, or an End whose rail runs on past
         // its side edge onto the face its end face runs into, refused with no size
         let vertex_problem = self.error.code == 3; // SM_FILERR_VERTEX_PROBLEM
-                                                   // refused for want of room there already, with no size: its words are kept
+
+        // refused for want of room there already, with no size: its words are kept
         let takes_the_turn = self.error.comment == END_TAKES_THE_OPEN_TURN;
         let no_room = self.error.code == FilletErrorType::NoRoom as i32
             && self.fit_radius < 0.0
@@ -4569,7 +4572,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         {
             return Err(failed);
         }
-        let vertex = self.error.vertex;
+        // the refusal for the open turn names none: a vertex there is an earlier note's
+        let vertex = self.error.vertex.filter(|_| !takes_the_turn);
         if vertex.is_none() && !(no_room && takes_the_turn) {
             return Err(failed);
         }
