@@ -158,7 +158,7 @@ speed, Keep the horizon level, Turn sketches with the 3D mouse and **Navigate wi
 apply to it, and its standard views are the ones a 3D mouse key shows.
 
 The program is the server; SolidCraft connects and first sends one line,
-`{"t":"hello","app":"solidcraft","version":"<version>"}`. Then the program sends one JSON object per
+`{"t":"hello","app":"solidcraft","version":"<version>","run":1}`. Then the program sends one JSON object per
 line (UTF-8, `\n`-terminated, at most 4096 bytes); anything else, and any message SolidCraft doesn't
 know, is ignored:
 
@@ -249,6 +249,7 @@ on its keys:
 | The device app sends | Meaning |
 |---|---|
 | `{"t":"watch","commands":["sketch.line","solid.extrude"]}` | The command ids on its keys. It replaces the list sent before; send it again whenever the keys change. Ids that are not strings of a command id's shape (`^[a-z][a-z0-9._-]{0,63}$`) are passed over, and so are ids past the first ones that an `unavailable` line naming them all can carry in 4096 bytes. |
+| `{"t":"run","command":"sketch.line"}` | Runs a command by its id, as a click on its toolbar button does: a second `run` of the tool that is running ends it, unless Preferences say clicks don't. Send it only when SolidCraft's hello has `"run":1`. |
 
 | SolidCraft sends | Meaning |
 |---|---|
@@ -271,8 +272,13 @@ change only when the plugin changes them: spaces are dropped, `:` and `/` become
 becomes `-` (the workspace `plugin:maker/cam` is `plugin.maker.cam`). Every id is lowercase and
 matches `^[a-z][a-z0-9.-]{0,39}$`. A `context` line names at most 8 places.
 
-`watch` is meant for a device app that keeps its own key assignment and starts commands another
-way, for example with their keyboard shortcuts. Keys sent as `button` run the jobs set in the
+`run` does nothing, and SolidCraft sends no answer, when the command cannot start (`unavailable`
+names it), when its id is unknown or not of a command id's shape, before the app's hello asked for
+the state, while a dialog, a menu or a text field has the keyboard, and while SolidCraft's window is
+not in front.
+
+`watch` is meant for a device app that keeps its own key assignment and starts commands with
+`run`, or with their keyboard shortcuts in a SolidCraft without it. Keys sent as `button` run the jobs set in the
 Buttons section, which SolidCraft does not report: an app that uses them can name those jobs'
 commands in its `watch`.
 
