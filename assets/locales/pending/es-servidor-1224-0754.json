@@ -21,7 +21,7 @@
     "refused_faces.hole_across": "Agujeros y redondeos interiores que pueden necesitar un macho",
     "refused_faces.hole_across_advice": "Déjalos sin inclinar.",
     "refused_faces.kept_tangent": "Las caras tangentes a una pared inclinada no pueden quedar sin inclinar",
-    "refused_faces.kept_tangent_advice": "Quita las caras indicadas de Dejar sin inclinar, o añade a Dejar sin inclinar las paredes contiguas a las caras indicadas.",
+    "refused_faces.kept_tangent_advice": "Quita las caras indicadas de Conservar sin ángulo de salida, o añade a Conservar sin ángulo de salida las paredes contiguas a las caras indicadas.",
     "refused_faces.list_and": "{rest} y {last}",
     "refused_faces.list_separator": ", ",
     "refused_faces.nearly_square": "Paredes casi, pero no exactamente, paralelas a la extracción",
