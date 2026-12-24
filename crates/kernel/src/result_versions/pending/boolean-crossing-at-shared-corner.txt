@@ -1,1 +1,0 @@
-boolean: a side that leaves a corner both bodies share at a shallow angle to a coincident wall meets that wall at the corner only, so the Boolean is made instead of refused (#31189)
