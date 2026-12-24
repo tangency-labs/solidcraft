@@ -36,7 +36,7 @@
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, curve_derivs_over_about, NurbsCurve,
 };
-use crate::blend::fillet_section::interval::{box3, round_up, Ivl};
+use crate::blend::fillet_section::interval::{box3, round_down, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::CurveKind;
@@ -5709,9 +5709,14 @@ fn smaller_section(at: Tangent, a: (FaceId, &Implicit), c: (FaceId, &Implicit)) 
 /// crosses the quadric, 0 where it touches it. The nearest root on the side the plane moves to is
 /// where the line leaves it.
 ///
-/// `None` for another surface, a plane that turns, a line within `tangent_sine` of tangent to
-/// the quadric at `p`, a line that never leaves it, or a plane that stops short of where it does
-/// by more than `tolerance`.
+/// Every coefficient is enclosed ([`along_line`], whose rate in `s` gives `b1` and `c1`, and whose
+/// `a` along `w` is `c2`), and the distance returned is a lower bound of that root
+/// ([`first_root_from_below`]): never past where they touch. The cone's part of them is taken
+/// from its radius, so a slight taper `m` counts as `-m^2`, not as `1 - (1 + m^2)`.
+///
+/// `None` for another surface, a plane that turns, a line not proved more than `tangent_sine`
+/// from tangent to the quadric at `p`, a line that never leaves it, or a plane that stops short
+/// of where it does by more than `tolerance`.
 fn line_leaves(
     p: Vec3,
     [old, new]: [Tangent; 2],
@@ -5720,57 +5725,66 @@ fn line_leaves(
     tangent_sine: f64,
     tolerance: f64,
 ) -> Option<f64> {
-    let n = new.normal;
-    if old.normal.cross(n).length() > EFF_ZERO {
+    if old.normal.cross(new.normal).length() > EFF_ZERO {
         return None;
     }
-    let u = n.cross(kept.normal).unitize().ok()?;
-    let along = kept.normal.cross(u);
-    let w = along * (1.0 / along.dot(n));
-    let x0 = meeting_near(p, old, kept, tangent_sine, tolerance)?;
-    // the equation at `x0`, its gradient there, and the part of its second order besides
-    // `x.y`: `-lean (x.axis)(y.axis)`
-    let (value, gradient, axis, lean) = match *q {
-        Implicit::Cone {
-            origin,
-            axis,
-            radius,
-            tan_angle,
-        } => {
-            let v = x0 - origin;
-            let z = v.dot(axis);
-            let r = radius + tan_angle * z;
-            let gradient = (v - axis * (z + tan_angle * r)) * 2.0;
-            let lean = 1.0 + tan_angle * tan_angle;
-            (v.dot(v) - z * z - r * r, gradient, axis, lean)
-        }
-        Implicit::Sphere { centre, radius } => {
-            let v = x0 - centre;
-            (v.dot(v) - radius * radius, v * 2.0, Vec3::Z, 0.0)
-        }
-        _ => return None,
+    let line = planes_line(p, old, kept, tangent_sine)?;
+    // `w = (na |nb|^2 - nb (na.nb)) |na| / |na x nb|^2`: square to `nb`, and 1 along `na / |na|`
+    let (na, nb) = (Dv::constant(old.raw), Dv::constant(kept.raw));
+    let across = na.cross(nb);
+    let rise = na.dot(na).sqrt() / across.dot(across);
+    let w = na.scale(nb.dot(nb)).sub(nb.scale(na.dot(nb))).scale(rise);
+    let values = |v: Dv| V3 {
+        x: v.x.v,
+        y: v.y.v,
+        z: v.z.v,
     };
-    let second = |x: Vec3, y: Vec3| x.dot(y) - lean * x.dot(axis) * y.dot(axis);
-    let a = second(u, u);
-    let (b0, b1) = (gradient.dot(u), 2.0 * second(w, u));
-    let (c0, c1, c2) = (value, gradient.dot(w), second(w, w));
-    // the discriminant `d2 s^2 + d1 s + d0`
-    let d2 = b1 * b1 - 4.0 * a * c2;
-    let d1 = 2.0 * b0 * b1 - 4.0 * a * c1;
-    let d0 = b0 * b0 - 4.0 * a * c0;
-    let crosses = d0 > gradient.dot(gradient) * tangent_sine * tangent_sine;
-    let inner = d1 * d1 - 4.0 * d2 * d0;
-    if !crosses || inner < 0.0 {
+    let moving = Trace {
+        x0: Dv::of(values(line.x0), values(w)),
+        ..line
+    };
+    let on = along_line(q, &moving)?;
+    let rising = along_line(q, &Trace { u: w, ..line })?;
+    // the discriminant `d2 s^2 + d1 s + d0`, `s` counted towards the new plane
+    let moved = old.normal.dot(new.point - old.point);
+    let d0 = on.disc.v;
+    let d1 = on.disc.d * Ivl::from(1.0_f64.copysign(moved));
+    let d2 = on.b.d.square() - Ivl::from(4.0) * on.a.v * rising.a.v;
+    let gradient = quadric::gradient_at(q, p)?;
+    let tangent = gradient.dot(gradient).v * Ivl::from(tangent_sine).square();
+    // (a bound not a number decides nothing: not crossing)
+    let crosses = d0.lo > tangent.hi;
+    if !crosses {
         return None;
     }
-    let half = -0.5 * (d1 + sqrt(inner).copysign(d1));
-    let moved = n.dot(new.point) - n.dot(old.point);
-    let largest = [half / d2, d0 / half]
-        .into_iter()
-        .filter(|s| s.is_finite() && s * moved > 0.0)
-        .map(f64::abs)
-        .min_by(f64::total_cmp)?;
+    let largest = first_root_from_below([d0, d1, d2])?;
     (moved.abs() >= largest - tolerance).then_some(largest)
+}
+
+/// A lower bound of the least `s > 0` with `d2 s^2 + d1 s + d0 = 0`, for enclosed coefficients and
+/// `d0 > 0`; `None` where there is proved to be no such `s`, or nothing finite bounds it.
+///
+/// That root is `2 d0 / (r - d1)`, `r = (d1^2 - 4 d2 d0)^0.5`, whatever the sign of `d2`, and
+/// there is one only where `r > d1`. For `d1 > 0` that difference cancels, but then `d2 < 0` and
+/// the root is also `(d1 + r) / (-2 d2)`: the larger of the two bounds holds.
+fn first_root_from_below([d0, d1, d2]: [Ivl; 3]) -> Option<f64> {
+    let inner = d1.square() - Ivl::from(4.0) * d2 * d0;
+    if inner.hi < 0.0 {
+        return None;
+    }
+    let r = inner.sqrt();
+    let below = (r - d1).hi;
+    if below <= 0.0 {
+        return None;
+    }
+    let mut least = round_down(2.0 * d0.lo / below);
+    if d1.lo > 0.0 {
+        if d2.lo >= 0.0 {
+            return None;
+        }
+        least = least.max(round_down((d1 + r).lo / (-2.0 * d2.lo)));
+    }
+    (least > 0.0 && least.is_finite()).then_some(least)
 }
 
 /// (not in the fork, solidcraft#38495) The refusal of the move of the plane face `face` from
@@ -7632,6 +7646,44 @@ mod tests {
             at(plane(Vec3::new(0.0, 0.0, 1.0), Vec3::Z)),
             CornerMeeting::Nowhere
         );
+    }
+
+    /// How far a cone's top can rise before it leaves the flat y = 5 down its side is never
+    /// overstated, however slight the taper (solidcraft#38495). The cone's radius is 25 at z = 0
+    /// and 25 - 15e-6 z above, so 10 at its top z = 1e6 and 5, the flat's distance, at
+    /// z = 20 / 15e-6, which is 5 / 15e-6 = 1e6 / 3 = 333333.3333 above the top. Lowered, its top
+    /// widens and never leaves the flat. A top that stops at 333333 still reaches it. The same
+    /// cone drawn in to 10 over 50 leaves it at 5 / 0.3 = 50 / 3, and a cylinder never does.
+    #[test]
+    fn a_slight_cones_top_leaves_its_flat_no_later_than_the_distance_named() {
+        let plane = |o: Vec3, n: Vec3| Tangent {
+            point: o,
+            normal: n,
+            raw: n,
+        };
+        let room = |tan_angle: f64, top: f64, by: f64| {
+            let cone = Implicit::Cone {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                radius: 25.0,
+                tan_angle,
+            };
+            let r = 25.0 + tan_angle * top;
+            let p = Vec3::new(sqrt(r * r - 25.0), 5.0, top);
+            let planes = [top, top + by].map(|z| plane(Vec3::Z * z, Vec3::Z));
+            let flat = plane(Vec3::Y * 5.0, Vec3::Y);
+            line_leaves(p, planes, flat, &cone, 1e-3, 1e-6)
+        };
+        let slight = -15.0 / 1_000_000.0;
+        let largest = room(slight, 1e6, 400_000.0).unwrap();
+        let want = 1e6 / 3.0;
+        assert!(largest <= want && want - largest < 1e-7, "{largest}");
+        assert_eq!(room(slight, 1e6, 333_333.0), None);
+        assert_eq!(room(slight, 1e6, -400_000.0), None);
+        let largest = room(-0.3, 50.0, 17.0).unwrap();
+        let want = 50.0 / 3.0;
+        assert!(largest <= want && want - largest < 1e-11, "{largest}");
+        assert_eq!(room(0.0, 50.0, 1e6), None);
     }
 
     /// A kept straight edge along z through (10, 0), from the vertex (10, 0, 10), and a
