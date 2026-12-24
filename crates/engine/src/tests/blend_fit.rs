@@ -2792,3 +2792,126 @@ fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
         }
     }
 }
+
+/// A pocket cut in a block, its four upright edges rounded a hair wider than its floor (#38397).
+struct KnifeEdgePocket {
+    /// The pocket's low corner, its size and the block's wall beside and below it.
+    corner: [f64; 3],
+    size: [f64; 3],
+    wall: f64,
+    /// How the block is turned about the pocket's corner before the rounds.
+    axis: [f64; 3],
+    degrees: f64,
+    /// The upright rounds' radius and the floor's.
+    upright: f64,
+    floor: f64,
+}
+
+impl KnifeEdgePocket {
+    /// `p`, from the pocket's corner, as the turned block has it (Rodrigues' formula).
+    fn turned(&self, p: [f64; 3]) -> [f64; 3] {
+        let n = self.axis.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let u = self.axis.map(|x| x / n);
+        let (s, c) = self.degrees.to_radians().sin_cos();
+        let along: f64 = u.iter().zip(&p).map(|(a, b)| a * b).sum();
+        let across = [u[1] * p[2] - u[2] * p[1], u[2] * p[0] - u[0] * p[2], u[0] * p[1] - u[1] * p[0]];
+        std::array::from_fn(|i| self.corner[i] + p[i] * c + across[i] * s + u[i] * along * (1.0 - c))
+    }
+
+    /// The block's volume, in closed form. The pocket takes `w l - (4 - pi) R^2` over its height.
+    /// The floor round of `r` leaves `(1 - pi / 4) r^2` along the floor's outline moved in by its
+    /// section's centroid: along the straight walls and the corners' arcs of `R` that is
+    /// `(2 (w + l) - 2 (4 - pi) R) (1 - pi / 4) r^2 - pi (5 / 3 - pi / 2) r^3` (Pappus).
+    fn volume(&self) -> f64 {
+        let ([w, l, h], m, r, big) = (self.size, self.wall, self.floor, self.upright);
+        let pocket = (w * l - (4.0 - PI) * big * big) * h;
+        let left = (2.0 * (w + l) - 2.0 * (4.0 - PI) * big) * (1.0 - PI / 4.0) * r * r - PI * (5.0 / 3.0 - PI / 2.0) * r.powi(3);
+        (w + 2.0 * m) * (l + 2.0 * m) * (h + m) - pocket + left
+    }
+
+    fn build(&self, s: &mut Session) {
+        let ([w, l, h], m, o) = (self.size, self.wall, self.corner);
+        run(
+            s,
+            "solid.box",
+            json!({"corner": o.map(|x| x - m), "length": w + 2.0 * m, "width": l + 2.0 * m, "height": h + m, "operation": "new", "body_name": "A"}),
+        );
+        run(s, "solid.box", json!({"corner": o, "length": w, "width": l, "height": h + 5.0, "operation": "new", "body_name": "B"}));
+        run(s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+        run(s, "solid.move", json!({"bodies": ["A"], "origin": o, "axis": self.axis, "angle": format!("{} deg", self.degrees)}));
+        let uprights = [[0.0, 0.0], [0.0, l], [w, 0.0], [w, l]].map(|[x, y]| self.turned([x, y, h / 2.0]));
+        run(s, "solid.fillet", json!({"edges": uprights, "radius": self.upright}));
+        run(s, "solid.fillet", json!({"edges": [self.turned([w / 2.0, 0.0, 0.0])], "radius": self.floor, "tangent_chain": true}));
+    }
+}
+
+/// #38397: a pocket's floor rounded a hair smaller than its upright edges. The floor round goes
+/// round each corner on a torus whose inner circle has the difference as its radius; a gap within
+/// rounding there is a large turn about it, and closing the gap tilted the section beside it a
+/// micron off its edge. The first is the report's; 0.70.0 refused the others too.
+#[test]
+fn a_floor_round_a_hair_smaller_than_the_upright_ones_builds() {
+    let report = KnifeEdgePocket {
+        corner: [-255.78, -624.56, -351.07],
+        size: [204.59, 216.13, 361.1],
+        wall: 48.5263796227905,
+        axis: [0.2, 0.08, 0.17],
+        degrees: 138.68044858869473,
+        upright: 11.4879638,
+        floor: 11.48789,
+    };
+    let pockets = [
+        report,
+        KnifeEdgePocket {
+            corner: [534.094, -574.276, -472.775],
+            size: [219.78, 222.941, 260.313],
+            wall: 68.853,
+            axis: [0.58, -0.13, 0.3],
+            degrees: 56.714844,
+            upright: 43.997196,
+            floor: 43.996996,
+        },
+        KnifeEdgePocket {
+            corner: [-401.071, -56.104, 549.394],
+            size: [257.231, 304.838, 126.368],
+            wall: 72.552,
+            axis: [-0.99, 0.4, -0.69],
+            degrees: 11.092447,
+            upright: 28.9166941,
+            floor: 28.91662,
+        },
+        KnifeEdgePocket {
+            corner: [-207.109, -562.639, -31.745],
+            size: [205.923, 320.999, 401.355],
+            wall: 38.059,
+            axis: [0.03, 0.39, -0.74],
+            degrees: 16.429377,
+            upright: 21.561585,
+            floor: 21.561485,
+        },
+    ];
+    for pocket in pockets {
+        let mut s = Session::default();
+        pocket.build(&mut s);
+        let what = format!("{} beside {}", pocket.floor, pocket.upright);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+        let state = s.model.state();
+        let body = &state.bodies.first().unwrap().body;
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+        let (got, want) = (volume(&mut s), pocket.volume());
+        assert!(rel(got, want) < 1e-9, "{what}: {got}, expected {want}");
+    }
+}
+
+/// `floor-round-beside-wider-rounds-0.70.0.sc`, the report's pocket (#38397) saved by SolidCraft
+/// 0.70.0, which built it: it opens and rebuilds as saved.
+#[test]
+fn a_floor_round_a_hair_smaller_saved_by_0_70_0_rebuilds_as_saved() {
+    let saved = 22793712.47264317;
+    let (mut opened, said) = opened_as_saved("floor-round-beside-wider-rounds-0.70.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - saved).abs() < 1e-3, "opened: {}", volume(&mut opened));
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    assert!((volume(&mut again) - saved).abs() < 1e-3, "from the design alone: {}", volume(&mut again));
+}
