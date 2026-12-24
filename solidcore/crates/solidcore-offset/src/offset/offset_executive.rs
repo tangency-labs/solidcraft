@@ -11,6 +11,7 @@
 
 pub(in crate::offset) mod attributes;
 mod breakthrough;
+pub mod by_piece;
 pub mod by_shell;
 mod cancel;
 mod cavity;

@@ -33,6 +33,9 @@ use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
+use solidcore::offset::offset_executive::by_piece::{
+    joined, sheet_piece_count, sheet_pieces, thickened_apart,
+};
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
@@ -56,13 +59,14 @@ use solidcore::topology::brep::local_events::{
 };
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
-use crate::session::{read_body, with_body, with_body_proof};
+use crate::session::{note, note_back, read_body, with_body, with_body_proof};
 use crate::{Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
 use solidcore::offset::draft::drafted_through;
@@ -1372,7 +1376,8 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
 /// The sheet `body` thickened by `thickness` along its normals, or (`symmetric`) moved back by
 /// half first: a closed manifold solid ([`Expect::SOLID`] under the plain call's contract,
 /// [`finish_closed`]; [`Error::NotSolid`] if not). Its walls are offset surfaces, often with no
-/// NURBS form, so no proof of the volume's sign is asked for.
+/// NURBS form, so no proof of the volume's sign is asked for. A sheet of several pieces whose
+/// thickened solids may meet gives the union of the solids ([`thicken_pieces`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a thickness not finite, zero or past 1e6, or a body that is a
@@ -1385,44 +1390,102 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
         }
-        // a thickened sheet must be a closed solid, whatever the sheet
-        let expect = Expect::SOLID;
-        #[allow(
-            clippy::float_arithmetic,
-            reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
-        )]
-        let back = -0.5 * thickness;
-        if symmetric {
-            match offset_brep_simple(k, b, offset_options(back)) {
-                Ok(moved) => *b = moved,
-                Err(e) => return Ok(Err(status(e, &in_list(b)))),
-            }
-        }
-        match shell_brep_full(k, b, thickness, &[]) {
-            Ok(made) => replace_closed(k, b, made, expect),
-            Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
-                // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
-                // or past it, a half sphere to its centre) is mated across only by an inward
-                // move: the same solid is the sheet turned over and thickened against its new
-                // normals, which is tried once; the sheet is turned back when that fails too
-                turn_over_sheet(k, b)?;
-                #[allow(
-                    clippy::float_arithmetic,
-                    reason = "the same thickness against the turned sheet's normals: a sign"
-                )]
-                let against = -thickness;
-                match shell_brep_full(k, b, against, &[]) {
-                    Ok(made) => replace_closed(k, b, made, expect),
-                    Err(again) if again.is_cancelled() => Err(again),
-                    Err(_) => {
-                        turn_over_sheet(k, b)?;
-                        Ok(Err(status(e, &in_list(b))))
-                    }
-                }
-            }
-            Err(e) => Ok(Err(status(e, &in_list(b)))),
+        match sheet_piece_count(b)? {
+            0 | 1 => thicken_sheet(k, b, thickness, symmetric),
+            count => thicken_pieces(k, b, count, thickness, symmetric),
         }
     })?
+}
+
+/// The sheet `b` of `count` pieces, two or more, thickened as [`thicken`] does
+/// (solidcraft#36824): at once where that gives a solid for each piece and the solids lie apart.
+/// Otherwise the pieces are thickened one by one and joined, as the offset's merge can lose
+/// material, or keep a piece as faces inside it, where their solids meet. A refused piece or
+/// union refuses the sheet: what the merge made of it at once is not known to be right.
+fn thicken_pieces(
+    k: &mut Kernel,
+    b: &mut Brep,
+    count: usize,
+    thickness: f64,
+    symmetric: bool,
+) -> solidcore::Result<Result<()>> {
+    let mut at_once = brep_copy(k, b)?;
+    let whole = match thicken_sheet(k, &mut at_once, thickness, symmetric)? {
+        Ok(()) if thickened_apart(k, &at_once, count)? => {
+            *b = at_once;
+            return Ok(Ok(()));
+        }
+        r => r,
+    };
+    let whole_note = note();
+    let mut made = Vec::with_capacity(count);
+    for mut piece in sheet_pieces(k, b)? {
+        match thicken_sheet(k, &mut piece, thickness, symmetric)? {
+            Ok(()) => made.push(piece),
+            // the refusal of the sheet at once, where it has one, names faces of the sheet
+            Err(e) => {
+                return Ok(Err(match whole {
+                    Err(at_once) => {
+                        note_back(whole_note);
+                        at_once
+                    }
+                    Ok(()) => e,
+                }))
+            }
+        }
+    }
+    match joined(k, made) {
+        Ok(Some(all)) => replace_closed(k, b, all, Expect::SOLID),
+        Ok(None) => Ok(Err(Error::Empty)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(e) => Ok(Err(status(e, &in_list(b)))),
+    }
+}
+
+/// [`thicken`] of one sheet, all its faces at once.
+fn thicken_sheet(
+    k: &mut Kernel,
+    b: &mut Brep,
+    thickness: f64,
+    symmetric: bool,
+) -> solidcore::Result<Result<()>> {
+    // a thickened sheet must be a closed solid, whatever the sheet
+    let expect = Expect::SOLID;
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
+    )]
+    let back = -0.5 * thickness;
+    if symmetric {
+        match offset_brep_simple(k, b, offset_options(back)) {
+            Ok(moved) => *b = moved,
+            Err(e) => return Ok(Err(status(e, &in_list(b)))),
+        }
+    }
+    match shell_brep_full(k, b, thickness, &[]) {
+        Ok(made) => replace_closed(k, b, made, expect),
+        Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
+            // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
+            // or past it, a half sphere to its centre) is mated across only by an inward
+            // move: the same solid is the sheet turned over and thickened against its new
+            // normals, which is tried once; the sheet is turned back when that fails too
+            turn_over_sheet(k, b)?;
+            #[allow(
+                clippy::float_arithmetic,
+                reason = "the same thickness against the turned sheet's normals: a sign"
+            )]
+            let against = -thickness;
+            match shell_brep_full(k, b, against, &[]) {
+                Ok(made) => replace_closed(k, b, made, expect),
+                Err(again) if again.is_cancelled() => Err(again),
+                Err(_) => {
+                    turn_over_sheet(k, b)?;
+                    Ok(Err(status(e, &in_list(b))))
+                }
+            }
+        }
+        Err(e) => Ok(Err(status(e, &in_list(b)))),
+    }
 }
 
 /// Whether `e` is the extended offset's refusal of a face whose offset collapses to no surface

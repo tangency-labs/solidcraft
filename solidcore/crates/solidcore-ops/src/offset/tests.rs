@@ -21645,6 +21645,169 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
     }
 }
 
+/// #36824: a sheet of two 30 x 20 pieces, thickened. Where the pieces' solids met, the result was
+/// a solid with a sheet left inside it, or short of material, or refused. It is the union of the
+/// two plates: each case gives the second piece's place, whether it is turned over (it then
+/// thickens down), the thickness, and the union's volume, faces and shells.
+#[test]
+fn pieces_of_a_sheet_whose_solids_meet_thicken_into_their_union() {
+    all_fixes();
+    for (name, [x, y, z], over, t, symmetric, want, faces, shells) in [
+        // one plate 4 thick
+        (
+            "on each other, facing apart",
+            [0.0; 3],
+            true,
+            2.0,
+            false,
+            2400.0,
+            6,
+            1,
+        ),
+        (
+            "on each other, facing apart",
+            [0.0; 3],
+            true,
+            -2.0,
+            false,
+            2400.0,
+            6,
+            1,
+        ),
+        // the same plate twice
+        (
+            "on each other, same way",
+            [0.0; 3],
+            false,
+            2.0,
+            false,
+            1200.0,
+            6,
+            1,
+        ),
+        (
+            "on each other, facing apart",
+            [0.0; 3],
+            true,
+            2.0,
+            true,
+            1200.0,
+            6,
+            1,
+        ),
+        // 2 above and 2 below z = 0, shifted
+        (
+            "shifted, facing apart",
+            [10.0, 5.0, 0.0],
+            true,
+            2.0,
+            false,
+            2400.0,
+            12,
+            1,
+        ),
+        // both from z = -1 to 1, 20 x 15 in common
+        (
+            "shifted, facing apart",
+            [10.0, 5.0, 0.0],
+            true,
+            2.0,
+            true,
+            1800.0,
+            10,
+            1,
+        ),
+        // one plate 60 x 20
+        (
+            "side by side",
+            [30.0, 0.0, 0.0],
+            false,
+            2.0,
+            false,
+            2400.0,
+            6,
+            1,
+        ),
+        // from z = 0 to 2 and from 1 to 3
+        (
+            "nearer than the wall",
+            [0.0, 0.0, 1.0],
+            false,
+            2.0,
+            false,
+            1800.0,
+            6,
+            1,
+        ),
+        (
+            "nearer than the wall",
+            [0.0, 0.0, 1.0],
+            false,
+            2.0,
+            true,
+            1800.0,
+            6,
+            1,
+        ),
+        // from z = 0 to 2 and from 1 to 3, turned towards each other
+        (
+            "facing each other",
+            [0.0, 0.0, 3.0],
+            true,
+            2.0,
+            false,
+            1800.0,
+            6,
+            1,
+        ),
+        // two plates, as before
+        ("apart", [0.0, 0.0, 3.0], true, -2.0, false, 2400.0, 12, 2),
+        ("apart", [0.0, 0.0, 50.0], false, 2.0, false, 2400.0, 12, 2),
+    ] {
+        let what = format!("{name}, by {t}, symmetric {symmetric}");
+        let second = plate();
+        // turned over about the x axis, back to the same corner
+        let (side, back) = if over { (-1.0, 20.0) } else { (1.0, 0.0) };
+        second
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, side, 0.0, 0.0],
+                [0.0, 0.0, side, 0.0],
+                [x, y + back, z, 1.0],
+            ])
+            .unwrap();
+        let sheet = crate::stitch::gather(&[&plate(), &second]).unwrap();
+        thicken(&sheet, t, symmetric).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let v = volume(&sheet);
+        assert!(rel(v, want) < 1e-9, "{what}: {v} vs {want}");
+        let (record, _) = sheet.to_record().unwrap();
+        assert_eq!(
+            (record.faces.len(), record.shells.len()),
+            (faces, shells),
+            "{what}"
+        );
+        assert_eq!(
+            sheet.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{what}"
+        );
+    }
+
+    // two plates that share an edge line only, one above and one below, are no manifold solid
+    // (they came back as a body of volume 0)
+    let second = plate();
+    second
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [30.0, 20.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let sheet = crate::stitch::gather(&[&plate(), &second]).unwrap();
+    assert_eq!(thicken(&sheet, 2.0, false), Err(Error::NotSolid));
+}
+
 /// #19551: two slots through a half-cylinder, with the front end open.
 /// Write A(r,z) for the area of the circular segment above z. The original
 /// volume is 76.62 A(40,0) minus the two slot bands times their width 2.82.

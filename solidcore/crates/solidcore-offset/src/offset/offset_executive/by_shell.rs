@@ -69,7 +69,7 @@ fn borders(c: &Brep, f: FaceId, rs: &[RegionId]) -> Result<bool> {
 
 /// Deletes the faces `gone` of `c` with their edges and vertices; the regions on a deleted
 /// face's two sides become one.
-fn delete_faces(k: &mut Kernel, c: &mut Brep, gone: &[FaceId]) -> Result<()> {
+pub(super) fn delete_faces(k: &mut Kernel, c: &mut Brep, gone: &[FaceId]) -> Result<()> {
     with_kernel_callbacks(k, c, |k, c, env| {
         let mut marks = Marks::default();
         for &f in gone {

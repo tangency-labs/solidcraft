@@ -1123,6 +1123,13 @@ scaled one that matched a piece's middle, so a split end of a piece stands for n
 lies within that base tolerance of an original end, where it is that end's point). An offset
 never makes a body tolerance of its own.
 
+**A sheet of several pieces** (`offset_executive/by_piece.rs`, not upstream, #36824). The executive
+thickens every face of a sheet at once and tells solid from empty by the regions its merge leaves.
+Where the solids of two pieces meet, it lost material or left the sheets as faces inside the solid.
+`thicken` takes that result only where every piece has a solid of its own and their boxes lie apart.
+Otherwise each piece is thickened on its own and the solids are joined
+(`pieces_of_a_sheet_whose_solids_meet_thicken_into_their_union`, `solidcore-ops/src/offset/tests.rs`).
+
 ## 8. Invariants
 
 A reviewer checks each of these on a change to offsets or shells.

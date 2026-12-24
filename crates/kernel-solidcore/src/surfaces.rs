@@ -6314,6 +6314,32 @@ mod tests {
         }
     }
 
+    /// #36824: the top and bottom of a 10 x 10 x 4 block moved in by 2 lie on each other at z = 2,
+    /// one facing up and one down. Thickened by 1 they are one plate from z = 1 to 3 (a plate with
+    /// both sheets left inside it before), whose top and bottom are the two sheets' offsets.
+    #[test]
+    fn thicken_two_sheets_lying_on_each_other_into_one_plate() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 4.0)).unwrap();
+        let ends: Vec<usize> = (0..6).filter(|f| b.planar_face(*f).unwrap().normal().z.abs() > 0.5).collect();
+        let sheets = offset_faces(&b, &ends, -2.0, 1e-6).unwrap();
+        assert!(sheets.is_surface() && sheets.face_count() == 2);
+        let t = thicken(&sheets, 1.0, false).unwrap();
+        let v = measure(&t).unwrap().volume;
+        assert!(rel(v, 200.0) < 1e-9, "{v}");
+        assert_eq!((t.face_count(), t.shell_count()), (6, 1));
+        assert!(t.validity().is_empty(), "{:?}", t.validity());
+        let mut offsets: Vec<usize> = t
+            .history()
+            .unwrap()
+            .faces
+            .iter()
+            .flat_map(|f| &f.origins)
+            .filter_map(|o| if let FaceOrigin::Offset { operand: 0, face } = o { Some(*face) } else { None })
+            .collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, [0, 1]);
+    }
+
     /// A half circle of radius 5 extruded 10 as a sheet on each origin plane, thickened by 1, 2
     /// and 4 out, in and half each way: a half tube between radii r0 and r1, π/2·(r1² − r0²)·10,
     /// closed by a half ring at each end and a strip along each side (6 faces, 12 edges, 8
