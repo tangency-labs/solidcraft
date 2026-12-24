@@ -1365,9 +1365,12 @@ pub(super) mod tests {
     /// `SLOPE^2 200^3 / 3`. With a bulge of 0.55 mm at `x = 131.5`, 3.09 mm from the next section on
     /// each side, the strip is 4.72 mm from the edge `y = z = 5` there: leaving it out makes the
     /// wall 4.72 mm and the cavity 0.183 mm3 too large (the square of what the bulge's own offset
-    /// takes from the corner, along it). So the shell is refused, or built with the bulge.
+    /// takes from the corner, along it). So the shell is built with the bulge, or refused as it is
+    /// without the split: the bulge curves with a radius of 3.3 mm, and its inset folds. No other
+    /// failure passes, so a fault of the kernel does not count as the refusal.
     #[test]
     fn a_strip_that_opens_between_two_sections_is_not_left_out() {
+        use crate::error::offset::OffsetFailure;
         use crate::geom::extent1d::Extent1d;
         use crate::mass::integrator::properties::brep_volume_default;
         use crate::offset::offset_executive::p2::{shell_brep_simple, OffsetOptions, ShellOptions};
@@ -1394,7 +1397,10 @@ pub(super) mod tests {
                     let want = cavity - bulge;
                     assert!((got - want).abs() < 0.02, "{high}: {got} against {want}");
                 }
-                Err(e) => assert!(high > 0.0 && !e.is_cancelled(), "{high}: {e}"),
+                Err(e) => {
+                    let folds = matches!(e.offset_failure(), Some(OffsetFailure::Folds { .. }));
+                    assert!(high > 0.0 && folds, "{high}: not the bulge's fold: {e}");
+                }
             }
             // the strip against the edge its neighbours' insets meet in, where it is closed
             let is_strip = |f: &FaceId| {

@@ -635,14 +635,17 @@ fn side(
     end: bool,
 ) -> Option<Vec<f64>> {
     let (du, dv) = f.degrees();
-    let rows: Vec<&[f64]> = f.coefficients().chunks(dv + 1).collect();
-    if along_u {
-        rows.get(if end { du } else { 0 }).map(|r| r.to_vec())
+    let row = dv + 1;
+    // (row `i` holds the coefficients `i * row ..` in `v`)
+    let (from, step, count) = if along_u {
+        (if end { du * row } else { 0 }, 1, row)
     } else {
-        rows.iter()
-            .map(|r| r.get(if end { dv } else { 0 }).copied())
-            .collect()
-    }
+        (if end { dv } else { 0 }, row, du + 1)
+    };
+    let c = f.coefficients();
+    (0..count)
+        .map(|i| c.get(from + i * step).copied())
+        .collect()
 }
 
 /// Whether `s` has a tangent plane that turns without a jump all over: an analytic surface has,
