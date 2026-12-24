@@ -6944,6 +6944,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    // An annotation plane keeps a dimension on an edge that is gone from a projected face, and the
+    // edit reads the links again without it before it starts: naming it deletes it all the same.
+    let plane = sketch_store::target(s, p, cmd).ok().filter(|_| model_edit).and_then(|id| s.doc.annotations.plane(id));
+    let kept: std::collections::BTreeSet<String> = plane.map(|p| p.sketch.constraints.iter().map(|c| c.id.clone()).collect()).unwrap_or_default();
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
         let mut curves = Vec::new();
         let mut points = Vec::new();
@@ -6978,7 +6982,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             } else if sk.groups.iter().any(|b| &b.id == id) {
                 // A group's id ungroups it: its curves stay, as plain geometry.
                 sk.ungroup(id)?;
-            } else {
+            } else if !kept.contains(id) {
                 return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
             }
         }

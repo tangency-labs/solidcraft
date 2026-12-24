@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg, on_body_tolerance};
 use cad_geom::loop_lines::{foot, parallel};
+use cad_geom::vector::direction_between;
 use solidcraft_doc::Mat;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_doc::drawing::dimension::{EdgePick, EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
@@ -489,12 +490,22 @@ fn round_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame: &Pla
             Some((_, ReferenceShape::FlatFace(_) | ReferenceShape::CylinderFace(_) | ReferenceShape::ConeFace(_)))
         ),
     };
-    // A model circle projects as a circle only where the plane is square to its axis.
-    if matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. }) && an_edge() {
+    // A model circle projects as a circle only where the plane is square to its axis. A frozen link
+    // isn't found again, and its circle stays when the edge or its placement goes: the model has to
+    // have the axis itself then, looked up below.
+    let circle = matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. });
+    if circle && !link.frozen && an_edge() {
         return Some(placed(s, plane, frame.normal()));
     }
-    let edge = model_edge(s, sketch, link, body, c)?;
-    s.doc.exact_axis(&s.model, Reference::Edge(&edge)).map(|(_, axis)| axis)
+    let of_edge = model_edge(s, sketch, link, body, c).and_then(|edge| s.doc.exact_axis(&s.model, Reference::Edge(&edge)));
+    if let Some((_, axis)) = of_edge {
+        return Some(axis);
+    }
+    // Without a name for the edge, what is round in the outline of a cylinder or a cone is about its axis.
+    match s.doc.reference_shape(&s.model, Reference::Face(&model_face(s, link, body)?))? {
+        (_, ReferenceShape::CylinderFace(axis) | ReferenceShape::ConeFace(axis)) if circle => Some(axis),
+        _ => None,
+    }
 }
 
 /// The axis, in the design's frame, of the round face or edge that point `p` of `plane`'s sketch is
@@ -507,11 +518,11 @@ fn centre_line_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame
     let own = own_place(s, link, body)?;
     let seen = into_plane(s, plane, link, &own)?;
     let reach = on_body_tolerance(s.model.state().body(body)?.body.size());
+    let along = direction_between(frame.to_world(a).into(), frame.to_world(b).into())?;
     let shown = |(at, axis): &(Vec3, Vec3)| {
         let at = frame.to_local(solidcraft_doc::apply_point(&seen, solidcraft_doc::apply_point(&own, *at)));
         let axis = solidcraft_doc::apply_vector(&seen, solidcraft_doc::apply_vector(&own, *axis));
-        directions_parallel(axis.into(), frame.dir_to_world(b - a).into(), PARALLEL_ANGLE)
-            && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
+        directions_parallel(axis.into(), along, PARALLEL_ANGLE) && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
     };
     let of_face = model_face(s, link, body).and_then(|face| s.doc.exact_axis(&s.model, Reference::Face(&face)));
     let of_edge = |curve: usize| s.doc.exact_axis(&s.model, Reference::Edge(&model_edge(s, sketch, link, body, curve)?));
