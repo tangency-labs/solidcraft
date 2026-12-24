@@ -919,6 +919,11 @@ family's own panel building.
     several parts opens as several bodies and says so. Each part has its own placement, so moving one
     moves its body and not the masters (#24453; #35272 fixes the one-body case now). Needs 41, since
     every route finds a sheet by its one body's name.
+    Then, as a second change, Thicken takes faces of any bodies and Convert any number of bodies, in one
+    feature on one rule. Faces that share an edge are one sheet. Faces that share none, as those of two
+    bodies, are separate sheets even where they touch, each its own body with its own flat. Main refuses
+    faces of two bodies, and gives two faces of one block that share no edge one body and one flat. Each
+    pick keeps the body it is on, so the format changes and saved designs upgrade on open.
 34. [#34205][34205] A cut that splits a panel leaves two panels named from history. `loose`,
     `Left::Apart` and `Sheet.cuts` go, and a sheet that a cut leaves in pieces is several bodies. Split
     Body does the same (#33859). Needs 33 and 38.
