@@ -9556,6 +9556,8 @@ pub struct Raised {
     /// The mouths of every hole in the face, each a little wider than it is: a thin solid of this
     /// outline under the face closes the hole.
     pub lids: Vec<solidcore_record::Region2>,
+    /// How far along the face's normal the lids go, up to the face.
+    pub lid_depth: [f64; 2],
     /// Whether the face ends before the round's contact line somewhere along the edge.
     pub short: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
@@ -9628,6 +9630,7 @@ pub fn raised_ordered(
                     .iter()
                     .map(solidcore_convert::record_region2)
                     .collect(),
+                lid_depth: raised.lid_depth,
                 short: raised.short,
                 ledge: raised.ledge,
             })

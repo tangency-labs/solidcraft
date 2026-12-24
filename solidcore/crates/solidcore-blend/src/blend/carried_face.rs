@@ -579,6 +579,9 @@ pub struct Raised {
     /// The mouths of every hole in the face, each a little wider than it is ([`WIDER`]), in
     /// that frame: a thin solid of this outline under the face closes the hole.
     pub lids: Vec<Region2>,
+    /// How far along the face's normal the lids go, up to the face: [`LID`] of the round's contact
+    /// distance deep.
+    pub lid_depth: [f64; 2],
     /// Whether the face ends before the round's contact line ([`CarriedFace::contact`]) somewhere
     /// along the edge: the round itself rolls on over what the face ends at there.
     pub short: bool,
@@ -657,6 +660,10 @@ fn lid(outline: &Loop2) -> Result<Region2> {
     })
 }
 
+/// How thick a hole's lid is, as a share of the round's contact distance on the face: thick enough
+/// for the booleans, and thin beside the part.
+const LID: f64 = 0.05;
+
 /// How far short of the contact line, as a share of its distance from the edge, a face may end and
 /// still hold it.
 const ENDS_ON_IT: f64 = 1e-6;
@@ -732,6 +739,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         return Ok(out);
     }
     out.lids = mouths.iter().map(lid).collect::<Result<_>>()?;
+    let [contact, _] = c.contact;
+    out.lid_depth = [-LID * contact, 0.0];
     let tol = b.tolerance().max(MIN_SECTION_TOL);
     let holes_at = |depth: f64| -> Result<Vec<Loop2>> {
         let at = c.origin - up * depth;
@@ -769,6 +778,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     if !feet.is_empty() && !deep.iter().all(square) {
         return Ok(Raised {
             lids: out.lids,
+            lid_depth: out.lid_depth,
             short: out.short,
             ledge: out.ledge,
             ..Raised::default()

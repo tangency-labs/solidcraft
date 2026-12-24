@@ -344,10 +344,6 @@ fn lacks_blend_of<O: CarryOnOps>(
         .any(|s| !matches!(ops.boolean(&missing, s, CarryOnBool::Intersect), Ok(None)))
 }
 
-/// How thick a hole's lid is, as a share of the round's contact distance on the face: thick enough
-/// for the booleans, and thin beside the part.
-const LID: f64 = 0.05;
-
 /// What became of a blend made with the holes in its faces closed ([`blend_over_holes`]).
 #[derive(Debug)]
 pub enum OverHoles<B> {
@@ -413,8 +409,9 @@ fn over_holes<O: CarryOnOps>(
     let what = "closing the holes in the flat faces";
     let mut closed: Option<O::Body> = None;
     for (c, raised) in faces.iter().filter(|(_, r)| !r.lids.is_empty()) {
+        let [from, to] = raised.lid_depth;
         let lids = ops
-            .extrude(&plane(c), &raised.lids, -LID * c.contact[0], 0.0)
+            .extrude(&plane(c), &raised.lids, from, to)
             .map_err(failed(what))?;
         for lid in &lids {
             let next = ops
