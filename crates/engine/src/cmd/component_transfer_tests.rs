@@ -1063,12 +1063,12 @@ fn move_features_keeps_a_revolve_about_a_fixed_axis_where_it_was() {
     }
 }
 
-/// A sketch on a face of a body moved with it does not stay where it was in the world: its axis,
-/// fixed or stated, goes with it, so the ring keeps its shape.
+/// A sketch on a face of a body moved with it does not stay where it was in the world, so the
+/// move would shift the ring it makes: it is refused, and the ring stays as it is.
 #[test]
-fn move_features_keeps_the_shape_of_a_revolve_on_a_moved_face() {
+fn move_features_refuses_to_shift_a_revolve_on_a_moved_face() {
     for axis in [json!("Y"), json!({"origin": [0, 0, 0], "dir": [0, 1, 0]})] {
-        for (angle, by) in [("0 deg", [100.0, 0.0, 0.0]), ("90 deg", [0.0, -100.0, 0.0])] {
+        for angle in ["0 deg", "90 deg"] {
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "name": "Base", "body_name": "Plate"}));
             run(&mut s, "sketch.create", json!({"plane": {"face": [15, 5, 0]}, "name": "Profile"}));
@@ -1088,10 +1088,10 @@ fn move_features_keeps_the_shape_of_a_revolve_on_a_moved_face() {
             let mut place = json!({"occurrence": placed, "translate": [100, 0, 0], "axis": [0, 0, 1], "capture": true, "move_grounded": true});
             place["angle"] = json!(angle);
             run(&mut s, "occurrence.move", place);
-            run(&mut s, "component.move_features", json!({"features": ["Base", "Profile", "Turn"], "component": part}));
-            let after = bounds(&s);
-            let off = |k: usize| (after[k] - before[k] - by[k % 3]).abs();
-            assert!((0..6).all(|k| off(k) < 1e-4), "{axis} at {angle}: {before:?} -> {after:?}");
+            let moves = json!({"features": ["Base", "Profile", "Turn"], "component": part});
+            let error = s.execute("component.move_features", &moves).unwrap_err().to_string();
+            assert!(error.contains("moving would shift the body"), "{axis} at {angle}: {error}");
+            assert_eq!(before, bounds(&s), "{axis} at {angle}: the ring stays");
         }
     }
 }

@@ -67,14 +67,22 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     // Keep timeline order so sketches come before the features that use them.
     let copied: Vec<solidcraft_doc::Feature> = s.doc.features.iter().filter(|f| ids.contains(&f.id)).cloned().collect();
     let names: Vec<String> = copied.iter().map(|f| f.name.clone()).collect();
-    s.copied_profiles = {
-        let (placed, state) = (s.design_document(), s.model.state());
-        copied.iter().filter(|f| f.kind.turning_axis().is_some()).map(|f| (f.id, CopiedProfile::of(&placed, &state, f))).collect()
-    };
+    s.copied_profiles = copied_profiles(s, &copied);
     s.clipboard_ups = up_frames(s, &copied);
     s.clipboard = copied;
     s.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of_features(s)));
     reply(cmd, CopyResult { copied: names, param_warnings: Vec::new() })
+}
+
+/// What [`Session::copied_profiles`] keeps of `copied`, in the order of the history. Where the
+/// history is rolled back before one, its profile is read in a copy of the design, built once, to
+/// the last of them.
+fn copied_profiles(s: &Session, copied: &[solidcraft_doc::Feature]) -> BTreeMap<u64, CopiedProfile> {
+    let turns = |f: &&solidcraft_doc::Feature| f.kind.turning_axis().is_some();
+    let built = copied.iter().rfind(turns).and_then(|f| super::edit::built_to(s, f.id));
+    let s = built.as_ref().unwrap_or(s);
+    let (placed, state) = (s.design_document(), s.model.state());
+    copied.iter().filter(turns).map(|f| (f.id, CopiedProfile::of(&placed, &state, f))).collect()
 }
 
 /// How a revolve or coil sees the profile sketch it turns, and where its component stands.
@@ -1541,6 +1549,23 @@ mod tests {
                 let pasted = copy_paste(&mut s, features, paste);
                 assert_moved(first, feature_bounds(&s, *pasted.last().unwrap()), by, &what);
             }
+        }
+    }
+
+    /// Copied while the history is rolled back before it, a revolve or coil about a fixed axis goes
+    /// with its pasted profile all the same.
+    #[test]
+    fn a_fixed_axis_copied_while_rolled_back_goes_with_the_pasted_profile() {
+        for (command, params) in TURNED {
+            let mut s = Session::default();
+            let turn = turned_profile(&mut s, "XZ", command, params(), json!({"type": "world", "axis": "Z"}));
+            let first = feature_bounds(&s, turn);
+            run(&mut s, "timeline.rollback", json!({"position": 0}));
+            run(&mut s, "timeline.copy", json!({"features": ["Profile", "Turn"]}));
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            let r = run(&mut s, "timeline.paste", json!({"translate": [100, 0, 0]}));
+            assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{command}: {r}");
+            assert_moved(first, feature_bounds(&s, r["pasted"][1]["id"].as_u64().unwrap()), [100.0, 0.0, 0.0], command);
         }
     }
 
