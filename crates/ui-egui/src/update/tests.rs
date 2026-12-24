@@ -1696,11 +1696,35 @@ fn an_installer_completing_during_graphics_restart_owns_the_pending_launch() {
     poll_install(&mut h.app);
     assert!(!take_graphics_restart(&mut h.app), "the installer must not receive graphics restart options or design paths");
     #[cfg(windows)]
-    let expected = install::relaunch_after(&installer, &arguments, &program, &install::install_result_file(&program));
+    let expected = install::relaunch_after(&installer, &arguments, &program, &install::install_result_file(&program), std::process::id());
     #[cfg(not(windows))]
     let expected = (installer, arguments);
     assert_eq!(take_launch(&mut h.app), Some(expected));
     assert!(h.app.docs.quitting.is_some() && !h.app.quit_requested, "the unsaved-design question still applies");
+}
+
+/// Only the installer's command starts while the window still shows, once. A restart, a disk image
+/// and a graphics restart wait until SolidCraft has gone.
+#[test]
+fn only_the_installer_starts_before_the_window_is_gone() {
+    let mut h = crate::scenario::Harness::new();
+    let launch = (PathBuf::from("next"), vec!["argument".to_string()]);
+    let installer = || install::Outcome::Installer("msiexec".into(), Vec::new());
+    for (installed, graphics_restart, early) in [
+        (installer(), false, true),
+        (installer(), true, false),
+        (install::Outcome::Restart("solidcraft".into()), false, false),
+        (install::Outcome::DmgReady("solidcraft.dmg".into()), false, false),
+    ] {
+        h.app.updater.launch = Some(launch.clone());
+        h.app.updater.graphics_restart = graphics_restart;
+        h.app.updater.installed = Some(Ok(installed.clone()));
+        assert_eq!(take_installer(&mut h.app), early.then(|| launch.clone()), "{installed:?}, graphics restart {graphics_restart}");
+        assert_eq!(take_launch(&mut h.app), (!early).then(|| launch.clone()), "{installed:?}, graphics restart {graphics_restart}");
+    }
+    h.app.updater.launch = Some(launch);
+    h.app.updater.installed = None;
+    assert_eq!(take_installer(&mut h.app), None, "nothing was installed");
 }
 
 #[test]

@@ -84,7 +84,12 @@ pub trait App {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
-    /// Called once when the main window closes, before the loop ends.
+    /// Called once when the main window closes for good, while it is still shown. A program that
+    /// has to come to the front after this one starts here: Windows only lets it while this app
+    /// is in front.
+    fn closing(&mut self) {}
+
+    /// Called once when the main window closes, before the loop ends. The windows are hidden.
     fn on_exit(&mut self) {}
 
     /// The device was lost and, as asked ([`Created::reset`]), a new one was made for the same
@@ -1096,16 +1101,23 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         let settings = self.capture_window_settings();
-        self.hide_windows();
-        if let Some(app) = self.app.as_mut() {
-            if let Some(settings) = settings {
-                app.window_settings(settings);
-            }
-            app.save();
-            app.on_exit();
-        }
+        let mut app = self.app.take();
+        close_down(app.as_deref_mut(), settings, || self.hide_windows());
+        self.app = app;
         self.shared.borrow_mut().painter.destroy();
     }
+}
+
+/// The app's last calls, in order. `hide` takes its windows off the screen.
+fn close_down(app: Option<&mut (dyn App + '_)>, settings: Option<egui_winit::WindowSettings>, hide: impl FnOnce()) {
+    let Some(app) = app else { return hide() };
+    app.closing();
+    hide();
+    if let Some(settings) = settings {
+        app.window_settings(settings);
+    }
+    app.save();
+    app.on_exit();
 }
 
 /// Whether a repaint asked for during pass `asked_in` still needs a pass, now that `current`
@@ -1575,6 +1587,32 @@ mod tests {
             let zoom = super::new_context(Some(memory)).zoom_factor();
             assert!((zoom - 1.0).abs() < f32::EPSILON, "saved zoom {bad} opens at {zoom}");
         }
+    }
+
+    /// `closing` runs while the windows still show; the save and `on_exit` run once they are
+    /// hidden (#25422). Without an app the windows are still hidden.
+    #[test]
+    fn closing_runs_before_the_windows_are_hidden() {
+        use std::cell::RefCell;
+        struct Noting<'a>(&'a RefCell<Vec<&'static str>>);
+        impl super::App for Noting<'_> {
+            fn ui(&mut self, _ui: &mut egui::Ui, _frame: &super::Frame<'_>) {}
+            fn closing(&mut self) {
+                self.0.borrow_mut().push("closing");
+            }
+            fn save(&mut self) {
+                self.0.borrow_mut().push("save");
+            }
+            fn on_exit(&mut self) {
+                self.0.borrow_mut().push("on_exit");
+            }
+        }
+        let calls = RefCell::new(Vec::new());
+        super::close_down(Some(&mut Noting(&calls)), None, || calls.borrow_mut().push("hide"));
+        assert_eq!(*calls.borrow(), ["closing", "hide", "save", "on_exit"]);
+        calls.borrow_mut().clear();
+        super::close_down(None, None, || calls.borrow_mut().push("hide"));
+        assert_eq!(*calls.borrow(), ["hide"]);
     }
 
     /// An app that closes as SolidCraft's does: once it may quit it asks the main window to

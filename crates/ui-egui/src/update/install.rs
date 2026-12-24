@@ -122,13 +122,18 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 /// the code it writes the program file's time of last change after the installer, which ties the
 /// result to the program that attempt left: a later install of another version (the MSI run by
 /// hand) changes the file, and the old result is then dropped unread ([`take_install_result`]).
-pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path, result: &Path) -> (PathBuf, Vec<String>) {
+///
+/// It starts while SolidCraft (process `app`) is still in front ([`super::take_installer`]), so it
+/// first waits for that process to end: the installer replaces its files. After two minutes it
+/// goes on anyway, so an app stuck while closing can't hold the update back for good.
+pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path, result: &Path, app: u32) -> (PathBuf, Vec<String>) {
     // PowerShell single-quoted string: only `'` needs doubling.
     let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
     // msiexec splits its command line itself, so an argument with spaces needs its own quotes.
     let list = args.iter().map(|a| if a.contains(' ') { q(&format!("\"{a}\"")) } else { q(a) }).collect::<Vec<_>>().join(",");
     let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList {list} -Wait -PassThru; \
+        "Wait-Process -Id {app} -Timeout 120 -ErrorAction SilentlyContinue; \
+         $p = Start-Process -FilePath {} -ArgumentList {list} -Wait -PassThru; \
          Set-Content -LiteralPath {} -Value ('{{0}} {{1}}' -f $p.ExitCode, (Get-Item -LiteralPath {}).LastWriteTimeUtc.Ticks); \
          Start-Process -FilePath {}",
         q(&installer.to_string_lossy()),
