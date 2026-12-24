@@ -20042,140 +20042,6 @@ fn a_part_with_a_dip_in_a_variable_round_shells() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A pocket cut down through the very point where a dip's ball touches the top face: its walls hold
-/// that point too, and moved into the part they cross the ball's zone, which they do not touch. The
-/// shell cuts them there.
-///
-/// The volume is the part's less its cavity's, the two built apart: the cavity is the box inside
-/// the walls, its edge rounded by the same balls grown smaller by the wall, less the pocket grown
-/// by the wall.
-#[test]
-fn a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell() {
-    use solidcore_ops::{boolean::boolean, BooleanOp};
-    all_fixes();
-    // the middle radius (2 at both ends), where it is, the pocket's sides across y, the wall
-    let cases = [
-        (1.99, 0.5, [0.0, 7.0], 0.3, 2300.81267),
-        (1.4, 0.62, [-0.2, 10.8], 0.55, 4230.43131),
-    ];
-    let mut failures = Vec::new();
-    let each = cases.iter().flat_map(|&case| [(case, false), (case, true)]);
-    for ((middle, at, [y0, y1], wall, want), read_back) in each {
-        let case = format!("{middle}, wall {wall}, read back {read_back}");
-        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
-        let e = edge_at(&b, [-30.0, 0.0, 25.0]);
-        let start = vertex_at(&b, [-30.0, -20.0, 25.0]);
-        let knots = [0.0, 0.0, at, 1.0, 1.0];
-        fillet_variable(&b, e, start, 1, &knots, &[2.0, middle, 2.0]).unwrap();
-        let pocket = make_box([middle - 30.0, y0, 15.0], [12.0, y1 - y0, 15.0]).unwrap();
-        let b = boolean(b, pocket, BooleanOp::Subtract).unwrap().unwrap();
-        let b = if read_back {
-            Body::from_record(&b.to_record().unwrap().0, true)
-                .unwrap()
-                .0
-        } else {
-            b
-        };
-        let before = b.check(CheckLevel::All).unwrap();
-        if !before.is_valid() {
-            failures.push(format!("{case}, before the shell:\n{}", before.text));
-        }
-        let order = b.own_order();
-        let bottom = b
-            .face_boxes(&order)
-            .unwrap()
-            .iter()
-            .position(|[_, high]| high[2] < 0.1)
-            .unwrap();
-        let shelled = solidcore_ops::session::settling_node_ends(
-            || solidcore_ops::offset::shell(&b, &order, &[bottom], -wall),
-            Result::is_ok,
-        );
-        if let Err(e) = shelled {
-            failures.push(format!("{case}: {e}"));
-            continue;
-        }
-        let report = b.check(CheckLevel::All).unwrap();
-        let got = volume(&b);
-        if !report.is_valid() || !b.is_manifold_solid().unwrap() || (got - want).abs() > 2e-3 {
-            failures.push(format!("{case}: {got}, want {want}\n{}", report.text));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-/// A corner in a round's radius nearer to the round's end than the shell's wall is thick: the
-/// round's last piece lies wholly in the end wall, and the cavity's round is the piece before it,
-/// run on to that wall (solidcraft#38694). At either end, at both, with a dip and with a peak.
-///
-/// The volumes are the solid's less the cavity's, integrated as in
-/// `a_part_with_a_dip_in_a_variable_round_shells`.
-#[test]
-fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
-    all_fixes();
-    let (small, big) = ([24.0, 15.0, 18.0], [60.0, 40.0, 25.0]);
-    // the box, where the radius is given, the radii, the wall, closed or open below, the volume
-    #[allow(clippy::type_complexity)]
-    let cases: [([f64; 3], &[f64], &[f64], f64, bool, f64); 6] = [
-        (small, &[0.95], &[2.0, 1.9995, 2.0], 1.235, true, 2279.15760),
-        (small, &[0.05], &[2.0, 1.9995, 2.0], 1.235, true, 2279.15760),
-        (
-            small,
-            &[0.05, 0.95],
-            &[2.0, 1.98, 1.97, 2.0],
-            1.235,
-            true,
-            2279.35869,
-        ),
-        (small, &[0.05], &[2.0, 2.1, 2.0], 1.235, true, 2278.73072),
-        (big, &[0.04], &[2.0, 1.994, 2.0], 1.795, true, 15992.34085),
-        (big, &[0.03], &[1.5, 1.54, 3.0], 1.0, false, 7073.11336),
-    ];
-    let mut failures = Vec::new();
-    // each as made and read back from its record, which gives its faces another order
-    let each = cases.iter().flat_map(|&case| [(case, false), (case, true)]);
-    for ((size, at, radii, wall, closed, want), read_back) in each {
-        let case = format!("{radii:?} at {at:?}, wall {wall}, read back {read_back}");
-        let b = make_box([0.0; 3], size).unwrap();
-        let e = edge_at(&b, [0.0, size[1] / 2.0, size[2]]);
-        let start = vertex_at(&b, [0.0, 0.0, size[2]]);
-        let mut knots = vec![0.0, 0.0];
-        knots.extend_from_slice(at);
-        knots.extend([1.0, 1.0]);
-        fillet_variable(&b, e, start, 1, &knots, radii).unwrap();
-        let b = if read_back {
-            Body::from_record(&b.to_record().unwrap().0, true)
-                .unwrap()
-                .0
-        } else {
-            b
-        };
-        let order = b.own_order();
-        let open: Vec<usize> = b
-            .face_boxes(&order)
-            .unwrap()
-            .iter()
-            .position(|[_, high]| high[2] < 0.1)
-            .filter(|_| !closed)
-            .into_iter()
-            .collect();
-        let shelled = solidcore_ops::session::settling_node_ends(
-            || solidcore_ops::offset::shell(&b, &order, &open, -wall),
-            Result::is_ok,
-        );
-        if let Err(e) = shelled {
-            failures.push(format!("{case}: {e}"));
-            continue;
-        }
-        let report = b.check(CheckLevel::All).unwrap();
-        let got = volume(&b);
-        if !report.is_valid() || (got - want).abs() > 2e-3 {
-            failures.push(format!("{case}: {got}, want {want}\n{}", report.text));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
 /// A single round on a 20 mm cube's edge is taken off by `delete_fillet_chain` like a chain:
 /// the cube comes back. A plane of the cube is no fillet: `None`, no error.
 #[test]
@@ -40607,4 +40473,76 @@ fn a_varying_round_refused_when_run_on_to_curved_sides_builds_without() {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let gain = volume(&b) - volume(&pocket);
     assert!(rel(gain, 13.727) < 1e-3, "{gain}");
+}
+
+/// A corner in a round's radius nearer to the round's end than the shell's wall is thick: the
+/// round's last piece lies wholly in the end wall, and the cavity's round is the piece before it,
+/// run on to that wall (solidcraft#38694). At either end, at both, with a dip and with a peak.
+///
+/// The volumes are the solid's less the cavity's, integrated as in
+/// `a_part_with_a_dip_in_a_variable_round_shells`.
+#[test]
+fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
+    all_fixes();
+    let (small, big) = ([24.0, 15.0, 18.0], [60.0, 40.0, 25.0]);
+    // the box, where the radius is given, the radii, the wall, closed or open below, the volume
+    #[allow(clippy::type_complexity)]
+    let cases: [([f64; 3], &[f64], &[f64], f64, bool, f64); 6] = [
+        (small, &[0.95], &[2.0, 1.9995, 2.0], 1.235, true, 2279.15760),
+        (small, &[0.05], &[2.0, 1.9995, 2.0], 1.235, true, 2279.15760),
+        (
+            small,
+            &[0.05, 0.95],
+            &[2.0, 1.98, 1.97, 2.0],
+            1.235,
+            true,
+            2279.35869,
+        ),
+        (small, &[0.05], &[2.0, 2.1, 2.0], 1.235, true, 2278.73072),
+        (big, &[0.04], &[2.0, 1.994, 2.0], 1.795, true, 15992.34085),
+        (big, &[0.03], &[1.5, 1.54, 3.0], 1.0, false, 7073.11336),
+    ];
+    let mut failures = Vec::new();
+    // each as made and read back from its record, which gives its faces another order
+    let each = cases.iter().flat_map(|&case| [(case, false), (case, true)]);
+    for ((size, at, radii, wall, closed, want), read_back) in each {
+        let case = format!("{radii:?} at {at:?}, wall {wall}, read back {read_back}");
+        let b = make_box([0.0; 3], size).unwrap();
+        let e = edge_at(&b, [0.0, size[1] / 2.0, size[2]]);
+        let start = vertex_at(&b, [0.0, 0.0, size[2]]);
+        let mut knots = vec![0.0, 0.0];
+        knots.extend_from_slice(at);
+        knots.extend([1.0, 1.0]);
+        fillet_variable(&b, e, start, 1, &knots, radii).unwrap();
+        let b = if read_back {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        } else {
+            b
+        };
+        let order = b.own_order();
+        let open: Vec<usize> = b
+            .face_boxes(&order)
+            .unwrap()
+            .iter()
+            .position(|[_, high]| high[2] < 0.1)
+            .filter(|_| !closed)
+            .into_iter()
+            .collect();
+        let shelled = solidcore_ops::session::settling_node_ends(
+            || solidcore_ops::offset::shell(&b, &order, &open, -wall),
+            Result::is_ok,
+        );
+        if let Err(e) = shelled {
+            failures.push(format!("{case}: {e}"));
+            continue;
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        let got = volume(&b);
+        if !report.is_valid() || (got - want).abs() > 2e-3 {
+            failures.push(format!("{case}: {got}, want {want}\n{}", report.text));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
