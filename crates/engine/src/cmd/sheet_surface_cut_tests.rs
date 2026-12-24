@@ -3108,3 +3108,73 @@ fn a_leaning_hole_beside_a_moved_end_keeps_its_shape() {
     let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
     assert!(e.contains("can't include Leaning"), "{e}");
 }
+
+/// The two pieces' volumes in `a_slanted_split_across_a_bend_loses_nothing`, the smaller first.
+fn slanted_pieces() -> [f64; 2] {
+    let area = 112.0 + 52.0 + 3.0 * PI;
+    let moment = 112.0 * 32.0 + 52.0 + 3.0 * PI * (4.0 - 56.0 / (9.0 * PI));
+    let lean = (moment - 30.0 * area) / 3f64.sqrt();
+    let (one, other) = (50.0 * area + lean, 50.0 * area - lean);
+    [one.min(other), one.max(other)]
+}
+
+/// The bodies' volumes, the smallest first.
+fn piece_sizes(s: &mut Session) -> Vec<f64> {
+    let m = run(s, "inspect.measure", json!({}));
+    let mut got: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+    got.sort_by(f64::total_cmp);
+    got
+}
+
+/// #38785. [`flanged`]'s plate split by an upright plane through (50, 30) that runs across the bend
+/// at 30 degrees: the two pieces hold what the whole did, where 0.70.0 squared the first one's end
+/// off in the bend and lost 33.1 mm³. The profile is the plate (y 4 to 60, 2 thick), a quarter ring of
+/// radii 2 and 4 about (4, 4) and the wall (y 0 to 2, z 4 to 30); at y the plane is at
+/// x = 50 - (y - 30) tan 30, so a piece follows from the profile's area and first moment in y.
+#[test]
+fn a_slanted_split_across_a_bend_loses_nothing() {
+    let (mut s, _) = flanged(2.0, 30.0);
+    run(&mut s, "solid.split_body", json!({"body": "Plate", "plane": {"origin": [50, 30, 0], "normal": [0.75_f64.sqrt(), 0.5, 0]}, "name": "Slant"}));
+    let (got, want) = (piece_sizes(&mut s), slanted_pieces());
+    assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "{got:?} of {want:?}");
+    let e = s.execute("sheet.flat_pattern", &json!({"body": "Plate"})).unwrap_err().to_string();
+    assert!(e.contains("can't include Slant"), "{e}");
+}
+
+/// A split square to the bend still leaves two sheets, each with its flat pattern.
+#[test]
+fn a_square_split_across_a_bend_keeps_both_flat_patterns() {
+    let (mut s, [plate, bend, flange]) = flanged(2.0, 30.0);
+    run(&mut s, "solid.split_body", json!({"body": "Plate", "plane": {"origin": [40, 30, 0], "normal": [1, 0, 0]}}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let names: Vec<String> = m["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names.len(), 2, "{m}");
+    let mut wide: Vec<f64> = Vec::new();
+    for name in names {
+        let flat = run(&mut s, "sheet.flat_pattern", json!({"body": name}));
+        let size: Vec<f64> = flat["flat_size_mm"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert!((size[1] - (plate + bend + flange)).abs() < 1e-5, "{size:?}");
+        wide.push(size[0]);
+    }
+    wide.sort_by(f64::total_cmp);
+    assert!((wide[0] - 40.0).abs() < 1e-5 && (wide[1] - 60.0).abs() < 1e-5, "{wide:?}");
+}
+
+/// `sheet-slanted-split-0.70.0.sc`, the part of `a_slanted_split_across_a_bend_loses_nothing` as
+/// 0.70.0 saved it, 33.1 mm³ short. It opens as saved and says that it came out differently; Undo
+/// shows the rebuilt pieces, which are whole.
+#[test]
+fn a_slanted_split_saved_by_0_70_0_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-slanted-split-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let want = slanted_pieces();
+    let short = |s: &mut Session| want.iter().sum::<f64>() - piece_sizes(s).iter().sum::<f64>();
+    assert!((short(&mut s) - 33.102).abs() < 1e-3, "{}", short(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((short(&mut s) - 33.102).abs() < 1e-3, "{}", short(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let got = piece_sizes(&mut s);
+    assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "{got:?} of {want:?}");
+}

@@ -15822,9 +15822,11 @@ fn absorb_sheet_cuts(
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref(), sides.as_ref())? {
         let stays = after.surface_sheets.get(i).is_some_and(|sk| sk.side_moved);
         // On a sheet whose side was moved a cut the sheet would hold as another shape (a leaning
-        // hole, which a sheet has square to it) stays on the body as well.
+        // hole, which a sheet has square to it) stays on the body as well. So does a piece Split Body
+        // left: what a sheet squares off a slanted end is on neither piece (#38785).
+        let exact = stays || matches!(&f.kind, FeatureKind::Split { .. });
         let same = match (&absorbed, after.surface_sheets.get(i).and_then(|sk| after.body(&sk.body))) {
-            (crate::sheet_surface_cuts::Absorbed::Read(read), Some(cut)) if stays => {
+            (crate::sheet_surface_cuts::Absorbed::Read(read), Some(cut)) if exact => {
                 crate::sheet_surface_sides::same_solid(&read.1, &cut.body, crate::sheet_surface_cuts::tolerance(&cut.body))?
             }
             _ => true,
