@@ -106,6 +106,11 @@ fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: O
     if cfg!(target_arch = "wasm32") {
         return Err("the browser keeps only the design file".into());
     }
+    // A save preserves unread inputs, but replacing a sibling with geometry built
+    // without them could silently discard the last correct export.
+    if s.doc.newer_file.as_ref().is_some_and(|file| file.any_unread_field_in("features", |_| true)) {
+        return Err("update SolidCraft before exporting on save: this version could not read all the feature inputs".into());
+    }
     // A design on a network share has its exports written in its own folder and nowhere else.
     if let Some(why) = destination_refusal(design, path) {
         return Err(why.into());
