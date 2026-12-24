@@ -377,7 +377,9 @@ fn an_inward_corner_is_found_with_the_power_it_needs() {
         };
         let seats = sample(&vec![FRAME_POINTS; sides.len()], &mut point).unwrap();
         let plan = Plan::new(&seats).unwrap();
-        inward_corner(&plan, sides.len(), &mut point).unwrap()
+        let found = inward_corner(&plan, sides.len(), &mut point);
+        assert_eq!(opens_inward(sides.len(), &mut point), found.is_some());
+        found
     };
     for ((name, corners), (degrees, power)) in
         inward_loops()
@@ -393,17 +395,17 @@ fn an_inward_corner_is_found_with_the_power_it_needs() {
                 "{name}: {}",
                 found * 180.0 / PI
             );
-            assert_eq!(corner_power(1, Some(found)), power, "{name}");
+            assert_eq!(corner_power(1, found), power, "{name}");
         }
     }
     for (name, sides, _) in shapes() {
         assert_eq!(widest(&sides), None, "{name}");
     }
     assert_eq!(
-        [1, 2, 3].map(|contact| corner_power(contact, None)),
+        [1, 2, 3].map(|contact| corner_power(contact, PI)),
         [3, 4, 5]
     );
-    assert_eq!(corner_power(3, Some(2.0 * PI)), 10);
+    assert_eq!(corner_power(3, 2.0 * PI), 10);
 }
 
 /// A crown on a loop with an inward corner is one smooth dome (#38384).
@@ -514,6 +516,18 @@ fn a_loop_no_dome_follows_says_so() {
     let slit = polygon(&[[0.0, 0.0], [40.0, 0.0], [2.0, 2.0], [0.0, 40.0]]);
     let refused = dome(&slit, 5e-5, 0.25, 1).unwrap_err().to_string();
     assert!(refused.contains("a smooth crown on this loop"), "{refused}");
+}
+
+/// The power an inward corner needs is for loops with one. The equilateral triangle of side 20 has
+/// none, so where the grids miss its tolerance it is left to the caller, as it always was, and no
+/// other dome is made (one dipped 2.7e-6 under the plane at crown 1). Its `φ` is a cubic, the
+/// product of the distances to its sides, whose square has the sixth degree and is no biquintic: a
+/// grid follows it closely, but not to the 1e-12 asked here.
+#[test]
+fn a_convex_loop_takes_no_other_dome() {
+    let triangle = polygon(&[[40.0, 0.0], [60.0, 0.0], [50.0, 10.0 * 3.0f64.sqrt()]]);
+    let refused = dome(&triangle, 1e-12, 1.0, 1).unwrap_err().to_string();
+    assert!(refused.contains("a dome over this loop"), "{refused}");
 }
 
 #[test]

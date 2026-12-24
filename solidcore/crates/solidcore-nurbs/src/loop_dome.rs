@@ -152,7 +152,8 @@ pub struct LoopDome {
 /// grid. Grids are tried from coarse to fine until every loop point is within `tol` of the
 /// surface and the inside is close to the dome's own shape. A loop with a corner that opens past
 /// 180° and no such grid takes the power of `φ` that corner needs, which leaves the plane more
-/// slowly along the whole loop; so does any other loop the contact's own power is not found for.
+/// slowly along the whole loop. A loop with no such corner ([`opens_inward`]) has nothing to gain
+/// from it, and is refused.
 ///
 /// # Errors
 /// A crown outside [`MIN_CROWN`]..=[`MAX_CROWN`] or a tolerance that is not positive; a loop that
@@ -177,7 +178,7 @@ pub fn dome_loop(
     let seats = sample(&vec![FRAME_POINTS; sides], point)?;
     let plan = Plan::new(&seats)?;
     let height = crown * plan.size;
-    let corner = inward_corner(&plan, sides, point)?;
+    let corner = inward_corner(&plan, sides, point);
     let mut fit = |level: &Level| fit(&plan, &seats, point, height, contact, level);
     let mut off = f64::INFINITY;
     // The finest dome so far that keeps the loop without folding: what is left when no grid is as
@@ -222,6 +223,11 @@ pub fn dome_loop(
     if let Some(kept) = kept {
         return Ok(kept);
     }
+    let Some(corner) = corner else {
+        return Err(SplineError::Unsupported(format!(
+            "a dome over this loop (it stays {off:e} off the loop, tolerance {tol:e})"
+        )));
+    };
     let power = corner_power(contact, corner);
     for spans in CORNER_SPANS {
         let level = Level {
@@ -241,17 +247,32 @@ pub fn dome_loop(
     )))
 }
 
+/// Whether the closed planar loop of `sides` curves ([`dome_loop`]) has a corner between two of its
+/// sides that opens past 180° inside, by more than 1°. Never so for a convex loop, nor for a loop
+/// no plane is found for.
+pub fn opens_inward(sides: usize, point: &mut dyn FnMut(usize, f64) -> Option<Vec3>) -> bool {
+    if sides == 0 || sides.saturating_mul(FRAME_POINTS) > MAX_LOOP_POINTS / 2 {
+        return false;
+    }
+    sample(&vec![FRAME_POINTS; sides], point)
+        .and_then(|seats| Plan::new(&seats))
+        .is_ok_and(|plan| inward_corner(&plan, sides, point).is_some())
+}
+
 /// The widest angle the loop opens to inside at a corner between two of its sides, where that is
 /// past 180° by [`INWARD`]; `None` for a loop with no such corner.
+///
+/// The directions are chords of the sides, whose ends are three points of the loop in its order. On
+/// a convex loop such points never turn away from the inside, however long the chords, so it has
+/// none, whatever its sides.
 fn inward_corner(
     plan: &Plan,
     sides: usize,
     point: &mut dyn FnMut(usize, f64) -> Option<Vec3>,
-) -> SplineResult<Option<f64>> {
+) -> Option<f64> {
     let mut at = |k: usize, t: f64| {
         let p = point(k, t).filter(|p| p.is_finite());
         p.map(|p| plan.project(p).0)
-            .ok_or_else(|| SplineError::Invalid(format!("side {k} has no finite point at {t}")))
     };
     let mut widest = PI + INWARD;
     let mut found = None;
@@ -269,16 +290,16 @@ fn inward_corner(
             found = Some(widest);
         }
     }
-    Ok(found)
+    found
 }
 
 /// The power of `φ` that leaves every corner of a loop as a surface smooth enough does, `corner`
-/// being its widest inward one: at least `(contact + 2)·ω/π`, and `contact + 2` without one.
-fn corner_power(contact: usize, corner: Option<f64>) -> usize {
+/// being its widest inward one's angle `ω`: at least `(contact + 2)·ω/π`.
+fn corner_power(contact: usize, corner: f64) -> usize {
     let least = contact + 2;
     // An angle is under a full turn, so the power is at most twice that.
     (least..2 * least)
-        .find(|power| *power as f64 * PI >= least as f64 * corner.unwrap_or(PI))
+        .find(|power| *power as f64 * PI >= least as f64 * corner)
         .unwrap_or(2 * least)
 }
 
