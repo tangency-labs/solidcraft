@@ -1275,18 +1275,12 @@ enum Added {
     NoTrace(EngineError),
 }
 
-/// Whether `sk` already carries an unmarked (pre-`scan_fit`) intersect link to the same body and
-/// occurrence placement as `source`: picking that mesh again resolves with `ChainFit::Scan`, whose
-/// curves differ from the older chord fit, so the duplicate check also tests the legacy fit.
-fn has_legacy_mesh_intersect(sk: &Sketch, source: &LinkSource, placement: Option<&[u64]>) -> bool {
-    let bodies = source.bodies();
-    !bodies.is_empty()
-        && sk.links.iter().any(|l| {
-            l.kind == LinkKind::Intersect
-                && !l.scan_fit
-                && l.placement.as_ref().map(|p| p.source.as_slice()) == placement
-                && l.source.bodies() == bodies
-        })
+/// Whether `sk` already carries an unmarked (pre-`scan_fit`) body or face intersect link: picking
+/// that mesh again resolves with `ChainFit::Scan`, whose curves differ from the older chord fit,
+/// so the duplicate check also tests the legacy fit (curve-by-curve equality still prevents false
+/// positives across different bodies or placements).
+fn has_legacy_mesh_intersect(sk: &Sketch) -> bool {
+    sk.links.iter().any(|l| l.kind == LinkKind::Intersect && !l.scan_fit && matches!(l.source, LinkSource::Body { .. } | LinkSource::Face { .. }))
 }
 
 /// [`add_link`]. With `skip_present`, nothing is added for a reference everything of which is
@@ -1315,7 +1309,7 @@ fn add_link_unless_present(
             }
             if kind == LinkKind::Intersect
                 && r.scan_fit
-                && has_legacy_mesh_intersect(sk, &r.source, Some(placement.source.as_slice()))
+                && has_legacy_mesh_intersect(sk)
                 && let Ok(old) = resolve_new_placed_fit(s, doc, id, kind, &src, &placement, false)
                 && sk.link_geometry_or_points_present(&old.resolved.geom, &old.resolved.source, Some(placement.source.as_slice()))
             {
@@ -1365,7 +1359,7 @@ fn add_link_unless_present(
         }
         if kind == LinkKind::Intersect
             && r.scan_fit
-            && has_legacy_mesh_intersect(sk, &r.source, None)
+            && has_legacy_mesh_intersect(sk)
             && let Ok(old) = solidcraft_doc::project::resolve_at_fit(&doc, &vals, &st, &plane, kind, &src, frame.as_ref(), false)
             && sk.link_geometry_or_points_present(&old.geom, &old.source, None)
         {

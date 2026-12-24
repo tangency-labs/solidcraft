@@ -949,6 +949,7 @@ fn cache_lookup<'a>(
         }
         _ => return None,
     };
+    let scan_fit = scan_fit && kind == LinkKind::Intersect && shaded_flat(first);
     Some(CacheLookup { plane: plane_bits(plane), kind: kind.into(), in_space, scan_fit, first, second, query })
 }
 
@@ -2893,7 +2894,7 @@ fn resolve_named_face(
         plane: plane_bits(plane),
         kind: kind.into(),
         in_space,
-        scan_fit,
+        scan_fit: scan_fit && kind == LinkKind::Intersect && shaded_flat(target),
         first: target,
         second: None,
         query: CacheQueryRef::NamedFace { index, at: vec3_bits(at), skip },
@@ -3070,7 +3071,7 @@ pub fn resolve_face_indices(
         plane: plane_bits(plane),
         kind: kind.into(),
         in_space,
-        scan_fit: true,
+        scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
         first: body,
         second: None,
         query: CacheQueryRef::FaceIndices { indices, skip },
@@ -6850,90 +6851,199 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
                 _ => 0.0,
             }
         };
-        let prev_idx = |i: usize| -> Option<usize> { if i == 0 { closed.then(|| n.saturating_sub(2)) } else { Some(i - 1) } };
-        let next_idx = |i: usize| -> Option<usize> { if i + 1 >= n { closed.then_some(1) } else { Some(i + 1) } };
-        let turn = |i: usize| -> f64 {
-            match (prev_idx(i).and_then(|k| p.get(k)), p.get(i), next_idx(i).and_then(|k| p.get(k))) {
+        let raw_turn = |i: usize| -> f64 {
+            let prev = if i == 0 { if closed { n.saturating_sub(2) } else { return 0.0 } } else { i - 1 };
+            let next = if i + 1 >= n { if closed { 1 } else { return 0.0 } } else { i + 1 };
+            match (p.get(prev), p.get(i), p.get(next)) {
                 (Some(a), Some(b), Some(c)) => angle(*a, *b, *c),
                 _ => 0.0,
             }
         };
         // A coarsely tessellated round turns up to ~35 degrees per chord; keep those together.
         let corner_turn = if mode == ChainFit::Close { 50f64 } else { 30f64 }.to_radians();
-        // Walk along the chain until a sample lies at least `reach` away from `p[i]`.
-        let far = |i: usize, forward: bool, reach: f64| -> Option<Vec2> {
-            let here = *p.get(i)?;
-            if closed {
-                let m = n.checked_sub(1)?;
-                let base = i % m;
-                for step in 1..=m / 2 {
-                    let k = if forward { (base + step) % m } else { (base + m - step) % m };
-                    let q = *p.get(k)?;
-                    if q.dist(here) >= reach {
-                        return Some(q);
-                    }
-                }
-                None
-            } else {
-                let mut k = i;
-                loop {
-                    k = if forward { k.checked_add(1)? } else { k.checked_sub(1)? };
-                    let q = *p.get(k)?;
-                    if q.dist(here) >= reach {
-                        return Some(q);
-                    }
-                }
-            }
-        };
-        // Noise can turn two short segments sharply even on a flat wall, while a mesh cut crossing
-        // a triangle diagonal can place a sample very close to a real corner. Estimate the chain's
-        // actual noise from the median distance of each point to the segment between its two
-        // neighbours, and call a turn noise only when `p[i]` stands off by no more than a few
-        // times that (never more than `tol`) and the turn measured several tolerances before and
-        // after `p[i]` is small.
-        let noise_tol = if mode == ChainFit::Scan {
-            let count = if closed { n.saturating_sub(1) } else { n };
-            let mut offsets: Vec<f64> = (0..count)
-                .filter_map(|i| {
-                    let b = *p.get(i)?;
-                    let prev = *p.get(prev_idx(i)?)?;
-                    let next = *p.get(next_idx(i)?)?;
-                    plain_distance(&LinkGeom::Line(prev, next), b)
-                })
-                .collect();
-            if offsets.is_empty() {
-                0.0
-            } else {
-                offsets.sort_by(f64::total_cmp);
-                let mid = offsets.len() / 2;
-                let median = if offsets.len().is_multiple_of(2) {
-                    0.5 * (offsets.get(mid.saturating_sub(1)).copied().unwrap_or(0.0) + offsets.get(mid).copied().unwrap_or(0.0))
-                } else {
-                    offsets.get(mid).copied().unwrap_or(0.0)
-                };
-                (6.0 * median).min(tol)
-            }
+        let corners: Vec<usize> = if mode != ChainFit::Scan {
+            (0..n).filter(|&i| raw_turn(i) > corner_turn).collect()
         } else {
-            0.0
-        };
-        let noise = |i: usize| {
-            if mode != ChainFit::Scan {
-                return false;
-            }
-            let Some(b) = p.get(i).copied() else { return false };
-            let (Some(prev), Some(next)) = (prev_idx(i).and_then(|k| p.get(k)).copied(), next_idx(i).and_then(|k| p.get(k)).copied()) else {
-                return false;
+            let count = if closed { n.saturating_sub(1) } else { n };
+            let prev_idx = |i: usize| -> Option<usize> { if closed { (count > 1).then(|| (i + count - 1) % count) } else { i.checked_sub(1) } };
+            let next_idx =
+                |i: usize| -> Option<usize> { if closed { (count > 1).then(|| (i + 1) % count) } else { (i + 1 < count).then_some(i + 1) } };
+            let turn = |i: usize| -> f64 {
+                match (prev_idx(i).and_then(|k| p.get(k)), p.get(i), next_idx(i).and_then(|k| p.get(k))) {
+                    (Some(a), Some(b), Some(c)) => angle(*a, *b, *c),
+                    _ => 0.0,
+                }
             };
-            if !plain_distance(&LinkGeom::Line(prev, next), b).is_some_and(|d| d <= noise_tol) {
-                return false;
-            }
-            let reach = 5.0 * tol;
-            let (Some(a), Some(c)) = (far(i, false, reach), far(i, true, reach)) else {
-                return false;
+            // Walk along the chain until a sample lies at least `reach` away from `p[i]`.
+            let far = |i: usize, forward: bool, reach: f64| -> Option<Vec2> {
+                let here = *p.get(i)?;
+                if closed {
+                    if count == 0 {
+                        return None;
+                    }
+                    let base = i % count;
+                    for step in 1..=count / 2 {
+                        let k = if forward { (base + step) % count } else { (base + count - step) % count };
+                        let q = *p.get(k)?;
+                        if q.dist(here) >= reach {
+                            return Some(q);
+                        }
+                    }
+                    None
+                } else {
+                    let mut k = i;
+                    loop {
+                        k = if forward { k.checked_add(1)? } else { k.checked_sub(1)? };
+                        let q = *p.get(k)?;
+                        if q.dist(here) >= reach {
+                            return Some(q);
+                        }
+                    }
+                }
             };
-            angle(a, b, c) <= 25f64.to_radians()
+            let chord_offset = |i: usize| -> Option<f64> {
+                let b = *p.get(i)?;
+                let prev = *p.get(prev_idx(i)?)?;
+                let next = *p.get(next_idx(i)?)?;
+                plain_distance(&LinkGeom::Line(prev, next), b)
+            };
+            // Subtract smooth arc curvature on bending vertices (`turn > 1°`) so curved or faceted
+            // rounds do not inflate the noise estimate on parts that also have small steps or notches.
+            // When immediate neighbours are flat facet-chord crossings (`turn < 0.5 * turn(i)`), fit
+            // the leave-one-out circle at stride 2 through the neighbouring facet vertices instead.
+            let bend_min = 1f64.to_radians();
+            let circle_residual = |i: usize| -> Option<f64> {
+                let ti = turn(i);
+                if count < 5 || ti <= bend_min {
+                    return None;
+                }
+                let (p1, n1) = (prev_idx(i)?, next_idx(i)?);
+                if turn(p1) > corner_turn || turn(n1) > corner_turn {
+                    return None;
+                }
+                let (p2, n2) = (prev_idx(p1)?, next_idx(n1)?);
+                let b = *p.get(i)?;
+                let (ring, q1, q2) = if count >= 9 && turn(p1) < 0.5 * ti && turn(n1) < 0.5 * ti {
+                    let (p4, n4) = (prev_idx(prev_idx(p2)?)?, next_idx(next_idx(n2)?)?);
+                    let (vp4, vp2, vn2, vn4) = (*p.get(p4)?, *p.get(p2)?, *p.get(n2)?, *p.get(n4)?);
+                    ([vp4, vp2, vn2, vn4], vp2, vn2)
+                } else {
+                    let (q0, q1, q2, q3) = (*p.get(p2)?, *p.get(p1)?, *p.get(n1)?, *p.get(n2)?);
+                    ([q0, q1, q2, q3], q1, q2)
+                };
+                let (c, r) = ls_circle(&ring)?;
+                if ring.iter().all(|q| (q.dist(c) - r).abs() <= tol) && b.dist(q1) < r && b.dist(q2) < r { Some((b.dist(c) - r).abs()) } else { None }
+            };
+            let median_of = |v: &mut [f64]| -> f64 {
+                if v.is_empty() {
+                    return 0.0;
+                }
+                v.sort_by(f64::total_cmp);
+                let mid = v.len() / 2;
+                if v.len().is_multiple_of(2) {
+                    0.5 * (v.get(mid.saturating_sub(1)).copied().unwrap_or(0.0) + v.get(mid).copied().unwrap_or(0.0))
+                } else {
+                    v.get(mid).copied().unwrap_or(0.0)
+                }
+            };
+            let smooth_far = |i: usize| -> bool {
+                let Some(b) = p.get(i).copied() else { return false };
+                let reach = 5.0 * tol;
+                let (Some(a), Some(c)) = (far(i, false, reach), far(i, true, reach)) else {
+                    return false;
+                };
+                angle(a, b, c) <= 25f64.to_radians()
+            };
+            // Reject a real corner whose neighbouring triangle-diagonal crossing lands very close to
+            // it (shrinking the immediate offset to `t * step_height`): stepping one vertex past a
+            // short leg recovers the full step height against `nt2`.
+            let passes_leg = |i: usize, nt1: f64, nt2: f64| -> bool {
+                let Some(b) = p.get(i).copied() else { return false };
+                let (Some(p1), Some(n1)) = (prev_idx(i), next_idx(i)) else { return false };
+                let (Some(pp1), Some(pn1)) = (p.get(p1).copied(), p.get(n1).copied()) else { return false };
+                if !plain_distance(&LinkGeom::Line(pp1, pn1), b).is_some_and(|d| d <= nt1) {
+                    return false;
+                }
+                if b.dist(pp1) <= 2.0 * nt1
+                    && let Some(p2) = prev_idx(p1)
+                    && p2 != n1
+                    && let Some(&pp2) = p.get(p2)
+                    && angle(pp2, b, pn1) > corner_turn
+                    && plain_distance(&LinkGeom::Line(pp2, pn1), b).is_some_and(|d| d > nt2)
+                {
+                    return false;
+                }
+                if b.dist(pn1) <= 2.0 * nt1
+                    && let Some(n2) = next_idx(n1)
+                    && n2 != p1
+                    && let Some(&pn2) = p.get(n2)
+                    && angle(pp1, b, pn2) > corner_turn
+                    && plain_distance(&LinkGeom::Line(pp1, pn2), b).is_some_and(|d| d > nt2)
+                {
+                    return false;
+                }
+                true
+            };
+            // Noise can turn two short segments sharply even on a flat wall, while a mesh cut crossing
+            // a triangle diagonal can place a sample very close to a real corner. Estimate the chain's
+            // noise from smooth vertices (`turn <= corner_turn`, using curvature-free circle residuals
+            // on smooth bends) so corner-only meshes do not measure real corners, then fold confirmed
+            // noise spikes back into a second pass so fine noisy scans are not right-truncated.
+            let mut offs1: Vec<f64> = Vec::new();
+            let mut d2_offs: Vec<f64> = Vec::new();
+            for i in 0..count {
+                if turn(i) > corner_turn {
+                    continue;
+                }
+                let Some(d1) = chord_offset(i) else { continue };
+                let cres = circle_residual(i);
+                offs1.push(cres.unwrap_or(d1));
+                if let Some(d2) = cres {
+                    d2_offs.push(d2);
+                } else if let (Some(p1), Some(n1)) = (prev_idx(i), next_idx(i))
+                    && turn(p1) <= bend_min
+                    && turn(n1) <= bend_min
+                    && let (Some(p2), Some(n2)) = (prev_idx(p1), next_idx(n1))
+                    && p2 != n2
+                    && let (Some(&b), Some(&pp2), Some(&pn2)) = (p.get(i), p.get(p2), p.get(n2))
+                    && let Some(d2) = plain_distance(&LinkGeom::Line(pp2, pn2), b)
+                {
+                    d2_offs.push(d2);
+                }
+            }
+            let (noise_tol, noise_tol2) = if offs1.is_empty() {
+                (0.0, 0.0)
+            } else {
+                let use_d2 = d2_offs.len() >= 10 && d2_offs.len() * 2 >= offs1.len();
+                let med1 = median_of(&mut offs1);
+                let med2 = if use_d2 { median_of(&mut d2_offs) } else { med1 };
+                if med1 > 0.0 {
+                    let gate1 = (12.0 * med1).min(tol);
+                    let gate2 = (12.0 * med1.max(med2)).min(tol);
+                    for i in 0..count {
+                        if turn(i) > corner_turn && passes_leg(i, gate1, gate2) && smooth_far(i) {
+                            if let Some(d1) = chord_offset(i) {
+                                offs1.push(d1);
+                            }
+                            if use_d2
+                                && let (Some(p1), Some(n1)) = (prev_idx(i), next_idx(i))
+                                && let (Some(p2), Some(n2)) = (prev_idx(p1), next_idx(n1))
+                                && p2 != n2
+                                && let (Some(&b), Some(&pp2), Some(&pn2)) = (p.get(i), p.get(p2), p.get(n2))
+                                && let Some(d2) = plain_distance(&LinkGeom::Line(pp2, pn2), b)
+                            {
+                                d2_offs.push(d2);
+                            }
+                        }
+                    }
+                }
+                let m1 = median_of(&mut offs1);
+                let m2 = if use_d2 { m1.max(median_of(&mut d2_offs)) } else { m1 };
+                ((8.0 * m1).min(tol), (8.0 * m2).min(tol))
+            };
+            let noise = |i: usize| passes_leg(i, noise_tol, noise_tol2) && smooth_far(i);
+            (0..count).filter(|&i| turn(i) > corner_turn && !noise(i)).collect()
         };
-        let corners: Vec<usize> = (0..n).filter(|&i| turn(i) > corner_turn && !noise(i)).collect();
         let cut = |a: usize, b: usize, out: &mut Vec<LinkGeom>| {
             if let Some(s) = p.get(a..=b) {
                 fit_piece(s, tol, exact, mode, out);
@@ -7352,8 +7462,8 @@ mod exact_loop_tests {
     #[test]
     fn small_step_and_notch_stay_sharp_at_low_noise_in_scan_fit() {
         let jitter = |k: usize| -> f64 {
-            let v = ((k as f64 * 12.9898 + 78.233).det_sin() * 43758.5453).fract();
-            2.0 * v - 1.0
+            let h = (k as f64 * 12.9898 + 78.233).det_sin() * 43758.5453;
+            2.0 * (h - h.floor()) - 1.0
         };
         let sample = |verts: &[Vec2], amp: f64| -> Vec<Vec2> {
             let mut pts = Vec::new();
@@ -7419,6 +7529,295 @@ mod exact_loop_tests {
                 notch_out.iter().any(|g| matches!(g, LinkGeom::Line(a, b) if a.dist(*corner) <= 0.01 || b.dist(*corner) <= 0.01)),
                 "missing notch corner {corner:?} in {notch_out:?}"
             );
+        }
+    }
+
+    /// Compares `section(..., shaded_flat = true, scan_fit = true)` directly against the 0.70.0
+    /// baseline (`scan_fit = false`) across the full plate/detail/noise/sampling matrix:
+    /// corner-only and 1–20 mm meshed walls on 60×40, 150×100 and 300×200 plates with 0.1–2 mm
+    /// steps, notches, ribs and rows of teeth across 0.000001–0.005 mm noise (both normal and 3D
+    /// noise, at multiple cut fractions), plus a mixed rounded-corner plate with a small notch and
+    /// noisy rounded rectangles and slots up to 0.05 mm noise.
+    #[test]
+    fn scan_section_matches_or_beats_baseline_across_corner_only_meshed_and_curved_matrix() {
+        let jitter = |x: f64, y: f64, z: f64, seed: u64| -> f64 {
+            let s = seed as f64 * 0.713;
+            let h = (x * 12.9898 + y * 78.233 + z * 37.719 + s).det_sin() * 43758.5453;
+            2.0 * (h - h.floor()) - 1.0
+        };
+        let extrude_mesh = |outline: &[([f64; 2], [f64; 2])], height: f64, layers: usize, amp: f64, noise_3d: bool, seed: u64| -> Mesh {
+            let n = outline.len();
+            let rings = layers + 1;
+            let mut positions = Vec::with_capacity(rings * n + 2);
+            let mut cx = 0.0;
+            let mut cy = 0.0;
+            for &(p, _) in outline {
+                cx += p[0];
+                cy += p[1];
+            }
+            cx /= n as f64;
+            cy /= n as f64;
+            for r in 0..rings {
+                let z = height * r as f64 / layers as f64;
+                for &(p, normal) in outline {
+                    if noise_3d {
+                        let dx = amp * jitter(p[0], p[1], z, seed);
+                        let dy = amp * jitter(p[0], p[1], z, seed + 17);
+                        let dz = amp * jitter(p[0], p[1], z, seed + 31);
+                        positions.push(Vec3::new(p[0] + dx, p[1] + dy, z + dz));
+                    } else {
+                        let off = amp * jitter(p[0], p[1], z, seed);
+                        positions.push(Vec3::new(p[0] + normal[0] * off, p[1] + normal[1] * off, z));
+                    }
+                }
+            }
+            let bottom = (rings * n) as u32;
+            let top = bottom + 1;
+            positions.push(Vec3::new(cx, cy, 0.0));
+            positions.push(Vec3::new(cx, cy, height));
+            let mut triangles = Vec::new();
+            for r in 0..layers {
+                let a = (r * n) as u32;
+                let b = ((r + 1) * n) as u32;
+                for k in 0..n {
+                    let k = k as u32;
+                    let j = ((k as usize + 1) % n) as u32;
+                    triangles.push([a + k, a + j, b + j]);
+                    triangles.push([a + k, b + j, b + k]);
+                }
+            }
+            let top_ring = (layers * n) as u32;
+            for k in 0..n {
+                let k = k as u32;
+                let j = ((k as usize + 1) % n) as u32;
+                triangles.push([bottom, j, k]);
+                triangles.push([top, top_ring + k, top_ring + j]);
+            }
+            let mut normals = vec![Vec3::ZERO; positions.len()];
+            for &[i0, i1, i2] in &triangles {
+                let (a, b, c) = (positions[i0 as usize], positions[i1 as usize], positions[i2 as usize]);
+                let fn_ = (b - a).cross(c - a);
+                normals[i0 as usize] += fn_;
+                normals[i1 as usize] += fn_;
+                normals[i2 as usize] += fn_;
+            }
+            for n_ in &mut normals {
+                *n_ = n_.normalized().unwrap_or(Vec3::Z);
+            }
+            let tri_face = vec![0u32; triangles.len()];
+            Mesh { positions, normals, triangles, tri_face, ..Mesh::default() }
+        };
+        let poly_outline = |corners: &[[f64; 2]], spacing: Option<f64>| -> Vec<([f64; 2], [f64; 2])> {
+            let mut out = Vec::new();
+            for w in corners.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let len = dx.det_hypot(dy);
+                let normal = [dy / len, -dx / len];
+                let steps = match spacing {
+                    None => 1,
+                    Some(s) => (len / s).round().max(1.0) as usize,
+                };
+                for k in 0..steps {
+                    let t = k as f64 / steps as f64;
+                    out.push(([a[0] + dx * t, a[1] + dy * t], normal));
+                }
+            }
+            out
+        };
+        let poly_dist = |p: Vec2, corners: &[[f64; 2]]| -> f64 {
+            corners
+                .windows(2)
+                .filter_map(|w| plain_distance(&LinkGeom::Line(Vec2::new(w[0][0], w[0][1]), Vec2::new(w[1][0], w[1][1])), p))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let geom_dist = |p: Vec2, geoms: &[LinkGeom]| -> f64 { geoms.iter().filter_map(|g| plain_distance(g, p)).fold(f64::INFINITY, f64::min) };
+        let max_err = |geoms: &[LinkGeom], corners: &[[f64; 2]]| -> f64 {
+            let mut worst = 0.0_f64;
+            // Forward: sample each fitted curve against nominal outline.
+            for g in geoms {
+                match *g {
+                    LinkGeom::Line(a, b) => {
+                        for k in 0..=8 {
+                            let q = a.lerp(b, k as f64 / 8.0);
+                            worst = worst.max(poly_dist(q, corners));
+                        }
+                    }
+                    LinkGeom::Arc { c, a, b } => {
+                        let r = c.dist(a);
+                        let s0 = (a - c).angle();
+                        let sw = ((b - c).angle() - s0).rem_euclid(std::f64::consts::TAU);
+                        for k in 0..=12 {
+                            let ang = s0 + sw * k as f64 / 12.0;
+                            let q = c + Vec2::new(ang.det_cos(), ang.det_sin()) * r;
+                            worst = worst.max(poly_dist(q, corners));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Reverse: check every nominal corner and edge midpoint against fitted curves.
+            for w in corners.windows(2) {
+                let a = Vec2::new(w[0][0], w[0][1]);
+                let b = Vec2::new(w[1][0], w[1][1]);
+                worst = worst.max(geom_dist(a, geoms)).max(geom_dist(a.lerp(b, 0.5), geoms));
+            }
+            worst
+        };
+        #[derive(Clone, Copy, Debug)]
+        enum Detail {
+            Step,
+            Notch,
+            Rib,
+            Teeth,
+        }
+        let make_plate = |w: f64, h: f64, kind: Detail, d: f64| -> Vec<[f64; 2]> {
+            match kind {
+                Detail::Step => vec![[0., 0.], [w * 0.5, 0.], [w * 0.5, d], [w, d], [w, h], [0., h], [0., 0.]],
+                Detail::Notch => {
+                    let bw = (w * 0.1).min(20.0);
+                    vec![
+                        [0., 0.],
+                        [w * 0.5 - bw * 0.5, 0.],
+                        [w * 0.5 - bw * 0.5, d],
+                        [w * 0.5 + bw * 0.5, d],
+                        [w * 0.5 + bw * 0.5, 0.],
+                        [w, 0.],
+                        [w, h],
+                        [0., h],
+                        [0., 0.],
+                    ]
+                }
+                Detail::Rib => {
+                    let bw = (w * 0.1).min(20.0);
+                    vec![
+                        [0., 0.],
+                        [w * 0.5 - bw * 0.5, 0.],
+                        [w * 0.5 - bw * 0.5, -d],
+                        [w * 0.5 + bw * 0.5, -d],
+                        [w * 0.5 + bw * 0.5, 0.],
+                        [w, 0.],
+                        [w, h],
+                        [0., h],
+                        [0., 0.],
+                    ]
+                }
+                Detail::Teeth => {
+                    let mut c = vec![[0., 0.]];
+                    let x0 = w * 0.25;
+                    let pitch = (w * 0.5) / 8.0;
+                    for k in 0..8 {
+                        let xa = x0 + k as f64 * pitch;
+                        let xb = xa + pitch * 0.5;
+                        c.extend([[xa, 0.], [xa, d], [xb, d], [xb, 0.]]);
+                    }
+                    c.extend([[w, 0.], [w, h], [0., h], [0., 0.]]);
+                    c
+                }
+            }
+        };
+
+        // 1. Maintainer plate matrix: 60×40, 150×100, 300×200 × {step, notch, rib, teeth} ×
+        //    depths 0.1..2.0 mm × {corner-only, 2 mm, 10 mm} × noises 1e-6..5e-3 mm (normal + 3D).
+        let mut tested = 0usize;
+        for &(w, h) in &[(60.0, 40.0), (150.0, 100.0), (300.0, 200.0)] {
+            for kind in [Detail::Step, Detail::Notch, Detail::Rib, Detail::Teeth] {
+                for &d in &[0.1, 0.3, 0.5, 0.7, 1.0, 2.0] {
+                    let corners = make_plate(w, h, kind, d);
+                    for &spacing in &[None, Some(2.0), Some(10.0)] {
+                        let outline = poly_outline(&corners, spacing);
+                        for &amp in &[1e-6, 1e-5, 1e-4, 5e-4, 2e-3, 5e-3] {
+                            for &(z_cut, noise_3d) in &[(21.0, false), (20.1, true)] {
+                                let mesh = extrude_mesh(&outline, 40.0, 8, amp, noise_3d, tested as u64 + 1);
+                                let plane = Plane { origin: Vec3::new(0., 0., z_cut), ..Plane::XY };
+                                let base = section(&plane, &mesh, None, true, false);
+                                let scan = section(&plane, &mesh, None, true, true);
+                                let base_err = max_err(&base, &corners);
+                                let scan_err = max_err(&scan, &corners);
+                                assert!(
+                                    scan_err <= base_err + 0.005,
+                                    "regression on {w}x{h} {kind:?} d={d} spacing={spacing:?} amp={amp} z={z_cut} 3d={noise_3d}: scan_err={scan_err:.4} vs base_err={base_err:.4} (scan_n={}, base_n={})",
+                                    scan.len(),
+                                    base.len()
+                                );
+                                tested += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(tested > 2000);
+
+        // 2. Mixed curved + sharp: 200×100 R25 rounded plate with a 0.1 or 0.5 mm notch on a
+        //    corner-only straight wall at 0.001–0.005 mm noise must keep the notch.
+        for &nd in &[0.1, 0.5] {
+            for &amp in &[0.001, 0.005] {
+                let mut outline = Vec::new();
+                let mut add_seg = |a: [f64; 2], b: [f64; 2]| {
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let len = dx.det_hypot(dy);
+                    outline.push((a, [dy / len, -dx / len]));
+                };
+                add_seg([25., 0.], [90., 0.]);
+                add_seg([90., 0.], [90., nd]);
+                add_seg([90., nd], [110., nd]);
+                add_seg([110., nd], [110., 0.]);
+                add_seg([110., 0.], [175., 0.]);
+                let arc = |out: &mut Vec<([f64; 2], [f64; 2])>, c: [f64; 2], from_deg: f64| {
+                    for k in 0..12 {
+                        let a = (from_deg + 90.0 * k as f64 / 12.0).to_radians();
+                        let (ca, sa) = (a.det_cos(), a.det_sin());
+                        out.push(([c[0] + 25.0 * ca, c[1] + 25.0 * sa], [ca, sa]));
+                    }
+                };
+                arc(&mut outline, [175., 25.], -90.);
+                outline.push(([200., 25.], [1., 0.]));
+                arc(&mut outline, [175., 75.], 0.);
+                outline.push(([175., 100.], [0., 1.]));
+                arc(&mut outline, [25., 75.], 90.);
+                outline.push(([0., 75.], [-1., 0.]));
+                arc(&mut outline, [25., 25.], 180.);
+                let mesh = extrude_mesh(&outline, 40.0, 8, amp, false, 77);
+                let plane = Plane { origin: Vec3::new(0., 0., 21.0), ..Plane::XY };
+                let scan = section(&plane, &mesh, None, true, true);
+                for corner in [[90., 0.], [90., nd], [110., nd], [110., 0.]] {
+                    let pt = Vec2::new(corner[0], corner[1]);
+                    assert!(geom_dist(pt, &scan) <= 0.02, "mixed rounded+notch lost corner {corner:?} (nd={nd}, amp={amp}) in {scan:?}");
+                }
+            }
+        }
+
+        // 3. Curved outlines (noisy rounded rectangle + noisy slot at 0.01 and 0.05 mm noise,
+        //    including fine 0.5 mm sampling) must still fit cleanly into arcs and straight walls.
+        for &(step, amp, noise_3d) in &[(2.0, 0.01, false), (2.0, 0.05, false), (2.0, 0.05, true), (0.5, 0.05, false)] {
+            let mut slot = Vec::new();
+            let straight = |out: &mut Vec<([f64; 2], [f64; 2])>, a: [f64; 2], b: [f64; 2], normal: [f64; 2]| {
+                let len = (b[0] - a[0]).det_hypot(b[1] - a[1]);
+                let steps = (len / step).round().max(1.0) as usize;
+                for k in 0..steps {
+                    let t = k as f64 / steps as f64;
+                    out.push(([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], normal));
+                }
+            };
+            let semi = |out: &mut Vec<([f64; 2], [f64; 2])>, c: [f64; 2], r: f64, from_deg: f64| {
+                let steps = ((std::f64::consts::PI * r) / step).round().max(16.0) as usize;
+                for k in 0..steps {
+                    let a = (from_deg + 180.0 * k as f64 / steps as f64).to_radians();
+                    let (ca, sa) = (a.det_cos(), a.det_sin());
+                    out.push(([c[0] + r * ca, c[1] + r * sa], [ca, sa]));
+                }
+            };
+            straight(&mut slot, [25., 0.], [125., 0.], [0., -1.]);
+            semi(&mut slot, [125., 25.], 25.0, -90.);
+            straight(&mut slot, [125., 50.], [25., 50.], [0., 1.]);
+            semi(&mut slot, [25., 25.], 25.0, 90.);
+            let mesh = extrude_mesh(&slot, 40.0, 20, amp, noise_3d, 99);
+            let plane = Plane { origin: Vec3::new(0., 0., 21.0), ..Plane::XY };
+            let scan = section(&plane, &mesh, None, true, true);
+            let lines = scan.iter().filter(|g| matches!(g, LinkGeom::Line(..))).count();
+            let arcs = scan.iter().filter(|g| matches!(g, LinkGeom::Arc { .. })).count();
+            assert_eq!((lines, arcs, scan.len()), (2, 2, 4), "noisy slot regressed (step={step}, amp={amp}, 3d={noise_3d}): got {scan:?}");
         }
     }
 }

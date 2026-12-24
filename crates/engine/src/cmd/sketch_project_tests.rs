@@ -2617,6 +2617,32 @@ fn a_plate_mesh_section_at_low_noise_keeps_small_step_and_notch() {
     let mut s_rib = noisy_extruded_mesh(&build_outline(&rib_corners), 40.0, 20, 0.002);
     let si_rib = fit_section_at(&mut s_rib, "Mesh", 21.0);
     assert_corners(&si_rib, &rib_corners[..8], 8, "0.5 mm rib");
+
+    // Corner-only meshes (no interior samples along walls, 8 layers in height): real corners
+    // make up ~50% of the cut vertices and must be excluded from the noise estimate so small
+    // steps, notches, and ribs stay intact.
+    let corner_only = |corners: &[[f64; 2]]| -> Vec<([f64; 2], [f64; 2])> {
+        corners
+            .windows(2)
+            .map(|w| {
+                let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                let len = dx.det_hypot(dy);
+                (w[0], [dy / len, -dx / len])
+            })
+            .collect()
+    };
+    let mut s_step_corners = noisy_extruded_mesh(&corner_only(&step_corners), 40.0, 8, 0.002);
+    let si_step_corners = fit_section_at(&mut s_step_corners, "Mesh", 21.0);
+    assert_corners(&si_step_corners, &step_corners[..6], 6, "corner-only 0.5 mm step");
+
+    let step07_corners = [[0., 0.], [150., 0.], [150., 0.7], [300., 0.7], [300., 200.], [0., 200.], [0., 0.]];
+    let mut s_step07 = noisy_extruded_mesh(&corner_only(&step07_corners), 40.0, 8, 0.002);
+    let si_step07 = fit_section_at(&mut s_step07, "Mesh", 21.0);
+    assert_corners(&si_step07, &step07_corners[..6], 6, "corner-only 0.7 mm step");
+
+    let mut s_notch_corners = noisy_extruded_mesh(&corner_only(&notch_corners), 40.0, 8, 0.002);
+    let si_notch_corners = fit_section_at(&mut s_notch_corners, "Mesh", 21.0);
+    assert_corners(&si_notch_corners, &notch_corners[..8], 8, "corner-only 0.5 mm notch");
 }
 
 /// Repairing an intersect link from a box onto a noisy flat-shaded rounded-rectangle mesh must
