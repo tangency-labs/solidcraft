@@ -3505,10 +3505,15 @@ struct StraightSeam {
 /// Restricted to exact analytic geometry whose normal variation along a line segment is known
 /// without sampling:
 /// - `SurfaceKind::Plane`: constant normal everywhere (`spread = gamma(16)` for unitization).
-/// - `Support::Cylinder`: the radial projection `r(t) = (1 - t) r_a + t r_b` sweeps monotonically
-///   between `n_a = r_a / |r_a|` and `n_b = r_b / |r_b|` when `r_a · r_b > 0`, so every `n(t)`
-///   lies within `0.5 * ∠(n_a, n_b)` of the midpoint direction `n_mid = (n_a + n_b).unitize()`,
-///   plus the floating-point rounding bound on `r_a`, `r_b`, and unitization.
+/// - `SurfaceKind::Cone` (cylinder) and circular `SurfaceKind::SurfOfExtrusion`: with circle
+///   plane normal `axis` and unit extrusion direction `sweep` tilted by angle
+///   `phi = atan2(|sweep × axis|, |sweep · axis|)` from `axis`, the exact radial vector in the
+///   circle plane is affine along `[a, b]`:
+///   `r(p) = (p - origin) - ((p - origin) · axis / (sweep · axis)) * sweep`.
+///   When `r(a) · r(b) > 0`, `u(t) = r(p(t)) / |r(p(t))|` sweeps monotonically between `u_a` and
+///   `u_b` within `0.5 * ∠(u_a, u_b)` of `u_mid = (u_a + u_b).unitize()`, and the exact surface
+///   normal `(axis × u) × sweep` deviates from `±u` by at most `phi` everywhere. Adding `phi`
+///   and the floating-point rounding enclosure therefore certifies the whole chord.
 fn certified_normal_along_line(
     target: &Brep,
     face: FaceId,
@@ -3522,24 +3527,58 @@ fn certified_normal_along_line(
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Ok(None);
     }
-    if let Some(SurfaceKind::Plane(plane)) = target.face(face)?.surface.as_ref().map(Surface::kind)
-    {
-        let Ok(n) = plane.position().z_axis().unitize() else {
-            return Ok(None);
-        };
-        return Ok(Some((n, gamma(16))));
-    }
-    let Some(Support::Cylinder(origin, axis, radius)) = support_of(target, face)? else {
+    let Some(surface) = target.face(face)?.surface.as_ref() else {
         return Ok(None);
+    };
+    let (origin, axis, sweep, radius, extrusion_tilt) = match surface.kind() {
+        SurfaceKind::Plane(plane) => {
+            let Ok(n) = plane.position().z_axis().unitize() else {
+                return Ok(None);
+            };
+            return Ok(Some((n, gamma(16))));
+        }
+        SurfaceKind::Cone(cone) if cone.is_cylinder() => {
+            let canonical = cone.canonical();
+            let Ok(axis) = canonical.origin.z_axis().unitize() else {
+                return Ok(None);
+            };
+            (canonical.origin.origin(), axis, axis, canonical.radius, 0.0)
+        }
+        SurfaceKind::SurfOfExtrusion(ext) => {
+            let Some((centre, circle_normal, radius)) = ext.gen_curve.as_ref().and_then(circle_of)
+            else {
+                return Ok(None);
+            };
+            let Ok(axis) = circle_normal.unitize() else {
+                return Ok(None);
+            };
+            let Ok(sweep) = ext.extrusion_vector().unitize() else {
+                return Ok(None);
+            };
+            let cos_phi = sweep.dot(axis).abs();
+            let sin_phi = sweep.cross(axis).length();
+            if !(cos_phi.is_finite() && sin_phi.is_finite() && cos_phi > 0.5 && sin_phi <= EFF_ZERO)
+            {
+                return Ok(None);
+            }
+            let phi = det::atan2(sin_phi, cos_phi) + gamma(16);
+            (centre, axis, sweep, radius, phi)
+        }
+        _ => return Ok(None),
     };
     if !(radius.is_finite() && radius > tolerance) {
         return Ok(None);
     }
-    let Ok(axis) = axis.unitize() else {
+    let sweep_dot_axis = sweep.dot(axis);
+    if !(sweep_dot_axis.is_finite() && sweep_dot_axis.abs() > 0.5) {
         return Ok(None);
+    }
+    let radial = |p: Point3| {
+        let d = p - origin;
+        d - sweep * (d.dot(axis) / sweep_dot_axis)
     };
-    let ra = (a - origin) - axis * (a - origin).dot(axis);
-    let rb = (b - origin) - axis * (b - origin).dot(axis);
+    let ra = radial(a);
+    let rb = radial(b);
     let r_min = radius - tolerance;
     if !(r_min > 0.0
         && (ra.length() - radius).abs() <= tolerance
@@ -3562,7 +3601,7 @@ fn certified_normal_along_line(
     let theta_ab = det::atan2(na.cross(nb).length(), dot_ab);
     let scale = a.length() + b.length() + origin.length();
     let eps_r = gamma(16) * scale;
-    let spread = 0.5 * theta_ab + 2.0 * eps_r / r_min + gamma(16);
+    let spread = 0.5 * theta_ab + extrusion_tilt + 2.0 * eps_r / r_min + gamma(16);
     if !spread.is_finite() || spread > ANG_TOL_RAD {
         return Ok(None);
     }
@@ -5476,7 +5515,7 @@ mod tests {
         // Case 2: tilt the cylinder axis slightly in XZ so at z = 0 the cylinder normal differs
         // from -Y by 0.5 * ANG_TOL_RAD (passing a single-end check), while at z = 10 it rotates
         // to 1.2 * ANG_TOL_RAD > ANG_TOL_RAD (with radial drift still within tolerance).
-        let mut target_tilted = target;
+        let mut target_tilted = crate::topology::brep::p3::brep_copy(&mut k, &target).unwrap();
         let alpha = 0.5 * ANG_TOL_RAD;
         let d_theta = 0.7 * ANG_TOL_RAD;
         // Place axis origin at (R * sin(alpha), R * cos(alpha), 0) and tilt axis along -X by
@@ -5510,6 +5549,55 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "tilted cylinder chord exceeding ANG_TOL_RAD at one end must be rejected"
+        );
+
+        // Case 3: circular `SurfOfExtrusion` whose extrusion vector is tilted by `0.8 * EFF_ZERO`
+        // from the circle normal (accepted by `support_of` as `Support::Cylinder`), paired with a
+        // plane rotated by `ANG_TOL_RAD - 0.2 * EFF_ZERO` so the base angle alone fits inside
+        // `ANG_TOL_RAD`, while adding the extrusion tilt exceeds `ANG_TOL_RAD`.
+        let mut target_ext = crate::topology::brep::p3::brep_copy(&mut k, &target).unwrap();
+        let circle_pos = Axis2Placement::new(Point3::new(0.0, radius, 0.0), Vec3::X, Vec3::Y);
+        let gen = Curve::from(
+            crate::curve::ellipse::Ellipse::create_canonical_circle(
+                &k,
+                &circle_pos,
+                radius,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let tilt = 0.8 * EFF_ZERO;
+        let ext_vec = Vec3::new(0.0, tilt, 1.0);
+        let ext_surf = Surface::from(
+            crate::surface::surf_of_extrusion::SurfOfExtrusion::create_canonical(&k, gen, ext_vec)
+                .unwrap(),
+        );
+        let ext_dom = ext_surf.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target_ext, cyl_face, ext_surf, ext_dom);
+        assert!(
+            matches!(
+                support_of(&target_ext, cyl_face).unwrap(),
+                Some(Support::Cylinder(..))
+            ),
+            "premise: support_of accepts the near-parallel SurfOfExtrusion as a cylinder"
+        );
+        let plane_angle = ANG_TOL_RAD - 0.2 * EFF_ZERO;
+        let plane_x = Vec3::new(
+            crate::math::det::cos(plane_angle),
+            crate::math::det::sin(plane_angle),
+            0.0,
+        );
+        let plane_pos = Axis2Placement::new(Point3::ZERO, plane_x, Vec3::Z);
+        let near_plane =
+            Surface::from(crate::surface::plane::Plane::create_canonical(&plane_pos).unwrap());
+        let near_plane_dom = near_plane.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target_ext, plane_face, near_plane, near_plane_dom);
+        assert!(
+            unique_straight_tangent_seam(&k, &target_ext, cyl_face, plane_face, 1e-3)
+                .unwrap()
+                .is_none(),
+            "near-parallel circular extrusion whose tilt pushes total angle past ANG_TOL_RAD must be rejected"
         );
     }
 }
