@@ -10101,6 +10101,83 @@ fn opening_the_oloid_patch_refused_by_0_69_0_builds_one_sheet() {
     assert!((area - expected).abs() < 1e-3 * expected, "area {area} vs {expected}");
 }
 
+/// The oloid's patch above, and the solid its four mirror images make, cut by planes through the
+/// corners where the patch's two directions are parallel (#37321): x = 0, which passes through
+/// both and halves patch and solid by symmetry, and slanted ones through one corner. The pieces
+/// add up to the whole.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_oloid_is_cut_through_its_flat_corners() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/oloid-patch-0.69.0.sc");
+    let h = 30.0 * 0.75_f64.sqrt();
+    let planes = [
+        json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [0, 0, h], "x_dir": [0.6, 0.8, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [0, 0, h], "x_dir": [0.8, 0.6, 0], "y_dir": [0.36, -0.48, 0.8]}),
+        json!({"origin": [0, h, 0], "x_dir": [0.6, 0.8, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [0, h, 0], "x_dir": [0.8, -0.6, 0], "y_dir": [0.36, 0.48, 0.8]}),
+    ];
+    let mut failed = Vec::new();
+    for solid in [false, true] {
+        for (i, plane) in planes.iter().enumerate() {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            if solid {
+                run(&mut s, "solid.mirror", json!({"bodies": ["Patch"], "plane": "XZ", "body_names": ["Q"]}));
+                run(&mut s, "solid.mirror", json!({"bodies": ["Patch", "Q"], "plane": "XY", "body_names": ["R", "S"]}));
+                run(&mut s, "surface.stitch", json!({"bodies": ["Patch", "Q", "R", "S"], "body_name": "Oloid"}));
+            }
+            let size = |s: &Session| -> Vec<f64> {
+                let of = |m: solidcraft_kernel::BodyMeasure| if solid { m.volume } else { m.area };
+                s.model.state().bodies.iter().map(|b| of(solidcraft_kernel::measure(&b.body).unwrap())).collect()
+            };
+            let whole: f64 = size(&s).iter().sum();
+            let body = if solid { "Oloid" } else { "Patch" };
+            if let Err(e) = s.execute("solid.split_body", &json!({"body": body, "plane": plane})) {
+                failed.push(format!("{body}, plane {i}: {e}"));
+                continue;
+            }
+            let pieces = size(&s);
+            assert_eq!(pieces.len(), 2, "{body}, plane {i}");
+            let sum: f64 = pieces.iter().sum();
+            assert!((sum - whole).abs() < 1e-6 * whole, "{body}, plane {i}: {pieces:?} of {whole}");
+            if i == 0 {
+                assert!((pieces[0] - pieces[1]).abs() < 1e-6 * whole, "{body}: {pieces:?}");
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// `oloid-patch-cut-misplaced-0.70.0.sc` was saved by SolidCraft 0.70.0: one patch of that oloid
+/// split by a slanted plane through its corner (0, 0, 25.98), into pieces of 599.697 and
+/// 2145.366 mm², cut in the wrong place without a message. The same plane 0.03 mm to either side
+/// cut off 1002.493 and 990.677 mm² there, and the true piece, 996.561 mm², lies between them. The
+/// design opens as saved, says that it came out differently, and Undo shows the pieces cut right.
+#[test]
+fn an_oloid_patch_cut_in_the_wrong_place_by_0_70_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/oloid-patch-cut-misplaced-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let areas = |s: &mut Session| {
+        let mut a: Vec<f64> = measure(s)["bodies"].as_array().unwrap().iter().map(|b| b["area_mm2"].as_f64().unwrap()).collect();
+        a.sort_by(f64::total_cmp);
+        a
+    };
+    let near = |got: &[f64], want: [f64; 2]| got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3);
+    let saved = [599.6970120582038, 2145.365815303646];
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    assert!(near(&areas(&mut s), saved), "{:?}", areas(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(near(&areas(&mut s), saved), "kept as saved: {:?}", areas(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = areas(&mut s);
+    assert!(near(&rebuilt, [996.561, 1748.501]), "{rebuilt:?}");
+    // what the patch has, by the test above
+    assert!((rebuilt.iter().sum::<f64>() - saved.iter().sum::<f64>()).abs() < 1e-3, "{rebuilt:?}");
+}
+
 /// A 60 x 30 x 10 block with a 6 mm slot at 45 degrees cut through it from front to back, open at
 /// the top, and its top front edge rounded 1 mm: on both pieces the slot leaves, and on either
 /// alone. The slot's straight side runs on smoothly into its round end just below the top, so the
