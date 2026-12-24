@@ -201,6 +201,26 @@ fn an_end_moved_in_twice_keeps_the_lip_as_one_move_does() {
     }
 }
 
+/// #38230, review: a part turned by 300 degrees whose end is moved in twice by about a thousandth of
+/// its height keeps the lip: 159.387308 after the first move and 159.367127 after the second. The
+/// first move leaves the wall a torus held as a B-spline, and one that is not read as a torus again
+/// lost the lip in the second: 151.982276.
+#[test]
+fn an_end_moved_in_twice_by_a_thousandth_keeps_the_lip() {
+    const TURN: f64 = 300.0;
+    let part: Lipped = [[2.445_617_143_3, 0.0], [4.886_290_612_5, -0.962_323_065_3], [2.861_723_312_1, -2.630_879_300_8]];
+    let mut s = lipped_part(part, "300 deg");
+    let mut z = 0.0;
+    for (d, by_hand) in [(0.001_339_348_2, 159.387_308), (0.001_291_531_1, 159.367_127)] {
+        run(&mut s, "solid.transform_face", json!({"face": [-1.0, 0.5, z], "translate": [0, 0, d]}));
+        z += d;
+        let want = lipped(part, TURN, z);
+        assert!((want - by_hand).abs() < 1e-5, "{want} at {z}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{z}: {:?}", s.model.results);
+        assert!(rel(volume(&mut s), want) < 1e-9, "{z}: {} against {want}", volume(&mut s));
+    }
+}
+
 /// `offset-face-lip-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`): the part
 /// of #38230 with its end moved in by 1.106. 0.69.0 cut the lip off and saved 8376.493, the same
 /// integral up to the outside meeting, with no error. Opened, it is shown as saved; the rebuild
