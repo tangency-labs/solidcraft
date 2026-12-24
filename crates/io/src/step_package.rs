@@ -129,7 +129,7 @@ fn is_step_entry(file: &safe_zip::File) -> bool {
 
 /// Whether `bytes` start as a STEP file does: `ISO-10303-21`, after a byte order mark, white space
 /// and comments, all of which the readers skip.
-fn starts_step(bytes: &[u8]) -> bool {
+pub(crate) fn starts_step(bytes: &[u8]) -> bool {
     const MAGIC: &[u8] = b"ISO-10303-21";
     let mut rest = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
     while let Some(comment) = rest.strip_prefix(b"/*") {

@@ -2513,12 +2513,37 @@ fn component_name(path: &str) -> String {
 /// The STEP text of a board's STEP model, packed (`….stpZ`) or not, as File > Open reads one.
 /// A model has always been the first file of its archive, whatever that is called and whatever is
 /// beside it. A board that names such an archive keeps its model: where Open refuses the archive
-/// (it holds several STEP files, or a name no folder could take), the first file is still read.
+/// (it holds several STEP files, or a name no folder could take), the first file is still read, and
+/// so is an archive with other bytes in front of it, which its first bytes do not give away.
 /// Nothing is written to the disk under that name.
-fn unpacked_model(bytes: &[u8]) -> std::result::Result<std::borrow::Cow<'_, [u8]>, String> {
+fn unpacked_model(bytes: &[u8]) -> std::result::Result<Cow<'_, [u8]>, String> {
+    use crate::step_package::{is_packed, starts_step, unpack};
     let limit = crate::MAX_STEP_BYTES as u64;
-    crate::step_package::unpack(bytes, limit)
-        .or_else(|refused| first_file(bytes, limit).map(std::borrow::Cow::Owned).ok_or_else(|| short_reason(&refused.to_string())))
+    let first = || first_file(bytes, limit).map(Cow::Owned);
+    match unpack(bytes, limit) {
+        Ok(text) if is_packed(bytes) || starts_step(bytes) => Ok(text),
+        Ok(text) => Ok(first().unwrap_or(text)),
+        Err(refused) => first().ok_or_else(|| refused_model(&refused).to_string()),
+    }
+}
+
+/// Why a packed model was refused, in a few words for the status line. The error itself names the
+/// entry and says what to do, which is too long for it, and [`short_reason`] would cut it at a dot
+/// in a file's name.
+fn refused_model(error: &crate::step_package::Error) -> &'static str {
+    use crate::{safe_zip::Error as Zip, step_package::Error};
+    match error {
+        Error::Zip(Zip::NotAZip(_)) => "the ZIP archive is damaged",
+        Error::Zip(Zip::UnsafeEntry { .. }) => "the archive has an entry with an unsafe path or type",
+        Error::Zip(Zip::Encrypted { .. }) => "the archive is encrypted",
+        Error::Zip(Zip::TooManyEntries(_)) => "the archive has too many entries",
+        Error::Zip(Zip::EntryTooLarge { .. } | Zip::TooLarge { .. }) | Error::TooLarge { .. } => "the model file is too large",
+        Error::GZip(_) => "the GZip data is damaged or cut short",
+        Error::Empty => "the archive is empty",
+        Error::NoStepFile(_) => "the archive holds no STEP file",
+        Error::SeveralStepFiles { .. } => "the archive holds several STEP files",
+        Error::Nested => "the packed file holds another packed file",
+    }
 }
 
 /// The first file of a zip archive, when it unpacks to at most `limit` bytes.

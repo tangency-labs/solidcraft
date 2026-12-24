@@ -135,8 +135,10 @@ plain STEP text apart by the file's first bytes, so a file with the wrong one of
 packed file named `.step`, opens too. A ZIP archive must hold exactly one STEP file. One with
 several is refused with their names: unpack it and open the one you need. An archive with a password,
 or with a path that leads out of its folder, is refused as well. The file is unpacked in memory and
-never changed: the design is new and unsaved, as with any STEP file, and it keeps no link to a
-packed file. STEP packages (`.stpA`) and STEP XML (`.stpx`, `.stpxZ`) are not read.
+never changed, and nothing keeps a link to it. As with any STEP file, opening it makes a new,
+unsaved design, and inserting it adds its bodies to the current design. With **Save as separate
+files**, the parts are written as `.sc` designs, and the top one of these is opened or inserted.
+STEP packages (`.stpA`) and STEP XML (`.stpx`, `.stpxZ`) are not read.
 
 A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
 made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
