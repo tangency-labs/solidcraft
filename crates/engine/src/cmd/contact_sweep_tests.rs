@@ -897,7 +897,7 @@ fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
             };
             let hi = stand(lo + 0.005).unwrap();
             let at = stand(0.0).unwrap();
-            g.close_in(&mut stand, at, &hi, &hits, &mut super::MAX_ADVANCES.clone()).unwrap().t
+            g.close_in(&mut stand, at, &hi, &hits, &mut super::MAX_ADVANCES.clone(), &mut super::Spent::default()).unwrap().t
         };
         place(&mut s, rest);
         let rested = clear(&s);
@@ -942,6 +942,11 @@ fn flat_parts_made_once_at_a_placement_answer_as_made_afresh() {
     ];
     for (mut s, way, past, narrowed) in cases {
         let g = super::ContactGeometry::new(&s).unwrap();
+        // The gap of the one pair, and whether it keeps a stand-off.
+        let gap_of = |at: &super::FlatsAt<'_, '_>, levels_kept: bool| {
+            let mut placed = vec![None; g.bodies.len()];
+            g.gap(&at.pairs[0], at.flats[0].as_ref(), at.frames, levels_kept, &mut placed, &mut super::Spent::default()).unwrap()
+        };
         run(&mut s, "contact.enable_sets", json!({"enabled": false}));
         let mut frames_at = |value: &Value| {
             run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value}));
@@ -960,27 +965,27 @@ fn flat_parts_made_once_at_a_placement_answer_as_made_afresh() {
         for (k, from) in placements.iter().enumerate() {
             let to = placements.get(k + 1).unwrap_or(&beyond);
             let kept_afresh = g.keeps_levels(&g.flats_at(from, &hits), to);
-            let (gap_afresh, exact) = g.gap(&g.flats_at(from, &hits), kept_afresh).unwrap();
+            let (gap_afresh, stands_off) = gap_of(&g.flats_at(from, &hits), kept_afresh);
             let here = g.flats_at(from, &hits);
             assert_eq!(here.flats.iter().filter(|f| f.as_ref().is_some_and(|f| f.is_narrowed())).count(), usize::from(narrowed), "{k}");
             let kept = g.keeps_levels(&here, to);
             assert_eq!(kept, kept_afresh, "{k}");
-            let gap = g.gap(&here, kept).unwrap().0;
+            let gap = gap_of(&here, kept).0;
             assert_eq!(gap.to_bits(), gap_afresh.to_bits(), "{k}: {gap} against {gap_afresh}");
             // Asked again for a move that keeps the levels or one that leaves them, as closing in asks.
             for levels_kept in [true, false] {
-                let afresh = g.gap(&g.flats_at(from, &hits), levels_kept).unwrap().0;
-                assert_eq!(g.gap(&here, levels_kept).unwrap().0.to_bits(), afresh.to_bits(), "{k} {levels_kept}");
+                let afresh = gap_of(&g.flats_at(from, &hits), levels_kept).0;
+                assert_eq!(gap_of(&here, levels_kept).0.to_bits(), afresh.to_bits(), "{k} {levels_kept}");
             }
             // (On the outlines: where the levels are left, the pin's gap is measured on the solids.)
             if let Some(before) = k.checked_sub(1).and_then(|j| placements.get(j)) {
-                let (stale, own) = (g.gap(&g.flats_at(before, &hits), true).unwrap().0, g.gap(&here, true).unwrap().0);
+                let (stale, own) = (gap_of(&g.flats_at(before, &hits), true).0, gap_of(&here, true).0);
                 assert!(stale != own, "{k}: the placement before answers {stale}, this one {own}");
             }
             super::FLAT_PAIRS.with(|c| c.set(0));
-            let rest = g.at_rest(from, to, &hits).unwrap();
+            let rest = g.at_rest(from, to, &hits, &mut super::Spent::default()).unwrap();
             assert_eq!(super::FLAT_PAIRS.with(Cell::get), 1 + usize::from(narrowed), "{k}: made once where it stands");
-            let (stand_off, near) = g.rest_band(exact);
+            let (stand_off, near) = g.rest_band(stands_off);
             assert_eq!(rest, gap_afresh - stand_off <= near, "{k}");
         }
     }
@@ -2542,6 +2547,115 @@ fn a_flat_a_curved_and_a_solid_pair_stop_one_drive_whichever_is_first() {
         let (value, stopped) = drive(&mut s, json!(-30));
         assert!(stopped && value >= want && value < want + 2.1 * band + room, "{box_at} {ball_at} {bar_at}: {value} for {want}");
     }
+}
+
+/// A carriage of a ball (curved) and the slanted bar (solids) at a wall whose face is at x = 10, the
+/// bar 0.1 behind the ball, so that one sample finds both in the wall. Each comes to rest by its own
+/// measure: the ball stops the drive out of the touch band, where the next drive finds both at rest
+/// and moves neither.
+#[test]
+fn a_curved_pair_keeps_its_stand_off_beside_one_measured_on_the_solids() {
+    let mut s = Session::default();
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 60, "height": 20, "corner": [0, -10, -10]}))]);
+    let mut carriage = vec![("solid.sphere", json!({"radius": 5, "center": [20, 0, 0]}))];
+    carriage.extend(slanted_bar("Carriage", 15.1, 18.0));
+    part(&mut s, "Carriage", &carriage);
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Carriage");
+    let (band, first) = (touch(&s), drive(&mut s, json!(-30)));
+    let bands = (first.0 + 5.0) / band;
+    assert!(first.1 && bands > 1.4 && bands < 2.1, "{first:?}, {bands} bands short");
+    for to in [-30.0, first.0 - 0.2] {
+        assert_eq!(drive(&mut s, json!(to)), (first.0, true), "a drive to {to} stays");
+    }
+    // One sample does find both.
+    run(&mut s, "contact.disable_all", json!({}));
+    drive(&mut s, json!(first.0 - 0.2));
+    let g = super::ContactGeometry::new(&s).unwrap();
+    assert_eq!(g.overlaps(&s, &mut super::Spent::default(), true).unwrap().len(), 2);
+}
+
+/// A ball standing half a touch band over a plate: undecided on the faces, clear on the solids. Its gap
+/// there is only a lower bound, and it keeps the stand-off all the same: pressed down it is not
+/// brought nearer.
+#[test]
+fn a_curved_pair_within_the_touch_band_is_not_brought_nearer() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5]}))]);
+    part(&mut s, "Ball", &[("solid.sphere", json!({"radius": 5, "center": [0, 0, 6]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Ball");
+    let band = touch(&s);
+    run(&mut s, "contact.disable_all", json!({}));
+    let (at, _) = drive(&mut s, json!(0.5 * band - 1.0));
+    let g = super::ContactGeometry::new(&s).unwrap();
+    let found = g.curved_contact((0, 1), &g.frames(&s).unwrap(), &mut super::Spent::default());
+    assert_eq!(found, Some(solidcraft_feature_contact::CurvedContact::Undecided), "within the touch band");
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    for _ in 0..2 {
+        assert_eq!(drive(&mut s, json!(-8)), (at, true));
+    }
+}
+
+/// Where the search on the faces ends before it is through, its bound may be nothing long before the
+/// parts meet: the solids are asked, and closing in goes on. A ball 1 over a plate, its every search
+/// taken as cut short, comes to rest by its stand-off all the same, and stays there on the next drive.
+#[test]
+fn a_search_cut_short_leaves_closing_in_to_the_solids() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5]}))]);
+    part(&mut s, "Ball", &[("solid.sphere", json!({"radius": 5, "center": [0, 0, 6]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Ball");
+    let band = touch(&s);
+    super::CUT_SHORT.with(|c| c.set(true));
+    let found = [drive(&mut s, json!(-8)), drive(&mut s, json!(-8))];
+    super::CUT_SHORT.with(|c| c.set(false));
+    let bands = (found[0].0 + 1.0) / band;
+    assert!(found[0].1 && bands > 1.4 && bands < 2.1, "{found:?}, {bands} bands short");
+    assert_eq!(found[1], found[0], "a second drive stays");
+    assert_eq!(drive(&mut s, json!(-8)), found[0], "and one that searches to the end");
+}
+
+/// A countersunk head (90 degrees) lowered 1 into its seat, its axis turned by 1e-6 from the seat's: the
+/// cones meet all round, but for a hair, and the search on their faces runs out of steps all the way, with
+/// a bound not far below the gap. The solids tell less there, having only the meshes: the better of the
+/// two brings the head within 0.01 of its seat.
+#[test]
+fn a_search_out_of_steps_still_tells_what_the_solids_cannot() {
+    let mut s = Session::default();
+    let sink = json!({"base": [0, 0, -1], "axis": [0, 0, 1], "radius": 2, "top_radius": 14, "height": 12, "operation": "cut"});
+    part(&mut s, "Seat", &[("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0]})), ("solid.cone", sink)]);
+    part(&mut s, "Head", &[("solid.cone", json!({"base": [0, 0, 1], "axis": [0, 1e-6, 1], "radius": 3, "top_radius": 12, "height": 9}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Seat", "Head");
+    let g = super::ContactGeometry::new(&s).unwrap();
+    let (gap, through) = g.curved_gap((0, 1), &g.frames(&s).unwrap(), &mut super::Spent::default()).unwrap();
+    assert!(!through && gap > 0.7 && gap < 0.7072, "{gap} {through}");
+    let (value, stopped) = drive(&mut s, json!(-3));
+    assert!(stopped && (-1.0..-0.99).contains(&value), "{value}");
+}
+
+/// Checks on curved faces are counted wherever they are made, closing in included, and none is made past
+/// the drive's budget: the gap is then measured on the solids, the stand-off kept.
+#[test]
+fn closing_in_counts_its_checks_on_curved_faces() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5]}))]);
+    part(&mut s, "Ball", &[("solid.sphere", json!({"radius": 5, "center": [0, 0, 6]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Ball");
+    run(&mut s, "contact.disable_all", json!({}));
+    let g = super::ContactGeometry::new(&s).unwrap();
+    let clear = g.frames(&s).unwrap();
+    drive(&mut s, json!(-2));
+    let (past, mut spent) = (g.frames(&s).unwrap(), super::Spent::default());
+    let hits = g.overlaps(&s, &mut spent, true).unwrap();
+    assert_eq!((hits.len(), spent.curved), (1, 1));
+    assert!(!g.at_rest(&clear, &past, &hits, &mut spent).unwrap());
+    assert_eq!(spent.curved, 2);
+    let mut placed = vec![None; g.bodies.len()];
+    let mut gap = |spent: &mut super::Spent| g.gap(&hits[0], None, &clear, false, &mut placed, spent).unwrap();
+    let (on_faces, stands_off) = gap(&mut spent);
+    assert!(stands_off && (on_faces - 1.0).abs() < 1e-8 && spent.curved == 3, "{on_faces}");
+    spent.curved = super::MAX_CURVED;
+    let (on_solids, stands_off) = gap(&mut spent);
+    assert!(stands_off && (0.9..=1.0 + 1e-9).contains(&on_solids) && spent.curved == super::MAX_CURVED, "{on_solids}");
 }
 
 /// A ball resting on a plate, touching it at one point: undecided on the faces there, the solids find
