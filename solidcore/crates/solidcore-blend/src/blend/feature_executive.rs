@@ -955,8 +955,8 @@ impl<'a> FeatureExecutive<'a> {
                         open_loop: open_loop_edge(feature),
                         limit: None,
                     });
+                    continue;
                 }
-                continue;
             }
             // Partition cuts the selected faces out even when no patch can be built.
             // Only a batch with a joint patch needs the original arena ids put back here.
