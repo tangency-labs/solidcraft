@@ -850,6 +850,9 @@ mod web {
             if !self.files.ready.get() || !self.files.incoming.borrow().is_empty() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
+            if self.files.incoming.borrow().is_empty() && !self.app.imports_waiting() {
+                files::let_go_of_passing(&self.files);
+            }
             self.all_kept = self.keep_tick(Some(ctx), false);
             self.autosave_tick(ctx);
             self.rename_tick();

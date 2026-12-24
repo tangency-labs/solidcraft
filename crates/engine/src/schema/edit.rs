@@ -634,7 +634,8 @@ pub struct TimelineDeleteResult {
 /// Show bodies kept as they were saved as this version of SolidCraft rebuilds them. When a design
 /// opens and a body comes out differently from the saved one, the saved one is kept by two features
 /// (`Remove <body>` and `<body> Saved Model`), and edits of earlier features do not show in it. This
-/// deletes the two, as one undo step.
+/// deletes the two, as one undo step. A body a join keeps as one because it was saved so becomes
+/// the separate bodies its pieces are.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelineUseRebuiltParams {

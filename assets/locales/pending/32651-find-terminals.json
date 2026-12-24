@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect_terminals": "Find Terminals"
+  },
+  "ar": {
+    "cmd.inspect_terminals": "البحث عن الأطراف"
+  },
+  "de": {
+    "cmd.inspect_terminals": "Anschlüsse finden"
+  },
+  "he": {
+    "cmd.inspect_terminals": "איתור הדקים"
+  },
+  "ja": {
+    "cmd.inspect_terminals": "端子を検索"
+  },
+  "ko": {
+    "cmd.inspect_terminals": "단자 찾기"
+  },
+  "vi": {
+    "cmd.inspect_terminals": "Tìm đầu nối"
+  },
+  "zh": {
+    "cmd.inspect_terminals": "查找端子"
+  }
+}

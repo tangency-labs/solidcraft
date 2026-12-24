@@ -12,14 +12,16 @@ use std::f64::consts::PI;
 use solidcore::math::det;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::history::{Change, FaceOrigin};
+use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCorner};
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
     edge_cut_lands, remove_faces, split_edges, split_edges_at, split_face_by_curves,
-    trim_by_dropped_curves, trim_sheet, CutAt, CutMade, EdgeCut, Lands, Region, MAX_PICKS,
+    trim_by_dropped_curves, trim_faces_by_curves, trim_sheet, CutAt, CutMade, EdgeCut, Lands,
+    Region, MAX_PICKS,
 };
 use solidcore_ops::{make_box, make_cylinder, Body, CheckLevel, Error, Order};
-use solidcore_record::brep::Brep as Record;
+use solidcore_record::brep::{Brep as Record, Surface};
 
 const DOWN: [f64; 3] = [0.0, 0.0, -1.0];
 const TOL: f64 = 1e-6;
@@ -656,6 +658,48 @@ fn a_face_the_dropped_curves_bound_nothing_on_stays_whole() {
     assert!(rel(area(&round), 184.0) < 1e-9, "round {}", area(&round));
 }
 
+/// Lines cut in on one face only: on two 10 square walls of an L, a square drawn on the floor
+/// (z = 0) and named for it leaves 100 - 16 of it and the wall whole; and a line that ends on
+/// another's in one piece of the face cuts there too. The 10 square floor cut across at x = 4,
+/// and by the line y = 5 from x = 0 to x = 8 and the line x = 8 from y = 0 to y = 10: the first
+/// line's far piece hangs in the face till the last is cut in, and the corner x > 8 is 20, the
+/// middle's lower half 4 x 5 = 20, its left lower piece 4 x 5 = 20.
+#[test]
+fn chains_named_for_a_face_cut_that_face_in_every_piece_they_can() {
+    let floor = planar_faces(&polygon(&[
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+    ]))
+    .unwrap();
+    let across = |x: f64| vec![line([x, 0.0, 0.0], [x, 10.0, 0.0])];
+    let along = vec![line([0.0, 5.0, 0.0], [8.0, 5.0, 0.0])];
+    let chains = [(0, across(4.0)), (0, along), (0, across(8.0))];
+    for (pick, want) in [
+        ([2.0, 2.0, 0.0], 20.0),
+        ([6.0, 2.0, 0.0], 20.0),
+        ([6.0, 7.0, 0.0], 20.0),
+        ([9.0, 5.0, 0.0], 20.0),
+    ] {
+        let kept = trim_faces_by_curves(&floor, &chains, &[pick], TOL).unwrap();
+        assert!(rel(area(&kept), want) < 1e-9, "{pick:?}: {}", area(&kept));
+    }
+    // a line that bounds nothing is left out; alone it is refused, and so is a face past the body's
+    let hanging = vec![line([1.0, 1.0, 0.0], [2.0, 1.0, 0.0])];
+    let with = [(0, across(4.0)), (0, hanging.clone())];
+    let kept = trim_faces_by_curves(&floor, &with, &[[2.0, 5.0, 0.0]], TOL).unwrap();
+    assert!(rel(area(&kept), 40.0) < 1e-9, "{}", area(&kept));
+    assert_eq!(
+        trim_faces_by_curves(&floor, &[(0, hanging)], &[[2.0, 5.0, 0.0]], TOL).err(),
+        Some(Error::CurveDoesNotCut)
+    );
+    assert_eq!(
+        trim_faces_by_curves(&floor, &[(1, across(4.0))], &[[2.0, 5.0, 0.0]], TOL).err(),
+        Some(Error::Argument)
+    );
+}
+
 /// What a dropped-curve trim refuses: a curve that bounds nothing (an open line that stops
 /// inside the sheet), a curve that lands nowhere on the body, a point on the cut line itself,
 /// and hostile numbers. The body stays as it was.
@@ -897,6 +941,82 @@ fn a_cut_that_splits_a_shared_edge_leaves_its_faces_joined() {
     }
 }
 
+/// A cylinder wall of radius `R` = 200 over 0 to 240 degrees, `H` = 230.5898 high, cut by the
+/// plane z = `Z0` - `NX` x - `NY` y, falls into three pieces: the wall under the plane, and above
+/// it a piece at each end. The one at the 240 degree end is a corner about 21 high and 55 wide,
+/// between two of the lines a point inside a face was looked for on, spread over the whole wall
+/// (solidcraft#36950). Every piece has a point inside it, on the wall and on its own side of the
+/// plane, and the areas are the closed forms: with `A` = |(NX, NY)|, `p` its angle and
+/// z(t) = Z0 - R A cos(t - p), the integral of R |H - z(t)| over the angles where z(t) < H.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_small_corner_a_slanted_plane_cuts_off_a_cylinder_wall_has_a_point_inside() {
+    const R: f64 = 200.0;
+    const H: f64 = 230.5898;
+    const Z0: f64 = 180.758_542_011_212_2;
+    const NX: f64 = 0.421_272_279_379_319_55;
+    const NY: f64 = -0.077_530_521_528_935_14;
+    let end = 240.0_f64.to_radians();
+    let arc = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: R,
+        start: 0.0,
+        end,
+    };
+    let up = [0.0, 0.0, 1.0];
+    let wall = extrude(&[arc], up, H, 0.0, DraftCorner::Round, false).unwrap();
+    // two unit directions of the plane, square to each other
+    let len = det::hypot(NX, NY);
+    let (cx, cy) = (NX / len, NY / len);
+    let slope = det::hypot(1.0, len);
+    let plane = Tool {
+        surface: Surface::Plane {
+            origin: [0.0, 0.0, Z0],
+            u_axis: [cx / slope, cy / slope, -len / slope],
+            v_axis: [-cy, cx, 0.0],
+        },
+        domain: [[-1000.0, 1000.0], [-1000.0, 1000.0]],
+    };
+    let (cut, _) = split_faces(&wall, &wall.own_order(), &[0], &[plane])
+        .unwrap()
+        .unwrap();
+    let order = cut.own_order();
+    let points = cut.face_internal_points(&order).unwrap();
+    assert_eq!(points.len(), 3, "the plane leaves three pieces");
+
+    let above = |p: [f64; 3]| p[2] - (Z0 - NX * p[0] - NY * p[1]);
+    let mut areas = [0.0; 3];
+    for (f, &p) in points.iter().enumerate() {
+        assert!((det::hypot(p[0], p[1]) - R).abs() < 1e-6, "{p:?}");
+        assert!(above(p).abs() > 1e-3, "{p:?} is on the cut");
+        assert!(cut.point_on_face(&order, f, p, 1e-9).unwrap().is_some());
+        let piece = if above(p) < 0.0 {
+            0
+        } else if p[1] > 0.0 {
+            1
+        } else {
+            2
+        };
+        assert_eq!(areas[piece], 0.0, "two points in one piece");
+        areas[piece] = cut.face_area(&order, f, 1e-8).unwrap();
+    }
+
+    // the plane meets the top edge at p + s and p + 2 pi - s
+    let phase = det::atan2(NY, NX);
+    let s = det::acos((Z0 - H) / (R * len));
+    let over = |a: f64, b: f64| {
+        R * ((H - Z0) * (b - a) + R * len * (det::sin(b - phase) - det::sin(a - phase)))
+    };
+    let first = over(0.0, phase + s);
+    let corner = over(phase + 2.0 * PI - s, end);
+    let below = R * end * H - first - corner;
+    for (got, want) in areas.into_iter().zip([below, first, corner]) {
+        assert!(rel(got, want) < 1e-7, "area {got}, by hand {want}");
+    }
+}
+
 /// The wall of a cylinder of radius 10 about z from z = 0 to 40 (its caps taken out): an open
 /// sheet of one face, with its seam and a closed circle at each end. Its record order, its
 /// record, and the record indices of its circle at z = 0 and of its seam.
@@ -919,6 +1039,83 @@ fn open_cylinder() -> (Body, Order, Record, usize, usize) {
         })
         .unwrap();
     (wall, o, r, circle, seam)
+}
+
+/// The closed cubic spline at height `z` through `n` points spaced evenly round the circle of
+/// radius `r` about z, the first at `first` steps of 2 pi / n.
+///
+/// With t = 2 pi / n, a uniform cubic B-spline is (P0 + 4 P1 + P2) / 6 at the knot of its control
+/// point P1, so control points t apart on a circle of radius 6 r / (4 + 2 cos t) meet the
+/// points. Clamped at its two ends, its control points are its start, (2 P0 + P1) / 3, P1 to
+/// P(n-1), (P(n-1) + 2 Pn) / 3 and its end.
+#[allow(clippy::disallowed_methods)] // the test's construction, not ops computing geometry
+fn spline_ring(r: f64, n: u32, first: f64, z: f64) -> Curve {
+    let step = 2.0 * PI / f64::from(n);
+    let c = 6.0 * r / (4.0 + 2.0 * det::cos(step));
+    let control = |i: u32| {
+        let a = (f64::from(i % n) + first) * step;
+        [c * det::cos(a), c * det::sin(a)]
+    };
+    let mix = |parts: &[(f64, u32)]| {
+        let mut p = [0.0, 0.0, z, 1.0];
+        for &(w, i) in parts {
+            let q = control(i);
+            p[0] += w * q[0];
+            p[1] += w * q[1];
+        }
+        p
+    };
+    let (third, sixth) = (1.0 / 3.0, 1.0 / 6.0);
+    let end = mix(&[(sixth, n - 1), (4.0 * sixth, 0), (sixth, 1)]);
+    let mut points = vec![end, mix(&[(2.0 * third, 0), (third, 1)])];
+    points.extend((1..n).map(|i| mix(&[(1.0, i)])));
+    points.push(mix(&[(third, n - 1), (2.0 * third, 0)]));
+    points.push(end);
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..n).map(f64::from));
+    knots.extend([f64::from(n); 4]);
+    Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }
+}
+
+/// #36885: a spline ring through 17 or 33 points (the last on the first) at the height d on a
+/// tube of radius R = 20 and height h = 20 cuts it in two there, also at 0.035 R and 0.04 R from
+/// its edge, and from a start on the wall's seam or half a step beside it. The ring lies a little
+/// inside the wall between its points, but at the height d throughout, and drops along the
+/// wall's normals, which are level. So the areas are 2 pi R d and 2 pi R (h - d), each within
+/// the tolerance's band along the cut, 2 pi R times the tolerance, twice for the fit's two ends.
+#[test]
+fn a_spline_ring_close_to_a_tubes_edge_cuts_the_tube_in_two() {
+    let (r, h) = (20.0, 20.0);
+    let solid = make_cylinder([0.0; 3], r, h).unwrap();
+    let (_, order) = solid.to_record().unwrap();
+    let caps: Vec<usize> = (0..order.faces.len())
+        .filter(|&f| solid.face_plane_normal(&order, f).unwrap().is_some())
+        .collect();
+    let wall = remove_faces(&solid, &order, &caps).unwrap();
+    let round = 2.0 * PI * r;
+    let bound = 2.0 * round * TOL;
+    for n in [16, 32] {
+        for first in [0.0, 0.5] {
+            for d in [0.035 * r, 0.04 * r] {
+                let what = format!("{n} spans from {first} at {d}");
+                let chain = [vec![spline_ring(r, n, first, d)]];
+                // points of the wall opposite the seam, below and above the ring
+                let (below, above) = ([-r, 0.0, d / 2.0], [-r, 0.0, (d + h) / 2.0]);
+                let both = trim_by_dropped_curves(&wall, &chain, &[below, above], TOL).unwrap();
+                assert_eq!(both.counts().unwrap()[0], 2, "{what}: two faces");
+                for (point, want) in [(below, round * d), (above, round * (h - d))] {
+                    let kept = trim_by_dropped_curves(&wall, &chain, &[point], TOL).unwrap();
+                    assert_eq!(kept.counts().unwrap()[0], 1, "{what}: one face");
+                    let got = area(&kept);
+                    assert!((got - want).abs() < bound, "{what}: {got} against {want}");
+                }
+            }
+        }
+    }
 }
 
 /// Record edge `e`'s parameter at fraction `f` of its interval.

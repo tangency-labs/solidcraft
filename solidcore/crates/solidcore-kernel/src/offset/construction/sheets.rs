@@ -212,13 +212,19 @@ fn coordinates(c: CPoint, rational: bool) -> Result<(Vec3, f64)> {
     Ok((Vec3::new(c.x, c.y, c.z), c.w))
 }
 
-/// A nonrational bilinear net with one repeated side has at most three distinct
+/// A polynomial bilinear net with one repeated side has at most three distinct
 /// control points and lies in their plane. This tests the original coefficients.
+/// A net is polynomial where its points carry no weight ([`NOW`]) and where every
+/// weight is 1, the form a body read from flat arrays has.
 pub fn is_exact_bilinear_triangle(s: &Nurb) -> Result<bool> {
-    if s.degrees() != (1, 1) || s.n() != 1 || s.m() != 1 || s.is_rational() {
+    if s.degrees() != (1, 1) || s.n() != 1 || s.m() != 1 {
         return Ok(false);
     }
-    let [a, b, c, d] = [s.cpt(0, 0)?, s.cpt(0, 1)?, s.cpt(1, 0)?, s.cpt(1, 1)?];
+    let net = [s.cpt(0, 0)?, s.cpt(0, 1)?, s.cpt(1, 0)?, s.cpt(1, 1)?];
+    if s.is_rational() && net.iter().any(|p| p.w != 1.0) {
+        return Ok(false);
+    }
+    let [a, b, c, d] = net;
     Ok(a == b || a == c || b == d || c == d)
 }
 
@@ -8575,6 +8581,44 @@ mod tests {
                 certify_regular(&k, &s, d, None).unwrap(),
                 Regularity::Regular
             );
+        }
+    }
+
+    /// The triangle `(0, 0, 0)`, `(10, 15, 0)`, `(20, 0, 1)` drawn to a point on each side of its
+    /// net in turn, its weights all 1: the same polynomial net as with none, so either offset is
+    /// regular. Weights that differ are no polynomial net.
+    #[test]
+    fn a_bilinear_triangle_whose_weights_are_all_one_is_polynomial() {
+        let (p, q, r) = ([0.0, 0.0, 0.0], [10.0, 15.0, 0.0], [20.0, 0.0, 1.0]);
+        let net = |rows: [[[f64; 3]; 2]; 2], w: [f64; 2]| {
+            let row =
+                |i: usize| rows[i].map(|[x, y, z]| CPoint::new(w[i] * x, w[i] * y, w[i] * z, w[i]));
+            let knots = vec![0.0, 0.0, 1.0, 1.0];
+            Nurb::new(
+                vec![row(0).to_vec(), row(1).to_vec()],
+                1,
+                1,
+                knots.clone(),
+                knots,
+            )
+            .unwrap()
+        };
+        for rows in [
+            [[p, p], [q, r]],
+            [[q, r], [p, p]],
+            [[p, q], [p, r]],
+            [[q, p], [r, p]],
+        ] {
+            let s = net(rows, [1.0, 1.0]);
+            assert!(s.is_rational());
+            assert!(is_exact_bilinear_triangle(&s).unwrap());
+            for d in [-2.0, 2.0] {
+                assert_eq!(
+                    certify_regular(&Kernel::default(), &s, d, None).unwrap(),
+                    Regularity::Regular
+                );
+            }
+            assert!(!is_exact_bilinear_triangle(&net(rows, [1.0, 2.0])).unwrap());
         }
     }
 

@@ -8,6 +8,7 @@
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
+use crate::polyline::point_segment_distance;
 use crate::prelude::*;
 
 /// How far apart the region's boundaries must stay for [`proven_simple`], for a region of
@@ -195,18 +196,6 @@ fn line_apart_from_circle(a: Vec2, b: Vec2, c: Vec2, r: f64, gap: f64) -> bool {
     let nearest = point_segment_distance(c, a, b);
     let farthest = (a - c).len().max((b - c).len());
     nearest >= r + gap || farthest + gap <= r
-}
-
-/// The distance from `p` to the segment from `a` to `b`.
-fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ab = b - a;
-    let l2 = ab.len2();
-    let t = if l2 > 0.0 {
-        ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (p - (a + ab * t)).len()
 }
 
 /// The distance between the segments `a`–`b` and `c`–`d`: zero where they cross, else the

@@ -691,7 +691,10 @@ pub fn read(s: &str) -> Result<Document> {
         };
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
-        d.pieces_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), PIECES_NAMED);
+        mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
+            crate::old_cap_names::mark(&mut d);
+        }
         let [renumbered, kept] = marked(s);
         Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
@@ -703,7 +706,10 @@ pub fn read(s: &str) -> Result<Document> {
     }
     let (version, applied) = DESIGN.take_version(&mut v)?;
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
-    d.pieces_named_before |= DESIGN.predates_change(version, applied.as_deref(), PIECES_NAMED);
+    mark_piece_names(&mut d, version, applied.as_deref());
+    if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
+        crate::old_cap_names::mark(&mut d);
+    }
     Ok(d)
 }
 
@@ -1009,6 +1015,22 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
 /// The change since which every open settles which piece of a join keeps the body's name: see
 /// [`Document::pieces_named_before`].
 const PIECES_NAMED: &str = "join-piece-names-settled";
+/// The change since which a join made in a design stores which piece keeps the body's name.
+const PIECES_STORED: &str = "join-largest-piece-keeps-name";
+
+/// Say in `d`, read from a file of format `version`, what an older build may have left open about the
+/// names of the pieces its joins split bodies into.
+fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    let before = |change: &str| DESIGN.predates_change(version, applied, change);
+    if before(PIECES_NAMED) {
+        d.pieces_named_before = true;
+        d.pieces_never_asked = !before(PIECES_STORED);
+    }
+}
+
+/// The change since which a two-sided extrude's caps are named by the end they close: see
+/// [`crate::old_cap_names`].
+const CAPS_NAMED_BY_END: &str = "two-sided-cut-cap-names";
 
 /// Told by an upgrade step as the first field of the design it rewrote, never saved: see
 /// [`Document::faces_renumbered`].
@@ -4325,6 +4347,12 @@ mod tests {
         assert!(named_before("99\""), "0.70.0");
         let first = r#"100","format_pending":["join-largest-piece-keeps-name"]"#;
         assert!(named_before(first), "a build that stored the names but not at every open");
+        let never_asked = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().pieces_never_asked
+        };
+        assert!(never_asked(first) && never_asked("100\""), "0.71.0 and the builds before it");
+        assert!(!never_asked("99\""), "0.70.0 stored none");
         let d = Document::from_json(&Document::default().to_json()).unwrap();
         assert!(!d.pieces_named_before, "saved by this build");
         // Saved by this build while the open was still to settle them.

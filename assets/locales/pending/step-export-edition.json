@@ -1,0 +1,58 @@
+{
+  "en": {
+    "step_export.edition": "AP242 edition",
+    "step_export.edition_1": "Edition 1 (2014)",
+    "step_export.edition_3": "Edition 3 (2022)",
+    "step_export.edition_4": "Edition 4 (2025)",
+    "step_export.edition_help": "The edition of the STEP standard AP242 that the file declares. Choose 3 or 4 when the receiver asks for it. SolidCraft's writer then writes the same model and PMI."
+  },
+  "de": {
+    "step_export.edition": "AP242-Edition",
+    "step_export.edition_1": "Edition 1 (2014)",
+    "step_export.edition_3": "Edition 3 (2022)",
+    "step_export.edition_4": "Edition 4 (2025)",
+    "step_export.edition_help": "Die Edition der STEP-Norm AP242, die in der Datei steht. Wählen Sie 3 oder 4, wenn der Empfänger sie verlangt. SolidCraft schreibt dann dasselbe Modell und dieselben PMI."
+  },
+  "ar": {
+    "step_export.edition": "إصدار AP242",
+    "step_export.edition_1": "الإصدار 1 (2014)",
+    "step_export.edition_3": "الإصدار 3 (2022)",
+    "step_export.edition_4": "الإصدار 4 (2025)",
+    "step_export.edition_help": "إصدار معيار STEP AP242 الذي يصرّح به الملف. اختر 3 أو 4 عندما يطلبه المستلم. عندئذ تكتب أداة الكتابة الخاصة بـ SolidCraft النموذج نفسه وPMI نفسها."
+  },
+  "he": {
+    "step_export.edition": "מהדורת AP242",
+    "step_export.edition_1": "מהדורה 1 (2014)",
+    "step_export.edition_3": "מהדורה 3 (2022)",
+    "step_export.edition_4": "מהדורה 4 (2025)",
+    "step_export.edition_help": "המהדורה של תקן STEP AP242 שהקובץ מצהיר עליה. בחרו 3 או 4 כשהנמען מבקש אותה. SolidCraft כותב אז את אותו המודל ואותם נתוני PMI."
+  },
+  "ja": {
+    "step_export.edition": "AP242 の版",
+    "step_export.edition_1": "第 1 版 (2014)",
+    "step_export.edition_3": "第 3 版 (2022)",
+    "step_export.edition_4": "第 4 版 (2025)",
+    "step_export.edition_help": "ファイルに記載する STEP 規格 AP242 の版です。受け取り側から求められたときに 3 または 4 を選びます。その場合は SolidCraft が同じモデルと PMI を書き出します。"
+  },
+  "ko": {
+    "step_export.edition": "AP242 판",
+    "step_export.edition_1": "제1판 (2014)",
+    "step_export.edition_3": "제3판 (2022)",
+    "step_export.edition_4": "제4판 (2025)",
+    "step_export.edition_help": "파일에 표시되는 STEP 표준 AP242의 판입니다. 받는 쪽에서 요구할 때 3 또는 4를 선택하세요. 그러면 SolidCraft가 같은 모델과 PMI를 씁니다."
+  },
+  "vi": {
+    "step_export.edition": "Ấn bản AP242",
+    "step_export.edition_1": "Ấn bản 1 (2014)",
+    "step_export.edition_3": "Ấn bản 3 (2022)",
+    "step_export.edition_4": "Ấn bản 4 (2025)",
+    "step_export.edition_help": "Ấn bản của tiêu chuẩn STEP AP242 mà tệp khai báo. Chọn 3 hoặc 4 khi bên nhận yêu cầu. Khi đó SolidCraft ghi cùng một mô hình và PMI."
+  },
+  "zh": {
+    "step_export.edition": "AP242 版本",
+    "step_export.edition_1": "第 1 版 (2014)",
+    "step_export.edition_3": "第 3 版 (2022)",
+    "step_export.edition_4": "第 4 版 (2025)",
+    "step_export.edition_help": "文件声明的 STEP 标准 AP242 版本。接收方要求时选择第 3 版或第 4 版。此时由 SolidCraft 的写入器写出相同的模型和 PMI。"
+  }
+}

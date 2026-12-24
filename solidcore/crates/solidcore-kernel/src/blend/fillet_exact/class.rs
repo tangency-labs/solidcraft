@@ -1795,6 +1795,36 @@ pub fn circle_chord_feet(blend: &ExactBlend) -> Option<(Point2, [Point2; 2])> {
     Some((spine, feet))
 }
 
+/// The wedge between the faces' tangents at a circle chamfer's feet ([`circle_chord_feet`]),
+/// each face's normal there turned towards the other foot. For a distance and an angle, whose
+/// spine may lie on or behind the face the angle is measured from (`HeldAngle`): the direction
+/// from a foot to the spine is then none or the outward one. `None` where the feet have none.
+#[must_use]
+pub fn circle_chord_wedge(blend: &ExactBlend) -> Option<f64> {
+    let (_, [f1, f2]) = circle_chord_feet(blend)?;
+    let (a, d) = (blend.point, blend.dir);
+    let mut inward = [Point2::new(0.0, 0.0); 2];
+    for (((n, face), foot), other) in inward
+        .iter_mut()
+        .zip(&blend.faces)
+        .zip([f1, f2])
+        .zip([f2, f1])
+    {
+        let (x, y) = match meridian(face, a, d)? {
+            Meridian::Line { e, .. } => (-e.y, e.x),
+            Meridian::Circle { c, .. } => (foot.x - c.x, foot.y - c.y),
+        };
+        let to = x * (other.x - foot.x) + y * (other.y - foot.y);
+        let l = det::hypot(x, y).copysign(to);
+        if !(l.is_finite() && l != 0.0) {
+            return None;
+        }
+        *n = Point2::new(x / l, y / l);
+    }
+    let [n1, n2] = inward;
+    Some(core::f64::consts::PI - det::acos((n1.x * n2.x + n1.y * n2.y).clamp(-1.0, 1.0)))
+}
+
 /// Not the fork (#17875): the surface a chamfer of the circle class lies on, from its
 /// offsets alone: the line between its feet ([`circle_chord_feet`]) turned about the
 /// class's axis, the cone `rho = rho_1 + (z - z_1) (rho_2 - rho_1) / (z_2 - z_1)` (a

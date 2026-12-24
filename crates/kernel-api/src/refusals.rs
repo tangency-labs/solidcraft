@@ -129,16 +129,17 @@ pub enum HealFailure {
     CouldNotRun(String),
 }
 
-/// A failed call of a kernel's own library, kept as data: the words it gave, the status it
-/// names for the failure where it names one (the application error's `Wrapper`), and why an
-/// offset of faces (a draft, a shell) was refused, where the library says. A caller reads the
-/// cause from `status` and `offset`, never from the words.
+/// A failed call of a kernel's own library, kept as data (the application error's `Wrapper`):
+/// the words it gave, whether it failed the operation without naming a size or input to change,
+/// and why an offset of faces (a draft, a shell) was refused, where the library says. A caller
+/// reads the cause from `operation_failed` and `offset`, never from the words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallError {
     /// The library's words for the failure, as it gave them.
     pub words: String,
-    /// The status the failure stands for, where the library names one.
-    pub status: Option<i32>,
+    /// The library failed the operation and named no size or input to change, so a smaller size
+    /// may build.
+    pub operation_failed: bool,
     /// Why an offset of faces was refused, where the library names one of these causes.
     pub offset: Option<OffsetCause>,
     /// The face of the body the call was made on that the refusal names, by its index among the

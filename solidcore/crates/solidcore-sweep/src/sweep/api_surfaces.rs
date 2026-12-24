@@ -374,6 +374,153 @@ fn leaves_to(
     found
 }
 
+/// Every wall of `nets`: each span along its profile.
+fn walls_of(nets: &[BSplineSurface]) -> Result<Vec<(&BSplineSurface, (f64, f64))>> {
+    let mut walls = Vec::new();
+    for net in nets {
+        walls.extend(profile_spans(net)?.into_iter().map(|span| (net, span)));
+    }
+    Ok(walls)
+}
+
+/// Whether every point of `row` lies within `bound` of the line through its ends.
+fn is_segment(row: &[Vec3], bound: f64) -> bool {
+    let Some((first, last)) = row.first().zip(row.last()) else {
+        return false;
+    };
+    match (*last - *first).length_and_unit() {
+        Some((_, d)) => row
+            .iter()
+            .all(|p| square_to(*p - *first, d).length() <= bound),
+        None => row.iter().all(|p| (*p - *first).length() <= bound),
+    }
+}
+
+/// The one wall of `walls`, other than that with the row `own`, that has an end within `near` of
+/// `corner` at `station`.
+fn wall_beside<'a>(
+    walls: &[(&'a BSplineSurface, (f64, f64))],
+    own: &[Vec3],
+    station: i32,
+    corner: Vec3,
+    near: f64,
+) -> Option<(&'a BSplineSurface, (f64, f64))> {
+    let mut beside = walls.iter().filter(|(net, span)| {
+        station_row(net, *span, station).is_some_and(|(row, _)| {
+            row.as_slice() != own
+                && [row.first(), row.last()]
+                    .into_iter()
+                    .flatten()
+                    .any(|p| (*p - corner).length() <= near)
+        })
+    });
+    let found = beside.next()?;
+    beside.next().is_none().then_some(*found)
+}
+
+/// Whether two segments cross: they come within `near` of each other at a point more than `near`
+/// from all four of their ends.
+fn segments_cross([p0, p1]: [Vec3; 2], [q0, q1]: [Vec3; 2], near: f64) -> bool {
+    let Some(((length_p, way_p), (length_q, way_q))) =
+        (p1 - p0).length_and_unit().zip((q1 - q0).length_and_unit())
+    else {
+        return false;
+    };
+    let gap = p0 - q0;
+    // The squared sine of their angle, from the cross product: `1 - cos²` rounds to 0 for segments
+    // nearly along each other.
+    let across = way_p.cross(way_q);
+    let apart = across.length_squared();
+    if apart <= 0.0 {
+        return false;
+    }
+    // How far along each segment the two lines are nearest.
+    let at_p = way_q.cross(gap).dot(across) / apart;
+    let at_q = way_p.cross(gap).dot(across) / apart;
+    let inside = |at: f64, length: f64| at > near && at < length - near;
+    inside(at_p, length_p)
+        && inside(at_q, length_q)
+        && (gap + way_p * at_p - way_q * at_q).length() <= near
+}
+
+/// Whether the walls on either side of the wall `s` over `v` pass through each other where it turns
+/// round. For a wall whose control `rows` are straight but do not all run one way, as when corners
+/// are turned or drawn to a few decimals.
+///
+/// Its width, taken along the longest control row, has both signs across the stations when it
+/// turns round. That alone proves nothing (a twisted wall may do it), so the crossing itself is
+/// looked for: at one station, the two walls beside it, both straight there, cross away from
+/// their ends ([`segments_cross`]). Those are two parts of the built outline with a point in
+/// common, so a loft whose walls stay apart is never refused. Curved walls beside it are not
+/// judged.
+fn crosses_where_it_turns_round(
+    s: &BSplineSurface,
+    v: (f64, f64),
+    rows: &[Vec<Vec3>],
+    nets: &[BSplineSurface],
+    (near, bound): (f64, f64),
+) -> Result<bool> {
+    if !rows.iter().all(|row| is_segment(row, bound)) {
+        return Ok(false);
+    }
+    let Some((_, d)) = rows
+        .iter()
+        .filter_map(|row| (*row.last()? - *row.first()?).length_and_unit())
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+    else {
+        return Ok(false);
+    };
+    // The longest the wall is at any station, and whether it points each way at some station.
+    let mut longest: Option<(f64, i32, Vec<Vec3>)> = None;
+    let (mut forward, mut back) = (false, false);
+    for station in 0..WALL_STATIONS {
+        let Some((row, _)) = station_row(s, v, station) else {
+            continue;
+        };
+        let Some(chord) = row.first().zip(row.last()).map(|(a, b)| *b - *a) else {
+            continue;
+        };
+        forward |= chord.dot(d) > near;
+        back |= chord.dot(d) < -near;
+        let length = chord.length();
+        if longest.as_ref().is_none_or(|(most, ..)| length > *most) {
+            longest = Some((length, station, row));
+        }
+    }
+    if !(forward && back) {
+        return Ok(false);
+    }
+    let Some((_, at, own)) = longest else {
+        return Ok(false);
+    };
+    let Some((first, last)) = own.first().zip(own.last()) else {
+        return Ok(false);
+    };
+    let walls = walls_of(nets)?;
+    let beside = |corner: &Vec3| wall_beside(&walls, &own, at, *corner, near);
+    let Some(((a, a_span), (b, b_span))) = beside(first).zip(beside(last)) else {
+        return Ok(false);
+    };
+    let segment = |net: &BSplineSurface, span: (f64, f64), station: i32| -> Option<[Vec3; 2]> {
+        let (row, _) = station_row(net, span, station)?;
+        let ends = [*row.first()?, *row.last()?];
+        is_segment(&row, bound).then_some(ends)
+    };
+    Ok((0..WALL_STATIONS).any(|station| {
+        segment(a, a_span, station)
+            .zip(segment(b, b_span, station))
+            .is_some_and(|(p, q)| segments_cross(p, q, near))
+    }))
+}
+
+/// The refusal of a loft whose walls pass through each other.
+fn walls_cross() -> SolidError {
+    SolidError::invalid_input(
+        OP_SKIN_PRIMITIVE,
+        "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
+    )
+}
+
 /// Refuse the skin when two walls pass through each other where the straight wall between them,
 /// a span of `s`, reverses.
 ///
@@ -389,6 +536,9 @@ fn leaves_to(
 /// swaps there, so they pass through each other. If they leave to opposite sides, as at a step
 /// whose corner moves past the wall below it, the outline stays free of crossings and the skin is
 /// kept.
+///
+/// A span whose rows are straight but not all of one direction is judged by the crossing itself
+/// ([`crosses_where_it_turns_round`]).
 fn refuse_crossing_walls(
     k: &Kernel,
     s: &BSplineSurface,
@@ -427,14 +577,14 @@ fn refuse_crossing_walls(
         };
         let bound = (8.0 * slack).max(wall_flatness(near));
         let Some(d) = straight_along(&rows, bound) else {
+            if crosses_where_it_turns_round(s, (v0, v1), &rows, nets, (near, bound))? {
+                return Err(walls_cross());
+            }
             continue;
         };
         // Whether the walls beside this one leave it to the same side at `station`.
         let same_side = |station: i32| -> Result<bool> {
-            let mut walls = Vec::new();
-            for net in nets {
-                walls.extend(profile_spans(net)?.into_iter().map(|span| (net, span)));
-            }
+            let walls = walls_of(nets)?;
             let Some((row, slack)) = station_row(s, (v0, v1), station) else {
                 return Ok(false);
             };
@@ -469,10 +619,7 @@ fn refuse_crossing_walls(
             let forward = width > 0.0;
             if let Some((earlier, was)) = before {
                 if was != forward && same_side(earlier)? && same_side(station)? {
-                    return Err(SolidError::invalid_input(
-                        OP_SKIN_PRIMITIVE,
-                        "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
-                    ));
+                    return Err(walls_cross());
                 }
             }
             before = Some((station, forward));
@@ -888,6 +1035,18 @@ mod tests {
             api_curves::create_circle(Point3::new(0.0, 0.0, z), 5.0 - z / 5.0).expect("c")
         });
         assert!(create_skin(k, &three).is_ok());
+    }
+
+    /// Two segments 1000 long that pass each other halfway, 5e-7 to either side at their ends: an
+    /// angle of 1e-9, whose cosine is 1 in double precision. Turned round to run apart from a
+    /// common corner, or side by side, they do not cross.
+    #[test]
+    fn segments_at_a_very_small_angle_cross_halfway() {
+        let line = |y0: f64, y1: f64| [Vec3::new(0.0, y0, 0.0), Vec3::new(1000.0, y1, 0.0)];
+        let along = line(0.0, 0.0);
+        assert!(segments_cross(along, line(5e-7, -5e-7), 1e-6));
+        assert!(!segments_cross(along, line(0.0, 1e-6), 1e-6));
+        assert!(!segments_cross(along, line(5e-7, 5e-7), 1e-6));
     }
 
     #[test]

@@ -1461,6 +1461,9 @@ fn splice_judged(
             }
         }
     }
+    // an edge turned over lists its ends the other way round, so its vertices can now be met
+    // out of the order the record holds them in
+    number_vertices(&mut out)?;
     // each rebuilt neighbour's box around its new loops, the kernel's
     let neighbours: Vec<usize> = refit
         .iter()
@@ -1486,6 +1489,53 @@ fn splice_judged(
     let (after, order) = Body::from_record(&out, true)?;
     stays_solid(was_solid, &after)?;
     Ok((out, after, order))
+}
+
+/// Numbers `b`'s vertices in the record's canonical order, the order they are first met in
+/// walking the edges (start, end), then the vertex loops, then the vertex shells, and points
+/// each of those at its vertex's new number. A record already in that order is left as it is.
+fn number_vertices(b: &mut Brep) -> Result<()> {
+    let Brep {
+        vertices,
+        edges,
+        faces,
+        shells,
+        ..
+    } = b;
+    let mut numbers: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut ordered = Vec::new();
+    let mut number = |v: &mut u32| -> Result<()> {
+        let next = u32::try_from(ordered.len()).map_err(|_| Error::Argument)?;
+        *v = match numbers.entry(*v) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(new) => {
+                let old = usize::try_from(*new.key()).map_err(|_| Error::Argument)?;
+                ordered.push(vertices.get(old).ok_or(Error::Argument)?.clone());
+                *new.insert(next)
+            }
+        };
+        Ok(())
+    };
+    for e in edges {
+        for v in &mut e.vertices {
+            number(v)?;
+        }
+    }
+    for l in faces.iter_mut().flat_map(|f| &mut f.loops) {
+        if let Loop::Vertex { vertex } = l {
+            number(vertex)?;
+        }
+    }
+    for s in shells {
+        if let Shell::Vertex { vertex } = s {
+            number(vertex)?;
+        }
+    }
+    if ordered.len() != vertices.len() {
+        return Err(Error::Argument);
+    }
+    *vertices = ordered;
+    Ok(())
 }
 
 /// Refuses `out` where `body` was a closed solid facing out and `out` is not one

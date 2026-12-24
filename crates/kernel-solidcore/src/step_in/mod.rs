@@ -328,6 +328,9 @@ struct MappedItem {
 struct Reader {
     ex: Arc<Exchange>,
     units: HashMap<u64, Units>,
+    /// Contexts whose angle unit cannot be read: the warning not yet given (no item of theirs
+    /// has read an angle so far) and the entities looked at for one.
+    angle_notes: HashMap<u64, (Option<String>, HashSet<u64>)>,
     warnings: BTreeMap<String, Noted>,
     /// Representation → its items and context.
     reps: HashMap<u64, (Vec<u64>, Option<u64>)>,
@@ -458,6 +461,7 @@ impl Reader {
         Self {
             ex,
             units: HashMap::new(),
+            angle_notes: HashMap::new(),
             warnings: BTreeMap::new(),
             reps: HashMap::new(),
             rep_links: HashMap::new(),
@@ -903,7 +907,22 @@ impl Reader {
         {
             self.note(IssueKind::File, None, 0, format!("representation context #{id}: {why}"));
         }
+        self.note_angle_unit(rep, ctx);
         context_units(&self.ex, ctx, &mut self.units)
+    }
+
+    /// A context's angle unit that the file leaves out or cannot be read is said once, and only
+    /// when an item of one of its representations reads an angle.
+    fn note_angle_unit(&mut self, rep: u64, ctx: Option<u64>) {
+        let (Some(id), Some((items, _))) = (ctx, self.reps.get(&rep)) else { return };
+        let ex = &self.ex;
+        let (pending, seen) = self.angle_notes.entry(id).or_insert_with(|| (solidcore_step::units::angle_unit_note(ex, id), HashSet::new()));
+        if pending.is_some()
+            && solidcore_step::units::reads_angle(ex, items, seen)
+            && let Some(why) = pending.take()
+        {
+            self.warn(format!("representation context #{id}: {why}"));
+        }
     }
 
     /// The placement an item states: an AXIS2_PLACEMENT's frame, or a

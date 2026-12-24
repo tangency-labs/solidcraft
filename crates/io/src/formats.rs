@@ -314,7 +314,19 @@ const URDF_OPTIONS: &[OptionSpec] = &[
 
 const SDF_OPTIONS: &[OptionSpec] = &[
     OptionSpec { param: "static", label: "Static model", kind: OptionKind::Bool { default: true } },
-    OptionSpec { param: "model_uris", label: "Name files as model://", kind: OptionKind::Bool { default: false } },
+    OptionSpec {
+        param: "mesh_uris",
+        label: "Mesh paths",
+        kind: OptionKind::Choice {
+            choices: &[
+                ("relative", "Relative to model.sdf"),
+                ("model", "model:// (Gazebo)"),
+                ("file", "file:// (RViz)"),
+                ("both", "model:// and file://"),
+            ],
+            default: 0,
+        },
+    },
 ];
 
 const VIEW_DXF_OPTIONS: &[OptionSpec] = &[

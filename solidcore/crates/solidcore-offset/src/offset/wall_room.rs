@@ -449,6 +449,9 @@ pub(crate) fn feature_wall_room(
 /// between two or three square faces its sharp corner reaches 1.42 or 1.74 walls.
 const CLEAR_OF_WALLS: f64 = 2.0;
 
+/// At how many points of an open face's edge the wall beside it is measured ([`rims`]).
+const RIM_STATIONS: u32 = 17;
+
 /// How much farther than worked out a wall's sharp corner is taken to reach ([`SharpCorner`]).
 const CORNER_MARGIN: f64 = 1.05;
 
@@ -494,7 +497,8 @@ fn under_a_wide_rim(k: &mut Kernel, b: &mut Brep, open: &[FaceId]) -> Result<BTr
 /// The corner the wall keeps behind an inside edge of the body, such as a notch's, where the
 /// insets of the two faces meet sharply: at the angle `a` between the faces it reaches
 /// `1 / sin(a / 2)` walls from the edge, and farther where the edge ends on a leaning face. It
-/// ends a wall past a face that closes the notch off inside the body.
+/// ends a wall past a face that closes the notch off inside the body. Or the part of an open face
+/// a leaning wall covers ([`rims`]).
 struct SharpCorner {
     /// The edge, for a corner all along it; else the corner is about `at`.
     edge: Option<EdgeId>,
@@ -539,24 +543,64 @@ fn corner_reach(m: [Vec3; 3], open: bool) -> Option<f64> {
     Some((b.cross(c) + c.cross(a) + along * third).length() / det.abs())
 }
 
+/// Where a wall that leans over an open face, or away under it, covers more of it than
+/// [`CLEAR_OF_WALLS`] ([`SharpCorner`]): meeting the face at the angle `a`, its inner side comes
+/// out `1 / sin a` walls in. A loft to a circle moved sideways leans on one side only, so each
+/// point of the edge `e` is told by itself: `wall_use` and `open_use` are its uses by the two
+/// faces, and `wall` is how thick the wall is.
+///
+/// # Errors
+/// Those of evaluating the faces at the edge.
+fn rims(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    [wall_use, open_use]: [EdgeuseId; 2],
+    wall: f64,
+) -> Result<Vec<SharpCorner>> {
+    let ivl = b.edge(e)?.interval;
+    let mut found = Vec::new();
+    for i in 0..RIM_STATIONS {
+        let t = ivl.evaluate(f64::from(i) / f64::from(RIM_STATIONS - 1));
+        let (Some((at, inward, _)), Some((_, _, into))) =
+            (side_at(k, b, wall_use, t)?, side_at(k, b, open_use, t)?)
+        else {
+            continue;
+        };
+        let lean = inward.dot(into);
+        if lean > EFF_ZERO_SQRT && CORNER_MARGIN >= CLEAR_OF_WALLS * lean {
+            found.push(SharpCorner {
+                edge: Some(e),
+                at,
+                reach: CORNER_MARGIN * wall / lean,
+                planes: vec![(at, inward)],
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// A face at a point of one of its edges: the point, the direction into the body square to the
+/// face, and the one into the face square to the edge.
+type SideAt = (Point3, Vec3, Vec3);
+
+/// The face of the edge use `eu` at `t` of its edge ([`SideAt`]).
+fn side_at(k: &Kernel, b: &mut Brep, eu: EdgeuseId, t: f64) -> Result<Option<SideAt>> {
+    let r = evaluate_binormal(k, b, eu, t, false, &BinormalOptions::default())?;
+    let unit = |v: Vec3| v.length_and_unit().map(|(_, u)| u);
+    Ok(unit(r.face_normal)
+        .zip(unit(r.binormal))
+        .map(|(n, into)| (r.point, -n, into)))
+}
+
 /// The corners of the solid `b`, shelled `wall` with the faces `open` left out, that reach
-/// [`CLEAR_OF_WALLS`] or farther ([`SharpCorner`]).
+/// [`CLEAR_OF_WALLS`] or farther ([`SharpCorner`]), and the [`rims`] that do.
 ///
 /// # Errors
 /// Those of the topology and of evaluating the faces at their edges.
 fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<SharpCorner>> {
-    /// A face at a point of one of its edges: the point, the direction into the body square to
-    /// the face, and the one into the face square to the edge.
-    type At = (Point3, Vec3, Vec3);
     /// An inside edge, whether both its faces are planes, and the two at points along it.
-    type Inside = (EdgeId, bool, Vec<(At, At)>);
-    let at = |b: &mut Brep, eu: EdgeuseId, t: f64| -> Result<Option<At>> {
-        let r = evaluate_binormal(k, b, eu, t, false, &BinormalOptions::default())?;
-        let unit = |v: Vec3| v.length_and_unit().map(|(_, u)| u);
-        Ok(unit(r.face_normal)
-            .zip(unit(r.binormal))
-            .map(|(n, into)| (r.point, -n, into)))
-    };
+    type Inside = (EdgeId, bool, Vec<(SideAt, SideAt)>);
     let plane = |b: &Brep, f: FaceId| -> Result<bool> {
         let surface = b.face(f)?.surface.as_ref();
         Ok(surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
@@ -564,6 +608,7 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
     // every face at the ends of its edges, whether it is open and whether it is a plane
     let mut ends: Vec<(Point3, Vec3, bool, bool)> = Vec::new();
     let mut inside: Vec<Inside> = Vec::new();
+    let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     for f in brep_p1::faces(b, None)? {
         k.check_cancelled(OP)?;
@@ -579,7 +624,7 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
                 let ivl = b.edge(e)?.interval;
                 let stations = [0.0, 0.5, 1.0].map(|s| ivl.evaluate(s));
                 for t in [stations[0], stations[2]] {
-                    if let Some((p, m, _)) = at(b, eu, t)? {
+                    if let Some((p, m, _)) = side_at(k, b, eu, t)? {
                         ends.push((p, m, is_open, is_plane));
                     }
                 }
@@ -589,12 +634,15 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
                 let Some(g) = eu1::face(b, other)? else {
                     continue;
                 };
+                if !is_open && open.contains(&g) {
+                    found.extend(rims(k, b, e, [eu, other], wall)?);
+                }
                 if is_open || g == f || open.contains(&g) || !seen.insert(e) {
                     continue;
                 }
                 let mut pairs = Vec::new();
                 for t in stations {
-                    let (one, two) = (at(b, eu, t)?, at(b, other, t)?);
+                    let (one, two) = (side_at(k, b, eu, t)?, side_at(k, b, other, t)?);
                     pairs.extend(one.zip(two).filter(|(one, two)| {
                         // each face runs on outside the other: an inside edge
                         one.1.dot(two.2) < -EFF_ZERO_SQRT && two.1.dot(one.2) < -EFF_ZERO_SQRT
@@ -607,7 +655,6 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
         }
     }
     let near = 10.0 * b.tolerance();
-    let mut found = Vec::new();
     for (e, flat, pairs) in &inside {
         k.check_cancelled(OP)?;
         let mut planes = Vec::new();
@@ -617,7 +664,7 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
         // a plane at an end of the edge that the edge runs away from on the outside of the body
         for (one, _) in pairs {
             for &(at, m, _, _) in ends.iter().filter(|end| !end.2 && end.3) {
-                let before = |(other, _): &(At, At)| m.dot(other.0 - at) < -near;
+                let before = |(other, _): &(SideAt, SideAt)| m.dot(other.0 - at) < -near;
                 if (at - one.0).length() <= near && pairs.iter().any(before) {
                     planes.push((at, m));
                 }
@@ -653,8 +700,8 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
 /// the faces `open` closed where the wall leaves room for an opening: the face has points
 /// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
 /// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
-/// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall show
-/// nothing.
+/// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall, or
+/// under the rim of one that leans ([`rims`]), show nothing.
 ///
 /// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
 ///

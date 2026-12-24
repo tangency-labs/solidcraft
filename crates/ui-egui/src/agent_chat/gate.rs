@@ -33,7 +33,8 @@ pub enum Verdict {
 /// runs code and reaches the network itself, so the gate asks it nothing about files, plugins or
 /// uploads: asking would protect nothing. It is asked only before undoing the user's own work
 /// from before its turn, or throwing away a design's unsaved changes (`document.close` with
-/// `discard`), which no file of its own brings back. A model behind an endpoint has no tools but
+/// `discard`, or a command that puts another design in the tab, [`replaces_design`]), which no
+/// file of its own brings back. A model behind an endpoint has no tools but
 /// the app's: it is asked about every file, plugin run and upload, and about any text that reads
 /// as a path, so a prompt in a design or a page can't reach the user's files through the app.
 /// Unknown agents are taken to be endpoints. Malformed requests (parameters that are not named
@@ -158,6 +159,23 @@ fn approval_key(id: &str, params: &Value) -> String {
     } else {
         id.into()
     }
+}
+
+/// Whether `id` (registered) run with `params` puts another design in the place of the one in
+/// its tab, so that unsaved changes there are lost. `doc.open` is not one: the window gives a
+/// file a tab of its own unless the design there is blank and unchanged.
+fn replaces_design(id: &str, params: &Value) -> bool {
+    match id {
+        "file.new" => params.get("new_tab").and_then(Value::as_bool) != Some(true),
+        "file.revert_saved" | "doc.recover" => true,
+        _ => false,
+    }
+}
+
+/// [`approval_key`] on a design that has unsaved changes (`unsaved`) or has none: replacing the
+/// first has a key of its own, so "Always allow" for the second never covers it.
+fn key_on(id: &str, params: &Value, unsaved: bool) -> String {
+    if unsaved && replaces_design(id, params) { format!("{id} (discard)") } else { approval_key(id, params) }
 }
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
@@ -402,6 +420,11 @@ pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
 
 /// [`command`] for an agent that reaches files as `reach` says.
 pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> Verdict {
+    command_on(id, params, undo_left, reach, false)
+}
+
+/// [`command_as`] on a design that has unsaved changes (`unsaved`) or has none.
+fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved: bool) -> Verdict {
     // Every rule below compares registered ids: decide on the command the engine will run.
     let Some(id) = resolve(id) else { return unknown(id) };
     if id.starts_with("diagnostics.") || id.contains("crash") {
@@ -422,6 +445,11 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     // So does closing a design and throwing away its unsaved changes, whoever the agent is.
     if id == "document.close" && close_discards(params) {
         return Verdict::Ask(format!("{id}: close the design and throw away its unsaved changes"));
+    }
+    // And so does putting another design in its tab. The question still names a file it is given.
+    if unsaved && replaces_design(id, params) {
+        let what = names_a_file(id, params).map_or_else(|| id.to_string(), |file| format!("{id}: {file}"));
+        return Verdict::Ask(tr!("ui.agent_chat_replace_unsaved", command = &what));
     }
     // An agent program has the machine already: files, plugins and uploads are no question.
     if reach == Reach::OwnFiles {
@@ -497,6 +525,11 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
 
 /// [`request`] for an agent that reaches files as `reach` says.
 pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) -> Verdict {
+    request_on(method, params, undo_left, reach, false)
+}
+
+/// [`request_as`] on a design that has unsaved changes (`unsaved`) or has none.
+pub fn request_on(method: &str, params: &Value, undo_left: usize, reach: Reach, unsaved: bool) -> Verdict {
     // A method's params are read as named fields too (a list fills them in order): any other
     // shape would get past every check below that reads a field by name.
     if let Some(kind) = not_named_fields(params) {
@@ -508,7 +541,7 @@ pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) 
     match method {
         "engine.execute" => {
             let id = command_of(params).unwrap_or("");
-            command_as(id, params.get("params").unwrap_or(&Value::Null), undo_left, reach)
+            command_on(id, params.get("params").unwrap_or(&Value::Null), undo_left, reach, unsaved)
         }
         "engine.batch" => {
             let Some(steps) = params.get("commands").and_then(Value::as_array) else {
@@ -520,7 +553,7 @@ pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) 
             let mut undo_left = undo_left;
             for s in steps.iter().take(10_000) {
                 let id = command_of(s).unwrap_or("");
-                match command_as(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach) {
+                match command_on(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach, unsaved) {
                     Verdict::Refuse(e) => return Verdict::Refuse(e),
                     Verdict::Unknown(e) => return Verdict::Unknown(e),
                     Verdict::Ask(a) => asks.push(a),
@@ -588,6 +621,16 @@ pub fn asking_keys(method: &str, params: &Value, undo_left: usize) -> Vec<String
 
 /// [`asking_keys`] for an agent that reaches files as `reach` says.
 pub fn asking_keys_as(method: &str, params: &Value, undo_left: usize, reach: Reach) -> Vec<String> {
+    asking_keys_on(method, params, undo_left, reach, false)
+}
+
+/// [`asking_keys_as`] on a design that has unsaved changes (`unsaved`) or has none.
+pub fn asking_keys_on(method: &str, params: &Value, undo_left: usize, reach: Reach, unsaved: bool) -> Vec<String> {
+    if method == "engine.execute"
+        && let Some(id) = command_of(params).and_then(resolve)
+    {
+        return vec![key_on(id, params.get("params").unwrap_or(&Value::Null), unsaved)];
+    }
     if method != "engine.batch" {
         return vec![tool_key(method, params)];
     }
@@ -596,9 +639,10 @@ pub fn asking_keys_as(method: &str, params: &Value, undo_left: usize, reach: Rea
     let mut undo_left = undo_left;
     for s in steps.iter().take(10_000) {
         let id = command_of(s).unwrap_or("");
-        match command_as(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach) {
+        match command_on(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach, unsaved) {
             Verdict::Ask(_) => {
-                let key = resolve(id).map_or_else(|| id.chars().take(120).collect(), |id| approval_key(id, s.get("params").unwrap_or(&Value::Null)));
+                let params = s.get("params").unwrap_or(&Value::Null);
+                let key = resolve(id).map_or_else(|| id.chars().take(120).collect(), |id| key_on(id, params, unsaved));
                 if !keys.contains(&key) {
                     keys.push(key);
                 }
@@ -1487,5 +1531,38 @@ mod tests {
         }
         let spelled = json!({"id": " DOCUMENT.CLOSE ", "params": {"discard": true}});
         assert_eq!(tool_key("engine.execute", &spelled), CLOSE_DISCARD_KEY);
+    }
+
+    /// A command that puts another design in the tab asks every agent while the design there has
+    /// unsaved changes (#37034), under a key of its own; without changes, or in a new tab, it is
+    /// judged as before.
+    #[test]
+    fn replacing_unsaved_changes_asks_every_agent_under_its_own_key() {
+        solidcraft_engine_app::install();
+        crate::i18n::install();
+        let exec = |id: &str, p: &Value| json!({"command": id, "params": p});
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for (id, p) in [
+                ("file.new", json!({})),
+                ("file.new", json!({"name": "Next", "new_tab": false})),
+                ("file.revert_saved", json!({})),
+                ("doc.recover", json!({"id": "1"})),
+            ] {
+                let verdict = request_on("engine.execute", &exec(id, &p), 5, reach, true);
+                assert!(matches!(verdict, Verdict::Ask(ref a) if a.contains(id) && a.contains("throw away")), "{reach:?} {id} {p}: {verdict:?}");
+                assert_eq!(asking_keys_on("engine.execute", &exec(id, &p), 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
+                let batch = json!({"commands": [{"command": "solid.box"}, exec(id, &p)]});
+                assert!(matches!(request_on("engine.batch", &batch, 5, reach, true), Verdict::Ask(_)), "{reach:?} {id} {p}");
+                assert_eq!(asking_keys_on("engine.batch", &batch, 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
+            }
+            // Nothing to lose, or nothing replaced: as before.
+            for (id, p, unsaved) in [("file.new", json!({}), false), ("file.new", json!({"new_tab": true}), true)] {
+                let verdict = request_on("engine.execute", &exec(id, &p), 5, reach, unsaved);
+                assert_eq!(verdict, request_as("engine.execute", &exec(id, &p), 5, reach), "{reach:?} {id} {p}");
+                assert!(!matches!(verdict, Verdict::Ask(ref a) if a.contains("throw away")), "{reach:?} {p}: {verdict:?}");
+                assert_eq!(asking_keys_on("engine.execute", &exec(id, &p), 5, reach, unsaved), ["file.new"], "{reach:?} {p}");
+            }
+        }
+        assert_eq!(request_on("engine.execute", &exec("file.new", &json!({})), 5, Reach::OwnFiles, false), Verdict::Run { change: true });
     }
 }

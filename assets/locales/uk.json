@@ -7437,7 +7437,7 @@
   "ui.spline": "Сплайн",
   "ui.split_body": "Розділити тіло",
   "ui.split_body.cut_with": "Різати за",
-  "ui.split_body.cut_with.body": "Усе тіло поверхні",
+  "ui.split_body.cut_with.body": "Усе тіло",
   "ui.split_body.cut_with.extended": "Грань, подовжена",
   "ui.split_body.cut_with.faces": "Вибрані грані",
   "ui.split_body.tool_faces": "Інші грані інструмента",

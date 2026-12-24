@@ -2088,6 +2088,128 @@ fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
     assert!(rounded < saved - 1.0, "the rounds take material off: {rounded} against {saved}");
 }
 
+/// The part of #38631: a 7 mm high L with a 5 mm step at x = 20 and a boss on the lower ledge, flush
+/// with its wall y = 10. The boss's foot ends at x = `foot`. The step's outer corner is rounded
+/// 4 mm, then its inner corner.
+fn stepped_block_with_flush_boss(foot: f64, square: bool) -> Session {
+    let mut s = Session::default();
+    let outline = |s: &mut Session, points: &[[f64; 2]]| {
+        for ends in points.windows(2) {
+            run(s, "sketch.line", json!({"points":ends}));
+        }
+    };
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"L"}));
+    outline(&mut s, &[[0.0, 0.0], [40.0, 0.0], [40.0, 15.0], [20.0, 15.0], [20.0, 10.0], [0.0, 10.0], [0.0, 0.0]]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"L", "profiles":"all", "distance":7, "operation":"new_body"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,3,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}, "name":"Boss"}));
+    if square {
+        outline(&mut s, &[[foot - 6.0, 5.0], [foot, 5.0], [foot, 9.0], [foot - 6.0, 9.0], [foot - 6.0, 5.0]]);
+    } else {
+        // axis at z = 5, so the circle meets the top z = 7 at sqrt(16 - 4) from it
+        run(&mut s, "sketch.circle.center", json!({"center":[foot - 12.0_f64.sqrt(), 5], "radius":4}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Boss", "profiles":"all", "distance":-7, "operation":"join"}));
+    for corner in [15, 10] {
+        run(&mut s, "solid.fillet", json!({"body":"Body1", "edges":[[20,corner,3.5]], "radius":4, "tangent_chain":false}));
+    }
+    s
+}
+
+/// The boss's section above the top z = 7: a 6 x 2 rectangle, or the segment of the 4 mm circle
+/// beyond a chord 2 from its centre, 16 acos(1/2) - 2 sqrt(12).
+fn flush_boss_section(square: bool) -> f64 {
+    if square { 12.0 } else { 16.0 * std::f64::consts::PI / 3.0 - 2.0 * 12.0_f64.sqrt() }
+}
+
+/// The volume of [`stepped_block_with_flush_boss`] with the second round running smoothly into the
+/// first. The L is 500 mm2. The first round, centred at (24, 11), takes 16 - 4 pi off it. The second
+/// one's ball touches y = 10 and the first round, so its centre is at y = 14 and 8 from (24, 11):
+/// x = 24 - sqrt(55) = 16.584. It fills the polygon (x, 14), (x, 10), (20, 10), (20, 11), (24, 11),
+/// of area 2.5 sqrt(55) - 4, less a sector of 4 mm at each centre. Their angles add up to a right
+/// angle, so the two sectors are 4 pi together. The sum is 480 + 2.5 sqrt(55), and the boss.
+fn smooth_stepped_block_volume(square: bool) -> f64 {
+    7.0 * (480.0 + 2.5 * 55.0_f64.sqrt() + flush_boss_section(square))
+}
+
+fn assert_stepped_block(s: &mut Session, expected: f64, faces: usize, what: &str) {
+    let volume = valid_volume(s, "Body1");
+    assert!((volume - expected).abs() < 1e-6, "{what}: {volume} against {expected}");
+    let measured = run(s, "inspect.measure", json!({"bodies":["Body1"]}));
+    assert_eq!(measured["bodies"][0]["closed"], true, "{what}");
+    assert_eq!(measured["bodies"][0]["faces"], faces, "{what}");
+}
+
+/// #38631. On the bare wall the second round would start at x = 16, but it rolls onto the first
+/// round and starts at x = 16.584. A boss whose foot ends short of that is not in its way, also
+/// between the two, where the round stopped at a flat ledge.
+#[test]
+fn round_rolls_onto_the_round_beside_it_past_a_flush_boss() {
+    // The L's 8 faces and the two rounds, less the step's flat, and the boss: a round one adds its
+    // side and one end, a square one three sides and one end (the other end is flush).
+    for (square, faces) in [(false, 11), (true, 13)] {
+        for foot in [15.96, 16.3, 16.5, 16.57] {
+            let what = format!("square {square}, foot at {foot}");
+            let mut s = stepped_block_with_flush_boss(foot, square);
+            assert_stepped_block(&mut s, smooth_stepped_block_volume(square), faces, &what);
+        }
+    }
+}
+
+/// With the foot inside the band the second round really has, from x = 16.584, the result is the
+/// one 0.70.0 gives: the ledge with the foot 0.016 mm inside it, and the smooth round further in.
+/// The ledge is the round on the two flat walls, centred at (16, 14), cut off at the strip's top
+/// y = 11: it fills 4 - (4 pi - (3 sqrt(7) + 16 asin(3/4)) / 2).
+#[test]
+fn round_with_a_flush_boss_inside_its_band_keeps_its_result() {
+    let ledge = |square: bool| 7.0 * (488.0 + 1.5 * 7.0_f64.sqrt() + 8.0 * 0.75_f64.det_asin() + flush_boss_section(square));
+    for (square, faces) in [(false, 11), (true, 13)] {
+        let mut s = stepped_block_with_flush_boss(16.6, square);
+        assert_stepped_block(&mut s, ledge(square), faces + 1, "foot at 16.6");
+        let mut s = stepped_block_with_flush_boss(16.7, square);
+        assert_stepped_block(&mut s, smooth_stepped_block_volume(square), faces, "foot at 16.7");
+    }
+}
+
+/// #38631, the step after: a 0.5 mm round along the top, from the boss's foot over both rounds to
+/// the end x = 40. Its section takes a = 0.25 (1 - pi/4) off. Along the lines from the foot to
+/// x = 24 - sqrt(55) and from 24 to 40 that is a times the length. Both 4 mm arcs turn by
+/// asin(sqrt(55)/8), and the section's centroid lies as far outside the one as inside the other, so
+/// together they count as 8 times that angle. Under the top the boss's side bulges past its foot, so
+/// the round loses less there: the integral over the depth t of
+/// (0.5 - sqrt(0.25 - (0.5 - t)^2)) (sqrt(16 - (2 - t)^2) - sqrt(12)) from 0 to 0.5, 0.003248032.
+#[test]
+fn top_round_follows_two_rounds_beside_a_flush_boss() {
+    let foot = 16.3;
+    let mut s = stepped_block_with_flush_boss(foot, false);
+    run(&mut s, "solid.fillet", json!({"body":"Body1", "edges":[[30,15,7],[19.32,11,7],[17.4,10.25,7]], "radius":0.5, "tangent_chain":true}));
+    let root = 55.0_f64.sqrt();
+    let length = (24.0 - root - foot) + 8.0 * (root / 8.0).det_asin() + 16.0;
+    let taken = 0.25 * (1.0 - std::f64::consts::FRAC_PI_4) * length - 0.003_248_032;
+    // one new face along each of the two lines and the two arcs
+    assert_stepped_block(&mut s, smooth_stepped_block_volume(false) - taken, 15, "0.5 mm along the top");
+}
+
+/// [`stepped_block_with_flush_boss`] with a round boss and its foot at 16.3, saved by SolidCraft
+/// 0.70.0 (`solidcraft-cli run --save`), which left the ledge. Opening shows it as saved. The
+/// rebuild says that the body came out differently and keeps the saved one; Undo shows the smooth
+/// round.
+#[test]
+fn ledge_beside_a_flush_boss_saved_by_0_70_0_is_kept_until_undone() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/fillet-ledge-beside-boss-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    let ledge = 7.0 * (488.0 + 1.5 * 7.0_f64.sqrt() + 8.0 * 0.75_f64.det_asin() + flush_boss_section(false));
+    assert_stepped_block(&mut s, ledge, 12, "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert_stepped_block(&mut s, ledge, 12, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_stepped_block(&mut s, smooth_stepped_block_volume(false), 11, "rebuilt");
+}
+
 /// The cursor is 1.3 mm from B, outside A's 2 * 0.5 + 0.001 mm window.
 /// Its projected foot is only 0.8 mm from B and must not set the ghost observation.
 #[test]

@@ -1121,7 +1121,12 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
     let cam = drawn_camera(app);
     let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
     let bounds = scene_bounds(app);
-    Proj { cam, vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)), rect, bounds: Some(bounds) }
+    Proj {
+        cam,
+        vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)),
+        rect,
+        bounds: Some(bounds.union(&crate::forms_prototype::bounds(app))),
+    }
 }
 
 /// The far plane the picture's projection uses: the grid's fade ends before that plane cuts the
@@ -15952,8 +15957,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         return;
     }
     if crate::tspline_edit::active(app) {
-        let size = egui::Vec2::splat(2.0 * crate::cage_edit::POINT_REACH);
-        let handles = crate::tspline_edit::boxed(app, proj, |at| bx.takes_rect(Rect::from_center_size(at, size)));
+        let handles = crate::tspline_edit::boxed(app, proj, &bx);
         crate::tspline_edit::apply_picks(app, handles.into_iter(), add, allow_toggle);
         return;
     }

@@ -1,0 +1,1 @@
+blend: Inside and outside edges whose rounds overrun each other build one after the other where building them together was refused.

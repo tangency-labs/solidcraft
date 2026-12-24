@@ -265,6 +265,18 @@ impl FaceSurface {
         })
     }
 
+    /// The point [`FaceSurface::principal_curvatures`] reads at the face's (u, v):
+    /// [`FaceSurface::point`], but for an offset sheet the point of its definition, not its net's.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal of the evaluation.
+    pub fn curvature_point(&self, uv: [f64; 2]) -> Result<[f64; 3]> {
+        run("face_surface::curvature_point", |k| {
+            fe::curvature_point(k, &self.face, uv).map(triple)
+        })
+    }
+
     /// The unit normal at the face's (u, v), `∂S/∂u × ∂S/∂v` made unit.
     ///
     /// # Errors

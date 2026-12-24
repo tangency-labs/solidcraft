@@ -180,3 +180,26 @@ fn acute_corner_over_hole_picked_with_another_corner_builds_as_each_alone() {
     let expected = hole_delta + other_delta;
     assert!(m.shells == 1 && (expected - added).abs() < 1e-6 * m.volume, "acute: added {added}, expected {expected}");
 }
+
+/// #32351: a cone boss is bored first, with the bore's rim 0.000001 to 0.0001 mm inside the circle where the round of the
+/// boss's top edge ends. The round is refused at no gap, and it takes off what it takes off the boss without the bore: it
+/// ends outside the bore, so the bore removes its own cylinder, 32 mm long, from both.
+#[test]
+fn a_top_round_ending_just_outside_a_bore_builds_at_every_gap() {
+    let top = [Vec3::new(8.76, 11.68, 32.0)];
+    let plate = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 8.0).unwrap();
+    let section = [[0.0, 0.0], [20.0, 0.0], [14.6, 24.0], [0.0, 24.0]];
+    let boss = crate::build::revolve_about_axis(Vec3::new(0.0, 0.0, 8.0), -Vec3::Z, &section).pop().unwrap();
+    let whole = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+    let rounded = measure(&fillet(&whole, &top, 3.0).unwrap()).unwrap().volume;
+    for gap in [1e-6, 5e-6, 1e-5, 2e-5, 3e-5, 4e-5, 5e-5, 1e-4] {
+        let radius = 12.2 - gap;
+        let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, radius, 34.0).unwrap();
+        let bored = boolean(&whole, &bore, BoolOp::Cut).unwrap().unwrap();
+        let out = fillet(&bored, &top, 3.0).unwrap_or_else(|e| panic!("gap {gap}: {e}"));
+        assert!(out.validity().is_empty(), "gap {gap}: {:?}", out.validity());
+        let m = measure(&out).unwrap();
+        let expected = rounded - std::f64::consts::PI * radius * radius * 32.0;
+        assert!(m.shells == 1 && (m.volume - expected).abs() < 1e-6 * expected, "gap {gap}: {} is not {expected}", m.volume);
+    }
+}

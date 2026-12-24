@@ -562,6 +562,17 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
             "surfaces/cov-reverse-normal-then-thicken-goes-down.json:b1",
             with(&[&plane]),
         ),
+        // a rational sheet face used on its reverse side: the turn's classes, plus its
+        // pcurves' points and its surface's net and knot lengths
+        (
+            "surfaces/stitch-half-turned-blunt-nose-to-its-mirror-image.json:b2",
+            with(&[&[
+                ".faces[*].loops[*].edges[*].pcurve.points[*][*]",
+                ".faces[*].surface.homogeneous: length",
+                ".faces[*].surface.u_knots: length",
+                ".faces[*].surface.v_knots: length",
+            ]]),
+        ),
     ] {
         out.insert(b.to_owned(), classes);
     }

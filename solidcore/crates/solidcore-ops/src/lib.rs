@@ -69,6 +69,7 @@ pub mod dome;
 mod dome_tests;
 pub mod dxf;
 pub mod edge_contacts;
+pub(crate) mod edge_convexity;
 pub mod emboss;
 pub mod endpoint_incidence;
 pub mod error;
@@ -166,6 +167,9 @@ pub mod sweep_definition;
 pub mod swept_volume;
 pub mod symmetry;
 pub mod tangent;
+pub mod terminals;
+#[cfg(test)]
+mod terminals_tests;
 pub mod threads;
 pub mod trim;
 pub mod tspline_attach;

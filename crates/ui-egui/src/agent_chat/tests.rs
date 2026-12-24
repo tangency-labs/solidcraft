@@ -14060,3 +14060,30 @@ fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_to
     assert_eq!(short, "100k / 200k (50%)");
     assert!(tip.contains("Context window: 200000"), "{tip}");
 }
+
+/// An agent program's New Design waits for the user while the design has unsaved changes, and a
+/// denied one leaves the design as it was; without changes it runs at once (#37034).
+#[test]
+fn an_agent_program_asks_before_replacing_unsaved_changes() {
+    let (mut app, _script, ctx) = app_with_script();
+    with_coding_agent(&mut app);
+    app.agent_chat.running_kind = Some(agents::Kind::Acp);
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    send(&mut app, &ctx, "start a new design".into());
+    let new_design = json!({"command": "file.new"});
+    // An empty design has nothing to lose.
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", new_design.clone())["ok"], true);
+    assert!(app.agent_chat.held.is_empty());
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(0.0))["ok"], true);
+    let reply = ask(&tx, "engine.execute", new_design);
+    pump_tools(&mut app);
+    app.drain_control(&ctx);
+    assert_eq!(app.agent_chat.held.len(), 1, "one question");
+    assert!(reply.try_recv().is_err(), "nothing runs until the user answers");
+    let id = app.agent_chat.held[0].id;
+    approve_with(&mut app, id, false, "");
+    app.drain_control(&ctx);
+    assert_eq!(reply.try_recv().unwrap()["ok"], false);
+    assert_eq!(app.session.doc.features.len(), 1, "the box is still there");
+}

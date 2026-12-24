@@ -2759,6 +2759,38 @@ impl Body {
         })?
     }
 
+    /// [`Body::face_normal_at_point`] for each `(face, point)` of `queries`, in their order,
+    /// under one lock and one rollback snapshot of the body. A query whose normal the kernel
+    /// cannot give (a singular normal, no material side there) is `None`, as one off its face
+    /// is, and the others are still answered.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an invalid face index or non-finite point; a cancel, or the work
+    /// budget spent (the body is rolled back).
+    pub fn face_normals_at_points(
+        &self,
+        order: &Order,
+        queries: &[(usize, [f64; 3])],
+    ) -> Result<Vec<Option<Normal>>> {
+        let queries = queries
+            .iter()
+            .map(|&(face, p)| Ok((order::face(order, face)?, point(p)?)))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("face_normals_at_points", self, |k, b| {
+            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            let mut out = Vec::with_capacity(queries.len());
+            for &(f, p) in &queries {
+                k.check_cancelled("face_normals_at_points")?;
+                match face_normal_in_body(k, b, f, p, tol) {
+                    Ok(n) => out.push(n),
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Ok(Err(e)),
+                    Err(_) => out.push(None),
+                }
+            }
+            Ok(Ok(out))
+        })?
+    }
+
     /// Where faces `a` and `b` cross at `p` (a point where they meet, as an imprint of one by the
     /// other finds it): `p` lies on both faces within `tolerance` ([`Body::point_on_face`]) and
     /// their unit normals there ([`Body::face_normal_at_point`]) are apart by more than the angle

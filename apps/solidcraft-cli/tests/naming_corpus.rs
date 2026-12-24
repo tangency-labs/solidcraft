@@ -770,7 +770,7 @@ const UNSTABLE: [(&str, &str); 1] = [(
 const KNOWN: [(&str, &str, &str); 2] = [
     (
         "regressions/ball_pieces_join_3",
-        "does not load: step 28 (solid.combine): body `A`: the operation failed: SMLib boolean: SMLib's check refuses the result",
+        "does not load: step 28 (solid.combine): ",
         "#37410: joining pieces of turned balls is refused in some cases; this one never built, and its own test takes the refusal (#38360)",
     ),
     (

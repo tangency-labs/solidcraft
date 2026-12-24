@@ -359,15 +359,8 @@ impl TSpline {
     /// point the user sees is added. On an atlas the squares are chart 0's
     /// ([`TSpline::split_squares_in`]).
     pub fn split_squares(&self, squares: &[[f64; 2]]) -> SplineResult<TSpline> {
-        if self.atlas.is_some() {
-            let list: Vec<(usize, [f64; 2])> = squares.iter().map(|&q| (0, q)).collect();
-            return self.split_squares_in(&list);
-        }
-        let mut out = self.clone();
-        for &[s, t] in squares {
-            out = out.split_square(s, t)?;
-        }
-        Ok(out)
+        let list: Vec<(usize, [f64; 2])> = squares.iter().map(|&q| (0, q)).collect();
+        self.split_squares_in(&list)
     }
 
     /// [`TSpline::split_squares`] with each square named by its chart and the parameter point in
@@ -384,53 +377,17 @@ impl TSpline {
     /// to analysis-suitability in the same edit, with any ring splits the closure needs first.
     /// The report names each star point ring-split, once per
     /// ring split, as numbered in the result, and the closure's lines.
+    ///
+    /// The picks are all read on this cage before any is split: those outside every star point's
+    /// rings are split as one edit, then each cluster's rings once, however many of its squares are
+    /// picked.
     pub fn split_squares_report(
         &self,
         squares: &[(usize, [f64; 2])],
     ) -> SplineResult<(TSpline, SplitReport)> {
-        let mut out = self.clone();
-        let mut refs: Vec<(usize, usize)> = Vec::new();
-        let mut closed = Vec::new();
-        let mut work = 0usize;
-        for &(chart, [s, t]) in squares {
-            let cluster = out.cluster_at(chart, [s, t])?;
-            if cluster.is_empty() {
-                out = out.split_one(chart, s, t)?;
-                continue;
-            }
-            refs.extend(cluster.iter().filter_map(|&k| out.star_ref(k)));
-            let (done, added, more) = out.ring_split_closed(&cluster, &mut work)?;
-            out = done;
-            closed.extend(added);
-            refs.extend(more);
-        }
-        if !refs.is_empty() {
-            out.within_points(refs.first().copied())?;
-        }
-        let round_star = refs
-            .iter()
-            .filter_map(|&(c, corner)| out.point_at_corner(c, corner))
-            .collect();
-        Ok((out, SplitReport { round_star, closed }))
-    }
-
-    /// One square of chart `chart` split in four, with its carries across joins.
-    fn split_one(&self, chart: usize, s: f64, t: f64) -> SplineResult<TSpline> {
-        match self.atlas.as_deref() {
-            None if chart == 0 => self.split_square(s, t),
-            None => invalid(format!("no chart {chart}")),
-            Some(atlas) => {
-                let mesh = atlas
-                    .charts
-                    .get(chart)
-                    .ok_or_else(|| SplineError::Invalid(format!("no chart {chart}")))?;
-                let mut edits = AtlasEdges::of(self, atlas);
-                let e = edits.charts.get_mut(chart).ok_or_else(missing_line)?;
-                split_in(e, mesh, s, t)?;
-                edits.carry_all()?;
-                edits.into_spline()
-            }
-        }
+        let (picks, clusters) = self.read_picks(squares)?;
+        let ways = vec![None; picks.len()];
+        self.cut_picks(&picks, &ways)?.ring_split_each(clusters)
     }
 
     /// The ring split of the cluster `stars` (indices into the star list; module notes, Star
@@ -549,12 +506,6 @@ impl TSpline {
         }
         edits.remove_all()?;
         edits.into_spline()
-    }
-
-    fn split_square(&self, s: f64, t: f64) -> SplineResult<TSpline> {
-        let mut g = Edges::of(self);
-        split_in(&mut g, &self.mesh, s, t)?;
-        g.into_spline(self.degree)
     }
 
     /// This T-spline with the squares that hold the parameter points `squares` made one. They must

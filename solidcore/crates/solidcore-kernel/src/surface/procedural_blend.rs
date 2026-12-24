@@ -87,7 +87,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
-use chamfer::{ChamferDefinition, ChamferSize};
+use chamfer::{ChamferDefinition, ChamferSize, StationSize};
 use record::{ChamferKindRecord, ChamferRecord, ChamferSizeRecord};
 
 const OP_CREATE: &str = "surface::procedural_blend::ProceduralBlend::create";
@@ -654,6 +654,11 @@ pub fn chamfer_to_db(c: &ChamferDefinition) -> (i64, [f64; 3]) {
     }
     if let Some([a, b]) = c.station_setbacks() {
         return (7, [a, b, c.wedge]);
+    }
+    // a distance and an angle held at every station: no definition stored holds one (its face is
+    // its net), and code 5, reserved for it, is refused by every reader rather than misread
+    if let Some(StationSize::Angle(held)) = c.station_size() {
+        return (5, [held.distance, held.angle, c.wedge]);
     }
     match c.size {
         ChamferSize::Distances([a, b]) => (0, [a, b, c.wedge]),

@@ -81,6 +81,16 @@
 //!   leaves the surface there and the start is skipped, as an empty step-off drop of
 //!   a several-solution start is; upstream's global solve ignores the bound, so it
 //!   always had a candidate. An empty drop not proved so stays the error.
+//! - **Breaks of a curve near the surface (#36885).** Upstream takes the 1 % of the
+//!   curve length within which it searches for projected boundary crossings as their
+//!   accuracy, too, so a curve running along a boundary nearer than that breaks where
+//!   it crosses nothing. Here a crossing must solve to `crossing_accuracy`, and its
+//!   boundary point must be a foot of the curve (`is_boundary_foot`), not the
+//!   farthest point across the surface.
+//! - **Start slightly off the surface (#36885).** Upstream drops nothing, and reports
+//!   nothing, for an interval whose start lies off the surface by more than the
+//!   tolerance. Here such a start of a curve that meets the surface elsewhere drops to
+//!   its nearest point (`nearest_start_feet`).
 //! - The `SM_DEBUG_CODE` drawing blocks and `Dump` are not ported. No recursion
 //!   depends on input; the seam search loop is bounded (19 steps) as upstream.
 
@@ -611,6 +621,92 @@ pub fn is_grazing_intersection(
     let t1 = tangent(curve1, param1)?;
     let t2 = tangent(curve2, param2)?;
     Ok(t1.is_parallel_to(t2, EFF_ZERO_DEG))
+}
+
+/// The accuracy a projected crossing of a dropped curve and a surface boundary must solve
+/// to, from the drop's tolerance and the search tolerance: neither, nor `SM_EFF_ZERO_SQRT`,
+/// may be exceeded. A real crossing solves far below it; a guess where the solve found
+/// nothing does not.
+fn crossing_accuracy(approx_tol: f64, search_tol: f64) -> f64 {
+    min2(min2(approx_tol, search_tol), EFF_ZERO_SQRT)
+}
+
+/// Whether the boundary point at `uv`, whose surface normal goes through `point`, is a foot
+/// of `point`: within `tol` of it, or a point from which the distance to `point` does not
+/// fall in any direction of the surface. The normal through a cylinder's axis meets the
+/// opposite wall, too, and that point, the farthest one, is no foot.
+///
+/// The second derivatives of half the squared distance along the surface are
+/// `E = Su.Su + gap.Suu`, `F = Su.Sv + gap.Suv` and `G = Sv.Sv + gap.Svv`, with `gap` from
+/// `point` to the surface; they are compared scaled by the lengths of `Su` and `Sv`. At a
+/// singular point, or where they do not evaluate, they say nothing, and the point is kept.
+///
+/// # Errors
+///
+/// Only an unported or cancelled surface evaluation's.
+fn is_boundary_foot(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    uv: Point2,
+    point: Point3,
+    tol: f64,
+) -> Result<bool> {
+    let Some([p, su, sv, suv, suu, svv]) = ignored(surface.evaluate_2nd_derivatives(
+        k,
+        uv,
+        uv_domain.u_left_eval(uv.x),
+        uv_domain.v_left_eval(uv.y),
+    ))?
+    else {
+        return Ok(true);
+    };
+    let gap = p - point;
+    if gap.length() <= tol {
+        return Ok(true);
+    }
+    let (uu, vv) = (su.length_squared(), sv.length_squared());
+    if uu < EFF_ZERO_SQ || vv < EFF_ZERO_SQ {
+        return Ok(true);
+    }
+    let e = 1.0 + gap.dot(suu) / uu;
+    let g = 1.0 + gap.dot(svv) / vv;
+    let f = su.dot(sv) + gap.dot(suv);
+    let determinant = e * g - f * f / (uu * vv);
+    Ok(e >= -EFF_ZERO_SQRT && g >= -EFF_ZERO_SQRT && determinant >= -EFF_ZERO_SQRT)
+}
+
+/// The nearest points of the surface to the start `point` of an interval that lies off the
+/// surface by more than the drop's tolerance, with both sides of a seam they are on (a
+/// start on a seam is told by its two points). Empty when the nearest point is not found.
+///
+/// # Errors
+///
+/// Those of the point solve and of the seam query.
+fn nearest_start_feet(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    point: Point3,
+) -> Result<Vec<Point2>> {
+    let mut feet = surface_global_point_solve(
+        k,
+        surface,
+        uv_domain,
+        SolverOperation::Minimize,
+        point,
+        EFF_ZERO,
+        None,
+        SolutionRequested::All,
+    )?;
+    if let [foot] = feet[..] {
+        for across in is_on_seam(k, surface, foot)?.unwrap_or_default() {
+            if uv_domain.contains_point(across, EFF_ZERO) {
+                feet.push(across);
+            }
+        }
+    }
+    Ok(feet)
 }
 
 // ---- the drop curve -----------------------------------------------------------------------
@@ -1261,16 +1357,38 @@ impl<'s> SurfaceDropCurve<'s> {
                 )?);
 
                 // (no solution keeps the extinct SmCrvOnSurf as its object)
-                curve.global_curve_solve::<NoObject>(
+                let mut found = curve.global_curve_solve::<NoObject>(
                     k,
                     &interval,
                     &srf_crv,
                     &srf_crv.natural_interval(),
                     SolverOperation::SurfaceProjectedIntersect,
                     cci_tol,
-                    &CurveSolveOptions::default(),
+                    &CurveSolveOptions {
+                        target_distance: Some(crossing_accuracy(approx_tol, cci_tol)),
+                        ..CurveSolveOptions::default()
+                    },
                     SolutionRequested::All,
-                )?
+                )?;
+
+                // keep the crossings whose boundary point is a foot of the curve
+                for at in (0..found.len()).rev() {
+                    let sol = found.at(at)?;
+                    if sol.solution_type != SolutionType::SingleValue {
+                        continue;
+                    }
+                    let point = curve.evaluate_point(k, sol.start.param(0)?)?;
+                    // (the boundary's UV line runs from pt0 to pt1 over [0, 1])
+                    let along = sol.start.param(1)?;
+                    let uv = Point2::new(
+                        pt0.x + along * (pt1.x - pt0.x),
+                        pt0.y + along * (pt1.y - pt0.y),
+                    );
+                    if !is_boundary_foot(k, surface, &uv_domain, uv, point, approx_tol)? {
+                        found.remove_at(at, 1);
+                    }
+                }
+                found
             };
 
             // add every intersection point to the m_pCurveBreaks array
@@ -1331,6 +1449,9 @@ impl<'s> SurfaceDropCurve<'s> {
         }
         self.curve_breaks = Some(breaks.clone());
 
+        // whether the curve meets the surface at some break (`None`: not looked at yet)
+        let mut meets_surface: Option<bool> = None;
+
         // for every CurveBreak interval (bounded by [ii-1,ii] BreakPoint pair)
         let mut ii = 1usize;
         while ii < breaks.len() {
@@ -1385,6 +1506,41 @@ impl<'s> SurfaceDropCurve<'s> {
                 max_drop_dist,
                 SolutionRequested::All,
             )?;
+
+            // A start off the surface by more than the tolerance, of a curve near the surface
+            // that meets it elsewhere, drops to its nearest point: its interval drops (its
+            // midPoint did), and nothing else would drop it or say that it is missing. (A
+            // curve that meets the surface at no break has no start at all, and is dropped
+            // whole by `interior_curves`.)
+            if solutions.is_empty() && !self.curve_is_on_surface {
+                let meets = if let Some(meets) = meets_surface {
+                    meets
+                } else {
+                    let mut meets = false;
+                    for &at in &breaks {
+                        let point = curve.evaluate_point(k, at)?;
+                        meets = !surface_global_point_solve(
+                            k,
+                            surface,
+                            &uv_domain,
+                            SolverOperation::Intersect,
+                            point,
+                            approx_tol,
+                            None,
+                            SolutionRequested::All,
+                        )?
+                        .is_empty();
+                        if meets {
+                            break;
+                        }
+                    }
+                    meets_surface = Some(meets);
+                    meets
+                };
+                if meets {
+                    solutions = nearest_start_feet(k, surface, &uv_domain, start)?;
+                }
+            }
 
             let mut at_seam = false;
             let mut surf_u_closed = false;
@@ -2644,5 +2800,204 @@ mod tests {
             singular_step_off(&[p], EmptyAnswer::Unproved, 3).unwrap(),
             Some(p)
         );
+    }
+
+    /// The wall of a tube of radius `r` about z from z = 0 to `h`: four quarter arcs in `u`
+    /// over `[0, 1]` from the seam at angle 0, and the height in `v` over `[0, h]`.
+    fn tube_wall(r: f64, h: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let net: Vec<Vec<CPoint>> = [
+            (r, 0.0, 1.0),
+            (r, r, w),
+            (0.0, r, 1.0),
+            (-r, r, w),
+            (-r, 0.0, 1.0),
+            (-r, -r, w),
+            (0.0, -r, 1.0),
+            (r, -r, w),
+            (r, 0.0, 1.0),
+        ]
+        .into_iter()
+        .map(|(x, y, wt)| {
+            vec![
+                CPoint::new(x * wt, y * wt, 0.0, wt),
+                CPoint::new(x * wt, y * wt, h * wt, wt),
+            ]
+        })
+        .collect();
+        let u = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let nurb =
+            crate::nurbs::srf_basic::Surface::new(net, 2, 1, u, vec![0.0, 0.0, h, h]).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The closed cubic spline with one span between neighbours of `n` points spaced evenly
+    /// round the circle of radius `r`, the first at `first` steps of `2 pi / n`, over `[0, n]`,
+    /// whose height at the point at the angle `a` is `mid + wave * cos(a)`.
+    ///
+    /// With `t = 2 pi / n`, the uniform cubic B-spline of control points `P_i` is at
+    /// `(P_(i-1) + 4 P_i + P_(i+1)) / 6` at its knot `i`. Control points at the angles `i t`
+    /// on a circle of radius `c` so give `c (4 + 2 cos t) / 6` there: `c = 6 r / (4 + 2 cos t)`
+    /// meets the points, and the same factor makes the heights' wave. Clamped at its two ends,
+    /// the spline's control points are its start, `(2 P_0 + P_1) / 3`, `P_1` to `P_(n-1)`,
+    /// `(P_(n-1) + 2 P_n) / 3` and its end.
+    fn ring(r: f64, n: u32, first: f64, mid: f64, wave: f64) -> Curve {
+        use crate::math::det;
+        use crate::nurbs::math::{CPoint, NOW};
+        let step = 2.0 * std::f64::consts::PI / f64::from(n);
+        let scale = 6.0 / (4.0 + 2.0 * det::cos(step));
+        let control = |i: u32| {
+            let a = (f64::from(i % n) + first) * step;
+            Vec3::new(
+                r * scale * det::cos(a),
+                r * scale * det::sin(a),
+                mid + wave * scale * det::cos(a),
+            )
+        };
+        let end = (1.0 / 6.0) * (control(n - 1) + 4.0 * control(0) + control(1));
+        let mut points = vec![end, (1.0 / 3.0) * (2.0 * control(0) + control(1))];
+        points.extend((1..n).map(control));
+        points.push((1.0 / 3.0) * (control(n - 1) + 2.0 * control(0)));
+        points.push(end);
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..n).map(f64::from));
+        knots.extend([f64::from(n); 4]);
+        let points = points
+            .into_iter()
+            .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
+            .collect();
+        Curve::from(BSplineCurve::from_nurb(
+            crate::nurbs::crv_basic::Curve::new(points, 3, knots).unwrap(),
+            3,
+            false,
+        ))
+    }
+
+    /// The breaks of `curve` dropped onto the wall `s` as a curve near it, and the parameter
+    /// intervals its UV curves cover, in order. Every UV curve is checked to lift to the point of
+    /// the wall (radius `r`) square to the curve's point, at the same height.
+    fn breaks_and_pieces(s: &Surface, r: f64, curve: &Curve) -> (Vec<f64>, Vec<[f64; 2]>) {
+        let k = &Kernel::default();
+        let tol = 1e-6;
+        let d = s.natural_uv_domain_with_nurb(k).unwrap();
+        let mut drop = SurfaceDropCurve::new(k, s, &d, curve, &curve.natural_interval()).unwrap();
+        drop.set_curve_is_on_surface(false);
+        let mut cache =
+            crate::intersect::surface_tracer::tracer_surface_cache::<NoObject>(k, &drop.base)
+                .unwrap();
+        let out = drop
+            .drop_trace(k, &mut cache, Some(tol), None, None)
+            .unwrap();
+        let mut pieces = Vec::new();
+        for uv in &out.uv_curves {
+            let ivl = uv.natural_interval();
+            for i in 0..=20 {
+                let t = ivl.evaluate(f64::from(i) / 20.0);
+                let at = uv.evaluate_point(k, t).unwrap();
+                let lifted = s.evaluate_point(k, Point2::new(at.x, at.y)).unwrap();
+                let p = curve.evaluate_point(k, t).unwrap();
+                let radius = crate::math::det::hypot(p.x, p.y);
+                let foot = Vec3::new(r * p.x / radius, r * p.y / radius, p.z);
+                assert!(
+                    lifted.distance(foot) < 5.0 * tol,
+                    "at {t}: {lifted:?} {foot:?}"
+                );
+            }
+            pieces.push([ivl.min(), ivl.max()]);
+        }
+        pieces.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        (drop.curve_breaks.clone().unwrap(), pieces)
+    }
+
+    fn assert_near(got: &[f64], want: &[f64]) {
+        assert_eq!(got.len(), want.len(), "{got:?} against {want:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-6, "{got:?} against {want:?}");
+        }
+    }
+
+    /// #36885: a ring 0.7 above the rim of a tube of radius 20 crosses neither rim, so only its
+    /// own ends, on the seam, break it, however few points it goes through, though the rim is
+    /// nearer than 1 % of its length (1.26). It drops whole.
+    #[test]
+    fn a_ring_close_to_a_rim_breaks_only_at_its_ends() {
+        let s = tube_wall(20.0, 20.0);
+        for n in [16, 32] {
+            for d in [0.7, 0.8] {
+                let end = f64::from(n);
+                let (breaks, pieces) = breaks_and_pieces(&s, 20.0, &ring(20.0, n, 0.0, d, 0.0));
+                assert_near(&breaks, &[0.0, end]);
+                assert_near(&pieces.concat(), &[0.0, end]);
+            }
+        }
+    }
+
+    /// A ring that starts half a step past the seam meets the seam half a step before its end, in
+    /// the middle of a span, where it lies inside the wall by more than the tolerance: both its
+    /// ends and the seam break it, and both pieces drop.
+    #[test]
+    fn a_ring_that_meets_the_seam_off_the_wall_drops_whole() {
+        let s = tube_wall(20.0, 20.0);
+        let (breaks, pieces) = breaks_and_pieces(&s, 20.0, &ring(20.0, 16, 0.5, 0.7, 0.0));
+        assert_near(&breaks, &[0.0, 15.5, 16.0]);
+        assert_near(&pieces.concat(), &[0.0, 15.5, 15.5, 16.0]);
+    }
+
+    /// The height `0.05 cos(a)` passes the rim at z = 0 at a quarter and three quarters of the
+    /// turn, at 0.05 / 20 of a radian (0.14 degrees): by the ring's symmetry about those points
+    /// exactly at 4 and 12 of its 16 spans. Both crossings break it, and the parts above the rim
+    /// drop. A ring crossing steeply (height `5 cos(a)`) breaks there as well.
+    #[test]
+    fn a_ring_across_a_rim_breaks_where_it_crosses() {
+        let s = tube_wall(20.0, 20.0);
+        for wave in [0.05, 5.0] {
+            let (breaks, pieces) = breaks_and_pieces(&s, 20.0, &ring(20.0, 16, 0.0, 0.0, wave));
+            assert_near(&breaks, &[0.0, 4.0, 12.0, 16.0]);
+            assert_near(&pieces.concat(), &[0.0, 4.0, 12.0, 16.0]);
+        }
+    }
+
+    /// The height `0.5 + 0.5 cos(a)` touches the rim at z = 0 at half the turn, at 8 of 16
+    /// spans, and is above it elsewhere. Whether or not the touching point breaks the ring, no
+    /// other point does, and the pieces cover all of it.
+    #[test]
+    fn a_ring_touching_a_rim_drops_whole() {
+        let s = tube_wall(20.0, 20.0);
+        let (breaks, pieces) = breaks_and_pieces(&s, 20.0, &ring(20.0, 16, 0.0, 0.5, 0.5));
+        assert!(
+            breaks
+                .iter()
+                .all(|t| [0.0, 8.0, 16.0].iter().any(|w| (t - w).abs() < 1e-2)),
+            "{breaks:?}"
+        );
+        assert_eq!(pieces.first().unwrap()[0], 0.0);
+        assert_eq!(pieces.last().unwrap()[1], 16.0);
+        for pair in pieces.windows(2) {
+            assert!((pair[0][1] - pair[1][0]).abs() < 1e-9, "{pieces:?}");
+        }
+    }
+
+    /// The normal of the wall at (20, 0, 5) goes through the axis: that point is the nearest one
+    /// of the wall to (19, 0, 5) and to (25, 0, 5), and the farthest one round the wall from
+    /// (-20, 0, 5), 40 away.
+    #[test]
+    fn the_opposite_wall_is_no_foot() {
+        let k = &Kernel::default();
+        let s = tube_wall(20.0, 20.0);
+        let d = s.natural_uv_domain_with_nurb(k).unwrap();
+        let foot = |x: f64, tol: f64| {
+            let uv = Point2::new(0.0, 5.0);
+            is_boundary_foot(k, &s, &d, uv, Vec3::new(x, 0.0, 5.0), tol).unwrap()
+        };
+        assert!(foot(20.0, 1e-6));
+        assert!(foot(19.0, 1e-6));
+        assert!(foot(25.0, 1e-6));
+        assert!(!foot(-20.0, 1e-6));
+        // a drop that takes points as far off as this one takes this foot, too
+        assert!(foot(-20.0, 50.0));
     }
 }

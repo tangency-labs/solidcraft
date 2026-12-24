@@ -1,0 +1,1 @@
+offset: a curved wall moved beside a kept spline or swept face (a spring's wall beside its flank) extends the faces around it by up to a sixteenth more, so their fitted edges can differ within tolerance (#37800)

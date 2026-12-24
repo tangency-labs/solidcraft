@@ -81,7 +81,8 @@ impl OpenSteps {
         // for geometry the signature does not cover.
         let signed = file.signed;
         // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
-        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true);
+        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true)
+            .map(|kept| kept.unless_doubled(&doc));
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
@@ -243,7 +244,7 @@ impl OpenSteps {
         // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
         let mut opened = opened;
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
-        if !rebuild && opened.doc.pieces_named_before {
+        if !rebuild && opened.doc.has_names_to_settle() {
             let saved = self.stale.as_ref().or(self.taken.as_ref()).or(self.names.as_ref());
             self.linked.extend(super::super::piece_names::settle(&mut opened, saved));
         }

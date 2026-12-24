@@ -1260,12 +1260,16 @@ fn crossing_leaves_a_sliver(start: &DropPt, end: &DropPt, crossing: &DropPt) -> 
 }
 
 /// Not upstream: whether the span from `start` to `end`, the drop points of two knots of the
-/// dropped curve, is no longer than the pole tolerance of `SmBSplineCurve::Test #15`, so that
-/// it would be refused as `Bad Repeated CPts` as the pieces of [`crossing_leaves_a_sliver`]
-/// are. A round's contact line has such knots, a few 1e-9 apart, where the net it is made on
-/// has them.
+/// dropped curve, is so short that the two knots are one but for rounding: a tenth of the pole
+/// tolerance of `SmBSplineCurve::Test #15`, which refuses it as `Bad Repeated CPts` as it does
+/// the pieces of [`crossing_leaves_a_sliver`]. A round's contact line has such knots, 2e-9 to
+/// 7e-9 apart, where the net it is made on has them.
+///
+/// Two knots about the pole tolerance apart stay (solidcraft#39078): on the rim of a plate cut
+/// by an ellipse and chamfered all round, two lie 0.99999e-6 apart, and with a span over both
+/// the chamfer is refused as not a closed solid, where it builds with them kept.
 fn knots_leave_a_sliver(start: &DropPt, end: &DropPt) -> bool {
-    end.uv_pd[0].distance(start.uv_pd[0]) <= ZONE_TOL_3D / 10.0
+    end.uv_pd[0].distance(start.uv_pd[0]) <= ZONE_TOL_3D / 100.0
 }
 
 /// Not upstream: whether `end`, the drop point of a curve knot reached from `start`, lies
@@ -5766,9 +5770,10 @@ mod tests {
     /// Two knots of the dropped curve all but on one another, inside it: the parabola
     /// `u = t`, `v = t^2 / 8` on [`bilinear_plane`], in pieces with knots at `1` and `1 + gap`.
     /// A span between them has its four control points within `gap`, which
-    /// `SmBSplineCurve::Test #15` refuses under its pole tolerance of `1e-6`: the walk runs on
-    /// past the second knot there. Farther apart both knots stay, and so do two close ones
-    /// where the curve changes speed at the second.
+    /// `SmBSplineCurve::Test #15` refuses under its pole tolerance of `1e-6`: where the two are
+    /// one but for rounding, a tenth of that, the walk runs on past the second knot. Farther
+    /// apart both knots stay, also just inside the pole tolerance (solidcraft#39078), and so do
+    /// two close ones where the curve changes speed at the second.
     #[test]
     fn two_curve_knots_all_but_on_one_another_leave_no_sliver_span() {
         let k = Kernel::default();
@@ -5809,7 +5814,7 @@ mod tests {
             assert!(worst < 1e-6, "{worst} off the exact UV curve");
             uv.knots(&k, None).unwrap().0
         };
-        for gap in [4e-9, 5e-7] {
+        for gap in [4e-9, 5e-8] {
             let knots = trim(gap, 2.0);
             assert!(knots.contains(&1.0), "{gap}: {knots:?}");
             assert!(
@@ -5817,7 +5822,7 @@ mod tests {
                 "{gap}: {knots:?}"
             );
         }
-        for (gap, end) in [(1e-3, 2.0), (5e-7, 3.0)] {
+        for (gap, end) in [(1e-3, 2.0), (9.7e-7, 2.0), (5e-7, 2.0), (5e-8, 3.0)] {
             let knots = trim(gap, end);
             assert!(
                 knots.contains(&1.0) && knots.contains(&(1.0 + gap)),

@@ -1047,8 +1047,11 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     {
         return Err(invalid("array lengths"));
     }
+    // How many shells there are is not capped, as in `Brep::validate_built`: these arrays are a body
+    // already in memory, and `b::MAX_SHELLS` bounds a record from outside the kernel. Loose sheets on
+    // their way into a sew are a shell each, thousands for a large Form (#38761).
     let n_shells = flat.i(SHELL_FACEUSE_COUNT).len();
-    if n_shells > 2 * b::MAX_SHELLS || flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells || flat.i(SHELL_POINT_TYPE).len() != n_shells {
+    if flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells || flat.i(SHELL_POINT_TYPE).len() != n_shells {
         return Err(invalid("shell arrays"));
     }
     if flat.i(SHELL_WIRE_EDGE_COUNT).iter().any(|c| *c != 0) || flat.i(SHELL_POINT_TYPE).iter().any(|c| *c != 0) {

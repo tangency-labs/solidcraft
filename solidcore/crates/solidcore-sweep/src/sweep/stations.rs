@@ -99,6 +99,7 @@
 use crate::curve::curve::Curve;
 use crate::error::mass::MassFailure;
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3};
@@ -893,12 +894,15 @@ pub(crate) fn transpose_rotation(r: &Map) -> Map {
     ]
 }
 
-/// Where `rail` crosses the plane through `p` square to the unit `t`, and its parameter there:
-/// the root in its parameter of its signed distance from the plane, taken span by span in
-/// Bernstein form.
-/// Refused unless exactly one root, at which the distance changes sign over the rail (a touch
-/// is not a crossing), and refused where the roots could not be isolated.
-pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Result<(f64, Point3)> {
+/// The roots of a rail's signed distance from a plane ([`rail_plane_roots`]).
+struct RailPlaneRoots {
+    /// The rail's parameters there, each once.
+    roots: Vec<f64>,
+    /// The signed distances at the rail's two ends, 0 for an end in the plane.
+    ends: Option<(f64, f64)>,
+}
+
+fn rail_plane_roots(rail: &Curve, p: Point3, t: Vec3) -> Result<RailPlaneRoots> {
     let base = rail
         .b_spline_base()
         .ok_or_else(|| unsupported("a guide rail with no NURBS form"))?;
@@ -999,6 +1003,16 @@ pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Res
             }
         }
     }
+    Ok(RailPlaneRoots { roots, ends })
+}
+
+/// Where `rail` crosses the plane through `p` square to the unit `t`, and its parameter there:
+/// the root in its parameter of its signed distance from the plane, taken span by span in
+/// Bernstein form.
+/// Refused unless exactly one root, at which the distance changes sign over the rail (a touch
+/// is not a crossing), and refused where the roots could not be isolated.
+pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Result<(f64, Point3)> {
+    let RailPlaneRoots { roots, ends } = rail_plane_roots(rail, p, t)?;
     match roots.as_slice() {
         [x] => {
             // one root, but a crossing only where the distance changes sign over the rail: a
@@ -1013,6 +1027,105 @@ pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Res
         }
         [] => Err(invalid(
             "a guide rail that does not reach a station's plane: it must run the path's length",
+        )),
+        _ => Err(invalid(
+            "a guide rail that crosses a station's plane more than once",
+        )),
+    }
+}
+
+/// The parameters, ascending, where `rail` crosses the plane through `p` square to the unit `t`:
+/// the roots of its signed distance with the rail on different sides before and after. A root
+/// the rail comes back from to the side it came from is a touch and is left out; one at the
+/// rail's own end is kept.
+/// Refuses a rail that never reaches the plane, lies in it, only touches it, or runs too near
+/// it to isolate its roots.
+fn rail_crossing_parameters(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Result<Vec<f64>> {
+    let RailPlaneRoots { mut roots, ends } = rail_plane_roots(rail, p, t)?;
+    if roots.is_empty() {
+        return Err(invalid(
+            "a guide rail that does not reach a station's plane: it must run the path's length",
+        ));
+    }
+    roots.sort_by(f64::total_cmp);
+    // the rail's side of the plane before the first root, between each two and after the last
+    let (start, end) = ends.unwrap_or((0.0, 0.0));
+    let mut sides = vec![start];
+    for pair in roots.windows(2) {
+        if let [a, b] = *pair {
+            let between = rail.evaluate_point(k, a + 0.5 * (b - a))?;
+            sides.push((between - p).dot(t));
+        }
+    }
+    sides.push(end);
+    let crossings: Vec<f64> = roots
+        .into_iter()
+        .zip(sides.windows(2))
+        .filter(|(_, around)| {
+            !matches!(**around, [before, after]
+                if (before > 0.0 && after > 0.0) || (before < 0.0 && after < 0.0))
+        })
+        .map(|(x, _)| x)
+        .collect();
+    if crossings.is_empty() {
+        return Err(invalid(
+            "a guide rail touching a station's plane without crossing it",
+        ));
+    }
+    Ok(crossings)
+}
+
+/// Every crossing of `rail` with the plane through `p` square to the unit `t`, touches left out
+/// ([`rail_crossing_parameters`], whose refusals it has).
+pub(crate) fn rail_crossings_all(
+    k: &Kernel,
+    rail: &Curve,
+    p: Point3,
+    t: Vec3,
+) -> Result<Vec<(f64, Point3)>> {
+    rail_crossing_parameters(k, rail, p, t)?
+        .into_iter()
+        .map(|x| Ok((x, rail.evaluate_point(k, x)?)))
+        .collect()
+}
+
+/// The one crossing of `rail` with the plane through `p` square to the unit `t` inside the
+/// parameter interval `bracket` (unordered endpoints). With none inside, the one the rail runs
+/// on to from an end of the interval within a length of `reach`, proved: a rail meets its
+/// sections within the loft's tolerance, so a station beside a section may cross it a hair past
+/// there. A crossing near that end where the rail comes back after going away is not it.
+pub(crate) fn rail_crossing_in(
+    k: &Kernel,
+    rail: &Curve,
+    p: Point3,
+    t: Vec3,
+    bracket: (f64, f64),
+    reach: f64,
+) -> Result<(f64, Point3)> {
+    /// The most pieces the rail is halved into to prove its length past the interval.
+    const MOST_PIECES: usize = 1 << 10;
+    let (lo, hi) = (bracket.0.min(bracket.1), bracket.0.max(bracket.1));
+    let mut inside = Vec::new();
+    let mut beside = Vec::new();
+    for (x, hit) in rail_crossings_all(k, rail, p, t)? {
+        if lo <= x && x <= hi {
+            inside.push((x, hit));
+            continue;
+        }
+        let past = if x < lo {
+            Extent1d::from_min_max(x, lo)
+        } else {
+            Extent1d::from_min_max(hi, x)
+        };
+        if rail.proved_length_at_most(k, &past, reach, MOST_PIECES)? == Some(true) {
+            beside.push((x, hit));
+        }
+    }
+    let found = if inside.is_empty() { beside } else { inside };
+    match found.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(invalid(
+            "a guide rail that does not cross a station's plane between the sections beside it",
         )),
         _ => Err(invalid(
             "a guide rail that crosses a station's plane more than once",

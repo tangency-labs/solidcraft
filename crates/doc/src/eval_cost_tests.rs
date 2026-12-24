@@ -14620,7 +14620,7 @@ fn on_curve(curve: &str, at: f64) -> LoftConnectorPoint {
 /// names the connector and the section, instead of dropping the connector (#16528).
 #[test]
 fn a_loft_connector_on_a_deleted_curve_fails_the_loft_naming_it() {
-    let connector = LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.25)] };
+    let connector = LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.25)], nearest: false };
     let (mut doc, loft, top) = circle_loft(vec![connector], [None, None]);
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -14643,7 +14643,7 @@ fn an_untouched_loft_saves_as_before_and_shape_control_reads_back() {
     let text = plain.to_json();
     assert!(!text.contains("\"connectors\"") && !text.contains("\"leave\""), "{text}");
     assert_eq!(Document::from_json(&text).unwrap().to_json(), text);
-    let connectors = vec![LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.5)] }];
+    let connectors = vec![LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.5)], nearest: false }];
     let leave = [Some(LoftEndLeave { angle: 20.0, strength: 1.5 }), None];
     let (shaped, loft, _) = circle_loft(connectors.clone(), leave);
     let reopened = Document::from_json(&shaped.to_json()).unwrap();

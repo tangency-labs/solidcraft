@@ -3,6 +3,7 @@
 //! the solver can use it with trial values.
 
 use cad_geom::det::DetMath;
+use cad_geom::polyline::{point_segment_distance, segment_side};
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
@@ -829,18 +830,98 @@ pub fn spline_end_tangent(p: &[Vec2], control: bool, at_end: bool) -> Option<Vec
 
 /// Signed distance from `q` to a polyline (positive on the left of the nearest segment).
 pub fn polyline_signed_dist(poly: &[Vec2], q: Vec2) -> f64 {
+    #[cfg(test)]
+    dist_work::add(poly.len().saturating_sub(1), poly.len().saturating_sub(1));
     let mut best = (f64::INFINITY, 1.0);
     for w in poly.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let d = b - a;
-        let l2 = d.len2();
-        let t = if l2 > 0.0 { ((q - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-        let dist = q.dist(a + d * t);
+        let dist = point_segment_distance(q, a, b);
         if dist < best.0 {
-            best = (dist, if d.cross(q - a) >= 0.0 { 1.0 } else { -1.0 });
+            best = (dist, segment_side(q, a, b));
         }
     }
     best.0 * best.1
+}
+
+/// Segments of a polyline that share one bounding box in [`polyline_signed_dists`].
+const DIST_CHUNK: usize = 16;
+
+/// Consecutive segments of a polyline (the first is its segment `first`) and their bounding box.
+struct Chunk<'a> {
+    first: usize,
+    points: &'a [Vec2],
+    bounds: cad_geom::Aabb2,
+}
+
+/// [`polyline_signed_dist`] of each of `points`, the same to the last bit. Segments whose
+/// bounding box is farther off than one already measured are passed over, and each point starts
+/// at the segments nearest the point before it: along a curve's samples, few are left to measure
+/// (#38663).
+pub(crate) fn polyline_signed_dists(poly: &[Vec2], points: &[Vec2]) -> Vec<f64> {
+    #[cfg(test)]
+    dist_work::add(0, points.len() * poly.len().saturating_sub(1));
+    let chunks: Vec<Chunk<'_>> = (0..poly.len().saturating_sub(1))
+        .step_by(DIST_CHUNK)
+        .filter_map(|first| {
+            let points = poly.get(first..(first + DIST_CHUNK + 1).min(poly.len()))?;
+            let mut bounds = cad_geom::Aabb2::EMPTY;
+            points.iter().for_each(|p| bounds.add(*p));
+            Some(Chunk { first, points, bounds })
+        })
+        .collect();
+    let size = |p: &Vec2| p.x.abs().max(p.y.abs());
+    let scale = poly.iter().map(size).fold(0.0, f64::max);
+    let mut near = 0;
+    points
+        .iter()
+        .map(|&q| {
+            let scale = scale.max(size(&q));
+            // The least distance, its side and its segment: of equal ones the first, as there.
+            let mut best = (f64::INFINITY, 1.0, usize::MAX);
+            let start = near;
+            let others = chunks.iter().enumerate().filter(|(k, _)| *k != start);
+            for (k, chunk) in chunks.get(start).map(|c| (start, c)).into_iter().chain(others) {
+                // Room for the rounding of the measured distances, far above it.
+                let reach = best.0 + 1e-12 * (best.0 + scale);
+                let skip = chunk.bounds.distance2_to(q) > reach * reach;
+                #[cfg(test)]
+                dist_work::add(1 + if skip { 0 } else { chunk.points.len().saturating_sub(1) }, 0);
+                if skip {
+                    continue;
+                }
+                for (i, w) in chunk.points.windows(2).enumerate() {
+                    let [a, b] = w else { continue };
+                    let dist = point_segment_distance(q, *a, *b);
+                    let i = chunk.first + i;
+                    if dist < best.0 || (dist == best.0 && dist.is_finite() && i < best.2) {
+                        best = (dist, segment_side(q, *a, *b), i);
+                        near = k;
+                    }
+                }
+            }
+            best.0 * best.1
+        })
+        .collect()
+}
+
+/// The work of the polyline distances on this thread, for tests that bound it.
+#[cfg(test)]
+pub(crate) mod dist_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn add(measured: usize, pairs: usize) {
+        WORK.with(|c| c.set((c.get().0 + measured, c.get().1 + pairs)));
+    }
+
+    /// The segments measured and bounding boxes tested, and the pairs of a point and a segment
+    /// asked about, since the last call.
+    pub(crate) fn take() -> (usize, usize) {
+        WORK.with(|c| c.replace((0, 0)))
+    }
 }
 
 #[cfg(test)]
@@ -1038,5 +1119,58 @@ mod tests {
         assert!(c.iter().all(|q| (q.len() - 10.0).abs() < 1e-9));
         let e = ellipse_polyline(Vec2::ZERO, Vec2::new(5.0, 0.0), 2.0);
         assert!(e.iter().all(|q| ((q.x / 5.0).det_powi(2) + (q.y / 2.0).det_powi(2) - 1.0).abs() < 1e-9));
+    }
+
+    /// #38663: the distances of many points at once are those of one point at a time, to the last
+    /// bit: along a wave (as a tangency's samples run), on ties (a closed square from its centre
+    /// and corners, a grid whose segments repeat), far from the origin, with values that are not
+    /// finite, and for polylines of every length around a chunk's.
+    #[test]
+    fn distances_of_many_points_match_one_at_a_time_bit_for_bit() {
+        let wave = |n: usize, x0: f64| -> Vec<Vec2> { (0..n).map(|i| Vec2::new(x0 + 0.1 * i as f64, 6.0 * (0.05 * i as f64).det_sin())).collect() };
+        let mut rng = crate::tests::Lcg(38663);
+        let mut scatter = |n: usize, whole: bool| -> Vec<Vec2> {
+            (0..n)
+                .map(|_| {
+                    let (x, y) = (rng.range(0.0, 5.0), rng.range(0.0, 5.0));
+                    if whole { Vec2::new(x.floor(), y.floor()) } else { Vec2::new(x, y) }
+                })
+                .collect()
+        };
+        let square: Vec<Vec2> = (0..=80)
+            .map(|i| {
+                let t = f64::from(i % 20);
+                match i / 20 % 4 {
+                    0 => Vec2::new(t, 0.0),
+                    1 => Vec2::new(20.0, t),
+                    2 => Vec2::new(20.0 - t, 20.0),
+                    _ => Vec2::new(0.0, 20.0 - t),
+                }
+            })
+            .collect();
+        let mut on_square = vec![Vec2::new(10.0, 10.0), Vec2::new(-3.0, -3.0)];
+        on_square.extend(&square);
+        let grid = scatter(150, true);
+        let mut odd = scatter(100, false);
+        odd[20].x = f64::NAN;
+        odd[40].y = f64::INFINITY;
+        odd[60] = Vec2::new(-1e300, 1e300);
+        let far = |p: Vec<Vec2>| p.into_iter().map(|p| p + Vec2::new(1e7, -1e7)).collect::<Vec<_>>();
+        let mut cases = vec![
+            (wave(601, 60.0), wave(601, 0.0)),
+            (wave(300, 0.0), wave(300, 0.0)),
+            (far(wave(200, 20.0)), far(wave(200, 0.0))),
+            (square, on_square),
+            (grid.clone(), grid),
+            (scatter(200, false), scatter(200, false)),
+            (odd.clone(), odd.clone()),
+            (wave(100, 0.0), odd),
+        ];
+        cases.extend((0..36).map(|n| (wave(n, 1.0), wave(20, 0.0))));
+        for (case, (poly, points)) in cases.iter().enumerate() {
+            let one: Vec<u64> = points.iter().map(|q| polyline_signed_dist(poly, *q).to_bits()).collect();
+            let many: Vec<u64> = polyline_signed_dists(poly, points).into_iter().map(f64::to_bits).collect();
+            assert_eq!(many, one, "case {case}");
+        }
     }
 }

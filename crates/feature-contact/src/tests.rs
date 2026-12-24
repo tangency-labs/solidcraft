@@ -607,7 +607,7 @@ fn a_section_without_one_of_its_loops_is_refused() {
     let body = joined(&joined(&holed, &round(38.0, 15.0, 5.0, 10.0, 16.0)), &plate(rect(48.0, 8.0, 9.0, 9.0), Vec::new(), 10.0, 16.0));
     assert_layers(&body, &[(10.0, 16.0, 25.0 * PI + 81.0), (0.0, 10.0, 1800.0 - 16.0 * PI - 64.0)]);
     let read = outlines(&body);
-    let surfaces: Vec<_> = (0..body.face_count()).map(|f| face_surface(&body, f).unwrap()).collect();
+    let surfaces: Vec<_> = (0..body.face_count()).map(|f| Some(face_surface(&body, f).unwrap())).collect();
     let traces = traces(&body, &surfaces, &read[0].plane).unwrap();
     for layer in &read[0].layers {
         let level = 0.5 * (layer.lo + layer.hi);
@@ -961,4 +961,76 @@ fn scattered_pairs_with_holes_across_are_decided_as_their_solids() {
         }
     }
     assert!(seen[0] > 15 && seen[1] > 15 && seen[2] < seen[0] + seen[1], "{seen:?}");
+}
+
+/// A plate 5 thick whose nose is one cubic from (5, -5) to (5, 5), furthest out in its middle, at
+/// (8.75, 0); its wall is swept from a spline.
+fn nosed_plate() -> Body {
+    let v = Vec2::new;
+    let outer = Loop2 {
+        segs: vec![
+            Seg2::Line { a: v(0.0, -5.0), b: v(5.0, -5.0) },
+            Seg2::Cubic { p0: v(5.0, -5.0), p1: v(10.0, -3.0), p2: v(10.0, 3.0), p3: v(5.0, 5.0) },
+            Seg2::Line { a: v(5.0, 5.0), b: v(0.0, 5.0) },
+            Seg2::Line { a: v(0.0, 5.0), b: v(0.0, -5.0) },
+        ],
+    };
+    plate(outer, Vec::new(), 0.0, 5.0)
+}
+
+/// The furthest along x a layer's outline reaches.
+fn furthest_x(layer: &Layer) -> f64 {
+    layer.segs.iter().map(|(_, b)| b.max.x).fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// A plate with a spline nose is read along its thickness as one layer, held between an outline that
+/// reaches past the nose and one that stops short of it, by no more than the band.
+#[test]
+fn a_plate_with_a_spline_nose_is_held_between_two_outlines() {
+    let nose = nosed_plate();
+    let read = outlines(&nose);
+    assert_eq!(read.len(), 1);
+    let [layer] = read[0].layers.as_slice() else { panic!("one layer") };
+    assert!(layer.curved && layer.least.is_some() && !layer.holed());
+    let (most, least) = (furthest_x(layer), furthest_x(layer.least()));
+    let band = BAND * nose.size();
+    assert!(least <= 8.75 && 8.75 <= most && most - least <= band, "{least} {most} {band}");
+}
+
+/// The nose plate before a block, its face square to x: clear of it by a gap the outlines give within
+/// the band, and pushed into it further than a touch, overlapping it, as the solids say.
+#[test]
+fn a_spline_nose_before_a_block_is_as_far_from_it_as_the_band_allows() {
+    let (nose, block) = (nosed_plate(), plate(rect(0.0, -10.0, 10.0, 20.0), Vec::new(), 0.0, 5.0));
+    let (on_nose, on_block) = (outlines(&nose), outlines(&block));
+    let band = BAND * nose.size();
+    for gap in [1.0, 1e-2, 1e-3, 1e-4, 3.0 * band] {
+        let pair = FlatPair::new(&on_nose, &IDENTITY, &on_block, &shift(8.75 + gap, 0.0, 0.0)).unwrap();
+        let met = pair.overlap(TOUCH).expect("decided");
+        assert!(met.is_empty());
+        let told = pair.gap(&met, false).unwrap();
+        assert!(told <= gap + 1e-12 && told >= gap - band, "{gap}: {told}");
+    }
+    for depth in [1e-3, 0.1, 2.0] {
+        assert!(both_say(&nose, &block, &shift(8.75 - depth, 0.0, 0.0)), "{depth}");
+    }
+}
+
+/// A bar placed about the nose plate, turned every way and over: where the outlines decide, it is as
+/// the solids have it.
+#[test]
+fn bars_placed_about_a_spline_nose_are_decided_as_their_solids() {
+    let (nose, bar) = (nosed_plate(), plate(rect(0.0, -1.0, 3.0, 2.0), Vec::new(), -1.0, 6.0));
+    let (on_nose, on_bar) = (outlines(&nose), outlines(&bar));
+    let mut numbers = Numbers(0x0DDB_1A5E_5BAD_5EED);
+    let mut seen = [0, 0];
+    for k in 0..80 {
+        let by = Vec3::new(5.0 + 6.0 * numbers.next(), 12.0 * numbers.next() - 6.0, 0.0);
+        let at = turned(by, if k % 2 == 0 { 0.0 } else { PI }, TAU * numbers.next());
+        let Some(met) = FlatPair::new(&on_nose, &IDENTITY, &on_bar, &at).unwrap().overlap(TOUCH) else { continue };
+        let hit = !met.is_empty();
+        assert_eq!(shared_volume(&nose, &bar, &at).map(|v| v > 0.0), Some(hit), "{at:?}");
+        seen[usize::from(hit)] += 1;
+    }
+    assert!(seen[0] > 20 && seen[1] > 20, "{seen:?}");
 }

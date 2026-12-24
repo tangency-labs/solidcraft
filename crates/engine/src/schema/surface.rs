@@ -709,6 +709,37 @@ fn trim_curves_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+fn inset_keep_schema(generator: &mut SchemaGenerator) -> Schema {
+    let point = point_schema(generator);
+    json_schema!({
+        "description": "A point on the part of the face to keep, at least the distance in from its edges, or points on several such parts (where the face is narrower than twice the distance somewhere, what is left comes apart).",
+        "anyOf": [point, {"type": "array", "items": point, "minItems": 1, "maxItems": MAX_PICKS}]
+    })
+}
+
+fn inset_required(schema: &mut Schema) {
+    require(schema, "keep");
+}
+
+/// Trim a surface body of one face back from its edges by a distance measured along the face;
+/// the surface itself is unchanged. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = inset_required)]
+pub struct InsetParams {
+    /// The surface body, by name: one face.
+    #[serde(deserialize_with = "body_name")]
+    pub body: String,
+    /// How far in from the edges, along the face: more than 0.
+    pub distance: LengthExpr,
+    // Optional in the type, required in the schema: left out, the handler refuses the call with
+    // its own message.
+    #[serde(default, deserialize_with = "trim_keep", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "inset_keep_schema")]
+    pub keep: Option<Value>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
 fn trim_required(schema: &mut Schema) {
     require(schema, "keep");
     schema.insert("anyOf".into(), json!([{"required": ["plane"]}, {"required": ["tool"]}, {"required": ["curves"]}, {"required": ["with"]}]));
@@ -831,7 +862,7 @@ impl JsonSchema for LoftSections {
         let profiles = generator.subschema_for::<ProfilesParam>();
         let point = point_schema(generator);
         json_schema!({
-            "description": "The sections in order, 2 to 50, all open or all closed. Each is one chain: {\"sketch\", \"curves\"?, \"profiles\"?} (a profile without holes, or curves meeting end to end) or {\"body\", \"edges\"} (points on a chain of a body's edges; the face the chain bounds is the surface that end repeats).",
+            "description": "The sections in order, 2 to 50, all open or all closed. Each is one chain: {\"sketch\", \"curves\"?, \"profiles\"?} (a profile without holes, or curves meeting end to end; a planar sketch's open curves are taken only where `curves` lists them) or {\"body\", \"edges\"} (points on a chain of a body's edges; the face the chain bounds is the surface that end repeats).",
             "type": "array",
             "minItems": 2,
             "maxItems": 50,
@@ -1077,7 +1108,8 @@ pub struct SurfaceLoftParams {
     /// saved before #32055 build them. Default: false, the loft runs through the sections' own
     /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
     /// pieces, or a strip with no area) it is blended, with a warning saying why. Closed sections
-    /// are always lofted exactly, whatever this says (the blend never built them).
+    /// are always lofted exactly, whatever this says (the blend never built them), and so is a loft
+    /// with `connectors`.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:

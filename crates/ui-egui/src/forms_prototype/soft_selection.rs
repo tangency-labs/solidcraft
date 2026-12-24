@@ -1,4 +1,5 @@
-//! Proportional transforms use authored logical adjacency and evaluated world points.
+//! Proportional transforms use authored logical adjacency and the world points being edited:
+//! evaluated ones, or the control points with Cage chosen.
 use super::*;
 use solidcraft_kernel::form_maths::MAX_WEIGHT_POINTS;
 use solidcraft_ui_kit::BackingTooltipExt as _;
@@ -83,15 +84,9 @@ fn capture(app: &SolveApp) -> Result<Targets, String> {
     // Frozen points hold like the fixed rim of a Form Surface.
     let mut locked = form.profile.as_ref().map(|p| p.boundary()).unwrap_or_default();
     locked.extend(form.frozen.iter().copied());
-    let mut influence = weights(
-        &form.surface.vertices,
-        &form.logical.faces,
-        &app.forms_prototype.selected,
-        &editable,
-        &locked,
-        radius,
-        app.forms_prototype.soft.falloff,
-    )?;
+    let source = cage::positions(app);
+    let mut influence =
+        weights(&source, &form.logical.faces, &app.forms_prototype.selected, &editable, &locked, radius, app.forms_prototype.soft.falloff)?;
     let mut drivers = influence.clone();
     if let Some(symmetry) = &form.symmetry {
         // Author one target per group of copies: sending conflicting targets for several of them
@@ -129,11 +124,9 @@ fn capture(app: &SolveApp) -> Result<Targets, String> {
     if indices.is_empty() {
         return Err(message("forms.soft.empty"));
     }
-    let points = indices
-        .iter()
-        .map(|&id| form.surface.vertices.get(id).copied().ok_or_else(|| message("forms.soft.invalid_source")))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Targets { indices, points, weights: drivers.into_values().collect(), control: false, influence })
+    let points =
+        indices.iter().map(|&id| source.get(id).copied().ok_or_else(|| message("forms.soft.invalid_source"))).collect::<Result<Vec<_>, _>>()?;
+    Ok(Targets { indices, points, weights: drivers.into_values().collect(), control: cage::on(app), influence })
 }
 /// Numeric controls can use this same immutable gesture packet without changing selection.
 pub(super) fn targets(app: &SolveApp, extrusion: bool) -> Result<Targets, String> {
@@ -142,7 +135,7 @@ pub(super) fn targets(app: &SolveApp, extrusion: bool) -> Result<Targets, String
     }
     let form = app.session.forms_prototype.as_ref().ok_or_else(|| message("forms.soft.invalid_source"))?;
     let indices: Vec<_> = app.forms_prototype.selected.iter().copied().collect();
-    let control = form.hierarchy.is_none() && indices.len() == form.cage.points.len();
+    let control = cage::on(app) || form.hierarchy.is_none() && indices.len() == form.cage.points.len();
     let controls;
     let source = if control {
         controls = form.control_positions();
@@ -166,8 +159,10 @@ pub(super) fn preview_key(app: &SolveApp) -> u64 {
     if let Some(form) = &app.session.forms_prototype {
         // Accepted fixed CAD guide handles can change without an authoring revision.
         // Hash the actual logical inputs and availability, never tessellation topology.
-        form.surface.vertices.len().hash(&mut hash);
-        for point in form.surface.vertices.iter().take(MAX_WEIGHT_POINTS + 1) {
+        let source = cage::positions(app);
+        cage::on(app).hash(&mut hash);
+        source.len().hash(&mut hash);
+        for point in source.iter().take(MAX_WEIGHT_POINTS + 1) {
             point.x.to_bits().hash(&mut hash);
             point.y.to_bits().hash(&mut hash);
             point.z.to_bits().hash(&mut hash);
@@ -202,11 +197,12 @@ pub(super) fn paint(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         refresh(app);
         app.forms_prototype.soft.cached.as_ref().and_then(|(_, weights)| weights.as_ref().ok()).cloned().unwrap_or_default()
     };
-    let Some(form) = &app.session.forms_prototype else { return };
+    let source = cage::positions(app);
+    let control = cage::on(app);
     let tokens = Tokens::get();
     for (id, weight) in weights {
-        let Some(&point) = form.surface.vertices.get(id) else { continue };
-        if !surface::visible(app, proj, point) {
+        let Some(&point) = source.get(id) else { continue };
+        if !control && !surface::visible(app, proj, point) {
             continue;
         }
         let Some(pos) = proj.to_screen(point) else { continue };

@@ -534,7 +534,7 @@ fn neighbours_of(b: &Brep, group: &[FaceId]) -> Result<Vec<FaceId>> {
 /// Whether two implicit surfaces are one: planes with parallel normals through one another's
 /// points, cones (cylinders) with one axis line and the same radius along it, within `tol` in
 /// length and `tol / size` in angle.
-fn same_implicit(p: &Implicit, q: &Implicit, tol: f64, size: f64) -> bool {
+pub fn same_implicit(p: &Implicit, q: &Implicit, tol: f64, size: f64) -> bool {
     let turn = tol / size;
     match (*p, *q) {
         (

@@ -1,0 +1,1 @@
+sketch: Offset Curve on a face reads whether the geodesics at a point stay on the surface from the two ends of a sliver of the curve, not from a fit of it, so an edge of a skewed loft or wall whose rounding read as a fold is offset where it was refused (#36052)

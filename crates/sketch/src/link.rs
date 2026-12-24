@@ -468,6 +468,12 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// A section linked to a flat-shaded mesh after scan-aware arc fitting was introduced
+    /// (#34018): its loose fit keeps rounded corners as arcs. Absent (`false`) on sections linked
+    /// before this change, which keep the older fit so saved curves and downstream features still
+    /// follow edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scan_fit: bool,
     /// For a numbered edge link: a digest of the sketch planes that placed its source when the
     /// link was last read, set only when nothing in the history turns a body. While the design
     /// still gives the same digest, the direction the link holds tells which edge its number
@@ -540,6 +546,7 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            scan_fit: false,
             read_planes: None,
         }
     }
@@ -1983,12 +1990,14 @@ impl Sketch {
         Some(geom.iter().enumerate().flat_map(|(i, g)| pieces.remove(&i).unwrap_or_else(|| vec![g.clone()])).collect())
     }
 
-    /// A saved face boundary may split one circular edge at an interior vertex that the
-    /// current body no longer has. Keep the sketch's two pieces when they cover exactly
-    /// the same arc, so saved profiles can still name both of them.
+    /// A saved face boundary may split circular edges at vertices inside them that the current body
+    /// no longer has: a circle was two halves once, so a slot through a ring left its inner and
+    /// outer edge in three pieces each, which are one arc each now (#37119). Keep the sketch's
+    /// pieces where they run head to tail over exactly the same arcs, so saved profiles can still
+    /// name all of them. `None` when that does not account for every curve the link holds.
     fn keep_saved_arc_split(&self, id: &str, geom: &[LinkGeom]) -> Option<Vec<LinkGeom>> {
         let curves = self.link_curves(id);
-        if curves.len() != geom.len().saturating_add(1) || curves.len() > MAX_FAMILY {
+        if curves.len() <= geom.len() || curves.len() > MAX_FAMILY {
             return None;
         }
         let saved_arcs: Vec<_> = curves
@@ -1998,40 +2007,46 @@ impl Sketch {
                 Some((self.point(c)?, self.point(a)?, self.point(b)?))
             })
             .collect();
-        let mut splits = geom.iter().enumerate().filter_map(|(index, edge)| {
-            let LinkGeom::Arc { c, a, b } = *edge else { return None };
+        // The points between the saved pieces that cover the arc from `a` to `b` about `c`.
+        let joins = |c: Vec2, a: Vec2, b: Vec2| -> Option<Vec<Vec2>> {
             let radius = c.dist(a);
             let tolerance = MERGE_TOL * (1.0 + radius);
             let on_circle = |p: Vec2| (p.dist(c) - radius).abs() <= tolerance;
             if !radius.is_finite() || radius <= tolerance || !on_circle(b) || a.dist(b) <= tolerance {
                 return None;
             }
-
-            let mut begins =
-                saved_arcs.iter().filter(|&&(center, start, mid)| center.dist(c) <= tolerance && start.dist(a) <= tolerance && on_circle(mid));
-            let &(_, _, join) = begins.next()?;
-            let mut ends = saved_arcs.iter().filter(|&&(center, mid, end)| center.dist(c) <= tolerance && end.dist(b) <= tolerance && on_circle(mid));
-            let &(_, other_join, _) = ends.next()?;
-            if begins.next().is_some() || ends.next().is_some() || join.dist(other_join) > tolerance {
-                return None;
-            }
-
             let angle_from_start = |p: Vec2| ((p - c).angle() - (a - c).angle()).rem_euclid(TAU);
-            let (middle, sweep) = (angle_from_start(join), angle_from_start(b));
-            let slack = tolerance / radius;
-            if middle <= slack || middle + slack >= sweep {
-                return None;
+            let (sweep, slack) = (angle_from_start(b), tolerance / radius);
+            let (mut at, mut reached, mut joins) = (a, 0.0, Vec::new());
+            loop {
+                let mut next = saved_arcs.iter().filter(|(center, start, _)| center.dist(c) <= tolerance && start.dist(at) <= tolerance);
+                let (Some(&(_, _, end)), None) = (next.next(), next.next()) else { return None };
+                if end.dist(b) <= tolerance {
+                    return Some(joins);
+                }
+                // Every piece goes on toward `b`, so the walk ends.
+                let angle = angle_from_start(end);
+                if !on_circle(end) || angle <= reached + slack || angle + slack >= sweep {
+                    return None;
+                }
+                joins.push(c + (end - c).normalized()? * radius);
+                (at, reached) = (end, angle);
             }
-            let join = c + (join - c).normalized()? * radius;
-            Some((index, [LinkGeom::Arc { c, a, b: join }, LinkGeom::Arc { c, a: join, b }]))
-        });
-        let (index, split) = splits.next()?;
-        if splits.next().is_some() {
-            return None;
+        };
+        let mut expanded = Vec::with_capacity(curves.len());
+        for edge in geom {
+            let LinkGeom::Arc { c, a, b } = *edge else {
+                expanded.push(edge.clone());
+                continue;
+            };
+            let mut from = a;
+            for join in joins(c, a, b).unwrap_or_default() {
+                expanded.push(LinkGeom::Arc { c, a: from, b: join });
+                from = join;
+            }
+            expanded.push(LinkGeom::Arc { c, a: from, b });
         }
-        let mut expanded = geom.to_vec();
-        drop(expanded.splice(index..=index, split));
-        Some(expanded)
+        (expanded.len() == curves.len()).then_some(expanded)
     }
 
     /// `geom` with each spline that runs between the ends of an arc link `id` holds, and stays
@@ -2293,7 +2308,7 @@ impl Sketch {
     /// nothing in the sketch holds the link's entities (no constraint names them, no curve of the
     /// sketch's own ends on them, no text runs along one, none was made construction, and the
     /// sketch has no pattern, group, offset or 3D constraint that could), so nothing is lost. `names` as there. `Err` when something may hold
-    /// them, or for a face boundary whose loops cross or touch; the sketch is then as it was.
+    /// them, or for a face boundary whose loops cross; the sketch is then as it was.
     pub fn renew_unheld_link(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
         let Some(link) = self.link(id) else {
             return Err(SketchError::Unknown(id.into()));
@@ -2590,8 +2605,9 @@ impl Sketch {
         let partition = self.saved_circle_partition(id, geom);
         let geom = partition.as_deref().unwrap_or(geom);
         let halves = self.saved_halves(id, geom);
-        let split = if halves.is_none()
-            && identities.is_empty()
+        let geom = halves.as_deref().unwrap_or(geom);
+        // Beside a hole kept as its halves, the other edges may have been saved in pieces too (#38882).
+        let split = if identities.is_empty()
             && self.link(id).is_some_and(|link| {
                 link.kind == LinkKind::Project
                     && matches!(link.source, LinkSource::Face { .. })
@@ -2602,7 +2618,7 @@ impl Sketch {
         } else {
             None
         };
-        let geom = halves.as_deref().or(split.as_deref()).unwrap_or(geom);
+        let geom = split.as_deref().unwrap_or(geom);
         let arcs = self.saved_arcs(id, geom);
         let geom = arcs.as_deref().unwrap_or(geom);
         let lay = match precomputed_lay.filter(|_| halves.is_none() && split.is_none() && arcs.is_none()) {
@@ -2613,8 +2629,9 @@ impl Sketch {
         let one_for_one = partition.is_none() && split.is_none() && halves.is_none() && lay.curves.len() == pieces && lay.lone.is_empty();
         let read = |map: Vec<usize>| one_for_one.then_some(map);
         let in_order = || read((0..lay.curves.len()).collect());
-        // A projected face boundary is a closed loop: crossings and touching points make its
-        // identity ambiguous, and the link keeps the geometry it had. A face taken with
+        // A projected face boundary is a closed loop: crossings make its identity ambiguous,
+        // and the link keeps the geometry it had. Loops touching at a shared vertex or a point of
+        // tangency do not (`loops::valid`). A face taken with
         // `Intersect` is a section: an open chain, which no closed boundary describes. One with
         // members deleted on purpose (`omit_edges`) is open, and is matched like any other geometry.
         if self.link(id).is_some_and(|l| closed_boundary(l) && l.omit_edges.is_empty())

@@ -1323,6 +1323,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         self.merge.intersector.faces.other(face)
     }
 
+    fn other_face_mate(&self, face: FaceId) -> Option<FaceId> {
+        self.merge.intersector.faces.primary(face)
+    }
+
     fn relate_faces(
         &mut self,
         _primary: &mut Brep,
@@ -1371,7 +1375,8 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                     .into_iter()
                     .map(|oe| (oe, edges.primary(oe)))
                     .collect();
-            if crate::boolean::merge::coincident_edges::relate_coincident_edges(
+            if crate::boolean::merge::coincident_edges::relate_coincident_edges_with_kernel(
+                kernels.primary,
                 primary,
                 other,
                 face,

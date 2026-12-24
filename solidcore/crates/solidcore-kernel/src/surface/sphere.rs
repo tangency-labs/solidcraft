@@ -256,10 +256,13 @@ pub struct Sphere {
     /// Not upstream (solidcraft#37283): whether [`Sphere::step_inversion`] takes every point's
     /// latitude from its distance to the axis ([`Sphere::set_latitude_from_axis`]).
     pub(crate) latitude_from_axis: bool,
+    /// Not upstream (solidcraft#35230): whether the sphere of one face may be grown over
+    /// another up to a pole ([`Sphere::set_poles_in`]).
+    pub(crate) poles_in: bool,
 }
 
-/// The derived form, with `latitude_from_axis` only where it is set: it says how an operation
-/// reads the sphere, not which sphere it is.
+/// The derived form, with `latitude_from_axis` and `poles_in` only where they are set: they say
+/// how an operation reads the sphere, not which sphere it is.
 impl std::fmt::Debug for Sphere {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Sphere");
@@ -268,6 +271,9 @@ impl std::fmt::Debug for Sphere {
             .field("inside_out", &self.inside_out);
         if self.latitude_from_axis {
             s.field("latitude_from_axis", &true);
+        }
+        if self.poles_in {
+            s.field("poles_in", &true);
         }
         s.finish()
     }
@@ -318,6 +324,7 @@ impl Sphere {
             radius: UNDEF_DOUBLE,
             inside_out: false,
             latitude_from_axis: false,
+            poles_in: false,
         }
     }
 
@@ -384,6 +391,7 @@ impl Sphere {
             radius,
             inside_out: opts.inside_out,
             latitude_from_axis: false,
+            poles_in: false,
         })
     }
 
@@ -590,6 +598,7 @@ impl Sphere {
             radius,
             inside_out: read.inside_out,
             latitude_from_axis: false,
+            poles_in: false,
         };
         sphere.rebuild_polar_converter(k)?;
         sphere.sync_domain_with_converters();
@@ -625,6 +634,15 @@ impl Sphere {
     /// on its own copies of the operands and takes it off the result.
     pub const fn set_latitude_from_axis(&mut self, on: bool) {
         self.latitude_from_axis = on;
+    }
+
+    /// Not upstream (solidcraft#35230): with `on`, a face on this sphere is merged with another
+    /// where only the margin of the growth passes a pole: the margin is cut back to it. Some ball
+    /// parts join only with the pole on the merged face and some only without it: the operation
+    /// that tries the first sets this on its own copies of the operands and takes it off the
+    /// result.
+    pub const fn set_poles_in(&mut self, on: bool) {
+        self.poles_in = on;
     }
 
     /// The `SmSurfOfRevolution` base object.
@@ -3569,13 +3587,17 @@ impl crate::geom::content::Content for Sphere {
             radius,
             inside_out,
             latitude_from_axis,
+            poles_in,
         } = self;
         d.tag(0x5F);
         base.content(d)?;
         d.f64(*radius);
         d.bool(*inside_out);
-        // only where it is set, so that every other sphere keeps the digest it had
-        if *latitude_from_axis {
+        // only where they are set, so that every other sphere keeps the digest it had
+        if *latitude_from_axis || *poles_in {
+            d.bool(*latitude_from_axis);
+        }
+        if *poles_in {
             d.bool(true);
         }
         Some(())

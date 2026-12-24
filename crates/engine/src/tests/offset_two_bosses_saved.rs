@@ -1,6 +1,7 @@
 //! Offset Face on a plate where two bosses stand close together, rounded at their feet (#36575),
-//! the offset of a short side between a corner and a hole (#37004), and the shell of a block with a
-//! slot turned a few degrees (#38217).
+//! the offset of a short side between a corner and a hole (#37004), and of a hole that comes back
+//! out past the next side (#37123), and the shell of a block with a slot turned a few degrees
+//! (#38217).
 
 use super::*;
 use cad_geom::det::DetMath;
@@ -194,4 +195,28 @@ fn a_block_with_a_slot_turned_a_few_degrees_shells_to_its_closed_form() {
     s.settle_recheck(true);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), right) < 1e-9, "rebuilt: {} against {right}", volume(&mut s));
+}
+
+/// `shell-past-the-next-side-0.69.0.sc`, saved by SolidCraft 0.69.0: a 70 x 70 x 9 plate with a
+/// hole of radius 3 about (-1.8, 3.3) running into a rectangular one, x 0 to 7 and y 0 to 6,
+/// shelled 4.1 with the top open. 0.69.0 left out the piece of the hole's wall that comes back out
+/// past the side y = 6, moved in, and built 4.020 mm³ too little wall (#37123). That piece is not
+/// made, so the shell is refused now: the design opens as saved, and a rebuild says why.
+#[test]
+fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused() {
+    // the disc of radius 3 and the rectangle share the disc's part past x = 0, 1.8 from its axis
+    let shared = 9.0 * 0.6_f64.det_acos() - 1.8 * 2.4;
+    let plate = 9.0 * (4900.0 - PI * 9.0 - 42.0 + shared);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-past-the-next-side-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 26_077.913_518_278_25;
+    assert!(rel(volume(&mut s), saved) < 1e-9, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), plate) < 1e-9, "unshelled: {} against {plate}", volume(&mut s));
 }

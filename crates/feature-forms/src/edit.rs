@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// "points 0, 4 and 7", for a message; a long list is cut after eight.
-fn named(points: &[usize]) -> String {
+pub(super) fn named(points: &[usize]) -> String {
     let mut names: Vec<_> = points.iter().take(8).map(ToString::to_string).collect();
     if points.len() > 8 {
         names.push(format!("{} more", points.len() - 8));
@@ -2096,5 +2096,173 @@ mod tests {
             "points 0 and 2 would be joined by two separate edges; keep at least one more loop between them"
         );
         assert_eq!(sheet.delete_edges(&seams[..1], &[]).unwrap().boundary_loops().unwrap().len(), 2);
+    }
+
+    /// A flat sheet of `segments` faces of 10 mm about the origin. Its faces run anticlockwise seen from
+    /// +Z: (s, t), (s + 1, t), (s + 1, t + 1), (s, t + 1), numbered row by row from -X -Y.
+    fn sheet(segments: [usize; 2]) -> Cage {
+        let [nx, ny] = segments;
+        Parameters { kind: "face".into(), segments: [nx, ny, 1], dimensions: [10.0 * nx as f64, 10.0 * ny as f64, 1.0], ..Default::default() }
+            .build()
+            .unwrap()
+    }
+    /// The id of the point of `cage` at `(x, y)`.
+    fn at(cage: &Cage, x: f64, y: f64) -> usize {
+        // A third of 30 mm is not exact in binary, so the points are found to within a nanometre.
+        cage.points.iter().position(|p| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9).unwrap()
+    }
+
+    #[test]
+    fn a_face_by_points_closes_a_missing_quad_whichever_way_round_it_is_picked() {
+        // A sheet of 3 × 3 without its middle face: picking the four corners of the gap gives the full sheet.
+        let full = sheet([3, 3]);
+        let holed = full.delete_faces(&[4]).unwrap();
+        assert_eq!(holed.points, full.points, "the gap's corners are kept by the faces around it");
+        let corners = [at(&holed, -5.0, -5.0), at(&holed, 5.0, -5.0), at(&holed, 5.0, 5.0), at(&holed, -5.0, 5.0)];
+        let mut clockwise = corners;
+        clockwise.reverse();
+        let mut turned = corners;
+        turned.rotate_left(2);
+        for picks in [corners, clockwise, turned] {
+            let closed = holed.add_face(&picks).unwrap();
+            assert_eq!(closed.points, full.points, "{picks:?}");
+            assert_eq!(face_cycles(&closed), face_cycles(&full), "{picks:?}: the new face runs like its neighbours");
+            assert_eq!(closed.boundary_loops().unwrap().len(), 1);
+        }
+        // A strip of three faces without the middle one is two sheets: one face joins them again.
+        let strip = sheet([3, 1]);
+        let apart = strip.delete_faces(&[1]).unwrap();
+        assert_eq!(apart.boundary_loops().unwrap().len(), 2);
+        let gap = [at(&apart, -5.0, -5.0), at(&apart, 5.0, -5.0), at(&apart, 5.0, 5.0), at(&apart, -5.0, 5.0)];
+        for picks in [gap, [gap[3], gap[2], gap[1], gap[0]]] {
+            let joined = apart.add_face(&picks).unwrap();
+            assert_eq!(face_cycles(&joined), face_cycles(&strip), "{picks:?}");
+            assert_eq!(joined.boundary_loops().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_face_by_three_points_fills_a_notch_at_the_rim_with_a_triangle() {
+        // A sheet of 2 × 2 without its face at x, y in 0..10: the corner (10, 10) goes with it, and the
+        // notch has three points left. The triangle runs (0, 0), (10, 0), (0, 10) like the sheet.
+        let notched = sheet([2, 2]).delete_faces(&[3]).unwrap();
+        assert_eq!(notched.points.len(), 8);
+        let (middle, right, top) = (at(&notched, 0.0, 0.0), at(&notched, 10.0, 0.0), at(&notched, 0.0, 10.0));
+        let mut expected = notched.clone();
+        expected.faces.push(vec![middle, right, top]);
+        for picks in [[middle, right, top], [top, right, middle], [right, middle, top]] {
+            let filled = notched.add_face(&picks).unwrap();
+            assert_eq!(face_cycles(&filled), face_cycles(&expected), "{picks:?}");
+            assert_eq!(filled.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [7]);
+        }
+    }
+
+    #[test]
+    fn a_face_by_points_is_refused_in_words_where_the_form_would_break() {
+        let full = sheet([3, 3]);
+        let p = |x: f64, y: f64| at(&full, x, y);
+        let (a, b, c, d) = (p(-5.0, -5.0), p(5.0, -5.0), p(5.0, 5.0), p(-5.0, 5.0));
+        assert_eq!(refusal(full.add_face(&[a, b])), "a new face takes 3 or 4 points, not 2");
+        assert_eq!(refusal(full.add_face(&[a, b, c, d, p(15.0, 15.0)])), "a new face takes 3 or 4 points, not 5");
+        assert_eq!(refusal(full.add_face(&[a, a, b])), "pick distinct existing points of the cage");
+        assert_eq!(refusal(full.add_face(&[a, b, full.points.len()])), "pick distinct existing points of the cage");
+        assert_eq!(refusal(full.add_face(&[c, b, a, d])), format!("points {c}, {b}, {a} and {d} are already the corners of face 4"));
+        assert_eq!(refusal(full.add_face(&[a, b, c])), format!("points {a}, {b} and {c} are corners of face 4, so the new face would lie on it"));
+        // a-b lies between faces 1 and 4.
+        assert_eq!(
+            refusal(full.add_face(&[a, b, p(15.0, 15.0)])),
+            format!("edge {a}-{b} already has a face on both sides; a third face there would make the Form non-manifold")
+        );
+        // Three rim points of the sheet without its middle face, none of them neighbours.
+        let holed = full.delete_faces(&[4]).unwrap();
+        assert_eq!(
+            refusal(holed.add_face(&[p(-15.0, -15.0), p(15.0, -15.0), p(15.0, 15.0)])),
+            "the new face shares no edge with the Form, so it would touch it only at points; pick neighbouring points along an open edge"
+        );
+        // Two sheets apart: a triangle on the left sheet's edge whose third point is a rim point of the right one.
+        let apart = sheet([3, 1]).delete_faces(&[1]).unwrap();
+        let q = |x: f64, y: f64| at(&apart, x, y);
+        assert_eq!(
+            refusal(apart.add_face(&[q(-5.0, -5.0), q(5.0, -5.0), q(-5.0, 5.0)])),
+            format!(
+                "the new face would touch the Form at point {} without sharing an edge there, which would leave that point non-manifold",
+                q(5.0, -5.0)
+            )
+        );
+        // Two squares side by side, the right one turned over: a face between them cannot run against both.
+        let square = |x: f64| [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 0.0), Vec3::new(x, 10.0, 0.0)];
+        let turned = Cage { points: [square(0.0), square(20.0)].concat(), faces: vec![vec![0, 1, 2, 3], vec![7, 6, 5, 4]], ..Default::default() };
+        let against = |c: usize, d: usize, a: usize, b: usize| {
+            format!(
+                "the new face cannot run along both edges {c}-{d} and {a}-{b}: either its points are not picked in order around it, or the faces beside those edges face opposite ways"
+            )
+        };
+        assert_eq!(refusal(turned.add_face(&[1, 4, 7, 2])), against(4, 7, 2, 1));
+        // Picked crosswise between the same squares, the face fits both neighbours (its sides 7-4 and 2-1 run
+        // the other way in faces 1 and 0, as shared edges do), so it is built as picked: a crossed face, whose
+        // sides 1-7 and 4-2 are the diagonals of the gap between the squares.
+        assert_eq!(turned.add_face(&[1, 7, 4, 2]).unwrap().faces.last(), Some(&vec![1, 7, 4, 2]));
+        // The gap's corners picked crosswise: its side c-b runs with face 5, but d-a against face 3.
+        assert_eq!(refusal(holed.add_face(&[a, c, b, d])), against(c, b, d, a));
+        // On a sheet of 2 × 2, (-10, 0), (-10, -10), (0, -10) and (10, -10) take two rim edges of face 0
+        // as sides, so the face would lie folded back over face 0.
+        let small = sheet([2, 2]);
+        let s = |x: f64, y: f64| at(&small, x, y);
+        assert_eq!(
+            refusal(small.add_face(&[s(-10.0, 0.0), s(-10.0, -10.0), s(0.0, -10.0), s(10.0, -10.0)])),
+            "the new face would fold back over face 0: it shares two of its edges"
+        );
+        // Three and four rim points in a row give a face without area.
+        let strip = sheet([3, 1]);
+        let r = |x: f64| at(&strip, x, -5.0);
+        let row = [r(-15.0), r(-5.0), r(5.0), r(15.0)];
+        assert_eq!(
+            refusal(strip.add_face(&row[..3])),
+            format!("points {}, {} and {} lie on one line, so the new face would have no area", row[0], row[1], row[2])
+        );
+        assert_eq!(
+            refusal(strip.add_face(&[row[1], row[3], row[0], row[2]])),
+            format!("points {}, {}, {} and {} lie on one line, so the new face would have no area", row[1], row[3], row[0], row[2])
+        );
+        // The right square the same way round as the left one: the face fits.
+        let alike = Cage { faces: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], ..turned };
+        assert_eq!(alike.add_face(&[1, 4, 7, 2]).unwrap().faces.last(), Some(&vec![1, 4, 7, 2]));
+        assert_eq!(alike.add_face(&[2, 7, 4, 1]).unwrap().faces.last(), Some(&vec![1, 4, 7, 2]));
+    }
+
+    #[test]
+    fn a_face_by_points_on_a_mirrored_cage_adds_its_mirror_image_too() {
+        use super::super::symmetry::Symmetry;
+        // A sheet of 4 × 3 about x = 0 without the middle face of each side's rim: the face on the left adds
+        // the one on the right, and the sheet is whole again.
+        let full = sheet([4, 3]);
+        let notched = full.delete_faces(&[4, 7]).unwrap();
+        let symmetry = Symmetry::new(&notched, 0).unwrap();
+        let left = [at(&notched, -20.0, -5.0), at(&notched, -10.0, -5.0), at(&notched, -10.0, 5.0), at(&notched, -20.0, 5.0)];
+        for picks in [left, [left[2], left[1], left[0], left[3]]] {
+            let whole = notched.add_mirrored_face(&picks, &symmetry).unwrap();
+            assert_eq!(face_cycles(&whole), face_cycles(&full), "{picks:?}");
+        }
+        // The middle face of a sheet of 3 × 3 is its own mirror image: it is added once.
+        let full = sheet([3, 3]);
+        let holed = full.delete_faces(&[4]).unwrap();
+        let symmetry = Symmetry::new(&holed, 0).unwrap();
+        let middle = [at(&holed, -5.0, -5.0), at(&holed, 5.0, -5.0), at(&holed, 5.0, 5.0), at(&holed, -5.0, 5.0)];
+        assert_eq!(face_cycles(&holed.add_mirrored_face(&middle, &symmetry).unwrap()), face_cycles(&full));
+        // A sheet of 4 × 2 without its two upper middle faces. The quad from (-10, 10) down to (0, 0) and on
+        // to (10, 0) fits alone, but its mirror image would give the edge (0, 0)-(10, 0) a third face.
+        let notched = sheet([4, 2]).delete_faces(&[5, 6]).unwrap();
+        let symmetry = Symmetry::new(&notched, 0).unwrap();
+        let r = |x: f64, y: f64| at(&notched, x, y);
+        let picks = [r(-10.0, 10.0), r(-10.0, 0.0), r(0.0, 0.0), r(10.0, 0.0)];
+        assert!(notched.add_face(&picks).is_ok());
+        assert_eq!(
+            refusal(notched.add_mirrored_face(&picks, &symmetry)),
+            format!(
+                "the mirror image of the new face: edge {}-{} already has a face on both sides; a third face there would make the Form non-manifold",
+                r(10.0, 0.0),
+                r(0.0, 0.0)
+            )
+        );
     }
 }

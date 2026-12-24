@@ -370,6 +370,59 @@ fn per_edge_continuity_and_hostile_specs() {
     assert!(patch_edges_report(&b, &top, &PatchSpec { continuity: Continuity::G1, ..PatchSpec::default() }).is_err());
 }
 
+/// A loop across two surfaces keeps each edge's own continuity (#36444). Two half-cylinder walls
+/// of radius 10 and height 10 stand on y > 0 and y < 0, and their top edges close the circle at
+/// z = 10. A cylinder's normal is radial, so the patch's normal is radial along an edge asked G1
+/// and need not be along one asked G0. The walls mirror each other in the plane y = 0: G1 on both
+/// edges makes the patch G1 on the whole loop makes, and G1 on one edge alone makes the mirror
+/// image of G1 on the other alone, whichever wall is named first.
+#[test]
+fn a_loop_across_two_surfaces_keeps_each_edges_own_continuity() {
+    use std::f64::consts::PI;
+    let wall = |start: f64| {
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: PI };
+        crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 10.0).unwrap()
+    };
+    let (back, front) = (wall(0.0), wall(PI));
+    let rim = [Vec3::new(0.0, 10.0, 10.0), Vec3::new(0.0, -10.0, 10.0)];
+    let own = |g: [Continuity; 2]| PatchSpec { edges: rim.iter().copied().zip(g).collect(), ..PatchSpec::default() };
+    let patch = |bodies: [&Body; 2], spec: &PatchSpec| super::patch_edges_across(&bodies, &rim, spec).unwrap();
+    // The largest angle (degrees) between the patch's normal and the wall's along the edge on the
+    // side `y` of the axis, clear of the edge's ends.
+    let off_the_wall = |lid: &Body, y: f64| {
+        let faces = Faces::of(lid);
+        let angle = |k: i32| {
+            let a = PI * f64::from(k) / 8.0;
+            let p = Vec3::new(10.0 * a.det_cos(), y * 10.0 * a.det_sin(), 10.0);
+            let (f, [u, v], _) = faces.nearest(p);
+            let (_, su, sv) = faces.faces[f].0.derivs(u, v).unwrap();
+            su.cross(sv).normalized().unwrap().cross(radial(p)).len().min(1.0).det_asin().to_degrees()
+        };
+        (1..8).map(angle).fold(0.0f64, f64::max)
+    };
+    let area = |lid: &Body| measure(lid).unwrap().area;
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.max(b);
+    let (g0, g1) = (Continuity::G0, Continuity::G1);
+
+    let whole = area(&patch([&back, &front], &spec(g1)));
+    for bodies in [[&back, &front], [&front, &back]] {
+        let both = patch(bodies, &own([g1, g1]));
+        assert!(near(area(&both), whole), "g1 on each edge: {}, on the whole loop: {whole}", area(&both));
+        for y in [1.0, -1.0] {
+            let off = off_the_wall(&both, y);
+            assert!(off <= PATCH_ANGLE_TOL_DEG, "g1 on each edge, side {y}: {off}° off the wall");
+        }
+        let (on_back, on_front) = (patch(bodies, &own([g1, g0])), patch(bodies, &own([g0, g1])));
+        for (lid, y) in [(&on_back, 1.0), (&on_front, -1.0)] {
+            let (held, free) = (off_the_wall(lid, y), off_the_wall(lid, -y));
+            eprintln!("g1 on side {y} alone: {held}° off the wall there, {free}° on the other side, area {}", area(lid));
+            assert!(held <= PATCH_ANGLE_TOL_DEG, "g1 on side {y} alone: {held}° off the wall there");
+            assert!(free > 1.0, "g1 on side {y} alone: {free}° off the wall on the other side");
+        }
+        assert!(near(area(&on_back), area(&on_front)), "mirror images: {} and {}", area(&on_back), area(&on_front));
+    }
+}
+
 /// The seams between `fill` and the faces of `open` beside its edges, in the middle of each
 /// edge (30 % to 70 %): per seam, the largest normal angle (degrees) and jumps of `H₂`, `H₃` and
 /// `H₄` along the direction across the seam (`solidcraft_geom::linkage`), read off the two

@@ -1,0 +1,1 @@
+blend: a two-round corner whose rails land on different pieces of a side edge split by a seam walks each rail across the seam independently (#36241)

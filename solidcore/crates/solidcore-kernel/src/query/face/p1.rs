@@ -2038,15 +2038,19 @@ mod tests {
     /// surface's own box. On the old ray box (the loose one) a pick ray at z = 0.5 is culled.
     #[test]
     fn the_ray_box_holds_a_linear_face_that_bulges_between_interior_knots() {
+        use crate::geom::object::Shape;
         use crate::geom::tol::USE_DEFAULT;
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::query::api_queries::{mirror_face_boxes, mirror_image_off_faces};
+        use crate::query::brep::{BrepQuery, LiveBrepObjects};
         use crate::surface::surface::Surface;
         use crate::topology::brep::p2::ArenaNotifyState;
         use crate::topology::brep::p3::new_brep;
         use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
         use crate::topology::brep_cache::{arena_identity, CacheObject};
         use crate::topology::topology_traverser::Marks;
+        use crate::topology::BrepId;
         let point =
             |i: u32, j: u32, z: f64| CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0);
         let rows: Vec<Vec<CPoint>> = (0..3u32)
@@ -2097,6 +2101,25 @@ mod tests {
                 .all(|(i, &c)| ray.min_at(i) <= c && c <= ray.max_at(i)),
             "{ray:?}"
         );
+        // #34228 review: the same face in the mirror check, with a reach of 0.05. The top of the
+        // bulge (0.5, 0.5, 1) is on the face, outside its loose box: not proved off. So is
+        // (0.5, 0.5, 1.8), which the control net's box (z to 2) holds and the face does not
+        // reach: the solve's far answer is not used outside the loose box. (0.5, 0.5, 5) is
+        // outside both boxes: proved off.
+        let id = BrepId::from_index(0);
+        let boxes = [mirror_face_boxes(&k, &b, face).unwrap()];
+        let shapes = [Some(
+            Shape::new(&mut k, &(id, &b), &[], &[(id, face)], &[], &[]).unwrap(),
+        )];
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let objects = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        for (z, off) in [(1.0, false), (1.8, false), (5.0, true)] {
+            let point = Point3::new(0.5, 0.5, z);
+            let proved =
+                mirror_image_off_faces(&k, &[(id, face)], &boxes, &shapes, &objects, point, 0.05);
+            assert_eq!(proved.unwrap(), off, "z = {z}");
+        }
     }
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;

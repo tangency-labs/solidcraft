@@ -24,6 +24,7 @@
 //! plane at the vertex holds the other side edge's direction there, that plane's face (WR-783);
 //! otherwise, as upstream, the first side's, whatever its surface. There is no recursion.
 
+mod chord_end;
 mod foot;
 pub(crate) mod reach;
 
@@ -42,7 +43,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps};
 use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
-use crate::blend::fillet_tangent_rollover::planar_section;
+use crate::blend::fillet_tangent_rollover::{contact_beside_rolled_rail, planar_section};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerShape, CornerStep};
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -598,7 +599,9 @@ pub(crate) fn rolled_rail_turns_back(
 /// - the blend is a constant round or chamfer (`constant`, circular or linear section) between
 ///   two planes along a straight edge, and E is a line: the rail is then the line along the edge
 ///   through the section's contact on S, in closed form ([`planar_section`]), and it crosses E's
-///   line at R;
+///   line at R. Where the other rail rolled onto the face beyond its own, a plane or a cylinder
+///   along the edge, the contact is that of the ball on S and that face
+///   ([`contact_beside_rolled_rail`]): the ball between the two planes is not the round's;
 /// - R lies past W along E, by more than the body's tolerance;
 /// - at W, an open edge N with a tangent there, between P and a face other than S, leaves W,
 ///   and every such N leaves it more than 45 degrees from running on along E's arriving
@@ -703,7 +706,24 @@ pub(crate) fn rail_passes_side_edge_end(
     let Some(section) = planar_section(k, target, filleted, faces, offsets)? else {
         return Ok(None);
     };
-    let Some(contact) = section.contact(rail, offset) else {
+    let other = 1 - rail;
+    let rolled_onto = match solver.rolled_edges.get(other) {
+        // a rail on the sharp edge itself touches no face there
+        Some(Some(_)) => None,
+        _ => solver.rolled_faces.get(other).copied().flatten(),
+    };
+    let beside_rolled = match (rolled_onto, faces.get(other), offsets.get(other)) {
+        (Some(onto), Some(&from), Some(&rolled_offset)) => contact_beside_rolled_rail(
+            k,
+            target,
+            &section,
+            (s_face, offset),
+            ([from, onto], rolled_offset),
+            solver.tangency_tolerance,
+        )?,
+        _ => None,
+    };
+    let Some(contact) = beside_rolled.or_else(|| section.contact(rail, offset)) else {
         return Ok(None);
     };
     let Some(e_curve) = edge::curve(target, e)?.cloned() else {
@@ -2372,10 +2392,53 @@ impl FilletCorner {
                 _ => None,
             };
             self.continued_foot = None;
+            // Not upstream (#38632): on a chamfer's face that the band ends on within that
+            // face's own length, only the sides across it are continued. Another corner's
+            // continuation of the face is not to be lost for it: one must hold the other.
+            let along_chords = if matches!(solver, SolverObject::ConstantRadius(_))
+                && mixed
+                && total == 3
+                && !tangent_end
+                && !has_turned_back
+                && !self.roll_over
+                && seam.is_none()
+                && square_end.is_none()
+            {
+                chord_end::band_ends_along_chords(
+                    k,
+                    target,
+                    solver.base(),
+                    need(
+                        target.face(face)?.surface.as_ref(),
+                        "end face without surface",
+                    )?,
+                    extension,
+                    ext_dist,
+                    vertex,
+                    self.this_approx_tol_3d(),
+                )?
+                .filter(|held| {
+                    extended_surfaces.get(&face).is_none_or(|other| {
+                        let new = held.surface.natural_uv_domain_if_built();
+                        let old = other.natural_uv_domain_if_built();
+                        new.is_contained_by(&old, EFF_ZERO) || old.is_contained_by(&new, EFF_ZERO)
+                    })
+                })
+            } else {
+                None
+            };
             let new_surface = if let (Some((edge, eu)), Some(foot)) = (tangent_seam, continued) {
                 solver.base_mut().foot_trims.insert(eu, foot.trim);
                 self.continued_foot = Some(Box::new((edge, foot.curve)));
                 foot.surface
+            } else if let Some(held) = along_chords {
+                self.end_extension = Some(reach::EndExtension {
+                    face,
+                    sides: held.sides,
+                    how: extension,
+                    distance: ext_dist,
+                });
+                held.surface
             } else {
                 let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
                 // The other rail can also end inside a circular section

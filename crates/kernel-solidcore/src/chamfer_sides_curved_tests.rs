@@ -342,6 +342,36 @@ fn a_cone_in_a_ball_keeps_a_small_angle() {
     }
 }
 
+/// A cylinder of radius `r` and height `1.2 r` under a cone falling from `r` to `r / 2` over
+/// `0.8 r`. Their seams differ, so the rim where they meet is two arcs, whose measured wedges
+/// need not agree to the last bits: both are chamfered at the one wedge they have.
+///
+/// Up the cone the faces run along `(-2.5, 4) / L`, `L = sqrt(22.25)`, and down the cylinder
+/// along `(0, -1)`, in radius and height. The chamfer `c` up the cone and `y` down the cylinder
+/// takes the triangle `(r, z)`, `(r, z - y)`, `(r - 2.5 c / L, z + 4 c / L)` turned about the
+/// axis: of area `1.25 c y / L`, its centre at the radius `r - 2.5 c / (3 L)`.
+#[test]
+fn a_rim_of_two_arcs_between_a_cylinder_and_a_cone_keeps_a_short_setback() {
+    let l = 22.25f64.sqrt();
+    for r in [5.0, 10.0] {
+        let z = 1.2 * r;
+        let cylinder = crate::build::cylinder(Vec3::ZERO, Vec3::Z, r, z).unwrap();
+        let section = [[0.0, 0.0], [r, 0.0], [r / 2.0, 0.8 * r], [0.0, 0.8 * r]];
+        let cone = crate::build::revolve_about_axis(Vec3::new(0.0, 0.0, z), -Vec3::Z, &section).pop().unwrap();
+        let b = boolean(&cylinder, &cone, BoolOp::Union).unwrap().unwrap();
+        let base = volume(&b);
+        let pick = Vec3::new(r * 0.5f64.det_cos(), r * 0.5f64.det_sin(), z);
+        // 0.25 up the cone (the face facing up), and flipped, 0.25 down the cylinder
+        for (flip, c, y) in [(false, 0.25, 0.00125), (true, 0.00125, 0.25)] {
+            let out = chamfer_sides(&b, &[pick], 0.25, ChamferSide::Distance(0.00125), flip).unwrap();
+            sound(&out);
+            let want = ring([(r, z), (r, z - y), (r - 2.5 * c / l, z + 4.0 * c / l)]);
+            let got = base - volume(&out);
+            assert!((got - want).abs() < 1e-5, "{r} {flip}: {got} vs {want}");
+        }
+    }
+}
+
 /// A cylinder's seam is smooth: no edge there to chamfer. (The rim chamfers too large for the
 /// faces, past the bottom, past the wall and of an elliptical rim are the rig's
 /// fillets/2893-chamfer-* cases; the seam's place is the kernel's, so it stays here.)

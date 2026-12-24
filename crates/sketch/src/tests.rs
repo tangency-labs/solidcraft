@@ -2315,6 +2315,44 @@ fn point_on_high_degree_control_spline_solves_accurately_across_open_periodic_an
     }
 }
 
+/// #38663: a tangency between two splines that share no point (their ends only lie at the same
+/// place) asks for the distance of every sample of one to the other, twice per variable in each
+/// Jacobian, and every solve of the sketch does, also after an unrelated circle is added. It
+/// measured every pair of a sample and a segment. A degree-5 spline of 30 points has 25 spans of
+/// 24 samples, so 600 segments in 38 boxes of 16: a sample near one box tests the 38 boxes and
+/// measures one to a few boxes' segments, some 11 times less than the 600.
+#[test]
+fn a_tangency_of_two_splines_measures_few_of_their_segments() {
+    let mut sk = Sketch::new();
+    let mut spline = |x0: f64| {
+        let pts = (0..30)
+            .map(|i| {
+                let t = f64::from(i) / 29.0;
+                sk.add_point(v(x0 + 80.0 * t, 6.0 * (std::f64::consts::TAU * t).det_sin()), None).unwrap()
+            })
+            .collect();
+        let knots = (0..36_i32).map(|i| f64::from((i - 5).clamp(0, 25)) / 25.0).collect();
+        let nurbs = Some(crate::Nurbs { knots, weights: Vec::new() });
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 5, periodic: false, nurbs, handles: Vec::new() }, None).unwrap()
+    };
+    let (a, b) = (spline(0.0), spline(80.0));
+    sk.add_constraint(ConstraintKind::Tangent { a, b }, None).unwrap();
+    // The ends already meet, so the tangency takes one of the 120 freedoms; the circle adds 3.
+    for dof in [119, 122] {
+        if dof == 122 {
+            sk.add_circle(v(0.0, 60.0), 3.0, None, None).unwrap();
+        }
+        crate::curves::dist_work::take();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{rep:?}");
+        assert_eq!(rep.dof, dof);
+        let (measured, pairs) = crate::curves::dist_work::take();
+        // One Jacobian alone evaluates the tangency's 601 samples over 200 times.
+        assert!(pairs >= 200 * 601 * 600, "the tangency was not evaluated: {pairs}");
+        assert!(measured * 8 <= pairs, "measured {measured} of {pairs} pairs");
+    }
+}
+
 /// How far apart two curves run: the largest distance from a sample of either to the other.
 fn curves_apart(a: &[Vec2], b: &[Vec2]) -> f64 {
     let one_way = |from: &[Vec2], to: &[Vec2]| from.iter().map(|q| crate::curves::polyline_signed_dist(to, *q).abs()).fold(0.0, f64::max);

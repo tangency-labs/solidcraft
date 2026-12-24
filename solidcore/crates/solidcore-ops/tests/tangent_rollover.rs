@@ -5109,6 +5109,84 @@ fn a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim() {
     }
 }
 
+/// #39329: a round at a boss's foot a little wider than the ledge, where the boss's top edge is
+/// rounded first and the foot's round reaches past what is left of the wall: it touches the top's
+/// round higher up, which leaves its other contact inside the ledge. Beside the wall alone the ball
+/// would hang past the disc's rim by a few degrees, and the round was refused.
+///
+/// With the ledge at z 0, the top's round of `t` has its middle at radius `a = b - t`, `h - t` up,
+/// and the ball of `r` its own `r` up, at `q = a + sqrt((r + t)^2 - (r - h + t)^2)` (39 of the
+/// disc's 40 for the first part). They touch at `z = h - t + t (r - h + t) / (r + t)`. Below, the
+/// part's radius is `q - sqrt(r^2 - (r - z)^2)`, above `a + sqrt(t^2 - (z - h + t)^2)`. The volume
+/// is `pi` times the integral of its square, summed here over `z` squared off at each end where
+/// the root ends, on the disc's `pi d^2 20`.
+#[test]
+fn a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge() {
+    // Simpson's rule on [0, 1]
+    let simpson = |f: &dyn Fn(f64) -> f64| {
+        let n = 2000;
+        let sum: f64 = (0..=n)
+            .map(|i| {
+                let weight = match i {
+                    0 | 2000 => 1.0,
+                    _ if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * f(f64::from(i) / f64::from(n))
+            })
+            .sum();
+        sum / (3.0 * f64::from(n))
+    };
+    for (d, b, h, t, r) in [
+        (40.0_f64, 30.0_f64, 12.0_f64, 9.0_f64, 10.5_f64),
+        (20.0, 15.0, 6.0, 4.5, 5.25),
+        (50.0, 40.0, 14.0, 10.0, 10.5),
+    ] {
+        let a = b - t;
+        let q = a + ((r + t).powi(2) - (r - h + t).powi(2)).sqrt();
+        assert!(
+            b + r > d && q < d,
+            "the round of {r} is as the comment says"
+        );
+        let touch = h - t + t * (r - h + t) / (r + t);
+        let below = simpson(&|u| {
+            let z = touch * u * u;
+            (q - (r * r - (r - z).powi(2)).max(0.0).sqrt()).powi(2) * 2.0 * touch * u
+        });
+        let above = simpson(&|u| {
+            let z = h - (h - touch) * u * u;
+            (a + (t * t - (z - h + t).powi(2)).max(0.0).sqrt()).powi(2) * 2.0 * (h - touch) * u
+        });
+        let closed = PI * (d * d * 20.0 + below + above);
+        if r == 10.5 && d == 40.0 {
+            // what 0.70.0 built
+            assert!((closed - 134_161.263).abs() < 1e-3, "{closed}");
+        }
+        fixes();
+        let body = boolean(
+            make_cylinder([0.0, 0.0, -20.0], d, 20.0).unwrap(),
+            make_cylinder([0.0, 0.0, 0.0], b, h).unwrap(),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        // on the circle, away from the seam
+        let p = b * std::f64::consts::FRAC_1_SQRT_2;
+        for (z, size) in [(h, t), (0.0, r)] {
+            let e = edge_at(&body, [p, p, z]);
+            blend(&body, Blend::Round, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("disc {d}, round of {size}: {err:?}"));
+        }
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "disc {d}: {report}");
+        let volume = body.volume(1e-10).unwrap();
+        assert!(
+            (volume - closed).abs() < 1e-9 * closed,
+            "disc {d}: volume {volume}, closed form {closed}"
+        );
+    }
+}
+
 /// [`boss_on_a_disc`] at r 2.51: the ball would touch the rim 0.23 degrees past the ledge,
 /// within the angle tolerance (0.5 degrees) of the ledge's own plane: still refused.
 #[test]
