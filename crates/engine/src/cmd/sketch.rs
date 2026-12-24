@@ -3458,6 +3458,10 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
             };
             mark_construction(sk, &[ci], p);
             real_end = Some(end);
+            // An `end` beside the sweep agrees with its direction, and may still be off the radius.
+            if p.get("end").is_some_and(|v| !v.is_null()) {
+                warnings.extend(arc_end_warning(&cid, end, req_parg_in(sk, doc, p, "end", cmd, paper)?.pos()));
+            }
             return Ok((ids_of(sk, &[ci]), Vec::new()));
         }
         let b = req_parg_in(sk, doc, p, "end", cmd, paper)?;
@@ -3491,20 +3495,26 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
         // A point of the sketch given as the end is the arc's end itself, wherever the solve puts it.
         if b.idx().is_none() {
             real_end = Some(end);
-            let (given, off) = (b.pos(), b.pos().dist(end));
-            if off > solidcraft_sketch::ENDPOINT_JOIN_TOL
-                && let Some(arc) = ids.first()
-            {
-                warnings.push(format!(
-                    "the arc ends at [{:.6}, {:.6}], {off:.6} mm from the `end` given, [{}, {}]: `end` only sets the direction, and the radius is the distance of `start` from `center`. Start the next curve at \"{arc}.end\" to join it",
-                    end.x, end.y, given.x, given.y
-                ));
+            if let Some(arc) = ids.first() {
+                warnings.extend(arc_end_warning(arc, end, b.pos()));
             }
         }
         Ok((ids, Vec::new()))
     })?;
     let drawn = DrawResult { curves: out.0, constraints: out.1, sketch: info, created: None, param_warnings: Vec::new() };
     serde_json::to_value(CenterArcResult { drawn, end: real_end.map(|p| [p.x, p.y]), warnings }).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// What to say when the arc `arc` ends at `end`, farther from the `end` a caller gave than the
+/// sketch joins endpoints by itself (#38824).
+fn arc_end_warning(arc: &str, end: Vec2, given: Vec2) -> Option<String> {
+    let off = given.dist(end);
+    (off > solidcraft_sketch::ENDPOINT_JOIN_TOL).then(|| {
+        format!(
+            "the arc ends at [{:.6}, {:.6}], {off:.6} mm from the `end` given, [{}, {}]: `end` only sets the direction, and the arc keeps its own radius. Start the next curve at \"{arc}.end\" to join it",
+            end.x, end.y, given.x, given.y
+        )
+    })
 }
 
 /// A polygon's corners on a circle of `r_vertex` round `center`, `n` of them, the first at angle

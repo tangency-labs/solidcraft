@@ -245,6 +245,23 @@ fn a_centre_arc_says_where_it_ends_when_that_is_not_the_end_given() {
         ends_at(&r, x, y);
         assert!(r.get("warnings").is_none(), "{r}");
     }
+    // An end beside a sweep that agrees in direction only, at 4 of the radius 10.
+    let r = run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[0,4],"sweep":90,"connect":false}));
+    ends_at(&r, 0.0, 10.0);
+    assert!(r["warnings"][0].as_str().unwrap().contains("6.000000 mm"), "{r}");
+    // A radius placed with the arc moves its end: the reply tells where it ends now, and warns only
+    // when that is not the end given.
+    for end in [[0, 10], [0, 20]] {
+        let mut s = session();
+        let r = draw(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":end}), json!({"radius":20}));
+        let arc = r["curves"][0].as_str().unwrap();
+        let drawn = sketch(&s);
+        let at = drawn.point(drawn.resolve_point(&format!("{arc}.end")).unwrap()).unwrap();
+        ends_at(&r, at.x, at.y);
+        close(at.dist(drawn.point(drawn.resolve_point(&format!("{arc}.center")).unwrap()).unwrap()), 20.0);
+        let given = cad_values::Vec2::new(end[0].into(), end[1].into());
+        assert_eq!(r.get("warnings").is_some(), at.dist(given) > 1e-6, "{r}");
+    }
     // A point of the sketch given as the end is the arc's own end.
     let point = run(&mut s, "sketch.point", json!({"point":[0,12]}))["point"].clone();
     let r = run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[12,0],"end":point}));
