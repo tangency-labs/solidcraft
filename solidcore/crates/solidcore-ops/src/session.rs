@@ -49,7 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
+    NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -248,34 +249,185 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// where none does, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
-/// stopped work, which is then passed on and not tried again.
-pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    let mut readings = ContactReadings::by(ContactReading::Exact);
-    let mut first = reading_contacts(readings.clone(), &mut attempt);
+/// Where a curve's solve left a plane's crossing out and it was added ([`AddedCrossings`],
+/// tangency-labs/solidcraft#36862), and no answer stands, all of that is done once more without
+/// such crossings, and what it answers then is returned, a refusal too: the answer there was before
+/// crossings were added, which a caller may act on.
+///
+/// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
+/// to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    settling_contacts_held(attempt, stands, |_, _| None)
+}
+
+/// How deep a dip is, in tolerances of the solve it is from, for an answer with the crossings beside
+/// it added to be held against it. No crossing is added between two shallower ones.
+const HELD: f64 = 100.0;
+
+/// How deep it is for the answer without such crossings, the one there was before they were added:
+/// that one leaves out thin gaps, and only a dip far from thin shows that it is wrong.
+const HELD_WITHOUT: f64 = 1000.0;
+
+/// [`settling_contacts`] of an operation whose answers can be held against where the curves a
+/// crossing was added to are farthest from the plane they go through ([`AddedCrossings::dips`]).
+/// `refuted` gives the refusal of an answer that is wrong at one of those points, and `None` for any
+/// other. A piece of a side that dips through a face and then runs flush with it can be taken for
+/// flush all along: the answer lost the dip, and was a valid body. Such an answer does not stand, and
+/// the one made without the crossings is refused too where it is wrong there.
+pub fn settling_contacts_held<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+) -> T {
+    let crossings = AddedCrossings::default();
+    let (first, stood) = settled(&crossings, &mut attempt, &stands);
+    if !crossings.any() {
+        return first;
+    }
+    let dips = crossings.dips();
+    let deeper = |than: f64| -> Vec<[f64; 3]> {
+        let deep = |d: &&Dip| d.tolerances > than;
+        dips.iter().filter(deep).map(|d| d.at).collect()
+    };
+    if stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none() {
+        return first;
+    }
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
+    refuted(&without, &deeper(HELD_WITHOUT)).unwrap_or(without)
+}
+
+/// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the
+/// answer, and whether it stands where that was asked.
+fn settled<T>(
+    crossings: &AddedCrossings,
+    attempt: &mut impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+) -> (T, Option<bool>) {
+    let by = |reading| ContactReadings::by(reading).with_crossings(crossings);
+    let mut readings = by(ContactReading::Exact);
+    let mut first = reading_contacts(readings.clone(), &mut *attempt);
     if readings.gave_exact() {
         if stands(&first) {
-            return first;
+            return (first, Some(true));
         }
         // (its failure's words and code are not the next answer's)
         let _ = (take_failure_detail(), take_failure_code());
-        readings = ContactReadings::default();
-        first = reading_contacts(readings.clone(), &mut attempt);
+        readings = by(ContactReading::default());
+        first = reading_contacts(readings.clone(), &mut *attempt);
     }
-    let mut others = readings.others().peekable();
-    if others.peek().is_none() || stands(&first) {
-        return first;
+    let others = readings.others().map(by).collect();
+    settling(first, others, attempt, stands)
+}
+
+/// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection
+/// drew the end of a curve straight at a point where two surfaces touch, though that turned it
+/// away from the curve it runs on into there: then with such ends as traced
+/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
+/// and what `stands` is to be, are as for [`settling_contacts`].
+pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let crossings = CONTACTS.with(|c| c.borrow().crossings().clone());
+    let readings = ContactReadings::default().with_crossings(&crossings);
+    let first = reading_contacts(readings.clone(), &mut attempt);
+    let paired = readings
+        .turned_a_pair()
+        .then(|| ContactReadings::drawing(NodeEnds::Paired).with_crossings(&crossings));
+    settling(first, paired.into_iter().collect(), attempt, stands).0
+}
+
+/// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
+/// that does ([`settling_contacts`]), and whether it stands where that was asked.
+fn settling<T>(
+    first: T,
+    others: Vec<ContactReadings>,
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> (T, Option<bool>) {
+    if others.is_empty() {
+        return (first, None);
+    }
+    if stands(&first) {
+        return (first, Some(true));
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for other in others {
-        let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
+        let answer = reading_contacts(other, &mut attempt);
         if stands(&answer) {
-            return answer;
+            return (answer, Some(true));
         }
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
+    (first, Some(false))
+}
+
+/// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
+/// more without the plane's crossings that a curve's solve left out ([`AddedCrossings`],
+/// tangency-labs/solidcraft#36862) where it was refused after some were added; what it answers then
+/// is returned, as [`settling_contacts`] does. Stopped work is passed on.
+///
+/// # Errors
+/// Those of `attempt`.
+pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let crossings = own.crossings().watched();
+    let first = reading_contacts(own.clone().with_crossings(&crossings), &mut attempt);
+    if !crossings.any() {
+        return first;
+    }
+    // (an attempt this one is part of adds them too)
+    own.crossings().note();
+    if matches!(
+        first,
+        Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })
+    ) {
+        return first;
+    }
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    let without = own.with_crossings(&AddedCrossings::left_out());
+    reading_contacts(without, &mut attempt)
+}
+
+/// `attempt`, an operation on bodies with spherical faces, which may fail because of a rounding in
+/// how a point's latitude on a sphere is found (tangency-labs/solidcraft#37283): where edges of
+/// ball parts run on each other, a boolean may build with the latitude taken one way
+/// ([`solidcore::surface::sphere::Sphere::step_inversion`]) and not with the other. Where the
+/// first answer does not stand (`stands`), the booleans of the operation run once more with
+/// every latitude taken from the distance to the sphere's axis. The second answer is returned
+/// only where it stands, and else the first, with its failure's words and code for
+/// [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LATITUDE_FROM_AXIS.with(|l| l.set(self.0));
+        }
+    }
+    let first = attempt();
+    if latitude_from_axis() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = {
+        let _restore = Restore(LATITUDE_FROM_AXIS.with(|l| l.replace(true)));
+        attempt()
+    };
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
     first
+}
+
+/// Whether this thread's booleans take every latitude on a sphere from the distance to its axis
+/// ([`settling_latitudes`]).
+pub(crate) fn latitude_from_axis() -> bool {
+    LATITUDE_FROM_AXIS.with(Cell::get)
 }
 
 /// The names of the fixes the kernel runs with now.
@@ -690,6 +842,8 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// Whether this thread's booleans are a second try ([`settling_latitudes`]).
+    static LATITUDE_FROM_AXIS: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
