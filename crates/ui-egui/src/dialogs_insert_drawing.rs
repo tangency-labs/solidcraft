@@ -545,8 +545,7 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         params["tolerance"] = json!(MIN_TOLERANCE_MM);
         // The preview is the drawing alone: a group's axis takes its length from the placed size.
         // A Keep Z import stays a 3D import: its lines and points are drawn with their heights,
-        // at the height the file has (or its middle at 0) and moved by the Z box like X and Y
-        // ([`placed_3d`]).
+        // at the height the file has and moved by the Z box like X and Y ([`placed_3d`]).
         if params.get("three_d").is_some() {
             params["at_z"] = json!(0.0);
         }
@@ -1131,7 +1130,7 @@ mod tests {
     }
 
     /// The Keep Z box is offered for a DXF only, opens off, and makes OK ask for a 3D import; the
-    /// preview stays a flat view.
+    /// preview asks for the same 3D import, at the origin, and [`placed_3d`] moves it.
     #[test]
     fn keep_z_asks_for_a_3d_import_of_a_dxf() {
         let mut h = Harness::new();
