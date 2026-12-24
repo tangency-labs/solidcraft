@@ -142,7 +142,10 @@ fn look_at_mixed_face_and_edge_menu_accepts_the_rim_of_a_curved_wall() {
     let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
     let look = items.iter().find(|i| i.id == "ui.lookAt" && i.enabled).unwrap();
     crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
-    assert!(near(h.app.cam.target, Vec3::new(0., 0., 10.)));
+    // The menu also moves the picture sideways, so that the rim is in the middle of the room beside
+    // the panels. `view_navigation.rs` checks the target itself.
+    assert!(h.app.cam.back().dot(Vec3::Z).abs() > 0.999999);
+    assert!((h.app.cam.target.z - 10.).abs() < 1e-6, "{:?}", h.app.cam.target);
 }
 
 #[test]
