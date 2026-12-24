@@ -1,5 +1,5 @@
-//! Constant-radius rounds of two parallel edges of a convex flat-faced solid that share neither
-//! of their faces: whether the two remove a common part of it.
+//! Constant-radius rounds of two parallel edges of a convex flat-faced solid with no face in one
+//! plane: whether the two remove a common part of it.
 //!
 //! Each round removes what lies past its cylinder in the corner its edge's two faces make, on
 //! those faces carried on where the radius is larger than a face. A blend builds each of the two
@@ -42,8 +42,10 @@ pub fn is_convex(sides: &[Side], vertices: &[[f64; 3]], tol: f64) -> bool {
 /// touches: a vertex both remove by more than `tol`, or a point of one round's line of contact
 /// that the other removes by more than `tol`. So rounds that only just meet are not said to
 /// overlap. `false` as well where one round removes the other's edge and keeps its own: the
-/// other round is then of an edge that is gone. `false` too for two edges on one line, the pieces
-/// of an edge that a line across its faces splits: theirs is one round, on one cylinder.
+/// other round is then of an edge that is gone. `false` too where one edge lies in the plane of a
+/// face of the other. The solid is convex, so both border one flat face there, whole or split by
+/// lines across it. They are pieces of one edge, which have one round, or neighbours whose rounds
+/// meet over the face they share, and may use it up.
 #[must_use]
 pub fn rounds_overlap(
     sides: &[Side],
@@ -58,7 +60,7 @@ pub fn rounds_overlap(
     };
     let apart = sub(b.middle, a.middle);
     if length(cross(a.along, b.along)) > 1e-9
-        || length(cross(apart, a.along)) <= tol
+        || a.normals.iter().any(|&n| dot(apart, n).abs() <= tol)
         || a.removes(b.middle, tol) != b.removes(a.middle, tol)
     {
         return false;
@@ -191,5 +193,58 @@ mod tests {
         assert!(!overlap(&near, &across, 5.0));
         assert!(overlap(&near, &across, 38.0));
         assert!(overlap(&rest, &across, 38.0));
+    }
+
+    /// A 40 x 20 block, 30 long, with the edge x = 0, z = 20 bevelled 5 x 5, and a line across the
+    /// bevel at y = 15. An edge of the bevel on one side of the line and the other edge on the
+    /// other side border one flat face, also where rounds of 14 use it up. The round of the edge
+    /// x = 40, z = 0 still runs into both once it is large enough.
+    #[test]
+    fn edges_of_one_split_face_are_neighbours() {
+        let slant = [-f64::sqrt(0.5), 0.0, f64::sqrt(0.5)];
+        let (left, top) = ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (right, bottom) = ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        let sides = [
+            (left, [0.0; 3]),
+            (bottom, [0.0; 3]),
+            ([0.0, -1.0, 0.0], [0.0; 3]),
+            (right, [40.0, 30.0, 20.0]),
+            (top, [40.0, 30.0, 20.0]),
+            ([0.0, 1.0, 0.0], [40.0, 30.0, 20.0]),
+            (slant, [5.0, 0.0, 20.0]),
+        ]
+        .map(|(normal, at)| Side { normal, at });
+        let corners = [
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 20.0],
+            [5.0, 20.0],
+            [0.0, 15.0],
+        ];
+        let vertices: Vec<[f64; 3]> = corners
+            .iter()
+            .flat_map(|&[x, z]| [0.0, 15.0, 30.0].map(|y| [x, y, z]))
+            .collect();
+        let edge = |[x, z]: [f64; 2], [from, to]: [f64; 2], normals| RoundedEdge {
+            ends: [[x, from, z], [x, to, z]],
+            normals,
+        };
+        let overlap = |a: &RoundedEdge, b: &RoundedEdge, r: f64| {
+            rounds_overlap(&sides, &vertices, a, b, r, 1e-6)
+        };
+        let (near, far) = ([0.0, 15.0], [15.0, 30.0]);
+        let upper = |part| edge([5.0, 20.0], part, [slant, top]);
+        let lower = |part| edge([0.0, 15.0], part, [left, slant]);
+        for r in [1.0, 8.0, 14.0, 19.0] {
+            for (a, b) in [(upper(near), lower(far)), (upper(far), lower(near))] {
+                assert!(!overlap(&a, &b, r), "radius {r}");
+                assert!(!overlap(&b, &a, r), "radius {r}");
+            }
+        }
+        let across = edge([40.0, 0.0], [0.0, 30.0], [right, bottom]);
+        for a in [upper(near), lower(far)] {
+            assert!(!overlap(&a, &across, 30.0));
+            assert!(overlap(&a, &across, 60.0));
+        }
     }
 }

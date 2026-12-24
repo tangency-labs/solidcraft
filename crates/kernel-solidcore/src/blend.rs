@@ -446,7 +446,7 @@ fn unless_overlapping<T>(body: &Body, edges: &[Vec3], radius: f64, out: Result<T
     }
 }
 
-/// Whether two of the edges picked at `edges` are parallel, share neither of their faces, and
+/// Whether two of the edges picked at `edges` are parallel, have no face in one plane, and
 /// have rounds of `radius` that remove a common part of the body, a convex solid with flat faces
 /// ([`opposite_rounds`]). `false` for any other body, where nothing is proved. Rounds of several
 /// edges roll past the far edge of a face they are bigger than whatever the overflow asked for

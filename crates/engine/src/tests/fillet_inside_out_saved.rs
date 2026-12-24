@@ -93,3 +93,40 @@ fn an_edge_split_on_both_sides_that_0_70_0_and_0_71_0_rounded_opens_as_saved() {
         assert!(rel(volume(&mut s), want) < 1e-9, "{file}: {} vs {want}", volume(&mut s));
     }
 }
+
+/// #39357: a 40 x 20 block, 30 long, one long edge bevelled 5 x 5, with a line across the bevel and
+/// the two faces beside it at y = -15, and a radius of 14 on both edges of the bevel. It uses the
+/// bevel up, so one round of 14 is left, which was refused as two that run into each other. By hand:
+/// 24000 less 30 (1 - π/4) 14². At 2 each edge keeps its own round: 23625 less both edges' `corner`.
+#[test]
+fn both_edges_of_a_bevel_split_by_a_line_are_rounded() {
+    // what a radius takes off a corner of 135°, for each mm of it
+    let corner = |r: f64| r * r * (f64::tan(std::f64::consts::FRAC_PI_8) - std::f64::consts::FRAC_PI_8);
+    let whole = |r: f64| 24000.0 - 30.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    for (radius, want) in [(2.0, 23625.0 - 60.0 * corner(2.0)), (14.0, whole(14.0))] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20], [5, 20], [0, 15]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "operation": "new", "body_name": "Block"}));
+        for face in [[2.5, -14.9, 17.5], [25.0, -14.9, 20.0], [0.0, -14.9, 6.0]] {
+            run(&mut s, "solid.split_face", json!({"faces": [face], "body": "Block", "plane": {"origin": [0, -15, 0], "normal": [0, 1, 0]}}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[5, -2, 20], [0, -2, 15]], "radius": radius}));
+        assert!(rel(volume(&mut s), want) < 1e-9, "radius {radius}: {} vs {want}", volume(&mut s));
+    }
+}
+
+/// `fillet-split-bevel-used-up-0.71.0.sc`, saved by SolidCraft 0.71.0: the block above at radius 14. It
+/// opens and is built again with nothing to say.
+#[test]
+fn a_split_bevel_that_0_71_0_rounded_away_opens_as_saved() {
+    let want = 24000.0 - 30.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 196.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-split-bevel-used-up-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently") && !said.contains("can't be rebuilt"), "{said}");
+    assert_eq!(refusal(&s, "Rounds"), None);
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
+}
