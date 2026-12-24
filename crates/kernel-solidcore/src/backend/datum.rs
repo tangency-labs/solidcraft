@@ -6,7 +6,7 @@ use solidcore_ops::datum as od;
 use solidcore_record::brep::{Brep, Curve, Frame};
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::datum::{DatumRefused, Datums, Line};
+use solidcraft_kernel_api::datum::{AxisFrame, DatumRefused, Datums, Line};
 use solidcraft_kernel_api::face_surface::FaceSurface;
 
 use super::Solidcore;
@@ -25,6 +25,10 @@ fn line((origin, direction): Line) -> od::Line {
 
 fn line_out(l: od::Line) -> Line {
     (vec3(l.origin), vec3(l.direction))
+}
+
+fn axis_frame(f: &AxisFrame) -> od::AxisFrame {
+    od::AxisFrame { axis: line(f.axis), normal: arr(f.normal), facing: f.facing.map(arr) }
 }
 
 fn plane(p: &Plane) -> od::Plane {
@@ -124,6 +128,19 @@ impl Datums for Solidcore {
 
     fn plane_at_angle(&self, p: &Plane, axis: Line, angle: f64) -> Result<Plane, DatumRefused> {
         plane_of("plane_at_angle", od::plane_at_angle(&plane(p), &line(axis), angle))
+    }
+
+    fn axis_directions(&self, f: &AxisFrame) -> Result<[Vec3; 3], DatumRefused> {
+        od::axis_directions(&axis_frame(f)).map(|d| d.map(vec3)).map_err(|e| err("axis_directions", e))
+    }
+
+    fn line_offset(&self, f: &AxisFrame, across: f64, out: f64) -> Result<Line, DatumRefused> {
+        od::line_offset(&axis_frame(f), across, out).map(line_out).map_err(|e| err("line_offset", e))
+    }
+
+    fn line_at_angle(&self, f: &AxisFrame, starts: &[Vec3], at: f64, tilt: f64, turn: f64) -> Result<Line, DatumRefused> {
+        let starts: Vec<[f64; 3]> = starts.iter().map(|p| arr(*p)).collect();
+        od::line_at_angle(&axis_frame(f), &starts, at, tilt, turn).map(line_out).map_err(|e| err("line_at_angle", e))
     }
 
     fn plane_along_path(

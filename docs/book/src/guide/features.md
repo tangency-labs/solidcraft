@@ -803,6 +803,32 @@ Revolve and Extrude's To Object, a surface patch's pass-through points, and Move
 points), a circular edge stands for its centre. A hovered circle shows a small star at its centre.
 A construction point keeps the edge, so it follows the circle's centre as the model changes.
 
+## Axes measured from another axis
+
+**Offset Axis** (`construct.axis.offset`) makes a construction axis parallel to another one, and
+**Axis at Angle** (`construct.axis.at_angle`) makes one that crosses it. The reference is an origin
+axis, a construction axis, a straight edge, a sketch line, or a round edge or face. The new axis
+keeps that reference and its expressions, so it follows both when the design is rebuilt.
+
+The values are measured along three directions: along the reference, *across* it and *out*.
+
+- **From an origin axis** they are the axes themselves: from X, across is Y and out is Z; from Y
+  they are Z and X; from Z they are X and Y. No plane is needed.
+- **From anything else**, across lies in a plane and out leaves it on the side the plane faces. A
+  sketch line uses its sketch and a straight edge a flat face beside it, unless you pick a plane.
+  A construction axis or a round edge or face needs one. An edge saved with its placement
+  (`placed_edge`) is refused: give it by a point on it, `{"edge": [x, y, z]}`.
+
+Offset Axis moves the axis by `across` and `out`. Axis at Angle crosses the reference at `distance`
+along it, tilted by `angle` towards across; `turn` then turns that tilt about the reference, 90°
+being towards out. The distance starts at the origin, at the start of an edge or sketch line, or at
+the `point` you give. In the window, the arrows and rings in the view drag the same values.
+
+```json
+{"command": "construct.axis.offset", "params": {"axis": "X", "across": "spacing - 3 mm", "out": "thickness / 2"}}
+{"command": "construct.axis.at_angle", "params": {"axis": "Z", "angle": "tilt", "distance": "height / 2"}}
+```
+
 `timeline.inspect {feature}` returns a feature's `definition`: the fields `timeline.edit` changes,
 with their current values. `timeline.edit {feature, set}` merges `set` into that definition
 (objects are merged field by field, anything else replaces the value), rebuilds the feature and

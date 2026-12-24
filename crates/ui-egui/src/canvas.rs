@@ -5,6 +5,9 @@
 //! command has its geometry, so typing a number sets the value at once; Enter applies, Tab
 //! moves on, Esc cancels.
 
+#[path = "canvas_axis.rs"]
+mod axis;
+
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
@@ -819,7 +822,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
         dragged |= rotation.is_some_and(|(_, changed)| changed);
         let handled = dragged || released;
-        box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
+        box_takes_keyboard(ui.ctx(), &mut d, egui::Id::unique("sc_canvas_value"), dragged, released);
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
         // handle takes the press and the drag never reaches the model (#6608).
         let mut place = box_place(app, proj);
@@ -920,7 +923,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             }
             crate::gizmo::give_way(false);
             let handled = dragged || released;
-            box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
+            box_takes_keyboard(ui.ctx(), &mut d, egui::Id::unique("sc_canvas_value"), dragged, released);
             let triad = triad(&d);
             let at = triad.as_ref().map(|t| t.center).or(pivot);
             let mut place = box_place(app, proj);
@@ -975,7 +978,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     weld_extent_arrows(app, ui, painter, proj, &mut d);
     weld_sections_view(app, ui, painter, proj, &mut d);
     weld_corners_view(ui, painter, proj, &mut d);
-    if let Some((base, dir)) = anchor(app, &d)
+    if axis::applies(&d) {
+        axis::show(app, ui, painter, proj, &mut d);
+    } else if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
         draw(app, ui, painter, proj, &mut d, base, bs, dir);
@@ -993,20 +998,20 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     crate::hole_place::marks(app, painter, proj);
 }
 
-/// A move's box keeps the keyboard for the value of the arrow or ring dragged or clicked, so a number
-/// typed straight after edits that axis (#31989). The press on the handle queued giving the
+/// The box `field` (a move's, or an axis value's) keeps the keyboard for the value of the arrow or
+/// ring dragged or clicked, so a number typed straight after edits that axis (#31989). The press on the handle queued giving the
 /// keyboard back to the field that had it before (X after a pick) once the pointer is idle; the
 /// box takes it at every frame of a drag instead. A handle let go where it was pressed (a click:
 /// the handle senses drags only, so its press starts one at once) or clicked with no drag
 /// (`released`) loses the keyboard to the click while the click is still handled, in a later pass
 /// of the frame, so the queued hand-back goes to the box. Without boxes in this view the form's
 /// field still gets it.
-fn box_takes_keyboard(ctx: &egui::Context, d: &mut Dialog, dragged: bool, released: bool) {
+fn box_takes_keyboard(ctx: &egui::Context, d: &mut Dialog, field: egui::Id, dragged: bool, released: bool) {
     if !(boxes_shown(ctx) && TOOL_WINDOW.get()) {
         return;
     }
     if released {
-        d.give_keyboard(egui::Id::unique("sc_canvas_value"));
+        d.give_keyboard(field);
     } else if dragged {
         d.restore_value_focus = false;
     }

@@ -127,12 +127,14 @@ const PICKED_PLANES: [&str; 4] =
 
 /// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
 /// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
-const PICKED_AXES: [&str; 5] = [
+const PICKED_AXES: [&str; 7] = [
     "construct.axis.through_cylinder",
     "construct.axis.normal_to_face",
     "construct.axis.two_planes",
     "construct.axis.two_points",
     "construct.axis.edge",
+    "construct.axis.offset",
+    "construct.axis.at_angle",
 ];
 
 /// The construction points (`cmd::picked_point`): an Edit Feature of a point maps its references
@@ -2278,7 +2280,7 @@ fn map_local_with_input(
         // saved forms as well as pick wrappers, so the parsed definition is mapped once here.
         // Its new world picks are named in the world, where they lie, and keep those names.
         // (Run directly, the plane goes into the active frame as a whole: `to_active_frame`.)
-        let plane = crate::cmd::picked_plane_in(s, id, params, &*s.world_state().ok()?).ok()??;
+        let plane = crate::cmd::picked_plane_in(s, id, params, world).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPlane { plane };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
@@ -2293,7 +2295,7 @@ fn map_local_with_input(
         // include tagged saved forms as well as pick wrappers, so the parsed definition is mapped
         // once here. `timeline.redefine` runs with its picks already mapped, so nothing else would
         // put them into the feature's own frame.
-        let def = crate::cmd::picked_axis_in(s, id, params, &*s.world_state().ok()?).ok()??;
+        let def = crate::cmd::picked_axis_in(s, id, params, world).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def, reverse: false };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &kind else { return None };
@@ -2306,7 +2308,7 @@ fn map_local_with_input(
     if PICKED_POINTS.contains(&id) && placed(s) {
         // An Edit Feature (`timeline.redefine`) of a point, as of an axis. Its new world picks are
         // named in the world, where they lie, and keep those names in the component's frame.
-        let def = crate::cmd::picked_point_in(s, id, params, &*s.world_state().ok()?).ok()??;
+        let def = crate::cmd::picked_point_in(s, id, params, world).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };

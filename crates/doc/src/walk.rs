@@ -792,7 +792,7 @@ fn plane_exprs_mut<'a>(refs: Vec<&'a mut GeoRef>, f: &mut dyn FnMut(ExprItemMut<
     }
 }
 
-macro_rules! construct_geometry {
+macro_rules! construct_refs {
     () => {
         fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
             for r in self.refs() {
@@ -804,6 +804,12 @@ macro_rules! construct_geometry {
                 r.walk_feature_refs_mut(f, 0);
             }
         }
+    };
+}
+
+macro_rules! construct_geometry {
+    () => {
+        construct_refs!();
         fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
             for r in self.refs() {
                 f(Geo::Construct(r));
@@ -819,12 +825,61 @@ macro_rules! construct_geometry {
 
 impl Walk for AxisDef {
     fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        match self {
+            AxisDef::Offset { across, out, .. } => {
+                f(("Distance across", across, Kind::Length, ExprRole::Input));
+                f(("Distance out", out, Kind::Length, ExprRole::Input));
+            }
+            AxisDef::AtAngle { distance, angle, turn, .. } => {
+                f(("Distance", distance, Kind::Length, ExprRole::Input));
+                f(("Angle", angle, Kind::Angle, ExprRole::Input));
+                f(("Turn", turn, Kind::Angle, ExprRole::Input));
+            }
+            _ => {}
+        }
         plane_exprs(self.refs(), f)
     }
     fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
-        plane_exprs_mut(self.refs_mut(), f)
+        // Borrowed arm by arm: the expressions and the references are separate fields.
+        let refs = match self {
+            AxisDef::Offset { axis, plane, across, out, .. } => {
+                f(("Distance across", across, Kind::Length, ExprRole::Input));
+                f(("Distance out", out, Kind::Length, ExprRole::Input));
+                std::iter::once(axis).chain(plane).collect()
+            }
+            AxisDef::AtAngle { axis, plane, point, distance, angle, turn, .. } => {
+                f(("Distance", distance, Kind::Length, ExprRole::Input));
+                f(("Angle", angle, Kind::Angle, ExprRole::Input));
+                f(("Turn", turn, Kind::Angle, ExprRole::Input));
+                std::iter::once(axis).chain(plane).chain(point).collect()
+            }
+            other => other.refs_mut(),
+        };
+        plane_exprs_mut(refs, f)
     }
-    construct_geometry!();
+    construct_refs!();
+    /// Its references, and the way its axis pointed, which turns with the feature.
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        for r in self.refs() {
+            f(Geo::Construct(r));
+        }
+        if let Some(facing) = self.facing() {
+            f(Geo::Dir(facing));
+        }
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        match self {
+            AxisDef::Offset { axis, plane, facing, .. } => {
+                std::iter::once(axis).chain(plane).for_each(|r| f(Geo::Construct(r)));
+                facing.iter_mut().for_each(|d| f(Geo::Dir(d)));
+            }
+            AxisDef::AtAngle { axis, plane, point, facing, .. } => {
+                std::iter::once(axis).chain(plane).chain(point).for_each(|r| f(Geo::Construct(r)));
+                facing.iter_mut().for_each(|d| f(Geo::Dir(d)));
+            }
+            other => other.refs_mut().into_iter().for_each(|r| f(Geo::Construct(r))),
+        }
+    }
 }
 
 /// A Scale's base point: its pick walks as a construction reference does; the bodies' centre has

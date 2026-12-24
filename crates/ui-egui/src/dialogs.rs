@@ -28,6 +28,8 @@ use solidcraft_theme::Tokens;
 
 #[path = "dialogs_auto.rs"]
 mod auto;
+#[path = "dialogs_axis_values.rs"]
+pub(crate) mod axis_values;
 #[path = "dialogs_dense.rs"]
 mod dense;
 mod pick_list;
@@ -504,6 +506,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 t: Option<String>,
                 /// Point Along Path's Tangent chain (#26900); `None` for the other methods.
                 chain: Option<bool>,
+                /// The lengths and angles it takes, the main one first (an axis from an axis).
+                values: Vec<axis_values::AxisValue>,
                 /// Point At Edge And Plane's Other side (#33741), shown while the edge crosses the
                 /// plane at two points; `None` for the other methods.
                 other_side: Option<bool>,
@@ -1869,7 +1873,8 @@ impl Dialog {
                 let t = along.then(|| "0.5".to_string());
                 let chain = along.then_some(false);
                 let other_side = (command == "construct.point.edge_plane").then_some(false);
-                Dialog::new(Kind::Construct { command, title, keys, t, chain, other_side }, inputs)
+                let kind = Kind::Construct { command, title, keys, t, chain, other_side, values: axis_values::start(command) };
+                Dialog::new(crate::length_input::defaults(&s.doc, kind), inputs)
             }
             "construct.plane.along_path" => Dialog::new(
                 Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false, lie_along: false },
@@ -2324,7 +2329,8 @@ impl Dialog {
             }
             // A curve of a finished sketch, as a click in the view selects it, is a curve pick in a
             // window that takes sketch curves, as Rib and Web do (#31406). Only an input of curves
-            // takes it: a circle is no axis.
+            // takes it, and the Axis an axis is measured from takes a straight one: a circle is no
+            // axis.
             let as_curve = (!d.inputs.iter().any(|i| fits(i.accept, sel)))
                 .then(|| match sel {
                     Sel::ExternalSketchCurve { sketch, id } => Some(selection::curve_pick(id, *sketch, s.active_sketch)),
@@ -2338,13 +2344,17 @@ impl Dialog {
                 Sel::Face { body, index, .. } => planar_face(s, body, *index).is_some(),
                 _ => true,
             };
+            let measured = axis_values::measures(&d.kind);
             let feature_body_ok = match sel {
                 Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
                 _ => true,
             };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
-                    && (as_curve.is_none() || i.accept & CURVES != 0)
+                    && match sel {
+                        Sel::SketchCurve { sketch: Some(_), .. } if measured && i.accept == AXIS_PICKS => is_sketch_line(s, sel),
+                        _ => as_curve.is_none() || i.accept & CURVES != 0,
+                    }
                     && (i.accept != AXIS_PICKS || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
@@ -2629,6 +2639,7 @@ impl Dialog {
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
+                || axis_values::input_is_optional(self, index)
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
@@ -2741,6 +2752,7 @@ impl Dialog {
             return None;
         }
         let move_field = crate::dialogs_move::value_field(self);
+        let axis_letter = axis_values::origin_letter(self);
         let through_point = offset_through_point(self).is_some();
         let pattern_reference = self.pattern_reference_input(0).is_some();
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
@@ -2806,6 +2818,10 @@ impl Dialog {
             Kind::OffsetPlane { .. } if through_point => return None,
             Kind::OffsetPlane { offset } => ("Distance", ValueKind::Length, offset),
             Kind::PathPlane { t, .. } => ("Position (0 to 1)", ValueKind::Unitless, t),
+            Kind::Construct { values, .. } => {
+                let value = values.first_mut()?;
+                (value.label_from(axis_letter), value.kind, &mut value.text)
+            }
             Kind::Rib { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
             Kind::Emboss { depth, .. } => ("Depth", ValueKind::Length, depth),
             Kind::PathPattern { spacing, .. } => {
@@ -6155,7 +6171,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             | "construct.axis.normal_to_face"
             | "construct.axis.two_planes"
             | "construct.axis.two_points"
-            | "construct.axis.edge",
+            | "construct.axis.edge"
+            | "construct.axis.offset"
+            | "construct.axis.at_angle",
         keys,
         ..
     } = &d.kind
@@ -9508,6 +9526,9 @@ fn input_needs_pick(d: &Dialog, index: usize) -> bool {
         return true;
     }
     let Kind::Construct { keys, .. } = &d.kind else { return true };
+    if axis_values::input_is_optional(d, index) {
+        return false;
+    }
     !keys.get(index).is_some_and(|key| d.extra.contains_key(*key))
 }
 
@@ -12371,43 +12392,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let b = plane_arg(app, sels(d, 1).first())?;
             ("construct.plane.midplane", json!({"a": a, "b": b}))
         }
-        Kind::Construct { command, keys, t, chain, other_side, .. } => {
-            let mut p = serde_json::Map::new();
-            for (i, key) in keys.iter().enumerate() {
-                let input = d.inputs.get(i).map_or("", |inp| inp.label);
-                if d.inputs.get(i).is_some_and(|inp| inp.multi) {
-                    // A list parameter takes everything picked: two points or twenty, in any order.
-                    let picked = sels(d, i);
-                    if picked.len() < 2 {
-                        return Err(format!("pick two or more {}", input.to_lowercase()));
-                    }
-                    // An edited list's rows still picked keep their saved references.
-                    let mut saved = saved_rows(d, key);
-                    let refs = picked
-                        .iter()
-                        .map(|sel| match saved.iter().position(|(shown, _)| shown == sel) {
-                            Some(row) => Ok(saved.remove(row).1),
-                            None => construct_ref(app, sel),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    p.insert((*key).to_string(), Value::Array(refs));
-                    continue;
-                }
-                // A saved reference that no chip can show is still the input's value
-                // (`stored_input_reference_key`): it is kept until a new pick replaces it.
-                let Some(sel) = sels(d, i).first() else {
-                    let Some(saved) = d.extra.get(*key) else { return Err(format!("pick the {}", input.to_lowercase())) };
-                    p.insert((*key).to_string(), saved.clone());
-                    continue;
-                };
-                p.insert(
-                    (*key).to_string(),
-                    match d.extra.get(*key) {
-                        Some(saved) => saved.clone(),
-                        None => construct_ref(app, sel)?,
-                    },
-                );
-            }
+        Kind::Construct { command, keys, t, chain, other_side, values, .. } => {
+            let mut p = construct_references(app, d, keys)?;
             if let Some(t) = t {
                 p.insert("t".into(), json!(t));
             }
@@ -12417,6 +12403,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *other_side == Some(true) {
                 p.insert("other_side".into(), json!(true));
             }
+            axis_values::params(values, &mut p);
             (*command, Value::Object(p))
         }
         Kind::ConstructAuto { .. } => return Err(auto::refusal(d)),
@@ -13816,6 +13803,14 @@ pub(crate) fn takes_as_axis(s: &Session, sel: &Sel) -> bool {
     }
 }
 
+/// Whether `sel` is a straight line of a sketch, which gives an axis.
+fn is_sketch_line(s: &Session, sel: &Sel) -> bool {
+    use solidcraft_engine::doc::construct::{GeoRef, model_axis_in};
+    let Sel::SketchCurve { id, sketch: Some(sketch) } = sel else { return false };
+    let line = GeoRef::SketchCurve { sketch: *sketch, curve: id.clone() };
+    model_axis_in(Some(&s.doc), &s.model.state(), &line, s.active_component).is_ok()
+}
+
 /// What the Coil's Axis takes: any axis, and a flat end face, which starts the coil at the face's
 /// centre along its outward normal (`construct::coil_end_face`).
 pub(crate) fn coil_takes_as_axis(s: &Session, sel: &Sel) -> bool {
@@ -14337,6 +14332,14 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
             ("construct.axis.two_points", "AXIS THROUGH TWO POINTS", &[("First point", POINT, "a", false), ("Second point", POINT, "b", false)])
         }
         "construct.axis.edge" => ("construct.axis.edge", "AXIS THROUGH EDGE", &[("Edge", LINE, "edge", false)]),
+        "construct.axis.offset" => {
+            ("construct.axis.offset", "cmd.construct_axis_offset", &[("Axis", AXIS_PICKS, "axis", false), ("Plane", PLANE, "plane", false)])
+        }
+        "construct.axis.at_angle" => (
+            "construct.axis.at_angle",
+            "cmd.construct_axis_at_angle",
+            &[("Axis", AXIS_PICKS, "axis", false), ("Plane", PLANE, "plane", false), ("Start point", POINT, "point", false)],
+        ),
         "construct.point.vertex" => ("construct.point.vertex", "POINT AT VERTEX", &[("Point", POINT, "point", false)]),
         "construct.point.two_edges" => (
             "construct.point.two_edges",
@@ -14382,6 +14385,62 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
 /// Is `body` an imported mesh body (no B-rep, so no vertices of its own)?
 fn is_mesh_body(s: &Session, body: &str) -> bool {
     crate::open_meshing::session_world(s).body(body).is_some_and(|b| b.body.is_mesh())
+}
+
+/// The references a construction command takes from the dialog's picks, by parameter. An input
+/// that may stay empty leaves its parameter out.
+pub(crate) fn construct_references(app: &SolveApp, d: &Dialog, keys: &[&'static str]) -> Result<serde_json::Map<String, Value>, String> {
+    let mut p = serde_json::Map::new();
+    for (i, key) in keys.iter().enumerate() {
+        let input = d.inputs.get(i).map_or("", |inp| inp.label);
+        if d.inputs.get(i).is_some_and(|inp| inp.multi) {
+            // A list parameter takes everything picked: two points or twenty, in any order.
+            let picked = sels(d, i);
+            if picked.len() < 2 {
+                return Err(format!("pick two or more {}", input.to_lowercase()));
+            }
+            // An edited list's rows still picked keep their saved references.
+            let mut saved = saved_rows(d, key);
+            let refs = picked
+                .iter()
+                .map(|sel| match saved.iter().position(|(shown, _)| shown == sel) {
+                    Some(row) => Ok(saved.remove(row).1),
+                    None => axis_input_ref(app, d, sel),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            p.insert((*key).to_string(), Value::Array(refs));
+            continue;
+        }
+        // A saved reference that no chip can show is still the input's value
+        // (`stored_input_reference_key`): it is kept until a new pick replaces it.
+        let Some(sel) = sels(d, i).first() else {
+            if axis_values::input_is_optional(d, i) && !d.extra.contains_key(*key) {
+                continue;
+            }
+            let Some(saved) = d.extra.get(*key) else { return Err(format!("pick the {}", input.to_lowercase())) };
+            p.insert((*key).to_string(), saved.clone());
+            continue;
+        };
+        p.insert(
+            (*key).to_string(),
+            match d.extra.get(*key) {
+                Some(saved) => saved.clone(),
+                None => axis_input_ref(app, d, sel)?,
+            },
+        );
+    }
+    Ok(p)
+}
+
+/// A pick of an Offset Axis or Axis at Angle window: a face carries its body, because the cut
+/// faces of a split body lie at one point, under one name, and each half's face looks its own way.
+/// Every other window keeps `construct_ref`'s face reference.
+fn axis_input_ref(app: &SolveApp, d: &Dialog, sel: &Sel) -> Result<Value, String> {
+    let mut r = construct_ref(app, sel)?;
+    if let (Kind::Construct { command: "construct.axis.offset" | "construct.axis.at_angle", .. }, Sel::Face { body, .. }) = (&d.kind, sel) {
+        r["body"] = json!(body);
+    }
+    Ok(r)
 }
 
 /// A dialog pick as a construction reference (`construct.*`'s `{face|edge|vertex: [x,y,z]}`,
@@ -16630,6 +16689,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 d.extra.insert(key.into(), saved);
             }
+            axis_values::refill(&mut d, def);
             d
         }
         // The other points are made of picks too, and come back as the axes do. A point at the
@@ -19163,6 +19223,8 @@ mod construct_ask_tests {
         "construct.axis.two_planes",
         "construct.axis.two_points",
         "construct.axis.edge",
+        "construct.axis.offset",
+        "construct.axis.at_angle",
         "construct.point.vertex",
         "construct.point.two_edges",
         "construct.point.three_planes",

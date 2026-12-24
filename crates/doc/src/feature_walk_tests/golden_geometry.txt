@@ -144,6 +144,10 @@ split_line
   moves: plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
 construction_axis
   moves: def.a.plane.axis_dir[0], def.a.plane.axis_dir[1], def.a.plane.axis_origin[0], def.a.plane.axis_origin[1], def.a.plane.axis_origin[2], def.b.plane.axis_dir[0], def.b.plane.axis_dir[1], def.b.plane.axis_origin[0], def.b.plane.axis_origin[1], def.b.plane.axis_origin[2]
+construction_axis_offset
+  moves: def.axis.at[0], def.axis.at[1], def.axis.at[2], def.facing[0], def.facing[1], def.plane.plane.axis_dir[0], def.plane.plane.axis_dir[1], def.plane.plane.axis_origin[0], def.plane.plane.axis_origin[1], def.plane.plane.axis_origin[2]
+construction_axis_at_angle
+  moves: def.axis.at[0], def.axis.at[1], def.axis.at[2], def.facing[0], def.facing[1], def.plane.plane.axis_dir[0], def.plane.plane.axis_dir[1], def.plane.plane.axis_origin[0], def.plane.plane.axis_origin[1], def.plane.plane.axis_origin[2], def.point.p[0], def.point.p[1], def.point.p[2]
 construction_point_planes
   moves: def.a.plane.axis_dir[0], def.a.plane.axis_dir[1], def.a.plane.axis_origin[0], def.a.plane.axis_origin[1], def.a.plane.axis_origin[2], def.b.plane.axis_dir[0], def.b.plane.axis_dir[1], def.b.plane.axis_origin[0], def.b.plane.axis_origin[1], def.b.plane.axis_origin[2], def.c.plane.axis_dir[0], def.c.plane.axis_dir[1], def.c.plane.axis_origin[0], def.c.plane.axis_origin[1], def.c.plane.axis_origin[2]
 construction_point_along
