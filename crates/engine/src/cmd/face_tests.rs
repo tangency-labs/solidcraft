@@ -2434,3 +2434,57 @@ fn offset_face_moves_the_torus_like_top_of_every_part_turn() {
         }
     }
 }
+
+/// #38288's ring: 16 wide at 17 to 33 from Z and 20 high, its top an arc of radius 12 bulging out,
+/// turned `degrees`. The torus the top is on runs on inside it to below its flat side.
+fn ring_with_a_round_top(degrees: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[17, -20], [17, 0], [33, 0], [33, -20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [33, -20], "through": [25, -23.05572809000084], "end": [17, -20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": format!("{degrees} deg")}));
+    s
+}
+
+/// The volume of [`ring_with_a_round_top`] with a top of radius `r` moved `up`: 25 times the angle
+/// times the section's area, as what is odd about 25 cancels.
+fn ring_volume(degrees: f64, r: f64, up: f64) -> f64 {
+    let area = 16.0 * (20.0 - 80.0_f64.sqrt() + up) + 8.0 * (r * r - 64.0).sqrt() + r * r * (8.0 / r).det_asin();
+    25.0 * degrees.to_radians() * area
+}
+
+/// Checks that every feature of `s` built and its one body has `faces` faces and the volume `want`.
+#[track_caller]
+fn is_the_ring(s: &mut Session, degrees: f64, want: f64, what: &str) {
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{degrees}, {what}: {:?}", s.model.results);
+    let state = s.model.state();
+    let body = &state.body("Body1").unwrap().body;
+    assert_eq!(body.face_count(), if degrees < 360.0 { 6 } else { 4 }, "{degrees}, {what}");
+    let v = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((v - want).abs() < 0.01 * degrees.to_radians(), "{degrees}, {what}: {v} vs {want}");
+}
+
+/// #38288: the round top of a ring was refused at every small distance, as the rest of its torus
+/// passes through the ring's flat side: the issue's part and pick, moved once and then again, and
+/// moved along Z by Move Face. Out 1 and in 1 the full turn is 58259.73 and 52751.34 mm³, the
+/// quarter turn 14564.93 and 13187.83.
+#[test]
+fn offset_face_moves_the_round_top_of_a_ring_lower_than_its_torus() {
+    for (degrees, out, back) in [(360.0, 58259.73, 52751.34), (90.0, 14564.93, 13187.83)] {
+        assert!((ring_volume(degrees, 13.0, 0.0) - out).abs() < 0.01 && (ring_volume(degrees, 11.0, 0.0) - back).abs() < 0.01);
+        let on = |z: f64| [17.67766952966369, 17.677669529663685, 23.05572809000084 + z];
+        for d in [1.0, -1.0, 0.01, -0.01] {
+            let mut s = ring_with_a_round_top(degrees);
+            run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [on(0.0)], "distance": d}));
+            is_the_ring(&mut s, degrees, ring_volume(degrees, 12.0 + d, 0.0), &format!("by {d}"));
+            run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [on(d)], "distance": 0.5 * d}));
+            is_the_ring(&mut s, degrees, ring_volume(degrees, 12.0 + 1.5 * d, 0.0), &format!("by {d} and half as much"));
+
+            let mut s = ring_with_a_round_top(degrees);
+            run(&mut s, "solid.transform_face", json!({"body": "Body1", "face": on(0.0), "translate": [0, 0, d]}));
+            is_the_ring(&mut s, degrees, ring_volume(degrees, 12.0, d), &format!("along Z by {d}"));
+        }
+    }
+}

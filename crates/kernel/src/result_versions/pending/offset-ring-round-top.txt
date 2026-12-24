@@ -1,0 +1,1 @@
+offset: a face on a part of a ring's torus is asked to be clear of the faces it does not touch only where it can lie or pass, not with its whole torus, so the round top of a ring lower than that torus moves where it was refused (#38288)

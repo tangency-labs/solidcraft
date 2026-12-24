@@ -1,0 +1,1 @@
+blend: a rounding or chamfer backed by a face moved out as Offset Face moves one may now be backed by a part of a ring's torus whose rest runs through the body's other faces, where it was refused (#38288)

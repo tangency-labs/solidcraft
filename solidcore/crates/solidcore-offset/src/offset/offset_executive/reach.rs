@@ -65,6 +65,7 @@ use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::{edge, loopuse, Brep, EdgeuseId, FaceId, FaceuseId};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod band;
 mod net;
 mod opening;
 mod opening_sides;
@@ -2472,8 +2473,11 @@ fn ring_clear_of(k: &Kernel, ring: &Implicit, others: &[Exact], tolerance: f64) 
 /// or a sphere, is proved clear of the faces that are not its neighbours: farther than
 /// `tolerance` from the surface, taken whole, of every face that shares no edge with a
 /// face on `new` (a ring's or a ball's face split along its seams is one surface in two
-/// faces). A ring by [`ring_clear_of`]; a sphere by its centre's distance from the surface
-/// ([`surface_gap`]) against its radius, and only beside a torus, where its move was
+/// faces). A ring's face from each such surface by the whole ring ([`ring_clear_of`]) or,
+/// where that meets it, by the part of the tube the face can lie in or pass over, `found` its
+/// neighbours' reach ([`band::Band`]): the rest of a wide tube runs through a flat ring's
+/// bottom, which the face never comes near (solidcraft#38288). A sphere by its centre's
+/// distance from the surface ([`surface_gap`]) against its radius, and only beside a torus, where its move was
 /// refused before and no edge's bound is asked otherwise. A face with no exact class is
 /// not proved clear.
 ///
@@ -2487,6 +2491,7 @@ fn moved_face_clear(
     new: &Exact,
     moved: &[(FaceId, &Surface)],
     kept: &[(FaceId, &Surface)],
+    found: &LocalReach,
     tolerance: f64,
 ) -> Result<bool> {
     let class = |g: FaceId| -> Result<Option<Exact>> {
@@ -2499,7 +2504,7 @@ fn moved_face_clear(
             },
         }
     };
-    moved_face_clear_by(k, b, own, new, &class, tolerance)
+    moved_face_clear_by(k, b, own, new, &class, found, tolerance)
 }
 
 /// [`moved_face_clear`], the faces' classes read by `class`. A ball's neighbours are read
@@ -2510,6 +2515,7 @@ fn moved_face_clear_by(
     own: FaceId,
     new: &Exact,
     class: &dyn Fn(FaceId) -> Result<Option<Exact>>,
+    found: &LocalReach,
     tolerance: f64,
 ) -> Result<bool> {
     let same = |c: &Exact| match (new, c) {
@@ -2574,7 +2580,26 @@ fn moved_face_clear_by(
         }
     }
     match new {
-        Exact::Torus(ring) => ring_clear_of(k, ring, &far, tolerance),
+        Exact::Torus(ring) => {
+            let mut near = Vec::new();
+            for c in far {
+                if !ring_clear_of(k, ring, std::slice::from_ref(&c), tolerance)? {
+                    near.push(c);
+                }
+            }
+            if near.is_empty() {
+                return Ok(true);
+            }
+            let Some(band) = band::Band::of(k, b, own, ring, found, tolerance)? else {
+                return Ok(false);
+            };
+            for c in &near {
+                if !band.clear_of(k, c, tolerance)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         Exact::Quadric(Implicit::Sphere { centre, radius }) if beside_a_torus => {
             let reach = round_up(radius.abs() + tolerance);
             let at = Dv::constant(*centre);
@@ -4772,19 +4797,6 @@ pub fn local_extension_reach_across(
         return Ok(None);
     }
     let own_moved = is_moved(own_face);
-    // (solidcraft#32412) a moved ring, or a ball moved beside a ring, that reaches a face
-    // which is not its neighbour grows onto that face between its edges, which no edge's
-    // bound sees. Its new surface is proved clear of every such face's surface
-    // ([`moved_face_clear`]), or the move stays refused, as it was.
-    if let Some((own, s)) = own_face.and_then(|face| moved.iter().find(|(f, _)| *f == face)) {
-        if let Some(new @ (Exact::Torus(_) | Exact::Quadric(Implicit::Sphere { .. }))) =
-            exact_class(k, s, tolerance)?
-        {
-            if !moved_face_clear(k, b, *own, &new, moved, kept, tolerance)? {
-                return Err(uncertified());
-            }
-        }
-    }
     let mut found = LocalReach::default();
     // the balls the near-parallel pairs' decisions hold in, checked against the face's
     // extension once its margin is known
@@ -5374,6 +5386,19 @@ pub fn local_extension_reach_across(
             // each meeting lies on the moved net: no farther from the edge point than it
             if net_moved {
                 found.shift = found.shift.max(reach);
+            }
+        }
+    }
+    // (solidcraft#32412) a moved ring, or a ball moved beside a ring, that reaches a face
+    // which is not its neighbour grows onto that face between its edges, which no edge's
+    // bound sees. What it can cover, from the edges' reaches, is proved clear of every such
+    // face's surface ([`moved_face_clear`]), or the move stays refused, as it was.
+    if let Some((own, s)) = own_face.and_then(|face| moved.iter().find(|(f, _)| *f == face)) {
+        if let Some(new @ (Exact::Torus(_) | Exact::Quadric(Implicit::Sphere { .. }))) =
+            exact_class(k, s, tolerance)?
+        {
+            if !moved_face_clear(k, b, *own, &new, moved, kept, &found, tolerance)? {
+                return Err(uncertified());
             }
         }
     }
@@ -8430,6 +8455,84 @@ mod tests {
         assert!(!ring_clear_of(&k, &lemon, &[wall(14.0)], 1e-6).unwrap());
     }
 
+    /// (solidcraft#38288) The round top of a ring, to 41.8° either side of straight up on the
+    /// torus `(25, 12)` about z, against the plane its ring stands on: the whole torus reaches past
+    /// it, the band of the tube the moved top can lie in does not. The band is checked against
+    /// points of the new torus: each within the reach of the old edges is in it. A plane that the
+    /// moved top would cross, or that it would pass, is not proved clear.
+    #[test]
+    fn a_moved_part_of_a_ring_is_proved_clear_by_the_band_it_can_lie_in() {
+        use crate::surface::torus::{Torus, TorusOptions};
+        let mut k = Kernel::default();
+        let flat = |z: f64| {
+            Exact::Plane(Tangent {
+                point: Vec3::new(0.0, 0.0, z),
+                normal: Vec3::Z,
+                raw: Vec3::Z,
+            })
+        };
+        for inside_out in [false, true] {
+            let (low, high) = (48.2_f64, 131.8_f64);
+            let frame = crate::geom::axis2_placement::Axis2Placement::IDENTITY;
+            let options = TorusOptions {
+                inside_out,
+                ..TorusOptions::default()
+            };
+            let domain = Extent2d::from_bounds(0.0, low, 90.0, high);
+            let torus =
+                Torus::create_canonical(&k, &frame, 25.0, 12.0, options, Some(&domain)).unwrap();
+            let sheet = crate::topology::brep::sheet::sheet_on(&mut k, torus.into(), 1e-6);
+            let (b, own) = sheet.unwrap();
+            for d in [1.0, -1.0, 0.0] {
+                let r = 12.0 + d;
+                let new = Implicit::Torus {
+                    centre: Point3::ZERO,
+                    axis: Vec3::Z,
+                    major: 25.0,
+                    minor: r,
+                };
+                let reach = |reach: f64| LocalReach {
+                    reach,
+                    ..LocalReach::default()
+                };
+                let of = |by: f64| {
+                    band::Band::of(&k, &b, own, &new, &reach(by), 1e-6)
+                        .unwrap()
+                        .unwrap()
+                };
+                let clear = |by: f64, z: f64| of(by).clear_of(&k, &flat(z), 1e-6).unwrap();
+                // the lowest point of the new torus within the reach of the old edge
+                let lowest = |by: f64| {
+                    let (sin, cos) = det::sin_cos(low.to_radians());
+                    let edge = (12.0 * cos, 12.0 * sin);
+                    (0..=36_000)
+                        .map(|i| det::sin_cos(f64::from(i) * 0.0025_f64.to_radians()))
+                        .filter(|(s, c)| {
+                            let (x, z) = (r * c - edge.0, r * s - edge.1);
+                            x * x + z * z <= by * by
+                        })
+                        .map(|(s, _)| r * s)
+                        .fold(f64::INFINITY, f64::min)
+                };
+                for by in [1.1, 1.5, 3.0] {
+                    let z = lowest(by);
+                    assert!(clear(by, z - 0.01), "{inside_out} {d} {by}: {z}");
+                    assert!(!clear(by, z + 0.01), "{inside_out} {d} {by}: {z}");
+                    assert!(clear(by, 12.0 + d.max(0.0) + 0.01), "{inside_out} {d} {by}");
+                    assert!(!clear(by, 12.0 + d.min(0.5 * d)), "{inside_out} {d} {by}");
+                }
+                // an edge that no longer meets its neighbour bounds nothing
+                let apart = LocalReach {
+                    apart: b.edges().ids().take(1).collect(),
+                    ..reach(1.5)
+                };
+                assert!(band::Band::of(&k, &b, own, &new, &apart, 1e-6)
+                    .unwrap()
+                    .is_none());
+            }
+        }
+    }
+
     /// The half torus's ring face offset by `d` builds the half torus of tube radius `8 + d`,
     /// `π² R (8 + d)²` (Pappus), on its flat face as it stands.
     #[test]
@@ -8663,7 +8766,8 @@ mod tests {
                 }
                 exact_class(&k, surface(g), tol)
             };
-            assert!(moved_face_clear_by(&k, &b, own, &new, &class, tol).unwrap());
+            let reach = LocalReach::default();
+            assert!(moved_face_clear_by(&k, &b, own, &new, &class, &reach, tol).unwrap());
             let flat = |g: &&FaceId| !caps.contains(g);
             assert_eq!(read.borrow().iter().filter(flat).count(), 1);
         }

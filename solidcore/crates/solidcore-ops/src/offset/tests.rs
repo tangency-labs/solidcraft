@@ -21932,6 +21932,224 @@ fn a_part_turns_spline_top_moves_as_its_share_of_the_full_turn() {
     }
 }
 
+/// A ring from `inner` to `outer` about z, flat at z = 0 and `high` at its outer wall, its top an arc of
+/// radius `tube` whose centre is `middle` from the axis: bulging out for `side` 1, a groove for -1.
+#[derive(Debug, Clone, Copy)]
+struct RoundTopped {
+    inner: f64,
+    outer: f64,
+    high: f64,
+    tube: f64,
+    middle: f64,
+    side: f64,
+}
+
+impl RoundTopped {
+    /// The height of the arc's centre.
+    fn centre(self) -> f64 {
+        let across = self.outer - self.middle;
+        self.high - self.side * (self.tube * self.tube - across * across).sqrt()
+    }
+
+    /// Turned `degrees`, read back from its record as SolidCraft passes a body between features.
+    fn body(self, degrees: f64) -> Body {
+        use crate::sweep::{revolve, Curve};
+        let centre = self.centre();
+        let at = |r: f64| {
+            let across = r - self.middle;
+            let up = self.side * (self.tube * self.tube - across * across).sqrt();
+            ([r, 0.0, centre + up], det::atan2(up, across))
+        };
+        let ((outer, from), (inner, to)) = (at(self.outer), at(self.inner));
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        // counter-clockwise from x towards z, about -y; a groove's arc runs the other way
+        let turns = self.side > 0.0;
+        let top = Curve::Arc {
+            center: [self.middle, 0.0, centre],
+            axis: [0.0, if turns { -1.0 } else { 1.0 }, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: self.tube,
+            start: if turns { from } else { -from },
+            end: if turns { to } else { -to },
+        };
+        let profile = [
+            line(inner, [self.inner, 0.0, 0.0]),
+            line([self.inner, 0.0, 0.0], [self.outer, 0.0, 0.0]),
+            line([self.outer, 0.0, 0.0], outer),
+            top,
+        ];
+        let angle = degrees / 180.0 * PI;
+        let made = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
+        let record = made.to_record().unwrap().0;
+        Body::from_record(&record, true).unwrap().0
+    }
+
+    /// The volume a radian of it has with its top moved `d` along its normal and `up`:
+    /// `∫ r (c + up ± √(t² − (r − m)²)) dr` over the ring, `t` the arc's new radius.
+    fn volume(self, d: f64, up: f64) -> f64 {
+        let (m, t) = (self.middle, self.tube + self.side * d);
+        let to = |r: f64| {
+            let u = r - m;
+            let root = (t * t - u * u).sqrt();
+            let arc = 0.5 * (u * root + t * t * det::asin(u / t));
+            0.5 * (self.centre() + up) * r * r + self.side * (m * arc - root * root * root / 3.0)
+        };
+        to(self.outer) - to(self.inner)
+    }
+
+    /// Whether the top moved `d` is still on a ring torus and meets both walls over the bottom.
+    fn fits(self, d: f64) -> bool {
+        let t = self.tube + self.side * d;
+        let meets = |r: f64| {
+            let across = r - self.middle;
+            t > across.abs() && self.centre() + self.side * (t * t - across * across).sqrt() > 0.0
+        };
+        t < self.middle && meets(self.inner) && meets(self.outer)
+    }
+}
+
+/// `b`, a [`RoundTopped`] ring turned `degrees`, is a sound solid with the faces it had and the
+/// volume `want` a radian. The face is on its torus, so the volume is held to rounding.
+#[track_caller]
+fn is_round_topped(b: &Body, degrees: f64, want: f64, what: &str) {
+    assert!(b.is_manifold_solid().unwrap(), "{what}");
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {}", report.text);
+    let faces = if degrees < 360.0 { 6 } else { 4 };
+    assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    let (got, want) = (volume(b), want * degrees / 180.0 * PI);
+    assert!(rel(got, want) < 1e-7, "{what}: {got} against {want}");
+}
+
+/// The record index of a [`RoundTopped`] ring's top.
+fn round_top(b: &Body) -> usize {
+    use solidcore_record::brep::Surface;
+    let record = b.to_record().unwrap().0;
+    let torus = |f: &solidcore_record::brep::Face| matches!(f.surface, Surface::Torus { .. });
+    record.faces.iter().position(torus).unwrap()
+}
+
+/// solidcraft#38288: the round top of a ring moved by itself, where the rest of its torus runs
+/// through the ring's flat bottom: each was refused ("how far its neighbours extend to meet it has
+/// no certified bound"), as the whole torus was asked to be clear of the bottom. The issue's ring,
+/// one with a flatter arc, a low one, one whose arc is not over its middle and the same with a
+/// groove, on every part turn, out and in, up to nearly the end of the arc.
+#[test]
+fn a_rings_round_top_moves_where_the_rest_of_its_torus_meets_the_bottom() {
+    all_fixes();
+    let ring = |inner, outer, high, tube, middle, side| RoundTopped {
+        inner,
+        outer,
+        high,
+        tube,
+        middle,
+        side,
+    };
+    let rings = [
+        ring(17.0, 33.0, 20.0, 12.0, 25.0, 1.0),
+        ring(17.0, 33.0, 20.0, 24.0, 25.0, 1.0),
+        ring(17.0, 33.0, 4.0, 12.0, 25.0, 1.0),
+        ring(17.0, 30.0, 12.0, 12.0, 25.0, 1.0),
+        ring(17.0, 33.0, 8.0, 12.0, 25.0, -1.0),
+        ring(17.0, 33.0, 8.0, 24.0, 25.0, -1.0),
+    ];
+    for r in rings {
+        for degrees in [30.0, 90.0, 180.0, 270.0, 360.0] {
+            for d in [1.0, -1.0, 0.01, -0.01, 3.0, -3.0] {
+                if !r.fits(d) {
+                    continue;
+                }
+                let what = format!("{r:?} {degrees} by {d}");
+                let b = r.body(degrees);
+                let o = order(&b);
+                offset_faces(&b, &o, &[round_top(&b)], d)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                is_round_topped(&b, degrees, r.volume(d, 0.0), &what);
+            }
+        }
+    }
+}
+
+/// solidcraft#38288: the same top moved along the axis (Move Face), whose torus moves with it.
+#[test]
+fn a_rings_round_top_moves_along_its_axis_where_its_torus_meets_the_bottom() {
+    all_fixes();
+    for side in [1.0, -1.0] {
+        let r = RoundTopped {
+            inner: 17.0,
+            outer: 33.0,
+            high: 12.0,
+            tube: 12.0,
+            middle: 25.0,
+            side,
+        };
+        for degrees in [90.0, 360.0] {
+            for up in [1.0, -1.0, 0.01, 4.0] {
+                let what = format!("{side} {degrees} up {up}");
+                let b = r.body(degrees);
+                let o = order(&b);
+                let (none, z) = ([0.0; 3], [0.0, 0.0, 1.0]);
+                transform_face(&b, &o, round_top(&b), [0.0, 0.0, up], none, z, 0.0)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                is_round_topped(&b, degrees, r.volume(0.0, up), &what);
+            }
+        }
+    }
+}
+
+/// solidcraft#38288: a move that takes the top into a face that is not beside it stays refused and
+/// leaves the body as it was: a groove 2.94 over the flat bottom deepened by 3.5, and one deepened
+/// past a hollow under it, which it would cross (by 1) or pass over whole (by 2.5). Short of each
+/// the same groove moves.
+#[test]
+fn a_rings_groove_that_would_reach_the_bottom_or_a_hollow_stays_refused() {
+    all_fixes();
+    let r = RoundTopped {
+        inner: 17.0,
+        outer: 33.0,
+        high: 6.0,
+        tube: 12.0,
+        middle: 25.0,
+        side: -1.0,
+    };
+    let refused = |b: &Body, d: f64| {
+        let before = volume(b);
+        let o = order(b);
+        match offset_faces(b, &o, &[round_top(b)], d) {
+            Err(Error::OffsetRefused {
+                why: crate::OffsetRefusal::ReachUncertified,
+                ..
+            }) => {}
+            other => panic!("by {d}: {other:?}"),
+        }
+        assert!(rel(volume(b), before) < 1e-12, "by {d}");
+    };
+    for degrees in [90.0, 360.0] {
+        refused(&r.body(degrees), -3.5);
+        let b = r.body(degrees);
+        let o = order(&b);
+        offset_faces(&b, &o, &[round_top(&b)], -2.5).unwrap();
+        is_round_topped(&b, degrees, r.volume(-2.5, 0.0), "by -2.5");
+    }
+
+    let r = RoundTopped { high: 14.0, ..r };
+    let bottom = r.centre() - 12.0;
+    let hollowed = || {
+        let hollow = make_sphere([25.0, 0.0, bottom - 1.25], 0.5).unwrap();
+        crate::boolean::boolean(r.body(360.0), hollow, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for d in [-1.0, -2.5] {
+        refused(&hollowed(), d);
+    }
+    let b = hollowed();
+    let o = order(&b);
+    offset_faces(&b, &o, &[round_top(&b)], -0.5).unwrap();
+    let want = 2.0 * PI * r.volume(-0.5, 0.0) - 4.0 / 3.0 * PI * 0.125;
+    assert!(rel(volume(&b), want) < 1e-7, "{} for {want}", volume(&b));
+}
+
 /// solidcraft#37378: a skin of the body moved over another whole, so no face crosses any other.
 /// A 20 cube's side moved 15 over a separate 5 cube 5 beside it left that cube a hollow of the
 /// 35 x 20 x 20 block (13 875). A piece in another's hollow, grown past the hollow's walls or past
