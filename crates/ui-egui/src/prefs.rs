@@ -2976,18 +2976,14 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
-/// The point of a face, vertex, edge, sketch curve or point cloud under a screen position, or of a
-/// section's cut face there; `None` over empty space.
+/// The point of a face, vertex, edge or sketch curve under a screen position, or of a section's
+/// cut face there; `None` over empty space.
 pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
     use crate::viewport::Hit;
     crate::viewport::pick(app, proj, at)
         .into_iter()
         .find_map(|h| match h {
-            Hit::Face { point, .. }
-            | Hit::Vertex { point, .. }
-            | Hit::Edge { point, .. }
-            | Hit::SketchCurve { point, .. }
-            | Hit::PointCloudPoint { point, .. } => Some(point),
+            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
             _ => None,
         })
         // A section's cut face is no hit of the picker: its point under the pointer, so a turn that
@@ -3012,22 +3008,33 @@ pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2
     if b.is_empty() { app.cam.target } else { b.center() }
 }
 
-/// The point a turn about the cursor (Orbit around: Under the cursor) turns about: the model point
-/// under a screen position, as in [`pivot_under`]; over empty space, the point under it as deep as
+/// The point a turn about the cursor (Orbit around: Under the cursor) turns about: the nearest point
+/// of the model or of a point cloud under a screen position; over empty space, the point under it as deep as
 /// the camera's target, as FreeCAD's "Drag at cursor" does, so the view turns about where the drag
 /// began, not about the middle of the bodies.
 pub(crate) fn orbit_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
-    model_point_under(app, proj, at).unwrap_or_else(|| target_depth_point_under(proj, at))
+    use crate::viewport::Hit;
+    crate::viewport::pick(app, proj, at)
+        .into_iter()
+        .find_map(|h| match h {
+            Hit::Face { point, .. }
+            | Hit::Vertex { point, .. }
+            | Hit::Edge { point, .. }
+            | Hit::SketchCurve { point, .. }
+            | Hit::PointCloudPoint { point, .. } => Some(point),
+            _ => None,
+        })
+        .or_else(|| crate::view_pick::section_cap_point(app, proj, at))
+        .unwrap_or_else(|| target_depth_point_under(proj, at))
 }
 
 /// The point under a screen position on the plane through the camera's target that faces the
 /// camera; the target itself when the line of sight runs along that plane.
 pub(crate) fn target_depth_point_under(proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
     let (origin, direction) = proj.ray(at);
-    let depth = |p: Vec3| proj.cam.frame_coords(p).z;
-    let along = depth(origin + direction) - depth(origin);
-    let t = -depth(origin) / along;
-    if t.is_finite() { origin + direction * t } else { proj.cam.target }
+    let (x, y, _) = proj.cam.basis();
+    let plane = cad_values::Plane { origin: proj.cam.target, x, y };
+    solidcraft_kernel::points::line_plane_point(&plane, origin, direction).unwrap_or(proj.cam.target)
 }
 
 // Existing callers retain their numeric-editor API; kit owns the widget.
@@ -16340,6 +16347,8 @@ mod tests {
         let proj = crate::viewport::projection(&app, rect);
         let point = Vec3::new(12.0, -7.0, 0.0);
         let at = proj.to_screen(point).unwrap();
+        // Only this turn sees the cloud: a turn about the view's centre finds its target as before.
+        assert_eq!(model_point_under(&app, &proj, at), None, "a cloud is no model point");
         let pivot = orbit_point_under(&app, &proj, at);
         assert!(pivot.dist(point) < 1.5, "the cloud's point under the cursor: {pivot:?}");
         orbit(&mut app, rect, 40.0, 25.0, Some(at));
