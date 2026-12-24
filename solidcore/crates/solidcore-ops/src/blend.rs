@@ -10199,9 +10199,9 @@ fn chamfer_sides_impl_in(
     }
 }
 
-/// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a closed
-/// rim or a single edge station by station (its setback held at every station where its wedge
-/// varies), `attempt` again with those chamfered with one offset for the chain, as before T-7073,
+/// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a creased
+/// closed rim or a single edge station by station (its setback held at every station where its
+/// wedge varies), `attempt` again with those chamfered with one offset for the chain, as before T-7073,
 /// whose answer (its result or its refusal, word for word) is then the blend's. The station solve
 /// does not yet trace every chain main builds: a chain whose end is trimmed by a side face over
 /// a cove (`fillets/23831-chamfer-chain-folds-onto-a-step-over-a-cove`), or whose trace loops

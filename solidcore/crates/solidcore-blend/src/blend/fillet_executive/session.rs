@@ -129,15 +129,15 @@ mod two_offsets;
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// How many chains (or single edges) this thread has chamfered station by station
-    /// ([`open_chains_held_stationwise`]).
+    /// How many chains (or single edges) this thread has chamfered station by station that
+    /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many open chains, single edges or closed rims without a planar edge this thread has
-/// chamfered station by station (T-7073, #38005), a count that only grows. A caller whose blend
-/// failed with the count moved knows the station solve was in it, and may try the blend again
-/// with one offset for those chains ([`with_open_chains_one_offset`]).
+/// How many open chains, single edges or creased closed rims without a planar edge this thread
+/// has chamfered station by station (T-7073, #38005), a count that only grows. A caller whose
+/// blend failed with the count moved knows the station solve was in it, and may try the blend
+/// again with one offset for those chains ([`with_open_chains_one_offset`]).
 #[must_use]
 pub fn open_chains_held_stationwise() -> u64 {
     OPEN_CHAINS_STATIONWISE.with(std::cell::Cell::get)

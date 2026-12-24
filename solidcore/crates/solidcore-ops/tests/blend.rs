@@ -31402,6 +31402,80 @@ fn a_closed_rim_chamfered_by_two_distances_holds_each_setback_on_its_face() {
     }
 }
 
+/// The hexagon of half width 6 of #38005, about its own centre.
+const HEXAGON: [[f64; 2]; 6] = [
+    [6.0, -3.6],
+    [6.0, 3.6],
+    [0.0, 7.2],
+    [-6.0, 3.6],
+    [-6.0, -3.6],
+    [0.0, -7.2],
+];
+
+/// The loft of #38005, 20 up from the circle of radius 10 about the origin to the polygon
+/// `corners`, moved `aside` in x, and its foot's edges: one arc to each side, ending in the
+/// directions of the side's corners from the polygon's centre.
+fn loft_from_circle_aside(corners: &[[f64; 2]], aside: f64) -> (Body, Vec<usize>) {
+    let n = corners.len();
+    let mut ends: Vec<f64> = corners.iter().map(|c| det::atan2(c[1], c[0])).collect();
+    for i in 1..n {
+        if ends[i] <= ends[i - 1] {
+            ends[i] += 2.0 * PI;
+        }
+    }
+    ends.push(ends[0] + 2.0 * PI);
+    let circle: Vec<Curve> = ends
+        .windows(2)
+        .map(|a| Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: a[0],
+            end: a[1],
+        })
+        .collect();
+    let polygon: Vec<Curve> = (0..n)
+        .map(|i| {
+            let ([x0, y0], [x1, y1]) = (corners[i], corners[(i + 1) % n]);
+            Curve::Line {
+                start: [x0 + aside, y0, 20.0],
+                end: [x1 + aside, y1, 20.0],
+            }
+        })
+        .collect();
+    let loft = solidcore_ops::sweep::loft(&[circle, polygon], 1, true).unwrap();
+    let foot = ends
+        .windows(2)
+        .map(|a| {
+            let (sin, cos) = det::sin_cos((a[0] + a[1]) / 2.0);
+            edge_at(&loft, [10.0 * cos, 10.0 * sin, 0.0])
+        })
+        .collect();
+    (loft, foot)
+}
+
+/// [`loft_from_circle_aside`] with the polygon over the circle's centre.
+fn loft_from_circle(corners: &[[f64; 2]]) -> (Body, Vec<usize>) {
+    loft_from_circle_aside(corners, 0.0)
+}
+
+/// The chamfer of `edges` of a copy of `body` by `size`.
+fn chamfered_copy(body: &Body, edges: &[usize], size: f64) -> Result<Body, Error> {
+    let (part, order) = body.copy_with_order(&body.own_order()).unwrap();
+    blend_ordered(
+        &part,
+        &order,
+        Blend::Chamfer,
+        edges,
+        &[size],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .map(|_| part)
+}
+
 /// #38005: the foot of a loft from a circle to a polygon, whose walls meet in creases. Held at
 /// every station its chamfer does not close at any size, and the search for a size that fits
 /// then built up to 22 more; it builds at the size asked, with one offset, as before #30528.
@@ -31422,53 +31496,7 @@ fn the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size() {
     use solidcore_ops::{largest_that_fits, with_estimated_sizes, FitRefusal, FIT_CANDIDATES};
 
     all_fixes();
-    let corners = [
-        [6.0, -3.6],
-        [6.0, 3.6],
-        [0.0, 7.2],
-        [-6.0, 3.6],
-        [-6.0, -3.6],
-        [0.0, -7.2],
-    ];
-    let half = det::atan2(3.6, 6.0);
-    // where each arc ends: the corners' directions
-    let ends = [
-        -half,
-        half,
-        PI / 2.0,
-        PI - half,
-        PI + half,
-        1.5 * PI,
-        2.0 * PI - half,
-    ];
-    let circle: Vec<Curve> = ends
-        .windows(2)
-        .map(|a| Curve::Arc {
-            center: [0.0; 3],
-            axis: [0.0, 0.0, 1.0],
-            reference: [1.0, 0.0, 0.0],
-            radius: 10.0,
-            start: a[0],
-            end: a[1],
-        })
-        .collect();
-    let hexagon: Vec<Curve> = (0..6)
-        .map(|i| {
-            let ([x0, y0], [x1, y1]) = (corners[i], corners[(i + 1) % 6]);
-            Curve::Line {
-                start: [x0, y0, 20.0],
-                end: [x1, y1, 20.0],
-            }
-        })
-        .collect();
-    let loft = solidcore_ops::sweep::loft(&[circle, hexagon], 1, true).unwrap();
-    let foot: Vec<usize> = ends
-        .windows(2)
-        .map(|a| {
-            let (sin, cos) = det::sin_cos((a[0] + a[1]) / 2.0);
-            edge_at(&loft, [10.0 * cos, 10.0 * sin, 0.0])
-        })
-        .collect();
+    let (loft, foot) = loft_from_circle(&HEXAGON);
     let before = volume(&loft);
 
     for d in [1.0, 0.2] {
@@ -31477,18 +31505,7 @@ fn the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size() {
         let blends = std::cell::Cell::new(0);
         let chamfer = |size: f64| {
             blends.set(blends.get() + 1);
-            let (part, order) = loft.copy_with_order(&loft.own_order()).unwrap();
-            blend_ordered(
-                &part,
-                &order,
-                Blend::Chamfer,
-                &foot,
-                &[size],
-                &[],
-                Corners::Filled,
-                BlendOptions::default(),
-            )
-            .map(|_| part)
+            chamfered_copy(&loft, &foot, size)
         };
         let made = with_estimated_sizes(|| {
             chamfer(d).or_else(|refused| {
@@ -31514,6 +31531,109 @@ fn the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size() {
             "{removed} removed for {d}, not between {least} and {most}"
         );
     }
+}
+
+/// #38005's other three parts: the same hexagon moved 5 sideways, the hexagon of half width 12.5
+/// (corners (+-12.5, +-7.5) and (0, +-15)) and the square with corners 6 from its centre,
+/// moved 5.
+///
+/// The bounds hold however the loft matches the two sections. A foot point P, of outward
+/// normal n, rules to a point Q of the polygon, no farther than F from the circle's axis, so the
+/// wall leans in by u = 10 - Q . n, between 10 - F and 10 + F, over 20: its wedge w with the
+/// foot has tan w = 20 / u and tan(w / 2) = (sqrt(u^2 + 400) - u) / 20 = h(u), which falls as u
+/// grows. One offset d tan(a / 2) for the narrowest wedge a gives the setback
+/// s = d tan(a / 2) / tan(w / 2), so d q <= s <= d with q = h(10 + F) / h(10 - F) (a setback
+/// held at every station is d, inside the same bounds). sin w = 20 / sqrt(u^2 + 400) is at
+/// least 20 / sqrt((10 + F)^2 + 400). Each section loses the triangle s^2 sin(w) / 2, its
+/// centroid between the radii 10 - d and 10 + d (Pappus).
+///
+/// F is 15 for the wide hexagon and 11 for the square, whose corner (6, 0) moves to (11, 0).
+/// The moved hexagon's farthest corners are (11, +-3.6): F = sqrt(133.96) < 11.6. The issue
+/// asks 2 of it, which does not fit and stays refused; 1 is chamfered.
+#[test]
+fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
+    all_fixes();
+    let wide = HEXAGON.map(|[x, y]| [x * 12.5 / 6.0, y * 12.5 / 6.0]);
+    let square = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]];
+    let cases = [
+        ("moved hexagon", &HEXAGON[..], 5.0, 11.6),
+        ("wide hexagon", &wide[..], 0.0, 15.0),
+        ("square", &square[..], 5.0, 11.0),
+    ];
+    let d = 1.0;
+    for (name, corners, aside, far) in cases {
+        let (loft, foot) = loft_from_circle_aside(corners, aside);
+        let made = chamfered_copy(&loft, &foot, d).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+        // n sides: two caps, n walls, n bands; 3 n edges before, less the foot's n, with two
+        // rails for each and n where two bands meet
+        let n = corners.len();
+        let order = made.own_order();
+        assert_eq!(
+            (order.faces.len(), order.edges.len()),
+            (2 + 2 * n, 5 * n),
+            "{name}"
+        );
+        let h = |u: f64| (det::sqrt(u * u + 400.0) - u) / 20.0;
+        let least_setback = d * h(10.0 + far) / h(10.0 - far);
+        let least_sine = 20.0 / det::sqrt((10.0 + far) * (10.0 + far) + 400.0);
+        let least = 2.0 * PI * (10.0 - d) * least_setback * least_setback * least_sine / 2.0;
+        let most = 2.0 * PI * (10.0 + d) * d * d / 2.0;
+        let removed = volume(&loft) - volume(&made);
+        assert!(
+            least < removed && removed < most,
+            "{name}: {removed} removed, not between {least} and {most}"
+        );
+    }
+
+    let (loft, foot) = loft_from_circle_aside(&HEXAGON, 5.0);
+    let refused = chamfered_copy(&loft, &foot, 2.0).map(|_| ());
+    assert!(
+        matches!(refused, Err(Error::TooLarge { .. })),
+        "{refused:?}"
+    );
+}
+
+/// #38005: the one-offset retry is for rims whose walls meet in creases. A ball cut into a
+/// rounded block runs from the flat top onto the rounds, which join it smoothly: 1.956 does
+/// not fit held at every station, and is refused as before, not built with one offset, about
+/// half as wide on the flat top. The search for a size that fits ends just under 1: between
+/// 0.9 and 1 (the refusal before #38005 named 0.969).
+#[test]
+fn a_smooth_rim_too_wide_to_hold_is_refused_and_not_built_narrower() {
+    use solidcore_ops::{largest_that_fits, with_estimated_sizes, FitRefusal, FIT_CANDIDATES};
+
+    all_fixes();
+    let block = make_box([-12.55, -14.85, -24.48], [25.1, 29.7, 24.48]).unwrap();
+    let all: Vec<usize> = (0..block.own_order().edges.len()).collect();
+    blend(&block, Blend::Round, &all, &[4.89], &[], Corners::Filled).unwrap();
+    let ball = solidcore_ops::make_sphere([0.0; 3], 11.555).unwrap();
+    let part =
+        solidcore_ops::boolean::boolean(block, ball, solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    // on the ball and on the front top round: y^2 + z^2 = 11.555^2 and
+    // (y - 9.96)^2 + (z + 4.89)^2 = 4.89^2
+    let seed = nearest_edge(&part, [0.0, 11.551_88, -0.265_98]);
+    let rim = tangent_chain(&part, None, &[seed], &[], PI / 90.0)
+        .unwrap()
+        .members;
+    assert!(rim.len() > 1, "the rim runs over the top and the rounds");
+    let chamfer = |size: f64| chamfered_copy(&part, &rim, size);
+
+    let search = with_estimated_sizes(|| {
+        let refused = chamfer(1.956).map(|_| ());
+        assert!(
+            matches!(refused, Err(Error::TooLarge { .. })),
+            "{refused:?}"
+        );
+        largest_that_fits(1.956, None, FIT_CANDIDATES, chamfer, |_: &Error| {
+            FitRefusal::Failed
+        })
+    })
+    .unwrap();
+    let largest = search.found.map(|(size, _)| size).unwrap();
+    assert!((0.9..1.0).contains(&largest), "{largest}");
 }
 
 /// #30528: chamfering a closed rim where a sphere cut crosses from a flat top face (90 deg

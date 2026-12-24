@@ -31,11 +31,12 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::math::det;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+use crate::query::tangent_edge::{tangent_all_along, Tangency};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+use crate::topology::edgeuse::p3::{self as eu3, evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, EdgeId, EdgeuseId};
 use crate::{EntityRef, Kernel, Result, SolidError};
 
@@ -580,6 +581,51 @@ fn unanchored_chain_offsets_vary(
         }
     }
     Ok(r_min.is_finite() && r_max.is_finite() && r_max - r_min > tol)
+}
+
+/// Whether the walls of the closed rim made of `edges` at `on_chain` meet in creases: every
+/// edge that leaves one of the rim's vertices between two faces is proved to part them by more
+/// than the kernel's parallel angle somewhere along it ([`tangent_all_along`], the whole edge,
+/// not the vertex: a ruled loft's walls touch at the rim and part above it), and there is such
+/// an edge. A rim with one smooth join of two faces is not creased, nor is one the proof leaves
+/// undecided or cannot read. A seam of one face joins nothing and is passed over.
+///
+/// # Errors
+///
+/// Those of the topology reads and of building a pcurve; a cancellation.
+fn walls_meet_in_creases(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+) -> Result<bool> {
+    let rim: Vec<EdgeId> = on_chain
+        .iter()
+        .filter_map(|&i| edges.get(i).copied())
+        .collect();
+    let parallel = k.tolerances.ang_tol_deg * (crate::math::PI / 180.0);
+    let mut creased = false;
+    for &id in &rim {
+        let (start, end) = edge::start_end_vertices(b, id)?;
+        for v in [start, end].into_iter().flatten() {
+            for side in crate::topology::vertex::edges(b, v, None)? {
+                if rim.contains(&side) || edge::faces(b, side, None)?.len() < 2 {
+                    continue;
+                }
+                for eu in edge::edgeuses(b, side, None, None)? {
+                    if eu1::face(b, eu)?.is_some() && eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                        eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+                    }
+                }
+                match tangent_all_along(k, b, side, parallel) {
+                    Ok(Some(Tangency::NotTangent)) => creased = true,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(_) | Err(_) => return Ok(false),
+                }
+            }
+        }
+    }
+    Ok(creased)
 }
 
 /// The wedge a chamfer of setbacks `setbacks` is measured at, on a chain measured at `narrowest`
@@ -1801,14 +1847,9 @@ impl FilletSession<'_> {
                     _ => false,
                 };
             let mut varying_chain = conflicting_planes;
-            // Counted as the chains below are, so a blend that fails with it held is tried once
-            // more on one offset, the narrowest wedge's, as before #30528: at the foot of a
-            // loft from a circle to a polygon the held bands do not close up where two walls
-            // meet, whatever the size, and the one offset's do (#38005).
             if !conic
                 && equal_chamfer
                 && !varying_chain
-                && !super::open_chains_one_offset()
                 && closed_unanchored.get(index).copied().unwrap_or(false)
                 && unanchored_chain_offsets_vary(
                     &wedges,
@@ -1817,12 +1858,23 @@ impl FilletSession<'_> {
                     0.5 * target.tolerance(),
                 )?
             {
-                super::note_open_chain_stationwise();
-                varying_chain = true;
-                wedge = wedges
-                    .get(index)
-                    .copied()
-                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                // Where the walls meet in creases it is counted as the chains below are, so a
+                // blend that fails with it held is tried once more on one offset, the narrowest
+                // wedge's, as before #30528: at the foot of a loft from a circle to a polygon
+                // the held bands do not close up there, whatever the size, and the one
+                // offset's do (#38005). A smooth rim stays held: one offset would build it
+                // narrower than asked, where it is refused with the size that fits.
+                let creased = walls_meet_in_creases(k, target, edges, &on_chain)?;
+                if creased {
+                    super::note_open_chain_stationwise();
+                }
+                if !(creased && super::open_chains_one_offset()) {
+                    varying_chain = true;
+                    wedge = wedges
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                }
             }
             // An open chain or a single edge (or a chain anchored by a planar edge) keeps one
             // offset for all of it, measured at one wedge: where the wedge varies along its
