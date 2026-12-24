@@ -262,7 +262,6 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         say_try_folder(app, &crate::friendly_error(command, e), &folder);
     }
     offer_container(app, &r);
-    offer_save_as(app, &r);
     false
 }
 
@@ -466,6 +465,8 @@ fn report_off_screen(app: &mut SolveApp, command: &str, r: &Result<Value, String
         }
     } else {
         app.finish_host_command(command, r);
+        // Save As would save the design on screen, not the one this message is about.
+        app.status_save_as = false;
     }
     offer_container(app, r);
     show_warning(app, r);
@@ -592,15 +593,6 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
 fn offer_container<T>(app: &mut SolveApp, r: &Result<T, String>) {
     if r.as_ref().err().is_some_and(|e| e.contains(solidcraft_engine::io::JSON_CANT_CARRY)) && app.status.as_ref().is_some_and(|s| s.2) {
         app.status_save_sc = true;
-    }
-}
-
-/// A save of the open design whose file the document portal no longer reaches: its toast offers
-/// Save As, which also gives the app permission for the place picked (#39171).
-fn offer_save_as<T>(app: &mut SolveApp, r: &Result<T, String>) {
-    if r.as_ref().err().is_some_and(|e| e.ends_with(solidcraft_engine::io::safe_write::SAVE_UNREACHABLE)) && app.status.as_ref().is_some_and(|s| s.2)
-    {
-        app.status_save_as = true;
     }
 }
 
@@ -1168,7 +1160,6 @@ pub(crate) fn say_try_folder(app: &mut SolveApp, error: &str, folder: &str) {
 fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, String>, try_folder: Option<&str>) {
     app.finish_save(command, result, try_folder);
     offer_container(app, result);
-    offer_save_as(app, result);
     show_warning(app, result);
 }
 
@@ -1820,6 +1811,12 @@ mod tests {
         assert!(h.app.offers_save_as() && h.app.session.is_dirty());
         h.app.run("file.new", json!({"name": "Other", "new_tab": true})).unwrap();
         assert!(!h.app.offers_save_as(), "the message is not about this design");
+        // Saved without the save worker (from the command search), the message offers it too.
+        h.app.finish_save("file.save", &Err(format!("Plate.sc: {SAVE_UNREACHABLE}")), None);
+        assert!(h.app.offers_save_as());
+        // A save of a design no longer on screen offers nothing: Save As would save another one.
+        super::report_off_screen(&mut h.app, "file.save", &Err(format!("Plate.sc: {SAVE_UNREACHABLE}")), None);
+        assert!(h.app.status.is_some() && !h.app.offers_save_as());
         // Any other message takes the offer away.
         fail(&mut h);
         assert!(h.app.offers_save_as());

@@ -3399,6 +3399,9 @@ impl SolveApp {
                     Some(folder) => save_job::say_try_folder(self, &msg, folder),
                     None => self.set_status(msg, true),
                 }
+                // However the save was started, its message offers Save As, which also gives the
+                // app permission for the place picked (#39171).
+                self.status_save_as = matches!(id, "file.save" | "file.save_as") && e.ends_with(solidcraft_engine::io::safe_write::SAVE_UNREACHABLE);
             }
         }
         if self.session.active_sketch.is_none() && self.ui.tab == "SKETCH" {
