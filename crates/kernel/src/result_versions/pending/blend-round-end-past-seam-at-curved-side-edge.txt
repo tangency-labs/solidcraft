@@ -1,0 +1,1 @@
+blend: a round whose contact line rolls over a tangent seam just before its end, past the end of a short curved side edge, ends on the wall beyond the seam, where it was refused (#38477)
