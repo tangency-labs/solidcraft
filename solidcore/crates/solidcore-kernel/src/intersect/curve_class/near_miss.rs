@@ -103,7 +103,7 @@ pub(crate) fn settle_grazes<O: ClassObject>(
     let mut kept: Vec<Solution<O>> = Vec::new();
     // where the grazes kept so far are: the solve may give one of them twice
     let mut placed: Vec<Point3> = Vec::new();
-    for solution in solutions.drain(..) {
+    for solution in core::mem::take(solutions) {
         let settled = settle_one(
             k,
             geometry,
