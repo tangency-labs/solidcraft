@@ -892,6 +892,38 @@ fn a_circle_moves_round_the_tube_up_to_half_of_what_is_open() {
     }
 }
 
+/// The same on a torus over only 10 degrees of its tube, which leaves 350 open (half of it: 30.54 for
+/// `d`). The sheet is 8 degrees deep. One arc continued by three times `d` would end where its
+/// parameters run to infinity; the gain is the band again, from the border at 5 degrees up.
+#[test]
+fn a_circle_moves_round_the_tube_from_a_short_stretch_of_it() {
+    let mut k = Kernel::default();
+    let on = On {
+        name: "torus tube",
+        surface: tube(&k, -5.0, 5.0),
+        at: Box::new(|s, h| on_tube(5.0 - h, 45.0 + s)),
+        strip: Box::new(|d| d),
+    };
+    let outline = vec![
+        on.line([-20.0, 0.0], [20.0, 0.0]),
+        on.line([20.0, 0.0], [20.0, 8.0]),
+        on.line([20.0, 8.0], [-20.0, 8.0]),
+        on.line([-20.0, 8.0], [-20.0, 0.0]),
+    ];
+    let (mut b, f) = on.face(&mut k, outline);
+    let e = on.edge(&k, &b, 0.0, 0.0);
+    let t = 5f64.to_radians();
+    for d in [8.0, 12.0, 28.0] {
+        let mut out = extend_trim_on_surface(&mut k, &b, f, e, d, Continuity::Natural)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        let a = d / 10.0;
+        let gain = 2.0 * PI / 9.0 * 10.0 * (20.0 * a + 10.0 * (det::sin(t + a) - det::sin(t)));
+        assert_grown(&k, &format!("{d}"), (&mut b, f), &mut out, gain, [4, 0]);
+        let h = -a.to_degrees();
+        on.assert_corners(&out.brep, &[[-20.0, h], [20.0, h]]);
+    }
+}
+
 /// The meridian side of a sheet more than half round a torus's tube, or a quarter round it, moved out
 /// so far that the surface continued by three times that would meet itself round the tube, or run
 /// farther than its one arc can be carried on: both circles beside it still run on along themselves. The gains are integrated apart from the kernel: with `K` the
@@ -909,6 +941,9 @@ fn both_circles_run_on_beside_a_side_most_of_the_way_round_a_tube() {
         (-108.75, 118.75, 12.0, 494.713_866),
         (-40.0, 50.0, 8.0, 126.005_972),
         (-40.0, 50.0, 12.0, 189.739_336),
+        (-5.0, 5.0, 12.0, 20.945_577),
+        (-5.0, 5.0, 20.0, 34.914_642),
+        (-0.5, 0.5, 12.0, 2.094_397),
     ] {
         let what = format!("{from} to {to}, {d}");
         let own = tube(&k, from, to);

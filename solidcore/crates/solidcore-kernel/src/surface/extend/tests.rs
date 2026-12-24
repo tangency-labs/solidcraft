@@ -4545,6 +4545,83 @@ fn a_torus_extended_with_its_ends_apart_runs_on_for_less_than_half_of_the_open_t
     }
 }
 
+/// A torus of radii 20 and 10 over 10 degrees of its tube leaves 350 open. Asked 40 along the tube
+/// (229.2 degrees) with its ends apart, each side runs on for 0.4999 of that, 174.965 degrees, in two
+/// arcs of 87.4825: they end 92.4825 and 179.965 degrees round from the middle of the old tube, and
+/// halfway through its parameters each is halfway round, at 48.74125 and 136.22375. An arc of angle `a` over a parameter
+/// length `L` has the speed `2 r sin(a / 2) / L` at its ends, so the new spans are
+/// `sin(43.74125 deg) / sin(5 deg)` = 7.932957 times as long as the old one. One arc continued to
+/// there would be 37000 times as long.
+#[test]
+fn a_torus_with_a_short_tube_runs_on_in_arcs_of_a_quarter_turn_at_most() {
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let torus = Surface::from(
+        Torus::create_canonical(
+            &kk,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            20.0,
+            10.0,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, -5.0, 90.0, 5.0)),
+        )
+        .unwrap(),
+    );
+    let e = torus
+        .extended_sides_apart(
+            &kk,
+            &[BoxSide::VMin, BoxSide::VMax],
+            Continuity::Natural,
+            40.0,
+        )
+        .unwrap();
+    for side in [BoxSide::VMin, BoxSide::VMax] {
+        let done = e.sides[BoxSide::ALL.iter().position(|s| *s == side).unwrap()];
+        let SideExtension::UpToLimit(a) = done else {
+            panic!("{side:?}: {done:?}");
+        };
+        let want = 10.0 * (0.4999_f64 * 350.0).to_radians();
+        assert!((a.enclosure.mid() - want).abs() < 1e-9, "{side:?}: {a:?}");
+    }
+    let SurfaceKind::BSpline(grown) = e.surface.kind() else {
+        panic!("not a B-spline");
+    };
+    let mut at = grown.gw_nurb().unwrap().v_knots().to_vec();
+    at.dedup();
+    let [a, b, c, d, f, g] = at[..] else {
+        panic!("{at:?}");
+    };
+    let long = 7.932956672313 * (d - c);
+    for step in [b - a, c - b, f - d, g - f] {
+        assert!((step - long).abs() < 1e-9 * long, "{step}, not {long}");
+    }
+    let u = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    for (v, tube) in [
+        (a, -179.965),
+        (0.5 * (a + b), -136.223_75),
+        (b, -92.4825),
+        (0.5 * (b + c), -48.741_25),
+        (c, -5.0),
+        (0.5 * (c + d), 0.0),
+        (d, 5.0),
+        (0.5 * (d + f), 48.741_25),
+        (f, 92.4825),
+        (0.5 * (f + g), 136.223_75),
+        (g, 179.965),
+    ] {
+        for t in [0.0, 0.3, 1.0] {
+            let p = e
+                .surface
+                .evaluate_point(&kk, Vec2::new(u.evaluate(t, 0.0).x, v))
+                .unwrap();
+            let (sin, cos) = det::sin_cos(f64::to_radians(tube));
+            let out = (p.x * p.x + p.y * p.y).sqrt() - 20.0 - 10.0 * cos;
+            assert!(out.abs() < 1e-10, "{tube}: {p:?}");
+            assert!((p.z - 10.0 * sin).abs() < 1e-10, "{tube}: {p:?}");
+        }
+    }
+}
+
 /// A quarter-round torus extended `Continuity::Natural` past its single quadratic arc's
 /// 3*pi/4 asymptote refuses cleanly with `ExtendRefusal::NotExact` naming a reachable length,
 /// never merging source knots or triggering a port invariant (#32441).

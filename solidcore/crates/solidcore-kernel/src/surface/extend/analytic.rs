@@ -73,7 +73,7 @@
 //! - **along the generator**, never past the cone's apex or the sphere's pole, and never past
 //!   the torus's full turn of its tube; for a caller that keeps the tube's two ends apart
 //!   ([`Surface::extended_sides_apart`]), a little less than half of the turn it leaves open
-//!   ([`APART`]).
+//!   ([`APART`]), in arcs of a quarter turn at most where that is what stops it ([`tube_reach`]).
 //!
 //! **The distance** across a side is measured at the side's middle on the iso across it, in
 //! closed form on the analytic: the iso is certified (on its homogeneous control points, within
@@ -166,9 +166,9 @@ struct Frame {
     size: f64,
     /// A quarter of the turn the source leaves open round the axis, radians.
     quarter: f64,
-    /// The turn a side along a torus's tube runs on for at most, radians: what the tube leaves
-    /// open, or [`APART`] of it (0 for the other kinds).
-    tube_left: f64,
+    /// How far a side along a torus's tube runs on: up to what the tube leaves open, or to
+    /// [`APART`] of it (nowhere for the other kinds).
+    tube: TurnReach,
 }
 
 /// `s`, an analytic kind (cone, sphere, or a `Natural` torus; a plane where `keep` says its
@@ -237,7 +237,7 @@ pub(super) fn analytic_extended_sides(
                 apex: (tan_angle != 0.0).then(|| origin + axis * (-radius / tan_angle)),
                 size: 0.0,
                 quarter: 0.25 * open,
-                tube_left: 0.0,
+                tube: TurnReach::UpTo(0.0),
             },
             Iso::Ruling,
         ),
@@ -257,7 +257,7 @@ pub(super) fn analytic_extended_sides(
                     apex: None,
                     size: radius,
                     quarter: 0.25 * open,
-                    tube_left: 0.0,
+                    tube: TurnReach::UpTo(0.0),
                 },
                 Iso::Meridian { radius },
             )
@@ -274,8 +274,11 @@ pub(super) fn analytic_extended_sides(
                 apex: None,
                 size: major + minor,
                 quarter: 0.25 * open,
-                tube_left: (TURN - step.v_interval().length().to_radians())
-                    * if keep.ends_apart { APART } else { 1.0 },
+                tube: tube_reach(
+                    TURN - step.v_interval().length().to_radians(),
+                    distance / minor,
+                    keep.ends_apart,
+                ),
             },
             Iso::Tube { major, minor },
         ),
@@ -287,7 +290,7 @@ pub(super) fn analytic_extended_sides(
                 apex: None,
                 size: 0.0,
                 quarter: 0.0,
-                tube_left: 0.0,
+                tube: TurnReach::UpTo(0.0),
             },
             Iso::Ruling,
         ),
@@ -371,7 +374,7 @@ pub(super) fn revolution_turned_on(
             apex: None,
             size: major + minor,
             quarter: 0.25 * open,
-            tube_left: 0.0,
+            tube: TurnReach::UpTo(0.0),
         };
         return extended_on(
             k,
@@ -440,7 +443,7 @@ pub(super) fn revolution_turned_on(
         apex: None,
         size: major + minor,
         quarter: 0.25 * open,
-        tube_left: 0.0,
+        tube: TurnReach::UpTo(0.0),
     };
     extended_on(
         k,
@@ -528,9 +531,14 @@ fn extended_on(
             Some(along) => along,
             None => continue,
         };
+        let turn = if matches!(iso, Iso::Tube { .. }) {
+            frame.tube
+        } else {
+            turn
+        };
         let grown = match (iso, turn) {
-            (Iso::Parallel, TurnReach::Past(turn)) => {
-                Some(turn_side(&cur, side, &frame, turn, distance)?)
+            (Iso::Parallel | Iso::Tube { .. }, TurnReach::Past(turn)) => {
+                Some(turn_side(&cur, side, &frame, (iso, turn), distance)?)
             }
             (_, TurnReach::UpTo(most) | TurnReach::Past(most)) => {
                 extend_side(&cur, side, &frame, (iso, most), &implicit, distance)?
@@ -757,13 +765,28 @@ pub(super) fn widened_across(
     )?))
 }
 
-/// How far a side round the axis turns on, radians.
+/// How far a side round the axis, or round a torus's tube, turns on, radians.
 #[derive(Debug, Clone, Copy)]
 enum TurnReach {
     /// The distance asked, no farther than this turn.
     UpTo(f64),
-    /// This turn, whatever the distance asked: past the side's runs.
+    /// This turn, whatever the distance asked, in arcs ([`turn_side`]): past the side's runs, or
+    /// as far round a tube as its ends stay apart.
     Past(f64),
+}
+
+/// How far a side along a torus's tube turns on, the tube leaving `open` and `asked` asked of the
+/// side, both radians: up to all of `open`, or, its ends to stay `apart`, up to [`APART`] of it.
+/// Where that is short of what is asked and more than a quarter turn, it is made in arcs
+/// ([`turn_side`]): the source's own arc continued reaches its parameter's infinity at half of
+/// the open turn exactly where the tube is one arc, and close to it is too uneven to build on.
+fn tube_reach(open: f64, asked: f64, apart: bool) -> TurnReach {
+    let most = if apart { APART * open } else { open };
+    if apart && asked > most && most > FRAC_PI_2 {
+        TurnReach::Past(most)
+    } else {
+        TurnReach::UpTo(most)
+    }
 }
 
 /// The signed turn about the frame's axis from `a` to `b`, the short way: in `(-PI, PI]`.
@@ -801,7 +824,7 @@ fn turn_reaches(
         if round_the_axis(carrier, side) != Some(true) {
             continue;
         }
-        let (at, out) = side_outward(form, &dom, side, f)?;
+        let (at, out) = side_outward(form, &dom, side, |_| Ok(f.axis))?;
         let rho = radial(f, at).length();
         radius = radius.max(rho);
         for run in runs {
@@ -836,46 +859,49 @@ fn turn_reaches(
     }))
 }
 
-/// The middle point of `side` of `form` (its knot box `dom`), a side round the axis, and the
-/// sense in which the surface turns on outward there: `1` about the frame's axis, `-1` against
-/// it.
+/// The middle point of `side` of `form` (its knot box `dom`), a side across which the surface
+/// turns on circles, and the sense in which it turns on outward there: `1` about the direction
+/// `about` gives for that point, `-1` against it.
 fn side_outward(
     form: &BSplineSurface,
     dom: &crate::geom::extent2d::Extent2d,
     side: BoxSide,
-    f: &Frame,
+    about: impl Fn(Vec3) -> Result<Vec3>,
 ) -> Result<(Vec3, f64)> {
     let middle = side.point(dom, 0.5);
     let at = form.evaluate_point(middle)?;
     let (far, half) = source_iso(form, dom, side, middle)?;
-    let about = (half - far).cross(at - half).dot(f.axis);
+    let about = (half - far).cross(at - half).dot(about(at)?);
     Ok((at, if about < 0.0 { -1.0 } else { 1.0 }))
 }
 
-/// `cur` turned on round the axis past `side` by `turn` radians, in equal arcs of a quarter turn
-/// at most, each a rational quadratic span of the analytic's own rows: the result, its length
-/// across the side, whether that is less than the `distance` asked, and its construction bound.
+/// `cur` turned on past `side` by `turn` radians, round the axis or (`iso`) round a torus's tube, in
+/// equal arcs of a quarter turn at most, each a rational quadratic span of the analytic's own rows:
+/// the result, its length across the side, whether that is less than the `distance` asked, and its
+/// construction bound.
 ///
 /// The source's one conic continued Natural ([`extend_side`]) reaches its parameter's infinity
 /// short of half a turn, and is ill-conditioned well before, so it cannot hold every run. Here
 /// each arc is a new span ([`arc_spans`]), joined at a knot of full multiplicity as the source's
 /// own arcs are, the parameter's speed kept over the joint. A point of an arc is the joint's,
-/// turned about the axis: on the analytic to one evaluation's rounding.
+/// turned about the axis: on the analytic to one evaluation's rounding. Round a tube the row nearest
+/// the axis is on the torus and turns about the tube's centre there; the others are its copies, each
+/// scaled from the axis as its joint is (the middles of the arcs round the axis lie off the torus).
 ///
 /// # Errors
-/// `Unsupported` where the rows round the axis are not rational quadratic arcs;
+/// `Unsupported` where the rows across the side are not rational quadratic arcs;
 /// [`ExtendRefusal::NotExact`] where the parameter has no speed at the side or the new knots are
 /// too close to keep; `SM_ERR` where every row ends on the axis.
 fn turn_side(
     cur: &BSplineSurface,
     side: BoxSide,
     f: &Frame,
-    turn: f64,
+    (iso, turn): (Iso, f64),
     distance: f64,
 ) -> Result<(BSplineSurface, Across, bool, f64)> {
     let unsupported = SolidError::Unsupported {
         operation: OP,
-        reason: "a form round its axis not of rational quadratic arcs",
+        reason: "a form round its axis or its tube not of rational quadratic arcs",
     };
     let Some(net) = cur.gw_nurb() else {
         return Err(unsupported);
@@ -901,19 +927,27 @@ fn turn_side(
     };
     let (inner, joint, before, end) = (inner.clone(), joint.clone(), *before, *end);
     let point = |c: &CPoint| Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w);
-    // every row turns alike: the parameter's speed is read off the row farthest from the axis
-    let (mut rho, mut speed) = (0.0_f64, 0.0_f64);
+    // every row turns alike: the parameter's speed is read off one, round the axis the row farthest
+    // from it, round a tube the nearest, which is on the torus
+    let tube = matches!(iso, Iso::Tube { .. });
+    let mut read: Option<(f64, &CPoint, &CPoint)> = None;
     for (c, i) in joint.iter().zip(&inner) {
         let r = radial(f, point(c)).length();
-        if r > rho {
-            rho = r;
-            speed = 2.0 * (i.w / c.w) * (point(c) - point(i)).length() / (end - before).abs();
+        if read.is_none_or(|(rho, _, _)| if tube { r < rho } else { r > rho }) {
+            read = Some((r, c, i));
         }
     }
-    if rho.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+    let Some((away, from, i)) = read.filter(|(r, _, _)| *r > 0.0) else {
         return Err(on_axis());
-    }
-    let (at, out) = side_outward(cur, &knot_box(cur)?, side, f)?;
+    };
+    let Some((centre, normal, small)) = circle(f, iso, point(from))? else {
+        return Err(unsupported);
+    };
+    let rho = if tube { small } else { away };
+    let speed = 2.0 * (i.w / from.w) * (point(from) - point(i)).length() / (end - before).abs();
+    let (at, out) = side_outward(cur, &knot_box(cur)?, side, |at| {
+        circle(f, iso, at)?.map_or_else(|| Err(on_axis()), |(_, normal, _)| Ok(normal))
+    })?;
     // (the turn is less than a full one, so four arcs are the most)
     let arcs = (1..4_u32)
         .find(|&n| turn <= f64::from(n) * FRAC_PI_2)
@@ -922,19 +956,46 @@ fn turn_side(
     // an arc's own speed at its ends is `2 rho sin(arc / 2)` over its parameter length
     let span = 2.0 * rho * det::sin(0.5 * arc) / speed;
     let span = if high { span } else { -span };
-    let rows: Vec<Vec<CPoint>> = joint
-        .iter()
-        .map(|c| {
-            let from = WeightedPoint {
-                p: point(c),
-                w: c.w,
-            };
-            arc_spans(from, f.origin, f.axis * out, arcs as usize, arc)
-                .into_iter()
-                .map(|WeightedPoint { p, w }| CPoint::new(p.x * w, p.y * w, p.z * w, w))
-                .collect()
-        })
-        .collect();
+    let spans = |c: &CPoint, centre: Vec3, normal: Vec3| {
+        let from = WeightedPoint {
+            p: point(c),
+            w: c.w,
+        };
+        arc_spans(from, centre, normal * out, arcs as usize, arc)
+    };
+    let held = |p: Vec3, w: f64| CPoint::new(p.x * w, p.y * w, p.z * w, w);
+    let rows: Vec<Vec<CPoint>> = if tube {
+        // the profile in its plane through the axis: how far from the axis, in the joint's own
+        // distance, and how high
+        let outward = radial(f, point(from)) * (1.0 / (away * away));
+        let profile: Vec<(f64, f64, f64)> = spans(from, centre, normal)
+            .into_iter()
+            .map(|WeightedPoint { p, w }| {
+                let d = p - f.origin;
+                (outward.dot(d), f.axis.dot(d), w / from.w)
+            })
+            .collect();
+        joint
+            .iter()
+            .map(|c| {
+                let own = radial(f, point(c));
+                profile
+                    .iter()
+                    .map(|&(s, h, w)| held(f.origin + f.axis * h + own * s, c.w * w))
+                    .collect()
+            })
+            .collect()
+    } else {
+        joint
+            .iter()
+            .map(|c| {
+                spans(c, f.origin, f.axis)
+                    .into_iter()
+                    .map(|WeightedPoint { p, w }| held(p, w))
+                    .collect()
+            })
+            .collect()
+    };
     slices.extend(transposed(&rows));
     // the clamped end holds its knot once more than an interior joint
     knots.pop();
@@ -965,7 +1026,7 @@ fn turn_side(
             "the extension moved the source's net",
         ));
     }
-    let length = radial(f, at).length() * turn;
+    let length = turn * if tube { rho } else { radial(f, at).length() };
     let rounding = gamma(64) * (length + f.size);
     let across = Across {
         enclosure: Bracket {
@@ -1114,7 +1175,7 @@ fn extend_side(
             let pole = if h0 > h_in { f.axis } else { f.axis * -1.0 };
             radius * angle(x_side - f.origin, pole)
         }
-        Iso::Tube { minor, .. } => minor * f.tube_left,
+        Iso::Tube { minor, .. } => minor * most,
         Iso::Ruling => match f.apex {
             Some(apex) if (x_side - apex).length() < (x_in - apex).length() => {
                 (x_side - apex).length()
@@ -1851,7 +1912,7 @@ mod tests {
             apex: None,
             size: 1.0,
             quarter: 0.0,
-            tube_left: 0.0,
+            tube: TurnReach::UpTo(0.0),
         };
         let dom = knot_box(&form).unwrap();
         let mut tested = 0;
