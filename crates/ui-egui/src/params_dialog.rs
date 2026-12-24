@@ -2697,6 +2697,9 @@ mod tests {
         let line = h.app.run("sketch.line", json!({"points":[[60,150],[140,150]],"infer":false})).unwrap();
         h.app.run("sketch.dimension", json!({"entities":[line["curves"][0]],"value":"2 * line_w"})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
+        // Another drawing is the open one, and the window shows the model.
+        h.app.run("drawing.create", json!({"name":"Other"})).unwrap();
+        crate::drawing_workspace::enter(&mut h.app, false).unwrap();
         h.app.start("parameters.change");
         h.frames(4);
         let mut d = h.app.params.take().unwrap();
@@ -2711,7 +2714,8 @@ mod tests {
         h.step(&json!({"click":{"handle":"param:reader:line_w:Drawing:Plate"}})).unwrap();
         h.frames(2);
         assert!(crate::drawing_workspace::active(&h.app));
-        assert_eq!(h.app.session.open_drawing, h.app.session.doc.drawings.first().map(|d| d.id));
+        let plate = h.app.session.doc.drawings.iter().find(|d| d.name == "Plate").map(|d| d.id);
+        assert_eq!(h.app.session.open_drawing, plate);
     }
 
     #[test]
