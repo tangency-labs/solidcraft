@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    NodeEnds, SeamSplits, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -249,6 +249,10 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// where none does, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
+/// Where the first answer put a vertex that splits an edge beside a seam of the other body on that
+/// seam ([`solidcore::kernel::SeamSplits`], tangency-labs/solidcraft#38396), and no reading's
+/// answer stands, the operation runs once more with such vertices beside the seam.
+///
 /// Where a curve's solve left a plane's crossing out and it was added ([`AddedCrossings`],
 /// tangency-labs/solidcraft#36862), and no answer stands, all of that is done once more without
 /// such crossings, and what it answers then is returned, a refusal too: the answer there was before
@@ -317,7 +321,10 @@ fn settled<T>(
         readings = by(ContactReading::default());
         first = reading_contacts(readings.clone(), &mut *attempt);
     }
-    let others = readings.others().map(by).collect();
+    let beside = readings
+        .put_on_seam()
+        .then(|| readings.splitting(SeamSplits::Between));
+    let others = readings.others().map(by).chain(beside).collect();
     settling(first, others, attempt, stands)
 }
 

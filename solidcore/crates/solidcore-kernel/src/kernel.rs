@@ -167,14 +167,32 @@ pub enum NodeEnds {
     Paired,
 }
 
-/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
-/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
-/// what an operation's worker threads read is known to the caller that made it.
+/// Where a boolean puts the vertex that splits an edge of one body beside a seam of the other
+/// (not upstream, tangency-labs/solidcraft#38396;
+/// `intersect::point_class::PointClassification::set_src_on_seam`). Two walls a little more than
+/// a tolerance apart meet each seam in such split points: on the seam, the edge leaves its own
+/// course, and between the two, the vertex can be a near miss of the seam. A boolean may build
+/// from one and not from the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SeamSplits {
+    /// On the seam.
+    #[default]
+    OnSeam,
+    /// Between the split point and the seam's point, as upstream puts it.
+    Between,
+}
+
+/// The [`ContactReading`], [`NodeEnds`] and [`SeamSplits`] an operation's intersections use, and
+/// what was in doubt: which readings [`ContactReading::Measured`] gave, whether
+/// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, and whether
+/// [`SeamSplits::OnSeam`] put a vertex elsewhere than [`SeamSplits::Between`] does. A clone notes
+/// into the same record, so what an operation's worker threads read is known to the caller that
+/// made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    seam_splits: SeamSplits,
     given: Arc<AtomicU8>,
     crossings: AddedCrossings,
 }
@@ -256,6 +274,7 @@ impl ContactReadings {
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
     const PAIR_TURNED: u8 = 8;
+    const PUT_ON_SEAM: u8 = 16;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -293,6 +312,33 @@ impl ContactReadings {
             node_ends,
             ..Self::default()
         }
+    }
+
+    /// These readings with split points beside a seam put by `seam_splits`, and none given yet.
+    #[must_use]
+    pub fn splitting(&self, seam_splits: SeamSplits) -> Self {
+        Self {
+            seam_splits,
+            given: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether the vertex that splits an edge beside a seam goes on the seam ([`SeamSplits`]).
+    /// Notes that it does.
+    pub(crate) fn puts_on_seam(&self) -> bool {
+        let puts = self.seam_splits == SeamSplits::OnSeam;
+        if puts {
+            self.given.fetch_or(Self::PUT_ON_SEAM, Ordering::Relaxed);
+        }
+        puts
+    }
+
+    /// Whether a split point beside a seam was put on it, so an operation that failed with these
+    /// may succeed with [`SeamSplits::Between`].
+    #[must_use]
+    pub fn put_on_seam(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::PUT_ON_SEAM != 0
     }
 
     /// How ends at nodes are drawn.

@@ -114,7 +114,9 @@
 //!   the seam: the face's seam test refused it as an edge near the seam (test 36). Where
 //!   the split point and the seam point are one point but for rounding
 //!   ([`is_one_point_on_seam`]), the split point is on the seam already: the vertex stays
-//!   there, on the edge it splits, as upstream leaves it (solidcraft#38173).
+//!   there, on the edge it splits, as upstream leaves it (solidcraft#38173). A boolean that
+//!   is refused with a vertex put on a seam is done once more with it between the two
+//!   ([`crate::kernel::SeamSplits`], solidcraft#38396).
 //! - **Mutable topology.** [`BrepMerge`] supplies an arena, resolved target,
 //!   handle mapping and notification environment for [`PointClassification::merge_into_brep`],
 //!   and [`CombineBrep`] the arena and notifications
@@ -1953,6 +1955,7 @@ impl<O: ClassObject> PointClassification<O> {
         } else if self.src_on_seam
             && !matches!(target, EntityRef::Vertex(_))
             && !is_one_point_on_seam(point, src_point)
+            && k.contact_readings().puts_on_seam()
         {
             // Not upstream: the source point is the vertex definition's position, which its
             // resolution put on a seam edge of the other object (`onto_seam`). A vertex this
