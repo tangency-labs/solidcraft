@@ -385,7 +385,7 @@ impl Review {
                 for group in &list.groups {
                     if let Some(first) = list.rows.get(group.start) {
                         let kind = if first.fillet { tr!("ui.fillet") } else { tr!("ui.hole") };
-                        let sign = if first.fillet { "R" } else { "Ø" };
+                        let sign = if first.fillet { "R" } else { "⌀" };
                         labels.push(format!("{kind} {sign}{} ({})", first.size, group.len()));
                     }
                 }

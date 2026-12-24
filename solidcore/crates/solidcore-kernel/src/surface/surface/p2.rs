@@ -1130,6 +1130,8 @@ impl Surface {
                 base: s.base().clone_for_evaluation(depth + 1)?,
                 radius: s.radius,
                 inside_out: s.inside_out,
+                latitude_from_axis: s.latitude_from_axis,
+                poles_in: s.poles_in,
             })),
             SurfaceKind::Torus(s) => SurfaceKind::Torus(Box::new(Torus {
                 base: s.base().clone_for_evaluation(depth + 1)?,
@@ -4687,6 +4689,38 @@ impl Surface {
         }
     }
 
+    /// (not upstream, solidcraft#33860) `analytic`, a surface proved on this B-spline's own net,
+    /// in this one's place on its face: with this one's owner, that owner's tolerance and,
+    /// where it has one, its exact round's definition. `None` where this surface is no
+    /// B-spline or keeps a definition of another kind, which is read on the net.
+    pub fn in_its_place(&self, analytic: Self) -> Option<Self> {
+        if !matches!(self.kind(), SurfaceKind::BSpline(_))
+            || !matches!(
+                self.definition.as_deref(),
+                None | Some(KeptDefinition::Round(_))
+            )
+        {
+            return None;
+        }
+        let mut placed = self.carry_definition(analytic);
+        placed.set_owner(self.owner());
+        placed.set_owner_zone_tol_3d(self.owner_zone_tol_3d());
+        Some(placed)
+    }
+
+    /// (not upstream, solidcraft#33860) Marks a cone of no angle, as the recogniser reads a
+    /// cylinder's net, as the cylinder it is. Whether it was one not marked yet.
+    pub fn name_cylinder(&mut self) -> bool {
+        self.take_made_kind_for_edit();
+        match &mut self.kind {
+            SurfaceKind::Cone(c) if c.semi_angle_deg == 0.0 && !c.cylinder => {
+                c.cylinder = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// An exact round's definition carried onto `continuation`, this surface's own NURBS
     /// net continued Natural (`surface::extend`'s analytic kinds): the analytic class
     /// continued, still on S (#2487). A corner's face (#2488), whose net continued leaves its
@@ -5107,6 +5141,14 @@ impl Surface {
                 }
                 return Ok(());
             }
+        }
+        // (not upstream, #36877) two walls read back from records, tangent
+        // along one ruling
+        if let Some(r) =
+            crate::surface::surf_of_extrusion::p2::tangent_ruling(k, self, other, approx_tol_3d)?
+        {
+            *out = SurfaceIntersection::from(r);
+            return Ok(());
         }
         match self.kind_with_nurb(k)? {
             SurfaceKind::Plane(p) => crate::surface::plane::p2::global_surface_intersect_into(
@@ -5973,6 +6015,14 @@ pub trait SurfaceEvaluate {
         guess_uv: Point2,
         guess_t: f64,
     ) -> Result<Option<(f64, Point2)>>;
+
+    /// `GetSingularities()`: the `SS_*` sides of the natural domain that are poles, singular
+    /// or approximately singular ([`Surface::get_singularities`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::get_singularities`].
+    fn pole_sides(&self, k: &Kernel) -> Result<u32>;
 }
 
 impl SurfaceEvaluate for Surface {
@@ -6132,6 +6182,11 @@ impl SurfaceEvaluate for Surface {
             )?
             .map(|s| (s.t, s.uv)))
     }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        let found = self.get_singularities(k, false, false)?;
+        Ok(found.singular | found.approx_singular)
+    }
 }
 
 impl SurfaceEvaluate for BSplineSurface {
@@ -6258,6 +6313,11 @@ impl SurfaceEvaluate for BSplineSurface {
 
     fn is_kind_of(&self, t: i64) -> Result<bool> {
         Self::is_kind_of(self, t)
+    }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        // the SmSurface body, on a Surface holding a copy
+        Surface::from(self.clone_exact()).pole_sides(k)
     }
 }
 
