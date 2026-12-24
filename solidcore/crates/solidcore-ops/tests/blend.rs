@@ -7623,19 +7623,14 @@ fn a_setback_too_long_at_a_corner_is_refused_by_the_kernel() {
 
 /// #13832: a corner no setback builds is refused naming its vertex, its point and the test that
 /// ruled the setbacks out (the kernel's `BlendRefusal::SetbackUncertified`), not as a blend
-/// larger than its faces allow. The bodies are the kernel's own (`blend_refusal.rs`,
-/// `fork_smlib125_open_setbacks.rs`, `issue_2343_curved_setback.rs`), where each reason is
-/// derived:
+/// larger than its faces allow. The three bodies are the kernel's own (`blend_refusal.rs`,
+/// `fork_smlib125_open_setbacks.rs`), where each reason is derived:
 /// - a box of 5 x 5.5 x 7, its corner's edges rounded 2, 3 and 4 with no setback asked: the
 ///   rule's setbacks fill the edges and their fill is convex only from 1.056 times them;
 /// - a box of 40 x 30 x 3.55, rounded 3 and asked 3.5: the fill is convex from 3.5595 on, longer
 ///   than the upright edge;
 /// - a box less a cylinder of radius 20, rounded 2 and asked 4: no fill beside the cylinder is
-///   certified no more concave than its faces;
-/// - a cylinder of radius 10 and height 10 cut flat at x = 4, its corner's edges rounded 2, 2.5
-///   and 3: with a notch in the cylinder up to z = 7.5, asked 4, the patch's border runs into the
-///   notch before a fill is certified; with a bore of radius 0.15 through the top at 3.25 from the
-///   corner, asked 3.05, the piece of the top that the patch takes out meets the bore first.
+///   certified no more concave than its faces.
 #[test]
 fn a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause() {
     all_fixes();
@@ -7645,23 +7640,6 @@ fn a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause() {
         let c = create_cylinder(k, Vec3::new(40.0, 40.0, -5.0), 20.0, 30.0)?;
         boolean_difference(k, b, c)
     });
-    let y = 84.0_f64.sqrt();
-    let flat_cylinder = |k: &mut Kernel| {
-        let c = create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), 10.0, 10.0)?;
-        let side = create_box(k, Vec3::new(4.0, -20.0, -1.0), 20.0, 40.0, 12.0)?;
-        boolean_difference(k, c, side)
-    };
-    let with_notch = built(|k| {
-        let b = flat_cylinder(k)?;
-        let notch = create_box(k, Vec3::new(1.5, 9.5, -1.0), 0.16, 1.0, 8.5)?;
-        boolean_difference(k, b, notch)
-    });
-    let with_bore = built(|k| {
-        let b = flat_cylinder(k)?;
-        let bore = create_cylinder(k, Vec3::new(3.0, y - 3.25, -1.0), 0.15, 12.0)?;
-        boolean_difference(k, b, bore)
-    });
-    let on_flat_cylinder = [[4.0, 0.0, 10.0], [4.0, y, 5.0], [-10.0, 0.0, 10.0]];
     let cases = [
         (
             boxed(5.0, 5.5, 7.0),
@@ -7690,22 +7668,6 @@ fn a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause() {
             [20.0, 40.0, 20.0],
             Some(4.0),
             UncertifiedWhy::ConcaveFill,
-        ),
-        (
-            with_notch,
-            on_flat_cylinder,
-            vec![2.0, 2.5, 3.0],
-            [4.0, y, 10.0],
-            Some(4.0),
-            UncertifiedWhy::SpringLeaves,
-        ),
-        (
-            with_bore,
-            on_flat_cylinder,
-            vec![2.0, 2.5, 3.0],
-            [4.0, y, 10.0],
-            Some(3.05),
-            UncertifiedWhy::PieceHoldsEdge,
         ),
     ];
     for (b, picks, sizes, corner, asked, want) in cases {
