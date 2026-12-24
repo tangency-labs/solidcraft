@@ -1914,6 +1914,9 @@ fn section_edited_in_an_exploded_view_is_kept_where_the_design_places_it() {
     h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
     h.app.run("construct.plane.offset", json!({"base":"XY","name":"Bore","offset":10})).unwrap();
     h.app.run("component.activate", json!({"component":0})).unwrap();
+    // An exploded view pulls components apart, so the design needs two.
+    h.app.run("component.create", json!({"name":"Lid"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
     h.app.run("inspect.section", json!({"plane":"Bore","follow":true,"save":"Inside"})).unwrap();
     h.app.run("explode.create", json!({"name":"Apart","moves":[{"occurrence":part["occurrence"],"translate":[0,0,50]}]})).unwrap();
     h.app.run("explode.show", json!({"view":"Apart"})).unwrap();
