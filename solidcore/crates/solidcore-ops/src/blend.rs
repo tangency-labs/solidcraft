@@ -89,7 +89,7 @@ use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
     band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
-    with_band_seams, with_swept_walls, PieceLength,
+    with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -11651,6 +11651,11 @@ fn chamfer_sides_impl_in(
 /// loft from a circle to a polygon, solidcraft#38005).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+///
+/// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
+/// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
+/// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too, the
+/// rest goes as if it had not run.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
@@ -11665,22 +11670,34 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
             crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt))
         })
     };
-    let made = attempt();
-    match made {
-        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
-        Err(_) if open_chains_held_stationwise() == before => made,
+    let refused = match attempt() {
+        Ok(built) => return Ok(built),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e);
+        }
+        Err(e) if open_chains_held_stationwise() == before => return Err(e),
+        Err(e) => e,
+    };
+    match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
+        Ok(built) => return Ok(built),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e);
+        }
+        Err(_) => {}
+    }
+    match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
         // is refused too: a size main builds is never refused here. Then the held chamfer's
         // refusal, naming its own fit, is the answer
-        Err(Error::TooLarge { .. }) => match again() {
+        Error::TooLarge { .. } => match again() {
             Ok(built) => Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 Err(e)
             }
-            Err(_) => made,
+            Err(_) => Err(refused),
         },
-        Err(_) => again(),
+        _ => again(),
     }
 }
 
