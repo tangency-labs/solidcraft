@@ -13,7 +13,7 @@ pub use solidcraft_kernel_api::nets::{
     BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw,
     GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair, NetCheck, NetCrease, NetDirection, NetEdit,
     NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove, ReliefFineness, ReliefHeight, ReliefRaised,
-    ReliefRect, ReliefRefused, RemovedKnot, RunGap,
+    ReliefRect, ReliefRefused, RemovedKnot, RunGap, WeightedMove,
 };
 
 use crate::{Which, which};
@@ -173,6 +173,23 @@ pub fn raise_face(
         Which::Stub => {
             let _ = (body, face, rect, fine, height);
             Err(ReliefRefused::Unsupported)
+        }
+    }
+}
+
+/// `field` with each of `moves` added (the moves of an Edit Face that follow an expression), as
+/// [`solidcraft_kernel_api::ControlNets::field_plus`] adds them.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::field_plus`].
+pub fn field_plus(field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.field_plus(field, moves),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (field, moves);
+            Err(NetEditRefused::Unsupported)
         }
     }
 }

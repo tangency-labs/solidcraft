@@ -5028,6 +5028,105 @@ fn a_square_ended_coil_edited_onto_a_profile_is_accepted() {
     assert!(matches!(kind, FeatureKind::Coil { sketch: Some(_), .. }), "{kind:?}");
 }
 
+/// #31021: a coil made by Height reopens in the editor with the Size by mode, the height as typed
+/// and its measure, and OK rebuilds the coil the same way. A coil made by revolutions and pitch
+/// reopens as it always did.
+#[test]
+fn editing_a_height_sized_coil_reopens_as_it_was_made() {
+    let mut h = Harness::new();
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "height": "50", "pitch": 5, "section_size": 2, "height_measure": "overall"})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert_eq!(d.extra.get("size_by"), Some(&json!("height_pitch")), "the edit reopens as Height and pitch");
+    assert_eq!(d.extra.get("coil_height"), Some(&json!("50")), "the height as typed, not the worked-out turns");
+    assert_eq!(d.extra.get("height_measure"), Some(&json!("overall")));
+    // OK rebuilds the coil the way it was made. The edited feature is the last one, whether the
+    // edit keeps its id or replaces it.
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let kind = &h.app.session.doc.features.last().unwrap().kind;
+    let FeatureKind::Coil { sizing, .. } = kind else { panic!("{kind:?}") };
+    let sizing = sizing.as_ref().unwrap();
+    assert_eq!(sizing.size_by.as_deref(), Some("height_pitch"));
+    assert_eq!(sizing.height.as_ref().map(ToString::to_string).as_deref(), Some("50"));
+    assert_eq!(sizing.height_measure.as_deref(), Some("overall"));
+    // A coil made by revolutions and pitch: it reopens as it always did, with no sizing kept.
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "revolutions": 3, "pitch": 5, "section_size": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert!(d.extra.get("size_by").is_none() && d.extra.get("coil_height").is_none(), "{:?}", d.extra);
+    let kind = &h.app.session.doc.feature(feature).unwrap().kind;
+    let FeatureKind::Coil { sizing, .. } = kind else { panic!("{kind:?}") };
+    assert!(sizing.is_none());
+}
+
+/// #31143: a height-sized coil whose other given input is changed through the timeline, then
+/// opened in Edit and OK'd unchanged, keeps the turns and pitch it had before OK, in each Size by
+/// mode and for an overall height whose section size changed.
+#[test]
+fn ok_on_an_unchanged_coil_edit_after_a_timeline_edit_keeps_the_coil() {
+    use solidcraft_engine::doc::expr::Kind as ExprKind;
+    let numbers = |h: &Harness, kind: &FeatureKind| {
+        let doc = &h.app.session.doc;
+        let FeatureKind::Coil { turns, pitch, .. } = kind else { panic!("not a coil: {kind:?}") };
+        (doc.eval(turns, ExprKind::Unitless).unwrap(), doc.eval(pitch, ExprKind::Length).unwrap())
+    };
+    for (made, set) in [
+        (json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2}), json!({"pitch": 6})),
+        (json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2}), json!({"turns": 8})),
+        (json!({"diameter": 20, "height": 50, "pitch": 5, "section_size": 2, "height_measure": "overall"}), json!({"section_size": 3})),
+    ] {
+        let mut h = Harness::new();
+        let feature = h.app.run("solid.coil", made.clone()).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("timeline.edit", json!({"feature": feature, "set": set})).unwrap();
+        let (turns, pitch) = numbers(&h, &h.app.session.doc.feature(feature).unwrap().kind);
+        let d = for_feature(&h.app, feature, None).unwrap();
+        for (command, params) in apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        }
+        // The edited feature is the last one, whether the edit keeps its id or replaces it.
+        let (after_turns, after_pitch) = numbers(&h, &h.app.session.doc.features.last().unwrap().kind);
+        assert!(
+            (after_turns - turns).abs() < 1e-9 && (after_pitch - pitch).abs() < 1e-9,
+            "{made} then {set}: {turns} turns at {pitch} before OK, {after_turns} at {after_pitch} after"
+        );
+    }
+}
+
+/// #31143: a coil sized by height and pitch whose own turns parameter is changed in the parameter
+/// table no longer is that height: Edit opens on its turns and pitch, and OK keeps them.
+#[test]
+fn ok_on_an_unchanged_coil_edit_after_its_turns_parameter_changed_keeps_the_turns() {
+    use solidcraft_engine::doc::expr::Kind as ExprKind;
+    let mut h = Harness::new();
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "height": 40, "pitch": 4, "section_size": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let turns_of = |h: &Harness, id: u64| {
+        let doc = &h.app.session.doc;
+        let kind = &doc.feature(id).unwrap().kind;
+        let FeatureKind::Coil { turns, .. } = kind else { panic!("not a coil: {kind:?}") };
+        doc.eval(turns, ExprKind::Unitless).unwrap()
+    };
+    assert!((turns_of(&h, feature) - 10.0).abs() < 1e-9);
+    assert_eq!(for_feature(&h.app, feature, None).unwrap().extra.get("size_by"), Some(&json!("height_pitch")));
+    let name = {
+        let f = h.app.session.doc.feature(feature).unwrap();
+        let inputs = f.kind.inputs();
+        let at = inputs.iter().position(|(_, e, _)| e.to_string().contains('/')).unwrap_or_else(|| panic!("{inputs:?}"));
+        f.param_names[at].clone()
+    };
+    h.app.run("parameters.change", json!({"name": name, "expression": "12"})).unwrap();
+    assert!((turns_of(&h, feature) - 12.0).abs() < 1e-9);
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert!(d.extra.get("size_by").is_none() && d.extra.get("coil_height").is_none(), "{:?}", d.extra);
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let last = h.app.session.doc.features.last().unwrap().id;
+    assert!((turns_of(&h, last) - 12.0).abs() < 1e-9, "OK kept the 12 turns: {}", turns_of(&h, last));
+}
+
 /// The Revolutions field steps by whole turns like the other counts (#7481).
 #[test]
 fn coil_revolutions_arrows_step_whole_turns() {
