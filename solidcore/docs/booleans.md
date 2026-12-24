@@ -1131,8 +1131,8 @@ What the port does today:
   30000/8000 torus was refused as empty, and the 30/8 torus cut from 7.99998 up was not a closed
   solid. Not yet: a band that a torus's seam circle splits (the same torus inside a cylinder of
   radius 37999.99998, which the check refuses).
-  A sphere and a torus on one axis that overlap past touching by δ (#31837,
-  `coaxial_band_witness`) leave the same two bands: in the half plane of the axis they are two
+  A sphere and a torus on one axis that overlap past touching by δ
+  (`coaxial_band_witness`) leave the same two bands: in the half plane of the axis they are two
   circles, which between their crossings lie at most δ apart, on their line of centres. A torus
   has a seam of its own round its outer equator, so its band can be two faces; a face is taken
   where its edges are two whole circles about the axis between the crossings, and seams, and a
