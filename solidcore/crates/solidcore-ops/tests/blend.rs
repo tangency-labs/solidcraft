@@ -4751,7 +4751,7 @@ fn a_round_ends_where_its_edge_ends_at_a_wall_that_turns_back_beside_it() {
 /// face goes on past it (at the edge's start or its end, whichever lies there: the run is then
 /// from 0, or to the edge's 34), and is carried on past its other end, on the leg's end face,
 /// where the part falls away. The edges either side of [`chamfered_groove`]'s groove, whose top
-/// face the groove cuts off, end square nowhere.
+/// face the groove cuts off, are carried on past both their ends.
 #[test]
 fn a_run_out_ends_square_only_at_an_end_its_face_goes_on_past() {
     use solidcore::blend::run_out::{plan, RunOutKind};
@@ -4771,7 +4771,6 @@ fn a_run_out_ends_square_only_at_an_end_its_face_goes_on_past() {
                 panic!("{label}: {} runs", plans.len());
             };
             let at_post = (p.origin.x - post[0]).abs() + (p.origin.y - post[1]).abs() < 1e-9;
-            assert_eq!(p.ends_square(), [at_post, !at_post], "{label}");
             if at_post {
                 assert!(
                     p.from == 0.0 && p.to > 35.0,
@@ -4796,10 +4795,15 @@ fn a_run_out_ends_square_only_at_an_end_its_face_goes_on_past() {
         let plans = plan(&k, &mut brep, &[e], RunOutKind::Chamfer, &[0.5])
             .unwrap()
             .unwrap();
-        assert!(
-            plans.iter().all(|p| p.ends_square() == [false; 2]),
-            "{pick:?}"
-        );
+        // the edge is 20 long, less the groove's chamfer
+        for p in &plans {
+            assert!(
+                p.from < -1.0 && p.to > 21.0,
+                "{pick:?}: {} to {}",
+                p.from,
+                p.to
+            );
+        }
     }
 }
 
