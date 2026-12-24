@@ -10523,9 +10523,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     } else {
         // Thin extrudes skip `profile_sels` (they follow curves, not profiles) yet still map
         // their sketch through `constructor_profile_in_frame`.
-        let thin_extrude = match &f.kind {
-            FeatureKind::Extrude { sketch, thin: Some(_), .. } => Some(sketch.0),
-            _ => None,
+        let thin_extrude: Vec<u64> = match &f.kind {
+            FeatureKind::Extrude { sketch, thin: Some(thin), .. } => {
+                std::iter::once(sketch.0).chain(thin.curve_features.iter().map(|id| id.0)).collect()
+            }
+            _ => Vec::new(),
         };
         for sketch in f.kind.profile_sels().into_iter().map(|(s, _)| s).chain(thin_extrude) {
             if doc.feature(sketch).is_some_and(|s| s.component != f.component) {
@@ -23356,6 +23358,161 @@ fn thin_distances(vals: &BTreeMap<String, Value>, thin: &crate::ThinWall) -> Res
     Ok((inside, outside))
 }
 
+/// Resolve dynamic sketch curve sources (`curve_features`) alongside optional static curves.
+///
+/// Missing, suppressed, non-sketch, unevaluated, or empty dynamic sketches produce a warning and
+/// are skipped; a feature that does not precede `f` in the timeline is refused. Duplicate
+/// `(sketch_id, curve_id)` entries are removed while preserving order.
+pub(crate) fn resolve_curve_feature_sketches<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    f: &Feature,
+    primary_sketch: u64,
+    static_curves: &[String],
+    curve_features: &[FeatureId],
+    filter: crate::CurveFilter,
+    warning: Option<&mut Option<String>>,
+) -> Result<Vec<(u64, &'a SolvedSketch, Vec<String>)>> {
+    if curve_features.is_empty() {
+        let ss = st.sketch(primary_sketch).ok_or_else(|| DocError::Unknown(format!("sketch {primary_sketch}")))?;
+        return Ok(vec![(primary_sketch, ss, static_curves.to_vec())]);
+    }
+
+    let mut groups: Vec<(u64, &'a SolvedSketch, Vec<String>)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(u64, String)> = std::collections::BTreeSet::new();
+    let mut local_warn: Option<String> = None;
+
+    if !static_curves.is_empty() && primary_sketch != 0 {
+        if let Some(ss) = st.sketch(primary_sketch) {
+            let mut ids = Vec::new();
+            for cid in static_curves {
+                if ss.sketch.curve_index(cid).is_some() && seen.insert((primary_sketch, cid.clone())) {
+                    ids.push(cid.clone());
+                }
+            }
+            if !ids.is_empty() {
+                groups.push((primary_sketch, ss, ids));
+            }
+        } else {
+            let target = doc.feature(primary_sketch).map_or_else(|| primary_sketch.to_string(), |g| format!("`{}`", g.name));
+            append_warning(&mut local_warn, format!("sketch {target} is unavailable and its static curves were skipped"));
+        }
+    }
+
+    let in_doc = doc.features.iter().any(|g| g.id == f.id);
+    for id in curve_features {
+        let Some(src) = doc.feature(id.0) else {
+            append_warning(&mut local_warn, format!("feature `{id}` no longer exists and was skipped"));
+            continue;
+        };
+        let before = !in_doc || doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.id == id.0);
+        if !before {
+            return Err(DocError::Invalid(format!("feature `{}` must come before `{}` in the timeline", src.name, f.name)));
+        }
+        if src.suppressed {
+            append_warning(&mut local_warn, format!("`{}` is left out: the feature is suppressed", src.name));
+            continue;
+        }
+        if !matches!(src.kind, FeatureKind::Sketch { .. }) {
+            append_warning(&mut local_warn, format!("`{}` is not a sketch and was skipped", src.name));
+            continue;
+        }
+        let Some(ss) = st.sketch(src.id) else {
+            append_warning(&mut local_warn, format!("sketch `{}` is not evaluated and was skipped", src.name));
+            continue;
+        };
+        let eligible = crate::sketch_curve_feature_ids(&ss.sketch, filter);
+        if eligible.is_empty() {
+            append_warning(&mut local_warn, format!("`{}` currently has no eligible curves", src.name));
+            continue;
+        }
+        let mut ids = Vec::new();
+        for cid in eligible {
+            if seen.insert((src.id, cid.clone())) {
+                ids.push(cid);
+            }
+        }
+        if !ids.is_empty() {
+            groups.push((src.id, ss, ids));
+        }
+    }
+
+    if groups.is_empty() {
+        let detail = local_warn.as_deref().map_or_else(|| "no sketch curves remain".to_string(), |w| format!("no sketch curves remain: {w}"));
+        return Err(DocError::Invalid(detail));
+    }
+    if let (Some(out), Some(w)) = (warning, local_warn) {
+        append_warning(out, w);
+    }
+    Ok(groups)
+}
+
+/// Map a 2D segment from `src` plane into `dst` plane coordinates (assumes coplanar planes).
+fn map_seg_to_plane(seg: cad_values::Seg2, src: &Plane, dst: &Plane) -> cad_values::Seg2 {
+    let mp = |p: Vec2| dst.to_local(src.to_world(p));
+    match seg {
+        cad_values::Seg2::Line { a, b } => cad_values::Seg2::Line { a: mp(a), b: mp(b) },
+        cad_values::Seg2::Cubic { p0, p1, p2, p3 } => cad_values::Seg2::Cubic { p0: mp(p0), p1: mp(p1), p2: mp(p2), p3: mp(p3) },
+        cad_values::Seg2::Conic { a, apex, b, w } => cad_values::Seg2::Conic { a: mp(a), apex: mp(apex), b: mp(b), w },
+        cad_values::Seg2::Bezier { n, mut p } => {
+            for pt in p.iter_mut().take(usize::from(n) + 1) {
+                *pt = mp(*pt);
+            }
+            cad_values::Seg2::Bezier { n, p }
+        }
+        cad_values::Seg2::Arc { center, radius, start, sweep } => {
+            let (s, c) = cad_geom::det::sin_cos(start);
+            let dir_world = src.dir_to_world(Vec2::new(c, s));
+            let dir_dst = dst.dir_to_local(dir_world);
+            let new_start = cad_geom::det::atan2(dir_dst.y, dir_dst.x);
+            let new_sweep = if cad_geom::facing::opposed(src.normal(), dst.normal()) { -sweep } else { sweep };
+            cad_values::Seg2::Arc { center: mp(center), radius, start: new_start, sweep: new_sweep }
+        }
+    }
+}
+
+/// Resolve curves for a thin extrude, including any upstream sketches in `thin.curve_features`.
+/// Returns `(segments_per_curve, role_names)` in matching order.
+fn thin_curves_resolved(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    primary_sketch: u64,
+    ss: &SolvedSketch,
+    thin: &crate::ThinWall,
+    warning: Option<&mut Option<String>>,
+) -> Result<(Vec<Vec<cad_values::Seg2>>, Vec<String>)> {
+    if thin.curve_features.is_empty() {
+        return Ok((thin_curves(ss, thin)?, thin.curves.clone()));
+    }
+    let groups = resolve_curve_feature_sketches(doc, st, f, primary_sketch, &thin.curves, &thin.curve_features, crate::CurveFilter::DRAWN, warning)?;
+    let mut all_segs = Vec::new();
+    let mut all_names = Vec::new();
+    for (sk_id, src_ss, ids) in groups {
+        let same_plane = sk_id == primary_sketch;
+        if !same_plane {
+            if !cad_geom::affine::directions_parallel(src_ss.plane.normal().into(), ss.plane.normal().into(), cad_geom::affine::PARALLEL_ANGLE) {
+                return Err(DocError::Invalid(format!(
+                    "all sketches in a thin extrude must lie on the same plane: `{}` has a different normal",
+                    src_ss.name
+                )));
+            }
+            if ss.plane.height(src_ss.plane.origin).abs() > 1e-4 {
+                return Err(DocError::Invalid(format!("all sketches in a thin extrude must be coplanar: `{}` is offset", src_ss.name)));
+            }
+        }
+        for id in ids {
+            let ci = src_ss.sketch.curve_index(&id).ok_or_else(|| DocError::Unknown(format!("curve `{id}` of {}", src_ss.name)))?;
+            let segs = src_ss.sketch.exact_segs(ci).unwrap_or_else(|| src_ss.sketch.segs(ci));
+            let mapped = if same_plane { segs } else { segs.into_iter().map(|seg| map_seg_to_plane(seg, &src_ss.plane, &ss.plane)).collect() };
+            let role = if sk_id == primary_sketch { id } else { format!("s{sk_id}_{id}") };
+            all_segs.push(mapped);
+            all_names.push(role);
+        }
+    }
+    Ok((all_segs, all_names))
+}
+
 /// Each curve of a thin wall as its exact segments, in the order the wall lists them.
 fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_values::Seg2>>> {
     thin.curves
@@ -23709,9 +23866,20 @@ fn feature_tools_with_constructor(
             // Which regions are a closed curve's thin wall (see `thin_regions_closed`); none
             // without a thin wall.
             let mut closed_walls: Vec<bool> = Vec::new();
+            let mut thin_resolved: Option<(Vec<Vec<cad_values::Seg2>>, Vec<String>)> = None;
             let regions = match thin {
                 Some(thin) => {
-                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin, profiles)?.into_iter().unzip();
+                    let (inside, outside) = thin_distances(vals, thin)?;
+                    let list = if !thin.outline && !thin.curve_features.is_empty() {
+                        let (curves, names) = thin_curves_resolved(doc, st, f, sketch.0, &ss, thin, Some(warning))?;
+                        let res = solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside)
+                            .map_err(|e| DocError::Invalid(format!("thin wall: {e}")))?;
+                        thin_resolved = Some((curves, names));
+                        res
+                    } else {
+                        thin_regions_closed(vals, &ss, thin, profiles)?
+                    };
+                    let (regions, closed): (Vec<Region2>, Vec<bool>) = list.into_iter().unzip();
                     closed_walls = closed;
                     regions
                 }
@@ -23734,8 +23902,15 @@ fn feature_tools_with_constructor(
                     let (inside, outside) = thin_distances(vals, thin)?;
                     // With whole curves, the offset pieces of one spline or ellipse on one side
                     // are one wall, named by the curve and the side.
+                    let (curves_for_owners, role_names) = match thin_resolved {
+                        Some((c, n)) => (Some(c), n),
+                        None => (None, thin.curves.clone()),
+                    };
                     let owners = if thin.whole_curves {
-                        let curves = thin_curves(&ss, thin)?;
+                        let curves = match curves_for_owners {
+                            Some(c) => c,
+                            None => thin_curves(&ss, thin)?,
+                        };
                         regions
                             .iter()
                             .flat_map(|r| solidcraft_sketch::offset_owners(&curves, r, inside, outside))
@@ -23744,7 +23919,7 @@ fn feature_tools_with_constructor(
                     } else {
                         Vec::new()
                     };
-                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside], owners })
+                    Some(crate::lineage::ThinWallRoles { curves: role_names, distances: [inside, outside], owners })
                 }
                 None => None,
             };
@@ -28055,7 +28230,7 @@ fn pattern_seed_center(
                 bounds = bounds.union(&seed);
                 continue;
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
-                for tool in more::rib_source_tools(vals, st, src)? {
+                for tool in more::rib_source_tools(doc, vals, st, src)? {
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
             } else {
@@ -31181,7 +31356,7 @@ fn pattern_tool_positions(
             })
             .collect(),
         FeatureKind::Rib { .. } => {
-            let tools = more::rib_source_tools(vals, st, src)?;
+            let tools = more::rib_source_tools(doc, vals, st, src)?;
             let keys = pattern_members::tool_keys(st, src, &tools);
             tools.iter().zip(keys).map(|(tool, key)| Ok((key, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
@@ -32562,7 +32737,7 @@ fn replay_planned(
             }
             // The sides its walls took are the rib's own, as it was built.
             let own = if more::rib_copies_keep_sides(src) {
-                more::rib_sides(vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
+                more::rib_sides(doc, vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
             } else {
                 Vec::new()
             };
@@ -32571,7 +32746,7 @@ fn replay_planned(
                     continue;
                 }
                 let m = transform(placement)?;
-                for (t, _) in more::rib_walls(vals, &shown, src, Some(&m), &own)? {
+                for (t, _) in more::rib_walls(doc, vals, &shown, src, Some(&m), &own, None)? {
                     let source = if *new_body {
                         output_slots.push(placement.index);
                         output_seeds.push(seed_bodies.first().cloned().unwrap_or_default());

@@ -9353,6 +9353,14 @@ pub(crate) fn displayed_selection_in(app: &SolveApp, item: &Sel, grouping: &mut 
                             && (inp.items.contains(item) || d.list_hover.as_ref().is_some_and(|(hi, hs)| *hi == idx && hs == item))
                     })
                 });
+                let as_feature_curves = !as_feature_bodies
+                    && app.dialog.as_ref().is_some_and(|d| {
+                        d.inputs.iter().enumerate().any(|(idx, inp)| {
+                            inp.accept & crate::selection::CURVES != 0
+                                && inp.accept & crate::selection::FEATURES != 0
+                                && (inp.items.contains(item) || d.list_hover.as_ref().is_some_and(|(hi, hs)| *hi == idx && hs == item))
+                        })
+                    });
                 if as_feature_bodies {
                     let st = crate::open_meshing::shown_world(app);
                     st.feature_body_names(*id)
@@ -9360,6 +9368,16 @@ pub(crate) fn displayed_selection_in(app: &SolveApp, item: &Sel, grouping: &mut 
                         .filter(|name| app.body_visible(name))
                         .map(|name| Sel::Body { name: name.to_string() })
                         .collect()
+                } else if as_feature_curves {
+                    let st = crate::open_meshing::shown_world(app);
+                    st.sketch(*id)
+                        .map(|ss| {
+                            solidcraft_engine::doc::sketch_curve_feature_ids(&ss.sketch, solidcraft_engine::doc::CurveFilter::DRAWN)
+                                .into_iter()
+                                .map(|cid| crate::selection::curve_pick(&cid, *id, app.session.active_sketch))
+                                .collect()
+                        })
+                        .unwrap_or_default()
                 } else {
                     feature_geometry(app, *id)
                 }
