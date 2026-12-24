@@ -437,7 +437,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
             });
         }
         for probe in runs {
-            if chamfer && fills && bare && matches!(kind, BandFeatureKind::Hole) {
+            if chamfer && fills && bare && ends && matches!(kind, BandFeatureKind::Hole) {
                 probes.push(Watched {
                     kind,
                     at,

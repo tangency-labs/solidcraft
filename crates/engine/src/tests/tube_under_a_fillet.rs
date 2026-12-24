@@ -159,11 +159,7 @@ fn a_chamfer_over_part_of_a_low_tube_leaves_no_space_over_it() {
             let t = (f64::from(i) + 0.5) * wide;
             // (past the chamfer's own foot at 3 the tube does not reach: 1.8 + 0.9 = 2.7)
             let y = 2.5 + t;
-            if y >= 2.7 {
-                0.0
-            } else {
-                2.0 * (0.81 - (y - 1.8) * (y - 1.8)).max(0.0).sqrt() * t * wide
-            }
+            if y >= 2.7 { 0.0 } else { 2.0 * (0.81 - (y - 1.8) * (y - 1.8)).max(0.0).sqrt() * t * wide }
         })
         .sum();
     let bore = PI * 0.16;
