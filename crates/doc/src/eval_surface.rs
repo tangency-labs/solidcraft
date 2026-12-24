@@ -713,10 +713,75 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             push_sheet(st, f, numbered(body));
             Ok(())
         }
-        FeatureKind::SurfaceTspline { definition } => {
-            // The saved T-spline is checked as it is read (the file is untrusted), then built
-            // exactly as one face: its grid lines carried across give one tensor B-spline.
-            push_sheet(st, f, numbered(definition.sheet()?));
+        FeatureKind::SurfaceTspline { definition, attached, sewn, start: Some(start) } => {
+            // A fill: its sides follow its rim, so it saves no attached sides of its own.
+            if !attached.is_empty() {
+                return Err(DocError::Invalid(format!("{}: a fill's sides follow its rim, so it saves no attached sides", f.name)));
+            }
+            // The start worked out again from the rim, each free point moved by its saved offset,
+            // the locked points fitted to the rim; with Join, sewn into the rim's body.
+            let made = crate::tspline_surface::build_fill(doc, st, f.component, &f.name, definition, start, sewn.as_ref())?;
+            if let Some(note) = crate::tspline_surface::fill_note(&made, start) {
+                *warning = Some(note);
+            }
+            if !made.joined {
+                push_sheet(st, f, numbered(made.form));
+                return Ok(());
+            }
+            // Joined: the sewn body takes the rim's body's place under its name, its faces named
+            // through the fill's history (the body's kept, the fill's made by this feature). It was
+            // built where the body is shown from the feature's component, so that must be where
+            // the body is.
+            let target = start
+                .target(sewn.as_ref())
+                .ok_or_else(|| DocError::Invalid(format!("{}: the saved start names no body: it is malformed", f.name)))?;
+            let i = st.bodies.iter().position(|b| &b.name == target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            let frame = doc.component_transform(f.component);
+            let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+            if !crate::is_identity(&super::body_frame_in(doc, f.component, &frame, &inv, &[], &mb)) {
+                return Err(DocError::Invalid(format!(
+                    "{}: the fill is in another component than `{target}`, so it can't be joined to it. Tip: set Join off, or fill the opening in the component that holds `{target}`.",
+                    f.name
+                )));
+            }
+            let closed = made.closed;
+            let nb = crate::lineage::Traced::step(made.form, &[&mb.traced()]);
+            if let Some(slot) = st.bodies.get_mut(i) {
+                *slot = mb.remade(nb);
+                // A fill that closes a sheet makes it a solid, as a stitch that closes one does.
+                if closed {
+                    slot.sheet = false;
+                }
+            }
+            Ok(())
+        }
+        FeatureKind::SurfaceTspline { definition, attached, sewn, .. } => {
+            // Only a fill is sewn into a body: `sewn` without its `start` is malformed.
+            if sewn.is_some() {
+                return Err(DocError::Invalid(format!("{}: the saved T-spline is sewn into a body but has no fill start: it is malformed", f.name)));
+            }
+            if attached.is_empty() {
+                // The saved T-spline is checked as it is read (the file is untrusted), then built
+                // exactly as one face: its grid lines carried across give one tensor B-spline.
+                // A star point whose ring is degenerate has no certified tangent plane: the sheet
+                // builds, and the feature's note says so, from the same build.
+                let (sheet, note) = definition.sheet_noted()?;
+                push_sheet(st, f, numbered(sheet));
+                if let Some(note) = note {
+                    *warning = Some(note);
+                }
+            } else {
+                // Attached sides meet their chains, found where their bodies are shown from this
+                // feature's component; the locked rows are fitted again, so the sheet follows a
+                // chain that moved. A side met only as measured, or whose thin
+                // band has no room, says so in the feature's note.
+                let made = crate::tspline_surface::build_attached(doc, st, f.component, definition, attached)?;
+                if let Some(note) = crate::tspline_surface::attached_note(attached, &made.seams) {
+                    *warning = Some(note);
+                }
+                push_sheet(st, f, numbered(made.form));
+            }
             Ok(())
         }
         FeatureKind::SurfaceNetwork { u, v, operation } => {
@@ -1228,8 +1293,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
                     let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown, homogeneous_spacing)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
-                    let traced =
-                        crate::lineage::SectionRoles { sections: sketches.iter().zip(&loops).map(|(s, lp)| (s, vec![lp])).collect() }.tool(body);
+                    let traced = crate::lineage::SectionRoles {
+                        sections: sketches.iter().zip(&loops).map(|(s, lp)| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
+                    }
+                    .tool(body);
                     push_sheet(st, f, traced);
                     stays_a_surface(st, *stays_surface);
                     return Ok(());
@@ -1345,7 +1412,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
             let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
-            let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&loops).map(|(s, lp)| (s, vec![lp])).collect() }.tool(body);
+            let traced = crate::lineage::SectionRoles {
+                sections: sketches.iter().zip(&loops).map(|(s, lp)| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
+            }
+            .tool(body);
             push_sheet(st, f, traced);
             stays_a_surface(st, *stays_surface);
             Ok(())
@@ -3006,7 +3076,10 @@ fn surface_loft_along_centerline(
     // new to a surface loft, so no design main builds changes).
     let path = super::centerline_segments(doc, st, line, f.component, start, true)?;
     let body = kernel::loft_sheet_along_centerline(&outlines, &path, homogeneous_spacing)?;
-    let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (s, vec![lp])).collect() }.tool(body);
+    let traced = crate::lineage::SectionRoles {
+        sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
+    }
+    .tool(body);
     push_sheet(st, f, traced);
     stays_a_surface(st, stays_surface);
     Ok(())
