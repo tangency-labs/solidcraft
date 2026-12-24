@@ -1,7 +1,8 @@
 //! 2D drawing exchange for sketches: DXF (ASCII, read and write) and SVG (read). Readers produce
 //! plain 2D geometry in millimetres; the engine turns it into sketch curves.
 
-use solidcore_record::Vec2;
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 /// One imported 2D entity (millimetres, y up).
@@ -28,6 +29,14 @@ pub enum Geom2 {
         control: bool,
         degree: u8,
     },
+    /// Spline over the control points with its own clamped knots (`pts.len() + degree + 1`)
+    /// and weights (empty: all 1), as a DXF SPLINE gives it (#9355).
+    Nurbs {
+        pts: Vec<Vec2>,
+        degree: u8,
+        knots: Vec<f64>,
+        weights: Vec<f64>,
+    },
     /// Quadratic Bézier / conic.
     Conic {
         a: Vec2,
@@ -43,8 +52,12 @@ pub enum Geom2 {
     },
 }
 
-/// Most entities one file may produce.
-pub const MAX_ENTITIES: usize = 200_000;
+/// The most drawn entities a file may have: lines, arcs, circles, splines and texts. A dense
+/// exported drawing (an auto-traced logo) can hold hundreds of thousands of short lines, which
+/// the insert's `simplify` follows with a few thousand curves, so this is well above the largest
+/// sketch: reading one such file peaks at about 80 MB of geometry, on top of the file's own
+/// [`MAX_DRAWING_BYTES`].
+pub const MAX_ENTITIES: usize = 1_000_000;
 /// Largest drawing file we read.
 pub const MAX_DRAWING_BYTES: usize = 64 << 20;
 
@@ -59,11 +72,11 @@ pub(crate) fn bulge_arc(p0: Vec2, p1: Vec2, b: f64) -> Option<Geom2> {
     if l < 1e-12 {
         return None;
     }
-    let theta = 4.0 * b.atan();
-    let r = l / (2.0 * (theta / 2.0).sin()).abs();
+    let theta = 4.0 * b.det_atan();
+    let r = l / (2.0 * (theta / 2.0).det_sin()).abs();
     // Centre on the perpendicular bisector, to the left for counter-clockwise bulges.
     let mid = (p0 + p1) * 0.5;
-    let h = r * (theta / 2.0).cos().abs();
+    let h = r * (theta / 2.0).det_cos().abs();
     let left = chord.perp() / l;
     let sign = if theta.abs() > std::f64::consts::PI { -1.0 } else { 1.0 };
     let c = if b > 0.0 { mid + left * (h * sign) } else { mid - left * (h * sign) };

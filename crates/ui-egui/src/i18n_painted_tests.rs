@@ -3,6 +3,7 @@
 //! paints the English text even though the language has a translation; this sweep catches it
 //! wherever it happens on the surfaces it opens.
 
+use crate::i18n::LocaleNames as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_engine::Session;
@@ -30,7 +31,9 @@ fn painted(h: &mut Harness) -> BTreeSet<String> {
             egui::Shape::Text(t) => {
                 let text = t.galley.job.text.trim();
                 out.insert(text.to_string());
-                for part in text.split(['›', '·', '•']).flat_map(|p| p.split("   ")) {
+                // Split composed labels, but only on the spaced middle dot: the bare one is
+                // Catalan's l·l inside a word ("Cancel·la"), not a separator.
+                for part in text.split(['›', '•']).flat_map(|p| p.split(" · ")).flat_map(|p| p.split("   ")) {
                     out.insert(part.trim().to_string());
                 }
             }
@@ -70,7 +73,7 @@ fn design_names(app: &SolveApp) -> BTreeSet<String> {
 /// A text the language gives another message is its own word, not English: Romanian's Aspect
 /// (Appearance) is also the English Aspect of the Render Frame stage.
 fn english_leaks(language: &str, texts: &BTreeSet<String>, english: &BTreeMap<String, Vec<String>>, names: &BTreeSet<String>) -> Vec<String> {
-    let locale = crate::i18n::Locale::for_language(language);
+    let locale = solidcraft_ui_text::Locale::for_language(language);
     let own: BTreeSet<&str> = english
         .iter()
         .flat_map(|(text, ids)| ids.iter().map(move |id| (text.as_str(), locale.text(id))))
@@ -90,7 +93,7 @@ fn sample() -> Harness {
     let mut h = Harness::new();
     let mut session = Session::default();
     session.run_script(&solidcraft_engine::sample::script()).unwrap();
-    h.app = SolveApp::new(session, Services::default());
+    *h.app = SolveApp::new(session, Services::default());
     h.app.home.open = false;
     h.frames(3);
     h
@@ -113,7 +116,7 @@ fn sweep(h: &mut Harness, language: &str) -> BTreeMap<&'static str, BTreeSet<Str
         seen.insert(name, painted(h));
     }
     h.app.ui.palette_open = false;
-    let title = crate::i18n::Locale::for_language(language).text("ui.preferences").to_string();
+    let title = solidcraft_ui_text::Locale::for_language(language).text("ui.preferences").to_string();
     for page in crate::prefs::PAGES {
         h.call("ui.prefs", serde_json::json!({"open": page}));
         h.frames(2);
@@ -145,15 +148,26 @@ fn sweep(h: &mut Harness, language: &str) -> BTreeMap<&'static str, BTreeSet<Str
 
 #[test]
 fn no_english_is_painted_where_the_language_has_a_translation() {
+    crate::i18n::install();
     let english = english_ids();
     let mut h = sample();
     let names = design_names(&h.app);
     assert!(names.contains("Boss") && names.len() > 5, "{names:?}");
+    // The Shortcuts page draws each key of a shortcut as a key of its own ("Ctrl", "Z"), and keys
+    // are named as printed on them there; elsewhere a lone "Ctrl" is an option's label.
+    let mut with_keys = names.clone();
+    for c in solidcraft_engine::command_specs() {
+        if let Some(key) = crate::keymap::effective(&h.app, c.id) {
+            with_keys.extend(crate::ui_kit::chord_label(&key).split('+').map(str::to_string));
+        }
+    }
+    let shortcuts = crate::prefs::PAGES[crate::prefs::PAGE_SHORTCUTS];
     let mut leaks = Vec::new();
     for catalog in crate::i18n::LOCALES.iter().filter(|c| c.id != "en") {
         for (surface, texts) in sweep(&mut h, catalog.id) {
             assert!(texts.len() > 20, "{} {surface}: only {} texts painted", catalog.id, texts.len());
-            for text in english_leaks(catalog.id, &texts, &english, &names) {
+            let names = if surface == shortcuts { &with_keys } else { &names };
+            for text in english_leaks(catalog.id, &texts, &english, names) {
                 leaks.push(format!("{} {surface}: {text:?}", catalog.id));
             }
         }
@@ -166,8 +180,9 @@ fn no_english_is_painted_where_the_language_has_a_translation() {
 /// is a word the language gives another message.
 #[test]
 fn the_sweep_reports_english_only_where_a_translation_exists() {
+    crate::i18n::install();
     let english = english_ids();
-    let locale = crate::i18n::Locale::for_language("ja");
+    let locale = solidcraft_ui_text::Locale::for_language("ja");
     let translated = locale.text("cmd.sketch_rectangle_center").to_string();
     assert_ne!(translated, "Center Rectangle");
     let texts: BTreeSet<String> =
@@ -177,7 +192,7 @@ fn the_sweep_reports_english_only_where_a_translation_exists() {
     assert_eq!(english_leaks("ja", &texts, &english, &names), vec!["Center Rectangle".to_string()]);
     // A word the language gives another message is its own, though English has a message with
     // the same letters: Romanian's Aspect is Appearance, English's Aspect is the Frame stage's.
-    let ro = crate::i18n::Locale::for_language("ro");
+    let ro = solidcraft_ui_text::Locale::for_language("ro");
     assert_eq!(ro.text("cmd.appearance_assign"), "Aspect");
     assert_ne!(ro.text("render.frame_aspect"), "Aspect");
     assert!(english_leaks("ro", &["Aspect".to_string()].into(), &english, &BTreeSet::new()).is_empty());

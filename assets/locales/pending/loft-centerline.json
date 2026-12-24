@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.rail_type": "Rail Type",
+    "ui.rail_type_guide": "Guide"
+  },
+  "ar": {
+    "ui.rail_type": "نوع الدليل",
+    "ui.rail_type_guide": "توجيه"
+  },
+  "de": {
+    "ui.rail_type": "Leitkurventyp",
+    "ui.rail_type_guide": "Führung"
+  },
+  "he": {
+    "ui.rail_type": "סוג מסילה",
+    "ui.rail_type_guide": "הנחיה"
+  },
+  "ja": {
+    "ui.rail_type": "レールタイプ",
+    "ui.rail_type_guide": "ガイド"
+  },
+  "ko": {
+    "ui.rail_type": "레일 유형",
+    "ui.rail_type_guide": "가이드"
+  },
+  "vi": {
+    "ui.rail_type": "Loại đường ray",
+    "ui.rail_type_guide": "Dẫn hướng"
+  },
+  "zh": {
+    "ui.rail_type": "导轨类型",
+    "ui.rail_type_guide": "引导"
+  }
+}

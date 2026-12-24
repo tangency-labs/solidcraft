@@ -1,14 +1,14 @@
 //! Review the real Move overlay and its readouts over the app's headless model render.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use egui::{ColorImage, Event, PointerButton, Pos2, Rect, TextureId, vec2};
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_ui_egui::{
     scenario::{self, Harness},
-    theme, viewport,
+    viewport,
 };
 use std::collections::HashMap;
 
@@ -47,7 +47,7 @@ fn bearing(kind: &str) -> (Harness, u64) {
 }
 
 fn frame(h: &mut Harness, textures: &mut HashMap<TextureId, ColorImage>, events: Vec<Event>) -> egui::FullOutput {
-    raster::paint_at(h, textures, events, vec2(1460., 1000.))
+    raster::paint_at(h, textures, events, vec2(1280., 720.))
 }
 
 fn save_frame(h: &mut Harness, textures: &mut HashMap<TextureId, ColorImage>, mut out: egui::FullOutput, path: &std::path::Path) {
@@ -71,10 +71,7 @@ fn save_frame(h: &mut Harness, textures: &mut HashMap<TextureId, ColorImage>, mu
     }
     out.shapes.insert(
         background,
-        egui::epaint::ClippedShape {
-            clip_rect: rect,
-            shape: egui::Shape::image(id, rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)), egui::Color32::WHITE),
-        },
+        egui::epaint::ClippedShape::new(rect, egui::Shape::image(id, rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)), egui::Color32::WHITE)),
     );
     raster::raster(h, textures, out).save(path).unwrap();
 }
@@ -91,8 +88,8 @@ fn joint_move_has_readable_rotation_and_translation_in_both_themes() {
             h.app.preferences.theme = if dark { "dark" } else { "light" }.into();
             h.ctx = egui::Context::default();
             solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
-            theme::set_dark(dark);
-            theme::apply(&h.ctx);
+            solidcraft_theme::set_dark(dark);
+            solidcraft_theme::apply(&h.ctx);
             let mut textures = HashMap::new();
             raster::paint(&mut h, &mut textures, vec![]);
             h.app.start("occurrence.move");
@@ -104,7 +101,9 @@ fn joint_move_has_readable_rotation_and_translation_in_both_themes() {
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    egui::Shape::Path(path) if path.points.len() == 3 && path.fill == theme::Tokens::get().joint_manipulator => Some(&path.points),
+                    egui::Shape::Path(path) if path.points.len() == 3 && path.fill == solidcraft_theme::Tokens::get().joint_manipulator => {
+                        Some(&path.points)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -115,6 +114,20 @@ fn joint_move_has_readable_rotation_and_translation_in_both_themes() {
                 assert!((u.x * v.y - u.y * v.x).abs() * 0.5 >= 400.0, "legible arrowhead, independent of arc tessellation");
             }
             save_frame(&mut h, &mut textures, idle, &dir.join(format!("{}-{name}-idle.png", if dark { "dark" } else { "light" })));
+            if kind == "revolute" && !dark {
+                for (label, distance) in [("zoom-in", 120.0), ("zoom-out", 480.0)] {
+                    h.app.cam.distance = distance;
+                    for _ in 0..4 {
+                        frame(&mut h, &mut textures, vec![]);
+                    }
+                    let zoomed = frame(&mut h, &mut textures, vec![]);
+                    save_frame(&mut h, &mut textures, zoomed, &dir.join(format!("light-rotation-{label}.png")));
+                }
+                h.app.cam.distance = 240.0;
+                for _ in 0..4 {
+                    frame(&mut h, &mut textures, vec![]);
+                }
+            }
             let from = scenario::handle_at(&format!("joint-move:{joint}:0")).expect("Move handle");
             let rect = h.app.viewport.rect.unwrap();
             let proj = viewport::projection(&h.app, rect);
@@ -124,7 +137,7 @@ fn joint_move_has_readable_rotation_and_translation_in_both_themes() {
                 let (o, d) = proj.ray(from);
                 let q = o + d * ((origin - o).dot(axis) / d.dot(axis)) - origin;
                 let angle = 27.0_f64.to_radians();
-                proj.to_screen(origin + q * angle.cos() + axis.cross(q) * angle.sin()).unwrap()
+                proj.to_screen(origin + q * angle.det_cos() + axis.cross(q) * angle.det_sin()).unwrap()
             } else {
                 from + (proj.to_screen(Vec3::Y * 18.75).unwrap() - proj.to_screen(Vec3::ZERO).unwrap())
             };
@@ -161,8 +174,8 @@ fn joint_move_zero_degree_warning_is_readable_in_both_themes() {
         h.app.preferences.theme = if dark { "dark" } else { "light" }.into();
         h.ctx = egui::Context::default();
         solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
-        theme::set_dark(dark);
-        theme::apply(&h.ctx);
+        solidcraft_theme::set_dark(dark);
+        solidcraft_theme::apply(&h.ctx);
         let mut textures = HashMap::new();
         for _ in 0..4 {
             frame(&mut h, &mut textures, vec![]);

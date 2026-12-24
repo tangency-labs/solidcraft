@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.3d_mouse_display_paused": "{name} · paused"
+  },
+  "ar": {
+    "ui.3d_mouse_display_paused": "{name} · متوقف مؤقتًا"
+  },
+  "de": {
+    "ui.3d_mouse_display_paused": "{name} · pausiert"
+  },
+  "he": {
+    "ui.3d_mouse_display_paused": "{name} · מושהה"
+  },
+  "ja": {
+    "ui.3d_mouse_display_paused": "{name} · 一時停止中"
+  },
+  "ko": {
+    "ui.3d_mouse_display_paused": "{name} · 일시 중지됨"
+  },
+  "vi": {
+    "ui.3d_mouse_display_paused": "{name} · tạm dừng"
+  },
+  "zh": {
+    "ui.3d_mouse_display_paused": "{name} · 已暂停"
+  }
+}

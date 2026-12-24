@@ -1,204 +1,155 @@
 //! Measured single-row navigation bar. Commands own all view changes.
+use crate::SolveApp;
+pub(crate) use crate::modules::view_navigation::canvas_caps;
+use crate::modules::view_navigation::{
+    ISOLATE, SELECTION_MODE, SHEET_ZOOM, isolating, live_preferences, own_pick, projection_locked, shows, slot_icon,
+};
+use crate::nav_bar::{self, Bar, BarLabels, ContextItem, NavAction, SlotView};
 use crate::navigation::NavCaps;
-use crate::navigation_bar::{self, Edge, Idle, Kind, Labels, MenuDisplay, NavigationBar, Position, Slot};
-use crate::theme::Tokens;
-use crate::ui_kit::BackingTooltipExt as _;
-use crate::ui_kit::{self, Container, Surface};
-use crate::{SolveApp, viewport::NavMode};
-use egui::{Align2, Rect, pos2, vec2};
-use serde_json::json;
+use crate::navigation_bar::{self, MenuDisplay, Slot};
+use crate::ui_intent::{Act, Described, Intent, Node, NodeKind, Phase, ValueData, ValueNode};
+use crate::ui_kit::nav_bar_layout::{BarLayout, measure};
+use crate::ui_kit::present::view_navigation as presenter;
+use crate::ui_kit::{self, NavigationEdge, NavigationKind};
+use egui::{Rect, vec2};
+use solidcraft_theme::Tokens;
 
-pub(crate) struct BarLayout {
-    pub rect: Rect,
-    pub slots: Vec<(&'static Slot, Rect)>,
-    pub overflow: Vec<&'static Slot>,
-    pub more: Rect,
-    pub labels: bool,
-    pub values: bool,
-}
-
-/// Drop menu values, then labels, before moving a suffix into More. All rectangles use logical UI points.
-pub(crate) fn measure(content: Rect, prefs: &NavigationBar, caps: NavCaps, label_width: impl Fn(&Slot) -> f32) -> BarLayout {
-    measure_row(content, prefs, caps, label_width, false)
-}
-
-fn measure_row(content: Rect, prefs: &NavigationBar, caps: NavCaps, label_width: impl Fn(&Slot) -> f32, editing: bool) -> BarLayout {
-    use ui_kit::*;
-    let metrics = NavigationMetrics::for_size(prefs.size);
-    let button = prefs.size.points();
-    let inset = NAV_BORDER + NAV_PADDING;
-    let mut result = BarLayout { rect: Rect::NOTHING, slots: Vec::new(), overflow: Vec::new(), more: Rect::NOTHING, labels: false, values: true };
-    let height = metrics.height();
-    let available = content.width() - 2.0 * NAV_EDGE;
-    if !content.is_finite() || available < button + 2.0 * inset || content.height() < height + NAV_BOTTOM {
-        return result;
-    }
-    let slots: Vec<_> =
-        prefs.slots.iter().take(navigation_bar::MAX_SLOTS).filter_map(|id| navigation_bar::find(id)).filter(|slot| slot.available(caps)).collect();
-    if slots.is_empty() {
-        return result;
-    }
-    let width = |slot: &Slot, labels, values| {
-        if slot.kind == Kind::Separator {
-            NAV_SEPARATOR
-        } else if slot.kind == Kind::Menu {
-            metrics.icon
-                + if editing { 2.0 * NAV_BORDER } else { 0.0 }
-                + NAV_MENU_LEFT
-                + NAV_MENU_RIGHT
-                + NAV_CHEVRON
-                + NAV_MENU_GAP
-                + if values && slot.id == "visual_style" && prefs.menu_display(slot.id) == MenuDisplay::IconAndValue {
-                    label_width(slot).max(0.0) + NAV_MENU_GAP
-                } else {
-                    0.0
-                }
-        } else if labels {
-            (metrics.icon + NAV_LABEL_GAP + label_width(slot).max(0.0) + 2.0 * NAV_LABEL_PADDING).max(metrics.button)
-        } else {
-            metrics.button
-        }
+pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> BarLayout {
+    let t = Tokens::get();
+    let prefs = live_preferences(app);
+    let zoom = format!("{} %", crate::drawing_sheet_page::zoom_percent(app, ctx));
+    let label_width = |slot: &Slot| {
+        let label = if slot.id == SHEET_ZOOM { &zoom } else { slot_text(app, slot) };
+        ctx.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(), crate::ui_kit::type_face::medium(ui_kit::NAV_TEXT), t.form_ink).size().x)
     };
-    let total = |labels, values| {
-        slots.iter().map(|slot| width(slot, labels, values)).sum::<f32>() + NAV_GAP * slots.len().saturating_sub(1) as f32 + 2.0 * inset
+    let (caps, own_pick) = (canvas_caps(app), own_pick(app));
+    let has_sheet = crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some();
+    let shown = |slot: &Slot| shows(slot, caps, own_pick) && (slot.id != SHEET_ZOOM || has_sheet);
+    let mut bar = measure(content, &prefs, shown, label_width);
+    let Some(_) = app.universal_panel_frame() else {
+        return bar;
     };
-    result.labels = prefs.labels == Labels::Labels;
-    if total(result.labels, true) > available {
-        result.values = false;
-    }
-    if total(result.labels, result.values) > available {
-        result.labels = false;
-    }
-    let mut visible = slots.len();
-    let mut row_width = total(result.labels, result.values);
-    if row_width > available {
-        visible = 0;
-        row_width = metrics.button + 2.0 * inset;
-        for slot in &slots {
-            let next = row_width + width(slot, false, false) + NAV_GAP;
-            if next > available {
-                break;
-            }
-            row_width = next;
-            visible += 1;
-        }
-        result.overflow.extend(slots.iter().skip(visible).copied());
-    }
-    let left = match prefs.position {
-        Position::Centre => content.center().x - row_width / 2.0,
-        Position::Left => content.left() + NAV_EDGE,
-        Position::Right => content.right() - NAV_EDGE - row_width,
-    };
-    // The same gap from either edge of the view.
-    let top = match prefs.edge {
-        navigation_bar::Edge::Bottom => content.bottom() - height - NAV_BOTTOM,
-        navigation_bar::Edge::Top => content.top() + NAV_BOTTOM,
-    };
-    result.rect = Rect::from_min_size(pos2(left, top), vec2(row_width, height));
-    let mut x = left + inset;
-    for slot in slots.iter().take(visible) {
-        let w = width(slot, result.labels, result.values);
-        result.slots.push((*slot, Rect::from_min_size(pos2(x, result.rect.top() + inset), vec2(w, metrics.button))));
-        x += w + NAV_GAP;
-    }
-    if !result.overflow.is_empty() {
-        result.more = Rect::from_min_size(pos2(x, result.rect.top() + inset), vec2(metrics.button, metrics.button));
-    }
-    result
-}
-
-/// Editing retains every stored catalogue slot, including those hidden by the preview canvas.
-pub(crate) fn editor_layout(stage: Rect, prefs: &NavigationBar, label_width: impl Fn(&Slot) -> f32) -> BarLayout {
-    let virtual_canvas = Rect::from_min_size(stage.min, vec2(8192.0, ui_kit::NAV_STAGE_HEIGHT));
-    let mut bar = measure_row(virtual_canvas, prefs, NavCaps::MODEL, label_width, true);
     if !bar.rect.is_positive() {
-        let metrics = ui_kit::NavigationMetrics::for_size(prefs.size);
-        bar.rect = Rect::from_min_size(stage.min, vec2(metrics.button + 2.0 * (ui_kit::NAV_PADDING + ui_kit::NAV_BORDER), metrics.height()));
+        return bar;
     }
-    let x = match prefs.position {
-        Position::Left => stage.left() + ui_kit::NAV_BORDER + ui_kit::NAV_STAGE_INSET,
-        Position::Centre => stage.center().x - bar.rect.width() / 2.0,
-        Position::Right => stage.right() - ui_kit::NAV_BORDER - ui_kit::NAV_STAGE_INSET - bar.rect.width(),
+    let Ok(region) = crate::viewport::control_region(app, content) else {
+        bar.rect = Rect::NOTHING;
+        bar.slots.clear();
+        bar.more = Rect::NOTHING;
+        return bar;
     };
-    // The same inset from the top or bottom edge as from the side, as in the live view.
-    let y = match prefs.edge {
-        navigation_bar::Edge::Top => stage.top() + ui_kit::NAV_BORDER + ui_kit::NAV_STAGE_INSET,
-        navigation_bar::Edge::Bottom => stage.bottom() - ui_kit::NAV_BORDER - ui_kit::NAV_STAGE_INSET - bar.rect.height(),
+    let preferred = bar.rect.center();
+    let place = |bar: &BarLayout| {
+        region.place_footprint(
+            solidcraft_engine::panels::Size { width: bar.rect.width(), height: bar.rect.height() },
+            solidcraft_engine::panels::Point { x: preferred.x, y: preferred.y },
+            t.space_4,
+        )
     };
-    let delta = pos2(x, y) - bar.rect.min;
-    bar.rect = bar.rect.translate(delta);
-    for (_, rect) in &mut bar.slots {
-        *rect = rect.translate(delta);
+    let mut location = place(&bar);
+    if location.is_none() {
+        // Keep the existing value/label/More policy when a full row cannot fit.
+        // Measure a smaller row, then validate its complete footprint against
+        // the contour rather than anchoring it to a fictitious central strip.
+        let width = region
+            .free
+            .iter()
+            .filter(|bounds| bounds.size.height >= bar.rect.height() + 2.0 * t.space_4)
+            .map(|bounds| (bounds.size.width - 2.0 * t.space_4).max(0.0))
+            .max_by(f32::total_cmp)
+            .unwrap_or(0.0);
+        bar = measure(Rect::from_min_size(content.min, vec2(width, content.height())), &prefs, shown, label_width);
+        if bar.rect.is_positive() {
+            location = place(&bar);
+        }
     }
-    if bar.more.is_positive() {
-        bar.more = bar.more.translate(delta);
+    if location.is_none() {
+        // A minimal More row may span adjacent sweep slabs even when no single
+        // free piece is tall enough. Validate that measured footprint directly.
+        let metrics = ui_kit::NavigationMetrics::for_size(app.preferences.navigation_bar.size);
+        let width = metrics.button + 2.0 * (ui_kit::NAV_BORDER + ui_kit::NAV_PADDING + ui_kit::NAV_EDGE);
+        bar = measure(Rect::from_min_size(content.min, vec2(width, content.height())), &prefs, shown, label_width);
+        if bar.rect.is_positive() {
+            location = place(&bar);
+        }
+    }
+    if let Some(location) = location {
+        let delta = crate::panel_runtime::egui_rect(location).min - bar.rect.min;
+        bar.rect = bar.rect.translate(delta);
+        for (_, rect) in &mut bar.slots {
+            *rect = rect.translate(delta);
+        }
+        if bar.more.is_positive() {
+            bar.more = bar.more.translate(delta);
+        }
+    } else {
+        bar.rect = Rect::NOTHING;
+        bar.slots.clear();
+        bar.more = Rect::NOTHING;
     }
     bar
 }
 
-pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> BarLayout {
-    let t = Tokens::get();
-    measure(content, &app.preferences.navigation_bar, navigation_bar::canvas_caps(app), |slot| {
-        ctx.fonts_mut(|fonts| fonts.layout_no_wrap(slot_text(app, slot).to_owned(), crate::fonts::medium(ui_kit::NAV_TEXT), t.form_ink).size().x)
-    })
-}
-
-fn selected(app: &SolveApp, id: &str) -> bool {
-    match id {
-        "orbit" => app.viewport.nav == Some(NavMode::Orbit),
-        "pan" => app.viewport.nav == Some(NavMode::Pan),
-        "zoom" => app.viewport.nav == Some(NavMode::Zoom),
-        "spin" => app.viewport.spin,
-        "projection" => app.perspective_view(),
-        "grid" => app.ui.show_grid,
-        "ground_shadow" => app.ui.ground_shadow,
-        "ambient_occlusion" => app.preferences.ambient_occlusion,
-        _ => false,
-    }
-}
-
-/// A sketch is always drawn orthographic, so the projection controls stay inert until it ends (#2144).
-fn projection_locked(app: &SolveApp) -> bool {
-    app.session.active_sketch.is_some()
-}
-
-/// #6143 will replace this single compatibility path with a registered command.
-fn toggle_projection(app: &mut SolveApp) {
-    if !projection_locked(app) {
-        app.ui.perspective = !app.ui.perspective;
-    }
-}
-
-fn activate(app: &mut SolveApp, slot: &Slot) {
-    match slot.id {
-        "look_at" => crate::viewport::look_at_selection(app),
-        "projection" => toggle_projection(app),
-        _ => {
-            if let Some(command) = slot.command {
-                let params = match slot.kind {
-                    Kind::Tool => json!({"tool": if selected(app, slot.id) { "none" } else { slot.id }}),
-                    _ if slot.id == "ambient_occlusion" => json!({"enabled": !app.preferences.ambient_occlusion}),
-                    _ => json!({}),
-                };
-                let _ = app.run(command, params);
-            }
-        }
-    }
-}
-
-fn tooltip(app: &SolveApp, response: egui::Response, slot: &Slot, hidden: Option<&str>, along: Rect, edge: Edge) -> egui::Response {
-    let label = if let Some(hidden) = hidden {
-        app.tr(hidden).to_owned()
-    } else if slot.id == "visual_style" {
-        crate::i18n::format("navbar.value_tip", &[("name", app.tr(slot.label)), ("value", current_style(app))])
+/// The slot's hover text: a hidden slot's reason, the setting a menu holds, the sketch's lock, or its name.
+fn tip(app: &SolveApp, slot: &Slot, hidden: Option<&str>, key: bool) -> String {
+    if let Some(hidden) = hidden {
+        app.tr_by_id(hidden).to_owned()
+    } else if let Some(value) = current_value(app, slot) {
+        tr!("navbar.value_tip", name = app.tr_by_id(slot.label), value = value)
+    } else if slot.id == ISOLATE && isolating(app) {
+        tr!(app, "navbar.unisolate").to_owned()
     } else if slot.id == "projection" && projection_locked(app) {
-        app.tr("nav.perspective.sketch").to_owned()
+        tr!(app, "nav.perspective.sketch").to_owned()
+    } else if slot.id == "zoom" && key {
+        tr!(app, "navbar.zoom_hold_tip").to_owned()
     } else {
-        app.tr(slot.label).to_owned()
-    };
+        app.tr_by_id(slot.label).to_owned()
+    }
+}
+
+/// Slot `slot`, at `index` of the stored list, as the bar component draws it.
+fn preview_slot(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usize, rect: Rect, editing: (NavCaps, bool)) -> SlotView<'static> {
+    // The editor's Render preview picks through Render's own filter, as Render does.
+    let (caps, render) = editing;
+    let hidden = (!shows(slot, caps, render)).then_some(if render { "navbar.custom.hidden_render" } else { "navbar.custom.hidden_design" });
     let key = slot.command.and_then(|id| crate::keymap::display_for(app, id));
-    ui_kit::navigation_tooltip(&response, along, edge, &label, key.as_deref());
-    response
+    let value = slot.kind == NavigationKind::Menu && app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconAndValue;
+    SlotView {
+        index,
+        id: slot.id,
+        kind: slot.kind,
+        // While isolating, the icon of what a click does: all four circles filled.
+        icon: slot_icon(app, slot),
+        text: slot_text(app, slot).to_owned(),
+        name: app.tr_by_id(slot.label).to_owned(),
+        tip: tip(app, slot, hidden, key.is_some()),
+        key,
+        selected: false,
+        enabled: true,
+        hidden: hidden.is_some(),
+        // A strong slot is its icon alone, labels or not (`Catalogue::strong`).
+        show_text: if slot.kind == NavigationKind::Menu { bar.values && value } else { bar.labels && !navigation_bar::strong(slot.id) },
+        rect,
+        // The View menu's slot, by the name older scenarios use.
+        alias: (slot.id == "display").then_some("nav:view"),
+        dot: false,
+        context: Vec::new(),
+    }
+}
+
+/// The measured row's slots, each with its index in the stored list (a slot the list no longer
+/// holds is left out).
+fn preview_slots(app: &SolveApp, bar: &BarLayout, editing: (NavCaps, bool)) -> Vec<SlotView<'static>> {
+    let mut cursor = 0;
+    let mut views = Vec::new();
+    for (slot, rect) in &bar.slots {
+        let Some((index, _)) = app.preferences.navigation_bar.slots.iter().enumerate().skip(cursor).find(|(_, id)| id.as_str() == slot.id) else {
+            continue;
+        };
+        cursor = index + 1;
+        views.push(preview_slot(app, bar, slot, index, *rect, editing));
+    }
+    views
 }
 
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
@@ -206,111 +157,168 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         return;
     }
     let Some(layout) = app.viewport.layout.as_ref().filter(|l| l.navigation.is_positive()) else { return };
-    let bar = measured(app, ui.ctx(), layout.content);
-    if !bar.rect.is_positive() {
+    let measured = measured(app, ui.ctx(), layout.content);
+    if !measured.rect.is_positive() {
         return;
     }
-    crate::scenario::publish_rect("nav:outer", bar.rect);
-    let menu_id = ui.id().with("navigation_bar_menu");
-    let mut open = ui.data(|d| d.get_temp::<String>(menu_id)).unwrap_or_default();
-    let active = ui.rect_contains_pointer(bar.rect)
-        || ui.rect_contains_pointer(crate::viewport::axis_rect(app, rect))
+    crate::canvas::note_nav_bar(ui.ctx(), measured.rect);
+    let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
+    let active = (!dragging && ui.rect_contains_pointer(crate::viewport::axis_rect(app, rect)))
         || app.viewport.axis_drag.is_some()
         || app.viewport.primary_nav.is_some()
         || app.viewport.orbit_from.is_some()
         || (app.viewport.mouse.is_some() && ui.input(|i| i.pointer.middle_down()))
         || app.viewport.modifier_nav.is_some()
-        || app.viewport.spin
-        || !open.is_empty();
-    let opacity = ui_kit::navigation_opacity(app.preferences.navigation_bar.idle, active);
-    let background = ui.interact(bar.rect, ui.id().with("navigation_bar_context"), egui::Sense::click());
-    let opacity = if app.preferences.navigation_bar.idle == Idle::Hide {
-        ui.ctx().animate_value_with_time(menu_id.with("opacity"), opacity, if active { ui_kit::NAV_FADE_SECONDS } else { 0.0 })
-    } else {
-        opacity
+        || app.viewport.spin;
+    let Some(module) = app.navigation_placement(ui.ctx()) else { return };
+    let root = &module.root;
+    let requested = app.take_navigation_menu();
+    let prefs = &app.preferences.navigation_bar;
+    let (slots, overflow) = live_views(app, root, &measured);
+    let bar = Bar {
+        rect: measured.rect,
+        size: prefs.size,
+        edge: prefs.edge,
+        idle: prefs.idle,
+        active,
+        slots,
+        overflow,
+        more: measured.more,
+        labels: BarLabels {
+            more: tr!(app, "navbar.more").to_owned(),
+            customise: tr!(app, "navbar.custom.customise").to_owned(),
+            hide: tr!(app, "navbar.custom.hide").to_owned(),
+            reset: tr!(app, "navbar.custom.reset").to_owned(),
+            remove: tr!(app, "navbar.custom.remove_bar").to_owned(),
+        },
     };
-    let mut anchor = bar.more;
-    ui.scope(|ui| {
-        ui.set_opacity(opacity);
-        for (index, slot, response) in paint_row(app, ui, &bar, &open, None) {
-            let bounds = response.rect;
-            crate::scenario::publish_target(&format!("nav:slot:{}", slot.id), bounds);
-            context_menu(app, &response, Some(index));
-            if response.clicked() && slot.kind != Kind::Separator {
-                if slot.kind == Kind::Menu {
-                    open = if open == slot.id { String::new() } else { slot.id.to_owned() };
-                } else {
-                    activate(app, slot);
-                }
-            }
-            if slot.id == "display" {
-                crate::scenario::publish_handle("nav:view", bounds.center());
-            }
-            if open == slot.id {
-                anchor = bounds;
-            }
-        }
-        if bar.more.is_positive() {
-            let response = ui_kit::navigation_button(
-                ui,
-                bar.more,
-                ui_kit::NavigationButton {
-                    id: "more",
-                    kind: Kind::Menu,
-                    icon: "dots",
-                    label: app.tr("navbar.more"),
-                    selected: open == "more" || bar.overflow.iter().any(|slot| slot.id == open),
-                    labels: false,
-                    menu: false,
-                },
-            );
-            ui_kit::navigation_tooltip(&response, bar.rect, app.preferences.navigation_bar.edge, app.tr("navbar.more"), None);
-            crate::scenario::publish_target("nav:more", response.rect);
-            context_menu(app, &response, None);
-            if response.clicked() {
-                open = if open == "more" { String::new() } else { "more".to_owned() };
-            }
-        }
-    });
-    context_menu(app, &background, None);
-    if !open.is_empty() && anchor.is_positive() {
-        let child_popup_open = egui::Popup::is_any_open(ui.ctx());
-        let ctx = ui.ctx().clone();
-        // Menus open into the view: up from a bar at the bottom, down from one at the top.
-        let (pivot, at) = match app.preferences.navigation_bar.edge {
-            Edge::Bottom => (Align2::RIGHT_BOTTOM, anchor.right_top() - vec2(0.0, ui_kit::NAV_POPUP_GAP)),
-            Edge::Top => (Align2::RIGHT_TOP, anchor.right_bottom() + vec2(0.0, ui_kit::NAV_POPUP_GAP)),
-        };
-        let menu = Container::new(&ctx, Surface::Popup).area(menu_id.with("popup")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(at).show(
-            &ctx,
-            |ui| {
-                ui_kit::navigation_menu(ui, if open == "more" { ui_kit::NAV_MORE_WIDTH } else { ui_kit::NAV_POPUP_WIDTH }, |ui| {
-                    match open.as_str() {
-                        "visual_style" => {
-                            if style_menu(app, ui) {
-                                open.clear();
-                            }
-                        }
-                        "display" => display_menu(app, ui),
-                        "more" => overflow_menu(app, ui, &bar.overflow, &mut open),
-                        _ => open.clear(),
-                    }
-                });
-            },
-        );
-        let outside = !child_popup_open
-            && ui.input(|i| {
-                i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !menu.response.rect.contains(p) && !bar.rect.contains(p))
-            });
-        if outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            open.clear();
-        }
+    let mut opened = None;
+    let action = nav_bar::show_requested(
+        ui,
+        &bar,
+        requested.as_deref(),
+        |id| if id == SELECTION_MODE { selection_menu(app) } else { presenter::child(root, id).map(presenter::menu).unwrap_or_default() },
+        |id| opened = Some(id.to_owned()),
+    );
+    if let Some(target) = opened.as_deref().and_then(|id| presenter::child(root, id)) {
+        post(app, ui.ctx(), &module, target, Act::Activate);
+        app.navigation_menu_opened(presenter::key(target));
     }
-    ui.data_mut(|d| d.insert_temp(menu_id, open));
+    if let Some(action) = action {
+        dispatch(app, ui.ctx(), &module, action);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn live_views<'a>(app: &SolveApp, root: &'a Node, measured: &BarLayout) -> (Vec<SlotView<'a>>, Vec<SlotView<'a>>) {
+    let prefs = &app.preferences.navigation_bar;
+    // Only separators can repeat. The row contains the first separators, followed by those in More.
+    let mut separators = prefs.slots.iter().enumerate().filter(|(_, key)| key.as_str() == "separator").map(|(i, _)| i);
+    let mut placed = |slot: &'static Slot, rect| {
+        let index = if slot.id == "separator" { separators.next() } else { prefs.slots.iter().position(|key| key == slot.id) };
+        live_slot(app, root, measured, slot, index.unwrap_or(usize::MAX), rect)
+    };
+    let slots = measured.slots.iter().filter_map(|(slot, rect)| placed(slot, *rect)).collect();
+    let overflow = measured.overflow.iter().filter_map(|slot| placed(slot, Rect::NOTHING)).collect();
+
+    (slots, overflow)
+}
+
+fn slot_key(prefs: &crate::navigation_bar::NavigationBar, id: &str, index: usize) -> String {
+    if id == "separator" {
+        let ordinal = prefs.slots.iter().take(index.saturating_add(1)).filter(|key| key.as_str() == id).count();
+        format!("separator:{ordinal}")
+    } else {
+        id.to_owned()
+    }
+}
+
+fn live_slot<'a>(app: &SolveApp, root: &'a Node, bar: &BarLayout, slot: &'static Slot, index: usize, rect: Rect) -> Option<SlotView<'a>> {
+    let prefs = &app.preferences.navigation_bar;
+    let node = presenter::child(root, &slot_key(prefs, slot.id, index))?;
+    let is_menu = slot.kind == NavigationKind::Menu;
+    let mut view = SlotView {
+        id: slot.id,
+        kind: slot.kind,
+        index,
+        rect,
+        alias: (slot.id == "display").then_some("nav:view"),
+        icon: "",
+        name: String::new(),
+        text: String::new(),
+        tip: String::new(),
+        selected: false,
+        enabled: true,
+        hidden: false,
+        key: if is_menu { slot.command.and_then(|id| crate::keymap::display_for(app, id)) } else { None },
+        show_text: if is_menu {
+            bar.values && prefs.menu_display(slot.id) == MenuDisplay::IconAndValue
+        } else {
+            bar.labels && !navigation_bar::strong(slot.id)
+        },
+        dot: slot.id == SELECTION_MODE && crate::selection_mode::filters_off(app) > 0,
+        context: Vec::new(),
+    };
+    presenter::slot(&mut view, node);
+    if slot.id == ISOLATE
+        && let Some(menu) = presenter::child(root, "context").and_then(|context| presenter::child(context, ISOLATE))
+    {
+        view.context = presenter::entries(menu);
+    }
+    if slot.id == "separator" {
+        view.name = app.tr_by_id(slot.label).to_owned();
+        view.tip.clone_from(&view.name);
+    }
+    Some(view)
+}
+
+fn post(app: &mut SolveApp, ctx: &egui::Context, module: &Described, node: &Node, act: Act) {
+    app.dispatch_placed_intent(ctx, module, Intent { node: node.id.clone(), instance: module.instance.clone(), act, phase: Phase::Commit }, None);
+}
+
+fn dispatch(app: &mut SolveApp, ctx: &egui::Context, module: &Described, action: NavAction) {
+    let root = &module.root;
+    let context = presenter::child(root, "context");
+    let mut act = Act::Activate;
+    let target = match action {
+        NavAction::Slot(id) => presenter::child(root, &id),
+        NavAction::Context(item) => {
+            let key = match item {
+                ContextItem::Customise => "customise".into(),
+                ContextItem::Hide => "hide".into(),
+                ContextItem::Reset => "reset".into(),
+                ContextItem::Remove(index) => {
+                    let prefs = &app.preferences.navigation_bar;
+                    let Some(id) = prefs.slots.get(index) else { return };
+                    format!("remove:{}", slot_key(prefs, id, index))
+                }
+            };
+            context.and_then(|c| presenter::child(c, &key))
+        }
+        // A selection-menu row belongs to the selection filter module.
+        NavAction::Activate(activation) => {
+            activation.post(&app.ui_runtime.post());
+            return;
+        }
+        NavAction::Item { menu, item } => {
+            let menu = if menu == ISOLATE { context.and_then(|c| presenter::child(c, ISOLATE)) } else { presenter::child(root, &menu) };
+            menu.and_then(|node| presenter::choice(node, &item))
+        }
+        NavAction::Percent { menu, tenths } => {
+            act = Act::Set(ValueData::Number(f64::from(tenths) / 10.0));
+            presenter::child(root, &menu).and_then(|node| presenter::child(node, "percent"))
+        }
+    };
+    if let Some(node) = target {
+        if let NodeKind::Value(ValueNode { value: ValueData::Bool(on), .. }) = &node.kind {
+            act = Act::Set(ValueData::Bool(!on));
+        }
+        post(app, ctx, module, node, act);
+    }
 }
 
 pub(crate) fn current_style(app: &SolveApp) -> &str {
-    app.tr(match app.ui.visual_style {
+    app.tr_by_id(match app.ui.visual_style {
         1 => "navbar.style.shaded",
         2 => "navbar.style.wireframe",
         3 => "navbar.style.shaded_with_hidden_edges",
@@ -318,11 +326,20 @@ pub(crate) fn current_style(app: &SolveApp) -> &str {
     })
 }
 
+/// The setting a menu slot holds, for its button and tooltip; `None` for slots without one.
+fn current_value<'a>(app: &'a SolveApp, slot: &Slot) -> Option<&'a str> {
+    match slot.id {
+        "visual_style" => Some(current_style(app)),
+        "selection_mode" => Some(app.tr_by_id(crate::selection_mode::label_id(app.ui.pick_mode))),
+        crate::navigation_slots::DRAG_SCOPE => Some(app.tr_by_id(crate::drag_scope::label_id(app.ui.drag_scope))),
+        _ => None,
+    }
+}
+
 pub(crate) fn slot_text<'a>(app: &'a SolveApp, slot: &Slot) -> &'a str {
-    if slot.id == "visual_style" && app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconAndValue {
-        current_style(app)
-    } else {
-        app.tr(slot.label)
+    match current_value(app, slot) {
+        Some(value) if app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconAndValue => value,
+        _ => app.tr_by_id(slot.label),
     }
 }
 
@@ -334,251 +351,342 @@ pub(crate) fn paint_row(
     open: &str,
     editing: Option<(Option<usize>, NavCaps, bool)>,
 ) -> Vec<(usize, &'static Slot, egui::Response)> {
-    ui_kit::navigation_surface(ui, bar.rect, app.preferences.navigation_bar.size, editing.is_some());
-    let mut responses = Vec::new();
-    let mut cursor = 0;
-    for (slot, bounds) in &bar.slots {
-        let Some((index, _)) = app.preferences.navigation_bar.slots.iter().enumerate().skip(cursor).find(|(_, id)| id.as_str() == slot.id) else {
-            continue;
+    let snapshot;
+    let mut views = if let Some((_, caps, render)) = editing {
+        preview_slots(app, bar, (caps, render))
+    } else {
+        let Some(module) = app.ui_runtime.placement(app, "navigation", None) else { return Vec::new() };
+        snapshot = module;
+        live_views(app, &snapshot.root, bar).0
+    };
+    for view in &mut views {
+        view.selected |= editing.is_none() && open == view.id;
+    }
+    // The settings' preview keeps its tips above, wherever the bar sits in the view.
+    let edge = if editing.is_some() { NavigationEdge::Bottom } else { app.preferences.navigation_bar.edge };
+    let responses = nav_bar::paint_slots(ui, bar.rect, app.preferences.navigation_bar.size, edge, &views, editing.map(|(selected, _, _)| selected));
+    views.iter().zip(responses).filter_map(|(view, response)| Some((view.index, navigation_bar::find(view.id)?, response))).collect()
+}
+
+/// "What a click picks": the selection filter module's modes, then its pick filters.
+fn selection_menu(app: &SolveApp) -> nav_bar::Menu {
+    nav_bar::Menu { entries: app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Navigation), close_on_pick: true }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::view_navigation::{ViewNavigation, set_projection};
+    use crate::navigation_bar::*;
+    use crate::navigation_slots::CATALOGUE;
+    use crate::ui_intent::Module;
+    use serde_json::json;
+
+    #[test]
+    fn default_slots_and_canvas_availability_preserve_navigation() {
+        crate::navigation_slots::install();
+        let bar = NavigationBar::default();
+        assert_eq!(
+            bar.slots,
+            ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "visual_style", "display"]
+        );
+        let flat = NavCaps { orbit: false, pick: false };
+        for caps in [NavCaps::MODEL, NavCaps::RENDER, flat] {
+            let shown: Vec<_> = CATALOGUE.iter().filter(|slot| slot.available(caps.orbit, caps.pick)).map(|slot| slot.id).collect();
+            for id in ["orbit", "spin", "look_at", "projection", "visual_style"] {
+                assert_eq!(shown.contains(&id), caps.orbit && (caps.pick || !matches!(id, "look_at" | "visual_style")), "{caps:?}: {id}");
+            }
+            for id in ["pan", "zoom", "fit", "home", "display", "grid", "ground_shadow", "ambient_occlusion"] {
+                assert!(shown.contains(&id), "{caps:?}: {id}");
+            }
+            // The selection mode only where a click picks from the model, by no rule of the page's own.
+            let selection = find("selection_mode").unwrap();
+            assert_eq!(shows(selection, caps, false), caps.pick, "{caps:?}");
+            assert!(!shows(selection, caps, true), "{caps:?}: an open sketch or Render");
+        }
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let caps = canvas_caps(&app);
+        assert!(find("visual_style").unwrap().available(caps.orbit, caps.pick), "the previous bar kept style available in a sketch");
+        assert!(!shows(find("selection_mode").unwrap(), caps, own_pick(&app)), "a sketch picks its own geometry");
+    }
+
+    /// The bar editor's Render preview dims the selection mode and says why, as Render's own bar
+    /// leaves it out; the model's preview shows it.
+    #[test]
+    fn the_editors_render_preview_dims_the_selection_mode() {
+        crate::navigation_slots::install();
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let content = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 200.0));
+        let bar = measure(content, &app.preferences.navigation_bar, |slot| NavCaps::MODEL.shows(slot), |_| 0.0);
+        for render in [false, true] {
+            let caps = if render { NavCaps::RENDER } else { NavCaps::MODEL };
+            let view = preview_slots(&app, &bar, (caps, render)).into_iter().find(|view| view.id == "selection_mode").unwrap();
+            assert_eq!(view.hidden, render);
+            assert_eq!(view.tip, if render { tr!(app, "navbar.custom.hidden_render") } else { "Selection mode · Faces & edges" }, "{render}");
+        }
+    }
+
+    #[test]
+    fn projection_lock_belongs_only_to_the_sketching_view() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let owner = app.session.sketching_view.unwrap();
+        let sketch = app.session.active_sketch;
+        let other = app.docs.views.open(solidcraft_views::ViewKind::Model, None, false);
+        app.docs.views.activate(owner);
+        assert!(projection_locked(&app));
+        app.viewport.compass_view = Some(other);
+        assert!(!projection_locked(&app), "another view keeps its own projection control");
+        set_projection(&mut app, true);
+        assert!(app.ui.perspective);
+        assert_eq!(app.session.active_sketch, sketch);
+        app.viewport.compass_view = Some(owner);
+        assert!(projection_locked(&app), "the owning card retains sketch projection");
+    }
+
+    /// Display -> Show -> Grid reflects and toggles only the sketching view's open sketch grid,
+    /// leaving the viewport's Grid switch and other views untouched (#28838).
+    #[test]
+    fn display_menu_grid_toggles_only_the_sketching_views_sketch_grid() {
+        crate::navigation_slots::install();
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.ui.show_grid = false;
+        app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let owner = app.session.sketching_view.unwrap();
+        let other = app.docs.views.open(solidcraft_views::ViewKind::Model, None, false);
+        app.docs.views.activate(owner);
+        let module = ViewNavigation::new().unwrap();
+        let grid = |app: &SolveApp| {
+            let root = module.describe(app);
+            presenter::child(presenter::child(&root, "display").unwrap(), "grid").unwrap().clone()
         };
-        cursor = index + 1;
-        let response = ui
-            .push_id(index, |ui| {
-                let hidden = editing.is_some_and(|(_, caps, _)| !slot.available(caps));
-                ui.scope(|ui| {
-                    if hidden {
-                        ui.set_opacity(ui_kit::NAV_HIDDEN_OPACITY);
-                    } else if editing.is_none() && slot.id == "projection" && projection_locked(app) {
-                        ui.set_opacity(ui.visuals().disabled_alpha);
-                    }
-                    if slot.kind == Kind::Separator {
-                        ui_kit::navigation_separator(ui, *bounds);
-                        ui.interact(
-                            *bounds,
-                            ui.id().with("separator"),
-                            if editing.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() },
-                        )
-                    } else {
-                        let button = ui_kit::NavigationButton {
-                            id: slot.id,
-                            kind: slot.kind,
-                            icon: slot.current_icon(app.ui.visual_style),
-                            label: slot_text(app, slot),
-                            selected: if editing.is_some() { false } else { selected(app, slot.id) || open == slot.id },
-                            labels: if slot.kind == Kind::Menu {
-                                bar.values
-                                    && slot.id == "visual_style"
-                                    && app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconAndValue
-                            } else {
-                                bar.labels
-                            },
-                            menu: slot.kind == Kind::Menu,
-                        };
-                        if editing.is_some() {
-                            ui_kit::navigation_button_editable(ui, *bounds, button, true)
-                        } else {
-                            ui_kit::navigation_button(ui, *bounds, button)
-                        }
-                    }
-                })
-                .inner
+        let grid_checked = |app: &SolveApp| match grid(app).kind {
+            crate::ui_intent::NodeKind::Action(a) => a.checked,
+            _ => None,
+        };
+        let toggle_grid = |app: &mut SolveApp| {
+            let mut module = ViewNavigation::new().unwrap();
+            let intent = Intent { node: grid(app).id, instance: module.instance(), act: Act::Activate, phase: Phase::Commit };
+            module.handle(app, intent);
+        };
+
+        app.viewport.compass_view = Some(owner);
+        assert_eq!(grid_checked(&app), Some(true), "an open sketch shows its grid even when the 3D grid switch is off");
+        toggle_grid(&mut app);
+        assert!(crate::viewport::active_view(&app).hide_grid);
+        assert_eq!(grid_checked(&app), Some(false));
+        assert!(!app.ui.show_grid, "the viewport's Grid switch stays untouched");
+
+        app.viewport.compass_view = Some(other);
+        assert_eq!(grid_checked(&app), Some(false), "another view reflects the viewport's Grid switch");
+        toggle_grid(&mut app);
+        assert!(app.ui.show_grid);
+        assert_eq!(grid_checked(&app), Some(true));
+
+        app.viewport.compass_view = Some(owner);
+        assert!(crate::viewport::active_view(&app).hide_grid, "the other view's toggle leaves the sketch grid hidden");
+        assert_eq!(grid_checked(&app), Some(false));
+        toggle_grid(&mut app);
+        assert!(!crate::viewport::active_view(&app).hide_grid);
+        assert_eq!(grid_checked(&app), Some(true));
+        assert!(app.ui.show_grid);
+    }
+
+    #[test]
+    fn navigation_preview_and_viewport_share_the_row_painter() {
+        let ctx = crate::fonts::test_context();
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let content = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 200.0));
+        let bar = measure(content, &app.preferences.navigation_bar, |slot| NavCaps::MODEL.shows(slot), |_| 0.0);
+        let paint = |editing| {
+            crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
+                crate::navigation_bar_view::paint_row(&app, ui, &bar, "", editing);
             })
-            .inner;
-        let mut hidden = None;
-        if let Some((selected, caps, render)) = editing {
-            response
-                .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected == Some(index), app.tr(slot.label)));
-            ui_kit::navigation_edit_outline(ui, *bounds, !slot.available(caps), selected == Some(index));
-            if !slot.available(caps) {
-                hidden = Some(if render { "navbar.custom.hidden_render" } else { "navbar.custom.hidden_design" });
-            }
-        } else {
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected(app, slot.id) || open == slot.id, app.tr(slot.label))
-            });
-        }
-        // The settings' preview keeps its tips above, wherever the bar sits in the view.
-        let edge = if editing.is_some() { Edge::Bottom } else { app.preferences.navigation_bar.edge };
-        responses.push((index, *slot, tooltip(app, response, slot, hidden, bar.rect, edge)));
-    }
-    responses
-}
-
-pub(crate) fn context_menu(app: &mut SolveApp, response: &egui::Response, index: Option<usize>) {
-    ui_kit::navigation_context(response, |ui| {
-        for id in if index.is_none() { &["customise", "hide", "reset"][..] } else { &[][..] } {
-            let key = format!("navbar.custom.{id}");
-            let item = ui_kit::NavigationMenuRow::new(id, app.tr(&key), "").show(ui);
-            crate::scenario::publish_target(&format!("nav:context:{id}"), item.rect);
-            if item.clicked() {
-                match *id {
-                    "customise" => {
-                        let _ = crate::prefs::control(app, &json!({"open":"Interface/Navigation bar"}));
-                    }
-                    "hide" => {
-                        let _ = app.run("view.navigation_bar", json!({"visible":false}));
-                    }
-                    _ => {
-                        app.preferences.navigation_bar = NavigationBar::default();
-                        let _ = app.run("view.navigation_bar", json!({"visible":true}));
-                    }
-                }
-                ui.close();
-            }
-        }
-        if let Some(index) = index {
-            let item = ui_kit::NavigationMenuRow::new("remove", app.tr("navbar.custom.remove_bar"), "").show(ui);
-            crate::scenario::publish_target("nav:context:remove", item.rect);
-            if item.clicked() {
-                let _ = app.preferences.navigation_bar.remove(index);
-                ui.close();
-            }
-        }
-    });
-}
-
-fn style_menu(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
-    let mut chosen = false;
-    for (index, style) in navigation_bar::VISUAL_STYLES.iter().map(|(style, _)| *style).enumerate() {
-        let label = format!("navbar.style.{style}");
-        let mut item = ui_kit::NavigationMenuRow::new(style, app.tr(&label), navigation_bar::visual_style_icon(index as u8));
-        item.selected = app.ui.visual_style == index as u8;
-        let response = item.show(ui);
-        crate::scenario::publish_target(&format!("nav:style:{style}"), response.rect);
-        if response.clicked() {
-            let _ = app.run("view.visual_style", json!({"style":style}));
-            chosen = true;
-        }
-    }
-    ui_kit::navigation_menu_separator(ui);
-    let mut later = ui_kit::NavigationMenuRow::new("translucent", app.tr("navbar.translucent"), "style_translucent");
-    later.enabled = false;
-    later.detail = Some(app.tr("navbar.later"));
-    later.show(ui);
-    chosen
-}
-
-fn overflow_menu(app: &mut SolveApp, ui: &mut egui::Ui, slots: &[&Slot], open: &mut String) {
-    for slot in slots {
-        if slot.kind == Kind::Separator {
-            let start = ui.next_widget_position();
-            ui_kit::navigation_menu_separator(ui);
-            let bounds = Rect::from_min_max(start, pos2(start.x + ui.available_width(), ui.next_widget_position().y));
-            crate::scenario::publish_target(&format!("nav:slot:{}", slot.id), bounds);
-            continue;
-        }
-        let mut item = ui_kit::NavigationMenuRow::new(slot.id, app.tr(slot.label), slot.current_icon(app.ui.visual_style));
-        if matches!(slot.kind, Kind::Tool | Kind::Toggle) {
-            item.selected = selected(app, slot.id);
-        }
-        let response = item.show(ui);
-        let index = app.preferences.navigation_bar.slots.iter().position(|id| id == slot.id);
-        context_menu(app, &response, index);
-        crate::scenario::publish_target(&format!("nav:slot:{}", slot.id), response.rect);
-        if slot.id == "display" {
-            crate::scenario::publish_handle("nav:view", response.rect.center());
-        }
-        if tooltip(app, response.clone(), slot, None, response.rect, Edge::Bottom).clicked() {
-            if slot.kind == Kind::Menu {
-                *open = slot.id.to_owned();
+        };
+        let live = paint(None);
+        let preview = paint(Some((None, NavCaps::MODEL, false)));
+        assert_eq!(live.shapes.len(), preview.shapes.len());
+        for (live, preview) in live.shapes.iter().zip(&preview.shapes) {
+            assert_eq!(live.clip_rect, preview.clip_rect);
+            if let (egui::Shape::Rect(live), egui::Shape::Rect(preview)) = (&live.shape, &preview.shape)
+                && live.fill != preview.fill
+            {
+                assert_eq!(live.fill, solidcraft_theme::Tokens::get().dialog_body.gamma_multiply(0.97));
+                assert_eq!(preview.fill, solidcraft_theme::Tokens::get().dialog_body);
+                let mut opaque = live.clone();
+                opaque.fill = preview.fill;
+                assert_eq!(&opaque, preview, "only the board's opaque editing surface differs");
+            } else if live.shape != preview.shape {
+                // A menu's artwork and value text (the selection mode shows its value by default).
+                let (from, to) = (live.shape.visual_bounding_rect(), preview.shape.visual_bounding_rect());
+                assert!(bar.slots.iter().any(|(slot, rect)| slot.kind == NavigationKind::Menu && rect.contains(from.center())));
+                let delta = to.min - from.min;
+                assert_eq!(delta.y, 0.0);
+                assert_eq!(delta.x.abs(), crate::ui_kit::NAV_BORDER, "editing menus include their CSS transparent border");
+                let mut shifted = live.shape.clone();
+                shifted.translate(delta);
+                assert_eq!(shifted, preview.shape, "menu padding changes no artwork, text, colour, UVs or other geometry");
             } else {
-                activate(app, slot);
-                open.clear();
+                assert_eq!(live, preview, "slot painting is identical in both callers");
             }
         }
     }
-}
 
-fn display_menu(app: &mut SolveApp, ui: &mut egui::Ui) {
-    use ui_kit::{NavigationMenuRow, navigation_menu_heading as heading, navigation_menu_separator as separator};
-    heading(ui, app.tr("navbar.graphics"));
-    let current = crate::prefs::graphics_preset(&app.preferences);
-    let detail = format!("ui.graphics_{current}");
-    let mut preset = NavigationMenuRow::new("preset", app.tr("navbar.preset"), "");
-    preset.detail = Some(app.tr(&detail));
-    preset.submenu = true;
-    let response = preset.show(ui);
-    crate::scenario::publish_target("view:graphics_preset", response.rect);
-    Container::new(ui.ctx(), Surface::Popup).menu(&response).frame(ui_kit::navigation_popup_frame()).show(|ui| {
-        ui.set_width(ui_kit::NAV_POPUP_WIDTH - 2.0 * (f32::from(ui_kit::NAV_POPUP_PADDING) + ui_kit::NAV_BORDER));
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for (id, label) in [("performance", "ui.graphics_performance"), ("quality", "ui.graphics_quality")] {
-            let mut item = NavigationMenuRow::new(id, app.tr(label), "");
-            item.selected = current == id;
-            let response = item.show(ui);
-            crate::scenario::publish_target(&format!("view:graphics_preset:{id}"), response.rect);
-            if response.clicked() {
-                let _ = app.run("view.graphics_preset", json!({"preset":id}));
-                ui.close();
+    #[test]
+    fn navigation_profile_export_import_preserves_menu_options_and_legacy_profiles() {
+        let mut source = crate::SolveApp::new(Default::default(), Default::default());
+        source.preferences.navigation_bar.slots = vec!["visual_style".into()];
+        source.preferences.navigation_bar.slot_options.insert("visual_style".into(), SlotOptions { shows: MenuDisplay::IconAndValue });
+        let profile = crate::toolbar_custom::export(&source);
+        let mut dest = crate::SolveApp::new(Default::default(), Default::default());
+        crate::toolbar_custom::import(&mut dest, &profile).unwrap();
+        assert_eq!(source.preferences.navigation_bar, dest.preferences.navigation_bar);
+        let before = dest.preferences.navigation_bar.clone();
+        crate::toolbar_custom::import(&mut dest, &json!({"format":"solidcraft-shortcuts/1"})).unwrap();
+        assert_eq!(before, dest.preferences.navigation_bar);
+    }
+
+    #[test]
+    fn navigation_context_menus_customise_hide_reset_and_remove() {
+        for action in ["customise", "hide", "reset", "remove"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.navigation_bar.slots = vec!["pan".into(), "fit".into()];
+            h.frames(4);
+            if action == "remove" {
+                h.step(&json!({"click":{"handle":"nav:slot:pan"},"button":"right"})).unwrap();
+            } else {
+                let bar = crate::scenario::rect_of("nav:outer").unwrap();
+                h.step(&json!({"click":[bar.left()+1.0,bar.top()+1.0],"button":"right"})).unwrap();
             }
-        }
-    });
-    separator(ui);
-    heading(ui, app.tr("navbar.show"));
-    for id in ["grid", "ground_shadow", "ambient_occlusion"] {
-        let Some(slot) = navigation_bar::find(id) else { continue };
-        let mut item = NavigationMenuRow::new(slot.id, app.tr(slot.label), slot.current_icon(app.ui.visual_style));
-        item.selected = selected(app, slot.id);
-        let response = item.show(ui);
-        crate::scenario::publish_target(&format!("view:{id}"), response.rect);
-        if response.clicked() {
-            activate(app, slot);
-        }
-    }
-    separator(ui);
-    heading(ui, app.tr("navbar.projection_heading"));
-    for (perspective, key) in [(false, "navbar.orthographic"), (true, "navbar.perspective")] {
-        let mut item = NavigationMenuRow::new(key, app.tr(key), "perspective");
-        item.selected = app.ui.perspective == perspective;
-        item.enabled = !projection_locked(app);
-        let response = item.show(ui);
-        let response = if projection_locked(app) { response.backing_on_hover_text(app.tr("nav.perspective.sketch")) } else { response };
-        crate::scenario::publish_target(if perspective { "view:projection" } else { "view:orthographic" }, response.rect);
-        if response.clicked() && app.ui.perspective != perspective {
-            toggle_projection(app);
-        }
-    }
-    separator(ui);
-    for (id, label, on) in [
-        ("auto_ortho_faces", "Perspective while orbiting, ortho on faces", app.ui.auto_ortho_faces),
-        ("tool_cursor", "Show tool at cursor", app.ui.tool_cursor),
-    ] {
-        let mut row = NavigationMenuRow::new(id, crate::i18n::tr_label(label), "select");
-        row.selected = on;
-        let response = row.show(ui);
-        crate::scenario::publish_target(&format!("view:{id}"), response.rect);
-        if response.clicked() {
-            match id {
-                "auto_ortho_faces" => app.ui.auto_ortho_faces = !on,
-                _ => app.ui.tool_cursor = !on,
+            h.frames(3);
+            for entry in ["customise", "hide", "reset", "remove"] {
+                assert_eq!(
+                    crate::scenario::handle_at(&format!("nav:context:{entry}")).is_some(),
+                    if action == "remove" { entry == "remove" } else { entry != "remove" },
+                    "{entry} follows the board's bar/slot split"
+                );
+            }
+            crate::test_support::click(&mut h, &format!("nav:context:{action}"));
+            match action {
+                "customise" => {
+                    assert!(h.app.prefs_window.shell.open);
+                    assert_eq!(h.app.prefs_window.shell.section, crate::prefs::PAGE_LAYOUT);
+                    assert!(crate::scenario::rect_of("prefs:navbar:preview").is_some());
+                }
+                "hide" => assert!(!h.app.ui.show_navigation_bar),
+                "reset" => assert_eq!(h.app.preferences.navigation_bar, NavigationBar::default()),
+                _ => assert_eq!(h.app.preferences.navigation_bar.slots, ["fit"]),
             }
         }
     }
-    // The View angles readout under the orientation gizmo (#6032).
-    let mut angles = NavigationMenuRow::new("view_angles", app.tr("ui.view_angles"), "select");
-    angles.selected = app.preferences.show_view_angles;
-    let response = angles.show(ui).backing_on_hover_text(app.tr("ui.view_angles_help"));
-    crate::scenario::publish_target("view:view_angles", response.rect);
-    if response.clicked() {
-        let _ = app.run("view.angle_readout", json!({"enabled": !app.preferences.show_view_angles}));
+
+    #[test]
+    fn the_view_menu_slot_is_named_nav_view_on_the_bar_and_in_more() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.ui.show_browser = false;
+        h.app.ui.show_timeline = false;
+        h.call("ui.prefs", json!({"navigation_bar":{"slots":["display","fit","home"]}}));
+        h.settle();
+        let on_bar = solidcraft_ui_registry::handle_at("nav:slot:display").expect("the View slot is on the bar");
+        assert_eq!(solidcraft_ui_registry::handle_at("nav:view"), Some(on_bar));
+        // Many slots before it in a narrow view fold the View slot into More.
+        h.call(
+            "ui.prefs",
+            json!({"navigation_bar":{"slots":["pan","fit","home","visual_style","grid","ground_shadow","ambient_occlusion","projection","spin","orbit","zoom","display"]}}),
+        );
+        h.call("ui.resize", json!({"width":300,"height":600}));
+        h.settle();
+        assert!(solidcraft_ui_registry::handle_at("nav:slot:display").is_none() && solidcraft_ui_registry::handle_at("nav:view").is_none(), "folded");
+        h.step(&json!({"click":{"handle":"nav:more"}})).unwrap();
+        let in_more = solidcraft_ui_registry::handle_at("nav:slot:display").expect("More lists the View slot");
+        assert_eq!(solidcraft_ui_registry::handle_at("nav:view"), Some(in_more));
     }
-    separator(ui);
-    heading(ui, app.tr("navbar.assistant"));
-    let mut cursor = NavigationMenuRow::new("agent_cursor", app.tr("navbar.agent_cursor"), "select");
-    cursor.selected = app.ui.agent_cursor.show;
-    let response = cursor.show(ui);
-    crate::scenario::publish_target("view:agent_cursor", response.rect);
-    if response.clicked() {
-        app.ui.agent_cursor.show = !app.ui.agent_cursor.show;
-    }
-    if crate::agent_chat::shown(app) {
-        let mut chat = NavigationMenuRow::new("agent_chat", app.tr("navbar.agent_chat"), "agent_chat");
-        chat.selected = app.agent_chat.open;
-        let response = chat.show(ui);
-        crate::scenario::publish_target("view:agent_chat", response.rect);
-        if response.clicked() {
-            app.agent_chat.open = !app.agent_chat.open;
-            app.preferences.agent_chat_minimized &= !app.agent_chat.open;
+
+    /// #8120: Isolate is a slot the user adds, never on a new bar and never added by itself. On
+    /// the bar it is greyed out with nothing selected, isolates the selection, then shows on in the
+    /// strong fill with Unisolate's icon (alone, labels or not), and a second click brings the
+    /// rest back.
+    #[test]
+    fn the_isolate_slot_isolates_and_unisolates() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]})).unwrap();
+        let kept = h.app.session.model.state().bodies[0].name.clone();
+        h.app.run("browser.visibility", json!({"items": [kept.clone()], "visible": true, "isolate": true})).unwrap();
+        h.settle();
+        assert!(!h.app.preferences.navigation_bar.slots.iter().any(|id| id == ISOLATE), "not on a new bar");
+        assert!(solidcraft_ui_registry::handle_at("nav:slot:isolate").is_none(), "never added by itself");
+        h.app.run("browser.unisolate", json!({})).unwrap();
+        h.app.preferences.navigation_bar.slots.push(ISOLATE.into());
+        h.app.run("select.set", json!({"items": []})).unwrap();
+        h.settle();
+        fn view<'a>(h: &crate::scenario::Harness, root: &'a Node) -> SlotView<'a> {
+            let slot = find(ISOLATE).expect("the Isolate slot");
+            let bar = measured(&h.app, &h.ctx, Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0)));
+            live_slot(&h.app, root, &bar, slot, 0, Rect::NOTHING).unwrap()
         }
+        let navigation = ViewNavigation::new().unwrap();
+        let root = navigation.describe(&h.app);
+        let idle = view(&h, &root);
+        assert!(!idle.enabled && !idle.selected && idle.icon == ISOLATE, "greyed out with nothing selected");
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": kept}]})).unwrap();
+        h.settle();
+        assert!(view(&h, &navigation.describe(&h.app)).enabled);
+        crate::test_support::click(&mut h, "nav:slot:isolate");
+        h.settle();
+        assert_eq!(h.app.session.visibility.hidden_bodies.len(), 1, "the other body is hidden");
+        h.app.preferences.navigation_bar.labels = crate::navigation_bar::Labels::Labels;
+        // Publish the labelled bar's new button rectangles before the next pointer click.
+        h.frames(2);
+        let root = navigation.describe(&h.app);
+        let on = view(&h, &root);
+        assert!(on.enabled && on.selected && on.icon == "unisolate" && !on.show_text, "on, Unisolate's icon alone");
+        assert!(navigation_bar::strong(ISOLATE) && !navigation_bar::strong("grid"), "only Isolate takes the strong fill");
+        // Its right-click rows choose how the view shows what an Isolate hid, the current marked.
+        let rows: Vec<(&str, bool)> = on.context.iter().map(|item| (item.id.as_str(), item.checked == Some(true))).collect();
+        assert_eq!(rows, [("hidden", true), ("transparent", false), ("wireframe", false)], "no click choice while hidden");
+        let module = h.app.navigation_placement(&h.ctx).unwrap();
+        dispatch(&mut h.app, &h.ctx, &module, NavAction::Item { menu: ISOLATE.into(), item: "wireframe".into() });
+        assert_eq!(h.app.preferences.isolate_others, solidcraft_engine::schema::view_navigation::IsolateShow::Wireframe);
+        let rows: Vec<(String, bool)> =
+            view(&h, &navigation.describe(&h.app)).context.into_iter().map(|item| (item.id, item.checked == Some(true))).collect();
+        let rows: Vec<(&str, bool)> = rows.iter().map(|(id, selected)| (id.as_str(), *selected)).collect();
+        assert_eq!(rows, [("hidden", false), ("transparent", false), ("wireframe", true), ("pick:select", true), ("pick:through", false)]);
+        let module = h.app.navigation_placement(&h.ctx).unwrap();
+        dispatch(&mut h.app, &h.ctx, &module, NavAction::Item { menu: ISOLATE.into(), item: "pick:through".into() });
+        assert!(!h.app.preferences.isolate_others_pick, "clicks go through");
+        crate::test_support::click(&mut h, "nav:slot:isolate");
+        h.settle();
+        assert!(h.app.session.visibility.hidden_bodies.is_empty(), "every body is back");
+        assert!(!view(&h, &navigation.describe(&h.app)).selected);
+    }
+
+    #[test]
+    fn catalogue_slot_descriptions_explain_slots_without_settings_jargon() {
+        crate::i18n::install();
+        for slot in CATALOGUE {
+            for language in ["en", "ja", "zh"] {
+                let description = solidcraft_ui_text::Locale::for_language(language).text(slot.description);
+                assert!(!description.trim().is_empty() && description != slot.description, "{language}: {} needs a description", slot.id);
+                assert!(description.ends_with(['.', '。']), "{language}: {} must be a sentence", slot.id);
+                let lower = description.to_lowercase();
+                assert!(!lower.contains("icon only") && !lower.contains("icon and value"), "{language}: {} describes settings controls", slot.id);
+                // The owner's exact Grid/Shadow copy uses "Shows" as a visibility verb,
+                // rather than naming the inspector's Shows setting.
+                let words = if language == "en" && matches!(slot.id, "grid" | "ground_shadow") {
+                    description.strip_prefix("Shows or hides ").expect("the specified visibility description")
+                } else {
+                    description
+                };
+                assert!(
+                    !words.split(|c: char| !c.is_alphabetic()).any(|word| word.eq_ignore_ascii_case("shows")),
+                    "{language}: {} names the Shows setting",
+                    slot.id
+                );
+            }
+        }
+        assert!(find("future_slot").is_none(), "unknown slots have no catalogue description");
     }
 }

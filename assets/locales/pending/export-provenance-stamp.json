@@ -1,0 +1,58 @@
+{
+  "ar": {
+    "cmd.file.verify_export": "التحقق من التصدير",
+    "ui.drawing_export.stamp": "ختم المصدر",
+    "ui.drawing_export.stamp_note": "سطر صغير يذكر التصميم ومراجعة الرسم ومعرّفه وتوقيعه، يمكن التحقق منه لاحقًا مقابل التصميم.",
+    "ui.drawing_export.stamp_off": "إيقاف",
+    "ui.drawing_export.stamp_on": "تشغيل"
+  },
+  "de": {
+    "cmd.file.verify_export": "Export prüfen",
+    "ui.drawing_export.stamp": "Herkunftsstempel",
+    "ui.drawing_export.stamp_note": "Eine kleine Zeile mit Konstruktion, Zeichnungsrevision, ID und Signatur, die sich später gegen die Konstruktion prüfen lässt.",
+    "ui.drawing_export.stamp_off": "Aus",
+    "ui.drawing_export.stamp_on": "Ein"
+  },
+  "en": {
+    "cmd.file.verify_export": "Verify Export",
+    "ui.drawing_export.stamp": "Provenance stamp",
+    "ui.drawing_export.stamp_note": "A small line naming the design, the drawing revision, its ID and signature, which can be checked against the design later.",
+    "ui.drawing_export.stamp_off": "Off",
+    "ui.drawing_export.stamp_on": "On"
+  },
+  "he": {
+    "cmd.file.verify_export": "אימות ייצוא",
+    "ui.drawing_export.stamp": "חותמת מקור",
+    "ui.drawing_export.stamp_note": "שורה קטנה המציינת את התכן, מהדורת השרטוט, המזהה והחתימה, שאפשר לבדוק מול התכן בהמשך.",
+    "ui.drawing_export.stamp_off": "כבוי",
+    "ui.drawing_export.stamp_on": "פועל"
+  },
+  "ja": {
+    "cmd.file.verify_export": "エクスポートを検証",
+    "ui.drawing_export.stamp": "来歴スタンプ",
+    "ui.drawing_export.stamp_note": "デザイン名、図面の改訂、ID、署名を記した小さな行。後でデザインと照合できます。",
+    "ui.drawing_export.stamp_off": "オフ",
+    "ui.drawing_export.stamp_on": "オン"
+  },
+  "ko": {
+    "cmd.file.verify_export": "내보내기 확인",
+    "ui.drawing_export.stamp": "출처 스탬프",
+    "ui.drawing_export.stamp_note": "디자인, 도면 개정, ID와 서명을 적은 작은 줄로, 나중에 디자인과 대조해 확인할 수 있습니다.",
+    "ui.drawing_export.stamp_off": "끄기",
+    "ui.drawing_export.stamp_on": "켜기"
+  },
+  "vi": {
+    "cmd.file.verify_export": "Xác minh tệp xuất",
+    "ui.drawing_export.stamp": "Dấu nguồn gốc",
+    "ui.drawing_export.stamp_note": "Một dòng nhỏ ghi thiết kế, bản sửa đổi bản vẽ, mã ID và chữ ký, có thể đối chiếu với thiết kế sau này.",
+    "ui.drawing_export.stamp_off": "Tắt",
+    "ui.drawing_export.stamp_on": "Bật"
+  },
+  "zh": {
+    "cmd.file.verify_export": "验证导出",
+    "ui.drawing_export.stamp": "来源印记",
+    "ui.drawing_export.stamp_note": "一行小字，注明设计、图纸修订版、ID 和签名，之后可与设计核对。",
+    "ui.drawing_export.stamp_off": "关",
+    "ui.drawing_export.stamp_on": "开"
+  }
+}

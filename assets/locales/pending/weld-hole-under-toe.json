@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.weld.notice.hole_under_toe": "A hole lies under the bead's toe on {part}; the bead is built over it."
+  },
+  "ar": {
+    "ui.weld.notice.hole_under_toe": "يقع ثقب تحت حافة الدرزة على {part}؛ أُنشئت الدرزة فوقه."
+  },
+  "de": {
+    "ui.weld.notice.hole_under_toe": "Unter dem Nahtrand liegt auf {part} eine Bohrung; die Raupe wird darüber erzeugt."
+  },
+  "he": {
+    "ui.weld.notice.hole_under_toe": "מתחת לשולי התפר ב-{part} יש חור; התפר נוצר מעליו."
+  },
+  "ja": {
+    "ui.weld.notice.hole_under_toe": "{part} のビード止端の下に穴があります。ビードはその上に作成されます。"
+  },
+  "vi": {
+    "ui.weld.notice.hole_under_toe": "Có một lỗ nằm dưới chân đường hàn trên {part}; đường hàn được tạo phủ lên nó."
+  },
+  "zh": {
+    "ui.weld.notice.hole_under_toe": "{part} 上焊趾下方有一个孔；焊道在其上方生成。"
+  }
+}

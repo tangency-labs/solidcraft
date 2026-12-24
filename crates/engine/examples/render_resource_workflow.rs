@@ -12,6 +12,7 @@ fn require(condition: bool, message: &str) -> Result<(), Box<dyn Error>> {
     if condition { Ok(()) } else { Err(message.into()) }
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let output = std::env::args_os().nth(1).map(PathBuf::from).ok_or("usage: render_resource_workflow NEW_OUTPUT_DIRECTORY")?;
     fs::create_dir(&output)?;
     let mut session = Session::default();
@@ -45,8 +46,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     restored.execute("render.scene", &json!({}))?;
     let before = restored.doc.to_json();
     require(
-        restored.execute("render.settings.set", &json!({"name":"Mapped","set":{"job":{"method":"cpu_raytrace","options":{}}}})).is_err(),
-        "unsupported CPU maps were silently discarded",
+        restored.execute("render.settings.set", &json!({"name":"Mapped","set":{"job":{"method":"raster"}}})).is_err(),
+        "unsupported raster maps were silently discarded",
     )?;
     require(restored.doc.to_json() == before, "failed method change mutated saved design")?;
     let target = restored.doc.render.setups["Mapped"].surfaces.iter().next().ok_or("surface target missing")?.target.clone();

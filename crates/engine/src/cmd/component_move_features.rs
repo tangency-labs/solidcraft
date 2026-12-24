@@ -12,24 +12,25 @@ use solidcraft_doc::{Feature, FeatureKind, is_identity, mat_inverse, mat_mul};
 
 use super::super::clipboard::explicit_planes;
 use super::*;
-use crate::params::name_or_id_list;
+use crate::params::name_or_id_values;
 
 pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.move_features";
     let dest = if p.get("component").is_some() { component(s, p, "component", cmd)? } else { s.active_component };
-    let keys = name_or_id_list(cmd, p, "features")?;
+    // Named or numbered: an exact name wins over an id it looks like, as in the timeline (#9748).
+    let keys = name_or_id_values(cmd, p, "features")?;
     if keys.is_empty() || keys.len() > 1000 {
         return Err(bad(cmd, "`features` must list 1…1000 features"));
     }
-    if s.doc.marker.is_some() {
+    if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
         return Err(bad(cmd, "finish timeline rollback before moving features"));
     }
     if !s.pending_moves.is_empty() {
         return Err(bad(cmd, "finish the component move in progress first"));
     }
     let mut ids = BTreeSet::new();
-    for k in &keys {
-        ids.insert(s.doc.find_feature(k).map(|f| f.id).ok_or_else(|| bad(cmd, format!("no feature `{k}`")))?);
+    for k in keys {
+        ids.insert(crate::cmd::edit::feature_id(s, Some(k), cmd)?);
     }
     let moving: BTreeSet<u64> = ids.into_iter().filter(|id| s.doc.feature(*id).is_some_and(|f| f.component != dest)).collect();
     if moving.is_empty() {
@@ -71,10 +72,54 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(f) = doc.feature_mut(old.id) else { continue };
         f.component = dest;
         if !is_identity(&delta) {
-            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut f.kind {
-                explicit_planes(plane);
+            match &mut f.kind {
+                FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
+                    explicit_planes(plane)
+                }
+                _ => {}
             }
             f.kind.transform_geometry(&delta);
+        }
+        if let Some(m) = f.profile_frame
+            && let Some(sketch_id) = f.kind.constructor_profile_sketch()
+            && let Some(old_o) = s.doc.feature(sketch_id).map(|g| g.component)
+        {
+            let sketch_moved = moving.contains(&sketch_id);
+            let new_o = if sketch_moved { dest } else { old_o };
+            let old_lca = s.doc.common_ancestor(old.component, old_o);
+            let new_lca = s.doc.common_ancestor(dest, new_o);
+            let old_owner_in_lca = s.doc.component_transform_in(old_o, old_lca);
+            let new_owner_in_lca = s.doc.component_transform_in(new_o, new_lca);
+            let sketch_delta = if sketch_moved { mat_mul(&to_dest, &s.doc.component_transform(old_o)) } else { solidcraft_doc::IDENTITY };
+            let updated = mat_inverse(&old_owner_in_lca)
+                .and_then(|inv_old_o| {
+                    mat_inverse(&delta).map(|inv_d| mat_mul(&mat_mul(&new_owner_in_lca, &sketch_delta), &mat_mul(&inv_old_o, &mat_mul(&m, &inv_d))))
+                })
+                .filter(solidcraft_doc::is_placement)
+                .unwrap_or(m);
+            f.profile_frame = if new_o == dest && is_identity(&updated) { None } else { Some(updated) };
+        }
+    }
+    // Features outside `moved` whose captured profile sketch moved also need their frame rebased.
+    for f in &mut doc.features {
+        if moving.contains(&f.id) {
+            continue;
+        }
+        if let Some(m) = f.profile_frame
+            && let Some(sketch_id) = f.kind.constructor_profile_sketch()
+            && moving.contains(&sketch_id)
+            && let Some(old_o) = s.doc.feature(sketch_id).map(|g| g.component)
+        {
+            let old_lca = s.doc.common_ancestor(f.component, old_o);
+            let new_lca = s.doc.common_ancestor(f.component, dest);
+            let old_owner_in_lca = s.doc.component_transform_in(old_o, old_lca);
+            let new_owner_in_lca = s.doc.component_transform_in(dest, new_lca);
+            let sketch_delta = mat_mul(&to_dest, &s.doc.component_transform(old_o));
+            let updated = mat_inverse(&old_owner_in_lca)
+                .map(|inv_old_o| mat_mul(&mat_mul(&new_owner_in_lca, &sketch_delta), &mat_mul(&inv_old_o, &m)))
+                .filter(solidcraft_doc::is_placement)
+                .unwrap_or(m);
+            f.profile_frame = if dest == f.component && is_identity(&updated) { None } else { Some(updated) };
         }
     }
     // Attached sketches and embossed faces carry the placement of the body they sit on and of
@@ -90,7 +135,17 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         match &mut f.kind {
-            FeatureKind::Sketch { plane, .. } => {
+            FeatureKind::Sketch { plane, sketch } => {
+                let delta = |id| {
+                    s.doc
+                        .feature(id)
+                        .filter(|_| moving.contains(&id))
+                        .map(|old| mat_mul(&to_dest, &s.doc.component_transform(old.component)))
+                        .unwrap_or(solidcraft_doc::IDENTITY)
+                };
+                let author_delta = delta(f.id);
+                solidcraft_doc::project::reframe_link_sketch_placements(sketch, &author_delta, delta)?;
+                solidcraft_doc::reframe_plane_placements(plane, &author_delta, delta)?;
                 if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
                     let moved_body = moved_bodies.contains(&anchor.target.body);
                     let author_delta = if authored_here {
@@ -112,8 +167,25 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);
             }
+            FeatureKind::Split { body, keep_name_at: Some(point), .. } if authored_here || moved_bodies.contains(body.as_ref()) => {
+                // Use the target body's frame even when the split lives in a different component.
+                if let Some(FeatureKind::Split { keep_name_at: Some(saved), .. }) = s.doc.feature(f.id).map(|old| &old.kind) {
+                    point.0 = saved.0;
+                    if moved_bodies.contains(body.as_ref())
+                        && let Some(target) = s.model.state_before(f.id).body(body.as_ref())
+                    {
+                        let owner = s.doc.model_body_component(target);
+                        let delta = mat_mul(&to_dest, &s.doc.component_transform(owner));
+                        point.0 = solidcraft_doc::apply_point(&delta, point.0);
+                    }
+                }
+            }
             _ => {}
         }
+    }
+    let sketches: Vec<_> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();
+    for sketch in sketches {
+        solidcraft_doc::project::capture_missing_sketch_references(doc, sketch, None)?;
     }
     scratch.refresh();
     // Any feature that gains an error, moved or left behind, stops the move.
@@ -126,7 +198,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((name, error)) = broken {
         return Err(bad(cmd, format!("moving would break {name}: {error}")));
     }
-    s.accept_computed(scratch);
+    s.accept_computed(scratch)?;
     let names: Vec<&str> = moved.iter().map(|f| f.name.as_str()).collect();
     Ok(json!({"moved": names, "component": dest, "bodies": moved_bodies}))
 }

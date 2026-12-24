@@ -12,11 +12,12 @@
 //! oscillating one from its arm pointing away from the cam's axis) and stops where it first
 //! touches the profile: the follower stays in contact, as a spring would hold it.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
+use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_geom::{Aabb2, Aabb3, Ring};
 
 use super::{JointKind, JointOrigin, MotionLink, Size, component_bodies, component_of, flip_of, occurrence_world, size_of};
@@ -103,7 +104,7 @@ pub fn lift_at(table: &[f64], x: f64) -> f64 {
 }
 
 fn rot(v: Vec2, a: f64) -> Vec2 {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -182,7 +183,7 @@ fn touches_turning(poly: &Ring<Vec2>, pivot: Vec2, arm: f64, r: f64, start: f64,
         if len <= 0.0 || !(h / len).is_finite() || (h / len).abs() > 1.0 {
             return Vec::new();
         }
-        let (base, spread) = (w.angle(), (h / len).clamp(-1.0, 1.0).acos());
+        let (base, spread) = (w.angle(), (h / len).clamp(-1.0, 1.0).det_acos());
         vec![base + spread, base - spread]
     };
     for (&p, &q) in poly.edges() {
@@ -254,6 +255,7 @@ fn dist_to_segment(x: Vec2, p: Vec2, q: Vec2) -> f64 {
 }
 
 /// Everything a cam's table is worked out from, in the cam's fixed frame C.
+#[derive(Debug)]
 struct Setup {
     /// The profile at cam value 0.
     poly: Ring<Vec2>,
@@ -286,10 +288,140 @@ fn world(doc: &Document, occ: u64) -> Mat {
     if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) }
 }
 
+/// The component or occurrence name for display in cam error messages.
+fn part_name(doc: &Document, occ: u64, comp: Option<u64>) -> String {
+    let comp_id = comp.or_else(|| component_of(doc, occ).ok());
+    if occ == 0 && comp_id.unwrap_or(0) == 0 {
+        return "the root design".to_string();
+    }
+    if let Some(c) = comp_id.filter(|&c| c != 0).and_then(|cid| doc.components.iter().find(|c| c.id == cid)) {
+        return c.name.clone();
+    }
+    if let Some(o) = doc.occurrences.iter().find(|o| o.id == occ) {
+        return o.name.clone();
+    }
+    if let Some(cid) = comp_id { format!("Component{cid}") } else { format!("occurrence {occ}") }
+}
+
+/// The occurrence turned by a revolute cam joint (the moving side of the joint).
+fn cam_turned_occurrence(doc: &Document, cam: &super::Joint) -> u64 {
+    let a_grounded = cam.a.occurrence == 0 || doc.occurrences.iter().any(|o| o.id == cam.a.occurrence && o.grounded);
+    let b_grounded = cam.b.occurrence == 0 || doc.occurrences.iter().any(|o| o.id == cam.b.occurrence && o.grounded);
+    if a_grounded && !b_grounded {
+        return cam.b.occurrence;
+    }
+    if b_grounded && !a_grounded {
+        return cam.a.occurrence;
+    }
+    let from_root = hops(doc, 0, [cam.id, 0]);
+    let dist_a = from_root.get(&cam.a.occurrence).copied();
+    let dist_b = from_root.get(&cam.b.occurrence).copied();
+    match (dist_a, dist_b) {
+        (Some(da), Some(db)) if da < db => cam.b.occurrence,
+        (Some(da), Some(db)) if db < da => cam.a.occurrence,
+        (Some(_), None) => cam.b.occurrence,
+        (None, Some(_)) => cam.a.occurrence,
+        _ => cam.b.occurrence,
+    }
+}
+
+/// The occurrence that moves on joint `j` (slides along a slider, turns on a hinge): the side
+/// that is not grounded (the design itself is), else the side farther from the design through
+/// the other joints, else B.
+pub fn moving_occurrence(doc: &Document, j: &super::Joint) -> u64 {
+    let a_grounded = j.a.occurrence == 0 || doc.occurrences.iter().any(|o| o.id == j.a.occurrence && o.grounded);
+    let b_grounded = j.b.occurrence == 0 || doc.occurrences.iter().any(|o| o.id == j.b.occurrence && o.grounded);
+    if a_grounded && !b_grounded {
+        return j.b.occurrence;
+    }
+    if b_grounded && !a_grounded {
+        return j.a.occurrence;
+    }
+    let from_root = hops(doc, 0, [j.id, 0]);
+    let dist_a = from_root.get(&j.a.occurrence).copied();
+    let dist_b = from_root.get(&j.b.occurrence).copied();
+    match (dist_a, dist_b) {
+        (Some(da), Some(db)) if da < db => j.b.occurrence,
+        (Some(da), Some(db)) if db < da => j.a.occurrence,
+        (Some(_), None) => j.b.occurrence,
+        (None, Some(_)) => j.a.occurrence,
+        _ => j.b.occurrence,
+    }
+}
+
+/// Whether the given occurrence or component moves along a slider joint.
+fn part_slides(doc: &Document, occ: Option<u64>, comp: Option<u64>) -> bool {
+    let comp = comp.or_else(|| occ.and_then(|o| component_of(doc, o).ok()));
+    if occ.is_some_and(|o| o == 0 || doc.occurrences.iter().any(|item| item.id == o && item.grounded)) {
+        return false;
+    }
+    let direct = doc.assembly.joints.iter().any(|j| {
+        if j.suppressed || j.kind != JointKind::Slider {
+            return false;
+        }
+        let moving = moving_occurrence(doc, j);
+        if occ.is_some_and(|o| moving == o) {
+            return true;
+        }
+        if comp.is_some_and(|c| component_of(doc, moving).is_ok_and(|jc| jc == c)) {
+            return true;
+        }
+        false
+    });
+    if direct {
+        return true;
+    }
+    if let Some(o) = occ {
+        let nearby = hops(doc, o, [0, 0]);
+        for (other_occ, cost) in nearby {
+            if cost == 0
+                && other_occ != o
+                && other_occ != u64::MAX
+                && doc.assembly.joints.iter().any(|j| !j.suppressed && j.kind == JointKind::Slider && moving_occurrence(doc, j) == other_occ)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The refusal when a cam's profile is picked on a part other than the part the cam joint turns.
+/// When the profile is on a part moved by a slider joint, it explains that cams on sliding parts
+/// are not supported yet (#17878).
+fn profile_not_on_cam_error(doc: &Document, cam: &super::Joint, profile_occ: Option<u64>, profile_comp: Option<u64>) -> DocError {
+    let turned_occ = cam_turned_occurrence(doc, cam);
+    let mut turned_name = part_name(doc, turned_occ, None);
+    let mut profile_name = part_name(doc, profile_occ.unwrap_or(0), profile_comp);
+    if turned_name == profile_name {
+        if let Some(to) = doc.occurrences.iter().find(|o| o.id == turned_occ) {
+            turned_name = to.name.clone();
+        }
+        if let Some(po) = profile_occ.and_then(|id| doc.occurrences.iter().find(|o| o.id == id)) {
+            profile_name = po.name.clone();
+        }
+        if let (true, Some(po)) = (turned_name == profile_name, profile_occ) {
+            profile_name = format!("{profile_name} (occurrence {po})");
+        }
+    }
+    let slides = part_slides(doc, profile_occ, profile_comp);
+    let slide_note = if slides { ", which slides. Cams on sliding parts are not supported yet." } else { "." };
+    DocError::Invalid(format!(
+        "cam: the Cam joint must turn the part the profile is on; {} turns {turned_name}, while the profile is on {profile_name}{slide_note}",
+        cam.name
+    ))
+}
+
 /// The profile's points in its component's coordinates, the occurrence placing them, and the
 /// profile's size. `fa`, `fb`: the cam joint's frames (picked edges continue along the edges in
 /// the plane square to the cam's axis).
-fn profile_points(doc: &Document, st: &ModelState, p: &CamProfile, cam: &super::Joint, (fa, fb): (&Mat, &Mat)) -> Result<(Vec<Vec3>, u64, f64)> {
+pub(crate) fn profile_points(
+    doc: &Document,
+    st: &ModelState,
+    p: &CamProfile,
+    cam: &super::Joint,
+    (fa, fb): (&Mat, &Mat),
+) -> Result<(Vec<Vec3>, u64, f64)> {
     let bad = |m: &str| DocError::Invalid(format!("cam: {m}"));
     match p {
         CamProfile::Sketch { sketch, curves } => {
@@ -299,42 +431,55 @@ fn profile_points(doc: &Document, st: &ModelState, p: &CamProfile, cam: &super::
                 [cam.b.occurrence, cam.a.occurrence].into_iter().filter(|o| component_of(doc, *o).is_ok_and(|c| c == comp)).collect();
             let occ = match sides.as_slice() {
                 [o] => *o,
-                [] => return Err(bad("the profile's sketch must be in the component the cam joint turns")),
+                [] => {
+                    let occ = doc.occurrences.iter().find(|o| o.component == comp).map(|o| o.id);
+                    return Err(profile_not_on_cam_error(doc, cam, occ, Some(comp)));
+                }
                 _ => return Err(bad("both sides of the cam joint are that sketch's component: pick the cam's edges instead")),
             };
             let lp = &sketch_profile(sk, curves).ok_or_else(|| bad("the sketch has no closed profile (or the cam's profile is gone)"))?.region.outer;
             let too_many = || bad(&format!("the profile is too detailed (more than {MAX_PROFILE_POINTS} points)"));
             let size = bounds_2d(&sampled(lp, 0.1).ok_or_else(too_many)?);
-            let pts = sampled(lp, tolerance(size)).ok_or_else(too_many)?;
+            let pts = sampled(lp, profile_tolerance(size)).ok_or_else(too_many)?;
             let pl = &sk.plane;
             Ok((pts.iter().map(|q| pl.origin + pl.x * q.x + pl.y * q.y).collect(), occ, size))
         }
         CamProfile::Edges { occurrence, picks, names } => {
             if *occurrence != cam.a.occurrence && *occurrence != cam.b.occurrence {
-                return Err(bad("the profile's edges must be on the part the cam joint turns"));
+                return Err(profile_not_on_cam_error(doc, cam, Some(*occurrence), None));
             }
             if picks.is_empty() || picks.len() > MAX_PROFILE_EDGES || !picks.iter().all(|p| p.is_finite()) {
                 return Err(bad(&format!("pick 1 to {MAX_PROFILE_EDGES} edges")));
             }
             let comp = component_of(doc, *occurrence)?;
             let bodies = component_bodies(doc, st, comp);
-            let size = bodies.iter().map(|b| b.body.size()).fold(0.0, f64::max);
+            let size = bodies
+                .iter()
+                .map(|b| b.body.exact_bounds().map(|bb| bb.diagonal()))
+                .collect::<solidcraft_kernel::Result<Vec<_>>>()?
+                .into_iter()
+                .fold(0.0, f64::max);
             if bodies.is_empty() || !size.is_finite() || size <= 0.0 {
                 return Err(bad("the cam has no body"));
             }
-            // Each body sampled to its own size (a large part beside the cam leaves the cam fine).
-            // Each body's edges with the faces beside them.
-            let meshes: Vec<solidcraft_geom::Mesh> = bodies
+            // Sample the retained curves, independently of the display tessellation. Picking
+            // uses exact closest points; face adjacency comes from the retained topology.
+            let curves = bodies
                 .iter()
-                .map(|b| b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance(b.body.size()))))
-                .collect::<std::result::Result<_, _>>()?;
-            let edges: Vec<(usize, &Vec<Vec3>, &[u32])> = meshes
+                .map(|b| b.cam_curves(|| b.body.edge_polylines(profile_tolerance(b.body.exact_bounds()?.diagonal()))))
+                .collect::<crate::Result<Vec<_>>>()?;
+            let adjacency: Vec<Vec<Vec<usize>>> =
+                bodies.iter().map(|b| (0..b.body.edge_count()).map(|i| b.body.topology().edge_faces(i)).collect()).collect();
+            let edges: Vec<(usize, usize, &Vec<Vec3>, &[usize])> = curves
                 .iter()
                 .enumerate()
-                .flat_map(|(k, m)| m.edges.iter().enumerate().map(move |(i, e)| (k, e, m.edge_faces.get(i).map(Vec::as_slice).unwrap_or(&[]))))
+                .flat_map(|(k, curves)| {
+                    let adjacency = &adjacency;
+                    curves.iter().enumerate().map(move |(i, e)| (k, i, e, adjacency[k][i].as_slice()))
+                })
                 .collect();
             let mut lines: Vec<&Vec<Vec3>> = Vec::new();
-            let mut sides: Vec<(usize, &[u32])> = Vec::new();
+            let mut sides: Vec<(usize, &[usize])> = Vec::new();
             for (k, pick) in picks.iter().enumerate() {
                 let mut at = *pick;
                 // A named edge is looked for on the body that has it, and only there.
@@ -347,22 +492,18 @@ fn profile_points(doc: &Document, st: &ModelState, p: &CamProfile, cam: &super::
                         .ok_or_else(|| bad(&format!("the edge `{name}` no longer exists (edit the cam to pick again)")))?;
                     (on, at) = (Some(body), p);
                 }
-                let nearest = edges
-                    .iter()
-                    .filter(|e| on.is_none_or(|b| e.0 == b))
-                    .map(|e| {
-                        let d = e.1.windows(2).filter_map(|w| match w {
-                            [p, q] => Some(at.dist_to_segment(*p, *q)),
-                            _ => None,
-                        });
-                        (d.fold(f64::MAX, f64::min), e)
-                    })
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .filter(|(d, _)| *d <= 1e-3 * size + 1e-3)
-                    .ok_or_else(|| bad("no edge there"))?;
-                if !lines.iter().any(|l| std::ptr::eq(*l, nearest.1.1)) {
-                    lines.push(nearest.1.1);
-                    sides.push((nearest.1.0, nearest.1.2));
+                let mut nearest = None;
+                for e in edges.iter().filter(|e| on.is_none_or(|b| e.0 == b)) {
+                    if let Some(hit) = bodies[e.0].body.closest_to_point(&[], &[e.1], [at.x, at.y, at.z])?
+                        && nearest.as_ref().is_none_or(|(distance, _)| hit.distance < *distance)
+                    {
+                        nearest = Some((hit.distance, e));
+                    }
+                }
+                let (_, edge) = nearest.filter(|(d, _)| *d <= 1e-3 * size + 1e-3).ok_or_else(|| bad("no edge there"))?;
+                if !lines.iter().any(|l| std::ptr::eq(*l, edge.2)) {
+                    lines.push(edge.2);
+                    sides.push((edge.0, edge.3));
                 }
             }
             // The other edges in the picked edges' plane square to the cam's axis, beside a face of
@@ -375,13 +516,18 @@ fn profile_points(doc: &Document, st: &ModelState, p: &CamProfile, cam: &super::
             // component with a large part must not close a gap of its own size).
             let span = extent(lines.iter().flat_map(|l| l.iter()));
             let (flat, join) = (1e-6 * span + 1e-9, 1e-6 * span + 1e-9);
-            let beside = |(k, faces): (usize, &[u32])| sides.iter().any(|(sk, sf)| *sk == k && sf.iter().any(|f| faces.contains(f)));
+            let beside = |(k, faces): (usize, &[usize])| sides.iter().any(|(sk, sf)| *sk == k && sf.iter().any(|f| faces.contains(f)));
+            let plane = cad_values::Plane { origin: Vec3::ZERO, x: Vec3::new(f[0][0], f[0][1], f[0][2]), y: Vec3::new(f[1][0], f[1][1], f[1][2]) };
+            let planar: Vec<_> = bodies.iter().map(|b| b.body.planar_edges(&plane, &(0..b.body.edge_count()).collect::<Vec<_>>())).collect();
             let pool: Vec<&Vec<Vec3>> = edges
                 .iter()
-                .filter(|(k, e, faces)| {
-                    !lines.iter().any(|l| std::ptr::eq(*l, *e)) && beside((*k, faces)) && e.iter().all(|p| (p.dot(axis) - level).abs() <= flat)
+                .filter(|(k, i, e, faces)| {
+                    !lines.iter().any(|l| std::ptr::eq(*l, *e))
+                        && beside((*k, faces))
+                        && planar[*k][*i].is_some()
+                        && e.first().is_some_and(|p| (p.dot(axis) - level).abs() <= flat)
                 })
-                .map(|(_, e, _)| *e)
+                .map(|(_, _, e, _)| *e)
                 .collect();
             let loop_ = chain(&lines, &pool, join)
                 .ok_or_else(|| bad(&format!("the picked edges must form one closed loop (of at most {MAX_PROFILE_POINTS} points)")))?;
@@ -488,7 +634,7 @@ pub fn sketch_profile<'a>(sk: &'a crate::SolvedSketch, curves: &[String]) -> Opt
 }
 
 /// A loop's polyline within `tol`, segment by segment: `None` past `MAX_PROFILE_POINTS` points.
-fn sampled(lp: &solidcore_record::Loop2, tol: f64) -> Option<Vec<Vec2>> {
+fn sampled(lp: &cad_values::Loop2, tol: f64) -> Option<Vec<Vec2>> {
     let mut out = Vec::new();
     for seg in &lp.segs {
         let p = seg.polyline(tol);
@@ -510,7 +656,8 @@ fn bounds_2d(pts: &[Vec2]) -> f64 {
 }
 
 /// The chord error a profile is sampled to: 0.1 µm per 100 mm of its size, at least 0.1 µm.
-fn tolerance(size: f64) -> f64 {
+/// The mesh a cam's profile is read from is made at that error.
+pub(crate) fn profile_tolerance(size: f64) -> f64 {
     1e-4 * (size / 100.0).max(1.0)
 }
 
@@ -518,6 +665,9 @@ fn tolerance(size: f64) -> f64 {
 fn setup(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam) -> Result<Setup> {
     let bad = |m: &str| DocError::Invalid(format!("cam: {m}"));
     let (cam, fol) = (joint(doc, l.a)?, joint(doc, l.b)?);
+    if cam.kind == JointKind::Slider {
+        return Err(bad("cams on sliding parts are not supported yet (the cam turns on a revolute joint)"));
+    }
     if cam.kind != JointKind::Revolute {
         return Err(bad("the cam turns on a revolute joint"));
     }
@@ -527,7 +677,7 @@ fn setup(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam) -> Result<Set
     if cam.a.occurrence == cam.b.occurrence {
         return Err(bad("the cam joint joins two parts"));
     }
-    let (fa, fb) = (super::resolve_origin(doc, st, &cam.a)?, super::resolve_origin(doc, st, &cam.b)?);
+    let (fa, fb) = (cam.offset_frame_a(super::resolve_origin(doc, st, &cam.a)?), super::resolve_origin(doc, st, &cam.b)?);
     let (pts, occ, size) = profile_points(doc, st, &c.profile, cam, (&fa, &fb))?;
     if pts.len() < 3 || pts.len() > MAX_PROFILE_POINTS || !size.is_finite() || size <= 0.0 {
         return Err(bad(&format!("the profile must have 3 to {MAX_PROFILE_POINTS} points")));
@@ -555,7 +705,7 @@ fn setup(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam) -> Result<Set
     // The moving side travels (or turns) by +value along its z when it is b, −value when it is a.
     let c_inv = inv(&frame)?;
     let moves_b = follower_is_b(doc, cam, fol, (fixed, occ))?;
-    let (ga, gb) = (super::resolve_origin(doc, st, &fol.a)?, super::resolve_origin(doc, st, &fol.b)?);
+    let (ga, gb) = (fol.offset_frame_a(super::resolve_origin(doc, st, &fol.a)?), super::resolve_origin(doc, st, &fol.b)?);
     let guide = if moves_b {
         mat_mul(&world(doc, fol.a.occurrence), &ga)
     } else {
@@ -772,7 +922,9 @@ pub fn default_reverse(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam)
         return Ok(off < 0.0);
     }
     let comp = component_of(doc, s.moving)?;
-    let bb = component_bodies(doc, st, comp).iter().fold(solidcraft_geom::Aabb3::EMPTY, |bb, b| bb.union(&b.mesh().bounds()));
+    let bb = component_bodies(doc, st, comp)
+        .iter()
+        .try_fold(solidcraft_geom::Aabb3::EMPTY, |bb, b| b.body.exact_bounds().map(|bounds| bb.union(&bounds)))?;
     if bb.min.x > bb.max.x {
         return Ok(false);
     }
@@ -791,6 +943,7 @@ pub fn follower_offset(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A circle of radius `r` about `c` as a polygon of `n` points (its sag is r·(1 − cos π/n)).
     fn circle(c: Vec2, r: f64, n: usize) -> Ring<Vec2> {
@@ -811,14 +964,14 @@ mod tests {
             let (d, at) = (rot(Vec2::X, -th), |h: f64| rot(Vec2::new(0.0, h), -th));
             for h in [0.0, 6.0, -12.0] {
                 let knife = first_contact_along(&poly, at(h), d, 0.0, false).unwrap_or(f64::NAN);
-                let want = e * th.cos() + (r * r - (h - e * th.sin()).powi(2)).sqrt();
+                let want = e * th.det_cos() + (r * r - (h - e * th.det_sin()).det_powi(2)).sqrt();
                 assert!((knife - want).abs() < 1e-4, "knife θ {th} h {h}: {knife} vs {want}");
                 let roller = first_contact_along(&poly, at(h), d, 5.0, false).unwrap_or(f64::NAN);
-                let want = e * th.cos() + ((r + 5.0).powi(2) - (h - e * th.sin()).powi(2)).sqrt();
+                let want = e * th.det_cos() + ((r + 5.0).det_powi(2) - (h - e * th.det_sin()).det_powi(2)).sqrt();
                 assert!((roller - want).abs() < 1e-4, "roller θ {th} h {h}: {roller} vs {want}");
             }
             let flat = first_contact_along(&poly, Vec2::ZERO, d, 0.0, true).unwrap_or(f64::NAN);
-            assert!((flat - (e * th.cos() + r)).abs() < 1e-4, "flat θ {th}: {flat}");
+            assert!((flat - (e * th.det_cos() + r)).abs() < 1e-4, "flat θ {th}: {flat}");
         }
         // A line past the cam misses it.
         assert_eq!(first_contact_along(&poly, Vec2::new(0.0, 50.0), Vec2::X, 0.0, false), None);
@@ -839,7 +992,7 @@ mod tests {
             let poly = circle(c, r, 4096);
             // The two circles meet at m ± n.
             let (dv, l) = (c - pivot, (c - pivot).len());
-            let a = (arm * arm - (r + roller).powi(2) + l * l) / (2.0 * l);
+            let a = (arm * arm - (r + roller).det_powi(2) + l * l) / (2.0 * l);
             let m = pivot + dv * (a / l);
             let n = dv.perp() * ((arm * arm - a * a).sqrt() / l);
             for turn in [1.0, -1.0] {
@@ -895,7 +1048,7 @@ mod tests {
         let lobes: Ring<Vec2> = (0..240)
             .map(|k| {
                 let t = TAU * f64::from(k) / 240.0;
-                Vec2::from_angle(t) * (28.0 + 2.0 / 3.0 + 13.0 * (3.0 * t).cos())
+                Vec2::from_angle(t) * (28.0 + 2.0 / 3.0 + 13.0 * (3.0 * t).det_cos())
             })
             .collect();
         let e = arm_round(&lobes, Vec2::new(35.0, 0.0), 20.0).map_err(|e| e.to_string()).err().unwrap_or_default();
@@ -908,9 +1061,9 @@ mod tests {
     /// from an empty table or at a non-finite angle.
     #[test]
     fn a_table_reads_smoothly_between_its_samples() {
-        let t: Vec<f64> = (0..CAM_SAMPLES).map(|k| (TAU * k as f64 / CAM_SAMPLES as f64).cos()).collect();
+        let t: Vec<f64> = (0..CAM_SAMPLES).map(|k| (TAU * k as f64 / CAM_SAMPLES as f64).det_cos()).collect();
         for x in [0.0, 0.0123, 1.0, 3.1, -2.5, 6.2, 40.0, -1e5] {
-            assert!((lift_at(&t, x) - x.cos()).abs() < 1e-6, "{x}: {}", lift_at(&t, x));
+            assert!((lift_at(&t, x) - x.det_cos()).abs() < 1e-6, "{x}: {}", lift_at(&t, x));
         }
         assert!(lift_at(&[], 1.0).is_nan() && lift_at(&t, f64::NAN).is_nan() && lift_at(&t, f64::INFINITY).is_nan());
         // A dwell up to a rise reads flat up to the rise: never below the dwell, nor past the rise.
@@ -930,7 +1083,7 @@ mod tests {
     /// a guide only on the cam's own side is refused.
     #[test]
     fn the_guide_is_the_side_fewer_moving_joints_from_the_frame() {
-        let origin = JointOrigin { occurrence: 0, snap: super::super::Snap::Point { point: Vec3::ZERO, z: None, x: None } };
+        let origin = JointOrigin::new(0, super::super::Snap::Point { point: Vec3::ZERO, z: None, x: None });
         let joint = |id: u64, kind: JointKind, a: u64, b: u64| super::super::Joint {
             id,
             name: format!("J{id}"),
@@ -944,8 +1097,25 @@ mod tests {
             angle: 0.0,
             suppressed: false,
             exprs: Default::default(),
+            offset_xy: [0.0; 2],
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
+            constraint: None,
+            dynamics: Vec::new(),
         };
-        let occ = |id: u64, grounded: bool| crate::Occurrence { id, component: id, parent: 0, name: format!("O{id}"), transform: IDENTITY, grounded };
+        let occ = |id: u64, grounded: bool| crate::Occurrence {
+            id,
+            component: id,
+            parent: 0,
+            name: format!("O{id}"),
+            transform: IDENTITY,
+            base_transform: None,
+            grounded,
+            bom_type: None,
+            expressed_moves: Vec::new(),
+        };
         // 1 frame (grounded), 2 cam, 3-6 a rigid chain to the guide 7, 8 the piston, 9 crank, 10 rod.
         let mut doc = Document { occurrences: (1..=10).map(|id| occ(id, id == 1)).collect(), ..Document::default() };
         let (r, v, s) = (JointKind::Rigid, JointKind::Revolute, JointKind::Slider);
@@ -988,7 +1158,7 @@ mod tests {
         // A loop of many short edges goes round from one of them, found by their ends; past the
         // point cap it is refused, without going on round it.
         let ring = |n: usize| -> Vec<Vec<Vec3>> {
-            let at = |k: usize| Vec3::new((TAU * k as f64 / n as f64).cos(), (TAU * k as f64 / n as f64).sin(), 0.0) * 100.0;
+            let at = |k: usize| Vec3::new((TAU * k as f64 / n as f64).det_cos(), (TAU * k as f64 / n as f64).det_sin(), 0.0) * 100.0;
             (0..n).map(|k| vec![at(k), at(k + 1)]).collect()
         };
         let small = ring(10_000);
@@ -997,5 +1167,98 @@ mod tests {
         let big = ring(100_000);
         let rest: Vec<&Vec<Vec3>> = big.iter().skip(1).collect();
         assert_eq!(chain(&[&big[0]], &rest, 1e-7), None);
+    }
+
+    /// When a cam's profile is picked on a part that slides (like a ramp or wedge cam, #17878),
+    /// the refusal explains that the cam joint must turn the profile's part, names the joints
+    /// and components involved, and notes that cams on sliding parts are not supported yet.
+    #[test]
+    fn profile_not_on_cam_refusal_explains_cams_on_sliding_parts_not_supported() {
+        let origin = JointOrigin::new(0, super::super::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+        let joint = |id: u64, name: &str, kind: JointKind, a: u64, b: u64| super::super::Joint {
+            id,
+            name: name.to_string(),
+            kind,
+            a: JointOrigin { occurrence: a, ..origin.clone() },
+            b: JointOrigin { occurrence: b, ..origin.clone() },
+            values: Vec::new(),
+            limits: Vec::new(),
+            dynamics: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            angle: 0.0,
+            suppressed: false,
+            exprs: Default::default(),
+            offset_xy: [0.0; 2],
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
+            constraint: None,
+        };
+        let occ = |id: u64, grounded: bool| crate::Occurrence {
+            id,
+            component: id,
+            parent: 0,
+            name: format!("Occurrence{id}"),
+            transform: IDENTITY,
+            base_transform: None,
+            grounded,
+            expressed_moves: Vec::new(),
+            bom_type: None,
+        };
+        let comp = |id: u64, name: &str| crate::Component { id, name: name.to_string(), ..crate::Component::default() };
+
+        // 1: Base (grounded)
+        // 4: Linkage arm (revolute from base)
+        // 5: Roller (Body4, spins on Revolute Joint4 at end of linkage arm)
+        // 6: Ramp (Body5, slides along Slider Joint1)
+        // 7: Rigid bracket on base
+        let mut doc = Document {
+            occurrences: vec![occ(1, true), occ(4, false), occ(5, false), occ(6, false), occ(7, false)],
+            components: vec![comp(1, "Base"), comp(4, "Link4"), comp(5, "Component5"), comp(6, "Component6"), comp(7, "Component7")],
+            ..Document::default()
+        };
+        let (r, v, s) = (JointKind::Rigid, JointKind::Revolute, JointKind::Slider);
+        doc.assembly.joints = vec![
+            joint(1, "Slider Joint1", s, 1, 6),
+            joint(2, "Revolute Joint1", v, 1, 4),
+            joint(4, "Revolute Joint4", v, 4, 5),
+            joint(7, "Rigid Joint7", r, 1, 7),
+        ];
+
+        let cam = &doc.assembly.joints[2]; // Revolute Joint4
+        let profile_ramp = CamProfile::Edges { occurrence: 6, picks: vec![Vec3::ZERO], names: Vec::new() };
+        let st = ModelState::default();
+        let err = profile_points(&doc, &st, &profile_ramp, cam, (&IDENTITY, &IDENTITY)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "cam: the Cam joint must turn the part the profile is on; Revolute Joint4 turns Component5, while the profile is on Component6, which slides. Cams on sliding parts are not supported yet."
+        );
+
+        // When the profile is on a part that does not slide, the refusal still identifies the turned
+        // and profile components clearly without claiming that it slides.
+        let profile_fixed = CamProfile::Edges { occurrence: 7, picks: vec![Vec3::ZERO], names: Vec::new() };
+        let err_fixed = profile_points(&doc, &st, &profile_fixed, cam, (&IDENTITY, &IDENTITY)).unwrap_err();
+        assert_eq!(
+            err_fixed.to_string(),
+            "cam: the Cam joint must turn the part the profile is on; Revolute Joint4 turns Component5, while the profile is on Component7."
+        );
+
+        // Setting a slider joint as the cam joint refuses cleanly with the sliding note.
+        let slider_cam_link = MotionLink {
+            a: 1, // Slider Joint1
+            ia: 0,
+            b: 4, // Revolute Joint4
+            ib: 0,
+            coupling: None,
+            ratio: 1.0,
+            offset: 0.0,
+            lift: Vec::new(),
+            carried_cam: false,
+        };
+        let cam_def = Cam { profile: profile_ramp, follower: Follower::Knife, tip: None, reverse: false };
+        let err_slider = setup(&doc, &st, &slider_cam_link, &cam_def).unwrap_err();
+        assert_eq!(err_slider.to_string(), "cam: cams on sliding parts are not supported yet (the cam turns on a revolute joint)");
     }
 }
