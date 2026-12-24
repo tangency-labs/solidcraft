@@ -265,7 +265,8 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
     }
     if let Some(c) = count {
         let (vals, _) = s.doc.param_values();
-        let n = solidcraft_doc::expr::eval_count(c, &vals).map_err(|err| bad(cmd, format!("count: {err}")))?;
+        let n =
+            super::features::typed(c).and_then(|()| solidcraft_doc::expr::eval_count(c, &vals)).map_err(|err| bad(cmd, format!("count: {err}")))?;
         if !(1.0..=MAX_COUNT).contains(&n) {
             return Err(bad(cmd, format!("`count` must be a whole number from 1 to {MAX_COUNT}, not {n}")));
         }
@@ -298,7 +299,8 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
     }
     if let Some(e) = seed {
         let (vals, _) = s.doc.param_values();
-        let n = solidcraft_doc::expr::eval_count(e, &vals).map_err(|err| bad(cmd, format!("seed: {err}")))?;
+        let n =
+            super::features::typed(e).and_then(|()| solidcraft_doc::expr::eval_count(e, &vals)).map_err(|err| bad(cmd, format!("seed: {err}")))?;
         if !(0.0..=MAX_SEED).contains(&n) {
             return Err(bad(cmd, format!("`seed` must be a whole number from 0 to {MAX_SEED}, not {n}")));
         }

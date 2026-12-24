@@ -584,6 +584,16 @@ pub enum SpaceLoftSection {
     Space(crate::PointPath),
 }
 
+/// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
+/// the piece of its path (one drawn curve) and the fraction (0 to 1) of that piece in the path's
+/// direction, each span of the piece an equal share.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpaceLoftPoint {
+    pub at: Vec3,
+    pub piece: usize,
+    pub fraction: f64,
+}
+
 /// What a search for the largest blend size that fits found: the largest size it built, with its
 /// result, or (none built) the smallest size it tried and that candidate's own refusal, so a
 /// caller can describe what was tried instead of repeating the first refusal's estimate. `B` is
@@ -1628,6 +1638,11 @@ pub const MAX_ISO_COUNT: usize = 100;
 
 /// Most points picking the edges of one curve of a boundary surface.
 pub const MAX_EDGE_PICKS: usize = 10_000;
+/// Most edges one fillet or chamfer blends in one step (#35335): SMLib's blend takes this many
+/// (`MAX_POINTS`, as for Shell's faces, #28161), and solidcore's adapter checks the two agree when
+/// it builds. A pattern of studs has thousands of edges to round; it stays a limit because input
+/// is hostile.
+pub const MAX_BLEND_EDGES: usize = 4096;
 /// Most sketch curves one curve of a boundary surface chains.
 pub const MAX_CHAIN_CURVES: usize = 1000;
 /// The smallest tangent strength of a G1 or G2 curve of a boundary network: solidcore's,

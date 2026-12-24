@@ -262,6 +262,32 @@ fn a_thread_on_a_countersunk_hole_saved_by_the_last_release_says_it_came_out_dif
     crate::wait_for_kept_designs();
 }
 
+/// #6307: `double-mirror-hole-before-6307.sc`, written by the 0.69.0 release CLI (a 60 x 60 x 20
+/// Block, a Ø4 x 6 Hole at (10, 10), the Hole mirrored across YZ, then the Hole and that Mirror
+/// mirrored across YZ again). That release drilled each copy from the floor of the other's bore:
+/// two 12 mm holes, 72000 - 96 pi (CLI measurement). This build makes them 6 mm, 72000 - 48 pi
+/// (geometry). This build's kernel result numbers are higher than that release's, so the file is
+/// evaluated again whatever the salt says; the salt, for a design saved by a build with the same
+/// numbers, is checked by the doc test
+/// `a_mirror_or_pattern_that_replays_a_hole_is_salted_and_one_of_a_box_cut_is_not`. The window shows
+/// the file as saved, says Block came out differently, and Undo shows the rebuilt one.
+#[test]
+fn a_design_saved_with_the_double_mirror_of_a_hole_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/double-mirror-hole-before-6307.sc");
+    let pi = std::f64::consts::PI;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let saved = volumes(&opened)[0].1;
+    assert!((saved - (72000.0 - 96.0 * pi)).abs() < 1e-6, "shown as saved at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volumes(&opened)[0].1 - saved).abs() < 1e-6, "kept as saved");
+    opened.execute("edit.undo", &json!({})).unwrap();
+    let rebuilt = volumes(&opened)[0].1;
+    assert!((rebuilt - (72000.0 - 48.0 * pi)).abs() < 1e-6, "Undo shows the 6 mm holes: {rebuilt}");
+    crate::wait_for_kept_designs();
+}
+
 /// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
 /// 40 tall: an open here keeps that one. Its path.
 fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {
@@ -385,12 +411,13 @@ fn windowed() -> Session {
     Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() }
 }
 
-/// An edit made in the window before the rebuild beside it ended does not take the saved body away
-/// either: when the rebuild ends, the saved body is kept with what was built on it since, once said,
-/// and the rebuilt one is there to use, as for an edit made after it. The edited design is 12 mm
-/// long, and the saved body 10 x 20 x 40.
+/// An edit made in the window before the rebuild beside it ended stays in the model (#37013): the
+/// body it changed is shown edited, which is said once, with how to see it as it was saved. A hole
+/// added alone changes no feature behind the saved body: that body is kept with the hole in it, and
+/// the rebuilt one is there to use. The edited design is 12 mm long and 20 x 30, and the saved body
+/// 10 x 20 x 40.
 #[test]
-fn an_edit_before_the_rebuild_ended_keeps_the_saved_body() {
+fn an_edit_before_the_rebuild_ended_stays_and_a_hole_alone_keeps_the_saved_body() {
     let dir = tempfile::tempdir().unwrap();
     let path = block_saved_taller(dir.path());
     let hole = std::f64::consts::PI * 4.0;
@@ -415,15 +442,21 @@ fn an_edit_before_the_rebuild_ended_keeps_the_saved_body() {
         }
         let said = s.settle_recheck(true).join(" ");
         assert_eq!(said.matches("Block came out differently").count(), 1, "{said}");
-        assert!(said.contains("8000.000 mm³ saved, 6000.000 mm³ rebuilt") && said.contains("The body as it was saved is kept"), "{said}");
-        assert!(!said.contains("fails"), "{said}");
+        assert!(said.contains("8000.000 mm³ saved, 6000.000 mm³ rebuilt") && !said.contains("fails"), "{said}");
+        assert!((volume(&s, "Other") - 125.0).abs() < 1e-6 && !s.rechecking());
         let cut = |depth: f64| if drilled { hole * depth } else { 0.0 };
-        assert!((volume(&s, "Block") - (8000.0 - cut(40.0))).abs() < 1e-3, "as saved: {edits} {drilled} {:?}", volumes(&s));
-        assert!((volume(&s, "Other") - 125.0).abs() < 1e-6 && s.kept_as_saved().len() == 1 && !s.rechecking());
+        if edits > 0 {
+            assert!(said.contains("Block is shown as rebuilt") && said.contains("open the file again"), "{said}");
+            assert!(s.kept_as_saved().is_empty());
+            assert!((volume(&s, "Block") - (7200.0 - cut(30.0))).abs() < 1e-3, "edited: {edits} {drilled} {:?}", volumes(&s));
+            continue;
+        }
+        assert!(said.contains("The body as it was saved is kept"), "{said}");
+        assert!((volume(&s, "Block") - (8000.0 - cut(40.0))).abs() < 1e-3, "as saved: {:?}", volumes(&s));
+        assert_eq!(s.kept_as_saved().len(), 1);
         let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
         assert!(reply.get("failing").is_none(), "{reply}");
-        let long = if edits > 0 { 12.0 } else { 10.0 };
-        assert!((volume(&s, "Block") - (long * 600.0 - cut(30.0))).abs() < 1e-3, "rebuilt: {edits} {drilled} {:?}", volumes(&s));
+        assert!((volume(&s, "Block") - (6000.0 - cut(30.0))).abs() < 1e-3, "rebuilt: {:?}", volumes(&s));
     }
     crate::wait_for_kept_designs();
 }
@@ -869,6 +902,61 @@ fn what_is_on_a_kept_bodys_faces_moves_to_the_rebuilt_body() {
     crate::wait_for_kept_designs();
 }
 
+/// 0.69.0 saved a 40 x 30 x 5 plate with a chamfered blind hole of radius 10 (`d4`) and a Delete
+/// Face on its wall and floor, and ran the chamfer's 45 degree cone to its apex: the plate
+/// 6000 - pi 11^3 / 3. This build trims the cone by the underside. The radius set to 8 before the
+/// rebuild ends stays in the model and in the saved file: the cone then has radius 9 at the top
+/// and 4 at the underside, 5 below, so the plate is 6000 - pi 5 (9^2 + 9 x 4 + 4^2) / 3 =
+/// 6000 - 5 pi 133 / 3, and Undo gives radius 10 back as rebuilt, 6000 - 5 pi 223 / 3. A block
+/// added elsewhere instead leaves the plate alone, which is kept as saved.
+#[test]
+fn an_edit_made_before_the_rebuild_ends_stays_in_the_model_and_the_file() {
+    use std::f64::consts::PI;
+    let saved = 6000.0 - PI * 1331.0 / 3.0;
+    let edited = 6000.0 - 5.0 * PI * 133.0 / 3.0;
+    let undone = 6000.0 - 5.0 * PI * 223.0 / 3.0;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/delete-face-cone-past-floor-0.69.0.sc")).unwrap();
+    let open = |path: &std::path::Path| {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s
+    };
+    let radius = json!({"name": "d4", "expression": "8 mm"});
+    let near = |s: &Session, want: f64| (volume(s, "Plate") - want).abs() < 1e-6 * want;
+
+    let mut s = open(&path);
+    assert!(s.rechecking() && near(&s, saved), "{:?}", volumes(&s));
+    s.execute("parameters.change", &radius).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("edited before that was known"), "{said}");
+    assert!(near(&s, edited) && s.kept_as_saved().is_empty(), "{:?}", volumes(&s));
+    let again = dir.path().join("again.sc");
+    s.execute("file.save_as", &json!({"path": again})).unwrap();
+    let reread = open(&again);
+    assert!(near(&reread, edited) && reread.kept_as_saved().is_empty(), "{:?}", volumes(&reread));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(&s, undone), "{:?}", volumes(&s));
+
+    // Saved while the rebuild still runs.
+    let mut s = open(&path);
+    s.execute("parameters.change", &radius).unwrap();
+    let early = dir.path().join("early.sc");
+    s.execute("file.save_as", &json!({"path": early})).unwrap();
+    let reread = open(&early);
+    assert!(near(&reread, edited) && reread.kept_as_saved().is_empty(), "{:?}", volumes(&reread));
+
+    // An edit that leaves the plate as it was.
+    let mut s = open(&path);
+    s.execute("solid.box", &json!({"body_name": "Beside", "length": 1, "width": 1, "height": 1, "corner": [100, 0, 0], "operation": "new"})).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("The body as it was saved is kept"), "{said}");
+    assert!(near(&s, saved) && (volume(&s, "Beside") - 1.0).abs() < 1e-9, "{:?}", volumes(&s));
+    assert_eq!(s.kept_as_saved().len(), 1);
+    crate::wait_for_kept_designs();
+}
+
 /// The base feature Remove History leaves is no body kept as saved, though it is built the same way.
 #[test]
 fn a_base_body_from_remove_history_is_not_a_kept_one() {
@@ -907,4 +995,517 @@ fn a_look_is_lost_only_with_its_face() {
     assert_eq!(super::remove_history::lost_looks((&painted.doc, was.body("Part").unwrap()), (&painted.doc, was.body("Part").unwrap())), None);
     assert_eq!(said(&boxed(0., 1)), None, "the same faces, found by their place");
     assert_eq!(said(&boxed(500., 1)).as_deref(), Some("the appearance of 2 faces could not be kept"));
+}
+
+/// A 10 x 20 x 30 Block a newer version made with a feature the version before can't read, opened
+/// there, worked on (`later`), saved, and brought back: the file, with that feature built again as
+/// a box `height` tall (#38762). The older version kept the body as `Block Saved Model`.
+fn saved_by_a_version_that_cant_read_it(dir: &std::path::Path, height: f64, later: impl Fn(&mut Session)) -> std::path::PathBuf {
+    let boxed = |height: f64| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": height})).unwrap();
+        s
+    };
+    let later = |s: &mut Session| {
+        let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Box1", "Block Saved Model"], "kept, with no rebuilt body to take away");
+        later(s);
+    };
+    saved_without_reading_the_last_feature(dir, &boxed(30.0), boxed(height).doc.features[0].kind.clone(), later)
+}
+
+/// [`saved_by_a_version_that_cant_read_it`] for the last feature of `first`, which this build then
+/// reads as `again`.
+fn saved_without_reading_the_last_feature(
+    dir: &std::path::Path,
+    first: &Session,
+    again: solidcraft_doc::FeatureKind,
+    later: impl Fn(&mut Session),
+) -> std::path::PathBuf {
+    use solidcraft_doc::{FeatureKind, newer_file::RawFeature};
+    let mut unread = (*first.doc).clone();
+    let at = unread.features.len() - 1;
+    unread.features[at].kind = FeatureKind::NewerFileFeature { raw: RawFeature(Box::new(json!({"type": "gyroid_lattice"}))) };
+    let mut older = Session::opened(unread, None);
+    crate::cmd::open_saved_model::keep_saved_model(&mut older, &first.model.saved(&first.doc).unwrap());
+    later(&mut older);
+    let saved = older.model.saved(&older.doc).unwrap();
+    let mut back = (*older.doc).clone();
+    back.features[at].kind = again;
+    with_stale_model(dir, "back.sc", &back, &saved)
+}
+
+/// The design opened by a script, and by a window once its rebuild ended, with what each says.
+fn opened_both_ways(path: &std::path::Path) -> [(Session, String); 2] {
+    let mut script = Session::default();
+    let said = warnings(&script.execute("doc.open", &json!({"path": path})).unwrap());
+    let mut window = windowed();
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    let told = window.settle_recheck(true).join("\n");
+    [(script, said), (window, told)]
+}
+
+/// #38762: the body a newer feature makes is there once when the design comes back from a version
+/// that can't read that feature, and what that version put on its copy is on the body.
+#[test]
+fn a_body_an_older_version_kept_is_there_once_when_its_feature_builds_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+    });
+    let rounded = 6000.0 - (4.0 - std::f64::consts::PI) * 20.0;
+    for (mut s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && now[0].0 == "Block" && (now[0].1 - rounded).abs() < 1e-6, "{now:?}: {said}");
+        let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Box1", "Fillet1"], "{said}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!(said.contains("Box1 builds Block again") && said.contains("Block Saved Model, is left out"), "{said}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), 2, "one undo step gives both back");
+        assert!(s.undo.is_empty());
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// Where the feature now builds another shape, the body as it was saved stays, and hides it.
+#[test]
+fn a_body_an_older_version_kept_hides_one_that_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 40.0, |_| {});
+    for (mut s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && (now[0].1 - 6000.0).abs() < 1e-6, "{now:?}: {said}");
+        let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Box1", "Remove Block", "Block Saved Model"], "{said}");
+        assert!(said.contains("hides the rebuilt one") && said.contains("timeline.use_rebuilt"), "{said}");
+        s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+        assert!((volume(&s, "Block") - 8000.0).abs() < 1e-6 && volumes(&s).len() == 1);
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// Two bodies that were both there when the design was saved, the Remove feature deleted by hand,
+/// are both meant: nothing is left out and nothing is said.
+#[test]
+fn a_kept_body_and_its_rebuilt_one_both_shown_when_saved_stay_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+    let remove = s.kept_as_saved()[0].remove.unwrap();
+    s.execute("timeline.delete", &json!({"feature": remove})).unwrap();
+    let two = volumes(&s);
+    assert_eq!(two.len(), 3, "the two Blocks and Other: {two:?}");
+    let path = with_stale_model(dir.path(), "two.sc", &s.doc, &s.model.saved(&s.doc).unwrap());
+    for (s, said) in opened_both_ways(&path) {
+        assert_eq!(volumes(&s), two, "{said}");
+        assert!(!said.contains("again"), "{said}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// An edit made in the window before the rebuild ended leaves one body too.
+#[test]
+fn an_edit_before_the_rebuild_ended_leaves_one_body_of_the_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+    let mut s = windowed();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Other", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    let said = s.settle_recheck(true).join("\n");
+    let mut names: Vec<String> = volumes(&s).into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    assert_eq!(names, ["Block", "Other"], "{said}");
+    crate::wait_for_kept_designs();
+}
+
+/// The command line's `--in` goes on with one body too, with nothing to undo.
+#[test]
+fn a_design_read_for_the_command_line_has_the_body_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+    let file = solidcraft_io::read_design_file_to_open(path.to_str().unwrap(), None::<fn(solidcraft_io::DesignPreview)>, false, false).unwrap();
+    let saved = file.0.stale.or_else(|| file.1.and_then(|unread| unread.read())).unwrap();
+    let mut s = Session::opened(file.0.doc, None);
+    assert_eq!(volumes(&s).len(), 2);
+    let said = s.leave_out_doubled(&saved);
+    assert!(said.len() == 1 && said[0].contains("Box1 builds Block again"), "{said:?}");
+    assert_eq!(volumes(&s).len(), 1);
+    assert!(s.undo.is_empty() && s.rebuilt_differently(&saved).is_empty());
+}
+
+/// What the older version did to its copy stays: moved and renamed, and joined into another body.
+#[test]
+fn what_an_older_version_did_to_its_copy_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("solid.move", &json!({"bodies": ["Block"], "translate": [0, 0, 5]})).unwrap();
+        s.execute("body.rename", &json!({"bodies": ["Block"], "name": "Post"})).unwrap();
+    });
+    for (mut s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && now[0].0 == "Post" && (now[0].1 - 6000.0).abs() < 1e-6, "{now:?}: {said}");
+        let low = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
+        assert!((low - 5.0).abs() < 1e-6, "moved: {low}");
+    }
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        let other = json!({"body_name": "Other", "corner": [10, 0, 0], "length": 10, "width": 20, "height": 30, "operation": "new"});
+        s.execute("solid.box", &other).unwrap();
+        s.execute("solid.combine", &json!({"operation": "join", "target": "Other", "tools": ["Block"]})).unwrap();
+    });
+    for (s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && now[0].0 == "Other" && (now[0].1 - 12000.0).abs() < 1e-6, "{now:?}: {said}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The bodies of a design by name, with the volume and lowest corner of each.
+fn placed(s: &mut Session) -> Vec<(String, i64, [i64; 3])> {
+    let bodies = s.execute("inspect.measure", &json!({})).unwrap()["bodies"].as_array().unwrap().clone();
+    let round = |v: &serde_json::Value| (v.as_f64().unwrap() * 1e3).round() as i64;
+    let mut out: Vec<_> = bodies
+        .iter()
+        .map(|b| {
+            (b["name"].as_str().or(b["body"].as_str()).unwrap().to_string(), round(&b["volume_mm3"]), [0, 1, 2].map(|i| round(&b["bbox"]["min"][i])))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// What an older version did, how it is called in a failure, and what it does.
+type Work = (&'static str, fn(&mut Session));
+
+/// The copies the older version patterned or mirrored from its kept body are there once each, under
+/// the names it gave them, and what it did to the copy called `Block (2)` still works: with the body
+/// there twice, that name was taken.
+#[test]
+fn the_copies_an_older_version_made_of_its_body_keep_their_names() {
+    fn row(s: &mut Session) {
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 40})).unwrap();
+    }
+    fn mirror(s: &mut Session) {
+        s.execute("solid.move", &json!({"bodies": ["Block"], "translate": [40, 0, 0]})).unwrap();
+        s.execute("solid.mirror", &json!({"bodies": ["Block"], "plane": "YZ"})).unwrap();
+    }
+    let work: [Work; 9] = [
+        ("pattern", row),
+        ("circular pattern", |s| {
+            s.execute("solid.move", &json!({"bodies": ["Block"], "translate": [40, 0, 0]})).unwrap();
+            s.execute("solid.pattern.circular", &json!({"bodies": ["Block"], "axis": "Z", "count": 4})).unwrap();
+        }),
+        ("mirror", mirror),
+        ("move of the second copy", |s| {
+            row(s);
+            s.execute("solid.move", &json!({"bodies": ["Block (2)"], "translate": [0, 0, 7]})).unwrap();
+        }),
+        ("cut of the second copy", |s| {
+            row(s);
+            let tool = json!({"corner": [0, 40, 10], "length": 10, "width": 20, "height": 50, "operation": "cut", "targets": ["Block (2)"]});
+            s.execute("solid.box", &tool).unwrap();
+        }),
+        ("second copy deleted", |s| {
+            row(s);
+            s.execute("solid.remove", &json!({"bodies": ["Block (2)"]})).unwrap();
+        }),
+        ("second copy renamed", |s| {
+            row(s);
+            s.execute("body.rename", &json!({"bodies": ["Block (2)"], "name": "Middle"})).unwrap();
+        }),
+        ("component of the mirrored body", |s| {
+            mirror(s);
+            s.execute("component.from_bodies", &json!({"bodies": ["Block (2)"]})).unwrap();
+        }),
+        ("body renamed, then a pattern", |s| {
+            s.execute("body.rename", &json!({"bodies": ["Block"], "name": "Post"})).unwrap();
+            s.execute("solid.pattern.rectangular", &json!({"bodies": ["Post"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 40})).unwrap();
+        }),
+    ];
+    for (what, later) in work {
+        // The same shape again, and another one, which the saved body then hides.
+        for height in [30.0, 40.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let shown = std::cell::RefCell::new(Vec::new());
+            let path = saved_by_a_version_that_cant_read_it(dir.path(), height, |s| {
+                later(s);
+                *shown.borrow_mut() = placed(s);
+            });
+            for (mut s, said) in opened_both_ways(&path) {
+                assert_eq!(placed(&mut s), *shown.borrow(), "{what}, {height}: {said}");
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}, {height}: {said}");
+                assert!(!said.contains("no longer built"), "{what}, {height}: {said}");
+                let again = dir.path().join("again.sc");
+                s.execute("file.save", &json!({"path": again})).unwrap();
+                let mut reopened = Session::default();
+                reopened.execute("doc.open", &json!({"path": again})).unwrap();
+                assert_eq!(placed(&mut reopened), *shown.borrow(), "{what}, {height}: saved and opened again");
+            }
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// A name given in the window before the rebuild ended stays, for the body and for a copy of it, and
+/// so does a move of it by that name. Nothing is called new.
+#[test]
+fn a_body_renamed_before_the_rebuild_ended_is_there_once_under_its_new_name() {
+    let row = |s: &mut Session| {
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 40})).unwrap();
+    };
+    let nothing = |_: &mut Session| {};
+    let cases: [(&str, &dyn Fn(&mut Session), &str); 3] = [("alone", &nothing, "Block"), ("in a row", &row, "Block"), ("a copy", &row, "Block (2)")];
+    for (what, later, old) in cases {
+        for height in [30.0, 40.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let shown = std::cell::RefCell::new(Vec::new());
+            let path = saved_by_a_version_that_cant_read_it(dir.path(), height, |s| {
+                later(s);
+                *shown.borrow_mut() = placed(s);
+            });
+            let mut expected = shown.borrow().clone();
+            for body in expected.iter_mut().filter(|body| body.0 == old) {
+                body.0 = "Post".into();
+                body.2[2] += 5000;
+            }
+            expected.sort();
+            let mut s = windowed();
+            s.execute("doc.open", &json!({"path": path})).unwrap();
+            assert!(s.rechecking());
+            s.execute("body.rename", &json!({"body": old, "name": "Post"})).unwrap();
+            s.execute("solid.move", &json!({"bodies": ["Post"], "translate": [0, 0, 5]})).unwrap();
+            let said = s.settle_recheck(true).join("\n");
+            assert_eq!(placed(&mut s), expected, "{what}, {height}: {said}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}, {height}: {said}");
+            assert!(said.contains("again, which") && !said.contains("was not in the design"), "{what}, {height}: {said}");
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// A configuration in which the older version suppressed its copy, by its own column or a folder's,
+/// still leaves the body out: the copy stays, and hides the rebuilt body in every configuration.
+#[test]
+fn a_configuration_that_leaves_an_older_versions_copy_out_still_does() {
+    for folder in [false, true] {
+        for height in [30.0, 40.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let first = std::cell::RefCell::new(Value::Null);
+            let path = saved_by_a_version_that_cant_read_it(dir.path(), height, |s| {
+                let other = json!({"body_name": "Other", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"});
+                s.execute("solid.box", &other).unwrap();
+                let columns = if folder {
+                    s.execute("timeline.group", &json!({"name": "Copy", "features": ["Block Saved Model"]})).unwrap();
+                    json!({"folders": ["Copy"]})
+                } else {
+                    json!({"features": ["Block Saved Model"]})
+                };
+                let table = s.execute("config.configure", &columns).unwrap();
+                let column = table["columns"][0].as_str().unwrap().to_string();
+                s.execute("config.row", &json!({"name": "Bare", "values": {column: true}})).unwrap();
+                let full = table["rows"][0]["name"].clone();
+                s.execute("config.activate", &json!({"row": full})).unwrap();
+                *first.borrow_mut() = full;
+            });
+            let names = |s: &Session| {
+                let mut names: Vec<String> = volumes(s).into_iter().map(|(name, _)| name).collect();
+                names.sort();
+                names
+            };
+            let check = |s: &mut Session, what: &str| {
+                assert_eq!(names(s), ["Block", "Other"], "{what}");
+                s.execute("config.activate", &json!({"row": "Bare"})).unwrap();
+                assert_eq!(names(s), ["Other"], "{what}");
+                s.execute("config.activate", &json!({"row": *first.borrow()})).unwrap();
+                assert_eq!(names(s), ["Block", "Other"], "{what}");
+                assert!((volume(s, "Block") - 6000.0).abs() < 1e-6 && s.model.results.iter().all(|r| r.error.is_none()), "{what}");
+            };
+            for (mut s, said) in opened_both_ways(&path) {
+                assert!(said.contains("hides the rebuilt one"), "{said}");
+                check(&mut s, &format!("folder {folder}, {height}: {said}"));
+                let again = dir.path().join("again.sc");
+                s.execute("file.save", &json!({"path": again})).unwrap();
+                let mut reopened = Session::default();
+                reopened.execute("doc.open", &json!({"path": again})).unwrap();
+                check(&mut reopened, &format!("folder {folder}, {height}: saved and opened again"));
+            }
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// Two designs made in 0.70.0 with a Form feature, which 0.69.2 can't read, opened, changed (the
+/// body moved up 5 mm; the body renamed) and saved in 0.69.2.
+#[test]
+fn a_design_that_went_through_0_69_2_has_its_form_body_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let designs: [(&str, &[u8], &str, f64); 2] = [
+        ("moved.sc", include_bytes!("../tests/fixtures/form-body-kept-by-0.69.2-then-moved.sc"), "Body1", 5.0),
+        ("renamed.sc", include_bytes!("../tests/fixtures/form-body-kept-by-0.69.2-then-renamed.sc"), "Post", 0.0),
+    ];
+    for (file, bytes, name, bottom) in designs {
+        let path = dir.path().join(file);
+        std::fs::write(&path, bytes).unwrap();
+        for (mut s, said) in opened_both_ways(&path) {
+            let now = volumes(&s);
+            assert!(now.len() == 1 && now[0].0 == name && (now[0].1 - 6282.547).abs() < 0.01, "{now:?}: {said}");
+            let low = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
+            assert!((low - bottom).abs() < 1e-6, "{file}: {low}");
+            assert!(s.doc.find_feature("Body1 Saved Model").is_none() && said.contains(&format!("Form1 builds {name} again")), "{said}");
+            // Saved and opened again: still one, with nothing more to say.
+            let again = dir.path().join(format!("again-{file}"));
+            s.execute("file.save", &json!({"path": again})).unwrap();
+            for (other, said) in opened_both_ways(&again) {
+                assert!(volumes(&other).len() == 1 && !said.contains("again, which"), "{said}");
+            }
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// A model kept here by a build that showed both bodies is not taken for the design: the two are
+/// still found.
+#[test]
+fn a_kept_model_with_the_body_twice_is_not_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("body.rename", &json!({"bodies": ["Block"], "name": "Post"})).unwrap();
+    });
+    let file = solidcraft_io::read_design_file_to_open(path.to_str().unwrap(), None::<fn(solidcraft_io::DesignPreview)>, false, false).unwrap().0;
+    let both = Session::opened(file.doc.clone(), None);
+    assert_eq!(volumes(&both).len(), 2);
+    assert!(super::kept_body::holds_both(&both.doc, &both.model.saved(&both.doc).unwrap()));
+    let mut one = Session::default();
+    one.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(!super::kept_body::holds_both(&one.doc, &one.model.saved(&one.doc).unwrap()));
+}
+
+/// A drawing the older version made of its copy keeps its dimensions: the copy stays, and hides the
+/// rebuilt body.
+#[test]
+fn a_drawing_of_an_older_versions_copy_keeps_its_dimension() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = std::cell::RefCell::new(Value::Null);
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1"})).unwrap()["view"].clone();
+        let kind = json!({"linear": {"a": [0, 0, 0], "b": [10, 0, 0], "direction": "horizontal"}});
+        *id.borrow_mut() = s.execute("drawing.dimension.add", &json!({"view": view, "kind": kind})).unwrap()["dimension"].clone();
+    });
+    let dimension = json!({"dimension": *id.borrow()});
+    for (mut s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && now[0].0 == "Block" && (now[0].1 - 6000.0).abs() < 1e-6, "{now:?}: {said}");
+        assert!(s.doc.find_feature("Block Saved Model").is_some() && said.contains("hides the rebuilt one"), "{said}");
+        let drawing = s.doc.drawings[0].name.clone();
+        s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+        let read = s.execute("drawing.dimension.inspect", &dimension).unwrap();
+        assert!(read["text"].as_str().is_some_and(|text| text.starts_with("10")), "{read}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// One feature the older version couldn't read makes two bodies, and each has its copy: both are
+/// there once, one of them where the older version moved it.
+#[test]
+fn two_bodies_of_one_feature_an_older_version_kept_are_there_once_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = Session::default();
+    first.execute("sketch.create", &json!({"plane": "XY", "name": "Two"})).unwrap();
+    for x in [0, 60] {
+        first.execute("sketch.circle.center", &json!({"center": [x, 0], "radius": 10})).unwrap();
+    }
+    first.execute("sketch.finish", &json!({})).unwrap();
+    first.execute("solid.extrude", &json!({"sketch": "Two", "distance": 20, "operation": "new_body"})).unwrap();
+    let cylinder = std::f64::consts::PI * 2000.0;
+    let made = volumes(&first);
+    assert!(made.len() == 2 && made.iter().all(|(_, volume)| (volume - cylinder).abs() < 1e-6), "one feature, two bodies: {made:?}");
+    let moved = made[1].0.clone();
+    let again = first.doc.features.last().unwrap().kind.clone();
+    let path = saved_without_reading_the_last_feature(dir.path(), &first, again, |s| {
+        let kept = s.doc.features.iter().filter(|f| f.name.ends_with(" Saved Model")).count();
+        assert_eq!(kept, 2, "a copy of each");
+        s.execute("solid.move", &json!({"bodies": [moved], "translate": [0, 0, 5]})).unwrap();
+    });
+    for (mut s, said) in opened_both_ways(&path) {
+        let mut now = volumes(&s);
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(now.len() == 2 && now.iter().all(|(_, volume)| (volume - cylinder).abs() < 1e-6), "{now:?}: {said}");
+        assert_eq!(said.matches("again, which").count(), 2, "each is said: {said}");
+        let measured = s.execute("inspect.measure", &json!({})).unwrap();
+        let mut bottoms: Vec<f64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["bbox"]["min"][2].as_f64().unwrap()).collect();
+        bottoms.sort_by(f64::total_cmp);
+        assert!(bottoms[0].abs() < 1e-6 && (bottoms[1] - 5.0).abs() < 1e-6, "{bottoms:?}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// #38875: an assembly gets the body of such a design once: inserted, opened from a file without the
+/// linked bodies, taken in by Update Links, and with the link broken.
+#[test]
+fn a_linked_design_that_went_through_0_69_2_comes_in_with_its_body_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (part, whole, thin) = (dir.path().join("part.sc"), dir.path().join("whole.sc"), dir.path().join("thin.sc"));
+    let one = |s: &mut Session, bottom: f64, said: &str| {
+        let now = volumes(s);
+        assert!(now.len() == 1 && (now[0].1 - 6282.547).abs() < 0.01, "{now:?}: {said}");
+        let low = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
+        assert!((low - bottom).abs() < 1e-6, "{low}: {said}");
+    };
+    std::fs::write(&part, include_bytes!("../tests/fixtures/form-body-kept-by-0.69.2-then-renamed.sc")).unwrap();
+    let mut s = Session::default();
+    let said = s.execute("component.insert_design", &json!({"path": part})).unwrap();
+    one(&mut s, 0.0, &said.to_string());
+    assert!(said.to_string().contains("Body1 Saved Model, is left out"), "{said}");
+    s.execute("file.save", &json!({"path": whole})).unwrap();
+    s.execute("file.save", &json!({"path": thin, "linked_bodies": false})).unwrap();
+
+    // The same part again, moved up 5 mm in the older version.
+    std::fs::write(&part, include_bytes!("../tests/fixtures/form-body-kept-by-0.69.2-then-moved.sc")).unwrap();
+    let mut updated = Session::default();
+    updated.execute("doc.open", &json!({"path": whole})).unwrap();
+    let said = updated.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(said["updated"].as_array().unwrap().len(), 1, "{said}");
+    one(&mut updated, 5.0, &said.to_string());
+    let mut opened = Session::default();
+    let said = opened.execute("doc.open", &json!({"path": thin})).unwrap();
+    one(&mut opened, 5.0, &said.to_string());
+    let component = *updated.doc.links.keys().next().unwrap();
+    let said = updated.execute("component.break_link", &json!({"component": component})).unwrap();
+    assert_eq!(said["history"], true, "{said}");
+    one(&mut updated, 5.0, &said.to_string());
+    crate::wait_for_kept_designs();
+}
+
+/// The copies the older version patterned from its kept body come into an assembly once each too,
+/// the second where that version moved it.
+#[test]
+fn a_linked_design_with_copies_of_the_kept_body_has_each_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 40})).unwrap();
+        s.execute("solid.move", &json!({"bodies": ["Block (2)"], "translate": [0, 0, 7]})).unwrap();
+    });
+    let mut s = Session::default();
+    let reply = s.execute("component.insert_design", &json!({"path": path})).unwrap();
+    let mut at: Vec<_> = placed(&mut s).into_iter().map(|(_, volume, low)| (volume, low)).collect();
+    at.sort();
+    assert_eq!(at, [(6_000_000, [0, 0, 0]), (6_000_000, [0, 40_000, 7_000]), (6_000_000, [0, 80_000, 0])], "{reply}");
+    crate::wait_for_kept_designs();
+}
+
+/// A linked design with two bodies of one shape in one place, made on purpose, keeps both.
+#[test]
+fn a_linked_design_with_two_equal_bodies_keeps_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut two = Session::default();
+    for name in ["A", "B"] {
+        let block = json!({"body_name": name, "length": 10, "width": 10, "height": 10, "operation": "new"});
+        two.execute("solid.box", &block).unwrap();
+    }
+    let part = with_stale_model(dir.path(), "two.sc", &two.doc, &two.model.saved(&two.doc).unwrap());
+    let mut s = Session::default();
+    s.execute("component.insert_design", &json!({"path": part})).unwrap();
+    assert_eq!(volumes(&s).len(), 2);
 }
