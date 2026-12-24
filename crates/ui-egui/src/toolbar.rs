@@ -1557,7 +1557,7 @@ fn paint_persistent_ribbon(app: &SolveApp, ui: &egui::Ui, paints: Vec<Persistent
                 kept: persistent_kept(app, id),
                 // Resolve the genuine live tool after dispatch too: a click may have ended it.
                 // The compatibility presentation keeps its original transient recipe.
-                running: pressed && app.tool.as_ref().is_some_and(|tool| tool.cmd == id),
+                running: pressed && app.tool.as_ref().is_some_and(|tool| tool.cmd == crate::sketch3d::tool_command(app, id)),
                 focus_ring: pressed,
                 label: paint.label,
                 enabled: paint.enabled,
@@ -3459,7 +3459,8 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
     if persistent_available(app, id) {
         return false;
     }
-    if app.tool.as_ref().is_some_and(|t| t.cmd == id) {
+    let runs = crate::sketch3d::tool_command(app, id);
+    if app.tool.as_ref().is_some_and(|t| t.cmd == runs) {
         crate::dim_view::cancel();
         app.tool = None;
         return true;
