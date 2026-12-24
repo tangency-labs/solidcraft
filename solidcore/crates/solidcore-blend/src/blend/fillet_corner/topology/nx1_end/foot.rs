@@ -87,11 +87,13 @@ fn distance_past(
     reach(chord, if low { -velocity } else { velocity }, acceleration)
 }
 
-/// How many times as far as asked a seam is run on ([`run_past`]). The kernel stops at a
-/// length within 3 % of the one asked for, on either side, and [`reach`] is an estimate. The
-/// rail's solve looks for the crossing within the run only, so a run that ends just before it
-/// finds none.
-const RUN_ON: f64 = 1.1;
+/// How many times as far as asked a seam is run on ([`run_past`]). The rail's solve looks for
+/// the crossing within the run only, so a run that ends just before it finds none. The kernel
+/// stops at a length within 3 % of the one asked for, on either side, and [`reach`] is an
+/// estimate: over 885 shapes of ball, slot and round the crossing lay at up to 1.4 times it, on
+/// wide slots cut far below the ball's middle. The cap's edge ends at the crossing, so a longer
+/// run changes nothing in the solid.
+const RUN_ON: f64 = 1.5;
 
 /// `seam` run on past its end `at` by its own definition, by `distance` or more. `None` for a
 /// curve without a B-spline form.
