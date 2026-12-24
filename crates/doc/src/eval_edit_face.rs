@@ -280,13 +280,15 @@ mod tests {
     /// A sheet from a 2 x 5 net, one of its corners moved by an Edit Face, then its inner knot along
     /// v moved from 0.5 to 0.6 of the way: the counts stay 2 x 5, and the refusal names the knots
     /// along v (#36721). The knots along both run three times as far as before, which moves none.
+    /// The sheet is rational, so its edit is taken only on the net it was made on: on a sheet that
+    /// is not, the edit follows, its moved edges being this face's alone.
     #[test]
     fn a_moved_knot_under_a_moved_side_is_named() {
         let net = |inner: f64, end: f64| crate::NetData {
             degree: NetCounts { u: 1, v: 3 },
             knots: Some(crate::NetKnots { u: vec![0.0, 0.0, end, end], v: vec![0.0, 0.0, 0.0, 0.0, inner * end, end, end, end, end] }),
             control_points: [0.0, 10.0].map(|x| [0.0, 5.0, 10.0, 15.0, 20.0].map(|y| Vec3::new(x, y, 0.1 * y * y)).to_vec()).to_vec(),
-            weights: None,
+            weights: Some(vec![vec![1.0, 1.0, 2.0, 1.0, 1.0]; 2]),
         };
         let mut doc = crate::Document::default();
         let sheet = doc.add_feature(FeatureKind::SurfaceFromNet { net: std::sync::Arc::new(net(0.5, 1.0)) }, Some("Net")).unwrap();

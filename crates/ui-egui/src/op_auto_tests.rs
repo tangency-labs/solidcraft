@@ -1105,3 +1105,49 @@ fn revolve_and_sweep_auto_operation_settles_without_oscillating() {
     assert!(h.app.dialog.as_ref().is_some_and(|d| d.op_auto.manual), "by-hand Target Bodies edit must set op_auto.manual");
     assert_eq!(op(&mut h), JOIN, "by-hand Target Bodies edit must keep Join instead of auto-switching to New Body");
 }
+
+/// #28150: Target Bodies at All joins a hidden body too. Once the Join is previewed the Extrude
+/// window names the hidden bodies it takes in, and after OK the joined body is shown. A Join that
+/// reaches only shown bodies says nothing.
+#[test]
+fn an_extrude_join_names_the_hidden_bodies_it_takes_in() {
+    let notes = |h: &Harness| -> Vec<String> {
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        let texts = nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten();
+        texts.filter(|t| t.contains("hidden") && t.contains("Plate")).map(str::to_string).collect()
+    };
+    for (distance, reaches) in [("4 mm", false), ("30 mm", true)] {
+        // Plate, made first, under Base (z 0..10) and touching it: a Join of both keeps its name.
+        let mut h = Harness::new();
+        for (name, size, height, z) in [("Plate", 30, 5, -5), ("Base", 10, 10, 0)] {
+            let params = json!({"length": size, "width": size, "height": height, "corner": [0, 0, z], "operation": "new", "body_name": name});
+            h.app.run("solid.box", params).unwrap();
+        }
+        h.app.run("browser.visibility", json!({"items": ["Plate"], "visible": false})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 5})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        pick(&mut h, JOIN);
+        if let Some(Kind::Extrude { distance: d, direction, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *d = distance.into();
+            *direction = 2;
+        }
+        // The pick is taken in, and the Join started, on the next frame; once it is evaluated the
+        // preview shows the joined body. The block sticks out of Base, so Base changes either way.
+        h.frames(1);
+        checked(&mut h);
+        let began = Instant::now();
+        while (h.app.preview.busy || !h.app.preview.replaced.iter().any(|b| b == "Base")) && began.elapsed() < Duration::from_secs(60) {
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(h.app.preview.replaced.iter().any(|b| b == "Base"), "{distance}: the joined body is previewed: {:?}", h.app.preview.replaced);
+        h.frames(2);
+        assert_eq!(!notes(&h).is_empty(), reaches, "{distance}: {:?}", notes(&h));
+        ok(&mut h);
+        assert_eq!(h.app.session.body_visible("Plate"), reaches, "{distance}");
+        assert_eq!(bodies(&h).len(), if reaches { 1 } else { 2 }, "{distance}: {:?}", bodies(&h));
+    }
+}

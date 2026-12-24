@@ -1,0 +1,1 @@
+offset: two crossings of a line and a shallow arc stay two points where the arc runs only a little past the line (#32231)

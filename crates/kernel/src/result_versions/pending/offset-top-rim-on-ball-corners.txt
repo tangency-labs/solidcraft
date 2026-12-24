@@ -1,0 +1,1 @@
+offset: a face whose rim rounds end on ball corners, a block's top rounded R12 on R12 corners, moves with Offset Face where it was refused (#33549)
