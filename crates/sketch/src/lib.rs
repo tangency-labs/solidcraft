@@ -328,6 +328,8 @@ pub use wire::arc_sweep;
 pub use wire::control_curve;
 pub use wire::control_polyline;
 pub use wire::fit_polyline;
+pub use wire_blend::MAX_BLEND_ORDER;
+pub use wire_blend::WireBlend;
 pub use wire_blend::WireEnd;
 pub use wire_fillet::DrawnFillet;
 pub use wire_modify::WireExtendOutcome;
