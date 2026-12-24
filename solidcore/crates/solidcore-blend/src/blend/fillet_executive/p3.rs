@@ -6292,7 +6292,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             // left unjoined), and when the open body's own orientation then succeeds: the
             // one `StitchAndOrient` runs for a body with lamina edges (outward, just
             // unifying the normals). That orientation may flip faces, so the kept body's
-            // normals agree whatever the failed closed-solid pass left; it runs here for
+            // normals agree, on the side of the first face of its list: a face of the input,
+            // as it came in (the failed closed-solid pass collects every set before it
+            // reverses a face, so it left the sheet's faces as they were). It runs here for
             // every caller of this finish, `chamfer_fillet` included. The session then
             // checks the finished body at level 2 and returns this failure if it is not
             // clean. Anything else (a closed input left open, a gap the stitch left, a

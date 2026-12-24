@@ -1,0 +1,1 @@
+blend: a round or a chamfer on an open sheet leaves the sheet on its first face's side, also where most of the result's faces came out on the other side

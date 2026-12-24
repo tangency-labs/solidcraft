@@ -2627,3 +2627,48 @@ fn a_pointed_solid_of_revolution_grows_with_rounded_points() {
         assert!(rel(got, area) < 1e-5, "d {d}: area {got} vs {area}");
     }
 }
+
+/// Copied at distance zero, faces of a body that disagree (three unit squares in a row gathered,
+/// not sewn: the first faces up, the other two down) make one sheet that faces the way the first
+/// face picked does.
+#[test]
+fn faces_that_disagree_copy_to_a_sheet_on_the_first_picked_faces_side() {
+    use solidcore_ops::sweep::{planar_faces, Curve as Side};
+
+    all_fixes();
+    let square = |x: f64, up: bool| {
+        let mut c = [[x, 0.0], [x + 1.0, 0.0], [x + 1.0, 1.0], [x, 1.0]];
+        if !up {
+            c.reverse();
+        }
+        let sides: Vec<Side> = (0..4)
+            .map(|i| {
+                let ([ax, ay], [bx, by]) = (c[i], c[(i + 1) % 4]);
+                Side::Line {
+                    start: [ax, ay, 0.0],
+                    end: [bx, by, 0.0],
+                }
+            })
+            .collect();
+        planar_faces(&sides).unwrap()
+    };
+    let squares = [square(0.0, true), square(1.0, false), square(2.0, false)];
+    let loose = solidcore_ops::stitch::gather(&squares.iter().collect::<Vec<_>>()).unwrap();
+    let (_, o) = loose.to_record().unwrap();
+    let middles = [0.5, 1.5, 2.5].map(|x| [x, 0.5, 0.0]);
+    let up = |b: &Body, o: &Order, p: [f64; 3]| {
+        let n = b.face_normal_at_point(o, face_at(b, o, p), p);
+        n.unwrap().unwrap().value[2]
+    };
+    let at = middles.map(|p| face_at(&loose, &o, p));
+    for list in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+        let first = up(&loose, &o, middles[list[0]]);
+        let (sheet, closed) = offset_surface(&loose, &o, &list.map(|i| at[i]), 0.0, 1e-6).unwrap();
+        assert!(!closed);
+        let (_, made) = sheet.to_record().unwrap();
+        assert_eq!(made.faces.len(), 3);
+        for p in middles {
+            assert_eq!(up(&sheet, &made, p), first, "picked {list:?}, at {p:?}");
+        }
+    }
+}

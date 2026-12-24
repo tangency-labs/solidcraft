@@ -311,3 +311,199 @@ fn a_tight_and_a_loose_sheet_sew_the_same_in_either_order() {
     assert_eq!(tolerances[0], tolerances[1]);
     assert!(tolerances[0].0 < 1e-4, "{tolerances:?}");
 }
+
+/// The unit normal of the open sheet `body`'s front at `p`, read from the one face `p` lies on.
+/// Both sides of a sheet's face are outside, so this is its upward face use's side, where its
+/// surface's normal points.
+fn front_at(body: &Body, p: [f64; 3]) -> [f64; 3] {
+    let (_, order) = body.to_record().unwrap();
+    let faces = body.counts().unwrap()[0];
+    let normals: Vec<[f64; 3]> = (0..faces)
+        .filter_map(|f| body.face_normal_at_point(&order, f, p).unwrap())
+        .map(|n| n.value)
+        .collect();
+    assert_eq!(normals.len(), 1, "{p:?} lies on one face");
+    *normals.first().unwrap()
+}
+
+/// The unit square in z = 0 over `[x0, x0 + 1] × [y0, y0 + 1]`, wound counter-clockwise seen
+/// from +z when `ccw`, else clockwise: the two windings face opposite ways.
+fn wound_square(x0: f64, y0: f64, ccw: bool) -> Body {
+    let (x1, y1) = (x0 + 1.0, y0 + 1.0);
+    let mut corners = vec![[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]];
+    if !ccw {
+        corners.reverse();
+    }
+    sheet(&corners)
+}
+
+/// The z component of the front of the square [`wound_square`] makes, at its centre: +1 or -1.
+fn square_side(body: &Body, x0: f64, y0: f64) -> f64 {
+    let n = front_at(body, [x0 + 0.5, y0 + 0.5, 0.0]);
+    assert!(n[0].abs() < 1e-12 && n[1].abs() < 1e-12 && (n[2].abs() - 1.0).abs() < 1e-12);
+    n[2]
+}
+
+/// An open sheet sewn from patches faces the way its first patch faces: the stitch's orientation
+/// only makes the faces agree across their shared edges, and the first face keeps its side. Three
+/// unit squares in a row, the first wound one way and the other two the other way, sewn in four
+/// orders, and two of them (a tie): every face of the sheet faces as the first square given does.
+/// (The orientation reversed the smaller of the two sets that disagree, so a first square in the
+/// minority was the one turned over: the sheet faced the other two's way.)
+#[test]
+fn an_open_sheet_sewn_from_patches_faces_its_first_patchs_way() {
+    all_fixes();
+    let a = wound_square(0.0, 0.0, true);
+    let b = wound_square(1.0, 0.0, false);
+    let c = wound_square(2.0, 0.0, false);
+    let up = square_side(&a, 0.0, 0.0);
+    assert_eq!(
+        square_side(&b, 1.0, 0.0),
+        -up,
+        "the two windings face opposite ways"
+    );
+    assert_eq!(square_side(&c, 2.0, 0.0), -up);
+    for (order, first) in [
+        (vec![&a, &b, &c], up),
+        (vec![&a, &c, &b], up),
+        (vec![&b, &a, &c], -up),
+        (vec![&c, &b, &a], -up),
+        (vec![&a, &b], up),
+        (vec![&b, &a], -up),
+    ] {
+        let sewn = sew(&order, 1e-6).unwrap();
+        assert!(!sewn.closed);
+        assert_eq!(sewn.body.counts().unwrap()[0], order.len());
+        for x0 in 0..order.len() {
+            let x0 = x0 as f64;
+            assert_eq!(
+                square_side(&sewn.body, x0, 0.0),
+                first,
+                "the square at x = {x0} of {} faces as the first one given",
+                order.len()
+            );
+        }
+    }
+}
+
+/// A body stitched on its own ([`stitch`], [`stitch_at_requested_tolerance`]) faces the way its
+/// first face faces: three squares gathered first wound one way and then two the other way.
+#[test]
+fn a_gathered_sheet_stitched_on_its_own_faces_its_first_faces_way() {
+    use solidcore_ops::stitch::stitch_at_requested_tolerance;
+
+    all_fixes();
+    let a = wound_square(0.0, 0.0, true);
+    let b = wound_square(1.0, 0.0, false);
+    let c = wound_square(2.0, 0.0, false);
+    let up = square_side(&a, 0.0, 0.0);
+    for requested in [false, true] {
+        let gathered = gather(&[&a, &b, &c]).unwrap();
+        let (body, closed) = if requested {
+            stitch_at_requested_tolerance(gathered, 1e-6).unwrap()
+        } else {
+            stitch(gathered, 1e-6).unwrap()
+        };
+        assert!(!closed);
+        for x0 in [0.0, 1.0, 2.0] {
+            assert_eq!(
+                square_side(&body, x0, 0.0),
+                up,
+                "requested {requested}, x = {x0}"
+            );
+        }
+    }
+}
+
+/// Two sheets that share no edge, sewn in one call, each face the way their own first patch
+/// faces: the first row of three squares as its first (wound against the other two), the second
+/// row, further along y, as its first (wound against the other two the other way).
+#[test]
+fn sheets_sewn_apart_in_one_call_each_face_their_own_first_patchs_way() {
+    all_fixes();
+    let row = |y0: f64, first_ccw: bool| {
+        vec![
+            wound_square(0.0, y0, first_ccw),
+            wound_square(1.0, y0, !first_ccw),
+            wound_square(2.0, y0, !first_ccw),
+        ]
+    };
+    let (near, far) = (row(0.0, true), row(5.0, false));
+    let up = square_side(&near[0], 0.0, 0.0);
+    assert_eq!(square_side(&far[0], 0.0, 5.0), -up);
+    let all: Vec<&Body> = near.iter().chain(far.iter()).collect();
+    let sewn = sew(&all, 1e-6).unwrap();
+    assert!(!sewn.closed);
+    assert_eq!(sewn.body.counts().unwrap()[0], 6);
+    for x0 in [0.0, 1.0, 2.0] {
+        assert_eq!(square_side(&sewn.body, x0, 0.0), up, "near row, x = {x0}");
+        assert_eq!(square_side(&sewn.body, x0, 5.0), -up, "far row, x = {x0}");
+    }
+}
+
+/// A sheet whose first patch is curved faces that patch's way too: a quarter cylinder of radius 1
+/// (its axis along y through (0, y, 1)) running up from the edge x = 0 of two unit squares in
+/// z = 0, both wound against it (the cylinder meets the squares tangent, so it agrees with a
+/// square where their normals at the shared edge are equal). The cylinder keeps its side and both
+/// squares turn over.
+#[test]
+fn a_sheet_whose_first_patch_is_curved_faces_that_patchs_way() {
+    use std::f64::consts::FRAC_PI_2;
+
+    all_fixes();
+    // the arc from (0, 0, 0), angle 0 along -z from the centre, a quarter turn about +y to
+    // (-1, 0, 1)
+    let arc = Curve::Arc {
+        center: [0.0, 0.0, 1.0],
+        axis: [0.0, 1.0, 0.0],
+        reference: [0.0, 0.0, -1.0],
+        radius: 1.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    let quarter = extrude(
+        &[arc],
+        [0.0, 1.0, 0.0],
+        1.0,
+        0.0,
+        DraftCorner::Curvature,
+        false,
+    )
+    .unwrap();
+    // a point on the cylinder where the angle's cosine is 4/5 and its sine 3/5, and its normal
+    // there: the radial direction (-sin, 0, -cos) one way or the other
+    let (s, c) = (0.6, 0.8);
+    let on = [-s, 0.5, 1.0 - c];
+    let before = front_at(&quarter, on);
+    let radial = [-s, 0.0, -c];
+    let dot = before[0] * radial[0] + before[1] * radial[1] + before[2] * radial[2];
+    assert!(
+        (dot.abs() - 1.0).abs() < 1e-9,
+        "the normal is radial: {before:?}"
+    );
+    // the cylinder's side at the shared edge, as a square's front's z component
+    let side = -dot.signum();
+    // both squares wound so that they face -side
+    let ccw_side = square_side(&wound_square(0.0, 0.0, true), 0.0, 0.0);
+    let against = ccw_side != side;
+    let a = wound_square(0.0, 0.0, against);
+    let b = wound_square(1.0, 0.0, against);
+    assert_eq!(square_side(&a, 0.0, 0.0), -side);
+    let sewn = sew(&[&quarter, &a, &b], 1e-6).unwrap();
+    assert!(!sewn.closed);
+    assert_eq!(sewn.body.counts().unwrap()[0], 3);
+    let after = front_at(&sewn.body, on);
+    for i in 0..3 {
+        assert!(
+            (after[i] - before[i]).abs() < 1e-9,
+            "the cylinder keeps its side: {after:?}"
+        );
+    }
+    for x0 in [0.0, 1.0] {
+        assert_eq!(
+            square_side(&sewn.body, x0, 0.0),
+            side,
+            "the square at x = {x0}"
+        );
+    }
+}

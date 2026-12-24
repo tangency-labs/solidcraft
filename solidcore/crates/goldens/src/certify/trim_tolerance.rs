@@ -2097,9 +2097,10 @@ fn a_stitch_covers_its_joins_on_the_final_trims() {
 /// #18166 regression: `heal.stitch_p1` `cov_tjunc11_stitch` gives edge 12 a face by a join and
 /// ends with no trim of the edge there; the edge ends within its tolerance of that face's
 /// enclosure and of every trim. The cover at the end of the stitch raises it to the face's
-/// enclosure, 1.0687382852519145e-5, and the orientation that follows reverses the face's
-/// surface, on which the same enclosure is 1.0687382852519804e-5; the edge is kept covering
-/// the face across it.
+/// enclosure, 1.0687381252582194e-5. The orientation that follows turns the faces that disagree
+/// with the sheet's first face, which leaves this face's surface as it is. (When the orientation
+/// reversed it, the same enclosure was 1.0687381252582853e-5 there, and the edge was kept
+/// covering it; `a_stitch_covers_its_joins_on_the_final_trims` checks that cover, on edge 17.)
 #[test]
 fn a_stitch_covers_the_faces_its_joins_give_an_edge() {
     let k = Kernel::default();

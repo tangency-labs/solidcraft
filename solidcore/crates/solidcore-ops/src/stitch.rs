@@ -5,8 +5,9 @@
 //!
 //! A stitch is `SmBrep::StitchFaces` at the caller's tolerance, once, then
 //! `SmBrep::OrientTrimmedSurfaces`: outward where the faces close into a solid, else only made to
-//! agree across their shared edges. `StitchAndOrient` is not used: it caps the tolerance and
-//! stitches a second time, so the caller's tolerance would not be the one that decides.
+//! agree across their shared edges, each open sheet keeping the side of its first face in the
+//! body's face order. `StitchAndOrient` is not used: it caps the tolerance and stitches a second time,
+//! so the caller's tolerance would not be the one that decides.
 //!
 //! `StitchFaces` glues an edge only to an edge one face uses: a sheet laid on edges two faces of
 //! a solid already share (a cover over a box's top) is left beside the solid. Edges still lamina
@@ -68,6 +69,12 @@ type Out<T> = std::result::Result<T, Error>;
 /// positive), then oriented; with whether the result is a closed solid (no lamina edge left and
 /// a manifold solid). Where a sewn item's tolerance reaches 1000 times the body's, the body's
 /// is raised to cover it ([`cover_widest_tolerance`]).
+///
+/// A result that closes into a solid faces outward. In one that stays open the faces are only
+/// made to agree across their shared edges: an open sheet (the faces reached from its first
+/// across shared edges, some with an edge no other face shares) faces the way its first face
+/// (in the body's face order) faced when it came in; a closed shell beside it faces the way
+/// most of its faces did.
 ///
 /// # Errors
 /// [`Error::Argument`] for a tolerance that is not finite and positive; [`Error::Unsupported`]
@@ -208,7 +215,9 @@ pub struct Sewn {
 }
 
 /// Copies of `bodies` gathered into one body ([`gather`]) and sewn at `tolerance` ([`stitch`]),
-/// with the edges left open. The bodies are unchanged.
+/// with the edges left open. The bodies are unchanged. An open sheet faces the way the first of
+/// the bodies it was sewn from faces (its first face: [`gather`] keeps the bodies' order, their
+/// faces in turn), whatever way the others came in.
 ///
 /// # Errors
 /// Those of [`gather`], [`stitch`] and [`open_edges`].
@@ -1395,5 +1404,179 @@ mod tests {
         assert_eq!(cut.len(), 2);
         let (joined, _) = join_edges_at(&two, &order, &cut).unwrap();
         assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
+    }
+
+    /// The planar patch through `corners`, wound so that its one face's upward use faces along
+    /// `front`.
+    fn patch(corners: [[f64; 3]; 4], front: [f64; 3]) -> Body {
+        use crate::sweep::{planar_faces, Curve};
+
+        let wound = |c: [[f64; 3]; 4]| {
+            let sides: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: c[i],
+                    end: c[(i + 1) % 4],
+                })
+                .collect();
+            planar_faces(&sides).unwrap()
+        };
+        let [a, b, c, d] = corners;
+        let mid = [0, 1, 2].map(|i| 0.5 * (a[i] + c[i]));
+        for body in [wound([a, b, c, d]), wound([d, c, b, a])] {
+            if front_along(&body, mid, front) == 1.0 {
+                return body;
+            }
+        }
+        panic!("neither winding of {corners:?} faces {front:?}")
+    }
+
+    /// The dot product of `front` with the normal of the sheet face of `body` that `p` lies on.
+    /// Both sides of a sheet's face are outside, so this is its upward use's side.
+    fn front_along(body: &Body, p: [f64; 3], front: [f64; 3]) -> f64 {
+        let order = kernel_order(body);
+        let faces = body.counts().unwrap()[0];
+        let normals: Vec<[f64; 3]> = (0..faces)
+            .filter_map(|f| body.face_normal_at_point(&order, f, p).unwrap())
+            .map(|n| n.value)
+            .collect();
+        assert_eq!(normals.len(), 1, "{p:?} lies on one face");
+        (0..3).map(|i| normals[0][i] * front[i]).sum()
+    }
+
+    /// Three unit squares in a row in z = 0, the first facing up and the other two down.
+    fn three_squares() -> Vec<Body> {
+        [(0.0, 1.0), (1.0, -1.0), (2.0, -1.0)]
+            .map(|(x, up)| {
+                let (x1, z) = (x + 1.0, 0.0);
+                patch(
+                    [[x, 0.0, z], [x1, 0.0, z], [x1, 1.0, z], [x, 1.0, z]],
+                    [0.0, 0.0, up],
+                )
+            })
+            .into()
+    }
+
+    /// The six faces of the unit cube at [10, 11] x [0, 1]^2 as loose patches: the one at `at`
+    /// in the list faces out of the cube and the others into it (`most_inward`), or the other
+    /// way round. The list starts at face `first` of the cube.
+    fn cube_patches(first: usize, at: usize, most_inward: bool) -> Vec<Body> {
+        (0..6)
+            .map(|place| {
+                let face = (first + place) % 6;
+                let (axis, high) = (face / 2, face % 2 == 1);
+                let corner = |u: f64, v: f64| {
+                    let mut p = [0.0; 3];
+                    p[axis] = if high { 1.0 } else { 0.0 };
+                    p[(axis + 1) % 3] = u;
+                    p[(axis + 2) % 3] = v;
+                    p[0] += 10.0;
+                    p
+                };
+                let out = (place == at) == most_inward;
+                let mut front = [0.0; 3];
+                front[axis] = if high == out { 1.0 } else { -1.0 };
+                patch(
+                    [
+                        corner(0.0, 0.0),
+                        corner(1.0, 0.0),
+                        corner(1.0, 1.0),
+                        corner(0.0, 1.0),
+                    ],
+                    front,
+                )
+            })
+            .collect()
+    }
+
+    /// The faces of `body` between two regions, and how many of them have their upward use in
+    /// the infinite region: read off the topology, not through a normal that picks the outer
+    /// side itself.
+    fn closed_faces_and_those_facing_out(body: &Body) -> (usize, usize) {
+        use solidcore::topology::face::p2::face_side_regions;
+
+        let b = body.lock();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let sides: Vec<_> = b
+            .face_list()
+            .iter()
+            .map(|&f| face_side_regions(&b, f).unwrap())
+            .filter(|[up, down]| up != down)
+            .collect();
+        let out = sides.iter().filter(|[up, _]| *up == outside).count();
+        (sides.len(), out)
+    }
+
+    /// A cube sewn from its six loose patches closes and faces out, whichever of them, one or
+    /// all but one, came in facing in and wherever it comes in the list.
+    #[test]
+    fn a_cube_sewn_from_patches_faces_out_whichever_came_in_inward() {
+        all_fixes();
+        for most_inward in [false, true] {
+            for (first, at) in (0..6).flat_map(|at| [(0, at), (3, at)]) {
+                let patches = cube_patches(first, at, most_inward);
+                let sewn = sew(&patches.iter().collect::<Vec<_>>(), 1e-6).unwrap();
+                let what = format!("from face {first}, odd one {at}, most inward {most_inward}");
+                assert!(sewn.closed, "{what}");
+                let got = closed_faces_and_those_facing_out(&sewn.body);
+                assert_eq!(got, (6, 6), "{what}");
+            }
+        }
+    }
+
+    /// Sewn in one call with an open sheet, the cube of
+    /// [`a_cube_sewn_from_patches_faces_out_whichever_came_in_inward`] is in a body that stays
+    /// open, so its faces are only made to agree. It has no open edge of its own, so the
+    /// sheet's rule (the first patch keeps its side) is not for it: it faces the way most of
+    /// its patches came in, whichever comes first, and a cube that came in as a solid stays
+    /// facing out.
+    #[test]
+    fn a_closed_shell_sewn_beside_a_sheet_faces_as_most_of_its_patches() {
+        all_fixes();
+        let sheet = three_squares();
+        let check = |cube: &[Body], want_out: usize, what: &str| {
+            for sheet_first in [false, true] {
+                let mut parts: Vec<&Body> = cube.iter().chain(&sheet).collect();
+                if sheet_first {
+                    parts = sheet.iter().chain(cube).collect();
+                }
+                let sewn = sew(&parts, 1e-6).unwrap();
+                let what = format!("{what}, sheet first {sheet_first}");
+                assert!(!sewn.closed, "{what}");
+                assert_eq!(sewn.body.counts().unwrap()[0], 9, "{what}");
+                let got = closed_faces_and_those_facing_out(&sewn.body);
+                assert_eq!(got, (6, want_out), "{what}");
+            }
+        };
+        let solid = make_box([10.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        check(&[solid], 6, "a solid cube");
+        for most_inward in [false, true] {
+            for (first, at) in (0..6).flat_map(|at| [(0, at), (3, at)]) {
+                check(
+                    &cube_patches(first, at, most_inward),
+                    if most_inward { 0 } else { 6 },
+                    &format!("from face {first}, odd one {at}, most inward {most_inward}"),
+                );
+            }
+        }
+    }
+
+    /// The open sheet sewn beside the cube faces the way its own first patch faces, whatever
+    /// the cube's patches do and whichever comes first.
+    #[test]
+    fn a_sheet_sewn_beside_a_closed_shell_faces_its_first_patchs_way() {
+        all_fixes();
+        let sheet = three_squares();
+        for (at, most_inward) in [(0, false), (0, true), (4, false), (4, true)] {
+            let cube = cube_patches(0, at, most_inward);
+            for parts in [[&sheet, &cube], [&cube, &sheet]] {
+                let sewn = sew(&parts.into_iter().flatten().collect::<Vec<_>>(), 1e-6).unwrap();
+                assert!(!sewn.closed);
+                for x in [0.5, 1.5, 2.5] {
+                    let along = front_along(&sewn.body, [x, 0.5, 0.0], [0.0, 0.0, 1.0]);
+                    assert_eq!(along, 1.0, "odd one {at}, most inward {most_inward}, x {x}");
+                }
+            }
+        }
     }
 }

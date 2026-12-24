@@ -1,0 +1,1 @@
+make: an open sheet stitched from patches faces the way its first patch faces, not the way most of its patches face

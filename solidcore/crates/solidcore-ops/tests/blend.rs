@@ -24731,6 +24731,109 @@ fn the_square_tube_alone_still_chamfers() {
     }
 }
 
+/// A round or a chamfer of an inner edge of an open sheet leaves the sheet on the side it was on:
+/// a box without its lid, an L of two flat strips, and two flat strips either side of a half
+/// cylinder, each as made and turned over, with each face first in the body's list in turn. Every
+/// face's normal at its middle is the input's.
+#[test]
+fn a_blend_on_an_open_sheet_keeps_the_sheets_side() {
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let strip = |sides: &[Curve]| {
+        let up = [0.0, 1.0, 0.0];
+        extrude(sides, up, 20.0, 0.0, DraftCorner::default(), false).unwrap()
+    };
+    let block = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let (_, order) = block.to_record().unwrap();
+    let lid = block.face_at(&order, [10.0, 10.0, 20.0], 1e-6).unwrap();
+    let tray = solidcore_ops::trim::remove_faces(&block, &order, &[lid.unwrap()]).unwrap();
+    let l = strip(&[
+        line([0.0, 0.0], [20.0, 0.0]),
+        line([20.0, 0.0], [20.0, 20.0]),
+    ]);
+    let half = Curve::Arc {
+        center: [30.0, 0.0, 0.0],
+        axis: [0.0, 1.0, 0.0],
+        reference: [-1.0, 0.0, 0.0],
+        radius: 10.0,
+        start: 0.0,
+        end: PI,
+    };
+    let arch = strip(&[
+        line([0.0, 0.0], [20.0, 0.0]),
+        half,
+        line([40.0, 0.0], [60.0, 0.0]),
+    ]);
+    let (low, high) = arch.bounds().unwrap();
+    let crest = if high[2] > 1.0 { high[2] } else { low[2] };
+    let cases = [
+        (
+            "a box without its lid",
+            tray,
+            vec![
+                [10.0, 10.0, 0.0],
+                [0.0, 10.0, 10.0],
+                [20.0, 10.0, 10.0],
+                [10.0, 0.0, 10.0],
+                [10.0, 20.0, 10.0],
+            ],
+            // an edge of the floor and an upright one
+            vec![[10.0, 0.0, 0.0], [0.0, 0.0, 10.0]],
+        ),
+        (
+            "an L",
+            l,
+            vec![[10.0, 10.0, 0.0], [20.0, 10.0, 10.0]],
+            vec![[20.0, 10.0, 0.0]],
+        ),
+        (
+            "an arch",
+            arch,
+            vec![[10.0, 10.0, 0.0], [30.0, 10.0, crest], [50.0, 10.0, 0.0]],
+            vec![[20.0, 10.0, 0.0]],
+        ),
+    ];
+    for (name, sheet, middles, picks) in cases {
+        let fronts = |b: &Body| {
+            let (_, o) = b.to_record().unwrap();
+            let front = |p: &[f64; 3]| {
+                let f = b.face_at(&o, *p, 1e-6).unwrap().unwrap();
+                b.face_normal_at_point(&o, f, *p).unwrap().unwrap().value
+            };
+            middles.iter().map(front).collect::<Vec<_>>()
+        };
+        let (_, order) = sheet.to_record().unwrap();
+        let n = middles.len();
+        for (first, over) in (0..n).flat_map(|first| [(first, false), (first, true)]) {
+            let list: Vec<usize> = (0..n).map(|i| (first + i) % n).collect();
+            let (body, _) =
+                solidcore_ops::offset_surface(&sheet, &order, &list, 0.0, 1e-6).unwrap();
+            if over {
+                body.turn_over(&body.to_record().unwrap().1).unwrap();
+            }
+            let before = fronts(&body);
+            for (&at, kind) in picks
+                .iter()
+                .flat_map(|at| [(at, Blend::Round), (at, Blend::Chamfer)])
+            {
+                let what = format!("{name}, face {first} first, turned {over}, {kind:?} at {at:?}");
+                let b = body.copy().unwrap();
+                let edge = edge_at(&b, at);
+                blend(&b, kind, &[edge], &[2.0], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(b.counts().unwrap()[0], n + 1, "{what}");
+                for (was, now) in before.iter().zip(fronts(&b)) {
+                    let along = was[0] * now[0] + was[1] * now[1] + was[2] * now[2];
+                    assert!((along - 1.0).abs() < 1e-9, "{what}: {was:?}, now {now:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_one_shell_sheet_with_an_arc_rim_chamfers() {
     let chain = [
