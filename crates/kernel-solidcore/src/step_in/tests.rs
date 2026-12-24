@@ -7649,6 +7649,52 @@ fn a_ball_drilled_across_its_seam_is_written_with_a_bound_for_each_hole() {
     }
 }
 
+/// A ball with a corner cut off across the line where the sphere's angle starts and a hole
+/// elsewhere (#38628): the corner's rim is written without that line too, as the hole has bounds of
+/// its own. With the line, Open CASCADE read 192,564 mm³ for this ball's 89,510. A dome, whose rim
+/// is its only bound, keeps it.
+#[test]
+fn a_ball_cut_across_its_seam_beside_a_hole_is_written_without_the_seam() {
+    let text_of = |part: &Body| {
+        crate::step_export_bodies(&[crate::ExportBody { name: "Ball".into(), body: part, color: None }], &crate::StepHeader::default()).unwrap()
+    };
+    // The edges that the ball's bounds run, with how many bounds it has.
+    let of_ball = |text: &str| -> (usize, Vec<String>) {
+        let entity = |id: &str| {
+            let start = text.find(&format!("\n#{id}=")).unwrap() + id.len() + 3;
+            text[start..].split(';').next().unwrap()
+        };
+        let refs = |e: &str| -> Vec<String> { e.split('#').skip(1).map(|x| x.chars().take_while(char::is_ascii_digit).collect()).collect() };
+        let faces = text.split(";\n").filter(|e| e.contains("=ADVANCED_FACE(")).map(|e| refs(e.split_once('=').unwrap().1));
+        let balls: Vec<Vec<String>> = faces.filter(|f| entity(f.last().unwrap()).starts_with("SPHERICAL_SURFACE")).collect();
+        assert_eq!(balls.len(), 1);
+        let bounds = &balls[0][..balls[0].len() - 1];
+        let oriented = bounds.iter().flat_map(|b| refs(entity(&refs(entity(b))[0])));
+        (bounds.len(), oriented.flat_map(|o| refs(entity(&o))).collect())
+    };
+    let run_twice = |edges: &[String]| edges.iter().any(|e| edges.iter().filter(|x| *x == e).count() > 1);
+
+    let ball = crate::sphere(Vec3::ZERO, 28.4288).unwrap();
+    let (at, size) = (Vec3::new(13.773_753_6, -5.429_900_8, 3.727_015_68), 85.2864);
+    let corner = box_solid(at, at + Vec3::new(size, size, size)).unwrap();
+    let cut = boolean(&ball, &corner, BoolOp::Cut).unwrap().unwrap();
+    let drill = cylinder(Vec3::new(-42.88564, 1.15694, -11.27213), Vec3::new(0.83983, 0.22244, 0.49519), 4.2558, 90.9722).unwrap();
+    let part = boolean(&cut, &drill, BoolOp::Cut).unwrap().unwrap();
+    let text = text_of(&part);
+    let (bounds, edges) = of_ball(&text);
+    assert!(bounds > 1, "{bounds} bounds");
+    assert!(!run_twice(&edges), "an edge along the sphere's seam");
+    let back = step_import(&text).unwrap();
+    assert_eq!(back.bodies.len(), 1, "{:?}", back.warnings);
+    assert!(back.bodies[0].closed, "{:?}", back.warnings);
+    let (was, now) = (measure(&part).unwrap().volume, measure(&back.bodies[0].body).unwrap().volume);
+    assert!(rel(now, was) < 1e-6, "{now} vs {was}");
+
+    let (bounds, edges) = of_ball(&text_of(&cut));
+    assert_eq!(bounds, 1);
+    assert!(run_twice(&edges), "the ball with only the corner cut off is written as before");
+}
+
 /// A sector of a cylinder (radius 5, height 10) about z, `sweep` radians from `start` on the
 /// wall's frame: a pie slice of the cylinder, its two sides through the axis.
 fn cylinder_sector(start: f64, sweep: f64) -> String {

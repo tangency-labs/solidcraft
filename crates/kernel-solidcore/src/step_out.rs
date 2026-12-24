@@ -216,7 +216,7 @@ mod tests {
 
     /// #36258: whole spheres are written with a pole for their boundary instead of the seam run
     /// out and back, wherever they are: a ball, a hollow ball and a ball void in a box. Each reads
-    /// back with its faces, volume and area, closed. A sphere face with a hole in it keeps its
+    /// back with its faces, volume and area, closed. A sphere face with a hole in it is bounded by
     /// edges, whether the hole misses the seam (its rim is a loop of its own) or cuts it.
     #[test]
     fn whole_spheres_are_written_bounded_by_a_pole_and_read_back() {
@@ -252,10 +252,12 @@ mod tests {
         }
     }
 
-    /// #36258: a sphere face that has any boundary besides its seam is written to the byte as it
-    /// was before whole spheres got a pole for theirs, which is how every edge is written when it
-    /// is asked for: a ball drilled clear of its seam or across it, and a ball on the end of a rod,
-    /// its rim beside the seam. A whole ball, which does change, shows the comparison can tell.
+    /// #36258: a sphere face whose seam is a boundary of its own beside others is written to the
+    /// byte as it was before whole spheres got a pole for theirs, which is how every edge is
+    /// written when it is asked for: a ball drilled clear of its seam, and a ball on the end of a
+    /// rod, its rim beside the seam. What does change shows the comparison can tell: a whole ball,
+    /// and a ball drilled across its seam, whose seam joins no rim but one to the poles (#38628):
+    /// each of its rims is then a boundary and the seam's edges are gone.
     #[test]
     fn spheres_with_a_hole_are_written_as_they_were() {
         let ball = crate::sphere(Vec3::ZERO, 10.5).unwrap();
@@ -263,7 +265,7 @@ mod tests {
         let with = |tool: &Body, op: crate::BoolOp| crate::boolean(&ball, tool, op).unwrap().unwrap();
         let cases = [
             ("hole clear of the seam", with(&rod(Vec3::Y, -20.0), crate::BoolOp::Cut), true),
-            ("hole across the seam", with(&rod(Vec3::X, -20.0), crate::BoolOp::Cut), true),
+            ("hole across the seam", with(&rod(Vec3::X, -20.0), crate::BoolOp::Cut), false),
             ("ball on a rod", with(&rod(Vec3::Y, 0.0), crate::BoolOp::Union), true),
             ("whole ball", ball.clone(), false),
         ];
@@ -273,6 +275,13 @@ mod tests {
             let (now, before) = (written(false), written(true));
             assert_eq!(now == before, same, "{case}: {now}");
             assert_eq!(before.matches("VERTEX_LOOP(").count(), 0, "{case}");
+            if case == "hole across the seam" {
+                let count = |text: &str, name: &str| text.matches(name).count();
+                // The ball's two rims and the hole's wall; the seam's two pieces ran twice each.
+                assert_eq!(count(&now, "BOUND("), count(&before, "BOUND("), "{case}");
+                assert_eq!(count(&now, "EDGE_CURVE(") + 2, count(&before, "EDGE_CURVE("), "{case}");
+                assert_eq!(count(&now, "=ORIENTED_EDGE(") + 4, count(&before, "=ORIENTED_EDGE("), "{case}");
+            }
         }
     }
 

@@ -6,7 +6,8 @@
 //! and FACE_BOUNDs of EDGE_LOOPs of ORIENTED_EDGEs, or of VERTEX_LOOPs. A whole sphere's seam is
 //! no edge of the solid: the loop out and back along it, where it is the face's only one, is
 //! written as a VERTEX_LOOP at a pole ([`BrepWriter::sphere_pole`]), and a seam that joins the
-//! rims of a ball's holes is left out ([`BrepWriter::sphere_rims`]). Each EDGE_CURVE runs on
+//! rims of a ball's holes, or runs from one to the poles beside another bound, is left out
+//! ([`BrepWriter::sphere_rims`]). Each EDGE_CURVE runs on
 //! its exact curve from the record edge's start vertex (interval min) to its end (max), its
 //! same_sense .T.; an edge one or two faces use is a SURFACE_CURVE (SEAM_CURVE when one face
 //! uses it twice) carrying the PCURVEs of its uses: the record's exact pcurves, in the STEP
@@ -870,8 +871,10 @@ impl BrepWriter<'_, '_, '_> {
 
     /// The closed rings the loop `uses` of a face on the sphere `surface` is made of, where its
     /// seam joins them: the rims of the holes the sphere's angle starts across. `None` for a loop
-    /// with no such seam, which is written as it is, and for one rim with the seam from it to a
-    /// pole (a dome), which readers find.
+    /// with no such seam, which is written as it is, and for one rim with the seam from it to the
+    /// poles where that loop is the face's `only` one (a dome), which readers find. Beside
+    /// another loop they can miss that too: Open CASCADE read a ball with a corner cut off and a
+    /// hole elsewhere as more than twice itself (#38628).
     ///
     /// The seam is no edge of the solid (the face lies on both sides of it, see
     /// [`BrepWriter::sphere_pole`]), and a loop that runs out along it and back passes its
@@ -882,7 +885,7 @@ impl BrepWriter<'_, '_, '_> {
     /// is a ring or several, and it goes on after them with the ring the seam left. Only an edge
     /// of this face alone, that nothing in the file refers to ([`BrepWriter::keep_edge`]), along a
     /// meridian of the sphere is left out, and only where every ring then closes on its own.
-    fn sphere_rims<'u>(&self, surface: &Surface, uses: &'u [OrientedEdge]) -> Option<Vec<Vec<&'u OrientedEdge>>> {
+    fn sphere_rims<'u>(&self, surface: &Surface, uses: &'u [OrientedEdge], only: bool) -> Option<Vec<Vec<&'u OrientedEdge>>> {
         let Surface::Sphere { position, .. } = surface else { return None };
         let twice = |u: &OrientedEdge| uses.iter().any(|w| w.edge == u.edge && w.forward != u.forward);
         if !uses.iter().any(twice) {
@@ -916,7 +919,7 @@ impl BrepWriter<'_, '_, '_> {
             let next = r.iter().cycle().skip(1);
             r.iter().zip(next).all(|(u, n)| matches!((end(u, true), end(n, false)), (Some(a), Some(b)) if a == b))
         };
-        (left.is_empty() && rings.len() > 1 && rings.iter().all(closes)).then_some(rings)
+        (left.is_empty() && rings.len() > usize::from(only) && rings.iter().all(closes)).then_some(rings)
     }
 
     /// Whether every point of `edge` lies in one half plane from the line through `origin` along
@@ -973,7 +976,7 @@ impl BrepWriter<'_, '_, '_> {
                 continue;
             }
             if let Loop::Edges { edges } = l
-                && let Some(rims) = self.sphere_rims(&step_surface, edges)
+                && let Some(rims) = self.sphere_rims(&step_surface, edges, face.loops.len() == 1)
             {
                 // No outer bound among them: on a sphere none of the holes is the outside.
                 for rim in rims {
