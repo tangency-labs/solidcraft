@@ -996,8 +996,8 @@ pub trait OffsetExecutive<O> {
         None
     }
     /// Not upstream (solidcraft#19904): the rail opposite original edge `edge` where it is a
-    /// rail of a band a local operation's move closes (`set_eliminated_bands`); `None` for
-    /// any other edge.
+    /// rail of a band that closes (`set_eliminated_bands`) or of a collapsed round whole round
+    /// an axis (`pair_ring_rounds`); `None` for any other edge.
     fn band_opposite(&self, edge: O) -> Option<O> {
         let _ = edge;
         None
@@ -8819,9 +8819,9 @@ impl OffsetGeometryCreation {
         brep.edgeuse_is_tangent_sector(k, edgeuse, tan_tol_deg)
     }
 
-    /// Not upstream (solidcraft#19904): where original edge use `edgeuse` is a rail of a band
-    /// a local operation's move closes ([`OffsetExecutive::band_opposite`]), the opposite
-    /// rail's use on the same face use; `None` for any other edge use.
+    /// Not upstream (solidcraft#19904): where original edge use `edgeuse` is a rail with
+    /// a recorded opposite ([`OffsetExecutive::band_opposite`]), the opposite rail's use on
+    /// the same face use; `None` for any other edge use.
     fn other_band_rail<O: ClassObject + SolutionObject>(
         brep: &impl OffsetBrep<O>,
         executive: &impl OffsetExecutive<O>,
@@ -8874,7 +8874,7 @@ impl OffsetGeometryCreation {
         }
         let tan_tol_deg = self.tangency_tol_degrees();
         let next = if let Some(other) = Self::other_band_rail(brep, executive, edgeuse)? {
-            // a band's rails lie on its two loops
+            // recorded opposites lie on the face's two loops
             Some(other)
         } else if Self::collapsed_rail(k, brep, executive, edgeuse, tan_tol_deg)? {
             // a four-sided loop (bounded walk: a fifth step means more sides)

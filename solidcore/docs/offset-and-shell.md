@@ -959,10 +959,11 @@ no inset, and the insets of the side and the bottom are mated across it, rail to
 Each rail is a circle, cut where a seam ends on it: the round's own seam cuts both, and the
 side's seam cuts only the side's rail. They cut it at one place until the side's seam is
 turned clear of a notch. Then one rail has two arcs and the other one, so no arc
-has one opposite. `pair_ring_rounds` (`p2.rs`) cuts both rails at the same angles and
-pairs their arcs, as it is done for a chamfer's band (`band_pairs`). It does so for a round
-tangent to two planes, cylinders, cones or spheres about one axis
-(`eliminated_strip::ring_round`).
+has a single opposite. `pair_ring_rounds` (`p2.rs`) then cuts both rails at the same angles
+and pairs their arcs, as is done for a chamfer's band (`band_pairs`). It does so for a round
+that is a torus, tangent to two planes, cylinders, cones or spheres about its axis
+(`eliminated_strip::ring_round`). A round beside the opening's face is not paired, and
+with more than one arc on a rail the shell is refused there.
 
 **A collapsed rim on a collapsing round.** A section of a cap's rim can run
 along a round that also disappears in the inset. The ordinary collapse mating

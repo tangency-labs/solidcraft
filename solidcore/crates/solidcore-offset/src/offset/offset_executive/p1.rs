@@ -902,7 +902,7 @@ impl OffsetExecutive {
     }
 
     /// Not upstream (solidcraft#19904): where original edge use `edgeuse` is a rail of a band
-    /// the move closes ([`Self::band_opposites`]), the opposite rail's use on the same face
+    /// that closes, or of a collapsed round whole round an axis ([`Self::band_opposites`]), the opposite rail's use on the same face
     /// use; `None` for any other edge use.
     ///
     /// # Errors
@@ -955,7 +955,7 @@ impl OffsetExecutive {
             _ => return Ok(None),
         }
         let next = if let Some(other) = self.other_band_rail(original, edgeuse)? {
-            // a band's rails lie on its two loops
+            // recorded opposites lie on the face's two loops
             Some(other)
         } else if self.is_collapsed_rail(kernel, original, edgeuse)? {
             let loopuse = present(eu::loopuse(original, edgeuse)?, EU_NO_LOOPUSE)?;

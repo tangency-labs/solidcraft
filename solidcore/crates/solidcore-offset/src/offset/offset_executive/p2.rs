@@ -767,7 +767,7 @@ pub(crate) fn inset_face_folds(
     wall: f64,
 ) -> Result<bool> {
     use crate::offset::construction::sheets::{certify_regular_in_full, Regularity};
-    let Some(surface) = inset_surface(kernel, original, face, wall)? else {
+    let Some(surface) = inset_surface(kernel, original, face, wall, original.tolerance())? else {
         return Ok(false);
     };
     let crate::surface::surface::SurfaceKind::OffsetSurface(offset) = surface.kind() else {
@@ -4098,13 +4098,14 @@ impl OffsetExecutive {
     /// cup's bottom edge) and that the inset by the offset distance collapses. Its neighbours'
     /// offsets are mated across it, arc by arc, and each neighbour's seam cuts its own rail: the
     /// rails are cut at the same angles first (`band_pairs`). With the seam of one neighbour
-    /// turned (`shell_seams`), that rail had two arcs and the other one, no arc had one
-    /// opposite, and the round was refused as one that cannot be bridged.
+    /// turned (`shell_seams`), that rail has two arcs and the other one, and no arc has a single
+    /// opposite: such a round was refused as one that cannot be bridged. One with a single arc
+    /// on each rail needs no record and gets none.
     ///
     /// # Errors
     ///
     /// Those of the topology queries, the surface evaluations, the round's inset and the edge
-    /// splits.
+    /// splits, and a cancelled kernel's.
     fn pair_ring_rounds(
         &mut self,
         kernel: &mut Kernel,
@@ -4114,6 +4115,7 @@ impl OffsetExecutive {
         let unmoved = self.shell_faces().to_vec();
         let (wall, tangency) = (self.offset_distance(), self.tangency_tol_degrees());
         for face in bp1::faces(original, None)? {
+            kernel.check_cancelled(OP_EXTENDED)?;
             if unmoved.contains(&face) || self.is_collapsed_face(face) {
                 continue;
             }
@@ -4123,7 +4125,8 @@ impl OffsetExecutive {
                 continue;
             };
             if beside.iter().any(|&f| self.is_collapsed_face(f))
-                || !inset_face_collapses(kernel, original, face, wall)?
+                || inset_surface(kernel, original, face, wall, self.approximation_tol_3d())?
+                    .is_some()
             {
                 continue;
             }
@@ -6011,12 +6014,12 @@ pub(crate) fn inset_face_collapses(
     face: FaceId,
     wall: f64,
 ) -> Result<bool> {
-    Ok(inset_surface(kernel, original, face, wall)?.is_none())
+    Ok(inset_surface(kernel, original, face, wall, original.tolerance())?.is_none())
 }
 
 /// (not upstream, solidcore#3454) The surface of the inset by `wall` (> 0) of face `face`
-/// of the solid `original`, as the extended inset's executive makes it
-/// ([`inset_face_collapses`]); `None` where the inset leaves no surface.
+/// of the solid `original`, as the extended inset's executive makes it at its approximation
+/// tolerance `tolerance` ([`inset_face_collapses`]); `None` where the inset leaves no surface.
 ///
 /// # Errors
 ///
@@ -6026,12 +6029,11 @@ pub(super) fn inset_surface(
     original: &Brep,
     face: FaceId,
     wall: f64,
+    tolerance: f64,
 ) -> Result<Option<crate::surface::surface::Surface>> {
     let faceuse = select_offset_faceuse(original, face, true, true, OP_EXTENDED)?;
-    let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
-        wall,
-        original.tolerance(),
-    );
+    let creator =
+        crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(wall, tolerance);
     Ok(super::face::build(kernel, &creator, original, faceuse, true)?.0)
 }
 

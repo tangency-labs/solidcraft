@@ -73,7 +73,7 @@
 //! where its radius is at most `d`, as any round does, and its neighbours' offsets are mated
 //! across it. Its two rails are circles too, each cut where a seam ends on it: with the seam of
 //! one neighbour turned clear of a notch, that rail has two arcs and the other one, and no arc
-//! has one opposite. So its rails are cut and paired as a band's are
+//! has a single opposite. So its rails are cut and paired as a band's are
 //! (`OffsetExecutive::pair_ring_rounds`).
 //!
 //! **Sectors of a band** (solidcraft#31609). Where the chamfer between a side and a bottom
@@ -119,6 +119,8 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::query::api_queries::{brep_bounding_box, edge_bounding_box};
 use crate::surface::implicit::{lies_on, off_surface_bound, AnalyticSupport, Implicit};
+use crate::surface::procedural_blend::exact::circle_round_torus;
+use crate::surface::surface::Surface;
 use crate::topology::brep::local_operation::{band_axis, Meridian};
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
@@ -1854,10 +1856,38 @@ fn between_two(b: &Brep, p: FaceId, unmoved: &[FaceId]) -> Result<Option<[FaceId
     Ok((!unmoved.contains(&f1) && !unmoved.contains(&f2)).then_some([f1, f2]))
 }
 
-/// The two neighbours of original face `p` where it runs whole round an axis between them,
-/// tangent to both along every edge (a round of a circular edge), and they are planes,
-/// cylinders, cones or spheres about that axis; `tan_tol_deg` the tangency tolerance and
-/// `unmoved` the faces the offset leaves in place. `None` for any other face.
+/// Whether `s` is a torus about the axis through `origin` along the unit `axis`, its centre
+/// within `tolerance` of the axis and the sine of its tilt at most `ang_tol`: a torus, or the
+/// exact round of a circular edge ([`circle_round_torus`]). A round of a varying radius is none.
+///
+/// # Errors
+///
+/// Those of reading the round's section.
+fn is_torus_about(
+    s: &Surface,
+    origin: Point3,
+    axis: Vec3,
+    tolerance: f64,
+    ang_tol: f64,
+) -> Result<bool> {
+    let (centre, own) = match AnalyticSupport::of(s).map(|a| a.implicit()) {
+        Some(Implicit::Torus { centre, axis, .. }) => (centre, axis),
+        _ => match circle_round_torus(s)? {
+            Some((centre, axis, ..)) => (centre, axis),
+            None => return Ok(false),
+        },
+    };
+    let from = centre - origin;
+    Ok((from - axis * from.dot(axis)).length() <= tolerance
+        && own.cross(axis).length() <= ang_tol * own.length())
+}
+
+/// The two neighbours of original face `p` where it is a torus whole round an axis between
+/// them ([`is_torus_about`]), tangent to both along every edge (a round of a circular edge),
+/// they are planes, cylinders, cones or spheres about that axis, and one of its two circles is
+/// cut into several arcs; `tan_tol_deg` the tangency tolerance and `unmoved` the faces the
+/// offset leaves in place. `None` for any other face: with one arc on each circle, each is the
+/// other's opposite already.
 ///
 /// # Errors
 ///
@@ -1872,20 +1902,32 @@ pub(super) fn ring_round(
     let Some([f1, f2]) = between_two(b, p, unmoved)? else {
         return Ok(None);
     };
+    let mut rails = Vec::new();
+    for e in face4::edges(b, p, None, false, None)? {
+        if !edge::faces(b, e, None)?.iter().all(|&f| f == p) {
+            rails.push(e);
+        }
+    }
+    if rails.len() <= 2 {
+        return Ok(None);
+    }
     let faces = [p, f1, f2];
     let Some((origin, axis)) = band_axis(b, faces)? else {
         return Ok(None);
     };
     let ang_tol = Meridian::axis_tol(b, &faces, origin, b.tolerance())?;
+    let Some(surface) = face2::surface(b, p)? else {
+        return Ok(None);
+    };
+    if !is_torus_about(surface, origin, axis, b.tolerance(), ang_tol)? {
+        return Ok(None);
+    }
     for f in [f1, f2] {
         if meridian_curve(k, b, f, origin, axis, ang_tol)?.is_none() {
             return Ok(None);
         }
     }
-    for e in face4::edges(b, p, None, false, None)? {
-        if edge::faces(b, e, None)?.iter().all(|&f| f == p) {
-            continue;
-        }
+    for e in rails {
         let Some(&u) = edge::edgeuses(b, e, None, None)?.first() else {
             return Ok(None);
         };
