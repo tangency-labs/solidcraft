@@ -1763,6 +1763,78 @@ fn construction_on_a_3d_wire_ignores_its_sketch_plane_and_follows_edits() {
 }
 
 #[test]
+fn plane_through_a_curve_holds_a_round_edge_and_an_ellipse_at_their_centres() {
+    let mut s = part();
+    // The top rim of the cylinder at (60, 0), radius 5, height 10.
+    run(&mut s, "construct.plane.on_curve", json!({"curve": {"edge": [65, 0, 10]}, "name": "Rim"}));
+    let p = plane(&s, "Rim");
+    assert!(near(p.origin, Vec3::new(60.0, 0.0, 10.0)) && parallel(p.normal(), Vec3::Z), "{p:?}");
+    run(&mut s, "construct.plane.on_curve", json!({"curve": {"edge": [65, 0, 10]}, "reverse": true, "name": "Under"}));
+    assert!(near(plane(&s, "Under").normal(), p.normal() * -1.0));
+    // It follows the rim.
+    run(&mut s, "timeline.edit", json!({"feature": "Cylinder1", "set": {"height": "25"}}));
+    assert!(near(plane(&s, "Rim").origin, Vec3::new(60.0, 0.0, 25.0)), "{:?}", plane(&s, "Rim"));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    let curve =
+        run(&mut s, "sketch.ellipse", json!({"center": [30, 20], "major": [45, 20], "minor_radius": 5}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.on_curve", json!({"curve": {"sketch": sketch, "curve": curve}, "name": "Oval"}));
+    let p = plane(&s, "Oval");
+    assert!(near(p.origin, Vec3::new(30.0, 0.0, 20.0)) && parallel(p.normal(), Vec3::Y), "{p:?}");
+}
+
+#[test]
+fn plane_through_a_curve_follows_a_flat_3d_spline_and_fails_while_it_is_bent_out_of_its_plane() {
+    let mut s = crate::session();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    // Every control point has z = x: a plane tilted 45 degrees about Y.
+    let wire = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[0, 0, 0], [10, 20, 10], [30, 25, 30], [40, 0, 40]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.on_curve", json!({"curve": {"sketch": sketch, "curve": wire}, "name": "Tilted"}));
+    let tilted = |s: &Session| {
+        let p = plane(s, "Tilted");
+        assert!(parallel(p.normal(), Vec3::new(1.0, 0.0, -1.0)), "{p:?}");
+        assert!(on_plane(&p, Vec3::new(40.0, 0.0, 40.0)) && on_plane(&p, Vec3::ZERO), "{p:?}");
+    };
+    tilted(&s);
+    let bend = |s: &mut Session, to: Value| {
+        run(s, "sketch.edit", json!({"sketch": sketch}));
+        run(s, "sketch.move3d", json!({"wire": wire, "index": 1, "to": to}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let there = |s: &Session| construction_planes(s).iter().any(|p| p.1 == "Tilted");
+    bend(&mut s, json!([10, 20, 18]));
+    assert!(!there(&s), "a curve that lies in no one plane has lost its plane");
+    // Back in the plane, elsewhere on it.
+    bend(&mut s, json!([15, 30, 15]));
+    tilted(&s);
+    let restored = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    let mut cold = crate::unit::session_with_doc(restored.into());
+    cold.refresh();
+    tilted(&cold);
+}
+
+#[test]
+fn plane_through_a_curve_refuses_a_straight_edge_and_a_curve_in_no_one_plane() {
+    let mut s = part();
+    let straight = s.execute("construct.plane.on_curve", &json!({"curve": {"edge": [20, 0, 0]}})).unwrap_err().to_string();
+    assert!(straight.contains("a straight line lies in many planes"), "{straight}");
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let wire = run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [10, 20, 10], [30, 25, 0], [40, 0, 40]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let twisted = s.execute("construct.plane.on_curve", &json!({"curve": {"sketch": sketch, "curve": wire}})).unwrap_err().to_string();
+    assert!(twisted.contains("does not lie in one plane"), "{twisted}");
+}
+
+#[test]
 fn plane_on_a_3d_wire_moves_with_its_component() {
     let mut s = crate::session();
     run(&mut s, "component.create", json!({"name":"Part","grounded":false}));

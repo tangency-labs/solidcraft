@@ -86,6 +86,9 @@ pub trait Datums: Backend {
         walls: &[Vec3],
         direction_at: impl FnMut(f64) -> Option<Vec3>,
     ) -> Result<Plane, DatumRefused>;
+    /// The plane the whole of `curves` lies in; `None` where they lie in no one plane or span
+    /// none (they run along one line).
+    fn plane_of_curves(&self, curves: &[Curve]) -> Result<Option<Plane>, DatumRefused>;
     /// The point of a face's analytic surface nearest `p`, and its unit normal there.
     fn surface_foot_and_normal(&self, s: FaceSurface, p: Vec3) -> Result<Line, DatumRefused>;
     /// The point where an analytic surface turns towards `towards`, `angle` about its axis.

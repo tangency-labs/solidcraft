@@ -632,6 +632,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
                     "construct.plane.along_path",
                     "construct.plane.perpendicular",
                     "construct.plane.square_to_line",
+                    "construct.plane.on_curve",
                 ],
             },
             CommandGroup {

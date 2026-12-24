@@ -138,6 +138,12 @@ impl Datums for Solidcore {
         plane_of("plane_along_path", od::plane_along_path(arr(origin), arr(tangent), &walls, &directions))
     }
 
+    fn plane_of_curves(&self, curves: &[Curve]) -> Result<Option<Plane>, DatumRefused> {
+        let what = "plane_of_curves";
+        let found = solidcore_ops::curve_plane::plane_of(curves).map_err(|e| err(what, e))?;
+        found.map(|p| Plane::from_normal(vec3(p.origin), vec3(p.normal)).ok_or(DatumRefused::Argument(what))).transpose()
+    }
+
     fn surface_foot_and_normal(&self, s: FaceSurface, p: Vec3) -> Result<Line, DatumRefused> {
         od::surface_foot_and_normal(&analytic(s), arr(p))
             .map(|(foot, normal)| (vec3(foot), vec3(normal)))

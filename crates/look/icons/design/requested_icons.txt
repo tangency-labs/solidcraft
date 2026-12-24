@@ -277,6 +277,7 @@ plane_angle	false
 plane_auto	false
 plane_axis_point	false
 plane_midplane	false
+plane_on_curve	false
 plane_perpendicular	false
 plane_square_to_line	false
 plane_tangent	false

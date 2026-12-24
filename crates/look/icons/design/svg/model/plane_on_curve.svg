@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Plane through curve</title>
+  <path d="M25.9 17.92L56.39 35.52L38.1 46.08L7.61 28.48Z" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="0.1 5"/>
+  <path d="M42.67 38.16C46.21 36.12 44.3 31.71 38.4 28.3C32.51 24.9 24.86 23.8 21.33 25.84C17.79 27.88 19.7 32.29 25.6 35.7C31.49 39.1 39.14 40.2 42.67 38.16Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

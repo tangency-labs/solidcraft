@@ -677,7 +677,7 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
         PlaneRef::Sketch { sketch } => {
             prereqs.insert(sketch.0);
         }
-        PlaneRef::AlongPath { path, .. } => collect_geo_prereqs(path, prereqs, name_to_id, body_producers),
+        PlaneRef::AlongPath { path, .. } | PlaneRef::OnCurve { curve: path } => collect_geo_prereqs(path, prereqs, name_to_id, body_producers),
         _ => {}
     }
 }

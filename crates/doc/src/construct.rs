@@ -2279,12 +2279,47 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             }
             Plane::from_normal(p, tangent).ok_or_else(degenerate)
         }
+        PlaneRef::OnCurve { curve } => plane_on_curve(ctx, curve),
         PlaneRef::ThroughPoint { base, point: at } => {
             let b = ctx.doc.resolve_plane_in(ctx.vals, base, ctx.depth + 1, ctx.component, Some(ctx.st))?;
             Ok(kernel::datum::plane_through_point(&b, point(ctx, at)?)?)
         }
         PlaneRef::Sketch { sketch } => sketch_centre_plane(ctx.st, sketch.0),
         _ => ctx.doc.resolve_plane_in(ctx.vals, p, ctx.depth + 1, ctx.component, Some(ctx.st)),
+    }
+}
+
+/// The plane that holds the whole of a picked edge or sketch curve, proved on its exact curves
+/// ([`kernel::datum::plane_of_curves`]). Its origin is the centre of a circle, arc or ellipse.
+fn plane_on_curve(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
+    let curves: Vec<Curve> = match g {
+        GeoRef::Edge { at, name } => {
+            let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+            let edge = b.body.edge_exact(i).ok_or_else(|| bad("the edge has no exact curve"))?;
+            vec![match (edge.curve, edge.form) {
+                (Curve::SurfaceIntersection { .. }, Some(form)) => form,
+                (curve, _) => curve,
+            }]
+        }
+        GeoRef::SketchCurve { sketch, curve } => sketch_curves(ctx.st, *sketch, curve)?.into_iter().map(|(curve, _)| curve).collect(),
+        _ => return Err(bad("pick a bent edge or sketch curve")),
+    };
+    if let [Curve::Line { .. }] = curves.as_slice() {
+        return Err(bad("a straight line lies in many planes: pick a bent curve, or use Plane Through Two Edges or Plane Through Axis And Point"));
+    }
+    if curves.iter().any(|c| matches!(c, Curve::SurfaceIntersection { .. })) {
+        return Err(bad("the edge was traced where two curved faces meet and has no exact curve to find a plane from"));
+    }
+    let found = kernel::datum::plane_of_curves(&curves)?
+        .ok_or_else(|| bad("the curve does not lie in one plane, or runs straight: pick a flat, bent curve"))?;
+    let centre = |c: &Curve| match c {
+        Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. } => Some(frame.origin),
+        _ => None,
+    };
+    // A round sketch curve comes in pieces, which share their centre.
+    match curves.first().and_then(centre) {
+        Some(at) if curves.iter().all(|c| centre(c) == Some(at)) => Ok(kernel::datum::plane_through_point(&found, at.into())?),
+        _ => Ok(found),
     }
 }
 
@@ -2568,7 +2603,7 @@ impl PlaneRef {
                 v.extend(point.as_deref_mut());
                 v
             }
-            PlaneRef::AlongPath { path, .. } => vec![path.as_mut()],
+            PlaneRef::AlongPath { path, .. } | PlaneRef::OnCurve { curve: path } => vec![path.as_mut()],
             PlaneRef::ThroughPoint { base, point } => {
                 let mut refs = base.refs_mut();
                 refs.push(point.as_mut());

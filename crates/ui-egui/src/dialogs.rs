@@ -6144,6 +6144,7 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             | "construct.plane.three_points"
             | "construct.plane.perpendicular"
             | "construct.plane.square_to_line"
+            | "construct.plane.on_curve"
             | "construct.point.vertex"
             | "construct.point.two_edges"
             | "construct.point.three_planes"
@@ -14372,6 +14373,7 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
             "cmd.construct.plane.square_to_line",
             &[("Line", LINE | CURVES, "line", false), ("Point", POINT, "point", false)],
         ),
+        "construct.plane.on_curve" => ("construct.plane.on_curve", "cmd.construct.plane.on_curve", &[("Curve", CURVE, "curve", false)]),
         _ => return None,
     })
 }
