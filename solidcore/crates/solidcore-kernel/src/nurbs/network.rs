@@ -10327,15 +10327,16 @@ mod tests {
     /// so the row turns back twice, and Stitch refuses the surface. It runs forward for strengths
     /// below 30 / 90 = 0.333: of 0.75, 0.5625, 0.4219, 0.3164 the last is the first.
     ///
-    /// G2: cubic on three spans, knots 1/3 and 2/3: the second row is moved by
-    /// `270 (1/3 + 1/3) / 3 = 60` mm (the faces are flat, no second derivative): speed -1. Forward
-    /// below 30 / 60 = 0.5: 0.75³ = 0.4219.
+    /// G2: cubic on three spans, knots 1/3 and 2/3: the first row is moved by `270 (1/3) / 3 = 30`
+    /// mm, the second by `270 (1/3 + 2/3) / 3 = 90` mm (the faces are flat, no second derivative),
+    /// as far as G1's row, so the same strength is the first.
     ///
     /// The first edge's rows move away from the centre, and are only longer: it keeps strength 1.
     /// The surface still leaves both sheets in their planes, and with no curvature for G2.
     #[test]
     fn a_tangent_too_long_for_the_bend_of_its_side_is_shortened() {
-        for (g, strength) in [(Continuity::G1, 0.316_406_25), (Continuity::G2, 0.421_875)] {
+        let strength = 0.316_406_25;
+        for g in [Continuity::G1, Continuity::G2] {
             let (s, notes) = noted(vec![
                 bent_edge(0.0, 1.0, g, 1.0),
                 bent_edge(270.0, -1.0, g, 1.0),
