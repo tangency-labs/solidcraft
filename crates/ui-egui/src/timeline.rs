@@ -941,7 +941,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if !rule.many {
         v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
-        v.extend(kept_items(doc, id));
+        v.extend(kept_items(&app.session, id));
     }
     v.extend([
         Item::sep(),
@@ -1315,7 +1315,8 @@ fn rebuilt_to_use(app: &SolveApp) -> bool {
 /// rebuilt one.
 pub(crate) fn offer_rebuilt(app: &mut SolveApp, reply: &Value) {
     let says = |w: &Value| w.as_str().is_some_and(|w| w.contains("The body as it was saved is kept"));
-    if reply.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).is_some_and(says) {
+    let one = |w: &Value| w.as_str().is_some_and(|w| w.contains(solidcraft_engine::cmd::KEPT_AS_ONE));
+    if reply.get("warnings").and_then(Value::as_array).is_some_and(|w| w.first().is_some_and(says) || w.iter().any(one)) {
         app.status_use_rebuilt = rebuilt_to_use(app);
         app.notice_frame.status_history = app.undo_history();
     }
@@ -1366,13 +1367,18 @@ pub(crate) fn kept_tip(doc: &Document, id: u64) -> Option<String> {
     Some(if k.base == id { tr!("kept_body.saved_tip", body = &body) } else { tr!("kept_body.remove_tip", body = &body) })
 }
 
-/// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved.
-pub(crate) fn kept_items(doc: &Document, id: u64) -> Vec<Item> {
+/// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved, and of a
+/// join that keeps one body of pieces that only touch because it was saved so.
+pub(crate) fn kept_items(session: &solidcraft_engine::Session, id: u64) -> Vec<Item> {
     use solidcraft_engine::cmd::kept_body::{kept_as_saved, shown_name};
-    let kept = kept_as_saved(doc);
+    let kept = kept_as_saved(&session.doc);
+    let one = session.one_body_as_saved(id);
+    let one =
+        (!one.is_empty()).then(|| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": one })));
     kept.iter()
         .filter(|k| k.remove.is_some() && (k.base == id || k.remove == Some(id)))
         .map(|k| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": [shown_name(&kept, k)] })))
+        .chain(one)
         .collect()
 }
 
