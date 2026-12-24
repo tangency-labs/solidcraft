@@ -8569,7 +8569,24 @@ fn a_dimension_measures_to_the_centre_of_a_slot_and_follows_it() {
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "parameters.change", json!({"name": "top", "expression": "46 mm"}));
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
-    reads(&run(&mut s, "drawing.dimension.inspect", json!({"dimension": up["dimension"]})), 33.0, "33.00");
+    // The sketch solver puts the longer slot where the parameter asks to within its own tolerance:
+    // the dimension reads the middle between the two arc centres exactly as they are.
+    let state = s.model.state();
+    let centres: Vec<f64> = state
+        .sketches
+        .iter()
+        .flat_map(|solved| solved.sketch.curves.iter().map(move |curve| (solved, curve)))
+        .filter_map(|(solved, curve)| match curve.kind {
+            solidcraft_sketch::CurveKind::Arc { c, .. } => solved.sketch.point(c),
+            _ => None,
+        })
+        .filter(|centre| (centre.x - 30.0).abs() < 1.0)
+        .map(|centre| centre.y)
+        .collect();
+    let [one, other] = centres[..] else { panic!("the slot's two arcs: {centres:?}") };
+    let middle = (one + other) / 2.0;
+    assert!((middle - 33.0).abs() < 1e-4, "the slot grew: {centres:?}");
+    reads(&run(&mut s, "drawing.dimension.inspect", json!({"dimension": up["dimension"]})), middle, "33.00");
 }
 
 /// A doorstop seen from the front: a block 40 wide and 30 high with a half-round top of radius 20,
