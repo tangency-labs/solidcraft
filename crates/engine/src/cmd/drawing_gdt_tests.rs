@@ -979,6 +979,34 @@ fn a_flat_faces_tolerance_zone_is_centred_on_it_and_says_what_its_datums_hold() 
     assert_eq!((&reply["held"], &reply["free"]), (&json!(["direction"]), &json!(["position"])));
 }
 
+/// The 0° or 90° of a parallelism or perpendicularity is to the first datum. The box's top has the
+/// normal Z, as its bottom (A) has, and its left side (B) has X: the top is at 0° to A and 90° to B.
+#[test]
+fn a_tolerance_zones_first_datum_decides_whether_its_type_fits() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    datum_on(&mut s, plane, [0.0, 20.0, 15.0]); // B, the left side
+    let cases: [(&str, [&str; 2], Option<&str>); 4] = [
+        ("perpendicularity", ["A", "B"], Some("perpendicularity is for 90° to the first datum, and A is at 0°")),
+        ("perpendicularity", ["B", "A"], None),
+        ("parallelism", ["A", "B"], None),
+        ("parallelism", ["B", "A"], Some("parallelism is for 0° to the first datum, and B is at 90°")),
+    ];
+    for (characteristic, datums, wrong) in cases {
+        let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), characteristic, 0.1, &datums);
+        let reply = zone(&mut s, json!({"frame": id}));
+        if let Some(why) = wrong {
+            assert_no_zone(&reply, "invalid", why);
+            assert_eq!(reply["why"], why, "only the first datum's angle is named");
+            continue;
+        }
+        // With A the zone is parallel to a datum, so its direction is held whichever comes first.
+        assert_middle(&reply, [40.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+        assert_eq!((&reply["held"], &reply["free"]), (&json!(["direction"]), &json!(["position"])), "{characteristic} {datums:?}");
+    }
+}
+
 #[test]
 fn a_placed_parts_tolerance_zone_is_where_that_placement_stands() {
     let mut s = Session::default();
@@ -1081,7 +1109,7 @@ fn a_tolerance_that_gives_no_zone_says_whether_it_is_wrong_or_not_described_yet(
         // The top is parallel to A, and the front square to it.
         (&top, "perpendicularity", &["A"], "invalid", "A is at 0°"),
         (&front, "parallelism", &["A"], "invalid", "A is at 90°"),
-        (&front, "parallelism", &["A", "C"], "invalid", "A is at 90°, C is at 90°"),
+        (&front, "parallelism", &["A", "C"], "invalid", "to the first datum, and A is at 90°"),
     ];
     for (controls, characteristic, datums, status, why) in cases {
         let id = tolerance_on(&mut s, plane, controls.clone(), characteristic, 0.1, datums);

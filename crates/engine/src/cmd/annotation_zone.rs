@@ -6,6 +6,9 @@
 //! The face and the datums are the body's exact planes ([`solidcraft_doc::Document::flat_face`]),
 //! found again by name each time. Nothing is saved or changed.
 //!
+//! Parallelism and perpendicularity are for 0° and 90° to the first datum. A later datum at that
+//! angle doesn't make up for a first one that isn't.
+//!
 //! What the datums hold follows from their directions alone. Orientation tolerances never hold a
 //! zone's position. A flat datum lets the part turn about its normal, so on its own it holds the
 //! direction of a zone parallel to it, and of any other zone only the angle. A second datum that
@@ -35,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(ZONE, "Inspect Toleranc
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<ZoneResult>)
-    .params("frame: id; occurrence?: [occurrence ids from the top down] a placement of the frame's component (default: where the frame's face stands) → the tolerance zone the frame asks for, read off the exact model: {frame, status, why?, datums, shape: between_two_planes, width_mm (the whole width, half on each side of the middle), middle: {point, normal} in the design's frame, angle_deg? (angularity: the model's angle between the face and the first datum), covers: {body, face, path?}, held, free}. held and free say what the datums fix: direction (which way the zone faces), angle (only its angle to the datum), turn (about the datum's normal), position (along the zone's normal). For flatness, parallelism, perpendicularity and angularity of a flat face against flat datum faces. Otherwise there is no zone, and status and why say the reason: lost|ambiguous|suppressed|failed|unmeasurable (the face or a datum isn't found as one face), invalid (the frame can't have a zone as it is, such as perpendicularity with no datum at 90°), not_yet (not described yet). Read-only.")];
+    .params("frame: id; occurrence?: [occurrence ids from the top down] a placement of the frame's component (default: where the frame's face stands) → the tolerance zone the frame asks for, read off the exact model: {frame, status, why?, datums, shape: between_two_planes, width_mm (the whole width, half on each side of the middle), middle: {point, normal} in the design's frame, angle_deg? (angularity: the model's angle between the face and the first datum), covers: {body, face, path?}, held, free}. held and free say what the datums fix: direction (which way the zone faces), angle (only its angle to the datum), turn (about the datum's normal), position (along the zone's normal). For flatness, parallelism, perpendicularity and angularity of a flat face against flat datum faces. Otherwise there is no zone, and status and why say the reason: lost|ambiguous|suppressed|failed|unmeasurable (the face or a datum isn't found as one face), invalid (the frame can't have a zone as it is, such as perpendicularity whose first datum isn't at 90°), not_yet (not described yet). Read-only.")];
 
 /// Two directions within this angle, in degrees, are at the same angle: the kernel's own measure of
 /// parallel edges.
@@ -146,16 +149,16 @@ impl Place<'_> {
         let datums = frame.datums.iter().map(|d| self.flat_datum(d, &own)).collect::<std::result::Result<Vec<_>, _>>()?;
         let angles = datums.iter().map(|d| angle_to(&own, d)).collect::<std::result::Result<Vec<_>, _>>()?;
         let needed = match frame.characteristic {
-            Parallelism => Some((0.0, "parallelism is for 0° to a datum")),
-            Perpendicularity => Some((90.0, "perpendicularity is for 90° to a datum")),
+            Parallelism => Some((0.0, "parallelism is for 0° to the first datum")),
+            Perpendicularity => Some((90.0, "perpendicularity is for 90° to the first datum")),
             _ => None,
         };
+        // The first datum decides: a later one only holds what the first leaves free.
         if let Some((nominal, needs)) = needed
-            && !angles.iter().any(|angle| (angle - nominal).abs() <= SAME_ANGLE)
+            && let (Some(first), Some(angle)) = (datums.first(), angles.first())
+            && (angle - nominal).abs() > SAME_ANGLE
         {
-            let found: Vec<String> =
-                datums.iter().zip(&angles).map(|(d, a)| format!("{} is at {}°", d.letters, (a * 100.0).round() / 100.0)).collect();
-            return Err(NoZone::invalid(format!("{needs}, and {}", found.join(", "))));
+            return Err(NoZone::invalid(format!("{needs}, and {} is at {}°", first.letters, (angle * 100.0).round() / 100.0)));
         }
         let (held, free) = freedoms(&own, &datums);
         Ok(ZoneDescription {
