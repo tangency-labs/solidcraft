@@ -124,6 +124,21 @@ impl DimensionTolerance {
 }
 
 impl DimensionTolerance {
+    /// This tolerance of a dimension of `value`, for where the same size reads `shown`: without its
+    /// sign, or an angle less a half turn (a sketch's 210° between lines 30° apart). Limits move with
+    /// the value, and without the sign what was above it is below: -30° +1°/-2° is 30° +2°/-1°, and
+    /// 210° within 211° and 209° is 30° within 31° and 29°. A fit is the size's, however it reads.
+    #[must_use]
+    pub fn beside(&self, value: f64, shown: f64) -> DimensionTolerance {
+        let moved = shown - value.abs();
+        match *self {
+            DimensionTolerance::PlusMinus { plus, minus } if value < 0.0 => DimensionTolerance::PlusMinus { plus: minus, minus: plus },
+            DimensionTolerance::Limits { upper, lower } if value < 0.0 => DimensionTolerance::Limits { upper: moved - lower, lower: moved - upper },
+            DimensionTolerance::Limits { upper, lower } => DimensionTolerance::Limits { upper: upper + moved, lower: lower + moved },
+            _ => self.clone(),
+        }
+    }
+
     /// What follows a dimension's value on screen: ` ±0.05`, ` +0.1/-0.05`, ` +0.1/+0.05`, ` H7`, or limits as
     /// ` (20.1/19.9)`. `shown` turns an internal value into the shown unit (mm to the design's unit,
     /// radians to degrees). Numbers keep at most four decimals.

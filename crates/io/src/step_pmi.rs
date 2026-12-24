@@ -244,14 +244,15 @@ fn size(bodies: &[&ModelBody], c: &Constraint, faces: Vec<PmiFace>, count: Optio
     })
 }
 
-/// `c`, of value `value`, on what it measures: its role, and its tolerance as deviations or a fit.
-fn annotated(c: &Constraint, measured: PmiMeasured, value: f64) -> Result<PmiDimension, String> {
-    let qualifier = match c.role {
+/// A dimension of value `value` on what it measures: its role `role`, and its tolerance `tolerance`,
+/// which is told beside that value, as deviations or a fit.
+fn annotated(role: DimensionRole, tolerance: Option<&DimensionTolerance>, measured: PmiMeasured, value: f64) -> Result<PmiDimension, String> {
+    let qualifier = match role {
         DimensionRole::Normal => None,
         DimensionRole::Exact => Some(PmiQualifier::Theoretical),
         DimensionRole::Auxiliary => Some(PmiQualifier::Auxiliary),
     };
-    let (deviations, fit) = match &c.tolerance {
+    let (deviations, fit) = match tolerance {
         None => (None, None),
         Some(DimensionTolerance::PlusMinus { plus, minus }) => (Some([*plus, -*minus]), None),
         Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
@@ -280,7 +281,15 @@ fn angle_value(c: &Constraint, value: f64) -> Result<f64, String> {
     Ok(value)
 }
 
-/// A dimension of an ordinary sketch as a STEP dimension, on the faces its sketch made.
+/// A length's value, when STEP can hold it.
+fn length_value(value: f64) -> Result<f64, String> {
+    let value = value.abs();
+    if value > 0.0 { Ok(value) } else { Err("its length is 0; a STEP dimension's length is above 0".into()) }
+}
+
+/// A dimension of an ordinary sketch as a STEP dimension, on the faces its sketch made. A sketch
+/// gives a length or an angle a sign for the way it runs, which STEP has none for: the tolerance is
+/// told again beside the value without it.
 fn sketch_dimension(bodies: &[&ModelBody], pmi: &SketchPmi) -> Result<PmiDimension, String> {
     let c = &pmi.dimension;
     exact_or_toleranced(c)?;
@@ -299,11 +308,13 @@ fn sketch_dimension(bodies: &[&ModelBody], pmi: &SketchPmi) -> Result<PmiDimensi
     };
     let value = c.kind.value().ok_or_else(|| "it has no value".to_owned())?;
     let count = count(c)?;
-    match on {
-        On::Round(named) => annotated(c, size(bodies, c, faces(named)?, count)?, value),
-        On::Between(from, to) => annotated(c, PmiMeasured::Distance { from: end(from)?, to: end(to)? }, value.abs()),
-        On::Angle(from, to) => annotated(c, PmiMeasured::Angle { from: items(from)?, to: items(to)? }, angle_value(c, value)?),
-    }
+    let (measured, shown) = match on {
+        On::Round(named) => (size(bodies, c, faces(named)?, count)?, length_value(value)?),
+        On::Between(from, to) => (PmiMeasured::Distance { from: end(from)?, to: end(to)? }, length_value(value)?),
+        On::Angle(from, to) => (PmiMeasured::Angle { from: items(from)?, to: items(to)? }, angle_value(c, value)?),
+    };
+    let tolerance = c.tolerance.as_ref().map(|t| t.beside(value, shown));
+    annotated(c.role, tolerance.as_ref(), measured, shown)
 }
 
 /// A plane dimension as a STEP dimension: a ⌀ or R on the faces of its circle, or a distance or
@@ -359,7 +370,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     {
         return Err("both its ends are on one model edge; an edge's own length is not written yet".into());
     }
-    annotated(c, measured, value)
+    annotated(c.role, c.tolerance.as_ref(), measured, value)
 }
 
 /// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.

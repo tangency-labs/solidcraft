@@ -1175,6 +1175,175 @@ fn an_angle_of_a_sketch_is_written_between_the_faces_its_lines_made() {
     assert!(text.contains("PLANE_ANGLE_MEASURE(0.5235987755982"), "{text}");
 }
 
+/// The measure called `name` in a STEP file's PMI, the only one: `upper limit`, `nominal value`.
+fn written_measure(text: &str, name: &str) -> f64 {
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains(&format!("'{name}'"))).collect();
+    let [line] = lines.as_slice() else { panic!("{name}: {lines:?}") };
+    line.split_once("_MEASURE(").unwrap().1.split(')').next().unwrap().parse().unwrap()
+}
+
+/// A sketch angle of -30° (30° the other way) is 30° in the file, which has no sign for the way an
+/// angle runs. What was above -30° is below 30°: +1/-2 becomes +2/-1, and the limits -29 and -32
+/// become 32 and 29, 2 above and 1 below. A positive one keeps its tolerance as it is.
+#[test]
+fn a_negative_sketch_angles_tolerance_is_mirrored_with_its_sign_in_step() {
+    for (value, tolerance, [upper, lower]) in [
+        ("30 deg", json!({"plus": 1, "minus": 2}), [1.0, -2.0]),
+        ("-30 deg", json!({"plus": 1, "minus": 2}), [2.0, -1.0]),
+        ("-30 deg", json!({"upper": -29, "lower": -32}), [2.0, -1.0]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"}));
+        let outline = json!({"points": [[0, 0], [60, 0], [60, 34.64101615137754]], "closed": true, "infer": false, "ids": ["base", "rise", "slope"]});
+        run(&mut s, "sketch.line", outline);
+        run(&mut s, "sketch.dimension", json!({"entities": ["base", "slope"], "type": "angle", "value": value, "tolerance": tolerance}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 10}));
+        let (reply, _, text) = pmi_written(&mut s, json!({}));
+        assert_eq!((reply["dimensions"].as_u64(), reply.get("not_written")), (Some(1), None), "{value} {tolerance}: {reply}");
+        for (name, want) in [("nominal value", 30.0), ("upper limit", upper), ("lower limit", lower)] {
+            let got = written_measure(&text, name).to_degrees();
+            assert!((got - want).abs() < 1e-6, "{value} {tolerance}: {name} {got}, not {want}");
+        }
+    }
+}
+
+/// A length of 0 (a bore in line with a step's wall) can't be a STEP dimension, whose length is above
+/// 0: it is listed in `not_written`, and the file is written with the bore's own size.
+#[test]
+fn a_sketch_length_of_zero_is_left_out_of_step_and_the_rest_is_written() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Offset", "expression": "0 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Step"}));
+    let points = json!([[0, 0], [80, 0], [80, 50], [40, 50], [40, 30], [0, 30]]);
+    let ids = json!(["bottom", "right", "top", "step", "ledge", "left"]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 12], "radius": 5, "id": "bore"}));
+    let across =
+        json!({"entities": ["bore.center", "step.start"], "type": "horizontal", "value": "Offset", "tolerance": {"plus": 0.1, "minus": 0.1}});
+    run(&mut s, "sketch.dimension", across);
+    run(&mut s, "sketch.dimension", json!({"entities": ["bore"], "type": "diameter", "value": 10, "tolerance": {"fit": "H7"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Step", "distance": 12}));
+    let listed = pmi_listed(&mut s);
+    assert_eq!((listed[0].2.as_str(), listed[0].4.len(), listed[1].2.as_str()), ("ok", 2, "ok"), "{listed:?}");
+    let (reply, written, _) = pmi_written(&mut s, json!({}));
+    assert_eq!(written, [("diameter".to_owned(), vec!["CYLINDRICAL_SURFACE 5".to_owned()])], "{reply}");
+    let left_out = reply["not_written"].as_array().unwrap();
+    assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("its length is 0"), "{reply}");
+}
+
+/// 100 m from the origin a wall 0.05 beside the dimensioned one is still another wall: from the
+/// lower wall at 100000 to the right side it is on those two faces, not on the upper wall at
+/// 100000.05 as well.
+#[test]
+fn a_sketch_dimension_far_from_the_origin_takes_no_wall_a_little_beside_its_own() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Far"}));
+    let points = json!([[100000, 0], [100080, 0], [100080, 50], [100000.05, 50], [100000.05, 25], [100000, 25]]);
+    let ids = json!(["bottom", "right", "top", "upper", "ledge", "lower"]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
+    let width = json!({"entities": ["lower.start", "right.start"], "type": "horizontal", "value": 80, "tolerance": {"plus": 0.02, "minus": 0.02}});
+    run(&mut s, "sketch.dimension", width);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Far", "distance": 12, "name": "Slab"}));
+    let extrude = s.doc.features.iter().find(|f| f.name == "Slab").unwrap().id;
+    let (_, _, status, why, mut faces) = pmi_listed(&mut s).remove(0);
+    faces.sort();
+    assert_eq!((status.as_str(), faces), ("ok", vec![format!("F{extrude}:side:lower"), format!("F{extrude}:side:right")]), "{why}");
+}
+
+/// A sketch dimension isn't put on the faces of a body a Move or an Align took away from its sketch
+/// yet, and says that and which features moved it, not that the bore is no cylinder. Moved along the
+/// bore's axis alone the faces are still where the sketch has them.
+#[test]
+fn a_sketch_dimension_of_a_body_moved_away_says_which_features_moved_it() {
+    let states = |s: &mut Session| pmi_listed(s).into_iter().map(|(_, _, status, why, _)| (status, why)).collect::<Vec<_>>();
+    let (mut s, _) = toleranced_plate();
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 5], "name": "Lift"}));
+    assert_eq!(states(&mut s), vec![("ok".to_owned(), String::new()); 3]);
+    for (command, params) in [
+        ("solid.move", json!({"bodies": ["Plate"], "translate": [5, 0, 0], "name": "Shift"})),
+        ("solid.align", json!({"bodies": ["Plate"], "from": [0, 0, 0], "to": [5, 0, 0], "name": "Shift"})),
+    ] {
+        run(&mut s, command, params);
+        for (status, why) in states(&mut s) {
+            let said = why.contains("moved away from sketch `Plate` by `Lift`, `Shift`");
+            assert!(status == "unmeasurable" && said, "{command}: {status}: {why}");
+        }
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert!(written.is_empty() && reply["not_written"].as_array().unwrap().len() == 3, "{command}: {reply}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(states(&mut s)[0].0, "ok", "{command} undone");
+    }
+}
+
+/// A construction point only helps to place other things: a length to one that lies on the right side
+/// isn't on that side's face. The centre of the bore is its axis, a construction point or not.
+#[test]
+fn a_sketch_dimension_to_a_construction_point_is_on_no_face_but_a_bores_centre_is_its_axis() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
+    run(&mut s, "sketch.line", outline);
+    run(&mut s, "sketch.point", json!({"point": [80, 20], "id": "mark", "construction": true, "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [40, 25], "id": "middle", "construction": true, "connect": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": "middle", "radius": 10}));
+    for (to, value) in [("mark", 80), ("middle", 40)] {
+        let across = json!({"entities": ["bottom.start", to], "type": "horizontal", "value": value, "tolerance": {"plus": 0.1, "minus": 0.1}});
+        run(&mut s, "sketch.dimension", across);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12}));
+    let listed = pmi_listed(&mut s);
+    assert!(listed[0].2 == "unmeasurable" && listed[0].3.contains("on no face"), "{listed:?}");
+    assert_eq!((listed[1].2.as_str(), listed[1].4.len()), ("ok", 2), "{listed:?}");
+}
+
+/// A suppressed feature that never had the bore doesn't make a bore a later cut took away look
+/// suppressed: the plate and the pin beside it are extruded from one sketch, each from its own
+/// profile, and the pin is suppressed. The plate's own extrude suppressed does.
+#[test]
+fn a_suppressed_feature_of_another_profile_doesnt_hide_a_lost_sketch_dimension() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Both"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 25], "radius": 10, "id": "bore"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [120, 25], "radius": 5}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["bore"], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, at) in [("Slab", [5, 5]), ("Pin", [120, 25])] {
+        let profile = json!({"sketch": "Both", "profiles": [{"point": at}], "distance": 12, "operation": "new", "body_name": name, "name": name});
+        run(&mut s, "solid.extrude", profile);
+    }
+    let status = |s: &mut Session| pmi_listed(s).remove(0).2;
+    run(&mut s, "timeline.suppress", json!({"feature": "Slab"}));
+    assert_eq!(status(&mut s), "suppressed");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pin"}));
+    assert_eq!(status(&mut s), "ok");
+    run(&mut s, "solid.cylinder", json!({"radius": 11, "height": 14, "base": [40, 25, -1], "operation": "cut", "targets": ["Slab"]}));
+    assert_eq!(status(&mut s), "lost");
+}
+
+/// A sheet of three walls, 10 between the outer two, whose left wall is extended 5: the sheet is
+/// built again without its faces' history, so their names are worked out from geometry, and the
+/// dimension is on no face for certain. Before, it is on the two.
+#[test]
+fn a_sketch_dimension_isnt_put_on_faces_named_from_geometry() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Channel"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0], [10, 0], [10, 20]], "infer": false, "ids": ["left", "base", "right"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["base"], "type": "length", "value": 10, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Channel", "curves": ["left", "base", "right"], "distance": 10, "body_name": "Channel"}));
+    let before = pmi_listed(&mut s).remove(0);
+    assert_eq!((before.2.as_str(), before.4.len()), ("ok", 2), "{before:?}");
+    run(&mut s, "surface.extend", json!({"body": "Channel", "edges": [[0, 20, 5]], "distance": "5 mm"}));
+    let after = pmi_listed(&mut s).remove(0);
+    assert!(after.2 == "unmeasurable" && after.3.contains("worked out from geometry") && after.4.is_empty(), "{after:?}");
+}
+
 #[test]
 fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_its_size() {
     // RFC 0025's S1a plate: datums A, B and C, a ⌀12 ±0.05 hole dimension on the Front plane, and

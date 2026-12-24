@@ -5,23 +5,28 @@
 //! A dimension is put on faces its sketch's curves made, found by their persistent names
 //! (`F2:side:c1`, and the pieces of one a later feature cut), and only where they are what it
 //! measures: exact cylinders about its circle, or flat faces square to it through its ends. A copy a
-//! pattern or a mirror made isn't one of them. One that isn't found, or that several bodies fit, says
-//! why instead; it is never put on the nearest face.
+//! pattern or a mirror made isn't one of them, and neither is a face named only from its geometry. One
+//! that isn't found, whose body a Move or an Align took away from its sketch, or that several bodies
+//! fit, says why instead; it is never put on the nearest face.
 
-use cad_geom::vec_geom::{line_point_distance, polyline_distance};
+use cad_geom::vec_geom::polyline_distance;
 use cad_values::{Plane, Vec2, Vec3};
+use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::{FaceSurface, face_surface};
+use solidcraft_kernel::{FaceSurface, face_surface, same_surface};
 use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimFrame, DimensionRole, dim_frame};
 
 use crate::drawing::dimension::{MAX_CANDIDATES, gone};
 use crate::model_ref::{Candidate, ModelFace, Status};
+use crate::name_lookup::on_tolerance;
 use crate::persistent_name::{Base, FaceName, FeatureId, Role, Suffix};
-use crate::{Document, FeatureKind, Model, ModelState, SolvedSketch, naming};
+use crate::{Document, Feature, FeatureKind, Model, ModelBody, ModelState, SolvedSketch, naming, profile_selection_indices_lenient};
 
-/// How far a face may lie from where the sketch has it, mm for each mm of its size and at least:
-/// both come from exact geometry.
+/// How far apart two places in the sketch may be and still be one, mm: well over what its solver
+/// leaves between them. The same wherever the part lies.
 const AGREES: f64 = 1e-6;
+/// How far a line square to the dimension may run along it, mm for each mm of its length.
+const SKEW: f64 = 1e-6;
 /// How near the cosine of the angle between a flat face's normal and the dimension is to 1.
 const SQUARE: f64 = 1.0 - 1e-12;
 
@@ -130,34 +135,35 @@ struct Wall {
     /// Its body and itself, by index.
     body: usize,
     face: usize,
-    /// The curve's id.
+    /// The curve's id, and the feature that made the face from it.
     curve: String,
+    maker: u64,
     surface: Option<FaceSurface>,
 }
 
 /// A solved sketch and the faces of the model its curves made.
 struct Made<'a> {
+    doc: &'a Document,
     model: &'a Model,
     state: &'a ModelState,
     solved: &'a SolvedSketch,
     /// The features built from the sketch.
-    users: Vec<FeatureId>,
+    users: Vec<&'a Feature>,
     walls: Vec<Wall>,
 }
 
 impl<'a> Made<'a> {
-    fn of(doc: &Document, model: &'a Model, state: &'a ModelState, solved: &'a SolvedSketch) -> Made<'a> {
-        let users: Vec<FeatureId> =
-            doc.features.iter().filter(|f| f.kind.input_sketches().contains(&solved.feature)).map(|f| FeatureId(f.id)).collect();
+    fn of(doc: &'a Document, model: &'a Model, state: &'a ModelState, solved: &'a SolvedSketch) -> Made<'a> {
+        let users: Vec<&Feature> = doc.features.iter().filter(|f| f.kind.input_sketches().contains(&solved.feature)).collect();
         let mut walls = Vec::new();
         for (body, b) in state.bodies.iter().enumerate().filter(|(_, b)| !users.is_empty() && !b.body.is_mesh()) {
             for (face, name) in naming::face_names(b).iter().enumerate() {
-                if let Some(curve) = curve_of(name, &users) {
-                    walls.push(Wall { body, face, curve, surface: face_surface(&b.body, face) });
+                if let Some((maker, curve)) = curve_of(name, &users) {
+                    walls.push(Wall { body, face, curve, maker, surface: face_surface(&b.body, face) });
                 }
             }
         }
-        Made { model, state, solved, users, walls }
+        Made { doc, model, state, solved, users, walls }
     }
 
     /// What of the part dimension `c` of the sketch measures, or why that can't be told.
@@ -190,8 +196,7 @@ impl<'a> Made<'a> {
             }
             (ConstraintKind::Angle { a, b, .. }, _) => {
                 let wall = |l: usize| {
-                    let (start, end) = self.line(l)?;
-                    let (start, end) = (self.world(start)?, self.world(end)?);
+                    let (start, end) = self.line_ends(l)?;
                     let square = Plane::new(start, end - start, self.solved.plane.normal()).ok_or_else(no_place)?;
                     self.flat(&square, |curve| curve == l)
                 };
@@ -209,7 +214,7 @@ impl<'a> Made<'a> {
     fn round(&self, curve: usize) -> std::result::Result<On, Status> {
         let found = self.cylinders(curve)?;
         let body = self.one_body(found.iter().map(|w| w.body).collect(), &found)?;
-        Ok(On::Round(found.iter().filter(|w| w.body == body).map(|w| self.named(w)).collect()))
+        Ok(On::Round(found.iter().filter(|w| w.body == body).map(|w| self.named(w)).collect::<std::result::Result<_, _>>()?))
     }
 
     /// The faces circle or arc `curve` made that are cylinders of its radius about its centre.
@@ -220,30 +225,26 @@ impl<'a> Made<'a> {
         else {
             return Err(Status::Unmeasurable("it measures no circle or arc".into()));
         };
-        let (centre, normal, within) = (self.solved.plane.to_world(centre), self.solved.plane.normal(), AGREES * radius.max(1.0));
+        let axis = UnitVec3::from_unit(self.solved.plane.normal()).ok_or_else(no_place)?;
+        let drawn = FaceSurface::Cylinder { origin: self.solved.plane.to_world(centre), axis, radius };
         let made = self.made_by(|c| c == curve)?;
-        let round: Vec<&Wall> = made
-            .into_iter()
-            .filter(|w| match w.surface {
-                // About the same line: a point of its axis is on the circle's, and the tip of its
-                // unit axis from the origin on that line through the origin.
-                Some(FaceSurface::Cylinder { origin, axis, radius: r }) => {
-                    (r - radius).abs() <= within
-                        && line_point_distance(centre, normal, origin) <= within
-                        && line_point_distance(Vec3::ZERO, normal, axis.into()) <= AGREES
-                }
-                _ => false,
-            })
-            .collect();
+        // One surface with the cylinder drawn, as far as its body reaches.
+        let is_drawn = |w: &Wall| {
+            let (Some(b), Some(surface)) = (self.state.bodies.get(w.body), &w.surface) else { return false };
+            b.body.exact_bounds().is_ok_and(|reach| same_surface(surface, &drawn, on_tolerance(b), &reach))
+        };
+        let round: Vec<&Wall> = made.iter().copied().filter(|w| is_drawn(w)).collect();
         if round.is_empty() {
-            let id = self.id(curve);
-            return Err(Status::Unmeasurable(format!("the face curve `{id}` made is not a cylinder of the sketch's radius (a tapered one is not)")));
+            let cylinders = made.iter().copied().filter(|w| matches!(w.surface, Some(FaceSurface::Cylinder { .. })));
+            let what = "is not a cylinder of the sketch's radius where the sketch has it (a tapered or moved one is not)";
+            return Err(self.astray(cylinders, format!("the face curve `{}` made {what}", self.id(curve))));
         }
         Ok(round)
     }
 
     /// What of the part lies at sketch point `p`, for a length running `along` there: the axis of the
-    /// circle it is the centre of, else the flat faces through it square to the length.
+    /// circle it is the centre of, else, unless it is a construction point, the flat faces through it
+    /// square to the length.
     fn ends_at(&self, p: usize, along: Vec3) -> std::result::Result<Ends<'_>, Status> {
         let sketch = &self.solved.sketch;
         let at = self.world(p)?;
@@ -270,44 +271,46 @@ impl<'a> Made<'a> {
         if let Some(found) = axis(true) {
             return Ok(found);
         }
+        // A construction point stands for itself, whatever it lies on.
+        if sketch.points.get(p).is_some_and(|point| point.construction) {
+            return Err(why.unwrap_or_else(no_place));
+        }
         let square = Plane::from_normal(at, along).ok_or_else(no_place)?;
-        let through = |curve: usize| match self.line(curve).map(|(a, b)| (self.world(a), self.world(b))) {
-            Ok((Ok(a), Ok(b))) => polyline_distance(at, &[a, b]) <= AGREES * at.len().max(1.0),
-            _ => false,
-        };
+        let through = |curve: usize| self.line_ends(curve).is_ok_and(|(a, b)| polyline_distance(at, &[a, b]) <= AGREES);
         match self.flat(&square, through) {
             Ok(found) => Ok(found),
             Err(status) => axis(false).ok_or(why.unwrap_or(status)),
         }
     }
 
-    /// The flat faces on the plane `square` that the lines `wanted` made.
+    /// The flat faces that the lines `wanted` made square to the normal of `square`, a plane through
+    /// those lines.
     fn flat(&self, square: &Plane, wanted: impl Fn(usize) -> bool) -> std::result::Result<Ends<'_>, Status> {
-        let on = |p: Vec3| square.height(p).abs() <= AGREES * p.len().max(1.0);
-        let lines: Vec<usize> = (0..self.solved.sketch.curves.len())
-            .filter(|l| wanted(*l) && !self.solved.sketch.curves.get(*l).is_none_or(|c| c.construction))
-            .filter(|l| match self.line(*l).map(|(a, b)| (self.world(a), self.world(b))) {
-                Ok((Ok(a), Ok(b))) => on(a) && on(b),
-                _ => false,
-            })
-            .collect();
+        let drawn = |l: usize| self.solved.sketch.curves.get(l).is_some_and(|c| !c.construction && !c.centerline);
+        let across = |l: usize| self.line_ends(l).is_ok_and(|(a, b)| (square.height(b) - square.height(a)).abs() <= SKEW * a.dist(b));
+        let lines: Vec<usize> = (0..self.solved.sketch.curves.len()).filter(|l| wanted(*l) && drawn(*l) && across(*l)).collect();
         if lines.is_empty() {
             return Err(no_place());
         }
         let made = self.made_by(|curve| lines.contains(&curve))?;
-        let flat: Vec<&Wall> = made
-            .into_iter()
-            .filter(|w| match w.surface {
-                Some(FaceSurface::Plane { normal, point }) => {
-                    let (normal, within) = (Vec3::from(normal), AGREES * point.len().max(1.0));
-                    [normal, -normal].iter().any(|n| square.matches_oriented_face(point, *n, SQUARE, within))
-                }
-                _ => false,
+        // Compared where the sketch has the line that made it, by the body's own tolerance: how far
+        // the face's plane is given from there, or the part lies from the origin, doesn't count.
+        let is_drawn = |w: &Wall| {
+            let (Some(b), Some(FaceSurface::Plane { normal, point })) = (self.state.bodies.get(w.body), &w.surface) else { return false };
+            let (Some(face), Some(line)) = (Plane::from_normal(*point, *normal), lines.iter().find(|l| self.id(**l) == w.curve)) else {
+                return false;
+            };
+            let along = square.normal();
+            self.line_ends(*line).is_ok_and(|(from, to)| {
+                [along, -along].iter().any(|n| [from, to].iter().all(|at| face.matches_oriented_face(*at, *n, SQUARE, on_tolerance(b))))
             })
-            .collect();
+        };
+        let flat: Vec<&Wall> = made.iter().copied().filter(|w| is_drawn(w)).collect();
         if flat.is_empty() {
             let ids = lines.iter().map(|l| format!("`{}`", self.id(*l))).collect::<Vec<_>>().join(", ");
-            return Err(Status::Unmeasurable(format!("the face curve {ids} made is not flat and square to it (a tapered one is not)")));
+            let planes = made.iter().copied().filter(|w| matches!(w.surface, Some(FaceSurface::Plane { .. })));
+            let what = "is not flat and square to it where the sketch has it (a tapered or moved one is not)";
+            return Err(self.astray(planes, format!("the face curve {ids} made {what}")));
         }
         Ok(Ends::Flat(flat))
     }
@@ -316,7 +319,7 @@ impl<'a> Made<'a> {
     /// centres, `(value, apart)`: a length along x or y alone isn't between them.
     fn between(&self, from: Ends<'_>, to: Ends<'_>, centres: Option<(f64, f64)>) -> std::result::Result<On, Status> {
         if let (Ends::Axis(_), Ends::Axis(_), Some((value, apart))) = (&from, &to, centres)
-            && (value.abs() - apart).abs() > AGREES * apart.max(1.0)
+            && (value.abs() - apart).abs() > AGREES
         {
             let why = "it measures along one direction between two axes that are farther apart; only their whole distance is on the part";
             return Err(Status::Unmeasurable(why.into()));
@@ -329,11 +332,11 @@ impl<'a> Made<'a> {
         let end = |ends: &Ends<'_>| {
             let mut walls = ends.walls().iter().filter(|w| w.body == body).map(|w| self.named(w));
             match ends {
-                Ends::Flat(_) => Some(End::Flat(walls.collect())),
-                Ends::Axis(_) => walls.next().map(End::Axis),
+                Ends::Flat(_) => walls.collect::<std::result::Result<_, _>>().map(End::Flat),
+                Ends::Axis(_) => walls.next().unwrap_or_else(|| Err(no_place())).map(End::Axis),
             }
         };
-        let (Some(from), Some(to)) = (end(&from), end(&to)) else { return Err(no_place()) };
+        let (from, to) = (end(&from)?, end(&to)?);
         if from == to {
             return Err(Status::Unmeasurable("both its ends are on one face".into()));
         }
@@ -357,24 +360,70 @@ impl<'a> Made<'a> {
     }
 
     /// The faces the curves `wanted` (by index) made. None left is lost, with the features that
-    /// made them suppressed or failed when that is why.
+    /// can have made them suppressed or failed when that is why.
     fn made_by(&self, wanted: impl Fn(usize) -> bool) -> std::result::Result<Vec<&Wall>, Status> {
         let ids: Vec<&str> = self.solved.sketch.curves.iter().enumerate().filter(|(i, _)| wanted(*i)).map(|(_, c)| c.id.as_str()).collect();
         let made: Vec<&Wall> = self.walls.iter().filter(|w| ids.contains(&w.curve.as_str())).collect();
         if made.is_empty() {
-            let ids = ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ");
-            return Err(gone(self.model, &self.users, format!("no face curve {ids} of sketch `{}` made is on the part now", self.solved.name)));
+            let lost = ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ");
+            let lost = format!("no face curve {lost} of sketch `{}` made is on the part now", self.solved.name);
+            return Err(gone(self.model, &self.makers(&ids), lost));
         }
         Ok(made)
     }
 
-    fn named(&self, wall: &Wall) -> ModelFace {
-        let (body, origin_feature, name) = self
-            .state
-            .bodies
-            .get(wall.body)
-            .map_or_else(Default::default, |b| (b.name.clone(), b.feature, naming::face_names(b).get(wall.face).cloned().unwrap_or_default()));
-        ModelFace { body, origin_feature, name, path: Vec::new() }
+    /// The features that can have made a face of one of the curves `ids`: not one built from other
+    /// profiles of the sketch alone. All of them when none is known to take such a curve.
+    fn makers(&self, ids: &[&str]) -> Vec<FeatureId> {
+        let takes = |f: &Feature| {
+            let sels = f.kind.profile_sels();
+            let mut own = sels.iter().filter(|(sketch, _)| *sketch == self.solved.feature).peekable();
+            own.peek().is_none()
+                || own.any(|(_, sel)| {
+                    // A selection that finds no profile now can have been of any.
+                    let Ok((profiles, _)) = profile_selection_indices_lenient(self.solved, sel) else { return true };
+                    let mut curves = profiles
+                        .iter()
+                        .filter_map(|i| self.solved.profiles.get(*i))
+                        .flat_map(|p| p.outer_curves.iter().chain(p.hole_curves.iter().flatten()));
+                    curves.any(|c| ids.contains(&c.as_str()))
+                })
+        };
+        let makers: Vec<FeatureId> = self.users.iter().filter(|f| takes(f)).map(|f| FeatureId(f.id)).collect();
+        if makers.is_empty() { self.users.iter().map(|f| FeatureId(f.id)).collect() } else { makers }
+    }
+
+    /// Why none of the faces `made` is where the sketch has it: the features that moved their body
+    /// since, by name, else `what`.
+    fn astray<'w>(&self, made: impl Iterator<Item = &'w Wall>, what: String) -> Status {
+        let live = |f: &Feature| self.model.results.iter().any(|r| r.id == f.id && !r.skipped && r.error.is_none());
+        let movers = |w: &Wall| -> Vec<String> {
+            let Some(body) = self.state.bodies.get(w.body) else { return Vec::new() };
+            let since = self.doc.features.iter().skip_while(|f| f.id != w.maker);
+            since.filter(|f| moves(&f.kind, body) && live(f)).map(|f| format!("`{}`", f.name)).collect()
+        };
+        Status::Unmeasurable(match made.map(movers).find(|by| !by.is_empty()) {
+            Some(by) => format!(
+                "its body was moved away from sketch `{}` by {}, and a sketch dimension isn't put on a moved body's faces yet",
+                self.solved.name,
+                by.join(", ")
+            ),
+            None => what,
+        })
+    }
+
+    /// `wall` by its persistent name, when that follows the model's history: a face named from its
+    /// geometry can be another than the one the curve made.
+    fn named(&self, wall: &Wall) -> std::result::Result<ModelFace, Status> {
+        let b = self.state.bodies.get(wall.body).ok_or_else(no_place)?;
+        let name = naming::face_names(b).get(wall.face).cloned().unwrap_or_default();
+        if !naming::face_name_exact(b, wall.face) {
+            return Err(Status::Unmeasurable(format!(
+                "the name of its face `{name}` is worked out from geometry, so whether curve `{}` made that face can't be told for certain",
+                wall.curve
+            )));
+        }
+        Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: Vec::new() })
     }
 
     fn id(&self, curve: usize) -> &str {
@@ -387,6 +436,12 @@ impl<'a> Made<'a> {
             Some(CurveKind::Line { a, b }) => Ok((*a, *b)),
             _ => Err(no_place()),
         }
+    }
+
+    /// Where line `curve` runs from and to.
+    fn line_ends(&self, curve: usize) -> std::result::Result<(Vec3, Vec3), Status> {
+        let (a, b) = self.line(curve)?;
+        Ok((self.world(a)?, self.world(b)?))
     }
 
     fn world(&self, p: usize) -> std::result::Result<Vec3, Status> {
@@ -419,14 +474,24 @@ fn no_place() -> Status {
     Status::Unmeasurable("one of its ends is on no face its sketch made: a flat one square to it, or a circle's".into())
 }
 
-/// The sketch curve that made the face named `name`, when one of `users` made it from a curve: a
-/// piece of such a face too, but no copy a pattern or mirror made of it.
-fn curve_of(name: &str, users: &[FeatureId]) -> Option<String> {
+/// Whether a feature `kind` moves `body` in place, by its name or by the feature that made it.
+fn moves(kind: &FeatureKind, body: &ModelBody) -> bool {
+    match kind {
+        FeatureKind::Move { bodies, body_features, copy: false, .. } | FeatureKind::Align { bodies, body_features, .. } => {
+            bodies.iter().any(|b| b.0 == body.name) || body_features.iter().any(|f| f.0 == body.feature)
+        }
+        _ => false,
+    }
+}
+
+/// The sketch curve that made the face named `name`, after the one of `users` that made it from the
+/// curve: a piece of such a face too, but no copy a pattern or mirror made of it.
+fn curve_of(name: &str, users: &[&Feature]) -> Option<(u64, String)> {
     match FaceName::parse(name).ok()? {
         FaceName { base: Base::Made { feature, role: Role::Side { curve, .. } }, suffixes }
-            if users.contains(&feature) && !suffixes.iter().any(|s| matches!(s, Suffix::Copy { .. })) =>
+            if users.iter().any(|f| f.id == feature.0) && !suffixes.iter().any(|s| matches!(s, Suffix::Copy { .. })) =>
         {
-            Some(curve)
+            Some((feature.0, curve))
         }
         _ => None,
     }
