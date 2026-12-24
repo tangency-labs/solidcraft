@@ -2563,6 +2563,121 @@ fn a_saved_mesh_section_without_scan_fit_mark_keeps_following_extrude_edits() {
     assert!((pad_height(&opened) - 6.0).abs() < 1e-3, "height after compute_all: {}", pad_height(&opened));
 }
 
+/// A 300 × 200 mm flat-shaded mesh plate with 0.002 mm noise and ~2 mm sample spacing must keep a
+/// 0.5 mm step and a 0.5 mm notch in its lower edge rather than flattening them away.
+#[test]
+fn a_plate_mesh_section_at_low_noise_keeps_small_step_and_notch() {
+    let build_outline = |corners: &[[f64; 2]]| -> Vec<([f64; 2], [f64; 2])> {
+        let mut outline = Vec::new();
+        for w in corners.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.det_hypot(dy);
+            let normal = [dy / len, -dx / len];
+            let steps = (len / 2.0).round().max(1.0) as usize;
+            for k in 0..steps {
+                let t = k as f64 / steps as f64;
+                outline.push(([a[0] + dx * t, a[1] + dy * t], normal));
+            }
+        }
+        outline
+    };
+    let assert_corners = |si: &Value, expected_corners: &[[f64; 2]], expected_lines: usize, label: &str| {
+        assert!(ends_meet(si), "{label}: {si}");
+        let curves = si["curves"].as_array().unwrap();
+        assert!(
+            curves.len() >= expected_lines && curves.len() <= expected_lines + 2 && curves.iter().all(|c| c["type"] == "line"),
+            "{label}: expected ~{expected_lines} lines, got {} in {si}",
+            curves.len()
+        );
+        for corner in expected_corners {
+            let found = curves
+                .iter()
+                .any(|c| [at(&c["start_at"]), at(&c["end_at"])].into_iter().any(|end| (end[0] - corner[0]).det_hypot(end[1] - corner[1]) <= 0.02));
+            assert!(found, "{label}: missing corner {corner:?} in {si}");
+        }
+    };
+
+    let step_corners = [[0., 0.], [150., 0.], [150., 0.5], [300., 0.5], [300., 200.], [0., 200.], [0., 0.]];
+    let mut s_step = noisy_extruded_mesh(&build_outline(&step_corners), 40.0, 20, 0.002);
+    let si_step = fit_section_at(&mut s_step, "Mesh", 21.0);
+    assert_corners(&si_step, &step_corners[..6], 6, "0.5 mm step");
+
+    let tiny_step_corners = [[0., 0.], [150., 0.], [150., 0.1], [300., 0.1], [300., 200.], [0., 200.], [0., 0.]];
+    let mut s_tiny = noisy_extruded_mesh(&build_outline(&tiny_step_corners), 40.0, 20, 0.002);
+    let si_tiny = fit_section_at(&mut s_tiny, "Mesh", 21.0);
+    assert_corners(&si_tiny, &tiny_step_corners[..6], 6, "0.1 mm step");
+
+    let notch_corners = [[0., 0.], [140., 0.], [140., 0.5], [160., 0.5], [160., 0.], [300., 0.], [300., 200.], [0., 200.], [0., 0.]];
+    let mut s_notch = noisy_extruded_mesh(&build_outline(&notch_corners), 40.0, 20, 0.002);
+    let si_notch = fit_section_at(&mut s_notch, "Mesh", 21.0);
+    assert_corners(&si_notch, &notch_corners[..8], 8, "0.5 mm notch");
+
+    let rib_corners = [[0., 0.], [140., 0.], [140., -0.5], [160., -0.5], [160., 0.], [300., 0.], [300., 200.], [0., 200.], [0., 0.]];
+    let mut s_rib = noisy_extruded_mesh(&build_outline(&rib_corners), 40.0, 20, 0.002);
+    let si_rib = fit_section_at(&mut s_rib, "Mesh", 21.0);
+    assert_corners(&si_rib, &rib_corners[..8], 8, "0.5 mm rib");
+}
+
+/// Repairing an intersect link from a box onto a noisy flat-shaded rounded-rectangle mesh must
+/// copy `scan_fit` from the new link so the repaired link keeps its 4 lines + 4 arcs across
+/// refresh and recompute.
+#[test]
+fn repair_link_onto_noisy_mesh_copies_scan_fit_mark() {
+    let mut s = noisy_rounded_rect(0.05);
+    run(&mut s, "solid.box", json!({"origin": [250, 0, 0], "length": 40, "width": 40, "height": 40, "body_name": "Box"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "21 mm"}));
+    let sketch_id = s.active_sketch.unwrap();
+    let link_id = run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Box"}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    assert!(!s.doc.sketch(sketch_id).unwrap().link(&link_id).unwrap().scan_fit);
+
+    run(&mut s, "sketch.repair_link", json!({"link": link_id, "ref": {"body": "Mesh"}}));
+    assert!(s.doc.sketch(sketch_id).unwrap().link(&link_id).unwrap().scan_fit, "repaired link must copy scan_fit");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.compute_all", json!({}));
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch_id}));
+    let si = inspect(&mut s);
+    let curves = si["curves"].as_array().unwrap();
+    let lines = curves.iter().filter(|c| c["type"] == "line").count();
+    let arcs = curves.iter().filter(|c| c["type"] == "arc").count();
+    assert_eq!((lines, arcs, curves.len()), (4, 4, 8), "repaired link lost scan_fit after recompute: {si}");
+}
+
+/// In a design saved before `scan_fit` existed (unmarked intersect link to a mesh section),
+/// picking the same mesh again with `sketch.intersect` is still refused as already intersected
+/// rather than laying a second scan-fitted outline on top of the old curves.
+#[test]
+fn intersecting_an_unmarked_saved_mesh_section_again_is_refused() {
+    let mut s = noisy_rounded_rect(0.05);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "21 mm"}));
+    let sketch_id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Mesh"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Simulate a 0.70.0 saved link without `scan_fit` and refresh to its legacy chord curves.
+    let before = s.model.state_before(sketch_id);
+    let plane = cad_values::Plane { origin: cad_values::Vec3::new(0., 0., 21.), ..cad_values::Plane::XY };
+    let doc_snap = s.doc.clone();
+    let legacy_count = {
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut s.doc_mut().feature_mut(sketch_id).unwrap().kind else {
+            panic!("expected sketch");
+        };
+        sketch.links[0].scan_fit = false;
+        solidcraft_doc::project::refresh_links(&doc_snap, &std::collections::BTreeMap::new(), &before, &plane, sketch).unwrap();
+        assert!(sketch.curves.len() > 8, "premise: legacy fit has more than 8 curves");
+        sketch.curves.len()
+    };
+    run(&mut s, "timeline.compute_all", json!({}));
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch_id}));
+    let err = s.execute("sketch.intersect", &json!({"refs": [{"body": "Mesh"}]})).unwrap_err().to_string();
+    assert!(err.contains("already intersected into this sketch"), "{err}");
+    assert!(err.contains("intersected reference"), "{err}");
+    assert_eq!(s.doc.sketch(sketch_id).unwrap().curves.len(), legacy_count, "refused intersect must not add a second outline");
+    assert_eq!(s.doc.sketch(sketch_id).unwrap().links.len(), 1);
+}
+
 #[test]
 fn three_d_sketch_curves() {
     use solidcraft_kernel::api::eval::CurveEval as _;

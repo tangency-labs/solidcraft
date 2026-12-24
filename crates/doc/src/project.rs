@@ -970,7 +970,22 @@ pub fn resolve_at(
     src: &LinkSource,
     frame: Option<&(u64, crate::Mat)>,
 ) -> Result<Resolved> {
-    resolve_omitting(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new())
+    resolve_at_fit(doc, vals, st, plane, kind, src, frame, true)
+}
+
+/// [`resolve_at`] choosing whether a flat-shaded mesh section uses [`ChainFit::Scan`] (`scan_fit`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_at_fit(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    plane: &Plane,
+    kind: LinkKind,
+    src: &LinkSource,
+    frame: Option<&(u64, crate::Mat)>,
+    scan_fit: bool,
+) -> Result<Resolved> {
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit)
 }
 
 /// [`resolve_at`] leaving out the face edges `skip` (indices in the source body's mesh): the
@@ -3534,8 +3549,24 @@ pub fn resolve_placed(
     source: &LinkSource,
     placement: &LinkPlacement,
 ) -> Result<(Resolved, Mat)> {
+    resolve_placed_fit(doc, vals, placed, plane, kind, source, placement, true)
+}
+
+/// [`resolve_placed`] choosing whether a flat-shaded mesh section uses [`ChainFit::Scan`]
+/// (`scan_fit`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_placed_fit(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    placed: Placed,
+    plane: &Plane,
+    kind: LinkKind,
+    source: &LinkSource,
+    placement: &LinkPlacement,
+    scan_fit: bool,
+) -> Result<(Resolved, Mat)> {
     let (source, relative) = placed_source(doc, placed, source, None, placement)?;
-    let mut r = resolve(doc, vals, placed.raw, &plane_in_source(&relative, plane)?, kind, &source)?;
+    let mut r = resolve_at_fit(doc, vals, placed.raw, &plane_in_source(&relative, plane)?, kind, &source, None, scan_fit)?;
     map_wires(&mut r, &relative);
     Ok((r, relative))
 }
@@ -6855,9 +6886,36 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
             }
         };
         // Noise can turn two short segments sharply even on a flat wall, while a mesh cut crossing
-        // a triangle diagonal can place a sample very close to a real corner. Call a turn noise
-        // only when `p[i]` stays within `tol` of its immediate chord and the turn measured several
-        // tolerances before and after `p[i]` is small.
+        // a triangle diagonal can place a sample very close to a real corner. Estimate the chain's
+        // actual noise from the median distance of each point to the segment between its two
+        // neighbours, and call a turn noise only when `p[i]` stands off by no more than a few
+        // times that (never more than `tol`) and the turn measured several tolerances before and
+        // after `p[i]` is small.
+        let noise_tol = if mode == ChainFit::Scan {
+            let count = if closed { n.saturating_sub(1) } else { n };
+            let mut offsets: Vec<f64> = (0..count)
+                .filter_map(|i| {
+                    let b = *p.get(i)?;
+                    let prev = *p.get(prev_idx(i)?)?;
+                    let next = *p.get(next_idx(i)?)?;
+                    plain_distance(&LinkGeom::Line(prev, next), b)
+                })
+                .collect();
+            if offsets.is_empty() {
+                0.0
+            } else {
+                offsets.sort_by(f64::total_cmp);
+                let mid = offsets.len() / 2;
+                let median = if offsets.len().is_multiple_of(2) {
+                    0.5 * (offsets.get(mid.saturating_sub(1)).copied().unwrap_or(0.0) + offsets.get(mid).copied().unwrap_or(0.0))
+                } else {
+                    offsets.get(mid).copied().unwrap_or(0.0)
+                };
+                (6.0 * median).min(tol)
+            }
+        } else {
+            0.0
+        };
         let noise = |i: usize| {
             if mode != ChainFit::Scan {
                 return false;
@@ -6866,7 +6924,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
             let (Some(prev), Some(next)) = (prev_idx(i).and_then(|k| p.get(k)).copied(), next_idx(i).and_then(|k| p.get(k)).copied()) else {
                 return false;
             };
-            if !plain_distance(&LinkGeom::Line(prev, next), b).is_some_and(|d| d <= tol) {
+            if !plain_distance(&LinkGeom::Line(prev, next), b).is_some_and(|d| d <= noise_tol) {
                 return false;
             }
             let reach = 5.0 * tol;
@@ -7285,6 +7343,82 @@ mod exact_loop_tests {
             for end in [a, b] {
                 assert!(corners.iter().any(|c| c.dist(*end) < 1e-6), "tilted corner end {end:?} in {out:?}");
             }
+        }
+    }
+
+    /// A small real step or notch (0.5 mm) on a large plate (300 × 200 mm) with 0.002 mm noise
+    /// must not be flattened by the scan noise filter even though 0.5 mm is below the part-size
+    /// tolerance (`size * 2e-3 ≈ 0.72 mm`).
+    #[test]
+    fn small_step_and_notch_stay_sharp_at_low_noise_in_scan_fit() {
+        let jitter = |k: usize| -> f64 {
+            let v = ((k as f64 * 12.9898 + 78.233).det_sin() * 43758.5453).fract();
+            2.0 * v - 1.0
+        };
+        let sample = |verts: &[Vec2], amp: f64| -> Vec<Vec2> {
+            let mut pts = Vec::new();
+            let mut idx = 0usize;
+            for w in verts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let len = a.dist(b);
+                let n = (len / 2.0).round().max(1.0) as usize;
+                let d = (b - a) / len;
+                let normal = Vec2::new(d.y, -d.x);
+                for k in 0..n {
+                    let t = k as f64 / n as f64;
+                    let p = a.lerp(b, t) + normal * (amp * jitter(idx));
+                    idx += 1;
+                    pts.push(p);
+                }
+            }
+            if let Some(&first) = pts.first() {
+                pts.push(first);
+            }
+            pts
+        };
+        let tol = 360.555 * 2e-3;
+        // 300 × 200 mm plate with a 0.5 mm step in its lower edge.
+        let step_corners = [
+            Vec2::new(0., 0.),
+            Vec2::new(150., 0.),
+            Vec2::new(150., 0.5),
+            Vec2::new(300., 0.5),
+            Vec2::new(300., 200.),
+            Vec2::new(0., 200.),
+            Vec2::new(0., 0.),
+        ];
+        let step_pts = sample(&step_corners, 0.002);
+        let mut step_out = Vec::new();
+        fit_chain_with_arcs(&step_pts, Some(tol), &mut step_out, ChainFit::Scan);
+        assert_eq!(step_out.len(), 6, "expected 6 lines for 0.5 mm step, got {step_out:?}");
+        for corner in &step_corners[..6] {
+            assert!(
+                step_out.iter().any(|g| matches!(g, LinkGeom::Line(a, b) if a.dist(*corner) <= 0.01 || b.dist(*corner) <= 0.01)),
+                "missing step corner {corner:?} in {step_out:?}"
+            );
+        }
+
+        // 300 × 200 mm plate with a 0.5 mm deep, 20 mm wide notch in its lower edge.
+        let notch_corners = [
+            Vec2::new(0., 0.),
+            Vec2::new(140., 0.),
+            Vec2::new(140., 0.5),
+            Vec2::new(160., 0.5),
+            Vec2::new(160., 0.),
+            Vec2::new(300., 0.),
+            Vec2::new(300., 200.),
+            Vec2::new(0., 200.),
+            Vec2::new(0., 0.),
+        ];
+        let notch_pts = sample(&notch_corners, 0.002);
+        let mut notch_out = Vec::new();
+        fit_chain_with_arcs(&notch_pts, Some(tol), &mut notch_out, ChainFit::Scan);
+        assert_eq!(notch_out.len(), 8, "expected 8 lines for 0.5 mm notch, got {notch_out:?}");
+        for corner in &notch_corners[..8] {
+            assert!(
+                notch_out.iter().any(|g| matches!(g, LinkGeom::Line(a, b) if a.dist(*corner) <= 0.01 || b.dist(*corner) <= 0.01)),
+                "missing notch corner {corner:?} in {notch_out:?}"
+            );
         }
     }
 }
