@@ -57,7 +57,8 @@
 //!   (a rim round's circle starts away from the hole that cuts it) is one rail
 //!   (`one_line_rail`). Nor (solidcraft#38796): the fork blends every edge where such a
 //!   blend's two faces meet once it is off, also one where they met before, which was sharp
-//!   (the other stretch of a rim two notches cut). That edge stays sharp (`sharp_edges_of`).
+//!   (the other stretch of a rim two notches cut). That edge stays sharp (`sharp_edges_of`), and
+//!   a blend that ends part way along such an edge is refused: put back, it would not end there.
 //! - **Features standing on a blend** (not in the fork, #22810): a boss or pad standing on a
 //!   moved plane across the contact line of a round on it, its underside on that plane
 //!   overhanging the round, comes off first (the defeature, its footprint capped with the
@@ -4716,7 +4717,7 @@ impl Stretch {
         self.curve.evaluate_point(k, self.over.mid())
     }
 
-    /// The parameter where this stretch passes nearest `at`; within `tol` of it for
+    /// Where this stretch passes nearest `at`; within `tol` of it for
     /// [`SolverOperation::Intersect`]. `None` where there is none or it is not found.
     fn foot(
         &self,
@@ -4724,13 +4725,14 @@ impl Stretch {
         at: crate::math::Point3,
         tol: f64,
         op: SolverOperation,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<crate::math::Point3>> {
         let dropped = self
             .curve
             .drop_point(k, &self.over, at, None, tol, None, op);
-        Ok(crate::error::ignored(dropped)?
+        crate::error::ignored(dropped)?
             .filter(|d| d.success)
-            .map(|d| d.parameter))
+            .map(|d| self.curve.evaluate_point(k, d.parameter))
+            .transpose()
     }
 
     /// Whether the middle of `other` lies on this stretch.
@@ -4740,21 +4742,42 @@ impl Stretch {
         Ok(foot.is_some())
     }
 
-    /// Whether this stretch runs beside the middle of `other`: passes nearest it between its own
-    /// ends.
-    fn runs_beside(&self, k: &Kernel, other: &Self) -> Result<bool> {
-        let foot = self.foot(k, other.middle(k)?, self.tol, SolverOperation::Minimize)?;
-        let Some(foot) = foot else {
-            return Ok(false);
+    /// Where this stretch passes nearest `at`, if that is between its own ends.
+    fn beside(&self, k: &Kernel, at: crate::math::Point3) -> Result<Option<crate::math::Point3>> {
+        let Some(foot) = self.foot(k, at, self.tol, SolverOperation::Minimize)? else {
+            return Ok(None);
         };
-        let foot = self.curve.evaluate_point(k, foot)?;
         for end in [self.over.min(), self.over.max()] {
             if (self.curve.evaluate_point(k, end)? - foot).length() <= self.tol {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(true)
+        Ok(Some(foot))
     }
+}
+
+/// Whether `at`, where a blend's two faces meet, is the place of that blend; `rails` are its rails
+/// on the one face and on the other. There the blend's section runs from a rail to a rail and the
+/// faces from those to `at`: a triangle whose angles at the rails are acute, whatever the blend's
+/// size and the angle between the faces. Seen from anywhere else the faces meet, one of the rails
+/// has `at` on the side away from the blend, or far past it.
+///
+/// # Errors
+///
+/// Those of the curves' evaluations; a cancellation of the drops.
+fn blend_was_at(k: &Kernel, rails: &[Vec<Stretch>; 2], at: crate::math::Point3) -> Result<bool> {
+    let mut feet: [Vec<crate::math::Point3>; 2] = [Vec::new(), Vec::new()];
+    for (side, feet) in rails.iter().zip(&mut feet) {
+        for rail in side {
+            feet.extend(rail.beside(k, at)?);
+        }
+    }
+    let [on_one, on_other] = feet;
+    Ok(on_one.iter().any(|&p| {
+        on_other
+            .iter()
+            .any(|&q| (at - p).dot(q - p) > 0.0 && (at - q).dot(p - q) > 0.0)
+    }))
 }
 
 /// The vertices `e` ends at.
@@ -4766,11 +4789,14 @@ fn end_vertices(b: &Brep, e: EdgeId) -> Result<Vec<VertexId>> {
 /// Not in the fork (tangency-labs/solidcraft#38796): of `joining`, the edges where a blend's two
 /// faces meet once it is off, those it leaves. Its faces can also meet where it never was: two
 /// notches cut a rim into two stretches, one of them rounded. `apart` are the edges where they met
-/// with the blend still there and `rails` the blend's rails. An edge of `apart`, whole, in pieces
-/// or grown, is none of the blend's (its middle lies on the old one, or the old one's on it). Nor
-/// is a new edge that goes on from one of those, not beside the blend: the place of another
-/// blend of the group, which had taken that edge's end. The vertices between such two come second.
-/// With `apart` empty, every edge of `joining` is the blend's.
+/// with the blend still there and `rails` the blend's rails on each of them. An edge of `apart`,
+/// whole, in pieces or grown, is none of the blend's (its middle lies on the old one, or the old
+/// one's on it). Nor is a new edge that goes on from one of those away from the blend: the place of
+/// another blend of the group, which had taken that edge's end. The vertices between such two come
+/// second. With `apart` empty, every edge of `joining` is the blend's.
+///
+/// `None` where an edge of `apart` goes on, in one edge or two, over the place of the blend, which
+/// ended part way along it: the blend put back would not end there.
 ///
 /// # Errors
 ///
@@ -4780,10 +4806,10 @@ fn sharp_edges_of(
     b: &Brep,
     joining: &[EdgeId],
     apart: &[Stretch],
-    rails: &[Stretch],
-) -> Result<(Vec<EdgeId>, Vec<VertexId>)> {
+    rails: &[Vec<Stretch>; 2],
+) -> Result<Option<(Vec<EdgeId>, Vec<VertexId>)>> {
     if apart.is_empty() {
-        return Ok((joining.to_vec(), Vec::new()));
+        return Ok(Some((joining.to_vec(), Vec::new())));
     }
     let mut made = Vec::new();
     let mut old_ends = Vec::new();
@@ -4796,27 +4822,33 @@ fn sharp_edges_of(
                 break;
             }
         }
-        if was_there {
-            old_ends.extend(end_vertices(b, e)?);
-        } else {
+        if !was_there {
             made.push((e, now));
+            continue;
         }
+        for rail in rails.iter().flatten() {
+            let nearest = now.foot(k, rail.middle(k)?, now.tol, SolverOperation::Minimize)?;
+            if let Some(at) = nearest {
+                if blend_was_at(k, rails, at)? {
+                    return Ok(None);
+                }
+            }
+        }
+        old_ends.extend(end_vertices(b, e)?);
     }
     let (mut sharp, mut joins) = (Vec::new(), Vec::new());
     for (e, now) in made {
         let mut touching = end_vertices(b, e)?;
         touching.retain(|v| old_ends.contains(v));
-        let mut own = touching.is_empty();
-        for rail in rails {
-            own = own || rail.runs_beside(k, &now)?;
-        }
-        if own {
+        if touching.is_empty() {
             sharp.push(e);
+        } else if blend_was_at(k, rails, now.middle(k)?)? {
+            return Ok(None);
         } else {
             joins.extend(touching);
         }
     }
-    Ok((sharp, joins))
+    Ok(Some((sharp, joins)))
 }
 
 /// `IdentifyFillet` on `blend`, the face across `rail` from a moved face, with `rail` one
@@ -5134,7 +5166,7 @@ impl OffsetFacesExecutive {
                     .into_iter()
                     .filter(|e| !group_edges.contains(e))
                     .collect();
-                for &lb in &group {
+                for (&lb, &blend) in group.iter().zip(&faces) {
                     let base = code_term(lb) * MARK_STRIDE;
                     let mut apart = Vec::new();
                     for &e in &others {
@@ -5142,10 +5174,15 @@ impl OffsetFacesExecutive {
                             apart.push(Stretch::of(b, e)?);
                         }
                     }
-                    let mut rails = Vec::new();
+                    let mut rails = [Vec::new(), Vec::new()];
                     if let (Some(rb), false) = (blends.get(lb), apart.is_empty()) {
                         for &rail in rb.rails.iter().flatten().chain(&rb.rail_pieces) {
-                            rails.push(Stretch::of(b, rail)?);
+                            let on = face_across(b, rail, blend)?.map(EntityRef::Face);
+                            for (side, rails) in (0..).zip(&mut rails) {
+                                if FollowedBlendMark::has(b, on, base + MARK_SUPPORT + side) {
+                                    rails.push(Stretch::of(b, rail)?);
+                                }
+                            }
                         }
                     }
                     stood.push((apart, rails));
@@ -5252,8 +5289,19 @@ impl OffsetFacesExecutive {
                         joining.push(e);
                     }
                 }
-                let (sharp, joins) = sharp_edges_of(k, b, &joining, apart, rails)?;
-                run_on.extend(joins);
+                let Some((sharp, joins)) = sharp_edges_of(k, b, &joining, apart, rails)? else {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "a blend on a moved face ends part way along an edge that goes on sharp, and can't be put back to end there; move the face before adding the blend, or blend the whole edge",
+                        None,
+                    ));
+                };
+                // (two blends of the group can have their two faces in common)
+                for v in joins {
+                    if !run_on.contains(&v) {
+                        run_on.push(v);
+                    }
+                }
                 for &e in &sharp {
                     FollowedBlendMark::add(b, Some(EntityRef::Edge(e)), base + MARK_SHARP)?;
                 }
