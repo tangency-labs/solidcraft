@@ -135,6 +135,7 @@ mod join_pieces;
 mod living_hinge;
 mod loft_handles;
 mod tab_slot;
+mod terminals;
 mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
@@ -379,6 +380,7 @@ mod parting_draft;
 mod parts;
 pub(crate) mod piece_axes;
 pub(crate) mod piece_names;
+pub use piece_names::KEPT_AS_ONE;
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;
@@ -1052,6 +1054,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
+    v.extend(terminals::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
