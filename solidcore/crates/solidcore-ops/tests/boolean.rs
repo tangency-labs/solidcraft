@@ -15067,8 +15067,11 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
 /// edge takes the new edge use" and the intersect with `LoopLeftOpen(SectorsDisagree)`,
 /// for every underside less than 1.8e-4 below the apex.
 ///
-/// At 0.00002 the two vertices are 2.5e-5 to 3e-5 apart, more than the tolerance of either,
-/// so they are two points still ("UVEdge/UVEdge Gap: too large U Dir gap").
+/// At 0.00002 the whole ellipse is 3e-5 to 4e-5 wide. Its crossing of the cone's seam was
+/// moved to the ellipse's start, up to 2e-5 beside the seam, so the ellipse was not cut at the
+/// seam and its loop on the cone stayed open ("UVEdge/UVEdge Gap: too large U Dir gap"). How far
+/// the start lies from the seam depends on where the cone's spin about its own axis puts the
+/// seam, so the test turns it all the way round.
 ///
 /// The cone (base radius 15, height 20: sin a = 3/5, cos a = 4/5) has its apex at
 /// (30, 20, 20) and its axis turned by the lean t about x. The plane a depth d below the apex
@@ -15081,68 +15084,87 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
 fn issue_34987_leaning_cone_apex_under_a_block_face_keeps_both_arcs() {
     all_fixes();
     let mut failures = Vec::new();
+    // where the cone's seam lies round its axis: the cosine and sine of the cone's spin
+    let spins = [
+        (1.0, 0.0),
+        (0.8, 0.6),
+        (0.6, 0.8),
+        (0.0, 1.0),
+        (-0.6, 0.8),
+        (-0.8, 0.6),
+        (-1.0, 0.0),
+        (-0.8, -0.6),
+        (-0.6, -0.8),
+        (0.0, -1.0),
+        (0.6, -0.8),
+        (0.8, -0.6),
+    ];
     // the leans of the issue's axes, 5 and 20 degrees, with their sines and cosines
     for (lean, s, c) in [
         (5, 0.087_155_742_747_658_17_f64, 0.996_194_698_091_745_5_f64),
         (20, 0.342_020_143_325_668_7, 0.939_692_620_785_908_4),
     ] {
         for depth in [0.00002_f64, 0.0001, 0.00015] {
-            for (op, name) in [
-                (BooleanOp::Union, "join"),
-                (BooleanOp::Intersect, "intersect"),
-            ] {
-                let label = format!("{name} lean {lean} depth {depth}");
-                // the apex at the origin, turned about x (rows: the images of x, y and z),
-                // then moved to (30, 20, 20)
-                let cone = make_cone([0.0, 0.0, -20.0], 15.0, 0.0, 20.0).unwrap();
-                cone.transform(&[
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.0, c, s, 0.0],
-                    [0.0, -s, c, 0.0],
-                    [30.0, 20.0, 20.0, 1.0],
-                ])
-                .unwrap();
-                let block = make_box([0.0, 0.0, 20.0 - depth], [60.0, 40.0, 25.0]).unwrap();
-                // the tip is `tip_k` over K^(3/2)
-                let k = c * c - 9.0 / 25.0;
-                let tip_k = PI * depth * depth * depth * (12.0 / 125.0);
-                let whole = 60_000.0 + 1500.0 * PI;
-                let want_faces = if op == BooleanOp::Union { 8 } else { 2 };
-                match boolean(cone, block, op) {
-                    Ok(Some(res)) => {
-                        let chk = res.check(CheckLevel::All).unwrap();
-                        if !chk.is_valid() {
-                            failures.push(format!("{label}: invalid:\n{}", chk.text));
-                            continue;
+            for (p, q) in spins {
+                for (op, name) in [
+                    (BooleanOp::Union, "join"),
+                    (BooleanOp::Intersect, "intersect"),
+                ] {
+                    let label = format!("{name} lean {lean} depth {depth} spin {p},{q}");
+                    // the apex at the origin, spun about its axis, turned about x (rows: the
+                    // images of x, y and z), then moved to (30, 20, 20)
+                    let cone = make_cone([0.0, 0.0, -20.0], 15.0, 0.0, 20.0).unwrap();
+                    cone.transform(&[
+                        [p, q * c, q * s, 0.0],
+                        [-q, p * c, p * s, 0.0],
+                        [0.0, -s, c, 0.0],
+                        [30.0, 20.0, 20.0, 1.0],
+                    ])
+                    .unwrap();
+                    let block = make_box([0.0, 0.0, 20.0 - depth], [60.0, 40.0, 25.0]).unwrap();
+                    // the tip is `tip_k` over K^(3/2)
+                    let k = c * c - 9.0 / 25.0;
+                    let tip_k = PI * depth * depth * depth * (12.0 / 125.0);
+                    let whole = 60_000.0 + 1500.0 * PI;
+                    let want_faces = if op == BooleanOp::Union { 8 } else { 2 };
+                    match boolean(cone, block, op) {
+                        Ok(Some(res)) => {
+                            let chk = res.check(CheckLevel::All).unwrap();
+                            if !chk.is_valid() {
+                                failures.push(format!("{label}: invalid:\n{}", chk.text));
+                                continue;
+                            }
+                            if !res.is_manifold_solid().unwrap() {
+                                failures.push(format!("{label}: not a manifold solid"));
+                                continue;
+                            }
+                            let counts = res.counts().unwrap();
+                            if counts[0] != want_faces {
+                                failures.push(format!("{label}: counts {counts:?}"));
+                            }
+                            let (_, brep) = common::kernel_copy(&res);
+                            let widest = brep
+                                .edges()
+                                .iter()
+                                .map(|(_, e)| e.tolerance)
+                                .fold(0.0_f64, f64::max);
+                            if widest > 2.0 * res.tolerance().unwrap() {
+                                failures
+                                    .push(format!("{label}: an edge's tolerance is {widest:e}"));
+                            }
+                            match (op, res.volume(1e-9)) {
+                                (BooleanOp::Union, Ok(got))
+                                    if (got - whole).abs() <= 1e-9 * whole => {}
+                                // the tip's volume squared, so that the closed form needs no root
+                                (BooleanOp::Intersect, Ok(got))
+                                    if (got * got * k * k * k - tip_k * tip_k).abs()
+                                        <= 2e-6 * tip_k * tip_k => {}
+                                (_, got) => failures.push(format!("{label}: volume {got:?}")),
+                            }
                         }
-                        if !res.is_manifold_solid().unwrap() {
-                            failures.push(format!("{label}: not a manifold solid"));
-                            continue;
-                        }
-                        let counts = res.counts().unwrap();
-                        if counts[0] != want_faces {
-                            failures.push(format!("{label}: counts {counts:?}"));
-                        }
-                        let (_, brep) = common::kernel_copy(&res);
-                        let widest = brep
-                            .edges()
-                            .iter()
-                            .map(|(_, e)| e.tolerance)
-                            .fold(0.0_f64, f64::max);
-                        if widest > 2.0 * res.tolerance().unwrap() {
-                            failures.push(format!("{label}: an edge's tolerance is {widest:e}"));
-                        }
-                        match (op, res.volume(1e-9)) {
-                            (BooleanOp::Union, Ok(got)) if (got - whole).abs() <= 1e-9 * whole => {}
-                            // the tip's volume squared, so that the closed form needs no root
-                            (BooleanOp::Intersect, Ok(got))
-                                if (got * got * k * k * k - tip_k * tip_k).abs()
-                                    <= 2e-6 * tip_k * tip_k => {}
-                            (_, got) => failures.push(format!("{label}: volume {got:?}")),
-                        }
+                        Ok(None) => failures.push(format!("{label}: empty result")),
+                        Err(e) => failures.push(format!("{label}: err={e:?}")),
                     }
-                    Ok(None) => failures.push(format!("{label}: empty result")),
-                    Err(e) => failures.push(format!("{label}: err={e:?}")),
                 }
             }
         }
