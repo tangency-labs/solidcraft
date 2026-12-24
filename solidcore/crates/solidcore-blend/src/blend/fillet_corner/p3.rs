@@ -86,6 +86,7 @@
 use std::collections::BTreeMap;
 
 use crate::blend::blend_corner::{BlendCornerEvent, BlendEnd};
+use crate::blend::edge_support::CURVE_TOL;
 use crate::blend::fillet_corner::p1;
 use crate::blend::fillet_corner::p2::find_concave_edgeuses;
 use crate::blend::fillet_corner::topology::{
@@ -317,6 +318,10 @@ pub struct FilletCorner {
     /// ([`BlendEnd::Met`]): the rail's end and the end of the rib on the end face. The facing
     /// End's are the same two points ([`blends_meet`](crate::blend::blend_corner::end::blends_meet)).
     pub met_at: Option<[Point3; 2]>,
+    /// Not upstream: the refusal for its size this End would have had, were its round not
+    /// carried on to the one facing it: the executive holds it
+    /// ([`HeldEnd`](crate::blend::fillet_executive::p3::HeldEnd)) until the blend is built.
+    pub(crate) refusal_carried_past: Option<crate::blend::blend_corner::end::EndRefusal>,
     /// Not upstream (solidcore-native): for each rail of an Nx1 end that ends inside the face
     /// it rolled onto ([`crate::blend::fillet_corner::topology::nx1_end::TurnedBack`]), the cap
     /// edge along the foot edge's continuation there (an `SM_FE_ON_EXTEND_EDGE` fillet edge).
@@ -741,6 +746,7 @@ impl FilletCorner {
             end_cap: None,
             runs_into_end_face: None,
             met_at: None,
+            refusal_carried_past: None,
             turned_back_arcs: [None, None],
             continued_foot: None,
             roll_over: false,
@@ -1392,17 +1398,20 @@ impl FilletCorner {
                                 // corner gets its closing face (`create_planar_surface` of
                                 // the start vertices of its fillet edges) where the faces at
                                 // the vertex other than the chamfered edges' common face are
-                                // planes. Measured with a cylinder as the common face
-                                // (#35737's hollowed quarter cylinder): the body checks and
-                                // the volume gained is the integral's within 1e-9
+                                // planes, or where the edge left sharp is a line: three of
+                                // those vertices lie on it, so the plane through them and the
+                                // rails' crossing holds the whole of it, whatever its two
+                                // faces are. Measured with a cylinder as the common face and
+                                // as one or both of the others: the body checks and the
+                                // volume gained is the integral's within 1e-8
                                 let mut c = make(FilletCornerKind::ThreeByTwoMixed);
                                 c.chamfer = is_chamfer_corner
-                                    && faces_off_the_common_one_are_planes(
+                                    && (faces_off_the_common_one_are_planes(
                                         b,
                                         vertex,
                                         edge_of(b, eu0)?,
                                         edge_of(b, eu1_)?,
-                                    )?;
+                                    )? || sharp_edge_is_a_line(k, b, solver_eus, &all_eus)?);
                                 Some(c)
                             } else if pinched_across_smooth_edges(
                                 k,
@@ -1591,6 +1600,20 @@ impl FilletCorner {
                     if concave_eus.is_empty() {
                         let mut c = make(FilletCornerKind::ConvexNByN);
                         c.chamfer = is_chamfer_corner; // SetChamfer
+                                                       // Not upstream (#35160): the pinch (#16654) of every edge at the
+                                                       // vertex, as where two creases cross and their faces turn tangent
+                                                       // there: each blend shrinks to the vertex, so on each face its rails
+                                                       // meet at the vertex itself (not where the rails, run on past it,
+                                                       // cross), and the corner has no patch
+                        let mut pinched = !is_chamfer_corner;
+                        for &eu in solver_eus {
+                            if !pinched {
+                                break;
+                            }
+                            pinched =
+                                p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false);
+                        }
+                        c.pinch = pinched;
                         Some(c)
                     } else {
                         Some(make(FilletCornerKind::ConcaveNByN))
@@ -2957,6 +2980,30 @@ fn faces_off_the_common_one_are_planes(
     Ok(true)
 }
 
+/// Not upstream (SolidCraft #35737): whether the edge at the corner that is not filleted (the
+/// one of `all_eus` not among `solver_eus`) is a line along its whole length, by
+/// [`Curve::is_linear`]: a straight spline is one whatever its speed.
+///
+/// # Errors
+/// Those of the topology reads and of the curve's line test.
+fn sharp_edge_is_a_line(
+    k: &Kernel,
+    b: &Brep,
+    solver_eus: &[EdgeuseId],
+    all_eus: &[EdgeuseId],
+) -> Result<bool> {
+    let Some(&sharp) = all_eus.iter().find(|eu| !solver_eus.contains(eu)) else {
+        return Ok(false);
+    };
+    let Some(e) = eu1::edge(b, sharp)? else {
+        return Ok(false);
+    };
+    match edge::curve(b, e)? {
+        Some(curve) => Ok(curve.is_linear(k, CURVE_TOL, false)?.linear),
+        None => Ok(false),
+    }
+}
+
 /// Not upstream (WR-710): whether the filleted edges `edge1` and `edge2` of a 3x2
 /// mixed-convexity corner leave `vertex` along one tangent, within `ang_tol_deg`
 /// degrees and in the same sense. Their common face then closes to a cusp at the
@@ -3123,6 +3170,206 @@ pub fn face_closes_to_a_point(
             return Ok(false);
         }
     }
+}
+
+/// Not upstream (T-5710): where [`face_closes_to_a_point`] finds a face closing to a cusp at
+/// `vertex` between two edges leaving it along one tangent, whether the faces across those
+/// two edges (the walls on either side of the closing face) themselves meet along another edge
+/// through the vertex: two walls touching along a line (a rib's end face tangent to a boss's
+/// cylinder along a ruling), which pinch the face between them to nothing there. With them, the
+/// widest the closing face is beside the blend: from the far end of the shorter of the two
+/// edges (the nearer of their far ends to the other edge) to the other edge.
+/// meet along an edge through the vertex (a face that narrows to a point between two edges
+/// whose walls part).
+///
+/// # Errors
+///
+/// As [`face_closes_to_a_point`]; those of the closest-point solves.
+pub fn walls_touch_beside_closing_face(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    tangency_tol_radians: f64,
+) -> Result<Option<f64>> {
+    let Some(&start_eu) = solver_eus.first() else {
+        return Ok(None);
+    };
+    let tan_tol_deg = rad_to_deg(tangency_tol_radians);
+    let is_concave_edge = crate::blend::fillet_solver::p5::is_concave_edge;
+    let edge_of = |b: &Brep, eu: EdgeuseId| -> Result<EdgeId> {
+        eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))
+    };
+    let face_of = |b: &Brep, eu: EdgeuseId| -> Result<Option<FaceId>> { eu1::face(b, eu) };
+    let blended = solver_eus
+        .iter()
+        .map(|&eu| edge_of(b, eu))
+        .collect::<Result<Vec<_>>>()?;
+    let tangent = |b: &Brep, eu: EdgeuseId, at: f64| -> Result<Option<Vec3>> {
+        face_closing_tangent(crate::topology::edgeuse::p3::normalized_evaluate_read_only(
+            k, b, eu, at, false, true,
+        ))
+    };
+    let mut eu = start_eu;
+    let mut steps = 0usize;
+    let max_steps = b.edgeuses().len();
+    loop {
+        steps += 1;
+        if steps > max_steps.saturating_add(1) {
+            return Err(invalid(OP_CREATE, "walk around the vertex does not close"));
+        }
+        let leaving = eu;
+        let arriving = eu1::cw_edgeuse(b, leaving)?
+            .ok_or_else(|| invalid(OP_CREATE, "edge use without clockwise neighbour"))?;
+        let (e0, e1) = (edge_of(b, leaving)?, edge_of(b, arriving)?);
+        let (blended0, blended1) = (blended.contains(&e0), blended.contains(&e1));
+        if e0 != e1 && (blended0 || blended1) {
+            let cusp = match (tangent(b, leaving, 0.0)?, tangent(b, arriving, 1.0)?) {
+                (Some(d0), Some(d1)) => {
+                    ignored(d0.angle_between(-d1))?.is_some_and(|a| a < tangency_tol_radians)
+                }
+                _ => false,
+            };
+            let closes = if !cusp {
+                false
+            } else if blended0 && blended1 {
+                is_concave_edge(k, b, e0)? == is_concave_edge(k, b, e1)?
+            } else {
+                let other = if blended0 { arriving } else { leaving };
+                !eu2::is_tangent_sector(k, b, other, tan_tol_deg, false, false)?
+                    && is_concave_edge(k, b, e0)? != is_concave_edge(k, b, e1)?
+            };
+            if closes {
+                // the walls: the faces across the two edges from the closing face
+                let across = |b: &Brep, eu: EdgeuseId| -> Result<Option<FaceId>> {
+                    match eu1::radial(b, eu)? {
+                        Some(r) => face_of(b, r),
+                        None => Ok(None),
+                    }
+                };
+                let (Some(wall0), Some(wall1)) = (across(b, leaving)?, across(b, arriving)?) else {
+                    return Ok(None);
+                };
+                if wall0 == wall1 {
+                    return Ok(None);
+                }
+                // the walls touch along another edge through the vertex: one they share, or an
+                // edge of one whose middle lies on the other (a boolean may leave the touch as two
+                // coincident edges, the boss's seam and the line splitting the rib's end), and
+                // they are tangent there (their normals parallel at its middle). Walls that cross
+                // along a sharp edge are not touching: they keep the plain refusal.
+                let mut touch = false;
+                for x in vertex_of::edges(b, vertex, None)? {
+                    if x == e0 || x == e1 {
+                        continue;
+                    }
+                    let on = edge::faces(b, x, None)?;
+                    let (on0, on1) = (on.contains(&wall0), on.contains(&wall1));
+                    let meets = (on0 && on1)
+                        || ((on0 || on1)
+                            && edge_middle_on_face(k, b, x, if on0 { wall1 } else { wall0 })?);
+                    if meets
+                        && walls_tangent_at_middle(k, b, x, [wall0, wall1], tangency_tol_radians)?
+                    {
+                        touch = true;
+                        break;
+                    }
+                }
+                if !touch {
+                    return Ok(None);
+                }
+                // the closing face's width beside the blend: at the far end of the shorter of the
+                // two edges, the nearer of their far ends to the other edge (the far end of the
+                // longer one lies beyond the face's width there)
+                let mut widest = f64::INFINITY;
+                for (near, far_from) in [(e0, e1), (e1, e0)] {
+                    let Some(end) = edge::other_vertex(b, near, Some(vertex))? else {
+                        continue;
+                    };
+                    // a closed edge (a circle whose seam is the vertex) ends where it starts: its far
+                    // end is no width
+                    if end == vertex {
+                        continue;
+                    }
+                    let p = vertex_of::point(b, end)?;
+                    if let Some(c) = crate::query::edge::closest_point(k, b, far_from, p)? {
+                        if c.distance.is_finite() {
+                            widest = widest.min(c.distance);
+                        }
+                    }
+                }
+                return Ok((widest > 0.0 && widest.is_finite()).then_some(widest));
+            }
+        }
+        eu = eu1::radial(b, arriving)?
+            .ok_or_else(|| invalid(OP_CREATE, "edge use without radial partner"))?;
+        if eu == start_eu {
+            return Ok(None);
+        }
+    }
+}
+
+/// Whether faces `walls` are tangent at the middle of edge `e` (on both): their unit normals there
+/// are parallel or opposite within `tangency_tol_radians`. `false` where a normal cannot be read
+/// (a pole).
+///
+/// # Errors
+///
+/// Those of the evaluation and the curvature reads.
+fn walls_tangent_at_middle(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    walls: [FaceId; 2],
+    tangency_tol_radians: f64,
+) -> Result<bool> {
+    let Some(curve) = edge::evaluation_curve(b, e)? else {
+        return Ok(false);
+    };
+    let middle = curve.evaluate_point(k, b.edge(e)?.interval.evaluate(0.5))?;
+    let mut normals = Vec::new();
+    for f in walls {
+        let Some(p) = crate::query::continuity::principal_curvatures(k, b, f, middle)? else {
+            return Ok(false);
+        };
+        normals.push(p.normal);
+    }
+    let [n0, n1] = normals.as_slice() else {
+        return Ok(false);
+    };
+    let sine = n0.cross(*n1).length() / (n0.length() * n1.length());
+    Ok(sine.is_finite() && sine <= crate::math::det::sin(tangency_tol_radians))
+}
+
+/// Whether the middle of edge `e` lies on face `f` (on it, its edges or vertices, within the
+/// face's zone tolerance): for [`walls_touch_beside_closing_face`].
+///
+/// # Errors
+///
+/// Those of the evaluation and the point classification.
+fn edge_middle_on_face(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId) -> Result<bool> {
+    use crate::intersect::point_class::PointClassification;
+    use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+    let Some(curve) = edge::evaluation_curve(b, e)? else {
+        return Ok(false);
+    };
+    let middle = curve.evaluate_point(k, b.edge(e)?.interval.evaluate(0.5))?;
+    let zone = crate::geom::tol::zone_tol3d(k, b.face(f)?.tolerance);
+    let mut class = PointClassification::new(zone);
+    point_3d_classify(
+        k,
+        b,
+        f,
+        middle,
+        zone,
+        true,
+        &mut class,
+        Point3dClassifyOptions::default(),
+    )?;
+    Ok(matches!(
+        class.point_class(),
+        PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+    ))
 }
 
 /// Whether the two blends of `solver_eus` at `vertex` continue each other (G1 within
