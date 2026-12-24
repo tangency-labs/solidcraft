@@ -2662,7 +2662,7 @@ impl Body {
         /// faces once, so a large ask is made of longer parts, not of more copies.
         const PART: usize = 4096;
         const PARTS: usize = 32;
-        const THREADS: usize = 8;
+        const THREADS: usize = 16;
         let form = self.exact_form("surface distances")?;
         let (body, order) = &*form;
         let parts: Vec<&[Vec3]> = points.chunks(points.len().div_ceil(PARTS).max(PART)).collect();
