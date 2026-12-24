@@ -3329,7 +3329,12 @@ fn a_disc_as_wide_as_a_screwed_groove_never_leaves_the_sector_whole() {
         let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
         let taken = PI * width * width * lead * angle / (4.0 * PI);
         match boolean(&grooved, &ramp, BoolOp::Cut) {
-            Err(e) => assert!(e.to_string().contains("screw-swept wall"), "{case}: {e}"),
+            // the second groove is refused either way: by the screw wall's rule until #37196, and
+            // since then before it, because the traced crossing curves do not close
+            Err(e) => {
+                let why = e.to_string();
+                assert!(["screw-swept wall", "intersection loop is left open"].iter().any(|w| why.contains(w)), "{case}: {why}");
+            }
             Ok(made) => {
                 let left = made.map_or(0.0, |b| measure(&b).unwrap().volume);
                 assert!((before - left - taken).abs() < 0.02 * taken, "{case}: {before} to {left}, {taken} to take");
