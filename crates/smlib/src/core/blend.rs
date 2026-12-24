@@ -134,7 +134,7 @@ fn take_input_checked(body: &Body) -> bool {
 /// input ([`super::call::ops_as`]: the session's fixes, the stop token, the profiler span, the
 /// call running now, and `body` left in the dump folder should it fail), its refusal as
 /// SolidCraft's error ([`blend_refused`]).
-fn ops<T>(call: &'static str, body: &Body, f: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
+fn ops<T>(call: &'static str, body: &Body, f: impl FnMut() -> solidcore_ops::Result<T>) -> Result<T> {
     super::call::ops_as(call, &[("brep", body)], blend_refused, f)
 }
 
@@ -161,11 +161,12 @@ fn failed(call: &'static str, body: &Body, e: Error) -> Error {
 /// too short, a swept turn not built, a corner no blend handles), the kernel's statuses as the
 /// status, the blend refusals and failures ops types carried as they are ([`Error::Refused`]),
 /// and every other error as any solidcore-ops call's ([`super::call::error`]).
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
+    if let Some(code) = e.passed_status() {
+        return Error::Status(code);
+    }
     match e {
-        Ops::Status(code) => Error::Status(code),
         // the kernel's refusal of its input (`SM_ERR_INVALID_INPUT`), with its reason
         Ops::Refused { operation, reason } => Error::Rejected { operation, reason },
         Ops::NoRoom | Ops::SetbackTooLong { .. } => Error::NoRoom,
@@ -183,6 +184,8 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::EdgeNotBlendable { .. }
         | Ops::ContinuesInto { .. }
         | Ops::RoundTooSmall { .. }
+        | Ops::StripEdgeLeftSharp { .. }
+        | Ops::ChamferUnderBoss { .. }
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
         | Ops::RoundsCross { .. }
@@ -522,6 +525,7 @@ fn blend_call(
         edge_overflow: match crate::overflow() {
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
+            crate::Overflow::RideEdges => solidcore_ops::EdgeOverflow::RideEdges,
         },
         paired_riser: crate::paired_riser(),
         // How chamfers close a corner where every edge is chamfered (#14244); a round takes the

@@ -306,6 +306,63 @@ fn history_steps_are_commands_moving_the_marker_one_feature() {
     assert!(strict.doc.marker.is_none(), "the refused call changed nothing");
 }
 
+/// #33710: a marker command that moves nothing adds no undo step, so what Undo took back can still
+/// be redone. It used to end the redo history even when the marker stayed where it was.
+#[test]
+fn a_marker_move_that_changes_nothing_keeps_redo() {
+    let marker_commands = [
+        ("timeline.roll_to", json!({})),
+        ("timeline.roll_to", json!({"position": 1})),
+        ("timeline.rollback", json!({})),
+        ("timeline.step_forward", json!({})),
+        ("timeline.step_back", json!({})),
+        ("timeline.roll_to_start", json!({})),
+        ("timeline.roll_to_end", json!({})),
+    ];
+    for (cmd, params) in marker_commands {
+        let mut s = Session::default();
+        for _ in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        // An empty history has one marker place, the end, so every one of these stays put.
+        let (undo, redo) = (s.undo.len(), s.redo.len());
+        run(&mut s, cmd, params.clone());
+        assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{cmd} {params}: a marker that stays adds no step and keeps Redo");
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.features.len(), 2, "{cmd} {params}: both undone boxes come back");
+    }
+
+    // One undo of two: the marker is at the end, so the commands that name the end stay put too.
+    for (cmd, params) in [
+        ("timeline.roll_to", json!({"position": 1})),
+        ("timeline.roll_to", json!({"position": "end"})),
+        ("timeline.step_forward", json!({})),
+        ("timeline.roll_to_end", json!({})),
+    ] {
+        let mut s = Session::default();
+        for _ in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, cmd, params.clone());
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.features.len(), 2, "{cmd} {params}: the undone box comes back");
+    }
+
+    // A move that does move the marker is still an undoable step of its own.
+    let mut s = Session::default();
+    for _ in 0..2 {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    }
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    assert_eq!(s.doc.marker, Some(1));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.marker.is_none(), "undo puts the marker back at the end");
+}
+
 /// #7077: Repeat Last Command is a command (its key can change, command search finds it), but
 /// only the app has a tool to start, so a script's call is refused and changes nothing.
 #[test]
@@ -387,27 +444,30 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     let f = s.doc.find_feature("Fillet1").unwrap();
     assert_eq!(f.id, id);
     assert!(matches!(&f.kind, FeatureKind::Fillet { style: FilletStyle::Curvature, .. }));
-    // Use a fixed fine chord tolerance for the analytic comparison; Measure's
-    // adaptive display tolerance is coarser and need not satisfy this bound.
+    // Integrated on the exact faces: a mesh's volume is also wrong where the mesher leaves a face
+    // out.
     let volume = |s: &Session| {
         let bodies = &s.model.state().bodies;
         assert_eq!(bodies.len(), 1);
-        bodies.first().unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.0001)).unwrap().measure().volume
+        solidcraft_kernel::measure(&bodies.first().unwrap().body).unwrap().volume
     };
-    // The curvature section at its equal-area thumbweight removes (1 - pi/4) r² at the square
-    // corner, first moment 0.0474559669443 r³ (Green's theorem on the section).
+    // The block is a trapezoid of parallel sides 40 and 20, 20 apart and 20 thick: 12000. At y in
+    // from the picked edge it is 40 - y long, so the round takes off 40 A - M, its section's area A
+    // and first moment M = ∫y dA. The curvature section at its equal-area thumbweight has
+    // A = (1 - pi/4) r² at the square corner and M = 0.0474559669443 r³ (Green's theorem on the
+    // section).
     let expected = |r: f64| 12000.0 - 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r.det_powi(2) + 0.0474559669443 * r.det_powi(3);
     let actual = volume(&s);
-    assert!((actual - expected(5.0)).abs() < 0.05, "{actual} vs {}", expected(5.0));
+    assert!((actual - expected(5.0)).abs() < 1e-8 * 12000.0, "{actual} vs {}", expected(5.0));
     let edited = s.doc.clone();
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc, original);
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(s.doc, edited);
     let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
-    assert!((volume(&reopened) - expected(5.0)).abs() < 0.05);
+    assert!((volume(&reopened) - expected(5.0)).abs() < 1e-8 * 12000.0);
     run(&mut reopened, "timeline.edit", json!({"feature": id, "set": {"radius": "3"}}));
-    assert!((volume(&reopened) - expected(3.0)).abs() < 0.05);
+    assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
     let before = reopened.doc.clone();
     assert!(
         reopened
@@ -418,7 +478,29 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
             .is_err()
     );
     assert_eq!(reopened.doc, before);
-    assert!((volume(&reopened) - expected(3.0)).abs() < 0.05);
+    assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
+}
+
+/// A session that keeps failed features (#34504, Allow acceptance of failed features) keeps an
+/// edit that makes a fillet fail, with the fillet in its failed state, as one undo step; off, the
+/// edit is refused.
+#[test]
+fn a_session_that_keeps_failed_features_keeps_an_edit_that_fails() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2, "name": "Round"}))["feature"].as_u64().unwrap();
+    let edit = json!({"feature": id, "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 100}});
+    let before = s.doc.clone();
+    assert!(s.execute("timeline.redefine", &edit).is_err());
+    assert_eq!(s.doc, before);
+    s.set_keep_failed_features(true);
+    let reply = run(&mut s, "timeline.redefine", edit);
+    let error = reply["error"].as_str().map(str::to_string);
+    assert!(error.is_some(), "{reply}");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), error);
+    assert_ne!(s.doc, before, "the edit is kept");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
 }
 
 #[test]
@@ -991,7 +1073,10 @@ fn deleting_the_last_feature_behind_the_marker_lets_things_move_into_a_component
             _ => json!({"occurrence": part["occurrence"], "parent": other["component"]}),
         };
         let refused = s.execute(command, &params).unwrap_err().to_string();
-        assert!(refused.contains("finish timeline rollback"), "{command}: BoxC is still behind the marker: {refused}");
+        assert!(
+            refused.contains("finish timeline rollback") && refused.contains("timeline.roll_to_end"),
+            "{command}: BoxC is still behind the marker: {refused}"
+        );
         run(&mut s, "timeline.delete", json!({"feature": "BoxC"}));
         assert_eq!(s.doc.marker, Some(s.doc.features.len()), "{command}: the marker stays at the end of the history");
         let reply = run(&mut s, command, params);
@@ -6805,6 +6890,42 @@ fn redefining_a_join_with_another_touching_choice_takes_it() {
     assert_eq!(redefined("one_body", join("separate")), 2);
     // An edit that doesn't name it keeps the feature's own.
     assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
+}
+
+/// A Coil's sizing record (#31021) stays only while it still gives the coil: a timeline edit
+/// of either given input, the derived one or (for an overall height) the section size leaves the
+/// record's height apart from turns times pitch, and the record goes. An edit that keeps them
+/// equal (the diameter of a centre-line height) keeps it.
+#[test]
+fn editing_a_coil_does_not_leave_a_stale_sizing_record() {
+    let coil = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["body_name"] = json!("Coil");
+        run(s, "solid.coil", p);
+        s.doc.features.last().unwrap().id
+    };
+    let sizing_of = |s: &Session, id| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    let by_pitch = json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2});
+    let by_turns = json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2});
+    let overall = json!({"diameter": 20, "height": 50, "pitch": 5, "section_size": 2, "height_measure": "overall"});
+    for (made, set, kept) in [
+        (&by_pitch, json!({"turns": 8}), false),
+        (&by_pitch, json!({"pitch": 6}), false),
+        (&by_pitch, json!({"diameter": 30}), true),
+        (&by_turns, json!({"pitch": 6}), false),
+        (&by_turns, json!({"turns": 8}), false),
+        (&overall, json!({"section_size": 3}), false),
+        (&overall, json!({"diameter": 30}), true),
+    ] {
+        let mut s = Session::default();
+        let id = coil(&mut s, made.clone());
+        assert!(sizing_of(&s, id).is_some(), "{made}");
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        assert_eq!(sizing_of(&s, id).is_some(), kept, "{made} then {set}");
+    }
 }
 
 /// A linked design's feature keeps the design's bodies as B-rep records. `timeline.inspect` leaves

@@ -137,7 +137,7 @@ fn bulge(center: Vec3, axis: UnitVec3, pts: &[Vec3]) -> Option<Vec3> {
 }
 
 /// Closest points of two infinite lines (a point and a unit direction each).
-fn line_line(p1: Vec3, d1: UnitVec3, p2: Vec3, d2: UnitVec3) -> (Vec3, Vec3) {
+pub(super) fn line_line(p1: Vec3, d1: UnitVec3, p2: Vec3, d2: UnitVec3) -> (Vec3, Vec3) {
     let w = p1 - p2;
     let b = d1.dot(d2);
     let denom = 1.0 - b * b;

@@ -623,6 +623,11 @@ pub struct ParamChanged {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// One line for each assembly joint (mate) that held before the change and no longer does:
+    /// its name, the occurrences it joins and how far off it is, in the design's length unit.
+    /// The change itself is kept. Left out when every joint still holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mate_warnings: Vec<String>,
 }
 
 /// The shapes of a `parameters.change` reply.
