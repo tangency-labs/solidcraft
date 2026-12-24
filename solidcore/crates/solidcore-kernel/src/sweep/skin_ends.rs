@@ -1439,9 +1439,18 @@ const OP_LEAVE: &str = "sweep::skin_ends::skin_leaving";
 /// `h n + q`, `h` the mean of the two pieces' turned heights `h_i = H cos a - α_i sin a` and
 /// `q` in the plane with `q·N_i = h (α_i cos a + H sin a) / h_i`: both walls' tangent planes
 /// there turn by exactly `a`. The homogeneous derivative is `w L' + P l_w` with `l_w` kept, then
-/// scaled by the strength. Exact on straight pieces with corners alike on either side; on an
-/// arc the turn between control points falls short (about 4.5 degrees of 30 on a quarter
-/// circle).
+/// scaled by the strength. Exact on straight pieces with corners alike on either side.
+///
+/// On a rational section a control point off the curve does not take the unit normal `N`: it
+/// takes the control vector `M` of the normal at it (for an arc `(P - C) / r`, `C` the centre
+/// and `r` the radius: longer than 1 between two quarters' ends), and `α` is read along `M`
+/// (`α = L·M / M·M`, the change `α (cos a - 1) M + H sin a M` in the plane). On arcs about one
+/// axis with one `α` and `H` the turned field is then the turned direction at every point of
+/// the section, so the skin between coaxial circles is a surface of revolution. At a smooth
+/// joint of a rational section the joint's change is the one its two neighbours' changes make
+/// there (the joint's own for coaxial circles), so the skin stays tangent-continuous across
+/// the joint where today's is; for other sections the turn at the joint is then near `a`, not
+/// exactly `a`.
 ///
 /// At angle 0 and strength 1 on both ends the skin is `natural` to rounding: today's skin lies
 /// in the space of the conditioned one (its knots are among these, Schoenberg-Whitney holds) and
@@ -1617,6 +1626,63 @@ pub fn span_swept(
     Some((start - origin).cross(end - start).dot(n) + bulge)
 }
 
+/// The control vector of the section's unit normal at the control point `at` off the curve:
+/// `N + κ (at - X)`, `X` the curve's point at the control point's Greville parameter `u`, `N`
+/// the unit normal `outward` there and `κ` the curvature (positive where the curve turns away
+/// from `N`), in the plane of normal `n`. On an arc this is `(at - C) / r` from its centre `C`
+/// and radius `r`, on a straight piece `N`; on another curve, that of the circle which
+/// osculates it at `X`.
+fn normal_control(section: &Curve, u: f64, at: Vec3, outward: Vec3, n: Vec3) -> Option<Vec3> {
+    let d = section.derivs(u, Side::Left, 2).ok()?;
+    let (x, d1, d2) = (*d.first()?, *d.get(1)?, *d.get(2)?);
+    let curvature = -d2.dot(outward) / d1.dot(d1);
+    let m = outward + (at - x) * curvature;
+    let m = m - n * m.dot(n);
+    let size = m.dot(m);
+    (size > 0.0 && size.is_finite()).then_some(m)
+}
+
+/// Gives each smooth joint in `joints` the change (turned less today's, `turns` holding today's
+/// and the turned derivative per control point) that its two neighbours' changes make there: a
+/// joint at the share `s` of the way from one neighbour to the other takes `1 - s` of the first
+/// change and `s` of the second. The same relation holds between the control points, weights
+/// included, so the turn adds no crease across the joint. The first and last control points of
+/// a closed section are one joint.
+///
+/// From degree 2 on, no joint reads a change that another joint here has set. A joint `j` has its
+/// `p` knots `j + 1 ..= j + p` equal, so two joints side by side would share a knot and need one of
+/// multiplicity `p + 1`, which no valid knot vector has inside. Both ends of a closed section read
+/// the same two neighbours, which are not joints either. At degree 1 every control point is one:
+/// on a polyline of unequal weights (equal ones never come here), a joint in a straight run reads
+/// the change already set at the joint before it.
+fn join_turns(turns: &mut [(Vec3, Vec3)], joints: &[usize], points: &[Vec3]) {
+    let last = points.len().saturating_sub(1);
+    for &j in joints {
+        let prev = if j == 0 {
+            last.saturating_sub(1)
+        } else {
+            j - 1
+        };
+        let next = if j == last { 1 } else { j + 1 };
+        let (Some(&a), Some(&p), Some(&b)) = (points.get(prev), points.get(j), points.get(next))
+        else {
+            continue;
+        };
+        let chord = b - a;
+        let share = (p - a).dot(chord) / chord.dot(chord);
+        if !(share > 0.0 && share < 1.0) {
+            continue;
+        }
+        let change = |i: usize| turns.get(i).map(|(today, turned)| *turned - *today);
+        let (Some(from), Some(to)) = (change(prev), change(next)) else {
+            continue;
+        };
+        if let Some((today, turned)) = turns.get_mut(j) {
+            *turned = *today + from * (1.0 - share) + to * share;
+        }
+    }
+}
+
 /// The leaving derivatives `field` (homogeneous, one per control point of `section`, into the
 /// loft) turned by `angle` about the section's tangent ([`skin_leaving`]'s rule), for the end
 /// `end` (0 the first, 1 the last).
@@ -1666,7 +1732,17 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
     };
     let last = cpts.len().saturating_sub(1);
     let closed = section.is_closed();
-    let mut out = Vec::new();
+    // Unequal weights: the control points off the curve take the normal's control vector.
+    let weight = cpts.first().map_or(1.0, |c| point(c).1);
+    let rational = cpts.iter().any(|c| (point(c).1 - weight).abs() > 0.0);
+    // `inside` with the normal's control vector `m` for the unit normal.
+    let along = |l: Vec3, m: Vec3| {
+        let h = l.dot(n);
+        let al = (l - n * h).dot(m) / m.dot(m);
+        l - n * h + m * (al * (cos - 1.0) + h * sin) + n * (h * cos - al * sin)
+    };
+    let mut turns = Vec::new();
+    let mut joints = Vec::new();
     for (j, (l, cp)) in field.iter().zip(cpts).enumerate() {
         let window = knots.get(j + 1..=j + p).ok_or_else(off)?;
         let greville = window.iter().sum::<f64>() / p.max(1) as f64;
@@ -1694,6 +1770,9 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
             (t, t)
         };
         let ll = euclid(l, cp);
+        if rational && through && matches!((before, after), (Some(a), Some(b)) if smooth(a, b)) {
+            joints.push(j);
+        }
         let turned = match (before, after) {
             (Some(a), Some(b)) if !smooth(a, b) => {
                 let (n1, n2) = (outward(a), outward(b));
@@ -1719,8 +1798,21 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
                     n * mean + n1 * r1 + m * beta
                 }
             }
-            (a, b) => inside(ll, b.or(a).ok_or_else(off)?),
+            (a, b) => {
+                let t = b.or(a).ok_or_else(off)?;
+                if rational && !through {
+                    let m = normal_control(section, greville, point(cp).0, outward(t), n);
+                    along(ll, m.ok_or_else(off)?)
+                } else {
+                    inside(ll, t)
+                }
+            }
         };
+        turns.push((ll, turned));
+    }
+    join_turns(&mut turns, &joints, &points);
+    let mut out = Vec::new();
+    for ((l, cp), (_, turned)) in field.iter().zip(cpts).zip(turns) {
         // One rule for every point: the turned direction leaves into the loft.
         let height = turned.dot(n);
         if height.is_nan() || height <= 0.0 {
@@ -2934,6 +3026,60 @@ mod tests {
                     let q = today.eval(u, v, Side::Left, Side::Left).unwrap();
                     assert!((p - q).length() < 1e-9, "{count} sections at {u} {v}");
                 }
+            }
+        }
+    }
+
+    /// A circle of radius 5 (z = 0) lofted to one of radius 10 (z = 10) on the same axis, both
+    /// ends at an angle: a surface of revolution. Today's skin is the cone, its derivative
+    /// across the sections (5 outwards, 10 up) at both ends. Turned by `a` at the first section
+    /// it is (5 cos a + 10 sin a, 10 cos a - 5 sin a); at the last, where the angle turns the
+    /// direction back into the loft, (5 cos a - 10 sin a, 10 cos a + 5 sin a). The meridian is
+    /// the cubic Hermite from (5, 0) to (10, 10) with those two derivatives, at every parameter
+    /// around: at the quarters' joints, between them, and at both sides of a joint the normal
+    /// is one.
+    #[test]
+    fn an_angle_keeps_coaxial_circles_a_surface_of_revolution() {
+        let cs = [circle(0.0, 0.0, 5.0), circle(0.0, 10.0, 10.0)];
+        let today = natural(&cs);
+        let a = 30.0 * std::f64::consts::PI / 180.0;
+        let leave = Leave {
+            angle: a,
+            strength: 1.0,
+        };
+        let skin =
+            skin_leaving(&mut cs.to_vec(), &today, [leave; 2], 0.0, None, false, None).unwrap();
+        let (cos, sin) = (det::cos(a), det::sin(a));
+        let first = (5.0 * cos + 10.0 * sin, 10.0 * cos - 5.0 * sin);
+        let last = (5.0 * cos - 10.0 * sin, 10.0 * cos + 5.0 * sin);
+        for i in 0..=8 {
+            let v = f64::from(i) / 8.0;
+            let (h0, h1) = (v * v * (2.0 * v - 3.0) + 1.0, v * v * (3.0 - 2.0 * v));
+            let (g0, g1) = (v * (1.0 - v) * (1.0 - v), v * v * (v - 1.0));
+            let radius = 5.0 * h0 + 10.0 * h1 + first.0 * g0 + last.0 * g1;
+            let height = 10.0 * h1 + first.1 * g0 + last.1 * g1;
+            for j in 0..=16 {
+                let u = f64::from(j) / 16.0;
+                let p = skin.eval(v, u, Side::Left, Side::Left).unwrap();
+                let got = (p.x * p.x + p.y * p.y).sqrt();
+                assert!(
+                    (got - radius).abs() < 1e-9 && (p.z - height).abs() < 1e-9,
+                    "at {u} {v}: radius {got} height {}, not {radius} {height}",
+                    p.z
+                );
+            }
+            for joint in [0.25, 0.5, 0.75] {
+                let normal = |side| {
+                    let d = skin
+                        .derivs(v, joint, Side::Left, side, false, 1, 1)
+                        .unwrap();
+                    d[1][0].cross(d[0][1]).unitize().unwrap()
+                };
+                let (l, r) = (normal(Side::Left), normal(Side::Right));
+                assert!(
+                    (l - r).length() < 1e-9,
+                    "crease at {joint} {v}: {l:?} {r:?}"
+                );
             }
         }
     }
