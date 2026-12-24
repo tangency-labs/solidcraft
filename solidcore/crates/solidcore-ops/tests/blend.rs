@@ -37637,9 +37637,11 @@ mod round_into_wall {
             0.358_295,
             None,
         );
-        // chamfers, with a round leg out of the ball under the post: at least what the chamfer of
-        // the ball alone takes clear of the leg and the post, and no more than it takes clear of
-        // the leg. In between, because a rim chamfer also takes what lies under the post (#39562)
+        // chamfers, with a round leg out of the ball under the post: never built with a part of
+        // the rim left sharp. Refused, as beside the leg alone, or taking at least what the
+        // chamfer of the ball alone takes clear of the leg and the post, and no more than it
+        // takes clear of the leg. In between, because a rim chamfer also takes what lies under
+        // the post (#39562)
         for (r, flat, (leg_r, leg_z, leg_at), foot, post_r, size) in [
             (
                 21.060_487_773_341_6,
@@ -37684,8 +37686,12 @@ mod round_into_wall {
             let most = volume(&join(ball(r, flat), leg)) - volume(&cut);
             let least = before - volume(&join(cut, within));
             let rim = round_the_rim(&part, rho, flat);
-            blend(&part, Blend::Chamfer, &rim, &[size], &[], Corners::Filled)
-                .unwrap_or_else(|e| panic!("chamfer {size}: {e:?}"));
+            if let Err(e) = blend(&part, Blend::Chamfer, &rim, &[size], &[], Corners::Filled) {
+                assert!(matches!(e, Error::TooLarge { .. }), "chamfer {size}: {e:?}");
+                assert_eq!(volume(&part), before, "chamfer {size}");
+                println!("chamfer {size}: refused");
+                continue;
+            }
             assert!(
                 part.check(CheckLevel::All).unwrap().is_valid(),
                 "chamfer {size}"
