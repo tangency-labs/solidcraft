@@ -2943,6 +2943,9 @@ const CROSSING_HALVINGS: usize = 50;
 /// trace's first steps ([`with_long_ends`]), as for the trims dropped from a trace.
 const SHORT_SPAN: f64 = 1e-3;
 
+/// The share of an edge's own tolerance [`with_long_ends`] may move its curve by.
+const LONG_END_SHARE: f64 = 0.25;
+
 /// `curve`, a cubic as an intersection is traced, with the spans within
 /// [`SHORT_SPAN`] of its interval from either end replaced by one cubic up to the next knot
 /// where two pieces join (three times in the knots): the cubic through the curve's points at
@@ -4365,7 +4368,7 @@ impl OffsetExecutive {
 
     /// (#37063) The edges at each corner of `corner_sections` with one cubic in place of the
     /// tiny steps their curves start or end with ([`with_long_ends`]), within `tol`, as near as
-    /// a curve's own end lies to its corner. The edges are intersections as traced, and the check reads the control points of
+    /// a curve's own end lies to its corner, or [`LONG_END_SHARE`] of the edge's tolerance. The edges are intersections as traced, and the check reads the control points of
     /// those steps, and of the trims dropped from them, as kinks.
     ///
     /// # Errors
@@ -4405,7 +4408,8 @@ impl OffsetExecutive {
                 let CurveKind::BSpline(traced) = trimmed.kind() else {
                     continue;
                 };
-                if let Some(curve) = with_long_ends(traced, tol)? {
+                let room = tol.max(LONG_END_SHARE * b.edge(e)?.tolerance);
+                if let Some(curve) = with_long_ends(traced, room)? {
                     let ivl = curve.natural_interval();
                     set_edge_curve(kernel, b, e, curve, notifications)?;
                     edge::set_interval(b, e, &ivl)?;
