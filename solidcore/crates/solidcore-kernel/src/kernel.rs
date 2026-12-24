@@ -167,6 +167,46 @@ pub enum NodeEnds {
     Paired,
 }
 
+/// Whether a line no longer than twice an edge's reach that leaves the edge crosses it, though the
+/// whole of it lies within that reach, and so counts as running along it (not upstream,
+/// tangency-labs/solidcraft#29806), and whether there was such a line.
+impl ContactReadings {
+    /// (beside the bits of the contacts and nodes)
+    const SHORT_LINE: u8 = 1 << 6;
+
+    /// These readings with such a line crossing the edge. They note into the same record.
+    #[must_use]
+    pub fn crossing_short_lines(&self) -> Self {
+        Self {
+            short_lines: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a line crosses the edge ([`Self::crossing_short_lines`]).
+    #[must_use]
+    pub const fn crosses_short_lines(&self) -> bool {
+        self.short_lines
+    }
+
+    /// Notes that such a line was taken as running along its edge.
+    pub fn note_short_line(&self) {
+        self.given.fetch_or(Self::SHORT_LINE, Ordering::Relaxed);
+    }
+
+    /// Forgets such lines, for the next operation that notes into the same record.
+    pub fn forget_short_lines(&self) {
+        self.given.fetch_and(!Self::SHORT_LINE, Ordering::Relaxed);
+    }
+
+    /// Whether such a line was taken as running along its edge, so an operation that failed
+    /// may succeed with it crossing the edge.
+    #[must_use]
+    pub fn had_short_line(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::SHORT_LINE != 0
+    }
+}
+
 /// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
 /// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
 /// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
@@ -174,6 +214,8 @@ pub enum NodeEnds {
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
+    /// ([`Self::crossing_short_lines`])
+    short_lines: bool,
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
     crossings: AddedCrossings,

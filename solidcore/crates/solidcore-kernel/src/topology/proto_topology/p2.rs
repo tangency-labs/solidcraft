@@ -3567,7 +3567,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// Taken only when every definition at `pv` is where one edge of B-rep 1 crosses a face
     /// of B-rep 2 or one edge of B-rep 2 a face of B-rep 1, the same two edges throughout and
-    /// each at least once; every proto edge at `pv` runs from it back to it; and each of
+    /// each at least once, every such face one of the other edge's; every proto edge at `pv` runs from it back to it; and each of
     /// their curves lies, by its hull, within the sum of the two edges' tolerances of the
     /// touch. Anything else is left to [`Self::resolve_proto_vertex`] and
     /// [`Self::resolve_proto_edge`]. Returns the curves deleted.
@@ -3612,6 +3612,22 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let [Some(edge1), Some(edge2)] = edges else {
             return Ok(Vec::new());
         };
+        // a face that is not one of the other edge's is a contact of its own, which the one
+        // definition would lose
+        for &vd in &vds {
+            let d = self.vd_ref(vd)?;
+            let (other, face) = match d.src_topo_type(1) {
+                PointClassType::Edge => (edge2, d.src_topo(2)),
+                _ => (edge1, d.src_topo(1)),
+            };
+            let its_own = match face {
+                Some(face) => brep.edge_is_connected_to_face(other, face)?,
+                None => false,
+            };
+            if !its_own {
+                return Ok(Vec::new());
+            }
+        }
         if !(exactly_placed(brep, Some(edge1)) && exactly_placed(brep, Some(edge2))) {
             return Ok(Vec::new());
         }
@@ -5600,8 +5616,8 @@ mod tests {
         fn edge_edgeuse_of_face(&self, _edge: H, _face: H) -> Result<Option<H>> {
             Ok(None)
         }
-        fn edge_is_connected_to_face(&self, _edge: H, _face: H) -> Result<bool> {
-            Ok(false)
+        fn edge_is_connected_to_face(&self, edge: H, face: H) -> Result<bool> {
+            Ok(self.edge_faces.contains(&(edge.0, face.0)))
         }
         fn insert_curve(&mut self, curve: Curve) -> Option<H> {
             self.curves.push(curve);
@@ -6116,6 +6132,76 @@ mod tests {
                     at.distance(Vec3::from_array(end)) < 1e-15,
                     "{at:?} for {end:?}"
                 );
+            }
+        }
+    }
+
+    /// solidcraft#29806: two edges 5e-6 apart, each across a face of the other, are one point,
+    /// edge against edge. Where the first also crosses a face that is not one of the second's,
+    /// every definition stays: the one point would lose that face.
+    #[test]
+    fn edges_that_touch_keep_a_contact_with_a_face_apart_from_them() {
+        let mut k = Kernel::default();
+        // (any real edge: the definition made is placed on the edges' B-rep)
+        let corner = Point3::new(-1.0, 0.0, 0.0);
+        let block =
+            crate::primitive::api_primitives::create_box(&mut k, corner, 2.0, 2.0, 2.0).unwrap();
+        let block_edge = block.edge_list()[0];
+        let edge = |e: usize| H(e, ClassObjectKind::Edge);
+        let mut geo = Geo {
+            entity_brep: Some(Brep::new()),
+            brep_edge: Some((block, block_edge)),
+            ..Geo::default()
+        };
+        geo.curves.push(line([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        geo.curves.push(line([0.0, -1.0, 5e-6], [0.0, 1.0, 5e-6]));
+        geo.curves.push(line([-5e-6, 0.0, 0.0], [0.0, 5e-6, 5e-6]));
+        let ivls = [0, 1, 2].map(|c| geo.curves[c].natural_interval());
+        geo.edge_ivl = vec![(30, ivls[0], 1e-5, 0), (31, ivls[1], 1e-5, 1)];
+        geo.edge_faces = vec![(30, 20), (31, 21)];
+        for apart in [false, true] {
+            let mut m = manager();
+            let at = Point3::new(0.0, 0.0, 0.0);
+            let pv = m.new_proto_vertex(at, 1e-5).unwrap();
+            m.add_proto_vertex(pv);
+            let mut crossings = vec![(30, 21, true), (31, 20, false)];
+            if apart {
+                crossings.push((30, 22, true));
+            }
+            for &(e, face, first) in &crossings {
+                let mut on_edge = PointClassification::new(1e-5);
+                on_edge.set_class_object(PointClassType::Edge, Some(edge(e)));
+                on_edge.set_t_param(ivls[0].evaluate(0.5), false);
+                let mut on_face = PointClassification::new(1e-5);
+                let face = H(face, ClassObjectKind::Face);
+                on_face.set_class_object(PointClassType::Face, Some(face));
+                let (pc1, pc2) = if first {
+                    (on_edge, on_face)
+                } else {
+                    (on_face, on_edge)
+                };
+                let vd = VertexDefinition::new(&k, &geo, &pc1, &pc2, at, 1e-5, 0.0, None).unwrap();
+                let vd = m.insert_vertex_definition(vd).unwrap();
+                m.add_vertex_definition(pv, vd).unwrap();
+            }
+            let pe = m.new_proto_edge(&k, Some(pv), Some(pv), ivls[2]).unwrap();
+            m.add_proto_edge(pe);
+            m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+            let own = Some(H(2, ClassObjectKind::Curve));
+            let ed = EdgeDefinition::new(own, ivls[2], R0, R1, 1e-5, None, None, Some(pe));
+            let ed = m.insert_edge_definition(ed).unwrap();
+            m.add_edge_definition(&k, &mut geo, pe, ed).unwrap();
+
+            m.resolve_edge_touch(&k, &geo, pv).unwrap();
+            let left = m.proto_vertex(pv).unwrap().vertex_definitions().to_vec();
+            let curves = m.proto_edge(pe).unwrap().edge_definitions().len();
+            if apart {
+                assert_eq!((left.len(), curves), (3, 1));
+            } else {
+                assert_eq!((left.len(), curves), (1, 0));
+                let one = m.vertex_def(left[0]).unwrap();
+                assert_eq!(one.src_topo(1), Some(edge(30)));
+                assert_eq!(one.src_topo(2), Some(edge(31)));
             }
         }
     }

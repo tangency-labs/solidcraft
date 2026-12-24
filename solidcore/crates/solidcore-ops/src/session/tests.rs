@@ -1270,3 +1270,32 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     assert_eq!(run(500.0, &[1, 2]), 2);
     assert_eq!(run(50.0, &[1, 2]), 1);
 }
+
+/// solidcraft#29806: an operation that fails after a short line was taken as running along its
+/// edge runs again with such lines crossing, and that answer is taken where it stands; one that
+/// stands, or fails without such a line, runs once.
+#[test]
+fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
+    let run = |doubt: bool, stands: [bool; 2]| {
+        let mut ran = 0_usize;
+        let made = settling_short_lines(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    assert_eq!(c.crosses_short_lines(), ran == 2);
+                    if doubt {
+                        c.note_short_line();
+                    }
+                });
+                ran
+            },
+            |&r| stands[r - 1],
+        );
+        (made, ran)
+    };
+    assert_eq!(run(true, [false, true]), (2, 2));
+    assert_eq!(run(true, [false, false]), (1, 2));
+    assert_eq!(run(true, [true, true]), (1, 1));
+    assert_eq!(run(false, [false, true]), (1, 1));
+}

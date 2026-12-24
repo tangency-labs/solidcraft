@@ -436,6 +436,12 @@ fn collapse_tangent_touch<S>(
 /// Of a line that runs beside the edge both ends are on it or both are off it, and the range
 /// stays: 1.5e-5 from the edge with zones of 1e-5 it is along it, as before.
 ///
+/// Each curve of a crossing is asked on its own, and where the two edges are not square to each
+/// other's faces their answers may differ, so this is done only in an operation that failed
+/// without it ([`ContactReadings::crossing_short_lines`]); elsewhere it is only noted.
+///
+/// [`ContactReadings::crossing_short_lines`]: crate::kernel::ContactReadings::crossing_short_lines
+///
 /// # Errors
 ///
 /// Those of the lines' evaluations.
@@ -481,10 +487,18 @@ fn crossing_of_a_short_line<S>(
     let Some((v, _)) = closest_params(a, b - a, c, d - c) else {
         return Ok(());
     };
-    let v = v.clamp(0.0, 1.0);
-    let (gap, w) = segment_point_distance(c, d, a + (b - a) * v);
+    let mut v = v.clamp(0.0, 1.0);
+    let (mut gap, w) = segment_point_distance(c, d, a + (b - a) * v);
+    // where the edge ends before the two lines meet, the piece is closest to that end
+    if w <= 0.0 || w >= 1.0 {
+        (gap, v) = segment_point_distance(a, b, c + (d - c) * w);
+    }
     let crosses = gap <= tolerance;
     if !crosses {
+        return Ok(());
+    }
+    if !k.contact_readings().crosses_short_lines() {
+        k.contact_readings().note_short_line();
         return Ok(());
     }
     s.solution_type = SolutionType::SingleValue;
@@ -1999,6 +2013,7 @@ mod tests {
     use super::*;
     use crate::curve::line::{BoundedLineOptions, Line};
     use crate::intersect::point_class::ClassObjectKind;
+    use crate::kernel::ContactReadings;
     use crate::math::Vec3;
     use crate::surface::plane::Plane;
     use crate::surface::surface_cache::p1::SurfaceCacheOptions;
@@ -2541,16 +2556,17 @@ mod tests {
     /// past the larger of the two, and runs along it when both ends are on it or both off.
     #[test]
     fn a_short_line_that_leaves_an_edge_crosses_it() {
-        let k = Kernel::default();
+        let mut k = Kernel::default();
+        k.set_contact_readings(ContactReadings::default().crossing_short_lines());
         let segment = |a: Vec3, b: Vec3| {
             Curve::from(Line::create_line_segment(3, a, b, None).expect("a segment"))
         };
         let edge = segment(Vec3::new(-5., 0., 0.), Vec3::new(5., 0., 0.));
         let edge_span = edge.natural_interval();
-        // the solution left of the range over a whole line from (0, y0, 0) to (x1, y1, 0),
-        // with where it is on the line, as a part of the line's interval
-        let solve = |y0: f64, x1: f64, y1: f64, part: f64| {
-            let source = segment(Vec3::new(0., y0, 0.), Vec3::new(x1, y1, 0.));
+        // the solution left of the range over a part of the line from (x0, y0, 0) to
+        // (x1, y1, 0), with where it is on the line, as `k` reads it
+        let solve_from = |k: &Kernel, [x0, y0]: [f64; 2], [x1, y1]: [f64; 2], part: f64| {
+            let source = segment(Vec3::new(x0, y0, 0.), Vec3::new(x1, y1, 0.));
             let span = source.natural_interval();
             let mut s = Solution::<H>::new();
             s.solution_type = SolutionType::RangeOfValues;
@@ -2559,17 +2575,18 @@ mod tests {
             s.end.parameters[0] = span.min() + (span.max() - span.min()) * part;
             let before = s;
             let zones = [1e-5; 2];
-            crossing_of_a_short_line(&k, &source, &span, &edge, &edge_span, zones, 2e-5, &mut s)
+            crossing_of_a_short_line(k, &source, &span, &edge, &edge_span, zones, 2e-5, &mut s)
                 .unwrap();
             if s == before {
                 return None;
             }
             assert_eq!(s.solution_type, SolutionType::SingleValue);
-            let at = source.evaluate_point(&k, s.start.parameters[0]).unwrap();
-            let on = edge.evaluate_point(&k, s.start.parameters[1]).unwrap();
+            let at = source.evaluate_point(k, s.start.parameters[0]).unwrap();
+            let on = edge.evaluate_point(k, s.start.parameters[1]).unwrap();
             assert!((at.distance(on) - s.start.solution_value).abs() < 1e-14);
             Some(at)
         };
+        let solve = |y0: f64, x1: f64, y1: f64, part: f64| solve_from(&k, [0., y0], [x1, y1], part);
         let near = |p: Option<Vec3>, x: f64, y: f64| {
             p.is_some_and(|p| p.distance(Vec3::new(x, y, 0.)) < 1e-14)
         };
@@ -2585,6 +2602,16 @@ mod tests {
         assert_eq!(solve(0., 5e-5, 1.7e-5, 1.), None);
         // a range over a part of the line only: the solve found where it leaves the edge
         assert_eq!(solve(0., 1.2e-5, 1.7e-5, 0.5), None);
+        // past the edge's end at (5, 0): it meets the edge's line beyond the end, and comes
+        // closest to the end 1e-6 past it and 2e-6 above
+        let past = ([5. - 5e-6, 5e-6], [5. + 2.5e-5, -1e-5]);
+        assert!(near(solve_from(&k, past.0, past.1, 1.), 5. + 1e-6, 2e-6));
+        // unless short lines are to cross, it is along the edge, and that there was one is noted
+        let usual = Kernel::default();
+        assert_eq!(solve_from(&usual, [0., 0.], [1.2e-5, 9e-6], 1.), None);
+        assert!(!usual.contact_readings().had_short_line());
+        assert_eq!(solve_from(&usual, [0., 0.], [1.2e-5, 1.7e-5], 1.), None);
+        assert!(usual.contact_readings().had_short_line());
     }
 
     /// #32800: when a curve's whole-curve reach is unbounded (e.g. a Viviani curve near-tangent
