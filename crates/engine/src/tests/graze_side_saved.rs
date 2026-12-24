@@ -143,6 +143,7 @@ fn a_cut_past_two_close_crossings_never_drops_a_piece() {
 
 /// #38047, review: plates whose lower side is one degree 5 spline, cut by a bar with the flat y = 0,
 /// keep the result they had. All volumes are the integral of the plate's area over the height.
+/// Cut as the app cuts, with "Certify geometry" off: with it on, 0.70.0 and 0.71.0 refuse the first.
 /// - The side touches the flat to fourth order at x = 8.28 and lies above it elsewhere. The bar
 ///   takes all of a band 2.978066 high out of the middle, y = 0 to 9, and leaves two pieces,
 ///   238.832430 (14.890331 - 2.978066) = 2845.034764.
@@ -192,7 +193,7 @@ fn cuts_along_a_spline_side_that_touches_the_flat_stay_as_they_were() {
         run(&mut s, "sketch.line", json!({"points": [[-1, low], [long + 1.0, low], [long + 1.0, high], [-1, high]], "closed": true}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": thick, "operation": "new", "body_name": "T"}));
-        run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+        crate::kernel::rigor::following_designs(|| run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"})));
         let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
         assert!((got - want).abs() < 1e-3, "{got} against {want}");
     }
