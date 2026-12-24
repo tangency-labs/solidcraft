@@ -106,7 +106,7 @@ fn a_shell_that_loses_the_corner_beside_a_hole_under_its_opening_is_refused() {
 
 /// A 42.814 x 25.786 x 16.599 block with its upright edges rounded 9.269 and three turned slots, one
 /// of them blind, shelled 2.51 with a round and the top open. A bit of 13.254 mm3 too many was cut
-/// out beside a corner of the blind slot, 0.8 from it, without a word: the shell is right or refused.
+/// out off a corner of the blind slot, and left 2.344 there without a word: right or refused.
 /// The volume is that of the block's inset less each slot grown by the wall, layer by layer.
 #[test]
 fn a_shell_does_not_come_nearer_than_its_wall_to_a_blind_slot() {
