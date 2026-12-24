@@ -1813,7 +1813,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             // The rules, and last a new one made from the body, which asks for its name.
             let mut names = rule_names(app);
             let made = names.len();
-            names.push(solidcraft_ui_text::tr("sheet.recognize.new_rule").to_string());
+            names.push(tr!("sheet.recognize.new_rule").to_string());
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             let mut choice = if *new_rule { made } else { *rule };
             render(host, [Field::choice("sm_rec_rule", "Rule", &mut choice, &refs)]);
