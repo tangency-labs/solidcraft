@@ -211,9 +211,6 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
 pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
     let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;
-    if let Some(made) = held_as(bodies, "stitch", || Ok(()), |k, held| k.stitch(held, tol), |made| adopt::made_of(made, bodies)) {
-        return made;
-    }
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets(bodies, tol))
 }
 
