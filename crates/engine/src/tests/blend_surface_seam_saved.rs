@@ -70,7 +70,7 @@ fn a_blend_between_two_blocks_outlines_keeps_building() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [-8, -6.4, 0], "length": 16, "width": 12.8, "height": 10, "body_name": "Low"}));
     run(&mut s, "solid.box", json!({"corner": [-4, -3.2, 40], "length": 8, "width": 6.4, "height": 10, "operation": "new", "body_name": "High"}));
-    let rim = |x: f64, y: f64, z: f64| json!([[x, 0, z], [0, y, z], [-x, 0, z], [0, -y, z]]);
+    let rim = |x: f64, y: f64, z: f64| json!([[0, -y, z], [x, 0, z], [0, y, z], [-x, 0, z]]);
     run(
         &mut s,
         "surface.blend",
