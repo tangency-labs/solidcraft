@@ -146,9 +146,9 @@ itself be a blend, at most `BLEND_MAX_DEPTH` (3) deep.
 
 S is evaluated by solving one station per point (Newton from the seeds; the stop is
 `station::STATION_STEP` = 1e-12 relative in each foot parameter, or a foot that moves no more than
-its rounding; beside a sphere's pole, where the normal's rounding keeps the steps above both, a
-solve whose steps are spent has its feet once they move no more than `STATION_STEP` of the faster
-parameter does) and the section in closed form
+its rounding; beside a pole, where the rounding of the net's normal keeps the steps above both, a
+solve whose steps are spent goes on with a sphere's normal taken from its centre, and any other has
+its feet once they move no more than `STATION_STEP` of the faster parameter does) and the section in closed form
 along it; derivatives come order by order from the implicit function theorem
 (`ProceduralBlend::evaluate_definition`). For a ball of one radius with no law between two supports
 that are not blends and share one height profile over a plane, the station closes on the profiles' parameters instead of the heights, which keeps it regular where the

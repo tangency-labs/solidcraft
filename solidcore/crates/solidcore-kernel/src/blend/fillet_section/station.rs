@@ -591,21 +591,80 @@ pub const STATION_STEP: f64 = 1.0e-12;
 /// error it leaves is bounded in [`super::recertify::precision_floor`].
 pub const STATION_ROUNDING_ULPS: f64 = 64.0;
 
-/// The Newton steps a station's solve takes at most.
+/// The Newton steps a station's solve takes at most: once with the supports' partials as their
+/// nets give them and, where those are spent and a support is a sphere, once more with the
+/// sphere's own ([`on_sphere`]).
 const STATION_STEPS: usize = 50;
+
+/// The centre and radius of a support that is a sphere.
+fn sphere_of(s: &Surface) -> Option<(Vec3, f64)> {
+    match s.kind() {
+        SurfaceKind::Sphere(sp) => Some((sp.base().position.origin(), sp.radius)),
+        _ => None,
+    }
+}
+
+/// Gives the partials `p` of a net that is the sphere about `centre` of `radius` the parts along
+/// the sphere's normal that its points have: with `n` the unit vector from the centre to the point
+/// and `rho` its distance, differentiating `|S - C|^2 = R^2` once and twice gives
+/// `S_a . n = 0` and `S_ab . n = -(S_a . S_b) / rho`. The parts along the sphere, and the
+/// partials of order 3 and up, stay the net's.
+///
+/// The net's own are off these by the rounding of its coordinates, whatever the partial's length.
+/// Beside a pole, `delta` from it, the partial round the axis is only as long as `delta`, and the
+/// normal `S_u x S_v / |S_u x S_v|` leans by that rounding over its length: at 2.2e-4 from the pole
+/// of a ball of radius 22.4 by about 5e-11, so the ball's centre, `r` along it, and the solve's
+/// steps wander by about 1e-10 (tangency-labs/solidcraft#38667). With these parts the normal is
+/// the direction from the centre, which has no pole.
+///
+/// Left as they are where the point is off the sphere by more than its coordinates' rounding
+/// ([`STATION_ROUNDING_ULPS`]): then the net is not this sphere to its last places.
+fn on_sphere(p: &mut Partials<f64>, centre: Vec3, radius: f64) {
+    let order = p.stride.saturating_sub(1);
+    let at = vec3(p.at(0, 0));
+    let out = at - centre;
+    let rho = out.length();
+    let far = smax(smax(1.0, at.length()), centre.length());
+    let on = (rho - radius).abs() <= STATION_ROUNDING_ULPS * f64::EPSILON * far;
+    if !(on && rho > 0.0) {
+        return;
+    }
+    let n = out * (1.0 / rho);
+    let along = |d: Vec3, part: f64| {
+        let d = d + n * (part - d.dot(n));
+        V3 {
+            x: d.x,
+            y: d.y,
+            z: d.z,
+        }
+    };
+    if order >= 1 {
+        for (a, b) in [(1, 0), (0, 1)] {
+            p.set(a, b, along(vec3(p.at(a, b)), 0.0));
+        }
+    }
+    if order >= 2 {
+        let (su, sv) = (vec3(p.at(1, 0)), vec3(p.at(0, 1)));
+        for (a, b, dot) in [(2, 0, su.dot(su)), (1, 1, su.dot(sv)), (0, 2, sv.dot(sv))] {
+            p.set(a, b, along(vec3(p.at(a, b)), -dot / rho));
+        }
+    }
+}
 
 /// Whether a station whose steps are spent stands at its rounding: the last step moved each
 /// foot (`moves`), to first order, by no more than [`STATION_STEP`] in the faster of its
 /// support's two parameters does (`feet`, the partials there: `STATION_STEP * max(|S_u|,
 /// |S_v|)`).
 ///
-/// Where one partial nearly vanishes, beside a sphere's pole, the support's unit normal is
+/// Where one partial nearly vanishes, beside a pole, the support's unit normal is
 /// known only to the rounding of that partial over its length, which moves the ball's centre,
 /// and so the Newton step, by more than both of the solve's stops: a step of [`STATION_STEP`]
 /// in the slow parameter is hardly a move at all, and the coordinates' rounding does not count
 /// the normal's (a ball of radius 22.135 rounded by 0.79 to 0.0093 from its pole: residuals of
 /// 4e-13, steps that move the foot by up to 9e-13, the rounding's stop 3.1e-13). The steps then
-/// wander at that size for ever, though the feet are found.
+/// wander at that size for ever, though the feet are found. A sphere's normal is then taken from
+/// its centre instead ([`on_sphere`]), and the solve goes on to a stop of its own; this one is for
+/// what has a pole and is no sphere (an arc turned about a line through its end).
 ///
 /// The error left in the feet is within the one [`super::recertify::precision_floor`] counts
 /// for [`STATION_STEP`]: its derivative bounds are at least the partials here.
@@ -2640,9 +2699,9 @@ pub fn leader_series_sided(
 ///
 /// # Errors
 ///
-/// `SM_ERR` when Newton does not converge in 50 steps, nor stands at its feet's rounding once
-/// they are spent ("the feet of a station did not converge"), the system is singular, or an
-/// evaluation fails.
+/// `SM_ERR` when Newton does not converge in 50 steps (50 more on a sphere's own normal, where a
+/// support is one), nor stands at its feet's rounding once they are spent ("the feet of a station
+/// did not converge"), the system is singular, or an evaluation fails.
 #[allow(clippy::too_many_arguments)]
 pub fn gn_solve_station(
     k: &Kernel,
@@ -2743,8 +2802,10 @@ fn solve_station_body(
     let (l, t) = leader_series_sided(leader, s, tr, opts.before)?;
     let [f0, f1] = faces;
     // (a side names a piece at the seed, on the knot line: every iterate keeps it)
-    let partials_at = |x: &[f64; 4], order: usize| -> Result<[Partials<f64>; 2]> {
-        Ok([
+    // `own`: a support that is a sphere with the sphere's own normal ([`on_sphere`])
+    let spheres = [sphere_of(f0), sphere_of(f1)];
+    let partials_at = |x: &[f64; 4], order: usize, own: bool| -> Result<[Partials<f64>; 2]> {
+        let mut pp = [
             surface_partials_pinned(
                 k,
                 f0,
@@ -2761,18 +2822,30 @@ fn solve_station_body(
                 order,
                 [sides[2], sides[3]],
             )?,
-        ])
+        ];
+        if own {
+            for (p, sphere) in pp.iter_mut().zip(spheres) {
+                if let Some((centre, radius)) = sphere {
+                    on_sphere(p, centre, radius);
+                }
+            }
+        }
+        Ok(pp)
     };
 
     // the feet at tau = 1, by Newton (the leader at sigma = 0 only)
     let mut x = seed;
     let mut converged = false;
     let mut it = 0;
+    // the steps are spent on the nets' normals, and go on with a sphere's own (only then: a
+    // station that meets a stop before keeps its feet)
+    let mut own = false;
+    let mut most = STATION_STEPS;
     // the last iteration's residual and step, for a station that does not converge
     let mut last: Option<(f64, f64)> = None;
-    while it < STATION_STEPS && !converged {
+    while it < most && !converged {
         *steps += 1;
-        let pp = partials_at(&x, 2)?;
+        let pp = partials_at(&x, 2, own)?;
         let [p0, p1] = &pp;
         let (g, jac) = gn_linearize_ref([p0, p1], &x, &l, &t, r, side, law, rule)?;
         let mut b = [0.0_f64; 4];
@@ -2799,8 +2872,13 @@ fn solve_station_body(
         }
         last = Some((res, step));
         it += 1;
-        // (only once the steps are spent: a station that meets a stop above keeps its feet)
-        if it == STATION_STEPS && res <= tol && at_rounding([p0, p1], [move0, move1]) {
+        if it < most || converged {
+            continue;
+        }
+        if !own && spheres.iter().any(Option::is_some) {
+            own = true;
+            most += STATION_STEPS;
+        } else if res <= tol && at_rounding([p0, p1], [move0, move1]) {
             converged = true;
         }
     }
@@ -2818,7 +2896,7 @@ fn solve_station_body(
     }
 
     // the series, order by order: each coefficient of G is J x[i][k] plus the lower ones'
-    let pp = partials_at(&x, lk)?;
+    let pp = partials_at(&x, lk, own)?;
     let [p0, p1] = &pp;
     let sys = GnSystem {
         p: [p0, p1],
@@ -3492,6 +3570,97 @@ mod tests {
         assert!(!at_rounding([&ball, &wall], [1e-10, 0.0]));
         assert!(!at_rounding([&ball, &wall], [0.0, 2e-12]));
         assert!(!at_rounding([&ball, &wall], [f64::NAN, 0.0]));
+    }
+
+    /// The ball of radius 22.35870875625092 and the round of 2.164 of
+    /// tangency-labs/solidcraft#38667's review, beside a plane wall `x = 0` for its boss, the
+    /// contact line passing 1e-5 from the ball's pole: every station along it solves.
+    ///
+    /// The round's ball rests outside on both, so its centre is `c = (1e-5, y, sqrt((R + r)^2 -
+    /// 1e-10 - y^2))` from the big ball's, and it touches it at `c R / (R + r)`. There the partial
+    /// round the axis is `2 pi delta` long, `delta >= 1e-5 R / (R + r) = 9.1e-6` from the pole,
+    /// and off by the rounding of coordinates of 22.4, so a station that stops on the net's own
+    /// normal has one that leans by at most `64 EPSILON 22.4 / (2 pi 9.1e-6) = 5.6e-9`: its foot
+    /// is within `r R / (R + r)` of that, 1.2e-8, of the exact one.
+    #[test]
+    fn stations_beside_a_ball_s_pole_are_all_solved() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::sphere::Sphere;
+        let k = Kernel::default();
+        let (big, r, beside) = (22.35870875625092, 2.164, 1.0e-5);
+        let centre = Vec3::new(r - beside, 0.0, 0.0);
+        let placement = Axis2Placement::new(centre, Vec3::X, Vec3::Y);
+        let sphere = Sphere::create_canonical(&k, &placement, big).unwrap();
+        let ball = Surface::from(sphere.clone());
+        let wall = plane(Vec3::Y, Vec3::Z); // x = 0, (u, v) = (y, z), normal +x
+        let leader =
+            BSplineCurve::create_line_segment(3, Vec3::new(r, -1.0, 24.0), Vec3::new(r, 1.0, 24.0))
+                .unwrap();
+        let tr = Trunc::new(1, 0).unwrap();
+        for i in -60..=60 {
+            let y = f64::from(i) * 1.0e-6;
+            let reach = big + r;
+            let height = (reach * reach - beside * beside - y * y).sqrt();
+            let foot = Vec3::new(beside, y, height) * (big / reach);
+            let latitude = det::acos((foot.x * foot.x + foot.y * foot.y).sqrt() / big);
+            let step_uv = Point2::new(
+                det::atan2(y, beside).to_degrees().rem_euclid(360.0),
+                latitude.to_degrees(),
+            );
+            let uv = sphere.convert_uv_from_step_to_nurbs(&k, step_uv).unwrap();
+            let st = gn_solve_station(
+                &k,
+                [&ball, &wall],
+                &leader,
+                0.5 * (1.0 + y),
+                [uv.x, uv.y, y, height],
+                [r, r],
+                [1.0, 1.0],
+                tr,
+                1.0e-9,
+            )
+            .unwrap_or_else(|e| panic!("{y}: {e:?}"));
+            let [x, y_at, z] = &st.f[0].a;
+            let at = Vec3::new(x.at(0, 0), y_at.at(0, 0), z.at(0, 0)) - centre;
+            let off = (at - foot).length();
+            assert!(off < 1.2e-8, "{y}: {off}");
+        }
+    }
+
+    /// [`on_sphere`]: beside a ball's pole the normal of the net's partials becomes the direction
+    /// from the centre, to the rounding of the directions themselves (a few ulps; 1e-14 allows
+    /// 45), and the second partials' parts along it are the sphere's, `-(S_a . S_b) / R`; a net
+    /// that is not that sphere keeps its own.
+    #[test]
+    fn a_sphere_s_partials_beside_its_pole_take_its_own_normal() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::sphere::Sphere;
+        let k = Kernel::default();
+        let big = 22.35870875625092;
+        let centre = Vec3::new(3.0, -2.0, 1.0);
+        let placement = Axis2Placement::new(centre, Vec3::X, Vec3::Y);
+        let sphere = Sphere::create_canonical(&k, &placement, big).unwrap();
+        // 1e-5 degrees of latitude from the pole: 3.9e-6 from it
+        let step_uv = Point2::new(200.0, 89.99999);
+        let uv = sphere.convert_uv_from_step_to_nurbs(&k, step_uv).unwrap();
+        let ball = Surface::from(sphere);
+        assert_eq!(sphere_of(&ball), Some((centre, big)));
+        let net = surface_partials(&k, &ball, uv, 2).unwrap();
+        let mut p = net.clone();
+        on_sphere(&mut p, centre, big);
+        let out = (vec3(p.at(0, 0)) - centre) * (1.0 / big);
+        let (su, sv) = (vec3(p.at(1, 0)), vec3(p.at(0, 1)));
+        let n = su.cross(sv);
+        assert!((n * (1.0 / n.length()) - out).length() < 1.0e-14);
+        for (a, b, dot) in [(2, 0, su.dot(su)), (1, 1, su.dot(sv)), (0, 2, sv.dot(sv))] {
+            let part = vec3(p.at(a, b)).dot(out);
+            // to the rounding of the partial it is a part of
+            let rounding = 1.0e-14 * (1.0 + vec3(p.at(a, b)).length());
+            assert!((part + dot / big).abs() < rounding, "{a} {b}: {part}");
+        }
+        let mut other = net.clone();
+        on_sphere(&mut other, centre, big + 1.0e-9);
+        assert_eq!(other, net);
     }
 
     /// `sm_SidedSpan` (3bc54a4): on a knot line the piece before it or after it, the
