@@ -40,6 +40,33 @@ fn remove_first_hole_point(plate: &mut Session) {
     run(plate, "sketch.finish", json!({}));
 }
 
+/// A component linked already is not replaced with another link: the refusal names Relink
+/// Source, which changes the file a link reads. Extract to File, which takes no link, does not.
+#[test]
+fn replace_with_link_on_a_linked_component_names_relink() {
+    let dir = folder("linked-target");
+    let file = dir.join("board.sc");
+    part(&file, 2);
+    let mut s = Session::default();
+    let first = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let second = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    assert_ne!(first, second);
+    let before = s.doc.clone();
+    let err = s.execute("component.replace_with_link", &json!({"component": first, "with": second})).unwrap_err().to_string();
+    assert!(err.contains("is linked to a design file already: to point it at another file, use Relink Source (component.relink)"), "{err}");
+    assert_eq!(s.doc, before, "nothing changed");
+    let err = s.execute("component.extract", &json!({"component": first, "path": dir.join("again.sc")})).unwrap_err().to_string();
+    assert!(err.ends_with("is linked to a design file already"), "{err}");
+    // Relink Source refuses the link of an imported file, so its refusal does not name it.
+    let step = dir.join("block.step");
+    step_block(&step, 10);
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    let imported = *s.doc.links.iter().find(|(_, link)| !link.is_design()).expect("the STEP file is linked").0;
+    let err = s.execute("component.replace_with_link", &json!({"component": imported, "with": second})).unwrap_err().to_string();
+    assert!(err.ends_with("is linked to a design file already"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn deleting_a_hole_point_keeps_surviving_linked_joints() {
     let dir = folder("hole-point-deletion");
@@ -358,6 +385,49 @@ fn linked_designs_bring_their_canvases_and_decals() {
             assert!((g.x - e.x - 100.0).abs() < 1e-6 && (g.y - e.y).abs() < 1e-6 && (g.z - e.z).abs() < 1e-6, "{name}: {got:?} vs {want:?}");
         }
     }
+}
+
+/// A square image stretched to twice its width (`canvas.edit` `height`) and then anchored to a
+/// frame sketch drawn round it comes in through Insert Design from the frame's bottom-left
+/// corner at its picture's own shape, square, as an anchored image does (told as stretched):
+/// the stretch set before the anchor gives it no other height in the assembly.
+#[test]
+fn a_stretched_image_anchored_to_a_frame_comes_in_at_its_own_shape() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(10u32.to_be_bytes());
+    png.extend(10u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let dir = folder("stretched-anchored-insert");
+    let file = dir.join("tag.sc");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0,0,0]}));
+    let tag = run(
+        &mut source,
+        "canvas.insert",
+        json!({"path": crate::tests::image_file(&png), "plane": "XY", "center": [20,20], "width": 8, "name": "Tag"}),
+    )["canvas"]
+        .as_u64()
+        .unwrap();
+    run(&mut source, "canvas.edit", json!({"canvas": tag, "height": 16}));
+    run(&mut source, "canvas.frame_sketch", json!({"canvas": tag}));
+    let corners = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no image `{name}`"));
+        s.doc.canvas_corners(&vals, c, &s.model.state()).unwrap()
+    };
+    let len = |v: cad_values::Vec3| (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    let frame = corners(&source, "Tag");
+    run(&mut source, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [100,0,0]}));
+    let [bl, br, _, tl] = corners(&s, "Tag");
+    let (wide, high) = (len(br - bl), len(tl - bl));
+    assert!((wide - high).abs() < 1e-6, "square, as its picture: {wide} by {high}");
+    assert!((bl.x - frame[0].x - 100.0).abs() < 1e-6 && (bl.y - frame[0].y).abs() < 1e-6, "{bl:?} from {:?}", frame[0]);
+    if len(frame[3] - frame[0]) > len(frame[1] - frame[0]) + 1e-6 {
+        assert!(inserted["warnings"].to_string().contains("stretched"), "{inserted}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #29582: Update Links follows the linked design's canvases and decals, as Insert Design brings
@@ -1713,6 +1783,63 @@ fn linked_part_with_large_float_design_metadata_saves_and_reopens_in_assembly() 
         let local_comp = cold.doc.components.iter().find(|comp| comp.id == local).unwrap();
         assert_eq!(local_comp.metadata.get("com.example.local"), Some(&json!({"resistivity": 1.0e12})), "{file}");
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a PDM keeps in a design goes with it (#35307). Its key under `document.metadata` reaches
+/// the component that links the design, follows the design through Update Links, and stays
+/// through Save As and through Package with and without history. Its `storage@0.1` files stay with
+/// the design that holds them: an assembly's own files are kept by Save As and Package with
+/// history, Package without history leaves them out and says so, and a linked design's files
+/// stay in that design's file rather than reaching the assembly.
+#[test]
+fn pdm_keys_and_plugin_files_go_with_the_design_through_insert_save_as_and_package() {
+    const KEY: &str = "com.example.pdm";
+    const FILE: &str = "example-pdm/item.json";
+    let dir = folder("pdm-keys");
+    let part_path = dir.join("part.sc");
+    let mut part = numbered_part(&part_path, json!({KEY: {"item": "P-1"}}));
+    part.doc_mut().plugin_data.insert(FILE.into(), br#"{"item":"P-1"}"#.as_slice().into());
+    run(&mut part, "file.save", json!({}));
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    let key_of = |s: &Session| s.doc.components.iter().find(|comp| comp.id == c).and_then(|comp| comp.metadata.get(KEY).cloned());
+    assert_eq!(key_of(&s), Some(json!({"item": "P-1"})));
+    assert!(s.doc.plugin_data.is_empty(), "the part's plugin files stay in the part's file");
+
+    run(&mut part, "document.metadata.set", json!({"values": {KEY: {"item": "P-2"}}}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(key_of(&s), Some(json!({"item": "P-2"})), "Update Links refreshes the key");
+
+    run(&mut s, "document.metadata.set", json!({"values": {KEY: {"item": "A-1"}}}));
+    s.doc_mut().plugin_data.insert(FILE.into(), br#"{"item":"A-1"}"#.as_slice().into());
+    run(&mut s, "file.save", json!({"path": dir.join("assembly.sc")}));
+    let check = |path: &Path, plugin_files: bool| {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let name = path.display();
+        assert_eq!(opened.doc.metadata.get(KEY), Some(&json!({"item": "A-1"})), "{name}");
+        let parts: Vec<_> = opened.doc.components.iter().filter_map(|comp| comp.metadata.get(KEY)).collect();
+        assert_eq!(parts, [&json!({"item": "P-2"})], "{name}: the component keeps the part's key");
+        let stored = opened.doc.plugin_data.get(FILE).map(|bytes| bytes.as_bytes().to_vec());
+        assert_eq!(stored, plugin_files.then(|| br#"{"item":"A-1"}"#.to_vec()), "{name}");
+    };
+
+    let copy = dir.join("assembly copy.sc");
+    run(&mut s, "file.save_as", json!({"path": copy}));
+    check(&copy, true);
+
+    let packaged = dir.join("packaged.sc");
+    run(&mut s, "file.package", json!({"path": packaged}));
+    check(&packaged, true);
+
+    let flat = dir.join("flat.sc");
+    let reply = run(&mut s, "file.package", json!({"path": flat, "keep_history": false}));
+    let said = reply["left_out"].to_string();
+    assert!(said.contains("plugin data (example-pdm)"), "{reply}");
+    check(&flat, false);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -5512,6 +5639,58 @@ fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number()
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A later Remove takes the link's bodies out of the model (as a frozen saved copy does): Relink
+/// and Update Links read the new source but show none of it, and each says so.
+#[test]
+fn relink_and_update_links_warn_when_a_later_feature_removes_the_linked_bodies() {
+    let dir = folder("masked-link");
+    let source = dir.join("source.sc");
+    let other = dir.join("other.sc");
+    let write = |path: &Path, height: u32| {
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": height, "body_name": "Bracket"}));
+        run(&mut p, "file.save", json!({"path": path}));
+    };
+    write(&source, 10);
+    write(&other, 20);
+
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": source, "name": "Housing"}))["component"].as_u64().unwrap();
+    // Linked and not removed: nothing to say.
+    let plain = run(&mut s, "component.relink", json!({"component": component, "path": other}));
+    assert_eq!(plain["warnings"], json!([]), "{plain}");
+
+    run(&mut s, "component.activate", json!({"component": component}));
+    let remove = run(&mut s, "solid.remove", json!({"bodies": ["Bracket"]}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let told = |reply: &Value| -> String {
+        reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("not shown")).collect::<Vec<_>>().join(" ")
+    };
+
+    // A Remove that is suppressed, or past the timeline marker, hides nothing.
+    let link_feature = s.doc.links.get(&component).unwrap().feature;
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": true}));
+    assert_eq!(told(&run(&mut s, "component.relink", json!({"component": component, "path": source}))), "");
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": false}));
+    let at = s.doc.features.iter().position(|f| f.id == remove).unwrap();
+    assert!(super::masked_link_warning(&s, component, link_feature).is_some());
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    assert!(super::masked_link_warning(&s, component, link_feature).is_none(), "past the marker");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+
+    let relinked = run(&mut s, "component.relink", json!({"component": component, "path": source}));
+    let said = told(&relinked);
+    assert!(said.contains("Housing") && said.contains("Bracket") && said.contains("timeline.delete"), "{relinked}");
+    assert!(said.contains("all the linked bodies"), "the only body is removed: {relinked}");
+
+    write(&source, 30);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["Housing"]), "{updated}");
+    assert!(told(&updated).contains("Bracket"), "{updated}");
+
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A STEP or IGES file given to Insert Design is not read as a design, whose reader answered
