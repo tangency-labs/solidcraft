@@ -4990,6 +4990,58 @@ fn ellipse_radii_dimensions() {
     assert!((a - std::f64::consts::PI * 60.0).abs() < 1e-6, "{a}");
 }
 
+/// A centre-point arc given a `sweep` ended where the sweep says and dropped an `end` that lies
+/// elsewhere, or a `clockwise` against the sweep's sign, without a word. They are refused now; an
+/// `end` on the sweep's ray, a negative sweep with `clockwise`, and either one alone still draw.
+#[test]
+fn an_arc_whose_end_or_direction_disagrees_with_its_sweep_is_refused() {
+    let mut s = new_sketch();
+    let arc = json!({"center": [0, 0], "start": [10, 0]});
+    let with = |extra: Value| {
+        let mut p = arc.clone();
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    let err = s.execute("sketch.arc.center_point", &with(json!({"end": [0, 10], "sweep": 180}))).unwrap_err().to_string();
+    assert!(err.contains("`sweep` 180") && err.contains("`end` [0, 10]"), "{err}");
+    let err = s.execute("sketch.arc.center_point", &with(json!({"sweep": 90, "clockwise": true}))).unwrap_err().to_string();
+    assert!(err.contains("`clockwise`") && err.contains("`sweep` 90"), "{err}");
+    // An end on the centre names no direction, so it cannot agree with the sweep's (also one a hair off it).
+    for end in [json!([0, 0]), json!([1e-10, 0])] {
+        let err = s.execute("sketch.arc.center_point", &with(json!({"end": end, "sweep": 90}))).unwrap_err().to_string();
+        assert!(err.contains("is at the centre") && err.contains("names no direction"), "{err}");
+    }
+    assert!(sketch(&s).curves.is_empty(), "nothing was drawn");
+    for extra in [
+        json!({"end": [0, 20], "sweep": 90}),
+        json!({"end": [0, -3], "sweep": -90, "clockwise": true}),
+        json!({"sweep": 90}),
+        json!({"end": [0, 10]}),
+        // `clockwise: false` beside a negative sweep is accepted (the sweep decides).
+        json!({"sweep": -90, "clockwise": false}),
+    ] {
+        run(&mut s, "sketch.arc.center_point", with(extra));
+    }
+    assert_eq!(sketch(&s).curves.len(), 5);
+    // An end rounded to everyday precision agrees with the sweep: radius 10, sweep 30 ends at
+    // (8.660254, 5), and [8.6603, 5] and [8.66, 5] draw; an end 0.01 rad off its ray does not.
+    let mut s = new_sketch();
+    let ten = json!({"center": [0, 0], "start": [10, 0], "sweep": 30});
+    for end in [json!([8.6603, 5]), json!([8.66, 5]), json!([17.3, 10])] {
+        let mut p = ten.clone();
+        p["end"] = end;
+        run(&mut s, "sketch.arc.center_point", p);
+    }
+    assert_eq!(sketch(&s).curves.len(), 3);
+    let mut p = ten.clone();
+    p["end"] = json!([8.6, 5.1]);
+    let err = s.execute("sketch.arc.center_point", &p).unwrap_err().to_string();
+    assert!(err.contains("`sweep` 30"), "{err}");
+    assert_eq!(sketch(&s).curves.len(), 3, "nothing more was drawn");
+}
+
 /// A `minor` point and a `minor_radius` that name different ellipses are refused: the radius used to
 /// win and the point was dropped without a word. Two that agree are the same ellipse.
 #[test]
@@ -12674,6 +12726,54 @@ fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_d
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
     assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
+}
+
+/// `sketch-text-bold-arial-0.69.2.sc` was saved by the SolidCraft 0.69.2 release with the two fonts
+/// this test writes as the only installed ones: an "I" in bold `Arial`, sketched at 10 mm and
+/// extruded 2 mm as `Label`. Arial Narrow Bold gives "Arial" as its typographic family and comes
+/// first in the folder, so the text was set in it (#36607). Opened now, the design says it came out
+/// differently and keeps the saved body; Undo shows the text in Arial Bold.
+/// The font folder is named in a process of its own, so no other test sees the variable.
+#[test]
+fn a_saved_bold_arial_text_drawn_in_arial_narrow_says_it_came_out_differently() {
+    const CHILD: &str = "SOLIDCRAFT_TEST_BOLD_ARIAL";
+    if std::env::var_os(CHILD).is_none() {
+        // Arial Bold has the outlines of Liberation Sans here and Arial Narrow Bold those of BIZ
+        // UDPGothic, so the areas of their "I" (see the font test above) tell which one was used.
+        // Name ids: 1 family, 4 full name, 16 typographic family.
+        let narrow = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+        let narrow = std::fs::read(narrow).unwrap();
+        let narrow_names = [(1, "Arial Narrow"), (4, "Arial Narrow Bold"), (16, "Arial")];
+        let own = solidcraft_sketch::font_data(None).unwrap();
+        let folder = std::env::temp_dir().join(format!("solidcraft-bold-arial-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let write = |file: &str, font: Option<Vec<u8>>| std::fs::write(folder.join(file), font.unwrap()).unwrap();
+        write("ARIALNB.TTF", solidcraft_testkit::named_font(&narrow, &narrow_names, true, false));
+        write("arialbd.ttf", solidcraft_testkit::named_font(own.bytes(), &[(1, "Arial"), (4, "Arial Bold")], true, false));
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_saved_bold_arial_text_drawn_in_arial_narrow_says_it_came_out_differently", "--test-threads=1"])
+            .env("SOLIDCRAFT_FONT_DIRS", &folder)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sketch-text-bold-arial-0.69.2.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |s: &Session, area: f64| {
+        let volume = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+        assert!((volume - 2.0 * area).abs() < 2e-3, "{volume} against {}", 2.0 * area);
+    };
+    near(&opened, 17.6385);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    near(&opened, 17.6385);
+    run(&mut opened, "edit.undo", json!({}));
+    near(&opened, 13.5557);
 }
 
 /// Break kept one piece under the old curve's id, and a loft connector named that id with a

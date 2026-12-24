@@ -3253,10 +3253,13 @@ fn evaluate_parsed_design(
     }
     // The pieces a join of an older design split a body into, named as that design has them.
     let mut to_check = Vec::new();
-    if part.doc.pieces_named_before {
+    if part.doc.has_names_to_settle() {
         let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
         to_check = super::piece_names::settle(&mut part, stale.as_ref());
+        // A body kept as one is linked as the design had it: there is nothing to check here.
+        to_check.retain(|note| !note.contains(super::KEPT_AS_ONE));
     }
+    to_check.extend(super::kept_body::settle_linked(&mut part, bytes));
     // What to check is said at each read, so an evaluation that says it is not kept.
     if fresh
         && to_check.is_empty()
@@ -6093,6 +6096,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     let own = s.path.clone();
     let validation = s.validation();
     let doc_before_update = s.doc.clone();
+    let bodies_before: std::collections::BTreeSet<String> = s.made_bodies().into_iter().map(|(_, name)| name).collect();
 
     // Phase 1: classify target links and snapshot `before` states upfront before any mutation.
     let mut targets: Vec<TargetLink> = Vec::with_capacity(links.len());
@@ -6958,6 +6962,12 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         .map(|(comp, link)| (*comp, link.feature))
         .collect();
     warnings.extend(taken.into_iter().filter_map(|(comp, feature)| masked_link_warning(s, comp, feature)));
+    // A body the update took away keeps no eye, lock or see-through setting: a body that later
+    // comes in under its name starts shown, as after a delete.
+    if !updated.is_empty() {
+        let now: std::collections::BTreeSet<String> = s.made_bodies().into_iter().map(|(_, name)| name).collect();
+        s.forget_deleted_bodies(bodies_before.difference(&now).cloned().collect());
+    }
     crate::plugin::record_link_reads(s, &read_components);
     reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
 }
@@ -9083,7 +9093,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     // Read again after the placements were forgotten: what the link keeps for a flexible
     // occurrence is no longer in it.
     let link = s.doc.links.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not linked to a design"))?;
-    let path = stored(s.path.as_deref(), &resolve(s.path.as_deref(), &link.path));
+    let path = stored(s.design_path(), &resolve(s.design_path(), &link.path));
     let mut brought = extract::break_link(s, comp, &link)?;
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
     if !removed.is_empty() {
@@ -9694,6 +9704,90 @@ mod tests {
         run(&mut part, "file.save", json!({"path": path}));
     }
 
+    /// Update Links: a linked body the design no longer has takes its hidden, locked and
+    /// see-through settings with it, so a body that comes in later under its name starts shown;
+    /// the settings of a body that stays are kept, and Undo gives all of them back.
+    #[test]
+    fn update_links_forgets_how_a_vanished_linked_body_was_shown() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-vanished-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.sc");
+        let save = |bodies: &[(&str, f64, f64)]| {
+            let mut p = Session::default();
+            for (name, height, x) in bodies {
+                run(&mut p, "solid.box", json!({"length": 10, "width": 20, "height": height, "x": x, "body_name": name}));
+            }
+            run(&mut p, "file.save", json!({"path": part}));
+        };
+        save(&[("Plate", 5.0, 0.0), ("Helper", 4.0, 30.0), ("Tall", 9.0, 60.0)]);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": part}));
+        run(&mut s, "browser.visibility", json!({"items": ["Helper"], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": ["Tall"]}));
+        s.visibility.locked_bodies.extend(["Plate".to_string(), "Tall".to_string()]);
+        // The design drops Helper and Tall: their settings go, Plate's stay.
+        save(&[("Plate", 8.0, 0.0)]);
+        assert_eq!(run(&mut s, "component.update_links", json!({}))["updated"], json!(["part"]));
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        assert_eq!(s.visibility.locked_bodies, ["Plate"]);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility.opacity.bodies());
+        // Bodies of those names that come in later start shown.
+        save(&[("Plate", 8.0, 0.0), ("Helper", 4.0, 30.0), ("Tall", 9.0, 60.0)]);
+        run(&mut s, "component.update_links", json!({}));
+        assert!(s.body_visible("Helper") && s.body_visible("Tall"), "{:?}", s.visibility.hidden_bodies);
+        assert_eq!(s.visibility.locked_bodies, ["Plate"]);
+        assert!(s.visibility.opacity.bodies().is_empty());
+        // Undo of the update that dropped them gives their settings back.
+        save(&[("Plate", 8.0, 0.0)]);
+        run(&mut s, "browser.visibility", json!({"items": ["Helper"], "visible": false}));
+        run(&mut s, "component.update_links", json!({}));
+        assert!(s.visibility.hidden_bodies.is_empty());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.hidden_bodies, ["Helper"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Update Links as the window runs it: on a copy of the session, taken in with
+    /// `accept_computed`. A vanished body's hidden, locked and see-through settings go on that
+    /// path too, so a body that comes in later under its name starts shown.
+    #[test]
+    fn update_links_on_a_copy_forgets_how_a_vanished_linked_body_was_shown() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-vanished-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.sc");
+        let save = |bodies: &[(&str, f64, f64)]| {
+            let mut p = Session::default();
+            for (name, height, x) in bodies {
+                run(&mut p, "solid.box", json!({"length": 10, "width": 20, "height": height, "x": x, "body_name": name}));
+            }
+            run(&mut p, "file.save", json!({"path": part}));
+        };
+        let update_on_a_copy = |s: &mut Session| {
+            let mut copy = s.scratch();
+            assert_eq!(run(&mut copy, "component.update_links", json!({}))["updated"], json!(["part"]));
+            s.accept_computed(copy).unwrap();
+        };
+        save(&[("Plate", 5.0, 0.0), ("Helper", 4.0, 30.0), ("Tall", 9.0, 60.0)]);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": part}));
+        run(&mut s, "browser.visibility", json!({"items": ["Helper"], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": ["Tall"]}));
+        s.visibility.locked_bodies.extend(["Plate".to_string(), "Tall".to_string()]);
+        // The design drops Helper and Tall: their settings go, Plate's stay.
+        save(&[("Plate", 8.0, 0.0)]);
+        update_on_a_copy(&mut s);
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        assert_eq!(s.visibility.locked_bodies, ["Plate"]);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility.opacity.bodies());
+        // Bodies of those names that come in later start shown, whole and unlocked.
+        save(&[("Plate", 8.0, 0.0), ("Helper", 4.0, 30.0), ("Tall", 9.0, 60.0)]);
+        update_on_a_copy(&mut s);
+        assert!(s.body_visible("Helper") && s.body_visible("Tall"), "{:?}", s.visibility.hidden_bodies);
+        assert_eq!(s.visibility.locked_bodies, ["Plate"]);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility.opacity.bodies());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The reply names the component the insert made, as the design holds it: a name is trimmed,
     /// and a blank one is the file's name.
     #[test]
@@ -10276,6 +10370,8 @@ mod tests {
     /// updated link's bodies is evaluated again for them (#23896).
     #[test]
     fn update_links_evaluates_only_the_changed_link_and_what_depends_on_it() {
+        // The siblings stay "unchanged", with no evaluation, only while their READS entries are there (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-dependents-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -10385,7 +10481,7 @@ mod tests {
         assert_eq!(block_link.map(|l| l["changed"].clone()), Some(json!(true)), "{links}");
         // None it can read: an error, and nothing to undo.
         let err = a.execute("component.update_links", &json!({"components": [third]})).unwrap_err().to_string();
-        assert!(err.contains("block"), "{err}");
+        assert!(err.contains("block") && err.contains("not a SolidCraft design") && !err.contains("HDR"), "{err}");
         // Malformed lists are refused.
         for bad in
             [json!({"components": []}), json!({"components": 3}), json!({"components": [first], "component": first}), json!({"components": ["nope"]})]
@@ -12356,6 +12452,8 @@ mod tests {
 
     #[test]
     fn parallel_left_out_open_and_update_links_are_deterministic_and_deduplicate_shared_parts() {
+        // Leaf3 stays "unchanged", with no evaluation, only while its READS entry is there (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-par-links-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

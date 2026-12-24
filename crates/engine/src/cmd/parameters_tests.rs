@@ -2025,7 +2025,16 @@ fn a_feature_on_a_failed_sketch_names_the_sketch() {
     run(&mut s, "solid.extrude", json!({"sketch": "Sketch2", "distance": 5, "operation": "new"}));
     assert!(rel(volume(&mut s), 40.0 * 20.0 * 5.0 + 500.0) < 1e-9);
 
-    let r = run(&mut s, "parameters.change", json!({"name": width, "expression": "-10"}));
+    let typed = expr_of(&mut s, &width);
+    // Typed as a parameter, the value is refused (#23248). A configuration row still opens on it.
+    let refused = err(&mut s, "parameters.change", json!({"name": width, "expression": "-10"}));
+    assert!(refused.contains("dimension value -10") && refused.contains("the values were not changed"), "{refused}");
+    assert_eq!(expr_of(&mut s, &width), typed);
+    run(&mut s, "config.configure", json!({"params": [width]}));
+    for value in ["-10", "-5"] {
+        run(&mut s, "config.row", json!({"name": value, "values": {format!("param:{width}"): value}}));
+    }
+    let r = run(&mut s, "config.activate", json!({"row": "-10"}));
     let sketch = feature_error(&s, "Sketch1").unwrap_or_default();
     assert!(sketch.contains("dimension value -10"), "{sketch}");
     let extrude = feature_error(&s, "Extrude1").unwrap_or_default();
@@ -2033,7 +2042,7 @@ fn a_feature_on_a_failed_sketch_names_the_sketch() {
     assert!(!extrude.contains("earlier in the timeline"), "{extrude}");
     assert_eq!((feature_error(&s, "Sketch2"), feature_error(&s, "Extrude2")), (None, None), "{r}");
     // Another failing value: its own error, not the earlier one from the cache.
-    run(&mut s, "parameters.change", json!({"name": width, "expression": "-5"}));
+    run(&mut s, "config.activate", json!({"row": "-5"}));
     let extrude = feature_error(&s, "Extrude1").unwrap_or_default();
     assert!(extrude.contains("dimension value -5"), "{extrude}");
     // The failed sketch renamed: its new name.
@@ -3056,6 +3065,233 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), Some(group));
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
+}
+
+/// #23248: a 10 x `E` rectangle with its two top corners rounded r 1. `E` from 3 to 2 would turn
+/// the rounds' corners over, and from 2 to 2.2 the sketch conflicts. Either change, one value or
+/// in `changes`, is refused with the values as they were, so the solid still matches `E`: the
+/// parameter is never left at the new value beside the old solid.
+#[test]
+fn a_change_its_sketch_cannot_take_keeps_the_values_and_the_solid() {
+    for (from, to, many) in [("3 mm", "2 mm", false), ("3 mm", "2 mm", true), ("2 mm", "2.2 mm", false), ("2 mm", "2.2 mm", true)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "E", "expression": from, "unit": "mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "E"]}));
+        run(&mut s, "sketch.fillet", json!({"points": ["p2", "p3"], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate", "body_name": "Plate"}));
+        let built = volume(&mut s);
+        let change = if many { json!({"changes": {"E": to}}) } else { json!({"name": "E", "expression": to}) };
+        let e = err(&mut s, "parameters.change", change);
+        assert!(e.contains("the values were not changed"), "{from} -> {to}: {e}");
+        let list = run(&mut s, "parameters.list", json!({}));
+        assert_eq!(row(&list, "E")["expression"], from, "{from} -> {to}: {list}");
+        assert!(rel(volume(&mut s), built) < 1e-9, "{from} -> {to}");
+    }
+}
+
+/// #23248: a value the sketch cannot even take, a corner placed by `E` out of range, is refused
+/// with that reason, single and batch: the parameter keeps its value and the solid stands, rather
+/// than the check that could not run letting the edit through.
+#[test]
+fn a_change_its_sketch_cannot_apply_keeps_the_values_and_the_solid() {
+    for many in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "E", "expression": "3 mm", "unit": "mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "E"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate", "body_name": "Plate"}));
+        let built = volume(&mut s);
+        let change = if many { json!({"changes": {"E": "2e9 mm"}}) } else { json!({"name": "E", "expression": "2e9 mm"}) };
+        let e = err(&mut s, "parameters.change", change);
+        assert!(e.contains("out of range") && e.contains("the values were not changed"), "batch {many}: {e}");
+        let list = run(&mut s, "parameters.list", json!({}));
+        assert_eq!(row(&list, "E")["expression"], "3 mm", "batch {many}: {list}");
+        assert!(rel(volume(&mut s), built) < 1e-9, "batch {many}");
+    }
+}
+
+/// #23248 (Discussion #34973): a batch that changes E past what its sketch can take and also an
+/// independent parameter is refused whole. Neither value changes, the plate keeps its box (so
+/// the depth did not change either, which the volume alone could hide) and the sketch is not failed.
+#[test]
+fn a_batch_with_one_change_its_sketch_cannot_take_changes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "E", "expression": "3 mm", "unit": "mm"}));
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "5 mm", "unit": "mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "E"]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["p2", "p3"], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "D", "name": "Plate", "body_name": "Plate"}));
+    let bbox = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0]["bbox"];
+        (0..3).flat_map(|i| [b["min"][i].as_f64().unwrap_or(f64::NAN), b["max"][i].as_f64().unwrap_or(f64::NAN)]).collect::<Vec<_>>()
+    };
+    let before = bbox(&mut s);
+    assert!((before[3] - 3.0).abs() < 1e-6 && (before[5] - 5.0).abs() < 1e-6, "{before:?}");
+    let e = err(&mut s, "parameters.change", json!({"changes": {"E": "2 mm", "D": "8 mm"}}));
+    assert!(e.contains("the values were not changed"), "{e}");
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "E")["expression"], "3 mm", "{list}");
+    assert_eq!(row(&list, "D")["expression"], "5 mm", "{list}");
+    let after = bbox(&mut s);
+    assert!(before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-9), "{before:?} -> {after:?}");
+    let d = run(&mut s, "document.inspect", json!({}));
+    let sketch = d["sketches"].as_array().and_then(|k| k.iter().find(|k| k["name"] == "S")).cloned().unwrap_or_default();
+    assert!(matches!(sketch["status"].as_str(), Some(status) if status != "failed"), "{d}");
+}
+
+/// #23248 with a configuration: a row that sets E where the rounds would turn over is refused by
+/// the strict switch (`refuse_failures`), but the plain switch still opens it, as for any sketch
+/// a row's values break (#28994), and the Default row comes back.
+#[test]
+fn a_configuration_row_its_sketch_cannot_take_opens_unless_refused() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "E", "expression": "3 mm", "unit": "mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "E"]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["p2", "p3"], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate", "body_name": "Plate"}));
+    run(&mut s, "config.configure", json!({"params": ["E"]}));
+    run(&mut s, "config.row", json!({"name": "Thin", "values": {"param:E": "2 mm"}}));
+    let e = err(&mut s, "config.activate", json!({"row": "Thin", "refuse_failures": true}));
+    assert!(e.contains("the values were not changed"), "{e}");
+    let opened = run(&mut s, "config.activate", json!({"row": "Thin"}));
+    assert_eq!(opened["active"], "Thin", "{opened}");
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "E")["expression"], "3 mm", "{list}");
+}
+
+fn occ_of(s: &Session, component: &str) -> u64 {
+    let c = s.doc.find_component(component).unwrap_or(0);
+    s.doc.occurrence_of(c).map(|o| o.id).unwrap_or(0)
+}
+
+/// A grounded 100 mm plate with a 20 mm block above it, held by one distance mate, `G` apart.
+fn plate_and_block(s: &mut Session, mate_offset: &str) {
+    for (name, corner, size, height) in [("Plate", [0, 0, 0], 100, 10), ("Block", [30, 40, 50], 20, 20)] {
+        run(s, "component.create", json!({"name": name}));
+        run(s, "solid.box", json!({"length": size, "width": size, "height": height, "corner": corner}));
+        run(s, "component.activate", json!({"component": "root"}));
+    }
+    let plate = occ_of(s, "Plate");
+    run(s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    run(s, "parameters.add", json!({"name": "G", "expression": mate_offset}));
+    let made = run(
+        s,
+        "assembly.constraint.create",
+        json!({"type": "distance", "offset": "G", "a": {"occurrence": "Plate", "face": [5, 5, 10]}, "b": {"occurrence": "Block", "face": [31, 41, 50]}, "name": "D1"}),
+    );
+    assert_eq!(made["conflicts"], json!([]), "{made}");
+}
+
+/// A second distance mate on the same faces, `offset` apart, with the block's face given where
+/// the first mate put it.
+fn second_mate(s: &mut Session, offset: &str) {
+    let at = solidcraft_doc::joints::occurrence_world(&s.doc, occ_of(s, "Block"))[3];
+    let made = run(
+        s,
+        "assembly.constraint.create",
+        json!({
+            "type": "distance", "offset": offset, "name": "D2",
+            "a": {"occurrence": "Plate", "face": [5, 5, 10]},
+            "b": {"occurrence": "Block", "face": [31.0 + at[0], 41.0 + at[1], 50.0 + at[2]]},
+        }),
+    );
+    assert_eq!(made["conflicts"], json!([]), "{made}");
+}
+
+#[test]
+fn a_parameter_change_that_leaves_a_mate_in_conflict_says_which_and_by_how_much() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    // D1 wants the block 8 mm off the plate, D2 wants 2: they disagree by 6 mm.
+    let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    let warnings = changed["mate_warnings"].as_array().unwrap_or_else(|| panic!("no mate_warnings in {changed}"));
+    assert_eq!(warnings.len(), 1, "{changed}");
+    let line = warnings[0].as_str().unwrap_or_default();
+    for part in ["D2", "Plate", "Block", "6.0000 mm"] {
+        assert!(line.contains(part), "`{part}` missing from: {line}");
+    }
+    // The change itself stays, as it always has.
+    assert_eq!(expr_of(&mut s, "G"), "8 mm");
+    // Setting it back puts the mates right, and the reply is silent again.
+    let back = run(&mut s, "parameters.change", json!({"name": "G", "expression": "5 mm"}));
+    assert!(back.get("mate_warnings").is_none(), "{back}");
+    // The same through `changes`.
+    let many = run(&mut s, "parameters.change", json!({"changes": {"G": "8 mm"}}));
+    assert_eq!(many["mate_warnings"].as_array().map(Vec::len), Some(1), "{many}");
+}
+
+#[test]
+fn a_parameter_change_that_keeps_every_mate_is_silent() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    for expression in ["7 mm", "3 mm"] {
+        let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": expression}));
+        assert!(changed.get("mate_warnings").is_none(), "{changed}");
+    }
+    run(&mut s, "parameters.add", json!({"name": "unused", "expression": "1 mm"}));
+    let changed = run(&mut s, "parameters.change", json!({"name": "unused", "expression": "2 mm"}));
+    assert!(changed.get("mate_warnings").is_none(), "{changed}");
+}
+
+#[test]
+fn a_mate_conflict_warning_gives_the_gap_in_the_designs_unit_and_undo_is_unchanged() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.change", json!({"name": "G", "expression": "0.2 in"}));
+    second_mate(&mut s, "0.4 in - G");
+    let before = s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>();
+    // 0.3 in against 0.1 in: 0.2 in apart.
+    let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": "0.3 in"}));
+    let line = changed["mate_warnings"][0].as_str().unwrap_or_default().to_string();
+    assert!(line.contains("D2") && line.contains("0.2000 in"), "{changed}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(expr_of(&mut s, "G"), "0.2 in");
+    assert_eq!(s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>(), before);
+    let redone = run(&mut s, "edit.redo", json!({}));
+    assert!(redone.get("mate_warnings").is_none(), "{redone}");
+    assert_eq!(expr_of(&mut s, "G"), "0.3 in");
+}
+
+#[test]
+fn a_parameter_change_that_stops_a_mate_working_altogether_says_so() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    // 5 mm while G is 5 mm; a division by zero, so the mate is not applied, once G is 8 mm.
+    second_mate(&mut s, "10 mm / (G - 8 mm) * 1 mm + 5 mm + (10/3) * 1 mm");
+    let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    let listed = run(&mut s, "joint.list", json!({}));
+    let warnings = changed["mate_warnings"].as_array().unwrap_or_else(|| panic!("no mate_warnings in {changed}; joint.list: {listed}"));
+    assert_eq!(warnings.len(), 1, "{changed}");
+    let line = warnings[0].as_str().unwrap_or_default();
+    for part in ["D2", "Plate", "Block", "no longer holds", "joint.list shows the error"] {
+        assert!(line.contains(part), "`{part}` missing from: {line}");
+    }
+    // Still not applied after another change: it did not hold before that one either.
+    let again = run(&mut s, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert!(again.get("mate_warnings").is_none(), "{again}");
+}
+
+#[test]
+fn a_parameter_change_to_an_already_broken_mate_does_not_say_it_broke_again() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    // 6 mm apart, then 4 mm: the second change brings the mates closer, it breaks nothing.
+    let broke = run(&mut s, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert_eq!(broke["mate_warnings"].as_array().map(Vec::len), Some(1), "{broke}");
+    let closer = run(&mut s, "parameters.change", json!({"name": "G", "expression": "7 mm"}));
+    assert!(closer.get("mate_warnings").is_none(), "{closer}");
 }
 
 /// `1 000` read 0 and `2 500` read 1000, `1,000.5` read 0.5: a thousands separator typed in a
