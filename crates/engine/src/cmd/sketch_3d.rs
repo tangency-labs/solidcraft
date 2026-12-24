@@ -1424,9 +1424,9 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
         // A value the dimension cannot take, said of the value (the dimension has no id yet).
         if let Some(v) = vals.get(&pname) {
             let v = v.to_kind(unit_kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
-            let mut with = kind.clone();
-            with.set_value(v);
-            sk.validate_wire_constraint(&with).map_err(|e| bad(cmd, format!("value: {e}")))?;
+            // Added with the value asked for: the size it has now may be one no dimension takes.
+            kind.set_value(v);
+            sk.validate_wire_constraint(&kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
         }
         let cid = sk.add_wire_dimension(kind, Some(pname.clone()), false).map_err(|e| bad(cmd, e.to_string()))?;
         Ok((cid, Some(pname)))

@@ -1151,6 +1151,10 @@ fn a_3d_point_is_dimensioned_from_3d_and_2d_lines() {
     let d = run(&mut s, "sketch.dimension", json!({"entities": [line, point], "type": "distance", "driven": true}));
     // 12 across and 24 down.
     assert!((d["measured"].as_f64().unwrap() - 720.0_f64.sqrt()).abs() < 1e-6, "{d}");
+    // A point that starts on the line goes to the distance asked for.
+    let on = run(&mut s, "sketch.point3d", json!({"point": [5, 0, 40]}))["point"].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [on, line], "value": 2}));
+    assert!((d["measured"].as_f64().unwrap() - 2.0).abs() < 1e-6, "{d}");
 }
 
 #[test]
