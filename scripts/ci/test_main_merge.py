@@ -203,9 +203,10 @@ class Reuse(unittest.TestCase):
     def test_a_run_with_clippy_alone_is_linted_but_not_carried(self):
         run = {"id": 5, "pull_requests": [{"number": 7}], "html_url": "u5"}
         self.fake({"/jobs": {"jobs": [{"name": "Native Linux Clippy", "conclusion": "success"},
+                                      {"name": "Native Linux Clippy (queue and main)", "conclusion": "skipped"},
                                       {"name": "Native Linux tests", "conclusion": "skipped"}]},
                    "runs?head_sha=abc": {"workflow_runs": [run]}})
-        self.assertEqual(main_merge.passing_run("o/r", "abc", "t", 7, "o/r", "b", main_merge.LINT_PREFIX), "u5")
+        self.assertEqual(main_merge.passing_run("o/r", "abc", "t", 7, "o/r", "b", main_merge.LINT_JOB), "u5")
         self.assertEqual(main_merge.passing_run("o/r", "abc", "t", 7, "o/r", "b"), "")
 
     def carried(self, *flags):
@@ -245,7 +246,8 @@ class Reuse(unittest.TestCase):
         """A merge of main into `old`, which passed in full; the merge's own run had `clippy` and no tests."""
         old = {"id": 5, "pull_requests": [{"number": 7}], "html_url": "u5"}
         new = {"id": 6, "pull_requests": [{"number": 7}], "html_url": "u6", "conclusion": conclusion}
-        own = {"jobs": [{"name": "Native Linux Clippy", "conclusion": clippy}, {"name": "Native Linux tests", "conclusion": "skipped"}]}
+        own = {"jobs": [{"name": "Native Linux Clippy", "conclusion": clippy},
+                        {"name": "Native Linux Clippy (queue and main)", "conclusion": "skipped"}, {"name": "Native Linux tests", "conclusion": "skipped"}]}
         self.chain = ["old"]
         def get(url, token):
             if "runs/6/jobs" in url:

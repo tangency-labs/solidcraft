@@ -46,7 +46,8 @@ import urllib.request
 
 API = "https://api.github.com"
 SHARD_PREFIX = "Native Linux tests"
-LINT_PREFIX = "Native Linux Clippy"
+# The pull request's lint job, by its whole name: "Native Linux Clippy (queue and main)" is listed too, skipped.
+LINT_JOB = "Native Linux Clippy"
 # Consecutive merges of main followed back to a run whose shards ran.
 MAX_CHAIN = 10
 
@@ -113,15 +114,15 @@ def same_pull_request(run, pr, head_repo, head_ref):
     return (run.get("head_repository") or {}).get("full_name") == head_repo and run.get("head_branch") == head_ref
 
 
-def passing_run(repo, sha, token, pr, head_repo, head_ref, job=SHARD_PREFIX, status="&status=success"):
-    """URL of a successful ci.yml run of this pull request at `sha` whose test shards (or `job`) all passed.
+def passing_run(repo, sha, token, pr, head_repo, head_ref, job="", status="&status=success"):
+    """URL of a successful ci.yml run of this pull request at `sha` whose test shards (or the job named `job`) all passed.
     With status="" the run itself need not have passed."""
     runs = get(f"{API}/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=pull_request{status}&per_page=10", token)
     for run in runs.get("workflow_runs", []):
         if not same_pull_request(run, pr, head_repo, head_ref):
             continue
         jobs = get(f"{API}/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", token).get("jobs", [])
-        shards = [j for j in jobs if j.get("name", "").startswith(job)]
+        shards = [j for j in jobs if (j.get("name", "") == job if job else j.get("name", "").startswith(SHARD_PREFIX))]
         if shards and all(j.get("conclusion") == "success" for j in shards):
             return run.get("html_url", "")
     return ""
@@ -190,7 +191,7 @@ def main():
         linted = ""
         try:
             token = os.environ.get("GH_TOKEN", "")
-            linted = passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref, LINT_PREFIX) if token else ""
+            linted = passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref, LINT_JOB) if token else ""
         except (OSError, ValueError, KeyError) as e:
             print(f"not known to be linted ({e})", file=sys.stderr)
         print(f"linted={linted}")
@@ -214,7 +215,7 @@ def main():
             carried = passing_run(a.repo, change, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} merges main into {change}, which passed: {carried}", file=sys.stderr)
-                if a.full_ci and passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref, LINT_PREFIX, ""):
+                if a.full_ci and passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref, LINT_JOB, ""):
                     print(f"again={carried}")
                     carried = ""
                 break

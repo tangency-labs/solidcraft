@@ -54,7 +54,7 @@
 # whole workspace for a change that can reach every package), and a group that reaches no code runs
 # the repository checks only. The nightly run and Run workflow always run the full suite.
 # On a pull request the heavy jobs also wait for the cheap gate, Format and repository checks and
-# Native Linux Clippy (see `checks`), and are skipped when either fails: the fix's push runs them.
+# Native Linux Clippy (see `checks`), and are skipped when either fails: they run once full-ci is added to the fixed, reviewed head.
 # Everything else runs them side by side, as the merge queue and batches must not wait.
 # Adding `checks:refresh` runs the fast checks of the head again, never carrying an earlier pass
 # (scripts/ci/main_merge.py). It starts no full run.
@@ -627,7 +627,8 @@ jobs:
               --pr "$PR_NUMBER" --head-repo "$HEAD_REPO" --head-ref "$HEAD_REF" \
               --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" "$@"
           }
-          if [ "$EVENT_NAME" = pull_request ] && [ "$native" = true ]; then
+          # Also for a change that reaches SolidCore's checks and no workspace package (its README, deny.toml).
+          if [ "$EVENT_NAME" = pull_request ] && { [ "$native" = true ] || [ "$solidcore" = true ]; }; then
             if [ "$ADDED_LABEL" = checks:refresh ]; then
               echo "checks:refresh added: fresh fast checks of this head, no carried result."
             elif [ "$full_run" = true ]; then
@@ -656,7 +657,7 @@ jobs:
               # to do.
               echo "Fast checks only: the full run starts when full-ci is added to the reviewed head."
               echo "The full tests run once, after review." >> "$GITHUB_STEP_SUMMARY"
-              lint=true
+              lint=$native
               solidcore_lint=$solidcore
               if [ "$ADDED_LABEL" = approved-for-ci ] || [ "$ADDED_LABEL" = full-ci ]; then
                 linted=$(merge_state --linted | sed -n 's/^linted=//p')
@@ -1975,7 +1976,7 @@ jobs:
   # The kernel rig (kernel-rig.yml) on pull requests and merge groups, so `ci` fails when it does
   # (#19208 merged with its rig failing while the rig was a check of its own that nothing
   # required). Its plan picks the areas the diff reaches; a change that reaches none runs only the
-  # plan and the summary. Like the other heavy checks it waits for approved-for-ci on a pull
+  # plan and the summary. Like the other heavy checks it waits for full-ci on a pull
   # request and is not repeated for a push that only merges main into a change that passed.
   # Pushes to main and develop, the release gate and a run by hand run kernel-rig.yml directly.
   kernel-rig:
