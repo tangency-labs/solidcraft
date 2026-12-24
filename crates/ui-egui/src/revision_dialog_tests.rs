@@ -141,6 +141,25 @@ fn the_windows_date_is_picked_from_a_calendar() {
     assert!(crate::scenario::handle_at("calendar:revision_date:day:24").is_none(), "the pick closes the calendar");
 }
 
+/// Today, under the calendar's days, picks today's date from any month and closes the calendar, as a
+/// click on the day does.
+#[test]
+fn today_in_the_calendar_picks_todays_date_from_another_month() {
+    let mut h = drawing();
+    open_on(&mut h.app, Date { year: 2024, month: 2, day: 10 });
+    h.frames(3);
+    let at = crate::scenario::handles("").into_iter().find(|(name, _)| name.contains("Date")).map(|(_, at)| at).expect("the Date field");
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "calendar:revision_date:next"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:31").is_some(), "stepped on to March 2024");
+    h.step(&json!({"click": {"handle": "calendar:revision_date:today"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.revision_dialog.as_ref().map(|w| w.date.clone()), Some(today_text()));
+    assert!(crate::scenario::handle_at("calendar:revision_date:today").is_none(), "the pick closes the calendar");
+}
+
 /// The window belongs to the drawing it was opened on: while another design or drawing is shown it
 /// waits, hidden, and Esc there leaves it; back on its own drawing it shows again.
 #[test]
