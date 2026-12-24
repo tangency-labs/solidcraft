@@ -2537,6 +2537,8 @@ impl PartialEq for CombView {
 #[derive(Debug)]
 struct CombCache {
     world: Option<Weak<solidcraft_doc::ModelState>>,
+    // Face visibility can change while the placed model stays the same.
+    face_visibility: Vec<(String, bool)>,
     reading: Arc<CombReading>,
 }
 
@@ -2560,10 +2562,12 @@ pub struct CombIssue {
     reason: String,
 }
 
-/// A body as named by the view and a named edge or face on that placement.
+/// A body by its definition name and occurrence path, and an edge or face on it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct CombBodyPick {
     body: String,
+    /// Empty for a root body.
+    path: Vec<u64>,
     name: Option<String>,
     at: Vec3,
     local_at: Option<Vec3>,

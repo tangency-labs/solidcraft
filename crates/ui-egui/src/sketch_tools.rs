@@ -607,6 +607,11 @@ fn combs(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj) {
     if app.session.comb.is_none() {
         return;
     }
+    // The cached teeth are in world space and can be stale on moving bodies. Skip them
+    // on GPU motion frames so drawing needs no CPU placement or sampling until motion ends.
+    if crate::viewport::joint_motions::world(app).is_some() {
+        return;
+    }
     // The teeth are the design's: not while a value is typed and the sketch is drawn at it.
     if crate::dim_view::preview_world(app).is_some() {
         return;
