@@ -625,7 +625,6 @@ pub(super) fn srf_srf_intersection_with_context(
             ref_point,
             closed_by_start_direction: false,
             heading_side_only: false,
-            closed_leaving: None,
         },
         context,
     )?;

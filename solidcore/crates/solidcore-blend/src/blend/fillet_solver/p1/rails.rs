@@ -224,7 +224,6 @@ pub(crate) trait RailOps {
                 ref_point: reference_point,
                 closed_by_start_direction: false,
                 heading_side_only: false,
-                closed_leaving: None,
             },
         )
         .map(|curves| curves.curve_3d)

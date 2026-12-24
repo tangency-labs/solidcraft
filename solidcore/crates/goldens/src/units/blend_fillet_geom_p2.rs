@@ -498,7 +498,6 @@ fn rust_srf_srf(i: &Inputs) -> Result<Rec, HarnessError> {
             ref_point: ref_point.map(v3),
             closed_by_start_direction: false,
             heading_side_only: false,
-            closed_leaving: None,
         },
     );
     o.push(match st(&r) {
