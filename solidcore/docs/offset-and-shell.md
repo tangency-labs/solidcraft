@@ -487,7 +487,8 @@ are asked, which is a sampled check, not a certificate. All must have closed. Th
 mated as above and the cavity is the unchamfered body's
 (`a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow`, the engine's tests).
 Of a chain of chamfers one can have closed and the next not yet. The two do not close up then, and
-the shell is made again with these strips left in (`Kernel::short_walls`), as before.
+the shell is made again with these strips left in (`Kernel::curved_strips`), as before. Only a
+shell asks for this shape: an inward solid offset leaves these strips in.
 
 The last shape is a convex face of a ball between four planes, such as what a ball about a
 block's middle leaves of its upright edges (`eliminated_strip::spherical_strip_rails`). Two

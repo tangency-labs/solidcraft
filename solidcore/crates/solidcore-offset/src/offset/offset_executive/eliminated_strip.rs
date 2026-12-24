@@ -709,10 +709,10 @@ pub(super) fn rails(
             let Some(ridge) = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)? else {
                 // (solidcraft#38322) a chamfer beside curved faces
                 let beside = [(ua, e1, f1), (ub, e2, f2)];
-                if !k.short_walls.left_alone()
+                if k.curved_strips.taken_out()
                     && super::curved_strip::closes(k, b, p, beside, d, tan_tol_deg)?
                 {
-                    k.short_walls.note();
+                    k.curved_strips.note();
                     return Ok(Some(Eliminated::Mated([e1, e2])));
                 }
                 continue;

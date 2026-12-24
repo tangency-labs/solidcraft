@@ -560,9 +560,7 @@ impl InsetCrossings {
 /// Not upstream (tangency-labs/solidcraft#37233): whether an inset leaves alone the short walls
 /// that close up between a corner of the void and one of the material, and whether it met any
 /// that it did not. Only a shell asks for it: one that was refused after such a wall was taken
-/// out is made again with those walls left to the merge. A chamfer beside curved faces whose inset
-/// closes up (tangency-labs/solidcraft#38322) is one of them: the next one along its edge can
-/// still be there.
+/// out is made again with those walls left to the merge.
 #[derive(Debug, Default)]
 pub struct ShortWalls {
     left_alone: Cell<bool>,
@@ -585,6 +583,35 @@ impl ShortWalls {
     /// called.
     pub fn leave_alone(&self, leave: bool) -> bool {
         self.left_alone.set(leave);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#38322): whether an inset takes out the chamfers beside
+/// curved faces that close up in it, and whether it took any out. Only a shell asks for it: one
+/// refused with them taken out is made again with them left in, since the next chamfer along the
+/// same edge can still be there.
+#[derive(Debug, Default)]
+pub struct CurvedStrips {
+    taken_out: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl CurvedStrips {
+    /// Whether such chamfers are taken out.
+    #[must_use]
+    pub fn taken_out(&self) -> bool {
+        self.taken_out.get()
+    }
+
+    /// Notes that one was taken out.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Takes them out from here on, or not. Whether one was taken out since this was last called.
+    pub fn take_out(&self, take: bool) -> bool {
+        self.taken_out.set(take);
         self.met.replace(false)
     }
 }
@@ -2893,6 +2920,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#38322): how a shell takes a chamfer beside curved
+    /// faces whose inset closes up.
+    pub curved_strips: CurvedStrips,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3107,6 +3137,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            curved_strips: CurvedStrips::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3253,6 +3284,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            curved_strips: CurvedStrips::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),

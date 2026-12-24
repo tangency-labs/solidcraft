@@ -20,7 +20,7 @@
 //! between theirs), as for a plane strip.
 //!
 //! Of a chain of chamfers one can have closed while the next has not, and that inset does not
-//! close up. The shell is then made again with these chamfers left in (`Kernel::short_walls`).
+//! close up. The shell is then made again with these chamfers left in (`Kernel::curved_strips`).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 

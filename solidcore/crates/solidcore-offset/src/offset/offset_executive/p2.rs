@@ -5663,11 +5663,15 @@ pub struct SimpleShell {
 /// that hollow either way is refused.
 ///
 /// (not upstream) An inward shell refused after a short wall was taken out of its inset
-/// (`short_wall`, solidcraft#37233; `curved_strip`, solidcraft#38322) is made again with those walls left to the merge, as it was
+/// (`short_wall`, solidcraft#37233) is made again with those walls left to the merge, as it was
 /// before them: beside another wall that closes up too, the two walls next to the short one are
 /// not those that meet. That shell is kept only where it lost no hollow and its wall is nowhere
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
+///
+/// (not upstream) An inward shell refused after a chamfer beside curved faces was taken out of its
+/// inset (`curved_strip`, solidcraft#38322) is made again, all of the above, with these left in,
+/// as it was made before them.
 ///
 /// # Errors
 ///
@@ -5678,10 +5682,37 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.curved_strips.take_out(true);
+    let first = shell_leaving_short_walls(kernel, original, options, faces);
+    match first {
+        Err(e) if kernel.curved_strips.take_out(false) && !e.is_cancelled() => {
+            shell_leaving_short_walls(kernel, original, options, faces).map_err(|again| {
+                if again.is_cancelled() {
+                    again
+                } else {
+                    e
+                }
+            })
+        }
+        made => {
+            kernel.curved_strips.take_out(false);
+            made
+        }
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the closed chamfers beside curved faces
+/// taken as the kernel says: with the short walls of its inset taken out, then without.
+fn shell_leaving_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     kernel.short_walls.leave_alone(false);
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);
