@@ -117,6 +117,44 @@ fn a_fusion_seam_is_the_spot_drawn_along_its_path() {
     }
 }
 
+/// The seams of guide cases SE08 and SE10 (laser and MAG mid-overlap, 6 wide) build where they
+/// sit in the model, as they do at the origin: their round ends no longer overlap the swept band,
+/// whose sides a whole turn touched along a line (the kernel's union failed on it, "not a closed
+/// solid"). Its cornered stake (SE27) builds too.
+#[test]
+fn a_fusion_seam_far_out_builds_with_halfturn_ends() {
+    for (x, y, shape) in [(2106.0, -7340.0, FusionShape::Tapered), (2106.0, -7350.0, FusionShape::Tapered), (2706.0, -7340.0, FusionShape::Straight)]
+    {
+        let at = |w: [f64; 3]| FusionWeld {
+            start: w,
+            path: vec![SeamPiece::Line { to: [w[0] + 188.0, w[1], w[2]] }],
+            normal: [0.0, 0.0, -1.0],
+            thicknesses: vec![1.5, 1.5],
+            width: 6.0,
+            shape,
+            depth: DEPTH,
+        };
+        let far = fusion_weld(&at([x, y, 1.5])).unwrap_or_else(|e| panic!("{x} {y} {shape:?}: {e}"));
+        let near = fusion_weld(&at([0.0; 3])).unwrap();
+        for (f, n) in far.pieces.iter().zip(&near.pieces) {
+            check(&f.body, "far seam");
+            close(volume(&f.body), volume(&n.body), &format!("{x} {y} {shape:?}"));
+        }
+    }
+    let corner = FusionWeld {
+        start: [622.0, -7630.0, 40.0],
+        path: vec![SeamPiece::Line { to: [718.0, -7630.0, 40.0] }, SeamPiece::Line { to: [718.0, -7552.0, 40.0] }],
+        normal: [0.0, 0.0, -1.0],
+        thicknesses: vec![3.0, 6.0],
+        width: 6.0,
+        shape: FusionShape::Tapered,
+        depth: 0.5,
+    };
+    for piece in fusion_weld(&corner).unwrap().pieces {
+        check(&piece.body, "cornered stake");
+    }
+}
+
 /// A sharp corner builds, with the seam's notice.
 #[test]
 fn a_sharp_corner_builds_with_a_notice() {

@@ -15,12 +15,15 @@
 //! feature takes their body away just before the base feature brings the frozen one in.
 //!
 //! References to the body's faces and edges (later features, joints, face appearances) are moved
-//! to the base feature's faces through the face correspondence kept for each face. A reference
-//! that still fails is reported, never dropped silently.
+//! to the base feature's faces through the face correspondence kept for each face. The appearance
+//! of a face that a later feature cut into pieces goes to every piece. A reference that still fails
+//! is reported, never dropped silently.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_doc::appearance::FaceLook;
 use solidcraft_doc::{BodyName, Document, FeatureKind, Model, ModelBody};
 
 use super::CommandSpec;
@@ -58,7 +61,7 @@ pub(super) struct Frozen {
     pub(super) component: u64,
 }
 
-fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
+pub(super) fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
     if body.body.smlib_refusal().is_some() {
         return None;
     }
@@ -98,6 +101,9 @@ pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
     Ok(Frozen { payload: FrozenPayload::Step(step), faces, names, component })
 }
 
+/// The faces of the body that show a face appearance of the design (by index), each with a point on it.
+type LookPieces = Vec<(usize, Vec3)>;
+
 /// One way of removing the history: the document, its model and what changed.
 struct Trial {
     doc: Document,
@@ -122,6 +128,9 @@ pub(super) struct Shape {
     bbox_min: [f64; 3],
     bbox_max: [f64; 3],
 }
+
+/// No motion: [`solidcraft_doc::kernel::Body::is_moved_from`] by it reads two records as the same.
+const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
 pub(super) fn shape(body: &ModelBody) -> Result<Shape> {
     let m = solidcraft_kernel::measure(&body.body)?;
@@ -182,6 +191,65 @@ fn rewrite_strings(v: &mut Value, f: &dyn Fn(&str) -> Option<String>) -> bool {
         Value::Object(map) => map.values_mut().fold(false, |changed, item| rewrite_strings(item, f) | changed),
         _ => false,
     }
+}
+
+/// `text` with the face names `map` moves moved, or `None` when it names none of them. Only a
+/// name the map moves counts: an order-only canonicalization from `remap_topology` must neither
+/// rewrite untouched strings nor block rewriting an unsorted legacy edge name.
+fn renamed_text(text: &str, map: &BTreeMap<String, Option<String>>) -> Option<String> {
+    if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
+        return None;
+    }
+    let (none, none_bodies) = (BTreeMap::new(), BTreeMap::new());
+    let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
+    let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, map).ok()?;
+    (mapped != baseline).then_some(mapped)
+}
+
+/// Move the names `map` holds of `body`'s faces wherever the features of `doc` after `base`, its
+/// joints and its face appearances name them.
+pub(super) fn move_faces(doc: &mut Document, base: u64, body: &str, map: &BTreeMap<String, Option<String>>) -> Result<()> {
+    let rename = |text: &str| renamed_text(text, map);
+    let at = doc.feature_index(base).unwrap_or(usize::MAX);
+    for f in doc.features.iter_mut().skip(at.saturating_add(1)) {
+        moved(f, &rename)?;
+    }
+    for joint in &mut doc.assembly.joints {
+        moved(joint, &rename)?;
+    }
+    for origin in &mut doc.assembly.origins {
+        moved(origin, &rename)?;
+    }
+    for face in doc.appearances.faces.iter_mut().filter(|face| face.body == body) {
+        if let Some(new) = face.name.as_deref().and_then(rename) {
+            face.name = Some(new);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a string in `v` may name a face `map` moves: one the renaming rewrites (in any spelling
+/// it reads, an older design's included), one an attachment finds by name or unsplit stem, or one
+/// the renaming cannot read (an error with this map says nothing about a smaller one).
+fn names_any(v: &Value, map: &BTreeMap<String, Option<String>>) -> bool {
+    match v {
+        Value::String(text) => {
+            map.contains_key(text.as_str()) || map.contains_key(solidcraft_doc::naming::strip_piece(text)) || renames_or_fails(text, map)
+        }
+        Value::Array(items) => items.iter().any(|i| names_any(i, map)),
+        Value::Object(fields) => fields.values().any(|i| names_any(i, map)),
+        _ => false,
+    }
+}
+
+/// Whether [`renamed_text`] rewrites `text` with `map`, or cannot read it.
+fn renames_or_fails(text: &str, map: &BTreeMap<String, Option<String>>) -> bool {
+    if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
+        return false;
+    }
+    let (none, none_bodies) = (BTreeMap::new(), BTreeMap::new());
+    let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
+    solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, map).map_or(true, |mapped| mapped != baseline)
 }
 
 /// `item` with every face or edge name in it moved through `faces`; unchanged when none is.
@@ -280,12 +348,11 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     // geometry.
     let at_last = s.model.result(last).and_then(|r| r.state.body(&name).cloned()).ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
     let frozen = freeze(s, &at_last)?;
-    let others: BTreeMap<String, (Shape, u64)> = state
-        .bodies
-        .iter()
-        .filter(|b| b.name != name)
-        .map(|b| Ok((b.name.clone(), (shape(b)?, s.doc.model_body_component(b)))))
-        .collect::<Result<_>>()?;
+    let looks: Vec<LookPieces> = s.doc.face_look_pieces(&at_last);
+    // The other bodies as they are, each measured only if a trial gives back a different body
+    // for it ([`trial`]): measuring every body of a large design was most of the command's time.
+    let others: BTreeMap<String, (&ModelBody, u64)> =
+        state.bodies.iter().filter(|b| b.name != name).map(|b| (b.name.clone(), (b, s.doc.model_body_component(b)))).collect();
     let want = (shape(&before)?, s.doc.model_body_component(&before));
     // The earliest start that keeps every other body as it is wins; a start later keeps more of
     // this body's history.
@@ -296,7 +363,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
         // With the sketches only the removed features used, then (when that breaks something)
         // without removing them.
         for take_sketches in [true, false] {
-            match trial(s, &name, &removable[start..], take_sketches, in_place_import, &frozen, &others, want) {
+            match trial(s, &name, &removable[start..], take_sketches, in_place_import, &frozen, &looks, &others, want) {
                 Ok(t) => {
                     let fewer = best.as_ref().is_none_or(|b| t.broken.len() < b.broken.len());
                     let clean = t.broken.is_empty();
@@ -328,6 +395,10 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let after = t.model.state().body(&name).map(shape).transpose()?.ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
     let broken = t.broken.iter().map(|(feature, error)| RemoveHistoryBroken { feature: feature.clone(), error: error.clone() }).collect();
     let base = t.base;
+    // The trial already evaluated exactly this design: keep its model, so the refresh below
+    // finds every result in it and rebuilds nothing (it still walks the timeline to check them,
+    // as after a timeline reorder).
+    s.model = t.model;
     s.set_doc(t.doc);
     s.selection.clear();
     s.refresh();
@@ -359,7 +430,8 @@ fn trial(
     take_sketches: bool,
     in_place_import: Option<u64>,
     frozen: &Frozen,
-    others: &BTreeMap<String, (Shape, u64)>,
+    looks: &[LookPieces],
+    others: &BTreeMap<String, (&ModelBody, u64)>,
     want: (Shape, u64),
 ) -> Result<Trial> {
     let mut doc = (*s.doc).clone();
@@ -395,6 +467,7 @@ fn trial(
             FeatureKind::Import { file, .. } => file.clone(),
             _ => name.to_string(),
         };
+        f.closed_surface_models = records.is_none();
         f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
         f.requested_body_names.clear();
@@ -436,17 +509,34 @@ fn trial(
     };
     // The body's face names, each to the base feature's face it became; a name another body's
     // face also has is left alone.
-    let other_names: BTreeSet<String> = s
-        .model
-        .state()
-        .bodies
-        .iter()
-        .filter(|b| b.name != name && !b.body.is_mesh())
-        .flat_map(|b| solidcraft_doc::naming::face_names(b).iter().cloned().collect::<Vec<_>>())
-        .collect();
+    // Only this body's names are looked for: the other bodies' names are read, never copied.
+    let own: BTreeSet<&str> = frozen.names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
+    // The other bodies' names are slow to work out on a large design (a third of a second at 743
+    // bodies, #33250), and only matter when the design names one of this body's faces: they are
+    // read only then. Whether it does is asked of the renaming itself, with every name of the body
+    // moved, over the whole design (every string it holds, more than the renaming and rebinding
+    // below reach), so any spelling it reads counts, an older design's included.
+    let every: BTreeMap<String, Option<String>> = own.iter().map(|n| ((*n).to_owned(), Some(format!("F{base}:face:0")))).collect();
+    // The features that go are left out: their own picks of the body's faces are deleted with them.
+    let used = serde_json::to_value(&*s.doc).map_or(true, |mut v| {
+        if let Some(Value::Array(features)) = v.get_mut("features") {
+            features.retain(|f| f.get("id").and_then(Value::as_u64).is_none_or(|id| !gone.contains(&id)));
+        }
+        names_any(&v, &every)
+    });
+    let state_now = s.model.state();
+    let mut other_names: BTreeSet<&str> = BTreeSet::new();
+    let other_faces: Vec<_> = if used {
+        state_now.bodies.iter().filter(|b| b.name != name && !b.body.is_mesh()).map(solidcraft_doc::naming::face_names).collect()
+    } else {
+        Vec::new()
+    };
+    for faces in &other_faces {
+        other_names.extend(faces.iter().filter_map(|n| own.get(n.as_str()).copied()));
+    }
     let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (k, old) in frozen.names.iter().enumerate() {
-        if old.is_empty() || other_names.contains(old) {
+        if old.is_empty() || other_names.contains(old.as_str()) {
             continue;
         }
         let new = frozen.faces.get(k).copied().flatten().map(|i| format!("F{base}:face:{i}"));
@@ -461,21 +551,17 @@ fn trial(
     for f in first.features.iter_mut().filter(|f| gone.contains(&f.id)) {
         f.suppressed = true;
     }
-    let mut probe = s.model.clone();
-    probe.evaluate(&first);
-    let notes = doc.rebind_frozen_faces(&s.doc, name, base, &renamed, &s.model.state(), &probe.state());
-    let none = BTreeMap::new();
-    let none_bodies = BTreeMap::new();
-    let rename = |text: &str| -> Option<String> {
-        if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
-            return None;
-        }
-        // Only a name the map moves: an order-only canonicalization from `remap_topology` must
-        // neither rewrite untouched strings nor block rewriting an unsorted legacy edge name.
-        let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
-        let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, &map).ok()?;
-        (mapped != baseline).then_some(mapped)
+    // Evaluated only when an attachment on the body's faces is moved: most bodies have none,
+    // and the evaluation walks the whole timeline.
+    let probe = std::cell::OnceCell::new();
+    let evaluate_probe = || {
+        let mut m = s.model.clone();
+        m.evaluate(&first);
+        m
     };
+    let probe_state = || probe.get_or_init(evaluate_probe).state();
+    let mut notes = doc.rebind_frozen_faces_with(&s.doc, name, base, &renamed, &s.model.state(), solidcraft_doc::After::Later(&probe_state));
+    let rename = |text: &str| renamed_text(text, &map);
     // Features before the base still find the faces the features kept before them made.
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
     let later: BTreeSet<u64> = doc.features.iter().skip(at.saturating_add(1)).map(|f| f.id).collect();
@@ -485,18 +571,22 @@ fn trial(
     for joint in &mut doc.assembly.joints {
         moved(joint, &rename)?;
     }
+    for origin in &mut doc.assembly.origins {
+        moved(origin, &rename)?;
+    }
     for face in doc.appearances.faces.iter_mut().filter(|face| face.body == name) {
         if let Some(new) = face.name.as_deref().and_then(rename) {
             face.name = Some(new);
         }
     }
+    looks_on_base(&mut doc, base, frozen, looks)?;
     let mut removed = Vec::new();
     for id in gone.iter().copied().collect::<Vec<_>>() {
         if doc.feature(id).is_some() {
             removed.extend(doc.delete_feature(id)?);
         }
     }
-    let mut model = probe;
+    let mut model = probe.into_inner().unwrap_or_else(|| s.model.clone());
     model.evaluate(&doc);
     // A Remove feature kept from before that took away bodies only the removed features made (a
     // piece a removed cut split off, whose history was removed before) now finds none of them:
@@ -517,7 +607,11 @@ fn trial(
     }
     for b in after.bodies.iter().filter(|b| b.name != name) {
         let Some((was, component)) = others.get(&b.name) else { continue };
-        if !same_shape(*was, shape(b)?) || doc.model_body_component(b) != *component {
+        // The very same kernel body (shared data) is unchanged by construction, and so is one
+        // whose record is the same, read without measuring (a pattern's copies built again from
+        // the base feature's record); only a body built again differently is measured.
+        let unchanged = b.body.same_shape(&was.body) || b.body.is_moved_from(&was.body, &IDENTITY) || same_shape(shape(was)?, shape(b)?);
+        if !unchanged || doc.model_body_component(b) != *component {
             return Err(bad(CMD, format!("{} is built from {name}'s history, so it would change", b.name)));
         }
     }
@@ -535,8 +629,50 @@ fn trial(
     if doc.model_body_component(body) != want.1 {
         return Err(bad(CMD, format!("{name} would move to another component")));
     }
+    if let Some(was) = s.model.state().body(name) {
+        notes.extend(lost_looks((&s.doc, was), (&doc, body)));
+    }
     let broken = super::edit::newly_broken_in_history(&s.doc, &s.model, &doc, &model);
     Ok(Trial { doc, model, base, remove, removed, broken, notes })
+}
+
+/// Put each face appearance of the body on every face of the base feature that shows it (`looks`, in
+/// the order of the design's face appearances): one appearance for each piece of a face that was
+/// cut after it was painted. The pieces take the place of the appearance they come from, so a later
+/// one still wins over an earlier one. One that no face shows, or whose faces the base feature does
+/// not tell apart, stays as the renaming left it.
+fn looks_on_base(doc: &mut Document, base: u64, frozen: &Frozen, looks: &[LookPieces]) -> Result<()> {
+    let held = doc.appearances.faces.len();
+    let mut faces = Vec::with_capacity(held);
+    for (k, face) in std::mem::take(&mut doc.appearances.faces).into_iter().enumerate() {
+        let pieces = looks.get(k).map_or(&[][..], Vec::as_slice);
+        let on_base = |&(index, point): &(usize, Vec3)| {
+            let index = frozen.faces.get(index).copied().flatten()?;
+            Some(FaceLook { point, name: Some(format!("F{base}:face:{index}")), ..face.clone() })
+        };
+        let moved: Vec<FaceLook> = pieces.iter().filter_map(on_base).collect();
+        if moved.is_empty() {
+            faces.push(face);
+        } else {
+            faces.extend(moved);
+        }
+    }
+    let more = faces.len() > held;
+    doc.appearances.faces = faces;
+    // Only a design this adds to is held to the limit of the other appearance commands.
+    if more {
+        doc.appearances.check_budget().map_err(|e| bad(CMD, e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// What to say when faces painted on a body `before` are no longer found on it `after`.
+pub(super) fn lost_looks(before: (&Document, &solidcraft_doc::ModelBody), after: (&Document, &solidcraft_doc::ModelBody)) -> Option<String> {
+    match before.0.painted_faces_found(before.1).saturating_sub(after.0.painted_faces_found(after.1)) {
+        0 => None,
+        1 => Some("the appearance of one face could not be kept".into()),
+        lost => Some(format!("the appearance of {lost} faces could not be kept")),
+    }
 }
 
 /// Fold into the removal each Remove feature of the design before (`s`) that worked there and
