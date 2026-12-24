@@ -19,7 +19,6 @@
 //! ([`slab_outline`]). The directions are evaluated at the edge's middle ([`outward`]); the
 //! squareness is compared at [`SQUARE`].
 
-use crate::blend::band_islands::runs_on_into;
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -964,9 +963,7 @@ pub fn rolled_edge_samples(
 }
 
 /// Whether any `(point, normal)` in `samples` meets `face` on `body` at an angle past half the
-/// kernel's angle tolerance from `face`'s outward normal at `point` (`0.25°`). Not where it meets a
-/// face that `face` runs on into smoothly (the round of a wall's top edge) within that angle: just
-/// past `face`, the blend is tangent to that one.
+/// kernel's angle tolerance from `face`'s outward normal at `point` (`0.25°`).
 ///
 /// # Errors
 /// Those of the topology and surface queries.
@@ -977,24 +974,11 @@ pub fn any_sample_tilted_from_face(
     samples: &[(Point3, Vec3)],
 ) -> Result<bool> {
     let cos_bound = crate::math::det::cos(0.25_f64.to_radians());
-    let mut next = None;
     for &(p, bn) in samples {
-        let Some(on) = face_normal_at(k, body, face, p, 1e-2)? else {
-            continue;
-        };
-        if bn.dot(on) >= cos_bound {
-            continue;
-        }
-        let next = match &mut next {
-            Some(next) => next,
-            none => none.insert(runs_on_into(k, &mut body.into(), face)?),
-        };
-        let mut tangent = false;
-        for &(_, f) in next.iter() {
-            tangent |= face_normal_at(k, body, f, p, 1e-2)?.is_some_and(|n| bn.dot(n) >= cos_bound);
-        }
-        if !tangent {
-            return Ok(true);
+        if let Some(on) = face_normal_at(k, body, face, p, 1e-2)? {
+            if bn.dot(on) < cos_bound {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

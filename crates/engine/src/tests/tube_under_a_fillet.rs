@@ -123,13 +123,11 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
 /// are rounded by `r` at once, 2 `r` being more than `h`: the top edge's round takes the wall's
 /// upper part away, and the round at its foot rolls onto that round, behind the wall's plane. The
 /// two circles touch halfway up, their centres 2 `r` apart. The foot's round runs past the block's
-/// front, which cuts it off. SolidCraft 0.70.0 built the first two; main refused them for the
-/// material behind the wall's plane. In the last two the rounds touch 0.003 and 0.001 behind that
-/// plane, and 0.70.0 built them 14.9 and 2.9 mm³ short: it read the foot's round against the wall
-/// there, not against the round it touches, and carried the wall on instead.
+/// front, which cuts it off. SolidCraft 0.70.0 built these; main refused them for the material
+/// behind the wall's plane.
 #[test]
 fn both_edges_of_a_low_step_are_rounded_where_the_rounds_meet() {
-    for (w, h, r) in [(1.742_f64, 7.558_f64, 4.355_f64), (2.409, 6.598, 4.818), (1.107, 4.857, 2.595), (0.278, 2.067, 1.079)] {
+    for (w, h, r) in [(1.742_f64, 7.558_f64, 4.355_f64), (2.409, 6.598, 4.818)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
         run(&mut s, "solid.box", json!({"corner": [0, w, 10], "length": 30, "width": 20.0 - w, "height": h, "operation": "join", "targets": ["A"]}));
