@@ -545,16 +545,28 @@ fn circle_test_finds(k: &Kernel, nurbs: &BSplineCurve) -> Result<bool> {
     Ok(answer(Ellipse::is_nurb_curve_circle(k, &test, None)).map_err(sc("SmCircle::IsNurbCurveCircle"))?.flatten().is_some())
 }
 
+/// `position`, or where its axes are too far from unit and square for a record (the kernel makes
+/// conics up to about 1e-12 off, and refuses a record's frame past a few roundings), the placement
+/// made again from its Z and X axes.
+fn squared(position: Axis2Placement) -> Axis2Placement {
+    let mut made = position;
+    if position.is_orthonormal() || made.set_step_canonical(position.origin(), position.z_axis(), position.x_axis()).is_err() {
+        return position;
+    }
+    made
+}
+
 fn classify(k: &Kernel, c: &Curve, ivl: &Extent1d) -> std::result::Result<Option<EdgeExport>, SolidError> {
     let mut e = NURBS_EXPORT;
     match c.kind() {
         CurveKind::Ellipse(el) => {
             let can = el.canonical();
+            let position = squared(can.position);
             e.ty = if el.is_circle_class() { CURVE_CIRCLE_I } else { CURVE_ELLIPSE_I };
-            e.center = can.position.origin();
-            e.axis = can.position.z_axis();
-            e.refd = can.position.x_axis();
-            e.y_axis = can.position.y_axis();
+            e.center = position.origin();
+            e.axis = position.z_axis();
+            e.refd = position.x_axis();
+            e.y_axis = position.y_axis();
             e.r1 = can.radius_x;
             e.r2 = if el.is_circle_class() { can.radius_x } else { can.radius_y };
         }
@@ -2477,14 +2489,14 @@ fn conic_match_tol(r1: f64, r2: f64, a: Point3, b: Point3) -> f64 {
 
 /// The placement of the conic with axis `z`, reference `x` and Y axis `y`: made from `z` and `x`
 /// (`SetSTEPCanonical`), or `x` and `y` to the bit where the kernel takes them as they are
-/// ([`plane_placement`]) and finds that the same placement. Made again each time, their last digits
+/// ([`plane_placement`]), a record may hold them ([`squared`]) and they are the same placement. Made again each time, their last digits
 /// moved whenever a body was read, so nothing on its circles was the same after a boolean and all
 /// of it was checked anew.
 fn conic_placement(o: Point3, z: Vec3, x: Vec3, y: Option<Vec3>) -> Result<Axis2Placement> {
     let mut made = Axis2Placement::default();
     made.set_step_canonical(o, z, x).map_err(|_| bad("a conic NURBS off its conic"))?;
     let own = y.and_then(|y| plane_placement(o.to_array(), x.to_array(), y.to_array()).ok().filter(|p| p.x_axis() == x && p.y_axis() == y));
-    Ok(own.filter(|own| own.approx_eq(&made)).unwrap_or(made))
+    Ok(own.filter(|own| own.is_orthonormal() && own.approx_eq(&made)).unwrap_or(made))
 }
 
 /// `ConicDomainOfNurbs`: the domain in degrees of the conic (centre `o`, orthonormal axes `x` and
