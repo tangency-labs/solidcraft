@@ -4110,11 +4110,7 @@ fn steps_beside(q: &Query, pairs: &[Pair], on: &HashMap<usize, Vec<usize>>, i: u
             let offset = offset_from_line(line.point, point, along);
             let frame = frame_of(&wall.frame);
             for region in &wall.shared {
-                let mut corners = Vec::new();
-                for seg in &region.outer.segs {
-                    let a = seg.start();
-                    corners.push(ms::from_frame(&frame, [a.x, a.y]).map_err(ops_err("a wall's corner"))?);
-                }
+                let corners = outline_in_space(&frame, region, matching)?;
                 let reaches = corners.iter().any(|at| height(*at).abs() <= p.thickness * 0.5 + matching);
                 if let Some(span) = span_on_line(&corners, point, along).filter(|_| reaches) {
                     stretches.push(Stretch { span, offset });
@@ -4130,6 +4126,26 @@ fn steps_beside(q: &Query, pairs: &[Pair], on: &HashMap<usize, Vec<usize>>, i: u
         }
     }
     Ok(out)
+}
+
+/// Points round `region`'s outline, read in `frame`: its corners, and along each curve within
+/// `sag` of it, so that an arc bulging past its ends is not missed.
+fn outline_in_space(frame: &Frame, region: &Region2, sag: f64) -> Result<Vec<[f64; 3]>> {
+    region.outer.polyline(sag).iter().map(|a| ms::from_frame(frame, [a.x, a.y]).map_err(ops_err("a wall's outline"))).collect()
+}
+
+/// A flat sheet's `corners` in `frame`'s coordinates, those the joints brought together as one.
+fn distinct_corners(frame: &Frame, corners: &[[f64; 3]]) -> Result<Vec<Vec2>> {
+    let mut pts: Vec<Vec2> = Vec::with_capacity(corners.len());
+    for c in corners {
+        let [u, v] = ms::in_frame(frame, *c).map_err(ops_err("a sheet's corner"))?;
+        pts.push(Vec2::new(u, v));
+    }
+    pts.dedup_by(|a, b| a.dist(*b) <= 1e-7);
+    if pts.len() > 1 && pts.first().zip(pts.last()).is_some_and(|(f, l)| f.dist(*l) <= 1e-7) {
+        pts.pop();
+    }
+    Ok(pts)
 }
 
 /// What [`split_at_steps`] did.
@@ -4245,10 +4261,10 @@ fn merge_pieces(built: &mut Vec<(usize, Sheet)>, groups: Vec<Range<usize>>) -> R
             if s.collapsed {
                 continue;
             }
-            let mut corners = Vec::new();
-            for c in &s.corners {
-                let [u, v] = ms::in_frame(&frame, *c).map_err(ops_err("a sheet's corner"))?;
-                corners.push(Vec2::new(u, v));
+            // A joint that closed a side left its two corners in one place: no edge for the union.
+            let corners = distinct_corners(&frame, &s.corners)?;
+            if corners.len() < 3 {
+                continue;
             }
             regions.push(Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() });
         }
@@ -5206,16 +5222,8 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         // The sheet's own frame: its corners and holes are read in it.
         let plane = sheet.frame;
         let frame = frame_of(&plane);
-        let mut pts: Vec<Vec2> = Vec::with_capacity(sheet.corners.len());
-        for c in &sheet.corners {
-            let [u, v] = ms::in_frame(&frame, *c).map_err(ops_err("a sheet's corner"))?;
-            pts.push(Vec2::new(u, v));
-        }
         // Corners the joints brought together are one corner.
-        pts.dedup_by(|a, b| a.dist(*b) <= 1e-7);
-        if pts.len() > 1 && pts.first().zip(pts.last()).is_some_and(|(f, l)| f.dist(*l) <= 1e-7) {
-            pts.pop();
-        }
+        let pts = distinct_corners(&frame, &sheet.corners)?;
         if !sheet.curved && pts.len() < 3 {
             return Err(bad(format!("the sheet of faces {:?} has fewer than three distinct corners", sheet.faces)));
         }
@@ -9508,6 +9516,44 @@ mod tests {
             a.joints.iter().filter(|j| matches!(&j.kind, JointKind::Open(why) if why.contains("(the joint is an ellipse): not joined yet"))).count();
         assert!(ellipse > 0, "{:?}", a.joints);
         assert!(sheets(&part, &a.pairs).is_ok());
+    }
+
+    #[test]
+    fn a_walls_stretch_reaches_to_the_top_of_an_arc_past_its_ends() {
+        // A 10 x 5 outline whose end at x = 10 is a half circle of radius 2.5 about (10, 2.5): it
+        // runs to x = 12.5, though no corner is past x = 10.
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let arc = Seg2::Arc { center: Vec2::new(10.0, 2.5), radius: 2.5, start: -FRAC_PI_2, sweep: PI };
+        let segs = vec![line((0.0, 0.0), (10.0, 0.0)), arc, line((10.0, 5.0), (0.0, 5.0)), line((0.0, 5.0), (0.0, 0.0))];
+        let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let points = outline_in_space(&frame_of(&Plane::XY), &region, 1e-4).unwrap();
+        let [lo, hi] = span_on_line(&points, [0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        assert!(lo.abs() < 1e-9 && (hi - 12.5).abs() < 2e-4, "{lo} {hi}");
+    }
+
+    #[test]
+    fn pieces_with_a_side_a_joint_closed_are_merged() {
+        // Two 2 x 2 squares side by side, one with a corner stored twice and the other with its
+        // first corner again at the end: one 4 x 2 sheet, 8 mm².
+        let sheet = |corners: &[[f64; 2]]| Sheet {
+            body: None,
+            faces: [0, 1],
+            thickness: 1.0,
+            corners: corners.iter().map(|[x, y]| [*x, *y, 0.0]).collect(),
+            outline: Loop2::default(),
+            curved: false,
+            collapsed: false,
+            normal: [0.0, 0.0, 1.0],
+            frame: Plane::XY,
+            holes: Vec::new(),
+            notes: Vec::new(),
+        };
+        let left = sheet(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [2.0, 2.0], [0.0, 2.0]]);
+        let right = sheet(&[[2.0, 0.0], [4.0, 0.0], [4.0, 2.0], [2.0, 2.0], [2.0, 0.0]]);
+        let mut built = vec![(0, left), (0, right)];
+        merge_pieces(&mut built, std::iter::once(0..2).collect()).unwrap();
+        assert_eq!(built.len(), 1, "{built:?}");
+        assert!((area(&built[0].1.corners) - 8.0).abs() < 1e-9, "{built:?}");
     }
 
     /// The sheets of `built` `t` thick.
