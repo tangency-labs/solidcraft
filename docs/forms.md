@@ -59,6 +59,11 @@ and segments, or **CAD diagnostics** to run a CAD check.
    wall, soft selection works while its influence stays clear of the wall's two
    outer rim handles. **Snap translations** quantises
    movement in the gesture's axis or plane; its increment is frozen until release.
+   **Snap scale** scales in whole steps of its increment (0.1 by default) from 1,
+   along each scaled axis or uniformly with the centre handle; an axis that is not
+   scaled stays at 1, and a factor that would step to zero or below takes the
+   smallest positive step. Its increment is frozen until release too. Both are off
+   by default.
    The configured manipulator bypass modifier temporarily disables snapping.
    The numeric **Extrude Faces** and **Extrude Edges** actions use the same
    evaluated cap or rim displacement as Shift-drag. Each accepted action creates

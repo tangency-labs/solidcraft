@@ -95,6 +95,7 @@ struct Drag {
     extrude: bool,
     toggle: Option<Element>,
     snap: Option<translation_snap::Gesture>,
+    scale_step: Option<f64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TransformSource {
@@ -1157,6 +1158,7 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         extrude,
         toggle,
         snap,
+        scale_step: None,
     });
     selection::pressed(app, hit, mods.shift);
 }
@@ -1263,6 +1265,13 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
                 return true;
             }
         };
+        let scale_step = match translation_snap::scale_gizmo(app, scale) {
+            Ok(step) => step,
+            Err(error) => {
+                end_failed_snap_gizmo(app, ui.ctx(), id, error);
+                return true;
+            }
+        };
         app.forms_prototype.drag = None;
         let (right, _, _) = app.cam.basis();
         let pixels = proj
@@ -1290,6 +1299,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
             extrude: shift_extrude,
             toggle: None,
             snap,
+            scale_step,
         });
     }
     if shift_extrude && app.forms_prototype.gizmo_drag.as_ref().is_some_and(|d| !d.moved && !d.extrude) {
@@ -1308,19 +1318,24 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
         }
     }
     if let Some(d) = &app.forms_prototype.gizmo_drag {
+        let free = crate::prefs::manipulator_free_held(app, ui.input(|i| i.modifiers));
         let change = match event.change {
-            crate::gizmo::Change::Translate(delta) if !d.scale => {
-                match translation_snap::apply(d.snap.as_ref(), delta, crate::prefs::manipulator_free_held(app, ui.input(|i| i.modifiers))) {
-                    Ok(delta) => crate::gizmo::Change::Translate(delta),
-                    Err(error) => {
-                        end_failed_snap_gizmo(app, ui.ctx(), id, error);
-                        return true;
-                    }
+            crate::gizmo::Change::Translate(delta) if !d.scale => match translation_snap::apply(d.snap.as_ref(), delta, free) {
+                Ok(delta) => crate::gizmo::Change::Translate(delta),
+                Err(error) => {
+                    end_failed_snap_gizmo(app, ui.ctx(), id, error);
+                    return true;
                 }
-            }
+            },
             other => other,
         };
-        let readout = transform_feedback::gizmo_value(change, d, event.handle, &app.cam);
+        let readout = match translation_snap::apply_scale(d.scale_step, transform_feedback::gizmo_value(change, d, event.handle, &app.cam), free) {
+            Ok(readout) => readout,
+            Err(error) => {
+                end_failed_snap_gizmo(app, ui.ctx(), id, error);
+                return true;
+            }
+        };
         if !d.extrude && transform_job::repeats(app, transform_job::Owner::Gizmo, readout) {
             if event.done
                 && let Some(drag) = app.forms_prototype.gizmo_drag.take()
@@ -2742,6 +2757,70 @@ mod tests {
         assert!(moved.dot(normal).abs() < 1e-9);
         assert!(translation_snap::apply(Some(&snap), Vec3::new(f64::INFINITY, 0.0, 0.0), false).is_err());
         assert!(translation_snap::gizmo(&app, &proj, center, [Vec3::X, Vec3::Y, Vec3::Z], crate::gizmo::Handle::Axis(usize::MAX), true).is_err());
+    }
+    #[test]
+    fn scale_snap_steps_gizmo_factors_from_one_and_the_bypass_keeps_them_free() {
+        assert!(!translation_snap::State::default().scale_enabled, "Snap scale is off until it is turned on");
+        let factors = |value| match value {
+            transform_feedback::Value::Scale(factors) => factors,
+            other => panic!("{other:?}"),
+        };
+        let asked = transform_feedback::Value::Scale([1.3, 1.0, 1.0]);
+        // 1.3 is 1.2 quarter steps above one: one step, 1.25. The other axes stay exactly one.
+        assert_eq!(factors(translation_snap::apply_scale(Some(0.25), asked, false).unwrap()), [1.25, 1.0, 1.0]);
+        assert_eq!(translation_snap::apply_scale(Some(0.25), asked, true).unwrap(), asked);
+        assert_eq!(translation_snap::apply_scale(None, asked, false).unwrap(), asked);
+        let moved = transform_feedback::Value::Move(Vec3::X * 1.3);
+        assert_eq!(translation_snap::apply_scale(Some(0.25), moved, false).unwrap(), moved);
+        // A factor that is not finite is the numeric fields' error, not the increment's: the
+        // increment was fine when the gesture began.
+        let broken = transform_feedback::Value::Scale([f64::NAN, 1.0, 1.0]);
+        assert_eq!(translation_snap::apply_scale(Some(0.25), broken, false), Err(tr!("forms.prototype.invalid_number").to_owned()));
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        for value in ["0", "-0.5", "1000", "not a number"] {
+            h.app.forms_prototype.translation_snap.scale_enabled = true;
+            h.app.forms_prototype.translation_snap.scale_increment = value.into();
+            assert!(translation_snap::scale_gizmo(&h.app, true).is_err(), "{value}");
+        }
+        h.app.forms_prototype.translation_snap.scale_increment = "0.25".into();
+        assert_eq!(translation_snap::scale_gizmo(&h.app, true), Ok(Some(0.25)));
+        assert_eq!(translation_snap::scale_gizmo(&h.app, false), Ok(None));
+        // The corner face of the sheet (its outer cage point is not at (-10, -10) itself): the
+        // gizmo's pivot is the middle of its four points.
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        let corner = |&v: &usize| form.logical.points[v].x <= -5.0 + 1e-9 && form.logical.points[v].y <= -5.0 + 1e-9;
+        let face = form.logical.faces.iter().position(|f| f.len() == 4 && f.iter().all(corner)).unwrap();
+        let undo = form.inspect()["undo"].as_u64().unwrap();
+        h.app.forms_prototype.elements.insert(Element::Face(face));
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.pick = Pick::Face;
+        h.app.forms_prototype.scale = true;
+        settle(&mut h);
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        let before: Vec<(usize, Vec3)> = h.app.forms_prototype.selected.iter().map(|&v| (v, form.surface.vertices[v])).collect();
+        assert_eq!(before.len(), 4, "{before:?}");
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let centre = triad(&h.app).unwrap().center;
+        let ball = crate::gizmo::handle_point("ball", Vec3::ZERO, 0.0).unwrap();
+        let x = crate::gizmo::handle_point("x", Vec3::ZERO, 0.0).unwrap();
+        let middle = before.iter().fold(Vec3::ZERO, |sum, (_, p)| sum + *p) / 4.0;
+        assert!(centre.dist(middle) < 1e-9, "pivot {centre:?} of {before:?}");
+        assert!(ball.dist(centre) < 1e-9, "drawn gizmo {ball:?}, pivot {centre:?}");
+        // The X handle dragged 0.3 arrow lengths (its point sits at 0.75 of one) asks for 1.3.
+        let to = x + Vec3::X * ((x.x - ball.x) / 0.75 * 0.3);
+        let (start, end) = (proj.to_screen(x).unwrap(), proj.to_screen(to).unwrap());
+        h.call("ui.drag", json!({"x0":start.x,"y0":start.y,"x1":end.x,"y1":end.y,"steps":8}));
+        crate::test_support::play(&mut h);
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        for (v, p) in before {
+            // Scaled by 1.25 along X about the pivot (not the 1.3 asked for); Y and Z unchanged.
+            let want = Vec3::new(middle.x + (p.x - middle.x) * 1.25, p.y, p.z);
+            assert!(form.surface.vertices[v].dist(want) < 1e-9, "{:?} from {p:?}, want {want:?}: {:?}", form.surface.vertices[v], h.app.status);
+        }
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
     }
     #[test]
     fn translation_snap_failed_gizmo_releases_pointer_and_preserves_last_undoable_edit() {
