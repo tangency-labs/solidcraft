@@ -405,8 +405,8 @@ pub struct StepInserted {
     /// absent when its solids came in alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
-    /// FreeCAD only, with `history: features` or `sketches`: the ids of the features the rebuild
-    /// added (with `sketches`, the sketches).
+    /// FreeCAD, with `history: features` or `sketches`: the ids of the features the rebuild added
+    /// (with `sketches`, the sketches). STEP XML with more than one part file: every Import feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
     /// The program the file's header names as writing it.

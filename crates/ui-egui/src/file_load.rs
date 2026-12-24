@@ -462,13 +462,15 @@ fn board_tab_gone(asked: Option<u64>, active: u64) -> bool {
 }
 
 /// Files read in stages: STEP to insert or open (not IGES, FreeCAD or Rhino, which are first
-/// restated as STEP), by the reader the request names, and designs to open (#10198).
+/// restated as STEP, nor STEP XML, whose solids are in other files), by the reader the request
+/// names, and designs to open (#10198).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn staged_kind(request: &Request) -> bool {
     let p = &request.path;
     let step = matches!(request.kind, Kind::Insert | Kind::Open)
         && solidcraft_engine::io::is_step_path(p)
         && !solidcraft_engine::io::is_iges_path(p)
+        && !solidcraft_engine::io::is_step_xml_path(p)
         && !solidcraft_engine::io::is_native_cad_path(p);
     step || (request.kind == Kind::Open && solidcraft_engine::io::is_design_path(p))
 }
@@ -5735,7 +5737,11 @@ M30
         let mut app = SolveApp::new(Session::default(), Default::default());
         let bodies = |app: &SolveApp| app.session.world_state().unwrap().bodies.len();
         assert!(staged_kind(&Request::new(&path, Kind::Insert)) && staged_kind(&Request::new(&path, Kind::Open)));
-        assert!(!staged_kind(&Request::new("part.igs", Kind::Insert)) && !staged_kind(&Request::new("part.solidcraft", Kind::Insert)));
+        assert!(
+            !staged_kind(&Request::new("part.igs", Kind::Insert))
+                && !staged_kind(&Request::new("assembly.stpx", Kind::Open))
+                && !staged_kind(&Request::new("part.solidcraft", Kind::Insert))
+        );
         app.file_load.queued.push_back(Request::new(&path, Kind::Insert));
         start_staged(&mut app);
         tick(&mut app, &ctx);

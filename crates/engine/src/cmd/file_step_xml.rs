@@ -440,5 +440,122 @@ impl Build<'_> {
 }
 
 #[cfg(test)]
-#[path = "file_step_xml_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+    use solidcraft_io::step_xml::LengthUnit;
+
+    #[test]
+    fn only_paths_below_the_folder_are_file_names() {
+        for (named, below) in [("a.stp", "a.stp"), (r"parts\a b.stp", "parts/a b.stp"), ("./parts/./a.stp", "parts/a.stp"), (r".\a.stp", "a.stp")] {
+            assert_eq!(below_folder(named), Ok(below.to_string()), "{named}");
+        }
+        for outside in [
+            "",
+            "..",
+            "../a.stp",
+            "parts/../../a.stp",
+            r"..\a.stp",
+            "/etc/a.stp",
+            r"C:\a.stp",
+            "C:a.stp",
+            r"\\server\share\a.stp",
+            "//server/a.stp",
+            "https://example.com/a.stp",
+            "file:///etc/a.stp",
+            "NUL",
+            "parts/con.stp",
+            "a.stp:stream",
+            "a\n.stp",
+            "a.stp ",
+            "parts//a.stp",
+        ] {
+            assert!(below_folder(outside).is_err(), "{outside:?}");
+        }
+    }
+
+    /// A rotation written with four digits is put right; a scale, a shear and a mirror are no place.
+    #[test]
+    fn a_written_rotation_is_made_exact_and_nothing_else_is_taken() {
+        let of = |axes| transform(&Placement::Axes { axes, origin: [1.0, 2.0, 3.0], unit: LengthUnit::MILLIMETRE });
+        let m = of([[0.8660, 0.5, 0.0], [-0.5, 0.8660, 0.0], [0.0, 0.0, 1.0]]).unwrap();
+        assert!(solidcraft_doc::rotation_deviation(&m) < 1e-12 && m[3] == [1.0, 2.0, 3.0, 1.0], "{m:?}");
+        assert!((m[0][0] - 0.75_f64.sqrt()).abs() < 1e-4 && (m[0][1] - 0.5).abs() < 1e-4);
+        for axes in [
+            [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+            [[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [[0.0; 3]; 3],
+        ] {
+            assert_eq!(of(axes), None, "{axes:?}");
+        }
+    }
+
+    /// A frame's x axis where the file gives none: x made square to z, y where z is along x. By
+    /// hand: with z along x, the frame's x is y and its y is z.
+    #[test]
+    fn a_frame_without_a_reference_direction_is_a_right_handed_one() {
+        let frame = |axis, ref_direction| {
+            let [x, y, z, _] = frame(&Frame { position: [0.0; 3], axis, ref_direction, unit: LengthUnit::MILLIMETRE })?;
+            Some([x, y, z].map(|[a, b, c, _]| [a, b, c].map(|v| v + 0.0)))
+        };
+        let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        assert_eq!(frame(None, None), Some([x, y, z]));
+        assert_eq!(frame(Some([5.0, 0.0, 0.0]), None), Some([y, z, x]));
+        assert_eq!(frame(Some(z), Some([0.0, 3.0, 7.0])), Some([y, [-1.0, 0.0, 0.0], z]));
+        assert_eq!(frame(Some(z), Some([0.0, 0.0, 2.0])), None, "a reference direction along the axis");
+    }
+
+    /// A file two parts name is read once: the second finds it though it is gone by then.
+    #[test]
+    fn a_part_file_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cube = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(1.0, 1.0, 1.0))
+            .unwrap();
+        let body = solidcraft_kernel::ExportBody { name: "Cube".into(), body: &cube, color: None };
+        let step = solidcraft_kernel::step_export_bodies(&[body], &solidcraft_kernel::StepHeader::default()).unwrap();
+        std::fs::write(dir.path().join("cube.stp"), step).unwrap();
+        let xml = dir.path().join("a.stpx").to_string_lossy().into_owned();
+        let options = super::super::step_options(&solidcraft_derive::json!({}), "doc.open").unwrap();
+        let mut files =
+            PartFiles { xml: &xml, folder: dir.path(), options: &options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Vec::new() };
+        let part = |name: &str, path: &str| {
+            let structure = Structure { files: vec![File { path: path.into(), format: None }], ..Default::default() };
+            (structure, step_xml::Part { name: Some(name.into()), geometry: vec![0], ..Default::default() })
+        };
+        let (structure, first) = part("First", "cube.stp");
+        assert_eq!(files.of_part(&structure, &first), ["cube.stp"]);
+        std::fs::remove_file(dir.path().join("cube.stp")).unwrap();
+        let (structure, second) = part("Second", "./cube.stp");
+        assert_eq!(files.of_part(&structure, &second), ["cube.stp"]);
+        assert!(files.unread().is_empty(), "{:?}", files.unread());
+    }
+
+    /// Where the shape a part names first is of another format, the same shape as STEP stands in.
+    #[test]
+    fn an_alternative_stands_in_for_a_file_that_is_not_read() {
+        let folder = Path::new("nowhere");
+        let options = super::super::step_options(&solidcraft_derive::json!({}), "doc.open").unwrap();
+        let mut files =
+            PartFiles { xml: "nowhere/a.stpx", folder, options: &options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Vec::new() };
+        let sf = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(1.0, 1.0, 1.0))
+            .and_then(|b| {
+                solidcraft_kernel::step_export_bodies(
+                    &[solidcraft_kernel::ExportBody { name: "B".into(), body: &b, color: None }],
+                    &Default::default(),
+                )
+            })
+            .map(|text| solidcraft_io::step_import_feature(text.as_bytes(), "b.stp").unwrap())
+            .unwrap();
+        files.read.insert("b.stp".into(), Ok(sf));
+        let structure = Structure {
+            files: ["b.jt", "b.stp"].map(|p| File { path: p.into(), format: Some("some format".into()) }).to_vec(),
+            ..Default::default()
+        };
+        let part = step_xml::Part { name: Some("B".into()), geometry: vec![0], alternatives: vec![1], ..Default::default() };
+        assert_eq!(files.of_part(&structure, &part), ["b.stp"]);
+        assert_eq!((files.unread(), files.replaced.as_slice()), (vec![], &["`B`: `b.stp` was read in place of `b.jt`".to_string()][..]));
+        let alone = step_xml::Part { alternatives: Vec::new(), ..part };
+        assert!(files.of_part(&structure, &alone).is_empty());
+        assert_eq!(files.unread(), ["1 part file is in a format that is not read from a STEP XML file yet: `b.jt` (part `B`): some format"]);
+    }
+}
