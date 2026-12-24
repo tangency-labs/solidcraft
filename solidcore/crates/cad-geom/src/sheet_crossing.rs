@@ -160,22 +160,6 @@ pub fn bend_end_overruns(
     [one(a, b), one(b, a)]
 }
 
-/// The ends of an anchor in its panel chart, as points ready for a spatial placement.
-#[must_use]
-pub fn anchor_ends(
-    origin: cad_values::Vec2,
-    direction: cad_values::Vec2,
-    length: f64,
-) -> [cad_values::Vec2; 2] {
-    [origin, origin + direction * length]
-}
-
-/// A chart point on a planar panel's surface.
-#[must_use]
-pub fn chart_surface_point(p: cad_values::Vec2) -> cad_values::Vec3 {
-    cad_values::Vec3::new(p.x, p.y, 0.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

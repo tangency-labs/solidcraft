@@ -274,7 +274,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         warnings: Vec::new(),
     };
     // A command waits for a font search, as an export does, so the answer is final.
-    match place(s, &d, table, drawing_space(sheet), &PaperFonts::new(&d.font, &d.language, true)) {
+    let resolved = d.resolved_sheet(sheet).map_err(|error| crate::params::bad(INSPECT, error.to_string()))?;
+    match place(s, &d, table, drawing_space(&resolved), &PaperFonts::new(&d.font, &d.language, true)) {
         Err(Unplaced::Failed(why)) => (reply.status, reply.why) = ("failed", Some(why)),
         Err(Unplaced::Pending) => (reply.status, reply.why) = ("failed", Some("its font is still being looked for".into())),
         Ok(placed) => {
@@ -326,7 +327,10 @@ fn clear_default_place(s: &Session, d: &Drawing, table: &mut SheetTable) {
         return;
     }
     let Some(sheet) = d.sheets.iter().find(|one| one.id == table.sheet) else { return };
-    let Ok(room) = Room::on(sheet, ADD) else { return };
+    // The sheet as it is drawn: on an explicit-ASME sheet the zone strip moves the drawing space
+    // and the title block in, as the inspect reply above reads them.
+    let Ok(sheet) = d.resolved_sheet(sheet) else { return };
+    let Ok(room) = Room::on(&sheet, ADD) else { return };
     let fonts = PaperFonts::new(&d.font, &d.language, true);
     let others: Vec<Aabb2> = d
         .tables
