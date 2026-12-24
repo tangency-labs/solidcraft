@@ -946,10 +946,11 @@ impl JsonSchema for MirrorLine {
     fn schema_name() -> Cow<'static, str> {
         "MirrorLine".into()
     }
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
         json_schema!({
             "description": "A straight curve's id, or x / y for a sketch axis, or {\"axis\": \"X\" | \"Y\" | \"Z\"} for an origin axis (its projection into the sketch plane; an axis perpendicular to the plane is refused). For drawn 3D curves and points the mirror plane: xy, yz or xz, a construction plane's name, or {\"face\": [x,y,z], \"body\"?} on a planar model face.",
-            "anyOf": [{"type": "string"}, {"type": "object", "properties": {"axis": {"type": "string"}, "face": {"type": "array", "items": {"type": "number"}}, "body": {"type": "string"}}}]
+            "anyOf": [{"type": "string"}, {"type": "object", "properties": {"axis": {"type": "string"}, "face": point, "body": {"type": "string"}}}]
         })
     }
 }

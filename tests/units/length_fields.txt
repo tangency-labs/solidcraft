@@ -1098,6 +1098,7 @@ sketch.line3d .points<DrawnPoints>[]<PointExpr3>.x LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>.y LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>.z LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>[] LengthExpr
+sketch.mirror .line<MirrorLine>.face Point3
 sketch.move .center<SketchPointOrId> Point2
 sketch.move .spatial<SpatialMoveParams>.center Point3
 sketch.move .spatial<SpatialMoveParams>.translate Move3
