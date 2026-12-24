@@ -302,6 +302,34 @@ fn an_offset_face_beside_a_variable_round_saved_by_0_70_0_carries_the_cone_on() 
     }
 }
 
+/// SolidCraft 0.70.0 saved `press-pull-beside-variable-round-0.70.0.sc`: a triangle (0, 0), (60, 0),
+/// (60 cos a, 60 sin a), a = 32.96 degrees, extruded H = 40.88, its edge at the origin rounded from
+/// r0 = 2.877 to r1 = 3.154 and the side beside that round pressed out 12.08. It stored that solid
+/// in 10 faces, and it is rebuilt in 8. It opens with nothing said to have come out differently, and
+/// follows its height.
+///
+/// The volume is 1800 sin a H for the triangle, less what the balls leave of the corner, plus
+/// 12.08 H (60 - (r0 + r1) / (2 tan(a / 2))) for the side, which begins where the balls touch it.
+/// What they leave is c (r1^3 - r0^3) / (3 k), k = (r1 - r0) / H, with c the area outside the cone
+/// round balls of radius 1 + k t, integrated over the angle from the corner's middle: 63854.14033
+/// at 40.88 and 64492.68031 at 41.2888.
+#[test]
+fn a_side_pressed_beside_a_variable_round_saved_by_0_70_0_opens_in_fewer_faces() {
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-4;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/press-pull-beside-variable-round-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.model.state().bodies[0].body.face_count(), 10, "as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let got = volume(&mut opened);
+    assert!(near(got, 63854.14033), "{got}");
+    run(&mut opened, "timeline.edit", json!({"feature": "Extrude1", "set": {"distance": "41.2888 mm"}}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(near(got, 64492.68031), "{got}");
+}
+
 /// The design of `chamfer-two-distance-inclined-hole-0.67.0.sc`: a 40 x 40 x 10 plate cut by a
 /// hole of radius 5 leaning 30 degrees, its closed rim on the top chamfered 1 on the top (the
 /// face facing up) and 0.8 on the hole's wall. The rim's wedge runs from 60 to 120 degrees.
