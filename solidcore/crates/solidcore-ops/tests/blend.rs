@@ -36355,6 +36355,313 @@ fn issue_33398_equal_radius_flange_foot_fillet_across_prior_hub_bar_blends() {
     all_fixes();
 }
 
+/// #32976: a knife edge between two crossing R=18 cylinders (dihedral angle ~9° at x=2 to ~46°
+/// at x=10) must take a variable fillet across high radius ratios (6:1, 10:1), with a smooth
+/// cubic radius law, and when continuing smoothly into an earlier 0.5 mm blend on the top rim.
+#[test]
+fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+
+    let make_cyl = |axis: [f64; 3], reference: [f64; 3], seam: f64| {
+        let circle = SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis,
+            reference,
+            radius: 18.0,
+            start: seam,
+            end: seam + std::f64::consts::TAU,
+        };
+        sweep_extrude(&[circle], axis, 20.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+
+    let make_wedge = |seam: f64| {
+        let bx = make_box([2.0, 10.0, 2.0], [8.0, 10.0, 8.0]).unwrap();
+        let cz = make_cyl([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], seam);
+        let b = solidcore_ops::boolean::boolean(bx, cz, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let cx = make_cyl([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], seam);
+        solidcore_ops::boolean::boolean(b, cx, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+
+    let start = [10.0, 15.0, 10.0];
+    let knife_pt = [6.0, (18.0_f64 * 18.0 - 6.0 * 6.0).sqrt(), 6.0];
+    let top_pt = [6.0, (18.0_f64 * 18.0 - 10.0 * 10.0).sqrt(), 10.0];
+    let linear_knots = [0.0, 0.0, 1.0, 1.0];
+    let smooth_knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    // RadiusSpline::through(&[(0.0, 1.0), (0.5, 0.3), (1.0, 0.1)], true)
+    let smooth_radii = [
+        1.0,
+        1.0 - 1.4 * 0.5 / 3.0,
+        0.3 + 0.9 * 0.5 / 3.0,
+        0.3,
+        0.3 - 0.9 * 0.5 / 3.0,
+        0.1 + 0.4 * 0.5 / 3.0,
+        0.1,
+    ];
+
+    let single_cases: &[(&str, usize, &[f64], &[f64])] = &[
+        ("linear 0.2 -> 0.05 (4:1)", 1, &linear_knots, &[0.2, 0.05]),
+        ("linear 0.3 -> 0.05 (6:1)", 1, &linear_knots, &[0.3, 0.05]),
+        ("linear 1.0 -> 0.1 (10:1)", 1, &linear_knots, &[1.0, 0.1]),
+        ("linear 1.0 -> 0.05 (20:1)", 1, &linear_knots, &[1.0, 0.05]),
+        ("smooth 1.0 -> 0.3 -> 0.1", 3, &smooth_knots, &smooth_radii),
+    ];
+
+    let mut failures = Vec::new();
+    let mut single_removed = Vec::new();
+    for &(label, deg, knots, radii) in single_cases {
+        let b = make_wedge(0.6131);
+        let base_faces = b.counts().unwrap()[0];
+        let base_vol = b.volume(1e-7).unwrap();
+        let e = edge_at(&b, knife_pt);
+        match fillet_variable_from(&b, e, start, deg, knots, radii) {
+            Ok(()) => {
+                let rep = b.check(CheckLevel::All).unwrap();
+                if rep.is_valid() {
+                    let faces = b.counts().unwrap()[0];
+                    let vol = b.volume(1e-7).unwrap();
+                    if faces != base_faces + 1 {
+                        failures.push(format!(
+                            "{label}: expected {} faces, got {faces}",
+                            base_faces + 1
+                        ));
+                    }
+                    if !(vol.is_finite() && vol < base_vol) {
+                        failures.push(format!("{label}: expected volume < {base_vol}, got {vol}"));
+                    }
+                    single_removed.push((label, base_vol - vol));
+                } else {
+                    failures.push(format!("{label}: invalid: {}", rep.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: {e:?}")),
+        }
+    }
+    // Larger radius laws along the same edge must remove strictly more material:
+    // 0.2->0.05 < 0.3->0.05 < 1.0->0.05 < 1.0->0.1, and smooth 1.0->0.3->0.1 sits between
+    // 0.3->0.05 and 1.0->0.1.
+    if single_removed.len() == single_cases.len() {
+        let [(_, d4), (_, d6), (_, d10), (_, d20), (_, dsmooth)] = single_removed[..] else {
+            unreachable!();
+        };
+        if !(d4 < d6 && d6 < d20 && d20 < d10 && d6 < dsmooth && dsmooth < d10) {
+            failures.push(format!(
+                "removed-volume ordering unexpected: 4:1={d4}, 6:1={d6}, 20:1={d20}, 10:1={d10}, smooth={dsmooth}"
+            ));
+        }
+    }
+
+    // Earlier 0.5 mm round on the top rim, then variable chain running onto the earlier blend
+    // (both the two-edge continuation [e0, e1] and the full three-edge tangent chain [e0, e1, e2]).
+    for &(label, seam, three_edges, radii) in &[
+        (
+            "chain 0.1 -> 0.1 [e0,e1] (seam=0)",
+            0.0,
+            false,
+            &[0.1, 0.1][..],
+        ),
+        (
+            "chain 0.1 -> 0.1 [e0,e1,e2] (seam=0)",
+            0.0,
+            true,
+            &[0.1, 0.1][..],
+        ),
+        (
+            "chain 0.1 -> 0.1 [e0,e1,e2] (seam=0.6131)",
+            0.6131,
+            true,
+            &[0.1, 0.1][..],
+        ),
+        (
+            "chain 0.2 -> 0.2 [e0,e1] (seam=0)",
+            0.0,
+            false,
+            &[0.2, 0.2][..],
+        ),
+    ] {
+        let b = make_wedge(seam);
+        let top_e = edge_at(&b, top_pt);
+        blend(&b, Blend::Round, &[top_e], &[0.5], &[], Corners::Filled).unwrap();
+        let base_faces = b.counts().unwrap()[0];
+        let base_vol = b.volume(1e-7).unwrap();
+        let e0 = edge_at(&b, knife_pt);
+        let e1 = solidcore_ops::pick::edges(&b, &[[9.1290, 15.5132, 9.8457]], 0.5)
+            .unwrap()
+            .unwrap()[0];
+        let chain = if three_edges {
+            let e2 = solidcore_ops::pick::edges(&b, &[[5.3268, 17.1938, 10.0]], 0.5)
+                .unwrap()
+                .unwrap()[0];
+            vec![e0, e1, e2]
+        } else {
+            vec![e0, e1]
+        };
+        let expected_min_faces = base_faces + chain.len();
+        match fillet_variable_chain_from(&b, &chain, start, 1, &linear_knots, radii) {
+            Ok(()) => {
+                let rep = b.check(CheckLevel::All).unwrap();
+                if rep.is_valid() {
+                    let faces = b.counts().unwrap()[0];
+                    let vol = b.volume(1e-7).unwrap();
+                    let face_ok = if three_edges {
+                        faces == expected_min_faces
+                    } else {
+                        faces >= expected_min_faces
+                    };
+                    if !face_ok {
+                        failures.push(format!(
+                            "{label}: expected {expected_min_faces} faces, got {faces}"
+                        ));
+                    }
+                    if !(vol.is_finite() && vol < base_vol) {
+                        failures.push(format!("{label}: expected volume < {base_vol}, got {vol}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", rep.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: {e:?}")),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32976 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// #32976: a variable round on a knife edge that cannot be proved within its tolerance (between
+/// crossing R = 13.5 and R = 18.9 cylinders, 0.211 to 0.154 mm) is refused before minutes of
+/// proofs, and the body is left as it was. Its proof leaves no fewer spans unproved however often
+/// they are halved, and is given up on that, its spans cut no finer than a short proof's. The work is
+/// counted in the cancel token's polls: 30,314 before the refusal, 74,623 with spans cut to the
+/// certificate's own finest level, and 1,448,555 when the proof ran to its end, so a token
+/// cancelled after 50,000 lets only the first through.
+#[test]
+fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (post, bar) = (13.5_f64, 18.9_f64);
+    let cylinder = |radius: f64, center: [f64; 3], axis: [f64; 3], reference: [f64; 3]| {
+        let circle = SweepCurve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        };
+        sweep_extrude(&[circle], axis, 30.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let inside = cylinder(post, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cut = cylinder(bar, [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let part = make_box([4.0, 2.0, 1.0], [5.0, 19.0, 18.0]).unwrap();
+    let part = solidcore_ops::boolean::boolean(part, inside, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let part = solidcore_ops::boolean::boolean(part, cut, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let on = |x: f64| {
+        let y = (post * post - x * x).sqrt();
+        [x, y, (bar * bar - y * y).sqrt()]
+    };
+    // the edge is a fitted curve, near its points and not on them
+    let edge = solidcore_ops::pick::edges(&part, &[on(6.3)], 1.0e-2)
+        .unwrap()
+        .unwrap()[0];
+    let before = part.to_record().unwrap().0;
+    let token = CancelToken::after_polls(50_000);
+    let refused = within(&token, || {
+        fillet_variable_from(
+            &part,
+            edge,
+            on(9.0),
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.211, 0.154],
+        )
+    });
+    let e = refused.unwrap_err();
+    assert!(!matches!(e, Error::Cancelled), "{e:?}");
+    assert_eq!(part.to_record().unwrap().0, before);
+}
+
+/// #32976: a chain on a knife edge that was refused before its rounds could be tried (its edges'
+/// curves cannot be measured without their edges' tolerance) and still cannot be proved is
+/// refused in short order, the body left as it was. Between crossing R = 15.4 cylinders, 0.177 to
+/// 0.199 mm, its proof ran for minutes. The work is counted in the cancel token's polls: 18,232 before the
+/// refusal, and 198,264 with spans cut to the certificate's own finest level, so a token cancelled
+/// after 50,000 lets only the first through.
+#[test]
+fn issue_32976_a_knife_edge_chain_that_cannot_be_proved_is_refused_early() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let r = 15.4_f64;
+    let cylinder = |center: [f64; 3], axis: [f64; 3], reference: [f64; 3], seam: f64| {
+        let circle = SweepCurve::Arc {
+            center,
+            axis,
+            reference,
+            radius: r,
+            start: seam,
+            end: seam + std::f64::consts::TAU,
+        };
+        sweep_extrude(&[circle], axis, 30.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let inside = cylinder([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 0.0);
+    // the bar's seam crosses the knife edge, so the edge runs on into a second piece
+    let cut = cylinder(
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        (8.862_f64 / r).asin(),
+    );
+    let part = make_box([4.0, 2.0, 1.0], [5.0, 19.0, 18.0]).unwrap();
+    let part = solidcore_ops::boolean::boolean(part, inside, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let part = solidcore_ops::boolean::boolean(part, cut, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let on = |x: f64| [x, (r * r - x * x).sqrt(), x];
+    let knife = solidcore_ops::pick::edges(&part, &[on(6.3)], 1.0e-2)
+        .unwrap()
+        .unwrap()[0];
+    let chain = tangent_chain(&part, None, &[knife], &[], 2.0_f64.to_radians())
+        .unwrap()
+        .members;
+    assert!(chain.len() > 1, "{chain:?}");
+    let before = part.to_record().unwrap().0;
+    let token = CancelToken::after_polls(50_000);
+    let refused = within(&token, || {
+        fillet_variable_chain_from(
+            &part,
+            &chain,
+            on(9.0),
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.177, 0.199],
+        )
+    });
+    let e = refused.unwrap_err();
+    assert!(!matches!(e, Error::Cancelled), "{e:?}");
+    assert_eq!(part.to_record().unwrap().0, before);
+}
+
 /// #33409: rounding the four vertical inner corners of a pocket at the same radius (`R = 2 mm`)
 /// as an earlier round on the rectangular top pocket rim must produce a valid closed solid
 /// instead of failing with `trim_leaks`. At each top corner `(8, 8, 18)` both walls continue
