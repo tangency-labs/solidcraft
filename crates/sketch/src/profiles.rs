@@ -7,6 +7,7 @@
 //! the innermost loop containing it, so a circle inside a rectangle gives two profiles: the
 //! rectangle with a hole, and the disc.
 
+use crate::drawn_twice::{Drawings, LeaveOut};
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -1878,13 +1879,13 @@ fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSe
         .iter()
         .map(|group| {
             if !cached {
-                return Arc::new(island_loops(sk, group, max_edges));
+                return Arc::new(island_drawn_once(sk, group, max_edges));
             }
             let key = fingerprint(sk, group, max_edges);
             if let Some(hit) = island_cache::get(key) {
                 return hit;
             }
-            let island = Arc::new(island_loops(sk, group, max_edges));
+            let island = Arc::new(island_drawn_once(sk, group, max_edges));
             island_cache::put(key, &island, since);
             island
         })
@@ -1902,21 +1903,48 @@ enum Turns {
     ByPieces,
 }
 
-/// [`island_loops`], found again with [`Turns::ByPieces`] where that brings an area back
-/// (#38165). Regions found whole at first stay as they are.
-fn island_every_area(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
+/// [`island_loops`], found again with [`Turns::ByPieces`] where that brings an area back (#38165),
+/// and without the curves drawn a second time a hair off the first ([`Drawings`], #38512) where
+/// that does, or leaves the same area without the crumbs between the two drawings. Regions found
+/// whole at first stay as they are.
+fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
     let free_form = |ci: &&usize| {
         sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
     };
-    if all.whole || curves.iter().filter(free_form).nth(1).is_none() {
+    if curves.iter().filter(free_form).nth(1).is_none() {
         return all;
     }
     let area = |i: &Island| i.loops.iter().map(|l| l.area).sum::<f64>();
-    let by_pieces = island_loops(sk, curves, max_edges, Turns::ByPieces);
     // The most that a strip between two drawings of the same outline can hold.
-    let strip = by_pieces.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
-    if !by_pieces.incomplete && area(&by_pieces) > area(&all) + strip { by_pieces } else { all }
+    let strip = |i: &Island| i.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
+    let by_pieces = if all.whole { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
+    let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
+    let all = better.unwrap_or(all);
+    let Some(mut drawings) = Drawings::new(sk, curves) else { return all };
+    let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
+        let one = island_loops(sk, &drawings.once(leave_out)?, max_edges, Turns::ByPieces);
+        let strip = strip(&one);
+        let found_again = area(&one) > area(&all) + strip;
+        let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(&one) >= area(&all) - strip;
+        (!one.incomplete && (found_again || without_crumbs)).then_some(one)
+    });
+    let Some(mut one) = found else { return all };
+    // A pick saved with the names of the second drawing's curves still finds its area.
+    let id = |ci: usize| sk.curves.get(ci).map(|c| c.id.as_str());
+    let used: std::collections::HashSet<&str> = one.loops.iter().flat_map(|l| &l.ids).map(String::as_str).collect();
+    let beside: std::collections::HashMap<&str, Vec<String>> = drawings
+        .beside(|k| id(k).is_some_and(|name| used.contains(name)))
+        .iter()
+        .filter_map(|(k, others)| Some((id(*k)?, others.iter().filter_map(|o| id(*o)).map(str::to_string).collect())))
+        .collect();
+    for l in &mut one.loops {
+        l.alternates.resize(l.ids.len(), Vec::new());
+        for (name, others) in l.ids.iter().zip(&mut l.alternates) {
+            others.extend(beside.get(name.as_str()).into_iter().flatten().cloned());
+        }
+    }
+    one
 }
 
 /// One island's closed loops, and whether its search was cut short.
@@ -3744,6 +3772,37 @@ pub fn profile_by_curves(profiles: &[Profile], ids: &[String]) -> Result<usize, 
     }
 }
 
+/// What a saved list of curves stands for where an outline is drawn twice, a hair apart, and
+/// the search now takes one of the two drawings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawnTwicePick {
+    /// The profile, by index, that all the curves lie along, together all the way round it.
+    Profile(usize),
+    /// A crumb between the two drawings, which is part of the profile beside it now.
+    Crumb,
+}
+
+/// What the curves `ids` of a saved pick stand for where they name curves of the second drawing;
+/// `None` where they don't, or where several profiles fit.
+pub fn pick_drawn_twice(profiles: &[Profile], ids: &[String]) -> Option<DrawnTwicePick> {
+    let want: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let second = |p: &Profile| p.outer_alternates.iter().flatten().any(|c| want.contains(c.as_str()));
+    let named = |p: &Profile| want.iter().all(|w| p.outer_curves.iter().chain(p.outer_alternates.iter().flatten()).any(|c| c == w));
+    let around = |p: &Profile| {
+        p.outer_curves
+            .iter()
+            .enumerate()
+            .all(|(k, id)| want.contains(id.as_str()) || p.outer_alternates.get(k).into_iter().flatten().any(|c| want.contains(c.as_str())))
+    };
+    let beside: Vec<(usize, &Profile)> = profiles.iter().enumerate().filter(|(_, p)| second(p) && named(p)).collect();
+    let mut whole = beside.iter().filter(|(_, p)| around(p));
+    match (whole.next(), whole.next()) {
+        (Some((i, _)), None) => Some(DrawnTwicePick::Profile(*i)),
+        (None, _) if !beside.is_empty() => Some(DrawnTwicePick::Crumb),
+        _ => None,
+    }
+}
+
 /// The chord error of the polylines `Region2Geom::contains` (in geom) tests a point against:
 /// [`RegionOutline`] samples at the same, so it answers as the region does.
 const CONTAINS_TOL: f64 = 1e-3;
@@ -4894,6 +4953,26 @@ mod tests {
         let (a, b) = (heights(&tops[0]), heights(&tops[1]));
         let dx = 30.0 / N as f64;
         (a.iter().zip(&b).map(|(x, y)| x.min(*y) * dx).sum(), a.iter().zip(&b).map(|(x, y)| x.max(*y) * dx).sum())
+    }
+
+    /// #38346: a block cut across by two splines a hair apart, through the same corners, was found
+    /// whole before areas beside a side drawn twice were, and still is: the block's area is all
+    /// there, 6.1 × 11.4 = 69.54 mm².
+    #[test]
+    fn a_block_cut_across_by_two_nearly_equal_splines_keeps_its_whole_area() {
+        let mut sk = Sketch::new();
+        let mut at = |sk: &mut Sketch, x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let corners = [(0.0, 0.0), (6.1, 0.0), (6.1, 11.4), (0.0, 11.4)].map(|(x, y)| at(&mut sk, x, y));
+        for k in 0..4 {
+            sk.add_line_pts(corners[k], corners[(k + 1) % 4], None).unwrap();
+        }
+        for mid in [(5.713849575639537, 8.000973872429345), (5.713604877947306, 8.001531955696132)] {
+            let pts = [(0.0, 2.4278404855498823), mid, (6.1, 7.559524041385483)].map(|(x, y)| at(&mut sk, x, y)).to_vec();
+            sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+        let found = find_profiles(&sk);
+        let area: f64 = found.iter().map(|p| p.area).sum();
+        assert!((area - 6.1 * 11.4).abs() < 1e-3, "{area} in {} areas", found.len());
     }
 
     /// #38165: a side drawn twice, a few hundredths of a millimetre apart and split at other

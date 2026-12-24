@@ -754,6 +754,22 @@ fn selection_indices_in(
                     }
                     indices.push(unique_profile(ss, &ss.sketch.offset_boundary(id)?)?);
                 } else {
+                    // An outline drawn twice, a hair apart (#38512): its area is bounded by the first
+                    // drawing now, where the saved loop changed between the two at each crossing.
+                    // Only while a feature is evaluated: a command's pick stays exact.
+                    if notes.is_some()
+                        && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
+                        && let Some(pick) = solidcraft_sketch::pick_drawn_twice(&ss.profiles, curves)
+                    {
+                        match pick {
+                            solidcraft_sketch::DrawnTwicePick::Profile(index) if !indices.contains(&index) => indices.push(index),
+                            solidcraft_sketch::DrawnTwicePick::Profile(_) => {}
+                            solidcraft_sketch::DrawnTwicePick::Crumb => {
+                                gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
+                            }
+                        }
+                        continue;
+                    }
                     // Every curve of the loop deleted (a hole taken out of the sketch): leave the
                     // loop out and say so; the other loops still build.
                     if let Some(notes) = notes.as_deref_mut()
