@@ -267,6 +267,7 @@ pub use joints::MAX_REACH_JOINTS;
 pub use joints::automatic_joint_name;
 pub use joints::drive_preview;
 pub use joints::joint_name_for_kind;
+pub use joints::kept_by_expressions;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;

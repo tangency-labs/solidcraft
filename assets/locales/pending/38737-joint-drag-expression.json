@@ -1,0 +1,5 @@
+{
+  "en": {
+    "ui.joint_drag_kept_by_expression": "{joint} is set by the expression {expression}, so dragging doesn't move it. Change the parameter, or drive the joint."
+  }
+}

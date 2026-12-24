@@ -338,3 +338,26 @@ fn an_empty_offset_or_angle_is_read_as_left_out() {
     let e = s.execute("joint.create", &json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "offset": "5 +"}));
     assert!(e.is_err(), "{e:?}");
 }
+
+/// #38737: a reach leaves a value that an expression sets where it is, and names the expression. A
+/// slider at a plain number moves, and names none.
+#[test]
+fn a_reach_that_an_expression_stops_names_it() {
+    let mut s = cubes();
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"occurrence": "A", "point": [10, 5, 5], "z": [1, 0, 0], "x": [0, 1, 0]},
+            "b": {"occurrence": "B", "point": [20, 5, 5], "z": [1, 0, 0], "x": [0, 1, 0]}, "flip": true, "name": "Slide", "values": ["gap"]}),
+    );
+    let at = b_corner(&s);
+    let ask = json!({"occurrence": "B", "at": [at.x, at.y, at.z], "point": [at.x + 15.0, at.y, at.z]});
+    let r = run(&mut s, "joint.reach", ask.clone());
+    assert_eq!((&r["moved"], &r["reached"]), (&json!(false), &json!(false)), "{r}");
+    assert_eq!(r["stopped_by_expression"], json!([{"joint": "Slide", "value": "distance", "expression": "gap"}]), "{r}");
+    assert!(near(b_corner(&s), at));
+    // Driven, it drops the expression, and the same reach gets there.
+    run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 5}));
+    let r = run(&mut s, "joint.reach", ask);
+    assert_eq!((&r["reached"], r.get("stopped_by_expression")), (&json!(true), None), "{r}");
+}
