@@ -493,8 +493,8 @@ fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
 }
 
 /// The exact distance from `at` to `b`'s nearest edge (within the pick reach of 1% of the body's
-/// size) and that edge's persistent name. Uses exact B-rep edge boxes and single-edge solves,
-/// falling back to `nearest_edge` + `kernel::edge_distance` only when exact edge boxes are
+/// size) and that edge's persistent name. Uses exact curve evaluation (`kernel::comb_edge_near`),
+/// falling back to `nearest_edge` + `kernel::edge_distance` only when exact curve queries are
 /// unavailable (for example on a non-solidcore body). `None` when `at` is not finite, lies out of
 /// reach, or the edge has no persistent name.
 fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
@@ -506,16 +506,13 @@ fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
     if !b.body.edges_may_reach(at, reach) {
         return None;
     }
-    let (edge, dist) = match b.body.edge_boxes().and_then(|boxes| {
-        let mut solves = 0;
-        b.body.nearest_edge_by_boxes(&boxes, at.into(), &mut solves)
-    }) {
+    let (dist, edge) = match kernel::comb_edge_near(&b.body, at) {
         Ok(Some(hit)) => hit,
         Ok(None) => return None,
         Err(_) => {
             let (edge, poly_d) = b.body.nearest_edge(at, tol).ok().flatten()?;
             let exact = kernel::edge_distance(&b.body, edge, at).ok().flatten().unwrap_or(poly_d);
-            (edge, exact)
+            (exact, edge)
         }
     };
     if !(dist.is_finite() && dist <= reach) {
