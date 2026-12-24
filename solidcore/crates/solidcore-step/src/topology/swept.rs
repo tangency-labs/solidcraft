@@ -971,6 +971,9 @@ pub(super) fn turned_ball(s: &Surface, ext: &Extent, tol: f64) -> Option<(BSurfa
     let Surface::Revolution { profile, axis } = s else { return None };
     let Curve::Trimmed { basis, sense: true, .. } = &**profile else { return None };
     let Curve::Circle { position, radius } = &**basis else { return None };
+    if !(*radius > 0.0 && radius.is_finite()) {
+        return None;
+    }
     let (lo, hi) = trimmed_range(profile)?;
     if (hi - lo - PI).abs() > 1e-6 {
         return None;
@@ -978,16 +981,18 @@ pub(super) fn turned_ball(s: &Surface, ext: &Extent, tol: f64) -> Option<(BSurfa
     let (o, k) = (v3(axis.origin), v3(axis.direction).normalized()?);
     let centre = v3(position.origin);
     let ends = [v3(basis.point(lo)?), v3(basis.point(hi)?)];
-    // On the axis to a billionth of the ball, and to the rounding of coordinates as large as the
-    // ones subtracted: where along the axis its point was written does not matter otherwise. With
-    // that rounding, which the distance measured can be short by, never more than half of `tol`:
-    // half a turn on, the profile is off the ball by twice as much as its ends are off the axis.
-    // Numbers too coarse to show that leave the revolution as it is.
+    // On the axis to within half of `tol`, less the rounding of coordinates as large as the ones
+    // subtracted (which the distance measured can be short by): half a turn on, the profile is off
+    // the ball by twice as much as its centre is off the axis, and its ends stay within half of
+    // `tol` of the poles. Capped below the circle's radius so a coarse file tolerance cannot take
+    // a circle lying across the axis for a ball. Numbers too coarse to show that leave the
+    // revolution as it is.
     let rounding = 16.0 * f64::EPSILON * (o.len() + centre.len() + radius);
+    let limit = (0.5 * tol).min(0.25 * radius);
     let on_axis = |p: Vec3| {
         let d = p - o;
         let off = (d - k * d.dot(k)).len();
-        off <= 1e-9 * radius + rounding && off + rounding <= 0.5 * tol
+        off + rounding <= limit
     };
     if !(on_axis(centre) && ends.iter().all(|p| on_axis(*p))) {
         return None;
