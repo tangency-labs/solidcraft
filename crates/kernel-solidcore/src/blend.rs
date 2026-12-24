@@ -21,6 +21,11 @@ use solidcraft_kernel_api::picks::{EdgeBeside, EdgeSought};
 use crate::body::Body;
 use crate::{KernelError, Result};
 
+/// The most edges one fillet or chamfer blends in one step: kernel-api's value, the most points
+/// SMLib's blend takes (#35335).
+pub use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
+const _: () = assert!(MAX_BLEND_EDGES == solidcraft_smlib::MAX_POINTS);
+
 pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
 pub use solidcraft_kernel_api::fit::{
     BlendFit, blend_too_large, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note,
@@ -653,13 +658,21 @@ fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -
 /// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
 /// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
 /// last failure, so `e` would lose its code). A failed construction keeps a named size
-/// refusal: it explains what to change, whereas the fallback built no replacement body.
+/// refusal: it explains what to change, whereas the fallback built no replacement body. That
+/// refusal is final only from a run with the proofs, which can build the fallback.
 pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
     let code = crate::failure::code_for(&e);
     match instead() {
         Ok(Some(built)) => Ok(built),
         _ if cancelled() => Err(crate::watch::cancelled_error("blend")),
-        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => Err(crate::failure::remember(e, code)),
+        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => {
+            // The size is not the last word where the fallback failed without the proofs: with
+            // them it can build, so the evaluation must still run the blend again (#39163).
+            if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                crate::rigor::worded_by_rigor();
+            }
+            Err(crate::failure::remember(e, code))
+        }
         Err(failed) => Err(failed),
         Ok(None) => Err(crate::failure::remember(e, code)),
     }
@@ -1543,8 +1556,8 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     if !crate::checks::blend_size_ok(distance) {
         return Err(crate::checks::blend_size_refusal(distance, "chamfer size", "chamfer size must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     crate::blend_smlib::chamfer(body, edges, distance)
 }
@@ -1586,8 +1599,8 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fi
         }
         _ => {}
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     match (first_directions(body, edges, first, first.along.is_some()), first.along) {
         (Some(firsts), _) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
@@ -2248,8 +2261,8 @@ pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize)
 /// The picked edges' tangent chain as the body's edge indices (the picked edges first, each
 /// once), and how many of those the picks took.
 fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
-    if picks.is_empty() || picks.len() > 1000 || picks.iter().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid("select 1…1000 edges by finite points".into()));
+    if picks.is_empty() || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
     }
     let (seeds, hidden) = crate::blend_smlib::picked_edges(body, picks)?;
     let mut picked: Vec<usize> = Vec::new();
@@ -2452,23 +2465,59 @@ fn cylinders_touch(rec: &Brep, e: usize) -> Option<bool> {
     solidcore_ops::measure::cylinders_touch(surface(a.face)?, surface(b.face)?)
 }
 
+/// Outcome of [`crease_closings_read`]: distinguishes a settled answer (which
+/// [`crate::topo::RunningOn`] may keep) from a transient interruption (`Reentered`, `Cancelled`,
+/// `OutOfFuel`) that a later ask should retry.
+pub(crate) enum CreaseClosings {
+    /// Sorted record vertex indices where a crease closes (empty for a mesh or a body whose
+    /// conversion is refused for good).
+    Known(Vec<usize>),
+    /// The kernel deterministically refused the crease query for this body's record: keep pieces
+    /// apart at candidate vertices, and allow the table to be kept so later hovers do not repeat
+    /// the same rebuild and refusal.
+    Refused,
+    /// The conversion or crease query was interrupted (`Reentered`, `Cancelled`, `OutOfFuel`):
+    /// keep pieces apart for this ask and leave the table incomplete so a later ask retries.
+    Interrupted,
+}
+
 /// The record vertices of `body` where a crease closes, sorted: two edges that are not seams
 /// meet there, between faces that touch there but cross along the edges (the kernel's
 /// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
 /// cannot read, or where it cannot answer.
 pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
-    crease_closings_read(body).unwrap_or_default()
+    match crease_closings_read(body) {
+        CreaseClosings::Known(closings) => closings,
+        CreaseClosings::Refused | CreaseClosings::Interrupted => Vec::new(),
+    }
 }
 
-/// [`crease_closings`], with `None` where the query failed (the form's conversion failed now,
-/// the query was cancelled, or the kernel refused it) rather than an empty list: a caller that
-/// keeps what it reads must not keep a failure as "no crease closes". A body with no form for
-/// good (a mesh, a refused conversion) has no closings, every time.
-pub(crate) fn crease_closings_read(body: &Body) -> Option<Vec<usize>> {
+/// [`crease_closings`], distinguishing a settled result ([`CreaseClosings::Known`] or a
+/// deterministic kernel refusal [`CreaseClosings::Refused`]) from a transient interruption
+/// ([`CreaseClosings::Interrupted`]) that a caller caching the table must not keep. A body with
+/// no form for good (a mesh, a refused conversion) has no closings, every time.
+pub(crate) fn crease_closings_read(body: &Body) -> CreaseClosings {
+    if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+        return CreaseClosings::Interrupted;
+    }
     // the form only for this look: the body keeps its record alone (#19629)
-    let Some(form) = body.ops_body_unkept_read().ok()? else { return Some(Vec::new()) };
+    let form = match body.ops_body_unkept_read() {
+        Ok(Some(form)) => form,
+        Ok(None) => return CreaseClosings::Known(Vec::new()),
+        Err(()) => return CreaseClosings::Interrupted,
+    };
     let (ops, order) = &*form;
-    ops.crease_closings(order, TANGENT).map_err(|e| log::debug!("no crease closings: {e}")).ok()
+    match crate::watch::under_stop(|| ops.crease_closings(order, TANGENT)) {
+        Ok(closings) => CreaseClosings::Known(closings),
+        Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
+            log::debug!("no crease closings (interrupted): {e}");
+            CreaseClosings::Interrupted
+        }
+        Err(e) => {
+            log::debug!("no crease closings: {e}");
+            CreaseClosings::Refused
+        }
+    }
 }
 
 /// `body` with each edge cut where its crease turns over ([`solidcore_ops::Body::crease_turns`]):
@@ -2820,7 +2869,12 @@ mod tests {
         assert_eq!((code_for(&e), e), (Some(fallback.clone()), KernelError::Failed("the carried round failed".into())));
         let named =
             KernelError::TooLarge(format!("the fillet is larger than the faces beside its edges allow; {}", largest_fit_note("radius", 0.625)));
-        assert_eq!(or_refused(named.clone(), own), Err(named.clone()));
+        // #39163: a named size over a fallback that failed without the proofs is not final
+        for rigor in [crate::rigor::Rigor::Fast, crate::rigor::Rigor::Certified] {
+            let retry = crate::rigor::CertifiedRetry::follows(true);
+            assert_eq!(crate::rigor::with_rigor(rigor, || or_refused(named.clone(), own)), Err(named.clone()));
+            assert_eq!(retry.worded_by_rigor(), rigor == crate::rigor::Rigor::Fast);
+        }
         assert_eq!(or_refused(named, || Ok(Some(3_u8))), Ok(3));
         clear();
     }

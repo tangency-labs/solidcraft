@@ -39,9 +39,9 @@ fn a_crease_across_a_tangent_edge_is_a_rail_leaving_its_face() {
 /// that name, with the corner's vertex by its place; another refusal is none.
 #[test]
 fn a_corner_no_setback_builds_keeps_the_kernels_cause() {
+    use solidcore::blend::blend_refusal::SetbackUncertifiedWhy as Kernels;
     use solidcore::error::SM_ERR;
     use solidcore::primitive::api_primitives::create_box;
-    use SetbackUncertifiedWhy as Kernels;
     let mut k = Kernel::default();
     let b = create_box(&mut k, solidcore::Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
     let vertex = b.vertex_list()[3];
