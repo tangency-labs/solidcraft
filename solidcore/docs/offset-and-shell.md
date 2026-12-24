@@ -522,6 +522,13 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   face's chart seam split off past the neighbours' offsets, nearer the edge's middle than the
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
   by that curve.
+  Where the faces are tangent at both of the edge's ends and only part between (a loft's faces
+  between two sections), the two offsets' intersection has a node at each end, and the marched
+  curve can be a scrap at one end or run off on the other branch. If the two offsets meet at both
+  ends and no curve found runs between them, the mitre is solved from the edge instead
+  (`offset_geometry_creation/mitre.rs`): at each station, the point both offsets share next to
+  the edge's own two offset points. It is trimmed as a tangent edge is, and taken only where
+  `curve_on_surfaces` proves it within the edge's tolerance of both offsets.
 - **Tangent edges** are not mitred: their faces' offsets are tangent too. `extend_trim_edges`
   carries each face's trim onto its offset, and `trim_extended_edge` ends it where a neighbour's
   offset cuts it. At a vertex where those cuts are tangential it ends at the vertex's image
