@@ -437,7 +437,8 @@ fn bring_sheet_rules(
 
 /// The physical materials the source design defines come with the copied bodies that use them:
 /// this design's of that name where its values are the same, else a copy, numbered where the
-/// name is taken. `assigned`: each copy's name with the material its body is made of in `source`.
+/// name is taken. Each brings its contact properties (`material.contact`), and one that differs in
+/// them is another material. `assigned`: each copy's name with the material its body is made of in `source`.
 pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned: &[(String, String)]) -> Result<()> {
     let mut brought: BTreeMap<&str, String> = BTreeMap::new();
     for (new, used) in assigned {
@@ -454,8 +455,12 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
                         .and_then(|rest| rest.strip_suffix(')'))
                         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
                 };
+                let contact = source.material_contact(&definition.name);
                 let same_values = |m: &&solidcraft_doc::UserMaterial| {
-                    m.density == definition.density && m.appearance == definition.appearance && m.physical_card == definition.physical_card
+                    m.density == definition.density
+                        && m.appearance == definition.appearance
+                        && m.physical_card == definition.physical_card
+                        && scratch.doc.material_contact(&m.name) == contact
                 };
                 let materials = &scratch.doc.user_materials;
                 // Its own name first, then a numbered copy an earlier paste made.
@@ -476,6 +481,7 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
                         }
                         let name = material.name.clone();
                         scratch.doc_mut().user_materials.push(material);
+                        scratch.doc_mut().set_material_contact(&name, contact);
                         name
                     }
                 };
@@ -486,6 +492,18 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
         scratch.doc_mut().materials.insert(new.clone(), name);
     }
     Ok(())
+}
+
+/// The contact properties (`material.contact`) `source` gives the built-in materials its `bodies`
+/// are made of, for each this design has none of its own for.
+pub(super) fn bring_built_in_contacts<'a>(scratch: &mut Session, source: &Document, bodies: impl IntoIterator<Item = &'a String>) {
+    if source.material_contacts.is_empty() {
+        return;
+    }
+    let used: std::collections::BTreeSet<String> = bodies.into_iter().map(|body| source.body_material(body)).collect();
+    for material in used {
+        scratch.doc_mut().take_built_in_contact(source, &material);
+    }
 }
 
 /// What the body `old` is drawn with (`body.edge_lines`, `body.triangle_edges`) and its plastic
@@ -658,6 +676,29 @@ fn flatten_frozen_faces(by_body: &BTreeMap<String, FrozenBodyInfo>) -> BTreeMap<
     flat
 }
 
+/// The note that `body` needs repair, when the kernel refuses it or its check fails it: the copy
+/// is the same geometry, so it is marked as the original is.
+fn needs_repair(name: &str, body: &solidcraft_kernel::Body) -> Vec<solidcraft_kernel::ImportIssue> {
+    let (faces, why) = if let Some(refusal) = body.smlib_refusal() {
+        let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
+        (usize::from(refusal.face.is_some()), format!("{}{at}", refusal.why))
+    } else if let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body) {
+        (0, format!("SMLib's check fails it: {check}"))
+    } else {
+        return Vec::new();
+    };
+    let kind = if body.is_surface() { "surface" } else { "solid" };
+    vec![solidcraft_kernel::ImportIssue {
+        kind: solidcraft_kernel::IssueKind::NeedsRepair,
+        item: None,
+        part: name.to_string(),
+        paths: Vec::new(),
+        faces,
+        times: 1,
+        detail: format!("{kind} '{name}': needs repair before it can be modelled: {why}"),
+    }]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn freeze_body_snapshot(
     scratch: &mut Session,
@@ -676,9 +717,11 @@ fn freeze_body_snapshot(
     }
     let offset = source.model_body_offset(base).copied().unwrap_or(solidcraft_doc::IDENTITY);
     let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
-    let exported = solidcraft_kernel::step_export_with_face_ids(&[&geometry], "SolidCraft independent reassigned body")?;
-    let step: std::sync::Arc<str> = exported.text.into();
-    let imported = solidcraft_kernel::step_import_shared(&step)?;
+    // Kept as the kernel's own record, face for face: written to STEP and read back, an imported
+    // body that needs repair came back as another shape, and a large component took minutes
+    // (#35940, #27695).
+    let body = solidcraft_kernel::NativeRecordBody { name: base.name.clone(), body: &geometry, issues: needs_repair(&base.name, &base.body) };
+    let (records, _) = solidcraft_kernel::records_from_bodies(&base.name, &[body])?;
     // From another design it is named as what it is there, an imported body, numbered as
     // the timeline numbers its features ("BodyImport1").
     let feature_name = if origin.other_design {
@@ -691,10 +734,10 @@ fn freeze_body_snapshot(
     let id = scratch.doc_mut().add_feature_in(
         FeatureKind::Import {
             file: format!("{} independent base", base.name),
-            step,
+            step: "".into(),
             components: Vec::new(),
             skip: Vec::new(),
-            records: None,
+            records: Some(records),
             body_index: None,
         },
         Some(&feature_name),
@@ -703,26 +746,10 @@ fn freeze_body_snapshot(
     if let Some(f) = scratch.doc_mut().feature_mut(id) {
         f.body_names = vec![new_name];
     }
-    // The writer identifies each source B-rep face, and the reader retains that STEP
-    // entity on each imported face. No face order or display-mesh correspondence is assumed.
-    let written_faces = exported.face_ids.first().map_or(&[][..], Vec::as_slice);
-    let mut read_faces = BTreeMap::new();
-    if let [body] = imported.bodies.as_slice() {
-        for (index, entity) in body.face_origin.iter().enumerate() {
-            // A STEP face split at a seam does not identify just one imported face.
-            read_faces.entry(*entity).and_modify(|previous| *previous = None).or_insert(Some(index));
-        }
-    }
     let mut destinations = BTreeMap::new();
     for (index, history) in geometry.history().into_iter().flat_map(|h| &h.faces).enumerate() {
         if let [solidcraft_kernel::history::FaceOrigin::Face { operand: 0, face }] = history.origins.as_slice() {
-            let mapped = written_faces
-                .get(index)
-                .filter(|entity| **entity != 0)
-                .and_then(|entity| read_faces.get(entity))
-                .copied()
-                .flatten()
-                .map(|index| format!("F{id}:face:{index}"));
+            let mapped = Some(format!("F{id}:face:{index}"));
             destinations.entry(*face).and_modify(|previous| *previous = None).or_insert(mapped);
         }
     }
@@ -1338,7 +1365,15 @@ fn build_to(
         f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
         // A copied cut chooses anew which piece keeps a body's name (#29302): the original's
         // record names its bodies' features and faces after the original.
-        f.name_kept_by = old.name_kept_by.as_ref().map(|_| Vec::new());
+        // The copy of a join's record (#37253) names the copies of its features, so its pieces are
+        // named as the original's.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match solidcraft_doc::names_pieces_by_size(old) {
+            true => Vec::new(),
+            false => {
+                let faces = |face: &str| solidcraft_doc::remap_topology(face, &features, &BTreeMap::new());
+                record.iter().filter_map(|(id, face)| Some((*features.get(id)?, faces(face)))).collect()
+            }
+        });
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.
@@ -1553,6 +1588,7 @@ fn build_to(
         let assigned: Vec<(String, String)> =
             bodies.iter().filter_map(|(old, new)| source.materials.get(old).map(|used| (new.clone(), used.clone()))).collect();
         bring_materials(&mut scratch, source, &assigned)?;
+        bring_built_in_contacts(&mut scratch, source, bodies.keys());
     }
     for (old, new) in &components {
         // A component copied into keeps its own part record and look.
@@ -2090,6 +2126,13 @@ fn build_to(
         let cloned = copied_bodies.get(new.as_str()).ok_or_else(|| bad(CMD, format!("copy did not reproduce body {}", body.name)))?;
         let a = solidcraft_kernel::transform_matrix(&body.body, *source.model_body_offset(body).unwrap_or(&solidcraft_doc::IDENTITY))?;
         let b = solidcraft_kernel::transform_matrix(&cloned.body, *scratch.doc.model_body_offset(cloned).unwrap_or(&solidcraft_doc::IDENTITY))?;
+        // The copy holds the very record the source has where it stands: every measure below would
+        // agree, and measuring takes most of a large paste. `cloned`, not `b`: moving a body by
+        // nothing can still round its record.
+        let in_place = scratch.doc.model_body_offset(cloned).is_none_or(|m| *m == solidcraft_doc::IDENTITY);
+        if in_place && !a.is_mesh() && !cloned.body.is_mesh() && a.same_content(&cloned.body) {
+            continue;
+        }
         let ma = solidcraft_kernel::measure(&a)?;
         let mb = solidcraft_kernel::measure(&b)?;
         let tolerance = 1e-5 * (1.0 + (ma.bbox.max - ma.bbox.min).len()) + 64.0 * f64::EPSILON * (ma.bbox.min.len() + ma.bbox.max.len());
@@ -2129,19 +2172,14 @@ fn build_to(
             return Err(bad(CMD, format!("copy geometry differs for body {}", body.name)));
         }
     }
-    // What the source placement hides, its copy hides (#25107).
+    // What marks the source placement's bodies (hidden, locked, see-through), marks its copy's (#25107).
+    let marks = crate::occurrences::BodyMarks::of(&s.visibility);
     if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none())
-        && !s.visibility.hidden_bodies.is_empty()
+        && !marks.is_empty()
     {
         let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
         let before = s.placed_body_names();
-        scratch.hide_copied_bodies(
-            &before,
-            &s.visibility.hidden_bodies,
-            (&from, &clone_path),
-            |b| bodies.get(b).cloned(),
-            |o| occurrences.get(&o).copied(),
-        );
+        scratch.mark_copied_bodies(&before, &marks, (&from, &clone_path), |b| bodies.get(b).cloned(), |o| occurrences.get(&o).copied());
     }
     // A sketch the browser hides or shows in a particular way, and a plane dragged to a size of its own,
     // are so in the copy too.

@@ -79,7 +79,9 @@ attributes, gets the armature, passive damping, friction and speed limit as `New
 self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
 mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
 warning) and `none` not at all; a body whose material has contact properties (`material.contact`:
-static and dynamic friction, restitution) has them bound to its collider as a physics material.
+static and dynamic friction, restitution) has them bound to its collider as a physics material. They
+come along when a design is inserted into another or pasted there; a built-in material keeps the
+values this design gives it, if any.
 An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
 drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
@@ -286,9 +288,11 @@ it. The Send to Slicer window shows the print face of each body being sent in it
 face** row. A face you pick there in the viewport becomes the print face of its body, in place
 of the one it had; take a face out of the row to clear its body's. Each send then turns a
 copy of the body so the print face points down at Z = 0, with its centre of mass over the
-origin; the design itself does not move. The face is tinted and outlined in the viewport, and a
-copy made with Move/Copy or Mirror keeps it. A print face that is gone or no longer flat is
-reported, and the body is sent as it lies. Curved faces and mesh bodies can't be print faces.
+origin; the design itself does not move. This goes for STEP too, and in a 3MF or a STEP the
+bodies of one placed component are turned together. The face is tinted and outlined in the
+viewport, and a copy made with Move/Copy or Mirror keeps it. A print face that is gone or no
+longer flat is reported, and the body is sent as it lies. Curved faces and mesh bodies can't be
+print faces.
 Scripts and agents can write the same laid-down copies to an STL or 3MF file without a slicer:
 `file.export_stl`, `file.export_3mf`, `file.export` and `file.save_mesh` take
 `lay_on_print_faces: true`, and the reply names the bodies that were laid on their print face.

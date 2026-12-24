@@ -51,7 +51,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
          features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
          design does not have. Also listed in omitted, having no step: drawings, notes, model annotations, welds, \
-         named selections, spur gear settings, collision shapes, edge display of bodies, construction plane sizes, \
+         named selections, spur gear settings, collision shapes, material contact properties, edge display of bodies, construction plane sizes, \
          the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies",
     ),
 ];
@@ -643,6 +643,7 @@ fn timeline_steps(
         (doc.named_selections.is_empty(), "named selections"),
         (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
         (doc.collision_shapes.is_empty(), "collision shapes"),
+        (doc.material_contacts.is_empty(), "material contact properties (material.contact)"),
         (doc.edgeless_bodies.is_empty() && doc.triangle_edge_bodies.is_empty(), "edge display of bodies (body.edge_lines, body.triangle_edges)"),
         (doc.plane_extents.is_empty(), "construction plane sizes"),
         (doc.view_frame.is_none(), "the design's Front and Top"),
@@ -1335,7 +1336,11 @@ fn timeline_steps(
                 let angle_b = jb.kind.is_angle(link.ib);
                 let scale = unit(angle_b) / unit(angle_a);
                 o.insert("ratio".into(), json!(link.ratio / scale));
-                if link.offset != 0.0 {
+                // An offset typed as an expression travels as it was typed, whatever it comes to
+                // now, so the replayed link follows its parameters too.
+                if let Some(e) = &link.offset_expr {
+                    o.insert("offset".into(), json!(e));
+                } else if link.offset != 0.0 {
                     if angle_b {
                         o.insert("offset".into(), json!(link.offset.to_degrees()));
                     } else {
@@ -1464,6 +1469,7 @@ fn config_steps(
             Column::ComponentAppearance(_) | Column::FaceAppearance(_) => return Err("component or face appearance columns".into()),
             Column::SuppressOccurrence(_) => return Err("occurrence suppression columns".into()),
             Column::SuppressFolder(_) => return Err("timeline folder suppression columns".into()),
+            Column::SuppressWeld(_) => return Err("weld suppression columns".into()),
         };
         out.push(step("config.column", params));
     }

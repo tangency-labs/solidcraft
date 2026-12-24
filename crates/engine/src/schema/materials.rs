@@ -233,12 +233,18 @@ pub struct MaterialContactParams {
     pub clear: Option<bool>,
 }
 
-/// A material's contact properties as `material.contact` returns them.
+/// A material's contact properties as `material.contact` and `material.inspect` return them.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MaterialContact {
     pub static_friction: f64,
     pub dynamic_friction: f64,
     pub restitution: f64,
+}
+
+impl From<solidcraft_doc::ContactProperties> for MaterialContact {
+    fn from(c: solidcraft_doc::ContactProperties) -> MaterialContact {
+        MaterialContact { static_friction: c.static_friction, dynamic_friction: c.dynamic_friction, restitution: c.restitution }
+    }
 }
 
 /// What `material.contact` returns.
@@ -250,7 +256,7 @@ pub struct MaterialContactResult {
     pub contact: Option<MaterialContact>,
 }
 
-/// Read a material, built-in or this design's: its density, default look and physical card,
+/// Read a material, built-in or this design's: its density, default look, contact properties and physical card,
 /// with the card's check and how its density compares. The design doesn't change.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -307,6 +313,8 @@ pub struct MaterialInspected {
     pub density_g_cm3: f64,
     /// The default look; `null` when it has none.
     pub appearance: Option<LookReply>,
+    /// How it touches others in a simulation (`material.contact`); `null` when it has no such values.
+    pub contact: Option<MaterialContact>,
     /// Whether this design defines it (`false`: a built-in material).
     pub user: bool,
     /// Its physical card; `null` when it has none.

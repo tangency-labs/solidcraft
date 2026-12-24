@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<MaterialInspected>)
         .params(
-        "material: built-in or design-owned name. Returns assigned density, default appearance, optional physical_card, validation and density comparison. Read-only; missing engineering data remains unknown and card density does not change mass",
+        "material: built-in or design-owned name. Returns assigned density, default appearance, contact (friction and restitution, null when it has none), optional physical_card, validation and density comparison. Read-only; missing engineering data remains unknown and card density does not change mass",
     ),
     CommandSpec::new("material.contact", "Material Contact", crate::checked!("material.contact", contact))
         .icon("material")
@@ -208,12 +208,14 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let canonical = s.doc.material_name(name).ok_or_else(|| bad(cmd, format!("unknown material `{name}` (see material.list)")))?;
     // The look a material's bodies show: its own, or a built-in material's default.
     let appearance = s.doc.material_look(&canonical).as_ref().map(LookReply::from);
+    let contact = s.doc.material_contact(&canonical).map(crate::schema::materials::MaterialContact::from);
     let out = if let Some(material) = s.doc.user_materials.iter().find(|m| m.name == canonical) {
         let own = material_reply(cmd, material)?;
         MaterialInspected {
             name: own.name,
             density_g_cm3: own.density_g_cm3,
             appearance,
+            contact,
             user: true,
             physical_card: own.physical_card,
             physical_validation: own.physical_validation,
@@ -230,6 +232,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             name: canonical,
             density_g_cm3: density,
             appearance,
+            contact,
             user: false,
             physical_card: None,
             physical_validation: None,

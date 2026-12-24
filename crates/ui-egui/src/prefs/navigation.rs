@@ -151,11 +151,11 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
         let mark = setting::mark_orbit_point(app, ui).backing_on_hover_text(tr!("nav.mark_orbit_point.help"));
         crate::scenario::publish_target("prefs:mark_orbit_point", mark.rect);
         let radial_label = solidcraft_ui_text::tr_label("Radial context menu");
-        if ui_kit::settings_search::visible(ui, &[radial_label, app.tr("radial.customize")]) {
+        if ui_kit::settings_search::visible(ui, &[radial_label, tr!(app, "radial.customize")]) {
             ui_kit::settings_search::push_passthrough(ui);
             ui.horizontal_wrapped(|ui| {
                 setting::radial_context_menu(app, ui).backing_on_hover_text(tr!("prefs.navigation.radial_help"));
-                let customize = ui_kit::button(ui, app.tr("radial.customize"), ui_kit::Button::Normal);
+                let customize = ui_kit::button(ui, tr!(app, "radial.customize"), ui_kit::Button::Normal);
                 crate::scenario::publish_target("prefs:radial_customize", customize.rect);
                 if customize.clicked() {
                     app.menu.radial_editor = true;
