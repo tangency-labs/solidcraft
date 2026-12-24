@@ -633,6 +633,12 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   sides are straight and do not coincide, the faces next to it are made to meet on its middle line
   (`centre_closed_strip`), so each lies at most half the width off the ridge they share. A strip
   with a curved side is deleted without that.
+  A gap within ten times the edges' tolerance is left, and the corner's tolerance grows over it.
+  Where a sharp inward shell of a solid is then refused because a merged vertex reaches another
+  one (`BooleanFailure::MergedVertexReaches`), it is offset once more with every gap past the
+  edges' own tolerance closed (`LoopGaps::PastTolerance`, `run_shell_offset`); where that makes no
+  solid, the first refusal stands. Test: the engine's
+  `a_shell_beside_a_slight_turn_builds_at_every_wall`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
 with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
@@ -709,6 +715,41 @@ joint and on from it. Walls tangent to each other through the vertex (a cylinder
 line) keep the one vertex: their offsets meet in one point. Parallel walls that stop just short of
 each other meet the moved face in no point; where their axes differ by a rounding, the reach
 proves that within a ball that must hold the extended face (`reach::corner_missed_near`).
+What stands on the face past its moved edge keeps an underside on the face's surface, as a boss
+over a drafted side does. Not so a round whose rail the face's moved outer edge crosses: it is tangent to the
+face there, so over such an underside it would thin to nothing along the rail. The moved face would
+have to run on and cut it, which the unmerged operation does not do, and the move is refused
+(`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858). A round on a boss whose
+sharp sides the edge crosses stays with the boss, and a hole widened under a round keeps the round
+whole.
+
+**Loops that come to touch.** A side drafted until its edge with the top touches a hole's rim
+leaves the top with two loops that touch at one point, T. The hole's wall and the drafted side
+meet in an ellipse that touches the top's plane at T from beyond it: under the top the two walls
+stay apart, and solid remains on both sides of T, so the right body has the top as one loop
+through T twice. In the top's plane the edge and the rim are tangent only within rounding, and
+the intersection of their trims finds one touch or two crossings far apart for the hair between
+them (`2√(2rδ)`, as for a line a hair inside a circle, [booleans.md](booleans.md) §6); the
+walls are the same in both. So the walls decide, before the contacts are told
+apart (`touches_of_parting_walls`, `offset_executive/crossing_loops.rs`): for a plane face whose
+two walls are a plane and a cylinder, each on its own equation, the heights of the walls'
+meeting over the face are `A ± ρ|u|` in closed form (`quadric::plane_cylinder_rise`), enclosed
+in rounded interval arithmetic, and where the least of them is not proved under the face by
+more than the rounding of the walls (`walls_meet_beyond_face`, `reach.rs`: the rounding two
+copies of one geometry differ by, read by `within_contact_tol` at a tolerance of zero, times
+`|u|`, by which the walls' lean turns a hair between the rims into a dip under the face) and
+its enclosure reaches no farther under the face than the contact tolerance, the contacts of the
+two edges are one touch at their middle, where the edges pass within the face's tolerance of
+each other.
+Both loops are cut there, each stretch that ends at the touch goes on along the other loop, and
+each wall's edge is split at it (`split_walls_at_crossings`); no wall is cut. A meeting proved
+to dip under the face passes through the body, however little, and its walls are cut along it
+as above. Walls that are tangent (a plane
+along the cylinder's axis, within the angle for parallel directions) meet along a line and stay
+refused (`OffsetFailure::WallsTouch`), and so does a touch at a vertex of either loop (a hole's
+seam), or between walls of any other kinds. Where the trims' intersection finds no contact at
+the face's tolerance, nothing is joined: the loops stay two, or, where they come within the
+body's own larger tolerance of each other, the face is refused as before.
 
 **A wall moved through a side.** A bore's wall moved sideways until it breaks through a side of
 the block leaves a slot. On the top and on the bottom the moved rim crosses the side's edge twice,
@@ -908,6 +949,17 @@ keeps a wall. A draft at or past it is refused before the local operation as
 place of a body whose faces cross. "About the same axis" holds to the body's tolerance over the shell's
 extent; a shell of another kind, or one holding a face the same call drafts, is left to the local
 operation's check.
+
+A bore's wall can be cut into arcs by round holes that stand on its rim, parallel to it. While the
+moved wall still crosses the holes, the local operation trims them to it. Moved past them, it meets
+them nowhere: the edges between them vanish, and the local operation, which keeps every edge, is
+refused. The arcs, all moved together, then move by one ring between the two radii
+(`local_operation::cut_cylinder_wall`). The ring is taken away where the move removes material. Where
+it adds material, the holes are first cut from the ring, so they go on through what is added. The
+same holds for a boss with such holes on its rim. Where the wall's seam stands in an arc, the arc is
+two faces, and both have to be picked. The general move is always tried first. Tests:
+`offset/tests.rs` `a_wall_cut_by_holes_on_its_rim_moves_past_them` and
+`a_wall_cut_by_holes_and_split_by_its_seam_moves_past_the_holes`.
 
 ## 7. Shell and thicken
 
