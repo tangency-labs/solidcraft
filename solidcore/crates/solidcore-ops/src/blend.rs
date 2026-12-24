@@ -5015,6 +5015,52 @@ fn blend_routes(
             split,
         )
     });
+    // (not upstream) a narrow strip's two long edges rounded with an end edge of it, which the
+    // executives build only with a long edge left sharp: the long edges' rounds alone, where they
+    // leave nothing of the end edge's own ([`strips_without_their_ends`])
+    let first = match first {
+        Err(refused @ Error::StripEdgeLeftSharp { .. })
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && edges.len() > 2
+                && setbacks.is_empty()
+                && corners == Corners::Filled
+                && !any_swept(turn, edge_turns) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            let note = crate::session::note();
+            let code = crate::session::code_now();
+            match crate::attempts::run_opt("ops.blend.strips_without_their_ends", || {
+                strips_without_their_ends(body, asked, options)
+            }) {
+                Ok(Some(StripsAlone::Built(made))) => {
+                    return Ok(Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made,
+                    });
+                }
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e);
+                }
+                kept => {
+                    crate::session::note_back(note);
+                    crate::session::code_back(code);
+                    match kept {
+                        Ok(Some(StripsAlone::LeavesOf(at))) => Err(Error::StripEndLeftOver { at }),
+                        _ => Err(refused),
+                    }
+                }
+            }
+        }
+        other => other,
+    };
     // MitreFirst: the blend with every turn mitred ([`pass_on`] reads it as the mitre); where
     // that does not build, for any reason but a cancel (a size too large included: a swept turn
     // can leave a round more room than the mitre does), Auto's turns on the untouched `body`.
@@ -10468,6 +10514,112 @@ fn strips_then_the_rest(
             )
         }
     }
+}
+
+/// What the rounds of narrow strips' long edges alone make of a blend that asks for more edges
+/// ([`strips_without_their_ends`]).
+enum StripsAlone {
+    /// All of it, the other edges gone with the strips: the faces made.
+    Built(Vec<usize>),
+    /// They leave some of what the round of another edge would take: the middle of that edge.
+    LeavesOf(Option<[f64; 3]>),
+}
+
+/// The rounds `asked` of narrow flat strips' two long edges and of edges those rounds take away
+/// whole (a strip's ends): the long edges' alone, on `body`, where nothing is left of what each
+/// other edge's own round would take over its length. `None`, `body` untouched, where no strip is
+/// swallowed, what another edge's round takes is not known, or the long edges are refused.
+///
+/// # Errors
+/// The kernel's errors from the plan, the turns and the volumes; [`Error::ChangedMeanwhile`].
+fn strips_without_their_ends(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<StripsAlone>> {
+    use solidcore::blend::consume::{nothing_of, own_round, part_size};
+    use solidcore::blend::run_out::{swallowed_strips, RunOutKind};
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    let (copy, copied_order) = match order {
+        Some(o) => body
+            .copy_with_order(o)
+            .map(|(copy, mapped)| (copy, Some(mapped)))?,
+        None => (body.copy()?, None),
+    };
+    let found = with_body("blend_strips", &copy, |k, b| {
+        let native = b.edge_list().to_vec();
+        let listed = copied_order.as_ref().map_or(&native, |o| &o.edges);
+        let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| listed.get(i).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        let places: Option<Vec<usize>> = picked
+            .iter()
+            .map(|e| native.iter().position(|n| n == e))
+            .collect();
+        let pairs = swallowed_strips(k, b, &picked, RunOutKind::Round, each)?;
+        let (Some(places), Some(part)) = (places, part_size(k, b)?) else {
+            return Ok(Ok(None));
+        };
+        let mut others = Vec::new();
+        for (i, (&e, &size)) in picked.iter().zip(each).enumerate() {
+            if pairs.iter().any(|pair| pair.contains(&i)) {
+                continue;
+            }
+            let Some(own) = own_round(k, b, e, size)? else {
+                return Ok(Ok(None));
+            };
+            let at = edge_end_points(b, e)?.map(|[p, q]| (p + (q - p) * 0.5).to_array());
+            others.push((own, at));
+        }
+        Ok(Ok(Some((places, pairs, others, nothing_of(part)))))
+    })??;
+    let Some((places, pairs, others, nothing)) = found else {
+        return Ok(None);
+    };
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let turn_of: Vec<Option<usize>> = (0..edges.len())
+        .map(|i| pairs.iter().position(|pair| pair.contains(&i)))
+        .collect();
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind: Blend::Round,
+            each,
+            edge_turns,
+            options,
+            split,
+        },
+        caps: None,
+        whole: true,
+        strips: pairs.len(),
+        measured: false,
+        tag: PICKED_ID,
+        alone: false,
+    };
+    let sequence: Vec<usize> = (0..pairs.len()).collect();
+    let Some((out, made, seen)) = in_turns(body, turned, &sequence)? else {
+        return Ok(None);
+    };
+    for (own, at) in &others {
+        let left = consume::left_of(&copy, &out, own)?;
+        if left.is_nan() || left.abs() > nothing {
+            return Ok(Some(StripsAlone::LeavesOf(*at)));
+        }
+    }
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(StripsAlone::Built(made)))
 }
 
 /// Which plan [`blend_running_out`] asks the kernel for.
