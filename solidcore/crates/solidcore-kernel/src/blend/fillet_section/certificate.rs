@@ -4650,7 +4650,11 @@ pub struct SpanReuse<'a> {
     /// whose pieces would only prove a bound over the target. A caller that takes a proved
     /// bound over the target as the span's bound leaves this off.
     pub over_is_halved: bool,
-    /// In: the finest level tried; `None`: [`SPAN_MAX_LEVEL`].
+    /// In: how many levels past [`SPAN_MAX_LEVEL`] may be tried. They stop where the span's
+    /// least values are over the target: no level certifies it. Not used with [`Self::finest`].
+    pub deeper: u32,
+    /// In: the finest level tried, whatever [`Self::deeper`] says; `None`: [`SPAN_MAX_LEVEL`] and
+    /// the levels `deeper` adds.
     pub finest: Option<u32>,
     /// Out: the pieces enclosed, those taken from an inherited level not counted: the
     /// certificate's work, the same on every machine.
@@ -4774,10 +4778,11 @@ pub fn gn_certify_span_reusing(
     // feet's Taylor models are taken only while it is at most the target (#14405)
     let mut lb = 0.0_f64;
     // a halved span's pieces over this half: its level one coarser than theirs
-    let finest = reuse
-        .finest
-        .map_or(SPAN_MAX_LEVEL, |f| f.min(SPAN_MAX_LEVEL));
-    let mut start = reuse.start.min(finest);
+    let finest = match reuse.finest {
+        Some(f) => f.min(SPAN_MAX_LEVEL),
+        None => SPAN_MAX_LEVEL.saturating_add(reuse.deeper),
+    };
+    let mut start = reuse.start.min(finest).min(SPAN_MAX_LEVEL);
     let inherit = reuse.inherit;
     // (`SpanReuse::reads_start` makes the same test: the section build takes a span worked
     // out ahead from another start where this one does not read it)
@@ -4830,6 +4835,9 @@ pub fn gn_certify_span_reusing(
     let mut solved_ends: Option<(u32, Vec<GnStation>)> = None;
     for level in start..=finest {
         k.check_cancelled(OP_CERTIFY_SPAN)?;
+        if level > SPAN_MAX_LEVEL && lb > target {
+            break;
+        }
         let pieces = 1_usize << level;
         let coarser = match &solved_ends {
             Some((l, e)) if l + 1 == level => Some(e),
