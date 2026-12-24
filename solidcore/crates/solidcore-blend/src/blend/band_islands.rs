@@ -429,7 +429,7 @@ fn below(
         return Ok(Vec::new());
     };
     let on_other = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
-    let Some(out) = drilled_along(k, b, island, rim)? else {
+    let Some(out) = drilled_along(k, b, island, rim, face)? else {
         return Ok(Vec::new());
     };
     let fall = out.dot(normal);
@@ -511,8 +511,8 @@ fn before_the_mouth(k: &Kernel, b: &mut Brep, rim: &[EdgeId], face: FaceId) -> R
 }
 
 /// The direction out of the flat-bottomed cut `island` is, along its walls: the normal of the flat
-/// face of it that most of the walls at its `rim` run along, toward the rim. `None` where it has
-/// no flat face, or no wall runs so.
+/// face of it that most of the walls at its `rim` run along, toward the rim and out of `face`, which
+/// the rim is on. `None` where it has no flat face, or no wall runs so.
 ///
 /// # Errors
 /// A failed read, and a cancellation.
@@ -521,8 +521,11 @@ fn drilled_along(
     b: &mut Brep,
     island: &BandIsland,
     rim: &[EdgeId],
+    face: FaceId,
 ) -> Result<Option<Vec3>> {
     let mut walls = Vec::new();
+    let mut leaves = None;
+    let on = crate::topology::face::p2::outer_faceuse(b, face)?;
     for &r in rim {
         let Some(wall) = edge::faces(b, r, None)?
             .into_iter()
@@ -540,6 +543,9 @@ fn drilled_along(
         if let Some(normal) = face_normal_at_point(k, b, wall, p, b.tolerance(), fu)? {
             walls.push(normal.value);
         }
+        if let (None, Some(on)) = (leaves, on) {
+            leaves = face_normal_at_point(k, b, face, p, b.tolerance(), on)?.map(|n| n.value);
+        }
     }
     let mut best: Option<(usize, Vec3)> = None;
     for &f in &island.faces {
@@ -555,7 +561,10 @@ fn drilled_along(
         }
         let toward = (island.at - face_internal_point(k, b, f)?).dot(normal);
         if toward != 0.0 {
-            best = Some((along, normal * toward.signum()));
+            let out = normal * toward.signum();
+            // (a ledge the cut starts at, above the lower side of its mouth, faces its other end)
+            let inward = leaves.is_some_and(|leaves| out.dot(leaves) < 0.0);
+            best = Some((along, if inward { -out } else { out }));
         }
     }
     Ok(best.map(|(_, out)| out))

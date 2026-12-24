@@ -238,6 +238,56 @@ fn a_chamfer_covers_a_pin_with_a_shallow_cone_at_its_foot() {
     assert!((added - 0.5 * 2.5 * 2.5 * 20.0).abs() < 1e-6, "{added}");
 }
 
+/// The part that first showed that: a hole through the floor, a pin with a shallow cone at its foot and
+/// a plain pin, all in the way of a chamfer of 2.767984 along the floor and 1.66079 up the wall. The
+/// floor and wall are 37200, the chamfer adds `a b / 2` along 60, less the hole up to the chamfer at
+/// its axis, and the pins add what stands out of the chamfer: 37333.4267.
+#[test]
+fn a_chamfer_past_a_hole_and_a_pin_with_a_shallow_cone_is_built() {
+    let (a, b) = (2.767984, 1.66079);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, -12], "length": 60, "width": 30, "height": 12, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -12], "length": 60, "width": 10, "height": 26, "operation": "join"}));
+    let hole = (2.009478256, 0.458959928);
+    run(&mut s, "solid.cylinder", json!({"radius": hole.1, "height": 40, "base": [6, -hole.0, -20], "axis": [0, 0, 1], "operation": "cut"}));
+    let coned = (2.036281617, 1.548905, 0.493493);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": coned.1, "height": 1.0 + coned.2, "base": [14, -coned.0, -1], "axis": [0, 0, 1], "operation": "join"}),
+    );
+    let cone = (1.858686, 1.3940145, 0.1973972);
+    run(
+        &mut s,
+        "solid.cone",
+        json!({"radius": cone.0, "top_radius": cone.1, "height": cone.2, "base": [14, -coned.0, 0], "axis": [0, 0, 1], "operation": "join"}),
+    );
+    let plain = (4.495761142, 1.333549, 0.411725);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": plain.1, "height": 1.0 + plain.2, "base": [20, -plain.0, -1], "axis": [0, 0, 1], "operation": "join"}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[1.2, 0, 0]], "distance": a, "distance2": b}));
+    // the chamfer's height at `y` from the wall
+    let up = |y: f64| (b * (1.0 - y / a)).max(0.0);
+    // what of the coned pin stands out of it, in rings and turns
+    let (rings, turns) = (1500_u32, 1500_u32);
+    let mut out = 0.0;
+    for i in 0..rings {
+        let r = cone.0 * (f64::from(i) + 0.5) / f64::from(rings);
+        let round = cone.2 * ((cone.0 - r) / (cone.0 - cone.1)).min(1.0);
+        let high = if r < coned.1 { round.max(coned.2) } else { round };
+        for j in 0..turns {
+            let turn = 2.0 * PI * (f64::from(j) + 0.5) / f64::from(turns);
+            out += (high - up(coned.0 + r * turn.det_sin())).max(0.0) * r * (cone.0 / f64::from(rings)) * (2.0 * PI / f64::from(turns));
+        }
+    }
+    let (built, expected) =
+        (volume(&mut s), 37200.0 + 0.5 * a * b * 60.0 - PI * hole.1 * hole.1 * (12.0 + up(hole.0)) + PI * plain.1 * plain.1 * plain.2 + out);
+    assert!((built - expected).abs() < 1e-3, "{built} against {expected}");
+}
+
 /// A tube of radius 0.5 standing 1.2 out of the block 1 from the wall, its bore of radius 0.25 closed
 /// 5 down, under a chamfer of 2.5 that covers the bore's mouth but not the far side of the tube's top.
 /// That side stays, and the bore runs on up through the chamfer to its flat, 1.5 high at the bore's

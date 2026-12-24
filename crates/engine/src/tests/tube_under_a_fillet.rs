@@ -259,6 +259,31 @@ fn a_chamfer_over_a_blind_hole_up_into_the_wall_leaves_no_space() {
     assert!((built - expected).abs() < 1e-6, "{built} against {expected}");
 }
 
+/// A blind hole of radius 0.5 up into a wall leaning 30° over the floor, from 0.45 above the floor to
+/// 1.866, over a rib 0.4 high or the bare floor, under a chamfer of 3 or 2 that covers its mouth: the
+/// part is the chamfer alone, as before #36808. The hole starts higher than the lower side of its
+/// mouth, so it has a ledge there that faces up. Taken for the hole's end, the ledge had an empty
+/// space left in the part, in a second shell under the chamfer of 3.
+#[test]
+fn a_chamfer_over_a_blind_hole_with_a_ledge_at_its_mouth_leaves_no_space() {
+    for (distance, alone) in [(3, 22467.01905), (2, 22429.51905)] {
+        for rib in [true, false] {
+            let mut s = Session::default();
+            leaning(&mut s, 30.0);
+            if rib {
+                run(&mut s, "solid.box", json!({"corner": [8, -1.5, -1], "length": 8, "width": 1, "height": 1.4, "operation": "join"}));
+            }
+            run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 1.416, "base": [12, -1, 0.45], "axis": [0, 0, 1], "operation": "cut"}));
+            run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": distance}));
+            let m = s.execute("inspect.measure", &json!({})).unwrap();
+            let body = &m["bodies"][0];
+            assert_eq!(body["kernel"]["shells"].as_u64(), Some(1), "{distance}, rib {rib}");
+            let built = volume(&mut s);
+            assert!((built - alone).abs() < 1e-4, "{distance}, rib {rib}: {built} against {alone}");
+        }
+    }
+}
+
 /// A blind hole of radius 0.25 straight up into a wall that leans over the floor at 45 degrees, 1.75
 /// from the foot and closed at height 3, beside a chamfer of 2. The chamfer ends 2 up the wall and the
 /// hole's mouth starts at 2.12, so it stays clear, though straight down from it the chamfer is in the
