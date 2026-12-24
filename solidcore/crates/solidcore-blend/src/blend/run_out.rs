@@ -39,6 +39,8 @@
 //! tangency-labs/solidcraft#22821).
 
 use crate::blend::carried_face::{face_normal_at, plane_normal};
+use crate::blend::chamfer_side::outward;
+use crate::blend::fill_past_rim::{exact_ruling, Ruling, SQUARE};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{straight_along, straight_wedge, StraightWedge};
 use crate::error::SolidError;
@@ -402,8 +404,8 @@ pub struct BackingSlab {
     /// `y` the prism's length each way.
     pub rect: [[f64; 2]; 4],
     /// The slab's levels along the normal, lower first: its depth behind the plane, twice the
-    /// blend's reach so that moved by it the slab covers the blend's section (which lies within
-    /// one reach of the edge), and 0.
+    /// blend's reach ([`RunOut::shallow_backing_slabs`]: a tenth over it) so that moved by it the
+    /// slab covers the blend's section (which lies within one reach of the edge), and 0.
     pub levels: [f64; 2],
     /// The move that carries the slab past the face: the normal times the depth.
     pub shift: Vec3,
@@ -414,6 +416,20 @@ impl RunOut {
     /// none for a convex edge, and none for a face whose normal is not found.
     #[must_use]
     pub fn backing_slabs(&self) -> Vec<BackingSlab> {
+        self.slabs(2.0 * self.reach)
+    }
+
+    /// [`RunOut::backing_slabs`] only as deep as the blend needs (tangency-labs/solidcraft#38494):
+    /// moved by its depth, a slab still covers the section, within one reach of the edge, with a
+    /// tenth of the reach over. The part is a uniform prism in one where an opening's floor lies
+    /// deeper than that and not as deep as twice the reach.
+    #[must_use]
+    pub fn shallow_backing_slabs(&self) -> Vec<BackingSlab> {
+        self.slabs(1.1 * self.reach)
+    }
+
+    /// The slabs of [`RunOut::backing_slabs`], `depth` deep.
+    fn slabs(&self, depth: f64) -> Vec<BackingSlab> {
         if !self.concave {
             return Vec::new();
         }
@@ -436,7 +452,6 @@ impl RunOut {
         if let Some((_, n2)) = (self.x - t2 * self.x.dot(t2)).length_and_unit() {
             normals.push(n2);
         }
-        let depth = 2.0 * self.reach;
         let gap = self.reach * 1e-3;
         normals
             .into_iter()
@@ -459,6 +474,91 @@ impl RunOut {
             .collect()
     }
 
+    /// The faces of `b` at the vertices on the edge's line from the first picked end to the last,
+    /// the edge's own two among them.
+    fn faces_at_ends(&self, b: &Brep) -> Result<Vec<FaceId>> {
+        let along = self.x.cross(self.y);
+        let [from, to] = self.picks;
+        let mut at_ends: Vec<FaceId> = Vec::new();
+        for v in b.vertex_list().to_vec() {
+            let p = vertex::point(b, v)? - self.origin;
+            let t = p.dot(along);
+            if p.cross(along).length() <= self.tolerance
+                && t >= from - self.tolerance
+                && t <= to + self.tolerance
+            {
+                for f in vertex::faces(b, v)? {
+                    if !at_ends.contains(&f) {
+                        at_ends.push(f);
+                    }
+                }
+            }
+        }
+        Ok(at_ends)
+    }
+
+    /// Whether each of a concave edge's two faces, moved out to back the fill, would close an
+    /// opening the edge ends on (tangency-labs/solidcraft#38494), in the order of
+    /// [`RunOut::backs`]. A hole drilled square into one face, beside the other and cutting into
+    /// it, ends on a ceiling there. Moved out, that other face takes the ceiling with it, over
+    /// the hole's mouth: the fill above the ceiling's level would cover the hole. The face the
+    /// hole is drilled into carries the hole's wall on along the hole's own axis, so it is the
+    /// backing that shows where the fill ends.
+    ///
+    /// `true` for a face where a cylinder at a picked end runs along the other face's outward
+    /// normal and is bounded by a face looking against that normal, an end of that boundary over
+    /// the edge by more than the tolerance and by less than the blend's reach. A ceiling at the
+    /// reach or higher is clear of the fill. An end on a flat wall is not judged: it runs along
+    /// both faces' normals, and does not say which way the opening was cut. All of it is read
+    /// from the exact surfaces and edges.
+    ///
+    /// # Errors
+    /// Those of the topology walks and of reading the surfaces, the normals and the vertices.
+    pub fn backs_close_an_opening(&self, k: &Kernel, b: &mut Brep) -> Result<[bool; 2]> {
+        let mut closes = [false; 2];
+        let normals: Vec<Vec3> = self
+            .backing_slabs()
+            .iter()
+            .filter_map(|s| s.x.cross(s.y).length_and_unit().map(|(_, n)| n))
+            .collect();
+        let [first, second] = normals.as_slice() else {
+            return Ok(closes);
+        };
+        let at_ends = self.faces_at_ends(b)?;
+        // each face with the way out of the other one
+        for (closed, up) in closes.iter_mut().zip([*second, *first]) {
+            for &wall in &at_ends {
+                if !matches!(exact_ruling(k, b, wall)?, Some(r @ Ruling::Axis { .. }) if r.holds(up))
+                {
+                    continue;
+                }
+                for e in face_edges(b, wall)? {
+                    let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+                    let mut over = false;
+                    for v in ends.into_iter().flatten() {
+                        let level = (vertex::point(b, v)? - self.origin).dot(up);
+                        over =
+                            over || (level > self.tolerance && level < self.reach - self.tolerance);
+                    }
+                    if !over {
+                        continue;
+                    }
+                    let middle = b.edge(e)?.interval.evaluate(0.5);
+                    for f in edge::faces(b, e, None)? {
+                        if f == wall {
+                            continue;
+                        }
+                        if let Some(u) = edge::edgeuse_of_face(b, e, Some(f))? {
+                            let (_, out) = outward(k, b, u, middle)?;
+                            *closed = *closed || out.dot(up) < -SQUARE;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(closes)
+    }
+
     /// Whether the slab `s` of `b` shows everything the faces at the picked edges' ends do behind
     /// the slab's face (tangency-labs/solidcraft#38092). The slab starts a thousandth of the
     /// reach behind that face, so an opening let into the face less deep than that is not in it:
@@ -477,8 +577,6 @@ impl RunOut {
         let Some((_, normal)) = s.x.cross(s.y).length_and_unit() else {
             return Ok(false);
         };
-        let along = self.x.cross(self.y);
-        let [from, to] = self.picks;
         let up = Vec3::new(0.0, 0.0, 1.0);
         let across = normal.cross(up);
         let axis = match across.length_and_unit() {
@@ -489,21 +587,7 @@ impl RunOut {
         let degrees = det::atan2(across.length(), normal.dot(up)).to_degrees();
         let gap = (self.origin - s.origin).dot(normal);
         let zone = brep_zone_tol_3d(k, b, SmallTopoType::default());
-        let mut at_ends: Vec<FaceId> = Vec::new();
-        for v in b.vertex_list().to_vec() {
-            let p = vertex::point(b, v)? - self.origin;
-            let t = p.dot(along);
-            if p.cross(along).length() <= self.tolerance
-                && t >= from - self.tolerance
-                && t <= to + self.tolerance
-            {
-                for f in vertex::faces(b, v)? {
-                    if !at_ends.contains(&f) {
-                        at_ends.push(f);
-                    }
-                }
-            }
-        }
+        let at_ends = self.faces_at_ends(b)?;
         api_rotate(
             k,
             Some(TransformObject::Brep(&mut *b)),

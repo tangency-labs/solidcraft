@@ -1,5 +1,5 @@
-//! Rounds along an edge a hole parts in two, or almost does: designs saved by 0.69.0, and the hole
-//! just clear of the edge.
+//! Rounds along an edge a hole parts in two, or almost does: designs saved by 0.69.0 and 0.70.0,
+//! the hole just clear of the edge, and the hole that reaches out past the round.
 
 use super::*;
 
@@ -52,6 +52,26 @@ fn a_round_that_filled_a_nicking_hole_in_0_69_0_keeps_it_when_rebuilt() {
     assert!((volume(&mut s) - 39945.7276).abs() < 1e-3, "rebuilt with the hole: {}", volume(&mut s));
 }
 
+/// `round-beside-a-hole-past-it-0.70.0.sc`, saved by the 0.70.0 release CLI: the same part with the
+/// hole's axis 0.9 from the wall and a round of 1.6 on both pieces of the foot, so the hole reaches
+/// 0.3 past the round. 0.70.0 covered the hole over its top at z = 0.4, by 0.2571. (0.69.0 refuses
+/// this round, so no design it saved has it.)
+///
+/// By hand, as above with a = 0.9 and radius 1.6, u from 0 to 1.6: 39906.1922.
+#[test]
+fn a_round_that_covered_a_hole_past_it_in_0_70_0_keeps_it_open_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-beside-a-hole-past-it-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 39906.44931264863;
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "shown as 0.70.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - 39906.1922).abs() < 1e-3, "rebuilt with the hole open: {}", volume(&mut s));
+}
+
 /// The same part with the hole's axis 1.002 from the wall, so 0.002 clear of it: the foot is one
 /// edge, and the round runs over the hole's mouth and keeps the hole open, as in 0.70.0.
 ///
@@ -67,5 +87,33 @@ fn a_round_over_a_hole_just_clear_of_the_wall_keeps_the_hole() {
         run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 0]], "radius": radius}));
         let built = volume(&mut s);
         assert!((built - by_hand).abs() < 1e-3, "{radius}: {built} against {by_hand}");
+    }
+}
+
+/// A hole that cuts into the wall and reaches out further than the round (#38494), through the
+/// whole command: the axis `off` from the wall, both pieces of the foot picked or one, and the hole
+/// up to z = 0.4 in the wall or right through its top at z = 22.
+///
+/// By hand: 39900, less 3 pi, less (acos a - a sqrt(1 - a^2)) times the hole's height in the wall,
+/// plus r^2 (1 - pi/4) times the picked length, less the hole's column through the round, as above
+/// with u from 0 to r. One piece runs 10 or 20 mm to the hole's axis and meets half the column.
+#[test]
+fn a_round_beside_a_hole_that_reaches_past_it_leaves_the_hole_open() {
+    let (left, right) = ([3, 0, 0], [25, 0, 0]);
+    for (off, top, radius, picks, by_hand) in [
+        (0.9, 0.4, 1.6, vec![left, right], 39906.1922),
+        (0.99, 0.4, 1.6, vec![left, right], 39906.3176),
+        (0.7, 0.4, 1.6, vec![left, right], 39905.9652),
+        (0.9, 0.4, 1.6, vec![left], 39895.6251),
+        (0.9, 0.4, 1.6, vec![right], 39901.1189),
+        (0.9, 23.0, 1.6, vec![left, right], 39904.9237),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -40, -12], "length": 30, "width": 65, "height": 12, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 25, "height": 22, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 3.0 + top, "base": [10, -off, -3], "axis": [0, 0, 1], "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": picks, "radius": radius}));
+        let built = volume(&mut s);
+        assert!((built - by_hand).abs() < 1e-3, "{off} {top} {picks:?}: {built} against {by_hand}");
     }
 }
