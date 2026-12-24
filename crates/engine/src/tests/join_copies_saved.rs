@@ -708,7 +708,8 @@ fn joins_of_an_older_design_brought_back_store_the_names_and_say_the_step_to_che
 /// #38721: a window evaluates a command ahead on a copy of the design, and its results, taken from the
 /// cache, have no history of their faces. SolidCraft 0.70.0 saved this wheel with J and Spokes
 /// suppressed. Switched on so, from its file and from one saved here, they store the names and say the
-/// step to check, and the name stays on its piece when the count changes: the hub (432 pi) or the rim.
+/// step to check, and the hub (432 pi) has the name, as in 0.70.0, also when the count changes. The file
+/// saved here keeps its results: opened, the spoke the pattern copies comes without a history.
 #[test]
 fn joins_switched_on_in_a_window_store_the_names_and_say_the_step_to_check() {
     let dir = tempfile::tempdir().unwrap();
@@ -738,10 +739,11 @@ fn joins_switched_on_in_a_window_store_the_names_and_say_the_step_to_check() {
         let stored = |name: &str| s.doc.features.iter().any(|f| f.name == name && f.name_kept_by.as_ref().is_some_and(|r| !r.is_empty()));
         assert!(stored("J") && stored("Spokes"), "{}: {reply}", path.display());
         assert_eq!(reply["warnings"].to_string().matches("check that Lift, made on one of them").count(), 1, "{reply}");
-        let hub = on_hub(&mut s);
+        assert_eq!(s.model.last_recomputed, 0, "{}: the window evaluates nothing itself", path.display());
+        assert!(on_hub(&mut s), "{}", path.display());
         for count in [13, 11] {
             ahead(&mut s, "timeline.edit", json!({"feature": "Spokes", "set": {"pattern.count": count}}));
-            assert_eq!(on_hub(&mut s), hub, "{}, {count} spokes", path.display());
+            assert!(on_hub(&mut s), "{}, {count} spokes", path.display());
         }
     }
 }
