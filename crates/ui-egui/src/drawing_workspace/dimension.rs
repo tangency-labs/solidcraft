@@ -29,7 +29,7 @@ use solidcraft_engine::{
         },
         ids,
     },
-    geom::{Seg2Geom, Vec2Geom},
+    geom::{PlaneGeom, Seg2Geom, Vec2Geom, Vec3Geom},
 };
 use solidcraft_theme::Tokens;
 
@@ -1001,7 +1001,8 @@ mod tests {
                     .iter()
                     .map(|p| pick(&mut app, sheet, paper(*p), 1.0, true).unwrap().unwrap_or_else(|| panic!("{what}: nothing at {p:?}")).1)
                     .collect();
-                let mut draft = Draft { sheet, revision: app.session.revision, view: id, picks, overall: false, preview: None, snap: None };
+                let mut draft =
+                    Draft { sheet, revision: app.session.revision, view: id, picks, overall: false, slot_centres: false, preview: None, snap: None };
                 draft.set_overall(overall);
                 assert_eq!(draft.overall, overall, "{what}: the overall size is offered");
                 let params = params_for(&app, &draft, paper(pointer)).unwrap_or_else(|| panic!("{what}: no dimension"));
@@ -1043,7 +1044,7 @@ mod tests {
             assert_eq!(kind_for(&app, 0, std::slice::from_ref(corner), Vec2::new(200.0, 120.0)), None, "one corner alone measures nothing");
         }
         assert!(!boss.is_part_of_cylinder(), "the boss is a whole cylinder: {boss:?}");
-        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![left.clone()], overall: false, preview: None, snap: None };
+        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![left.clone()], overall: false, slot_centres: false, preview: None, snap: None };
         assert!(draft.waits_for_second());
         assert!(!Draft { overall: true, ..draft }.waits_for_second(), "the overall size measures one corner's line");
 
@@ -1089,7 +1090,7 @@ mod tests {
         let past = kind_for(&app, 0, std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
         assert!(past.get("cylinder").is_some(), "past its end, the boss's Ø: {past}");
         // A lone corner's line waits for a second line only where it shows no length.
-        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, preview: None, snap: None };
+        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, slot_centres: false, preview: None, snap: None };
         assert!(draft.waits_for_second());
         let beside = Preview { at: Vec2::new(150.0, 143.0), marks: None, refused: None };
         assert!(!Draft { preview: Some(beside), ..draft }.waits_for_second(), "beside it, its length shows");
