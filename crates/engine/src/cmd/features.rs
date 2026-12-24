@@ -580,6 +580,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "bodies: [names]; ",
             "translate?: [x,y,z] (length exprs or numbers, applied after rotation); ",
+            "point_to_point?: [from, to] (world point references for a body Move, in place of rotation. The picks drive the move and translate is the captured offset); ",
             "axis?: [x,y,z] (default: world Z with origin, else the body's component's Z, world Z at the root); ",
             "about?: {edge|face: [x,y,z], body?} (the edge or round face the turn is about, kept as a reference so the turn follows it when an earlier step moves the body; axis gives the turn's sense, and with origin the line used when the edge is not found); ",
             "angle?: angle expr; ",
@@ -5116,6 +5117,9 @@ pub(super) fn add_note(reply: &mut Value, note: &str) {
 }
 
 fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("point_to_point").is_some() && ["matrix", "axis", "origin", "angle", "about", "occurrences"].iter().any(|key| p.get(key).is_some()) {
+        return Err(bad("solid.move", "Point to Point takes two picks without rotation, a matrix or occurrence copies"));
+    }
     let normalized = move_matrix_params(p)?;
     let p = normalized.as_ref().unwrap_or(p);
     let cmd = "solid.move";
@@ -5389,6 +5393,25 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     let origin = point_param(s, p, "origin", cmd)?;
     let rotate_about = move_turn_about(s, p, cmd)?;
+    let point_to_point = if let Some(pair) = p.get("point_to_point") {
+        let Some([from, to]) = pair.as_array().map(Vec::as_slice) else {
+            return Err(bad(cmd, "point_to_point needs a From and a To point"));
+        };
+        let world = s.world_state()?;
+        let pick = |v: &Value, label: &str| -> Result<_> {
+            let mut geo = super::construct::geo_in(s, Some(v), cmd, label, &world)?;
+            if let solidcraft_doc::construct::GeoRef::Face { body, .. } = &mut geo
+                && let Some(name) = v.get("body").and_then(Value::as_str)
+            {
+                *body = Some(BodyName(name.to_owned()));
+            }
+            solidcraft_doc::construct::move_point(&s.doc, &world, &geo).map_err(|why| bad(cmd, format!("{label}: {why}")))?;
+            Ok(geo)
+        };
+        Some(Box::new([pick(from, "From")?, pick(to, "To")?]))
+    } else {
+        None
+    };
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
     let copy_frames: Vec<solidcraft_doc::Mat> = if copy && !bodies.is_empty() {
@@ -5423,6 +5446,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             origin,
             rotate_axis: p.get("axis").and_then(direction3).map(Dir),
             rotate_about,
+            point_to_point,
             angle: expr(p, "angle"),
             copy,
             copy_frames,

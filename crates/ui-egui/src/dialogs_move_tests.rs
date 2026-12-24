@@ -4940,3 +4940,61 @@ fn rotate_pivot_takes_a_sketch_point_on_another_copy() {
     let got = sel_point(&h.app, d, Some(&Sel::PlacedSketchPoint { sketch, id: "q".into(), path: vec![copy] })).expect("a point");
     near(got, Vec3::new(5.0, 45.0, 10.0));
 }
+
+/// Both picks are resolved before the Move, including after saving and changing upstream dimensions (#29508).
+#[test]
+fn point_to_point_reopens_and_tracks_the_source_corner_and_target_face() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, expression) in [("travel", "20 mm"), ("source_x", "0 mm")] {
+        h.app.run("parameters.add", json!({"name": name, "expression": expression})).unwrap();
+    }
+    h.app.run("solid.box", json!({"body_name":"A","corner":["source_x",0,0],"length":2,"width":2,"height":2})).unwrap();
+    h.app.run("solid.box", json!({"body_name":"B","corner":["travel",0,0],"length":10,"width":8,"height":4})).unwrap();
+    let mut dialog = move_dialog(POINT_TO_POINT);
+    dialog.inputs[0].items = vec![Sel::Body { name: "A".into() }];
+    dialog.inputs[1].items = vec![Sel::Vertex { body: "A".into(), point: Vec3::ZERO }];
+    dialog.inputs[2].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(25.0, 4.0, 4.0)).unwrap()];
+    let p = params(&h.app, &dialog).unwrap();
+    assert!(p["point_to_point"][1].get("face").is_some(), "{p}");
+    let id = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    let corner = |h: &crate::scenario::Harness| h.app.session.model.state().body("A").unwrap().mesh().bounds().min;
+    assert!(corner(&h).dist(Vec3::new(25.0, 4.0, 4.0)) < 1e-6);
+    let path = std::env::temp_dir().join(format!("solidcraft-move-picks-{}.sc", std::process::id()));
+    h.app.run("file.save_as", json!({"path": path, "cache": false})).unwrap();
+    let mut h = crate::scenario::Harness::new();
+    let opened = h.app.run("doc.open", json!({"path": path}));
+    let _ = std::fs::remove_file(path);
+    opened.unwrap();
+    for (name, expression) in [("travel", "28 mm"), ("source_x", "3 mm")] {
+        h.app.run("parameters.change", json!({"name": name, "expression": expression})).unwrap();
+        assert!(corner(&h).dist(Vec3::new(33.0, 4.0, 4.0)) < 1e-6, "{name}: {:?}", corner(&h));
+    }
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }));
+    assert_eq!(sel_point(&h.app, &d, items(&d, 1).first()), Some(Vec3::new(3.0, 0.0, 0.0)));
+    let to = sel_point(&h.app, &d, items(&d, 2).first()).unwrap();
+    assert!(to.dist(Vec3::new(33.0, 4.0, 4.0)) < 1e-6);
+    let unchanged = params(&h.app, &d).unwrap();
+    assert_eq!(unchanged["point_to_point"][1]["type"], "face");
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(25.0, 4.0, 4.0) }];
+    let edited = params(&h.app, &d).unwrap();
+    assert_eq!(edited["point_to_point"][0], unchanged["point_to_point"][0]);
+    h.app.run("timeline.redefine", json!({"feature":id,"command":"solid.move","params":edited})).unwrap();
+    h.app.run("parameters.change", json!({"name":"travel","expression":"40 mm"})).unwrap();
+    assert!(corner(&h).dist(Vec3::new(25.0, 4.0, 4.0)) < 1e-6);
+}
+
+#[test]
+fn point_to_point_refuses_a_lost_reference_or_a_partial_pair() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2})).unwrap();
+    for pair in [
+        json!([{"point":[0,0,0]}]),
+        json!([{"point":[0,0,0]}, {"type":"vertex","at":[1,1,1],"edges":["missing-a","missing-b"]}]),
+        json!([{"point":[0,0,0]}, {"type":"face","at":[1,1,2],"name":"missing-face","body":"Body1"}]),
+    ] {
+        let before = h.app.session.doc.features.len();
+        assert!(h.app.run("solid.move", json!({"bodies":["Body1"],"point_to_point":pair})).is_err());
+        assert_eq!(h.app.session.doc.features.len(), before);
+    }
+}

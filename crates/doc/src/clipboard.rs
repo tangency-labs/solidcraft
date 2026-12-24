@@ -748,6 +748,11 @@ impl crate::Feature {
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => checked_geo(geo, 0)?,
+            K::Move { point_to_point: Some(points), .. } => {
+                for geo in points.iter() {
+                    checked_geo(geo, 0)?;
+                }
+            }
             K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
                 for end in [reference1, reference2].into_iter().flatten() {
                     checked_geo(&end.target, 0)?;
@@ -932,6 +937,11 @@ impl crate::Feature {
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
+            K::Move { point_to_point: Some(points), .. } => {
+                for geo in points.iter_mut() {
+                    remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
             K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
                 for end in [reference1, reference2].into_iter().flatten() {
                     remap_geo(&mut end.target, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;

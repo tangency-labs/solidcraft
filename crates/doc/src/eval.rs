@@ -8658,7 +8658,7 @@ impl Feature {
                 bodies(named(&crate::plain::<String, _>(mirrored))?)
             }
             // A turn about an edge or round face of the model reads that geometry too (#17974).
-            FeatureKind::Move { rotate_about: Some(_), .. } => None,
+            FeatureKind::Move { rotate_about: Some(_), .. } | FeatureKind::Move { point_to_point: Some(_), .. } => None,
             FeatureKind::Move { bodies: moved, .. } => bodies(named(&crate::plain::<String, _>(moved))?),
             // A body transfer reads the bodies it moves, found by name as
             // [`crate::body_transfer::evaluate`] finds them (the first of that name: a name held
@@ -10402,6 +10402,14 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
+    if let FeatureKind::Move { point_to_point: Some(points), bodies, .. } = &f.kind {
+        for pick in points.iter() {
+            reads.geo_with_anchor(doc, 0, st, pick, &mut h, &mut has_captured_anchor);
+        }
+        if let Some(first) = bodies.first() {
+            reads.placed_body(st, first);
+        }
+    }
     if let FeatureKind::Mirror { plane, .. } = &f.kind
         && let Some(anchor) = crate::face_anchor::plane_face_anchor(plane)
     {
@@ -14969,10 +14977,23 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, body_features, translate, point_to_point, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
-    let t = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
+    let t = if let Some(points) = point_to_point {
+        let world = world_state(doc, st)?;
+        let from = crate::construct::move_point(doc, &world, &points[0])?;
+        let to = crate::construct::move_point(doc, &world, &points[1])?;
+        let first = bodies
+            .iter()
+            .find_map(|name| st.body(&name.0))
+            .or_else(|| body_features.iter().flat_map(|id| st.feature_body_names(id.0)).find_map(|name| st.body(name)));
+        let frame = first.map(|b| body_world(doc, b)).unwrap_or(crate::IDENTITY);
+        let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid("invalid Move frame".into()))?;
+        crate::apply_vector(&inverse, to - from)
+    } else {
+        Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?)
+    };
     let angle = match angle {
         Some(a) => val(vals, a, Kind::Angle)?,
         None => 0.0,
@@ -41451,6 +41472,7 @@ mod world_placement_cache_tests {
                             translate: [translate.x.to_string().into(), translate.y.to_string().into(), translate.z.to_string().into()],
                             rotate_axis: Some(axis.into()),
                             rotate_about: None,
+                            point_to_point: None,
                             origin: origin.map(crate::point_expr),
                             angle: Some(text.into()),
                             copy: false,

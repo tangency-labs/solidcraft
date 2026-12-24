@@ -853,6 +853,39 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     }
 }
 
+/// Resolve a Move pick against the model immediately before its own step. A lost
+/// named corner must not fall through to the nearest vertex of a different part.
+pub fn move_point(doc: &Document, st: &ModelState, pick: &GeoRef) -> Result<Vec3> {
+    let lost = || bad("the Move point is missing or ambiguous. Edit the Move and pick it again");
+    let p = match pick {
+        GeoRef::Vertex { at, edges: Some(names) } => named_vertex(st, *at, names).ok_or_else(lost)?,
+        GeoRef::Face { at, name: Some(name), body } => {
+            let (b, index, _) = face_of(st, *at, &Some(name.clone()), body)?;
+            let faces = crate::naming::face_names(b);
+            let base = crate::naming::strip_piece(name);
+            if faces.iter().filter(|n| crate::naming::strip_piece(n) == base).count() != 1 {
+                return Err(lost());
+            }
+            b.body.face_centroid(index).ok().flatten().map(|(_, p)| p).ok_or_else(lost)?
+        }
+        GeoRef::Edge { at, name: Some(name) } => {
+            let (body, hit) = named_edge(st, *at, name).ok_or_else(lost)?;
+            kernel::datum::edge_circle(&body.body, hit.edge).map_err(|_| lost())?.0
+        }
+        GeoRef::Origin
+        | GeoRef::Point { .. }
+        | GeoRef::SketchPoint { .. }
+        | GeoRef::ConstructPoint { .. }
+        | GeoRef::Datum { .. }
+        | GeoRef::Snap { .. } => {
+            let vals = BTreeMap::new();
+            point(&Ctx { doc, st, vals: &vals, component: 0, depth: 0 }, pick)?
+        }
+        _ => return Err(lost()),
+    };
+    if p.is_finite() && [p.x, p.y, p.z].iter().all(|v| v.abs() < 1e9) { Ok(p) } else { Err(lost()) }
+}
+
 /// The centres of the circular edges that end a cylinder or cone face, from its B-rep (low, high
 /// along its axis), if it is one.
 fn face_axis_ends(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {

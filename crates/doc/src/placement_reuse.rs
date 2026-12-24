@@ -921,6 +921,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             translate: _,
             rotate_axis: _,
             rotate_about,
+            point_to_point,
             origin: _,
             angle: _,
             copy: _,
@@ -931,6 +932,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             no_attachments(f)
                 && body_features.is_empty()
                 && rotate_about.is_none()
+                && point_to_point.is_none()
                 && carry.is_empty()
                 && leave.is_empty()
                 && !bodies.is_empty()

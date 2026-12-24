@@ -138,6 +138,8 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.insert("chain".into(), json!(total));
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    d.extra.remove("move_from");
+    d.extra.remove("move_to");
     d.kind = kind(m, &app.session.doc);
     if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
         (*x, *y, *z) = (cx, cy, cz);
@@ -1704,6 +1706,9 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 (Err(e), _) | (_, Err(e)) => return Ok(Step::Needs(e)),
             };
             p["translate"] = point_delta(to - from);
+            if chain(d).is_none() && placements(d).is_empty() && components.is_empty() {
+                p["point_to_point"] = json!([move_pick(app, d, 1, from)?, move_pick(app, d, 2, to)?]);
+            }
         }
         _ => {
             let from = match need_point(1, "the point to move") {
@@ -1715,6 +1720,44 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
         }
     }
     Ok(Step::Made(p))
+}
+
+/// Keep a saved reference until its own row changes. An arbitrary position on
+/// a face is a different pick from its centre, even when both use the same face.
+fn move_pick(app: &SolveApp, d: &Dialog, row: usize, p: Vec3) -> Result<Value, String> {
+    let pick = items(d, row).first().ok_or("select a point first")?;
+    let key = if row == 1 { "move_from" } else { "move_to" };
+    if let Some(saved) = d.extra.get(key)
+        && saved.get("pick") == Some(&json!(pick))
+    {
+        return Ok(saved["reference"].clone());
+    }
+    let fixed = || json!({"point": [p.x, p.y, p.z]});
+    match pick {
+        Sel::Face { .. } | Sel::Edge { .. } => {
+            let st = match d.editing {
+                Some((id, _)) => std::sync::Arc::new(
+                    solidcraft_engine::doc::world_state(&app.session.doc, &app.session.model.state_before(id)).map_err(|e| e.to_string())?,
+                ),
+                None => crate::open_meshing::session_world(&app.session),
+            };
+            match pick {
+                Sel::Face { body, index, .. }
+                    if st.body(body).and_then(|b| b.body.face_centroid(*index).ok().flatten()).is_some_and(|(_, c)| c.dist(p) < 1e-7) =>
+                {
+                    Ok(json!({"face": [p.x, p.y, p.z], "body": body}))
+                }
+                Sel::Edge { body, index, point } if crate::dialogs::edge_circle_in(&st, body, *index).is_some() => {
+                    Ok(json!({"edge": [point.x, point.y, point.z], "body": body}))
+                }
+                _ => Ok(fixed()),
+            }
+        }
+        Sel::ExternalSketchPoint { sketch, id } => Ok(json!({"sketch": sketch, "point": id})),
+        Sel::PlacedSketchPoint { .. } => Ok(fixed()),
+        Sel::Vertex { body, .. } if body.is_empty() && crate::snap_wake::snapped(app, p).is_none() => Ok(fixed()),
+        _ => crate::dialogs::construct_ref(app, pick),
+    }
 }
 
 /// The point the turn goes through when one is given: in Rotate the picked Pivot, else the typed
@@ -2219,7 +2262,9 @@ pub fn for_feature(
     let saved_pivot = origin.clone().filter(|_| angle.is_some() && about.is_none()).map(|o| o.map(String::from));
     // A move that only translates reopens in Translate, whichever type made it: the move keeps no
     // type, and Free Move would show the same values beside angles it doesn't have.
-    let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still {
+    let mode = if matches!(feature, solidcraft_engine::doc::FeatureKind::Move { point_to_point: Some(_), .. }) {
+        POINT_TO_POINT
+    } else if angle.is_some() && (world.is_none() || about.is_some()) && still {
         ROTATE
     } else if angle.is_none() && origin.is_none() {
         TRANSLATE

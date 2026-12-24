@@ -1855,6 +1855,11 @@ pub struct MoveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "GeoRefParam")]
     pub about: Option<GeoRefParam>,
+    /// From and To of a Point to Point move. A face denotes its centre, a circle its centre,
+    /// and a fixed point stays in world coordinates. The picks drive the translation.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[GeoRefParam; 2]")]
+    pub point_to_point: Option<[GeoRefParam; 2]>,
     /// Angle expression; default zero.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "AngleExpr")]

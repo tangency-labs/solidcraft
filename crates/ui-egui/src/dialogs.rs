@@ -17205,6 +17205,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 })
                 .unwrap_or_else(|| feature_frame(s, f.component));
             crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame);
+            if let FeatureKind::Move { point_to_point: Some(points), .. } = kind {
+                let before = solidcraft_engine::doc::world_state(&s.doc, &s.model.state_before(id)).ok()?;
+                for (i, reference) in points.iter().enumerate() {
+                    let Ok(point) = solidcraft_engine::doc::construct::move_point(&s.doc, &before, reference) else {
+                        // Leave a lost pick empty for repair instead of choosing another body.
+                        continue;
+                    };
+                    let pick = Sel::Vertex { body: String::new(), point };
+                    let key = if i == 0 { "move_from" } else { "move_to" };
+                    d.extra.insert(key.into(), json!({"pick": pick, "reference": reference}));
+                    d.inputs.get_mut(i + 1)?.items = vec![pick];
+                }
+            }
             d
         }
         FeatureKind::CapturePosition { moves, joints } => {
