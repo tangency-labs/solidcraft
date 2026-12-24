@@ -1262,6 +1262,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         bodies: vec![shown],
         covered_edges: Vec::new(),
         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
+        vertices: Vec::new(),
     };
     let drawn = Drawn {
         hatches: Vec::new(),
@@ -12549,4 +12550,285 @@ fn centre_mark_add_edit_and_remove_invalidate_cached_linear_dimensions() {
     let after_remove = settled(&mut s, sheet);
     assert!((left_ext_y(&s) - 1.0).abs() < 1e-4, "after remove: {}", left_ext_y(&s));
     assert_eq!(bytes(&after_remove.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// `vertex_at` hits visible B-rep corners with exact 3D/2D coordinates, rejects edge midpoints,
+/// empty space, and closed circle seam vertices, and respects hidden-line visibility and depth.
+#[test]
+fn vertex_at_picks_visible_corners_and_skips_closed_seams_and_hidden_vertices() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 5], "direction": [0, 1, 0], "diameter": 6, "targets": ["Block"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let front_id = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]}))["view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let view = ids::decode(&front_id).unwrap();
+    let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
+    settled(&mut s, sheet);
+
+    // Box front view centred at (200, 150): corners at (180, 145), (220, 145), (220, 155), (180, 155).
+    // Front face is y = 0; back face is y = 20 (normal points toward -Y).
+    let corner = vertex_at(&mut s, sheet, Vec2::new(180.0, 145.0), 1.0).unwrap().expect("bottom-left corner");
+    assert_eq!(corner.view, view);
+    assert_eq!(corner.body.body, "Block");
+    assert!(corner.vertex.is_some());
+    assert!(corner.point_mm.dist(Vec2::new(180.0, 145.0)) < 1e-6, "{corner:?}");
+    assert!(corner.point_3d.dist(Vec3::new(0.0, 0.0, 0.0)) < 1e-6, "front-most corner: {corner:?}");
+
+    // Edge midpoint and empty sheet hit no vertex.
+    assert_eq!(vertex_at(&mut s, sheet, Vec2::new(200.0, 145.0), 1.0).unwrap(), None);
+    assert_eq!(vertex_at(&mut s, sheet, Vec2::new(100.0, 100.0), 1.0).unwrap(), None);
+
+    // Hole rim at (200 +/- 3, 150) is a closed circle: its seam vertex is not offered as a corner.
+    for x in [197.0, 203.0] {
+        assert_eq!(vertex_at(&mut s, sheet, Vec2::new(x, 150.0), 0.5).unwrap(), None, "closed rim seam at x={x}");
+    }
+
+    // Turning hidden lines on still prefers the front-most visible corner over the back corner behind it.
+    run(&mut s, "drawing.view.edit", json!({"view": front_id, "set": {"visual_style": "visible_hidden"}}));
+    settled(&mut s, sheet);
+    let front_corner = vertex_at(&mut s, sheet, Vec2::new(220.0, 155.0), 1.0).unwrap().expect("top-right corner");
+    assert!(front_corner.point_3d.dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6, "visible front corner wins: {front_corner:?}");
+
+    // Non-finite or negative band is rejected safely without panicking.
+    assert_eq!(vertex_at(&mut s, sheet, Vec2::new(f64::NAN, 150.0), 1.0).unwrap(), None);
+    assert_eq!(vertex_at(&mut s, sheet, Vec2::new(180.0, 145.0), -1.0).unwrap(), None);
+}
+
+/// `vertex_at` ignores HLR T-junctions where an occluded edge splits behind a front body, and
+/// ignores vertices occluded when hidden lines are off.
+#[test]
+fn vertex_at_ignores_hlr_t_junctions_and_occluded_vertices() {
+    let mut s = Session::default();
+    // Front block: x in [10, 30], y in [0, 10], z in [0, 20].
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 20, "corner": [10, 0, 0], "body_name": "Front", "operation": "new"}));
+    // Back block: x in [0, 40], y in [20, 30], z in [5, 15] — its edges meet Front's silhouette at x=10 and x=30, z=5 and z=15 (T-junctions).
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 20, 5], "body_name": "Back", "operation": "new"}));
+    run(&mut s, "drawing.create", json!({}));
+    let front_id = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]}))["view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let view = ids::decode(&front_id).unwrap();
+    let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
+    settled(&mut s, sheet);
+
+    // Combined front extents: x in [0, 40], z in [0, 20] -> centre (20, 10) maps to sheet (200, 150).
+    // T-junction at model (10, _, 5) -> sheet (190, 145): stroke ends here due to HLR, NOT a B-rep vertex.
+    assert_eq!(vertex_at(&mut s, sheet, Vec2::new(190.0, 145.0), 1.0).unwrap(), None, "HLR T-junction must not be picked");
+    // True visible corner of Back at model (0, 20, 5) -> sheet (180, 145) IS picked.
+    let back_corner = vertex_at(&mut s, sheet, Vec2::new(180.0, 145.0), 1.0).unwrap().expect("Back's visible corner");
+    assert_eq!(back_corner.body.body, "Back");
+    assert!(back_corner.point_3d.dist(Vec3::new(0.0, 20.0, 5.0)) < 1e-6, "{back_corner:?}");
+}
+
+/// `vertex_at` shifts vertices with view breaks and drops vertices removed inside a break gap.
+#[test]
+fn vertex_at_follows_view_breaks_and_drops_cut_vertices() {
+    let mut s = Session::default();
+    // Rail x in [0, 100], y in [0, 20], z in [0, 20], with a step boss in the middle x in [45, 55], z in [20, 30].
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 20, "body_name": "Rail"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [45, 0, 20], "body_name": "Rail", "operation": "join"}));
+    run(&mut s, "drawing.create", json!({}));
+    let front_id = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:2", "position_mm": [150, 150]}))["view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let view = ids::decode(&front_id).unwrap();
+    let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
+    settled(&mut s, sheet);
+
+    // Before break: boss top-left corner at x=45, z=30 is pickable.
+    let before = vertex_at(&mut s, sheet, Vec2::new(147.5, 157.5), 1.0).unwrap().expect("boss corner before break");
+    assert!(before.point_3d.dist(Vec3::new(45.0, 0.0, 30.0)) < 1e-6, "{before:?}");
+
+    // Break removing x in [30, 70] removes the boss and shifts the right end left by (40/2 - 5) = 15 mm.
+    set_scene_break(&mut s, view, Some(scene_break(30.0, 70.0)));
+    settled(&mut s, sheet);
+    assert_eq!(vertex_at(&mut s, sheet, Vec2::new(147.5, 157.5), 1.0).unwrap(), None, "removed boss vertex is gone");
+    // Model (100, 0, 0) was at sheet (175, 142.5); shortened by 15 mm -> (160, 142.5).
+    let right = vertex_at(&mut s, sheet, Vec2::new(160.0, 142.5), 1.0).unwrap().expect("right corner after break");
+    assert!(right.point_3d.dist(Vec3::new(100.0, 0.0, 0.0)) < 1e-6, "{right:?}");
+}
+
+/// `Document::vertex_corner_pick` names corners unambiguously by incident edges (including
+/// touching bodies #25108 and lone open-edge ends #30320) and refuses non-corners.
+#[test]
+fn vertex_corner_pick_handles_touching_bodies_and_cone_apex() {
+    use solidcraft_doc::drawing::dimension::CornerPick;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Lower", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "Upper", "operation": "new"}));
+
+    let upper_pick = s.doc.vertex_corner_pick(&s.model, "Upper", &[], None, Vec3::new(0.0, 0.0, 10.0)).unwrap();
+    assert!(matches!(upper_pick, CornerPick::Edges(ref e) if e.len() >= 2), "touching body named by its own edges: {upper_pick:?}");
+    let model_pt = s.doc.corner_reference(&s.model, &upper_pick, &[]).unwrap();
+    assert!(matches!(model_pt, solidcraft_doc::model_ref::ModelPoint::Body(ref b) if b.body == "Upper"));
+
+    // A stale or cross-configuration vertex index whose world position disagrees with `at` must
+    // never discard `at` and silently select another corner.
+    let other_vertex = {
+        let state = s.model.state();
+        let upper = state.body("Upper").unwrap();
+        (0..upper.body.vertex_count())
+            .find(|&v| upper.body.vertex_point(v).is_some_and(|p| p.dist(Vec3::new(0.0, 0.0, 10.0)) > 1.0))
+            .expect("a distinct vertex on Upper")
+    };
+    let guarded_pick = s.doc.vertex_corner_pick(&s.model, "Upper", &[], Some(other_vertex), Vec3::new(0.0, 0.0, 10.0)).unwrap();
+    let guarded_pt = s.doc.corner_reference(&s.model, &guarded_pick, &[]).unwrap();
+    assert_eq!(guarded_pt, model_pt, "mismatched vertex index falls back to `at`, not `other_vertex`");
+    assert!(
+        s.doc.vertex_corner_pick(&s.model, "Upper", &[], Some(other_vertex), Vec3::new(5.0, 5.0, 15.0)).is_err(),
+        "mismatched vertex index at a non-corner point is refused instead of picking `other_vertex`"
+    );
+
+    // Non-existent corner and non-finite coordinates are rejected.
+    assert!(s.doc.vertex_corner_pick(&s.model, "Upper", &[], None, Vec3::new(5.0, 5.0, 15.0)).is_err());
+    assert!(s.doc.vertex_corner_pick(&s.model, "Upper", &[], None, Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
+
+    // Cone apex (#30320): single open seam edge ends alone.
+    let mut sc = Session::default();
+    run(&mut sc, "solid.cone", json!({"radius": 10, "height": 20, "body_name": "Cone"}));
+    let apex_pick = sc.doc.vertex_corner_pick(&sc.model, "Cone", &[], None, Vec3::new(0.0, 0.0, 20.0)).unwrap();
+    assert!(matches!(apex_pick, CornerPick::Edges(ref e) if e.len() == 1), "cone apex is one open edge: {apex_pick:?}");
+    sc.doc.corner_reference(&sc.model, &apex_pick, &[]).unwrap();
+}
+
+/// `preview_cache` preserves a settled view's `Arc<Group>` lines and centre-mark strokes so
+/// `drawn_now` on a `scratch_for_preview` session reuses them without re-running HLR.
+#[test]
+fn preview_cache_reuses_view_lines_and_centre_strokes_without_redrawing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 10], "direction": [0, 0, -1], "diameter": 10, "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let view_out = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(view_out["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let rim = {
+        let state = s.model.state();
+        let mesh = state.body("Plate").unwrap().mesh();
+        mesh.edges
+            .iter()
+            .position(|l| {
+                !l.is_empty() && l.iter().all(|p| (p.z - 10.0).abs() < 1e-4 && (cad_geom::det::hypot(p.x - 30.0, p.y - 20.0) - 5.0).abs() < 1e-3)
+            })
+            .unwrap()
+    };
+    run(&mut s, "drawing.center_mark.add", json!({"view": view_out["view"], "edge": {"body": "Plate", "index": rim}, "overshoot_mm": 2.0}));
+    settled(&mut s, sheet);
+
+    let original_group = s.drawing_scenes.views.get(&view).unwrap().drawn.group.as_ref().unwrap().clone();
+    let copy = s.scratch_for_preview();
+    let d = copy.drawing("test").unwrap().clone();
+    let (boundary, lines, centre_strokes) = drawn_now(&copy, &d, view).expect("cached preview view");
+    assert!(boundary.is_some());
+    assert!(Arc::ptr_eq(&lines.expect("cached lines"), &original_group), "preview_cache shares the drawn Arc<Group> instead of redrawing");
+    assert!(!centre_strokes.is_empty(), "centre-mark strokes are preserved in preview_cache");
+
+    // End-to-end vertex-to-circle preview succeeds using the cached preview view.
+    let corner = vertex_at(&mut s, sheet, Vec2::new(170.0, 130.0), 1.0).unwrap().expect("plate corner");
+    let params = json!({
+        "view": view_out["view"],
+        "kind": {
+            "linear": {
+                "a": {"point": [corner.point_3d.x, corner.point_3d.y, corner.point_3d.z]},
+                "b": {"centre": {"body": "Plate", "index": rim}},
+                "direction": "horizontal"
+            }
+        },
+        "line_through_mm": [185, 190]
+    });
+    let scene = crate::cmd::drawing_dimension_preview(&s, &params).unwrap();
+    assert!(!scene.groups.is_empty());
+
+    // Hole rim preview with `text_to_mm` (automatic diameter selection with `fit_sheet == false`)
+    // refreshes its reading after flipping to diameter, showing `Ø10.00` instead of `R5.00`.
+    let hole_preview = crate::cmd::drawing_dimension_preview(
+        &s,
+        &json!({
+            "view": view_out["view"],
+            "kind": {"radial": {"edge": {"body": "Plate", "index": rim}}},
+            "text_to_mm": [220, 170]
+        }),
+    )
+    .unwrap();
+    let hole_texts: Vec<&str> = hole_preview
+        .groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .filter_map(|item| match item {
+            Item::Text(run) => Some(run.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(hole_texts.iter().any(|t| t.contains("Ø10.00")), "hole preview must display diameter Ø10.00, got {hole_texts:?}");
+}
+
+/// Picking and dimensioning vertices on a view showing a non-active configuration (`Long` = 120 mm
+/// while `Default` = 100 mm stays active) resolves the vertex and persistent corner reference
+/// against the view's own configuration session and measures 120.00 mm.
+#[test]
+fn vertex_dimension_resolves_against_views_configuration_session() {
+    use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick};
+
+    let (mut s, sheet, [front, _], _long) = configured_front_and_top();
+    let front_id = ids::encode(front);
+    run(&mut s, "drawing.view.edit", json!({"view": front_id, "set": {"configuration": "Long"}}));
+    settled(&mut s, sheet);
+
+    // Front view is 1:2 centred at (150, 150); Long is 120 x 20 so corners are at x = 120 and 180,
+    // z = 145 and 155 on paper.
+    let left = vertex_at(&mut s, sheet, Vec2::new(120.0, 155.0), 1.0).unwrap().expect("Long left top corner");
+    let right = vertex_at(&mut s, sheet, Vec2::new(180.0, 155.0), 1.0).unwrap().expect("Long right top corner");
+    assert!(left.point_3d.dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-6, "{left:?}");
+    assert!(right.point_3d.dist(Vec3::new(120.0, 0.0, 20.0)) < 1e-6, "{right:?}");
+
+    let to_param = |hit: &VertexHit| {
+        let pick = crate::cmd::drawing_picked_vertex_corner(&s, front, &hit.body.body, &hit.body.path, hit.vertex, hit.point_3d)
+            .expect("vertex resolves against Long view session");
+        match pick {
+            CornerPick::Edges(edges) => {
+                let edges: Vec<Value> = edges
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        EdgePick::Index { body, index } => Some(json!({"body": body, "index": index})),
+                        EdgePick::Point(_) => None,
+                    })
+                    .collect();
+                json!({"edges": edges, "path": hit.body.path})
+            }
+            CornerPick::Point(p) => json!({"point": [p.x, p.y, p.z], "path": hit.body.path}),
+            other => panic!("unexpected corner pick: {other:?}"),
+        }
+    };
+
+    let params = json!({
+        "view": front_id,
+        "kind": {
+            "linear": {
+                "a": to_param(&left),
+                "b": to_param(&right),
+                "direction": "horizontal"
+            }
+        },
+        "line_through_mm": [150, 170]
+    });
+    let preview = crate::cmd::drawing_dimension_preview(&s, &params).unwrap();
+    let preview_texts: Vec<&str> = preview
+        .groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .filter_map(|item| match item {
+            Item::Text(run) => Some(run.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(preview_texts.iter().any(|t| t.contains("120.00")), "Long preview must read 120.00, got {preview_texts:?}");
+
+    let added = run(&mut s, "drawing.dimension.add", params);
+    assert_eq!(added["text"], "120.00", "{added}");
 }

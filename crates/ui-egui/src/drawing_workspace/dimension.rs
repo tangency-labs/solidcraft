@@ -48,12 +48,33 @@ const PREVIEW_TOLERANCE_MM: f64 = 0.01;
 /// Two lines whose directions' cross product is under this are parallel.
 const PARALLEL: f64 = 1e-6;
 
+/// Model-resolved descriptors for one picked item, computed once at click time so mouse-move
+/// previews never re-run `Picker::placed`, `edges_at_vertex`, or `BodyEdges::new` on every frame.
+#[derive(Clone, Debug)]
+struct ResolvedPick {
+    corner: Option<Value>,
+    end: Option<Value>,
+    has_centre: bool,
+}
+
+impl ResolvedPick {
+    /// Resolves `pick`'s model descriptors once at click time against `view`'s session.
+    fn of(app: &SolveApp, view: u64, pick: &Picked) -> ResolvedPick {
+        let corner = if pick.is_vertex() { pick.corner(app, view) } else { None };
+        let end = if matches!(pick.shape, Shape::Straight(_)) { pick.end(app, view) } else { None };
+        let has_centre = matches!(pick.shape, Shape::Round(_)) && pick.has_centre(app, view);
+        ResolvedPick { corner, end, has_centre }
+    }
+}
+
 /// The tool's picks and its preview, on one sheet as of one revision of the design.
 pub(super) struct Draft {
     sheet: u64,
     revision: u64,
     view: u64,
     picks: Vec<Picked>,
+    /// Cached model references parallel to [`Draft::picks`], resolved once when each pick is clicked.
+    resolved: Vec<ResolvedPick>,
     /// A straight edge picked alone makes the body's overall width or height, rounded corners
     /// included, not the edge's own length: set by a double-click on the edge or the panel's option.
     overall: bool,
@@ -125,8 +146,8 @@ impl Draft {
             matches!(one.of, Of::Edge(_))
                 && match one.on_view() {
                     Shape::Straight(_) => true,
-                    Shape::Round(_) => one.has_centre(app),
-                    Shape::Other => false,
+                    Shape::Round(_) => one.has_centre(app, self.view),
+                    Shape::Point(_) | Shape::Other => false,
                 }
         };
         matches!(self.picks.as_slice(), [a, b] if (round(a) || round(b)) && takes(a) && takes(b))
@@ -143,6 +164,12 @@ impl Draft {
     /// it, where it shows its own length (#23177), a preview shows instead.
     fn waits_for_second(&self) -> bool {
         !self.overall && self.preview.is_none() && matches!(self.picks.as_slice(), [one] if one.is_part_of_cylinder())
+    }
+
+    /// Whether the picks are a single vertex (corner), which has no length alone and waits for a
+    /// second vertex or edge to dimension to.
+    fn waits_for_second_vertex(&self) -> bool {
+        matches!(self.picks.as_slice(), [one] if one.is_vertex())
     }
 
     /// Asks for the body's overall size (or the edge's own length) when [`Draft::offers_overall`].
@@ -256,12 +283,13 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
 /// The `kind` of `drawing.dimension.add` the picks make with the pointer at `at`, as the sketch's
 /// Dimension tool reads the same picks: one line its length, one circle or arc its size, two lines
 /// the angle between them or, parallel, the distance across them, a line and a circle from the line
-/// to the centre, two circles between their centres. A curve round only on paper has no centre
-/// ([`Picked::has_centre`]), so it measures only alone. Outlines are measured by [`outline_kind`].
+/// to the centre, two circles between their centres, and vertices to vertices, straight edges, or
+/// circle/arc centres. A curve round only on paper has no centre ([`Picked::has_centre`]), so it
+/// measures only alone. Outlines are measured by [`outline_kind`].
 ///
 /// `at` is on the sheet, as the picks of view `view` are drawn. Which way it measures is worked out on the view's own
 /// axes ([`Picked::on_view`]), as the command reads it, so horizontal and vertical turn with the view.
-pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) -> Option<Value> {
+fn kind_for(picks: &[Picked], resolved: &[ResolvedPick], at: Vec2) -> Option<Value> {
     // The picks are all of one view, so of one turn.
     let at = picks.first()?.turn.back(at);
     if picks.iter().any(Picked::is_outline) {
@@ -270,13 +298,13 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
     if picks.iter().any(|p| matches!(p.of, Of::Flat(_))) {
         return flat_kind(picks, at);
     }
-    Some(match picks {
-        [one] => match one.on_view() {
+    Some(match (picks, resolved) {
+        ([one], [_]) => match one.on_view() {
             Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
-            Shape::Other => return None,
+            Shape::Point(_) | Shape::Other => return None,
         },
-        [first, second] => match (first.on_view(), second.on_view()) {
+        ([first, second], [first_ref, second_ref]) => match (first.on_view(), second.on_view()) {
             (Shape::Straight(a), Shape::Straight(b)) => match smaller_angle(a, b) {
                 Some((vertex, d0, sweep)) => {
                     let t = at - vertex;
@@ -285,17 +313,32 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
                 }
                 None => {
                     let dir = (a[1] - a[0]).normalized()?;
-                    json!({"linear": {"a": first.end(app, view)?, "b": second.end(app, view)?, "direction": across(dir)}})
+                    json!({"linear": {"a": first_ref.end.clone()?, "b": second_ref.end.clone()?, "direction": across(dir)}})
                 }
             },
-            (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app) => {
-                json!({"linear": {"a": second.centre(), "b": first.end(app, view)?, "direction": across((q - p).normalized()?)}})
+            (Shape::Straight([p, q]), Shape::Round(_)) if second_ref.has_centre => {
+                json!({"linear": {"a": second.centre(), "b": first_ref.end.clone()?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app) => {
-                json!({"linear": {"a": first.centre(), "b": second.end(app, view)?, "direction": across((q - p).normalized()?)}})
+            (Shape::Round(_), Shape::Straight([p, q])) if first_ref.has_centre => {
+                json!({"linear": {"a": first.centre(), "b": second_ref.end.clone()?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(c), Shape::Round(d)) if first.has_centre(app) && second.has_centre(app) => {
+            (Shape::Round(c), Shape::Round(d)) if first_ref.has_centre && second_ref.has_centre => {
                 json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
+            }
+            (Shape::Point(a), Shape::Point(b)) => {
+                json!({"linear": {"a": first_ref.corner.clone()?, "b": second_ref.corner.clone()?, "direction": axis_name(linear_axis(a, b, at))}})
+            }
+            (Shape::Point(_), Shape::Straight([p, q])) => {
+                json!({"linear": {"a": first_ref.corner.clone()?, "b": second_ref.end.clone()?, "direction": across((q - p).normalized()?)}})
+            }
+            (Shape::Straight([p, q]), Shape::Point(_)) => {
+                json!({"linear": {"a": second_ref.corner.clone()?, "b": first_ref.end.clone()?, "direction": across((q - p).normalized()?)}})
+            }
+            (Shape::Point(a), Shape::Round(c)) if second_ref.has_centre => {
+                json!({"linear": {"a": first_ref.corner.clone()?, "b": second.centre(), "direction": axis_name(linear_axis(a, c, at))}})
+            }
+            (Shape::Round(c), Shape::Point(b)) if first_ref.has_centre => {
+                json!({"linear": {"a": first.centre(), "b": second_ref.corner.clone()?, "direction": axis_name(linear_axis(c, b, at))}})
             }
             _ => return None,
         },
@@ -305,9 +348,9 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
 
 /// The `kind` the picks of view `view` make with the pointer at `at` and the circles and arcs among
 /// them ending at `end`.
-fn made_kind(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2, end: RoundEnd) -> Option<Value> {
+fn made_kind(app: &SolveApp, view: u64, picks: &[Picked], resolved: &[ResolvedPick], at: Vec2, end: RoundEnd) -> Option<Value> {
     match end {
-        RoundEnd::Centre => sphere_kind(app, view, picks).or_else(|| kind_for(app, view, picks, at)),
+        RoundEnd::Centre => sphere_kind(app, view, picks).or_else(|| kind_for(picks, resolved, at)),
         RoundEnd::Near => side_kind(app, view, picks, at, false),
         RoundEnd::Far => side_kind(app, view, picks, at, true),
     }
@@ -444,9 +487,11 @@ fn flat_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let picked = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| !draft.picks.is_empty());
     let refused = refusal(app).map(str::to_owned);
+    let waits_vertex = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::waits_for_second_vertex);
     let waits = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::waits_for_second);
     let key = match (picked, &refused) {
         (true, Some(_)) => "ui.drawing_dimension_tool.refused",
+        (true, None) if waits_vertex => "ui.drawing_dimension_tool.second_vertex",
         (true, None) if waits => "ui.drawing_dimension_tool.second",
         (true, None) => "ui.drawing_dimension_tool.place",
         (false, _) => "ui.drawing_dimension_tool.pick",
@@ -539,7 +584,7 @@ pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
 /// What `drawing.dimension.add` takes for the picks with the text at `at`, or `None` when they make
 /// no dimension.
 fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
-    let kind = overall_kind(draft).or_else(|| made_kind(app, draft.view, &draft.picks, at, draft.round_end))?;
+    let kind = overall_kind(draft).or_else(|| made_kind(app, draft.view, &draft.picks, &draft.resolved, at, draft.round_end))?;
     // A radius's or a sphere's text goes where the pointer is, its leader turned to it; the others'
     // line or arc passes through the pointer, their text on it, as a sketch dimension's line does.
     let drag = if kind.get("radial").is_some() || kind.get("flat_radial").is_some() || kind.get("sphere").is_some() {
@@ -592,7 +637,9 @@ fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
 /// status bar says why and the picks stay. Whether it was added.
 fn place(app: &mut SolveApp, draft: &Draft, at: Vec2) -> bool {
     let Some(params) = params_for(app, draft, at) else {
-        let why = if draft.waits_for_second() {
+        let why = if draft.waits_for_second_vertex() {
+            tr!("ui.drawing_dimension_tool.second_vertex")
+        } else if draft.waits_for_second() {
             tr!("ui.drawing_dimension_tool.second")
         } else if draft.round_end != RoundEnd::Centre {
             tr!("ui.drawing_dimension_tool.side_missing")
@@ -677,16 +724,21 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             _ if no_size => {}
             // A first pick, or another edge of the same view as the first.
             (None, Some((view, picked))) => {
+                let resolved = vec![ResolvedPick::of(app, view, &picked)];
                 let round_end = RoundEnd::Centre;
-                draft = Some(Draft { sheet, revision, view, picks: vec![picked], overall: false, round_end, preview: None, snap: None })
+                draft = Some(Draft { sheet, revision, view, picks: vec![picked], resolved, overall: false, round_end, preview: None, snap: None });
             }
             (Some(d), Some((view, picked))) if view == d.view && !d.picks.iter().any(|p| p.same(&picked)) => {
                 // A second pick that makes no dimension with the first is refused with a reason,
                 // rather than taken and then a place on the sheet asked for in vain (#20181).
                 let mut picks = d.picks.clone();
+                let mut resolved = d.resolved.clone();
+                resolved.push(ResolvedPick::of(app, view, &picked));
                 picks.push(picked);
-                if made_kind(app, view, &picks, point, RoundEnd::Centre).is_some() {
+                if made_kind(app, view, &picks, &resolved, point, RoundEnd::Centre).is_some() {
                     d.picks = picks;
+                    d.resolved = resolved;
+                    d.overall = false;
                     d.preview = None;
                 } else {
                     app.set_status(tr!("ui.drawing_dimension_tool.measures_nothing"), true);
@@ -746,6 +798,16 @@ mod tests {
     use solidcraft_engine::drawing_dimension_paper::Turn;
 
     use super::*;
+
+    fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) -> Option<Value> {
+        let resolved: Vec<ResolvedPick> = picks.iter().map(|pick| ResolvedPick::of(app, view, pick)).collect();
+        super::kind_for(picks, &resolved, at)
+    }
+
+    fn made_kind(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2, end: RoundEnd) -> Option<Value> {
+        let resolved: Vec<ResolvedPick> = picks.iter().map(|pick| ResolvedPick::of(app, view, pick)).collect();
+        super::made_kind(app, view, picks, &resolved, at, end)
+    }
 
     /// A box with a 6 mm hole through it inside component Block, and a front view of it.
     fn block_in_a_component() -> (SolveApp, Value, u64) {
@@ -1107,11 +1169,13 @@ mod tests {
                     .iter()
                     .map(|p| pick(&mut app, sheet, paper(*p), 1.0, true).unwrap().unwrap_or_else(|| panic!("{what}: nothing at {p:?}")).1)
                     .collect();
+                let resolved: Vec<ResolvedPick> = picks.iter().map(|p| ResolvedPick::of(&app, id, p)).collect();
                 let mut draft = Draft {
                     sheet,
                     revision: app.session.revision,
                     view: id,
                     picks,
+                    resolved,
                     overall: false,
                     round_end: RoundEnd::Centre,
                     preview: None,
@@ -1158,8 +1222,17 @@ mod tests {
             assert_eq!(kind_for(&app, 0, std::slice::from_ref(corner), Vec2::new(200.0, 120.0)), None, "one corner alone measures nothing");
         }
         assert!(!boss.is_part_of_cylinder(), "the boss is a whole cylinder: {boss:?}");
-        let draft =
-            Draft { sheet, revision: 0, view: 0, picks: vec![left.clone()], overall: false, round_end: RoundEnd::Centre, preview: None, snap: None };
+        let draft = Draft {
+            sheet,
+            revision: 0,
+            view: 0,
+            picks: vec![left.clone()],
+            resolved: Vec::new(),
+            overall: false,
+            round_end: RoundEnd::Centre,
+            preview: None,
+            snap: None,
+        };
         assert!(draft.waits_for_second());
         assert!(!Draft { overall: true, ..draft }.waits_for_second(), "the overall size measures one corner's line");
 
@@ -1205,8 +1278,17 @@ mod tests {
         let past = kind_for(&app, 0, std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
         assert!(past.get("cylinder").is_some(), "past its end, the boss's Ø: {past}");
         // A lone corner's line waits for a second line only where it shows no length.
-        let draft =
-            Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, round_end: RoundEnd::Centre, preview: None, snap: None };
+        let draft = Draft {
+            sheet,
+            revision: 0,
+            view: 0,
+            picks: vec![corner],
+            resolved: Vec::new(),
+            overall: false,
+            round_end: RoundEnd::Centre,
+            preview: None,
+            snap: None,
+        };
         assert!(draft.waits_for_second());
         let beside = Preview { at: Vec2::new(150.0, 143.0), marks: None, refused: None };
         assert!(!Draft { preview: Some(beside), ..draft }.waits_for_second(), "beside it, its length shows");
@@ -1297,5 +1379,72 @@ mod tests {
         let found = stroke_centre(&cubic);
         assert!(found.is_some_and(|c| c.dist(centre) < 0.01), "one cubic: {found:?}");
         assert_eq!(stroke_centre(&[Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }]), None);
+    }
+
+    /// Picked vertices pair with vertices (horizontal, vertical, aligned by pointer position),
+    /// straight edges (perpendicular), and circle centres (both orders), including on touching
+    /// bodies and component occurrences.
+    #[test]
+    fn vertex_picks_dimension_to_vertices_edges_and_circles() {
+        let (mut app, view, block) = block_in_a_component();
+        let bottom = edge_of(&app, |p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
+        let rim = edge_of(&app, |p| (p.z - 10.0).abs() < 1e-9 && ((p.x - 10.0).det_hypot(p.y - 15.0) - 3.0).abs() < 1e-6);
+        let vertex_pick = |p3: Vec3, p2: Vec2| Picked {
+            body: "Block".into(),
+            of: Of::Vertex { vertex: None, point: p3 },
+            path: vec![block],
+            shape: Shape::Point(p2),
+            stroke: Vec::new(),
+            turn: Turn::default(),
+            outline: None,
+            round: None,
+            ends: None,
+        };
+        let edge_pick = |index, shape| Picked {
+            body: "Block".into(),
+            of: Of::Edge(index),
+            path: vec![block],
+            shape,
+            stroke: Vec::new(),
+            turn: Turn::default(),
+            outline: None,
+            round: None,
+            ends: None,
+        };
+        let v_bl = vertex_pick(Vec3::new(0.0, 0.0, 0.0), Vec2::new(0.0, 0.0));
+        let v_tr = vertex_pick(Vec3::new(20.0, 0.0, 10.0), Vec2::new(20.0, 10.0));
+        let bot_edge = edge_pick(bottom, Shape::Straight([Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0)]));
+        let hole_rim = edge_pick(rim, Shape::Round(Vec2::new(10.0, 10.0)));
+
+        // Single vertex waits for a second pick.
+        assert!(kind_for(&app, 0, std::slice::from_ref(&v_bl), Vec2::new(10.0, 20.0)).is_none());
+
+        // Vertex-to-vertex: between ends -> aligned (sqrt(500)), pulled up past an end -> horizontal (20),
+        // pulled sideways past an end -> vertical (10).
+        let aligned = kind_for(&app, 0, &[v_bl.clone(), v_tr.clone()], Vec2::new(10.0, 25.0)).unwrap();
+        let added = add(&mut app, &view, aligned).unwrap();
+        assert!((added["value"].as_f64().unwrap() - 500.0_f64.sqrt()).abs() < 1e-6, "{added}");
+
+        let horiz = kind_for(&app, 0, &[v_bl.clone(), v_tr.clone()], Vec2::new(22.0, 30.0)).unwrap();
+        let added = add(&mut app, &view, horiz).unwrap();
+        assert!((added["value"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{added}");
+
+        let vert = kind_for(&app, 0, &[v_bl.clone(), v_tr.clone()], Vec2::new(35.0, 12.0)).unwrap();
+        let added = add(&mut app, &view, vert).unwrap();
+        assert!((added["value"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{added}");
+
+        // Vertex-to-edge (both orders): perpendicular distance from (20, 0, 10) to bottom edge z=0 -> 10.
+        for picks in [[v_tr.clone(), bot_edge.clone()], [bot_edge, v_tr.clone()]] {
+            let kind = kind_for(&app, 0, &picks, Vec2::new(30.0, 5.0)).unwrap();
+            let added = add(&mut app, &view, kind).unwrap();
+            assert!((added["value"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{added}");
+        }
+
+        // Vertex-to-circle centre (both orders): pulled up past the centre (10, 10) -> horizontal distance 10.
+        for picks in [[v_bl.clone(), hole_rim.clone()], [hole_rim, v_bl]] {
+            let kind = kind_for(&app, 0, &picks, Vec2::new(12.0, 25.0)).unwrap();
+            let added = add(&mut app, &view, kind).unwrap();
+            assert!((added["value"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{added}");
+        }
     }
 }

@@ -1098,28 +1098,71 @@ impl Document {
         };
         let mut last_err = DocError::Invalid(format!("edge {edge} of `{body_name}` has no corner uniquely named by its edges"));
         for incident in candidates {
-            if incident.len() < 2 {
-                continue;
-            }
-            if incident.len() <= MAX_VERTEX_EDGES {
-                match picker.meeting(body, &incident) {
-                    Ok(()) => return Ok(incident),
-                    Err(e) => last_err = e,
-                }
-            } else {
-                for &other in &incident {
-                    if other == edge {
-                        continue;
-                    }
-                    let pair = [edge, other];
-                    match picker.meeting(body, &pair) {
-                        Ok(()) => return Ok(pair.to_vec()),
-                        Err(e) => last_err = e,
-                    }
-                }
+            match picker.unique_meeting(body, &incident, Some(edge)) {
+                Ok(edges) => return Ok(edges),
+                Err(e) => last_err = e,
             }
         }
         Err(last_err)
+    }
+
+    /// Names the corner of `body` (placed through `path`) at topological vertex `vertex` (when the
+    /// view drew the uncut body) or design-space point `at`, returning a [`CornerPick`] for
+    /// `drawing.dimension.add`.
+    ///
+    /// Prefers [`CornerPick::Edges`] (1 lone open edge for `EdgeEnd::Alone`, #30320, or 2 to
+    /// [`MAX_VERTEX_EDGES`] named edges that meet uniquely) so a corner shared with a touching body
+    /// stays unambiguous (#25108). Falls back to [`CornerPick::Point`] using the model's exact
+    /// world point when the incident edges meet at more than one point (such as two halves of a
+    /// rim), allowing [`Document::corner_reference_drawn`] to disambiguate via `which_end`.
+    /// Returns `Err` when `body` has no corner there (such as a synthetic section-cut vertex).
+    pub fn vertex_corner_pick(&self, model: &Model, body: &str, path: &[u64], vertex: Option<usize>, at: Vec3) -> Result<CornerPick> {
+        if !at.is_finite() {
+            return Err(DocError::Invalid("a corner's coordinates must be finite".into()));
+        }
+        let mut picker = Picker::new(self, model, path);
+        let body_idx = picker.named(body, "corner")?;
+        let (world_at, all_count, incident, open_lone) = {
+            let b = picker.state.bodies.get(body_idx).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
+            let frame = self.body_frame_at(b, path)?;
+            let (local_at, world_at) = match vertex
+                .and_then(|v| b.body.vertex_point(v))
+                .map(|local| (local, apply_point(&frame, local)))
+                .filter(|(_, world)| world.dist(at) <= point_tolerance(at))
+            {
+                Some(pair) => pair,
+                None => {
+                    let back = mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("body `{body}` has no inverse placement")))?;
+                    (apply_point(&back, at), at)
+                }
+            };
+            let (all_edges, _) = edges_at_vertex(&b.body, local_at, point_tolerance(world_at));
+            let named = BodyEdges::new(b);
+            let incident: Vec<usize> = all_edges.iter().copied().filter(|&i| named.name(i).is_some()).collect();
+            let open_lone = all_edges.len() == 1
+                && matches!(
+                    incident.as_slice(),
+                    [edge] if b.body.topology().edge_vertices(*edge).is_some_and(|[start, end]| start != end)
+                );
+            (world_at, all_edges.len(), incident, open_lone)
+        };
+        if all_count == 0 {
+            return Err(DocError::Invalid(format!("body `{body}` has no corner at {}", crate::drawing::dimension::at(&EdgePick::Point(world_at)))));
+        }
+        let as_edges =
+            |edges: Vec<usize>| CornerPick::Edges(edges.into_iter().map(|index| EdgePick::Index { body: body.to_string(), index }).collect());
+        if open_lone {
+            return Ok(as_edges(incident));
+        }
+        if let Ok(edges) = picker.unique_meeting(body_idx, &incident, None) {
+            return Ok(as_edges(edges));
+        }
+        // Only fall back to a point pick when at least two edges meet (e.g. a 2-edge loop whose
+        // edges meet at both ends); a closed edge's lone seam vertex is not a corner.
+        if (2..=MAX_VERTEX_EDGES).contains(&all_count) {
+            return Ok(CornerPick::Point(world_at));
+        }
+        Err(DocError::Invalid(format!("body `{body}` has no uniquely named corner at {}", crate::drawing::dimension::at(&EdgePick::Point(world_at)))))
     }
 
     /// Whether the edge `pick` names is a circle or an arc, so its centre can stand in as a
@@ -1127,6 +1170,16 @@ impl Document {
     pub fn edge_is_round(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> bool {
         let mut picker = Picker::new(self, model, path);
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
+    }
+
+    /// Indices of all circle or arc edges on `body` (placed through `path`), computed in one pass
+    /// over `Picker` so hovering across many holes on a configured view never re-evaluates the
+    /// view's configuration per hole.
+    pub fn body_round_edges(&self, model: &Model, body: &str, path: &[u64]) -> Vec<usize> {
+        let mut picker = Picker::new(self, model, path);
+        let Ok(body_idx) = picker.named(body, "edge") else { return Vec::new() };
+        let count = picker.state.bodies.get(body_idx).map_or(0, |b| b.body.edge_count());
+        (0..count).filter(|&edge| picker.round(body_idx, edge).is_ok()).collect()
     }
 
     /// The outermost point, on `side` along the unit direction `along` of the design's frame, of the
@@ -4316,6 +4369,34 @@ impl<'a> Picker<'a> {
             0 => Err(DocError::Invalid("the corner's edges don't meet".into())),
             n => Err(DocError::Invalid(format!("the corner's edges meet at {n} points: give the corner as a point"))),
         }
+    }
+
+    /// A subset of `incident` (2 to [`MAX_VERTEX_EDGES`] edges of `body`) that meets at a single
+    /// unique point; when more than [`MAX_VERTEX_EDGES`] edges meet, tries pairs anchored on
+    /// `anchor` (or the first incident edge).
+    fn unique_meeting(&mut self, body: usize, incident: &[usize], anchor: Option<usize>) -> Result<Vec<usize>> {
+        if incident.len() < 2 {
+            return Err(DocError::Invalid("fewer than two named edges meet at this corner".into()));
+        }
+        if incident.len() <= MAX_VERTEX_EDGES {
+            self.meeting(body, incident)?;
+            return Ok(incident.to_vec());
+        }
+        let Some(first) = anchor.or_else(|| incident.first().copied()) else {
+            return Err(DocError::Invalid("no edges meet at this corner".into()));
+        };
+        let mut last_err = DocError::Invalid("no pair of edges uniquely names this corner".into());
+        for &other in incident {
+            if other == first {
+                continue;
+            }
+            let pair = [first, other];
+            match self.meeting(body, &pair) {
+                Ok(()) => return Ok(pair.to_vec()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 
     /// Body `body`'s `edges` as a reference names them: the body's name, the feature that made

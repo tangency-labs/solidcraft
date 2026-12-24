@@ -224,6 +224,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The dimension `request` asks for, added to the open drawing of `s`, and what inspect answers for it.
 fn added(s: &mut Session, request: AddParams) -> Result<Value> {
+    let (id, _) = add_record(s, request)?;
+    answer(s, ADD, id)
+}
+
+/// Adds the dimension `request` asks for to the open drawing of `s` and returns its id and the
+/// initial [`Resolved`] measurement (when already computed by [`placed`]), without running
+/// [`answer`]'s layout and JSON serialization so [`preview_scene`] lays it out only once.
+fn add_record(s: &mut Session, request: AddParams) -> Result<(u64, Option<Resolved>)> {
     let mut record = Drawing::clone(s.drawing(ADD)?);
     let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
@@ -236,6 +244,14 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     // Which bodies this view draws, before the picks borrow `s`. A corner two bodies share is the
     // one the view draws (#25952). A view that can't be resolved keeps today's errors.
     let drawn = crate::drawing_view::drawn_view(s, &record, view).ok();
+    // Resolve picks on the view's evaluated configuration session when the view rebuilds a
+    // different configuration/model state (`choice.evaluates()`). Exploded and posed views only
+    // move the design's existing parts, and callers pass design-space coordinates against `s`.
+    let mut sessions = crate::drawing_view::ViewSessions::new(s);
+    let from: &Session = match record.resolve_view(view).ok().map(|v| sessions.choice(&v)) {
+        Some(choice) if choice.evaluates() => sessions.drawing(&choice).map_or(&*s, |(from, _)| from),
+        _ => &*s,
+    };
     // A point picked where no corner is can end at a circle's or an arc's outermost point along the
     // dimension's own direction (#28247): the way the view shows that direction, in the model.
     let along = match &request.kind {
@@ -248,8 +264,8 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         }
         _ => None,
     };
-    let names = Names { s, drawn: drawn.as_ref(), cmd: ADD, along };
-    let (doc, model) = (&s.doc, &s.model);
+    let names = Names { s: from, drawn: drawn.as_ref(), cmd: ADD, along };
+    let (doc, model) = (&from.doc, &from.model);
     let edge = |e: &EdgeParam| names.edge(e);
     let corner = |c: &CornerParam| names.corner(c);
     let face = |f: &FaceParam| names.face(f);
@@ -357,7 +373,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         fit_sheet,
         clear_face_ends,
     };
-    let (mut dimension, _) = placed(s, &mut record, ADD, new)?.map_err(Refused::error)?;
+    let (mut dimension, resolved) = placed(s, &mut record, ADD, new)?.map_err(Refused::error)?;
     let id = dimension.id;
     // Placed where the pointer puts its text, by the drag that moves a placed one.
     if let Some(drag) = drag {
@@ -369,7 +385,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         d.add_dimensions([Arc::new(dimension)]);
         Ok(())
     })?;
-    answer(s, ADD, id)
+    Ok((id, resolved))
 }
 
 /// How `drawing.dimension.add` names what its picks pick, each on its own occurrence path: a corner
@@ -554,10 +570,9 @@ pub(crate) fn placed(
         && read.first().is_some_and(|r| diameter_by_default(&r.points))
     {
         *diameter = true;
-        if fit_sheet {
-            // The diameter's value and symbol determine the bounds of its text.
-            read = resolve(&dimension)?;
-        }
+        // Always refresh the reading after flipping to diameter so callers that reuse
+        // `placed`'s `Resolved` (such as `preview_scene`) show `Ø` instead of the pre-flip `R`.
+        read = resolve(&dimension)?;
     }
     if let Some(resolved) = read.first()
         && let Err(why) = super::drawing_break::check_dimension_anchors(record, &dimension, resolved, cmd)
@@ -1977,14 +1992,18 @@ pub(super) fn alone_scene(paper: &crate::drawing_dimension_paper::OnPaper, centr
 pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
     let request: AddParams = crate::schema::read(ADD, params)?;
     let mut copy = s.scratch_for_preview();
-    let reply = added(&mut copy, request)?;
-    let id = reply["dimension"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
+    let (id, resolved) = add_record(&mut copy, request)?;
     let d = copy.drawing(ADD)?.clone();
     let dimension = d.dimension(id).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
-    let resolved = crate::drawing_view::ViewSessions::new(&copy)
-        .read_on(&d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
-        .map_err(|e| bad(ADD, e.to_string()))?;
-    let r = resolved.into_iter().next().ok_or_else(|| bad(ADD, "the dimension wasn't read"))?;
+    let r = match resolved {
+        Some(r) => r,
+        None => crate::drawing_view::ViewSessions::new(&copy)
+            .read_on(&d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+            .map_err(|e| bad(ADD, e.to_string()))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| bad(ADD, "the dimension wasn't read"))?,
+    };
     alone_on_sheet(&copy, &d, dimension, &r).map(|(.., scene)| scene).map_err(|why| bad(ADD, why.unwrap_or_else(|| NO_PLACE.to_string())))
 }
 
@@ -2092,6 +2111,53 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
     let round = from.doc.face_round(&from.model, &face)?;
     let outline = (round == RoundFace::Cylinder).then(|| cylinder_outline(from, &face, &basis, &on, at_mm)).flatten();
     Some(PickedOutline { round, outline, ends })
+}
+
+/// Runs `f` on the session that draws `view` of the open drawing, falling back to `s` when no open
+/// drawing or matching view exists (for example in unit tests without a drawing view).
+fn with_view_session<R>(s: &Session, view: u64, f: impl FnOnce(&Session) -> R) -> R {
+    if let Ok(d) = s.drawing(ADD)
+        && d.view(view).is_some()
+    {
+        let mut sessions = crate::drawing_view::ViewSessions::new(s);
+        return f(sessions.of_view(d, view));
+    }
+    f(s)
+}
+
+/// Names the corner of `body` (placed through `path`) at topological vertex `vertex` or
+/// design-space point `at` on the session that draws `view`, so picking a vertex on a view of a
+/// non-active configuration resolves against that configuration rather than the active design.
+/// Falls back to `s` when no open drawing or matching view is present (for example in unit tests).
+pub fn picked_vertex_corner(s: &Session, view: u64, body: &str, path: &[u64], vertex: Option<usize>, at: Vec3) -> Option<CornerPick> {
+    with_view_session(s, view, |from| from.doc.vertex_corner_pick(&from.model, body, path, vertex, at).ok())
+}
+
+/// Names one end of edge `index` of `body` (placed through `path`) as a [`CornerPick`] on the
+/// session that draws `view`: preferring incident edges (#25108) at an end inside a detail region
+/// (#37054), falling back to the edge's start point, or to its centre when the edge is a round
+/// edge seen edge-on (#25581).
+pub fn picked_edge_end(s: &Session, view: u64, body: &str, index: usize, path: &[u64]) -> Option<CornerPick> {
+    let ends = ends_to_measure(s, view, body, index, path);
+    let pick = EdgePick::Index { body: body.to_owned(), index };
+    with_view_session(s, view, |from| {
+        if let Ok(edges) = from.doc.edge_corner_edges(&from.model, &pick, path, &ends) {
+            return Some(CornerPick::Edges(edges.into_iter().map(|index| EdgePick::Index { body: body.to_owned(), index }).collect()));
+        }
+        if let Ok(line) = from.doc.edge_line(&from.model, &pick, path)
+            && let Some(&at) = ends.first().and_then(|&end| line.get(end))
+        {
+            return Some(CornerPick::Point(at));
+        }
+        from.doc.edge_is_round(&from.model, &pick, path).then_some(CornerPick::Centre(pick))
+    })
+}
+
+/// Indices of all circle or arc edges on `body` (placed through `path`) in the model that draws
+/// `view`, computed once per body so hovering across many holes never re-evaluates a non-active
+/// configuration on every pointer move.
+pub fn picked_body_round_edges(s: &Session, view: u64, body: &str, path: &[u64]) -> Vec<usize> {
+    with_view_session(s, view, |from| from.doc.body_round_edges(&from.model, body, path))
 }
 
 /// The outermost point of circle or arc edge `edge` of body `body` (placed through `path`) along
