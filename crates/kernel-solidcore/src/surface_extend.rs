@@ -525,6 +525,9 @@ fn continued(
     // Each grown face may add edges of its own (a neighbour kept and a piece carried on beside
     // it); every edge the body had stays one edge, each side two faces shared shared again.
     let mut added = 0usize;
+    // the ends of the sides two grown faces share where each kept the side and added a piece of
+    // its own past it: by (side, its vertex there), the faces that did
+    let mut past: BTreeMap<(usize, u32), BTreeSet<usize>> = BTreeMap::new();
     let mut grew = Vec::new();
     for (faces, kept) in groups.iter().zip(rests) {
         let mut pieces = Vec::new();
@@ -543,6 +546,13 @@ fn continued(
                 None => one_face(&alone, &points, distance, mode, Measure::AtMiddle)?,
             };
             added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
+            for &e in edges {
+                for (side, at) in next_to(r, f, e)? {
+                    if record_edge(r, side)?.uses.len() == 2 && keeps_corner(r, at, &longer, &alone)? {
+                        past.entry((side, at)).or_default().insert(f);
+                    }
+                }
+            }
             pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
             // The face's own edges it grew past, picked on it alone as `one_face` picked them. The
             // sewing below moves no face, so `longer` is the face as the result keeps it. Where
@@ -555,6 +565,10 @@ fn continued(
         pieces.extend(kept);
         shells.push(pieces);
     }
+    // Two faces that grow along a side they share (a tube split round, its arcs) each add the
+    // piece past it, and the sewing makes one edge of the two.
+    let twice = past.values().filter(|faces| faces.len() > 1).count();
+    let added = added.saturating_sub(twice);
     // Only faces that shared an edge are sewn together: an extension that reaches another part
     // of the body leaves the two as they are, each face its own.
     if !free.is_empty() {
@@ -613,6 +627,15 @@ fn continued(
     };
     sewn_along(body, &out, &along, &grow, &splits)?;
     Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew))
+}
+
+/// Whether the grown face `longer` still has a vertex where vertex `at` of `r` was: the side that
+/// ended there was kept and a piece carried on beside it, not lengthened as one edge. `alone` is
+/// the face before it grew.
+fn keeps_corner(r: &brep::Brep, at: u32, longer: &Body, alone: &Body) -> Result<bool> {
+    let p = r.vertices.get(at as usize).map(|v| v.point).ok_or_else(|| failed("extend", format!("no vertex {at}")))?;
+    let tol = on_tolerance(longer, alone);
+    Ok(longer.record().vertices.iter().any(|v| v.point.dist(p) <= tol))
 }
 
 /// Refuses `distance` where the edges of `body` nearest `at`, continued naturally, would wrap
@@ -3456,15 +3479,18 @@ mod tests {
         }
     }
 
-    /// The half tube drawn as two quarter arcs, -90° to 0° and 0° to 90°: each face is all of its own
+    /// The half tube sewn from two sheets, a quarter arc each, -90° to 0° and 0° to 90°: each face is all of its own
     /// quarter of the cylinder, no closed one. Its side at y = -10 has the same half turn, 10 π,
     /// before it comes to the other face's. That is past nothing of its own surface, which has
     /// three quarters of a turn left, so 32 is refused naming the distance that fits, and it builds:
     /// 20 (10 π + that) in area.
     #[test]
-    fn a_half_tube_of_two_drawn_arcs_names_the_distance_that_fits() {
-        let quarter = |start: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: PI / 2.0 };
-        let tube = crate::extrude_sheet(&Plane::XY, &[vec![quarter(-PI / 2.0), quarter(0.0)]], 0.0, 20.0).unwrap();
+    fn a_half_tube_of_two_sewn_quarters_names_the_distance_that_fits() {
+        let quarter = |start: f64| {
+            let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: PI / 2.0 }];
+            crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap()
+        };
+        let tube = crate::stitch(&[&quarter(-PI / 2.0), &quarter(0.0)], 0.0).unwrap();
         assert_eq!(tube.face_count(), 2);
         let at = [Vec3::new(0.0, -10.0, 10.0)];
         let e = extend_surface(&tube, &at, &natural(32.0)).unwrap_err().to_string();
@@ -3492,9 +3518,10 @@ mod tests {
         let fits = solidcraft_kernel_api::fit::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
         assert!(fits <= 5.0 * PI && 5.0 * PI - fits < 1e-3, "{e}");
         for d in [15.0, fits] {
-            let out = extend_surface(&tube, &at, &natural(d)).unwrap();
+            let out = extend_surface(&tube, &at, &natural(d)).unwrap_or_else(|e| panic!("{d}: {e}"));
             let want = 20.0 * (10.0 * PI + 2.0 * d);
             assert!(rel(area(&out), want) < 1e-6, "{d}: {} vs {want}", area(&out));
+            assert_eq!(out.face_count(), 4);
         }
     }
 
