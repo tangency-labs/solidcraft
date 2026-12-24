@@ -430,7 +430,7 @@ impl Role {
         let copied: Option<Vec<String>> = text
             .split(':')
             .enumerate()
-            .map(|(k, part)| match part.strip_prefix('F').and_then(number::<u64>) {
+            .map(|(k, part)| match part.strip_prefix('F').and_then(lexer::number::<u64>) {
                 Some(id) if k > 0 => f(FeatureId(id), place).map(|id| format!("F{}", id.0)),
                 _ => Some(part.to_string()),
             })
