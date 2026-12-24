@@ -1958,6 +1958,12 @@ pub fn start_export(app: &mut SolveApp, id: &str) -> bool {
     true
 }
 
+/// The status line once a flat pattern's DXF or bend table is written.
+pub(crate) fn report_flat(app: &mut SolveApp, path: &str, _result: &Value) {
+    let shown = crate::display_user_path(path);
+    app.set_localized_status(format!("Exported {shown}"), false);
+}
+
 /// `dxf`: the DXF's choices (with `hardware_notes`, a note beside each press-in hardware hole);
 /// none: the bend table.
 pub(crate) fn export_flat(app: &mut SolveApp, body: &str, dxf: Option<DxfExportOptions>) -> String {
@@ -1989,9 +1995,11 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
                 params["profile"] = json!(profile);
             }
             match app.run(command, params) {
-                Ok(_) => {
+                // Waiting for the rebuild: the status line says so, and it is said when written.
+                Ok(r) if crate::file_load::waits_for_rebuild(&r) => format!("Waiting to export {}", crate::display_user_path(&path)),
+                Ok(r) => {
                     let shown = crate::display_user_path(&path);
-                    app.set_localized_status(format!("Exported {shown}"), false);
+                    report_flat(app, &path, &r);
                     format!("Saved {shown}")
                 }
                 Err(e) => e,
