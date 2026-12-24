@@ -139,14 +139,16 @@ impl CombBodyPick {
     /// What is picked at `at`; `on` is the point of the picked edge or face itself nearest to it.
     fn new(body: &ModelBody, path: Vec<u64>, name: Option<&String>, at: Vec3, on: Vec3) -> Self {
         let local_at = solidcraft_doc::mat_inverse(&body.source_transform).map(|m| solidcraft_doc::apply_point(&m, on));
-        Self { body: body.definition_name().into(), path, name: name.filter(|n| !n.is_empty()).cloned(), pieces: 1, at, local_at }
+        Self { body: body.definition_name().into(), path, name: name.filter(|n| !n.is_empty()).cloned(), at, local_at }
     }
 
     fn placed_body<'a>(&self, world: &'a ModelState, names: Option<&PlacedNames>) -> Option<&'a ModelBody> {
         let name = match names {
             Some(names) => names.get(&(self.body.clone(), self.path.clone())).or_else(|| {
-                // A placement moved into another component has a new path that ends in it.
-                let mut moved = names.iter().filter(|((body, path), _)| *body == self.body && path.last() == self.path.last());
+                // A placement put into another component, or taken out of one, has a path that ends
+                // in the old one, or the old one in it. Another copy's path does neither.
+                let regrouped = |path: &Vec<u64>| path.ends_with(&self.path) || self.path.ends_with(path);
+                let mut moved = names.iter().filter(|((body, path), _)| *body == self.body && regrouped(path));
                 moved.next().filter(|_| moved.next().is_none()).map(|(_, name)| name)
             })?,
             None if self.path.is_empty() => &self.body,
@@ -229,7 +231,7 @@ fn pick_teeth(world: &ModelState, pick: &CombPick, body: Option<&ModelBody>, den
             let Some(body) = body.filter(|b| !b.body.is_mesh()) else { return Ok(None) };
             let at = target.point_on_placement(body);
             let edge = if let Some(name) = &target.name {
-                named_comb_edge(body, name, target.pieces, at)
+                named_comb_edge(body, name, at)
             } else {
                 crate::kernel::comb_edge_near(&body.body, at)?.filter(|(d, _)| *d <= unnamed_pick_reach(body)).map(|(_, edge)| edge)
             };
@@ -264,27 +266,21 @@ fn whole_edge_name(name: &str) -> &str {
     name.rsplit_once('~').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(name, |(whole, _)| whole)
 }
 
-/// How many edges of `body` have `name` but for the piece's number.
-fn edge_pieces(names: &[String], name: &str) -> usize {
-    names.iter().filter(|n| whole_edge_name(n) == whole_edge_name(name)).count()
-}
-
-/// The edge of `body` named `name`, one of `pieces` when it was picked. The pieces of a cut edge
-/// are numbered again when one of them goes, so the piece `at` still lies on comes first, and
-/// the number is read only while there are as many as before.
-fn named_comb_edge(body: &ModelBody, name: &str, pieces: usize, at: Vec3) -> Option<usize> {
+/// The edge of `body` named `name`. The pieces of a cut edge are numbered again when one goes or
+/// comes, so a numbered name is only good for the piece `at` still lies on.
+fn named_comb_edge(body: &ModelBody, name: &str, at: Vec3) -> Option<usize> {
     /// The saved point is on the edge's exact curve, so only rounding takes it off.
     const ON_EDGE: f64 = 1e-6;
+    let whole = whole_edge_name(name);
     let names = naming::edge_names(body);
-    let same = edge_pieces(&names, name);
-    if same == 0 {
+    if !names.iter().any(|n| whole_edge_name(n) == whole) {
         // Saved by a name its faces had before.
         return naming::locate_edge(body, name, at).ok().filter(|hit| hit.verified).map(|hit| hit.edge);
     }
     let through = crate::kernel::comb_edge_near(&body.body, at).ok().flatten().filter(|(d, _)| *d <= ON_EDGE).map(|(_, edge)| edge);
     through
-        .filter(|&edge| names.get(edge).is_some_and(|n| whole_edge_name(n) == whole_edge_name(name)))
-        .or_else(|| names.iter().position(|n| n == name).filter(|_| same == pieces))
+        .filter(|&edge| names.get(edge).is_some_and(|n| whole_edge_name(n) == whole))
+        .or_else(|| names.iter().position(|n| n == name).filter(|_| name == whole))
 }
 
 fn named_comb_face(body: &ModelBody, name: &str) -> Option<usize> {
@@ -371,9 +367,7 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
             let (body, edge) = nearest_edge(world, at)?.ok_or_else(|| bad(cmd, "no edge there"))?;
             let names = naming::edge_names(body);
             let on = crate::kernel::edge_closest_point(&body.body, edge, at)?.unwrap_or(at);
-            let mut target = CombBodyPick::new(body, path_of(body)?, names.get(edge), at, on);
-            target.pieces = target.name.as_ref().map_or(1, |name| edge_pieces(&names, name));
-            picks.push(CombPick::Edge { target });
+            picks.push(CombPick::Edge { target: CombBodyPick::new(body, path_of(body)?, names.get(edge), at, on) });
         }
         if !faces.is_empty() {
             let count = match p.get("count") {
@@ -1145,6 +1139,10 @@ mod tests {
             for [foot, _] in after.teeth.iter().flatten() {
                 assert!(foot.x > 12.05 - 1e-9 && foot.x < 32.0 + 1e-9, "{picked}: {foot:?} is off the second piece");
             }
+            // Three pieces again, as when it was picked, and none of them is the one that went.
+            notch(&mut s, 45.0, 46.0);
+            assert_eq!(s.comb().unwrap().teeth, after.teeth, "{picked}");
+            s.execute("edit.undo", &json!({})).unwrap();
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(s.comb().unwrap().teeth, before.teeth, "{picked}");
         }
@@ -1158,6 +1156,24 @@ mod tests {
         s.execute("component.create", &json!({"name": "Group", "activate": false})).unwrap();
         s.execute("occurrence.reparent", &json!({"occurrence": "Part:2", "parent": "Group"})).unwrap();
         assert_comb_radius(&s.comb().unwrap(), 30.0, 5.0, false);
+    }
+
+    /// Two copies of a subassembly hold the same inner placement: when the copy a comb was picked
+    /// in goes, the comb goes, and is not drawn on the other.
+    #[test]
+    fn a_comb_in_a_deleted_subassembly_is_not_drawn_in_the_other_copy() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Sub"})).unwrap();
+        s.execute("component.create", &json!({"name": "Part", "parent": "Sub"})).unwrap();
+        s.execute("solid.cylinder", &json!({"body_name": "Tube", "radius": 5, "height": 20})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("occurrence.copy", &json!({"component": "Sub", "translate": [30, 0, 0]})).unwrap();
+        s.execute("inspect.curvature_comb", &json!({"edges": [[35, 0, 20]], "density": 8})).unwrap();
+        assert_comb_radius(&s.comb().unwrap(), 30.0, 5.0, false);
+        s.execute("selection.delete", &json!({"occurrences": ["Sub:2"]})).unwrap();
+        let gone = s.comb().unwrap();
+        assert!(gone.teeth.is_empty());
+        assert_eq!(gone.issues.len(), 1);
     }
 
     #[test]

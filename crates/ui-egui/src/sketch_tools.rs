@@ -617,7 +617,10 @@ fn combs(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj) {
         return;
     }
     let Some(shown) = app.session.comb() else { return };
-    if let Some(issues) = shown.take_notice() {
+    // A message with an Undo button stays until it is read: the notice waits for it.
+    if !app.status_undo
+        && let Some(issues) = shown.take_notice()
+    {
         let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
         let message = issues.iter().map(|issue| issue.message(locale)).collect::<Vec<_>>().join(" ");
         app.set_localized_status(message, true);
