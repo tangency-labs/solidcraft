@@ -4590,12 +4590,17 @@ fn material_at(
     })
 }
 
-/// The points `off` from face `f` of `b` on both its sides, at every point
-/// [`face::interior_line_samples`] gives.
-fn points_beside(k: &Kernel, b: &mut Brep, f: FaceId, off: f64) -> Result<Vec<Point3>> {
+/// The points `off` from face `f` of `b` on both its sides: beside one point of its inside when
+/// `one`, else beside every point [`face::interior_line_samples`] gives.
+fn points_beside(k: &Kernel, b: &mut Brep, f: FaceId, off: f64, one: bool) -> Result<Vec<Point3>> {
     k.check_cancelled(OP)?;
+    let on_face = if one {
+        vec![face::calculate_an_internal_point(k, b, f)?]
+    } else {
+        face::interior_line_samples(k, b, f, 0.45)?
+    };
     let mut out = Vec::new();
-    for p in face::interior_line_samples(k, b, f, 0.45)? {
+    for p in on_face {
         let (_, normal) = interior_face_sides(k, b, f, p)?;
         let step = normal.unitize_or_z() * off;
         out.extend([p + step, p - step]);
@@ -4603,11 +4608,39 @@ fn points_beside(k: &Kernel, b: &mut Brep, f: FaceId, off: f64) -> Result<Vec<Po
     Ok(out)
 }
 
-/// Not upstream (#35742): the faces [`faces_left_in_the_outside`] finds, when the operands
-/// themselves prove that none of them bounds material of the result; none of them otherwise.
-/// It runs before `delete` goes, while both operands still stand: `other` as it is, the first
-/// one in a copy of `primary` less the faces the merge has put in (those not in `before`, which
-/// holds the first operand's faces with the material on their sides).
+/// Not upstream (#35742): the operands as they stood before the merge deleted its faces, for
+/// [`sheets_bounding_nothing`].
+struct Stood {
+    /// The first operand with the faces the merge had put in.
+    first: Brep,
+    /// The second operand.
+    second: Brep,
+    /// The faces the deletion leaves in the outside ([`faces_left_in_the_outside`]).
+    left: BTreeSet<FaceId>,
+}
+
+/// Copies of the operands when `delete` leaves faces in the outside, `None` when it leaves none,
+/// as in nearly every Boolean.
+///
+/// # Errors
+///
+/// Those of the topology walks and the copies.
+fn stood_before(primary: &Brep, other: &Brep, delete: &[FaceId]) -> Result<Option<Stood>> {
+    let left = faces_left_in_the_outside(primary, delete)?;
+    if left.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Stood {
+        first: primary.clone_for_trial_keeping_definitions()?,
+        second: other.clone_for_trial_keeping_definitions()?,
+        left: left.into_iter().collect(),
+    }))
+}
+
+/// Not upstream (#35742): whether the operands themselves prove that none of the faces the
+/// deletion leaves in the outside bounds material of the result. The operands are read as they
+/// `stood`: the second as it is, the first less the faces the merge has put in (those not in
+/// `before`, which holds the first operand's faces with the material on their sides).
 ///
 /// A stray sheet and the faces of a piece whose material has leaked into the outside look the
 /// same in the result: the outside on both sides, and open void round each face once it alone
@@ -4626,56 +4659,42 @@ fn points_beside(k: &Kernel, b: &mut Brep, f: FaceId, off: f64) -> Result<Vec<Po
 /// point tested. One face that isn't proved therefore keeps them all, and the result is refused
 /// for them where it is not a closed solid.
 ///
-/// What stays must show material by the same test, at one point at least. A result thinner than
-/// that all over is a sliver the operands' tolerances leave open, and dropping sheets from it
-/// would only make it look closed.
+/// What stays (`stays`, the result's other faces) must show material by the same test, at one
+/// point at least. A result thinner than that all over is a sliver the operands' tolerances leave
+/// open, and dropping sheets from it would only make it look closed.
+///
+/// One point of every face is asked before the many: material at one refutes a leaked piece, and
+/// shows that of what stays.
 ///
 /// # Errors
 ///
 /// Those of the copies, the topology walks and the removal of the faces; cancellation.
 fn sheets_bounding_nothing(
     kernels: &mut BooleanKernels<'_>,
-    primary: &Brep,
-    other: &Brep,
+    stood: Stood,
     before: &[SideMaterials],
-    delete: &[FaceId],
+    stays: &[FaceId],
     operation: BooleanOperation,
-) -> Result<BTreeSet<FaceId>> {
+) -> Result<bool> {
     use crate::geom::tol::{brep_zone_tol_3d, xsect_tol_3d_from_zones, SmallTopoType};
-    let left = faces_left_in_the_outside(primary, delete)?;
-    if left.is_empty() {
-        return Ok(BTreeSet::new());
-    }
+    let Stood {
+        first: mut faced,
+        mut second,
+        left,
+    } = stood;
     let zone = |k: &Kernel, b: &Brep| brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let off = 2.0
         * xsect_tol_3d_from_zones(
             kernels.primary,
-            zone(kernels.primary, primary),
-            zone(kernels.other(), other),
+            zone(kernels.primary, &faced),
+            zone(kernels.other(), &second),
         );
-    let mut first = primary.clone_for_trial_keeping_definitions()?;
-    let mut second = other.clone_for_trial_keeping_definitions()?;
-    let mut beside = Vec::new();
-    for &f in &left {
-        let points = points_beside(kernels.primary, &mut first, f, off)?;
-        if points.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-        beside.extend(points);
-    }
-    // the other faces that stay, for the material they must show below
-    let gone: BTreeSet<FaceId> = delete.iter().chain(&left).copied().collect();
-    let mut around = Vec::new();
-    for f in bp::faces(&first, None)? {
-        if !gone.contains(&f) {
-            around.extend(ignored(points_beside(kernels.primary, &mut first, f, off))?);
-        }
-    }
     let own: BTreeSet<FaceId> = before.iter().map(|&(f, _)| f).collect();
-    let put_in: Vec<FaceId> = bp::faces(&first, None)?
+    let put_in: Vec<FaceId> = bp::faces(&faced, None)?
         .into_iter()
         .filter(|f| !own.contains(f))
         .collect();
+    let mut first = faced.clone_for_trial_keeping_definitions()?;
     crate::topology::brep::p5::remove_faces(kernels.primary, &mut first, true, &put_in)?;
     // the regions the removal joined again are told by the sides of the operand's own faces
     let mut first_material: BTreeMap<RegionId, Option<bool>> = BTreeMap::new();
@@ -4713,17 +4732,37 @@ fn sheets_bounding_nothing(
         )?;
         Ok(material_of_result(operation, in_first, in_second))
     };
-    for at in beside {
-        if material_beside(kernels, at)? != Some(false) {
-            return Ok(BTreeSet::new());
+    // one point can refute, never prove: with no class there, the many below decide
+    for &f in &left {
+        let beside = ignored(points_beside(kernels.primary, &mut faced, f, off, true))?;
+        for at in beside.into_iter().flatten() {
+            if ignored(material_beside(kernels, at))?.flatten() == Some(true) {
+                return Ok(false);
+            }
         }
     }
-    for at in around.into_iter().flatten() {
-        if ignored(material_beside(kernels, at))?.flatten() == Some(true) {
-            return Ok(left.into_iter().collect());
+    for &f in &left {
+        let beside = points_beside(kernels.primary, &mut faced, f, off, false)?;
+        if beside.is_empty() {
+            return Ok(false);
+        }
+        for at in beside {
+            if material_beside(kernels, at)? != Some(false) {
+                return Ok(false);
+            }
         }
     }
-    Ok(BTreeSet::new())
+    for one in [true, false] {
+        for &f in stays {
+            let beside = ignored(points_beside(kernels.primary, &mut faced, f, off, one))?;
+            for at in beside.into_iter().flatten() {
+                if ignored(material_beside(kernels, at))?.flatten() == Some(true) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (#35742): whether `b` without the faces `sheets` is closed and every solid of it
@@ -5170,19 +5209,11 @@ fn editing_stages(
     } else {
         Vec::new()
     };
-    // a failed proof is none: what it would have proved stays
-    let sheets_proved = if regularized {
-        ignored(sheets_bounding_nothing(
-            kernels,
-            primary,
-            other,
-            &before,
-            &faces.delete,
-            operation,
-        ))?
-        .unwrap_or_default()
+    // a copy that can't be made gives no proof: what it would have proved stays
+    let stood = if regularized {
+        ignored(stood_before(primary, other, &faces.delete))?.flatten()
     } else {
-        BTreeSet::new()
+        None
     };
     let joined = joined_without_data(primary, intersector, attributes, &faces.delete)?;
     intersector.delete_faces(
@@ -5269,28 +5300,46 @@ fn editing_stages(
     // are provisional during extrusion and cannot prove this. The faces of a piece that leaked
     // into the outside pass for sheets one by one, so none goes unless the operands proved of
     // every face in the outside that it bounds nothing (`sheets_bounding_nothing`).
-    if !sheets_proved.is_empty()
-        && bp::regions(primary, None)?
-            .into_iter()
-            .any(|r| primary.region(r).is_ok_and(|r| r.is_void() == 0))
-    {
+    // Asked in the order of their cost: a result with no solid region, or with other faces in the
+    // outside than those the deletion was seen to leave there, is not looked at further.
+    if let Some(stood) = stood {
         let outside = primary.infinite_region();
-        let mut sheets = Vec::new();
-        let mut all_proved = true;
+        let (mut loose, mut stays) = (Vec::new(), Vec::new());
         for f in bp::faces(primary, None)? {
-            if face::face_side_regions(primary, f)? != [outside, outside] {
-                continue;
-            }
-            all_proved &= sheets_proved.contains(&f);
-            if ignored(void_sided_sheet(kernels.primary, primary, f))? == Some(true) {
-                sheets.push(f);
+            if face::face_side_regions(primary, f)? == [outside, outside] {
+                loose.push(f);
+            } else {
+                stays.push(f);
             }
         }
-        if all_proved
-            && !sheets.is_empty()
-            && encloses_material_without(kernels.primary, primary, &sheets)?
+        let seen = stood.left.iter().filter(|&&f| primary.face(f).is_ok());
+        let as_seen = seen.count() == loose.len() && loose.iter().all(|f| stood.left.contains(f));
+        let solid = bp::regions(primary, None)?
+            .into_iter()
+            .any(|r| primary.region(r).is_ok_and(|r| r.is_void() == 0));
+        if solid
+            && as_seen
+            && !loose.is_empty()
+            && !stays.is_empty()
+            && ignored(sheets_bounding_nothing(
+                kernels, stood, &before, &stays, operation,
+            ))? == Some(true)
         {
-            intersector.delete_faces(kernels, primary, attributes, &sheets, Some(&keep_wires))?;
+            let mut sheets = Vec::new();
+            for f in loose {
+                if ignored(void_sided_sheet(kernels.primary, primary, f))? == Some(true) {
+                    sheets.push(f);
+                }
+            }
+            if !sheets.is_empty() && encloses_material_without(kernels.primary, primary, &sheets)? {
+                intersector.delete_faces(
+                    kernels,
+                    primary,
+                    attributes,
+                    &sheets,
+                    Some(&keep_wires),
+                )?;
+            }
         }
     }
     if options.boolean_post_process
