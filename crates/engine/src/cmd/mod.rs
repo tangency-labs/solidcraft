@@ -173,6 +173,7 @@ pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
 pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
+pub use drawing_dimension::ends_to_measure as drawing_ends_to_measure;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
@@ -236,6 +237,7 @@ pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;
 pub(crate) use features_more::coil_placed_edge;
+pub use features_more::coil_sizing_holds;
 pub(crate) use features_more::side_point;
 pub(crate) use features_more::sketch_frame_id;
 pub(crate) use file::GEOMETRY_MESSAGE;
@@ -373,6 +375,7 @@ pub(crate) mod open_saved_model;
 mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
+pub(crate) mod piece_names;
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;
@@ -514,7 +517,10 @@ pub mod state;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
-pub use surface_tspline::net as tspline_net;
+pub use surface_tspline::{
+    feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
+    whole as tspline_whole,
+};
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
