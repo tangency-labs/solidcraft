@@ -32,6 +32,8 @@ use tree::Tree;
 pub const MAX_LEVELS: usize = 30;
 /// Most parts placed, each repetition of a subassembly counted with all that is in it.
 pub const MAX_PLACEMENTS: usize = 100_000;
+/// Most files named, each counted for every part that names it.
+const MAX_FILES_NAMED: usize = 1_000_000;
 /// Longest name kept, in characters.
 const MAX_NAME: usize = 500;
 
@@ -267,6 +269,35 @@ fn counted(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// Things a message names: how many there are, and the first [`Named::LISTED`] by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Named {
+    pub count: usize,
+    pub first: Vec<String>,
+}
+
+impl Named {
+    const LISTED: usize = 20;
+
+    /// One more, called `name`.
+    pub fn add(&mut self, name: impl FnOnce() -> String) {
+        self.count = self.count.saturating_add(1);
+        if self.first.len() < Self::LISTED {
+            self.first.push(name());
+        }
+    }
+}
+
+impl std::fmt::Display for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.first.join(", "))?;
+        match self.count.saturating_sub(self.first.len()) {
+            0 => Ok(()),
+            more => write!(f, " and {more} more"),
+        }
+    }
+}
+
 /// `N` finite numbers with space or commas between them, as the file writes a vector or a matrix.
 fn numbers<const N: usize>(text: &str) -> Option<[f64; N]> {
     let mut out = [0.0; N];
@@ -282,6 +313,8 @@ struct View {
     node: usize,
     version: usize,
     part: usize,
+    /// The geometric model its shape is in.
+    model: Option<usize>,
 }
 
 struct Reading<'a> {
@@ -289,6 +322,8 @@ struct Reading<'a> {
     by_uid: HashMap<&'a str, usize>,
     /// The unit positions are in where their coordinate space names none.
     default_unit: Option<LengthUnit>,
+    /// The unit of each coordinate space looked at so far.
+    units: HashMap<usize, Option<LengthUnit>>,
     /// Positions read as millimetres because the file names no unit for them.
     unitless: usize,
     /// Axis placements whose reference direction has no length.
@@ -305,7 +340,16 @@ impl<'a> Reading<'a> {
                 by_uid.entry(uid).or_insert(node);
             }
         }
-        Self { tree, by_uid, default_unit: None, unitless: 0, no_direction: 0, skipped: tree.passed.clone(), warnings: Vec::new() }
+        Self {
+            tree,
+            by_uid,
+            default_unit: None,
+            units: HashMap::new(),
+            unitless: 0,
+            no_direction: 0,
+            skipped: tree.passed.clone(),
+            warnings: Vec::new(),
+        }
     }
 
     fn run(mut self) -> Result<Read> {
@@ -324,7 +368,7 @@ impl<'a> Reading<'a> {
         let views = self.views(&objects);
         let usages = self.usages(&views)?;
         let placed = nesting(&usages, |view| self.label(views.get(view)))?;
-        let shapes = self.shapes(&views);
+        let shapes = self.shapes(&views)?;
         let tops = self.tops(&views, &usages, &shapes);
         if tops.iter().filter_map(|t| placed.get(*t)).fold(0usize, |sum, n| sum.saturating_add(*n)) > MAX_PLACEMENTS {
             return Err(Error::TooManyPlacements);
@@ -438,16 +482,22 @@ impl<'a> Reading<'a> {
     }
 
     /// The unit of length of the coordinate space around `node`, else the file's default (7.3.1).
-    fn unit_around(&self, node: Option<usize>) -> Result<Option<LengthUnit>> {
+    fn unit_around(&mut self, node: Option<usize>) -> Result<Option<LengthUnit>> {
         let tree = self.tree;
-        if let Some(units) = node.and_then(|n| tree.around(n, "RepresentationContext")).and_then(|c| tree.child(c, "Units")) {
-            for unit in tree.each(units, "Unit").filter_map(|u| self.object(u)) {
-                if let Some(unit) = self.length_unit(unit)? {
-                    return Ok(Some(unit));
-                }
+        let Some(space) = node.and_then(|n| tree.around(n, "RepresentationContext")) else { return Ok(self.default_unit) };
+        if let Some(known) = self.units.get(&space) {
+            return Ok(*known);
+        }
+        let mut unit = None;
+        for given in tree.each(space, "Units").flat_map(|units| tree.each(units, "Unit")).filter_map(|u| self.object(u)) {
+            unit = self.length_unit(given)?;
+            if unit.is_some() {
+                break;
             }
         }
-        Ok(self.default_unit)
+        let unit = unit.or(self.default_unit);
+        self.units.insert(space, unit);
+        Ok(unit)
     }
 
     /// The views of the file's parts, in the order of the file.
@@ -457,7 +507,8 @@ impl<'a> Reading<'a> {
         for part in objects.iter().copied().filter(|o| tree.name(*o) == "Part") {
             for version in tree.each(part, "Versions").flat_map(|v| tree.each(v, "PartVersion")) {
                 for node in tree.each(version, "Views").flat_map(|v| tree.each(v, "PartView")) {
-                    views.push(View { node, version, part });
+                    let model = tree.child(node, "DefiningGeometry").and_then(|g| self.referred(g));
+                    views.push(View { node, version, part, model });
                 }
             }
         }
@@ -468,7 +519,7 @@ impl<'a> Reading<'a> {
     fn usages(&mut self, views: &[View]) -> Result<Vec<Vec<Usage>>> {
         let tree = self.tree;
         let view_of: HashMap<usize, usize> = views.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
-        let (mut lost, mut special, mut unplaced) = (0, 0, 0);
+        let (mut lost, mut special, mut unplaced, mut refused) = (0, 0, 0, Named::default());
         let mut out = Vec::with_capacity(views.len());
         let mut used = HashSet::new();
         for view in views {
@@ -517,14 +568,17 @@ impl<'a> Reading<'a> {
                 match placement {
                     Some(placement) => children.push(Usage { part: child, name, placement }),
                     None => {
-                        let (what, whole) = (name.unwrap_or_else(|| self.label(views.get(child))), self.label(Some(view)));
-                        self.warnings.push(format!("`{what}` was left out of `{whole}`: its position can't be read or is not a rigid one"));
+                        refused.add(|| format!("`{}` of `{}`", name.unwrap_or_else(|| self.label(views.get(child))), self.label(Some(view))));
                     }
                 }
             }
             out.push(children);
         }
         let free = tree.all().filter(|n| tree.name(*n) == "Occurrence" && !used.contains(n) && self.kind(*n) != "SpecifiedOccurrence").count();
+        if refused.count > 0 {
+            let parts = counted(refused.count, "part was", "parts were");
+            self.warnings.push(format!("{parts} left out because the position can't be read or is not a rigid one: {refused}"));
+        }
         if lost > 0 {
             let placements = counted(lost, "placement names a part", "placements name parts");
             self.warnings.push(format!("{placements} the file does not contain: left out"));
@@ -548,13 +602,12 @@ impl<'a> Reading<'a> {
     /// scaled or mirrored, which a placement must not be (7.3, 7.7).
     fn placement(&mut self, given: usize, view: &View, child: Option<&View>) -> Result<Option<Placement>> {
         let tree = self.tree;
-        let shape = |v: &View| tree.child(v.node, "DefiningGeometry").and_then(|g| self.referred(g));
         if let Some(matrix) = tree.child(given, "CartesianTransformation").and_then(|t| self.object(t)) {
-            let unit = self.unit_around(shape(view))?;
+            let unit = self.unit_around(view.model)?;
             return Ok(self.axes(matrix, unit));
         }
         // One for each shape of the part: that of its own shape, else the first.
-        let own = child.and_then(shape);
+        let own = child.and_then(|c| c.model);
         let relations: Vec<usize> = ["RepresentationRelationship", "GeometricRepresentationRelationship"]
             .iter()
             .flat_map(|name| tree.each(given, name))
@@ -623,12 +676,13 @@ impl<'a> Reading<'a> {
     }
 
     /// The files of each view's shape.
-    fn shapes(&mut self, views: &[View]) -> Vec<Shape> {
+    fn shapes(&mut self, views: &[View]) -> Result<Vec<Shape>> {
         let tree = self.tree;
         // A relationship that places a part in an assembly is no part of the assembly's own shape.
         let placing: HashSet<usize> =
             tree.all().filter(|n| tree.name(*n) == "Placement").flat_map(|p| tree.children(p)).filter_map(|r| self.referred(r)).collect();
         let mut out = Vec::with_capacity(views.len());
+        let mut named = 0usize;
         for view in views {
             let defining: Vec<usize> = tree.each(view.node, "DefiningGeometry").collect();
             let auxiliary: Vec<usize> = tree.each(view.node, "AuxiliaryGeometry").flat_map(|a| tree.each(a, "GeometricModel")).collect();
@@ -636,16 +690,19 @@ impl<'a> Reading<'a> {
             let auxiliary = self.files_of(&auxiliary, &placing);
             let documents = self.documents(view);
             // Without a geometric model, the documents a part must conform to hold its shape (11.1).
-            let (geometry, others) = if defining.is_empty() {
-                (documents.into_iter().filter(|d| !auxiliary.contains(d)).collect(), auxiliary)
+            let shape = if defining.is_empty() {
+                Shape { geometry: distinct(documents, &auxiliary), alternatives: distinct(auxiliary, &[]) }
             } else {
-                (defining, auxiliary.into_iter().chain(documents).collect())
+                let others = auxiliary.into_iter().chain(documents).collect();
+                Shape { alternatives: distinct(others, &defining), geometry: distinct(defining, &[]) }
             };
-            let mut shape = Shape { geometry: distinct(geometry), alternatives: distinct(others) };
-            shape.alternatives.retain(|f| !shape.geometry.contains(f));
+            named += shape.geometry.len() + shape.alternatives.len();
+            if named > MAX_FILES_NAMED {
+                return Err(Error::TooManyElements);
+            }
             out.push(shape);
         }
-        out
+        Ok(out)
     }
 
     /// The files the geometric models `given` refers to are in: each model's own file, and those of
@@ -859,9 +916,9 @@ impl Shape {
     }
 }
 
-/// `nodes`, each once, in order.
-fn distinct(nodes: Vec<usize>) -> Vec<usize> {
-    let mut seen = HashSet::new();
+/// `nodes` without those in `but`, each once, in order.
+fn distinct(nodes: Vec<usize>, but: &[usize]) -> Vec<usize> {
+    let mut seen: HashSet<usize> = but.iter().copied().collect();
     nodes.into_iter().filter(|n| seen.insert(*n)).collect()
 }
 

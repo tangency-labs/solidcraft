@@ -1750,7 +1750,16 @@ fn add_import_check_warnings(s: &mut Session, out: &mut Value) {
     if !s.answers_import_checks() {
         return;
     }
-    let Some(feature) = out["feature"].as_u64() else { return };
+    // An assembly whose parts are files of their own (STEP XML) has an Import feature for each.
+    let added = out["features_added"].as_array().into_iter().flatten().filter_map(Value::as_u64);
+    let features: std::collections::BTreeSet<u64> = out["feature"].as_u64().into_iter().chain(added).collect();
+    for feature in features {
+        add_feature_check_warnings(s, feature, out);
+    }
+}
+
+/// [`add_import_check_warnings`] of one Import feature.
+fn add_feature_check_warnings(s: &mut Session, feature: u64, out: &mut Value) {
     let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
     let stop = s.stop_token();
     match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
@@ -1758,7 +1767,9 @@ fn add_import_check_warnings(s: &mut Session, out: &mut Value) {
         // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
         solidcraft_kernel::ImportCheckWait::Cancelled => return,
         solidcraft_kernel::ImportCheckWait::Stopped => {
-            if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut) {
+            if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut)
+                && !warnings.iter().any(|w| w == IMPORT_CHECK_WAIT_STOPPED)
+            {
                 warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
             }
             return;

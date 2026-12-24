@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use solidcraft_doc::{IDENTITY, Mat};
-use solidcraft_io::step_xml::{self, File, Frame, Placement, Structure};
+use solidcraft_io::step_xml::{self, File, Frame, Named, Placement, Structure};
 use solidcraft_io::{StepFeature, vfs};
 
 use super::import::{self, Place, Plan, Slot, Tree};
@@ -22,8 +22,6 @@ use crate::{EngineError, Result, Session};
 /// The most a written rotation may be from an exact one, as [`solidcraft_doc::rotation_deviation`]
 /// measures it: numbers cut to a few digits. It is put right; more is a scale or a shear.
 const WRITTEN_TURN: f64 = 1e-3;
-/// Most files, parts or types a message lists by name.
-const LISTED: usize = 20;
 
 /// Why a file the XML names is not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,19 +34,25 @@ enum Why {
 }
 
 impl Why {
-    /// What to say of `n` files.
-    fn say(self, n: usize) -> &'static str {
-        match (self, n) {
-            (Self::Missing, 1) => "1 part file was not found",
-            (Self::Missing, _) => "part files were not found",
-            (Self::Outside, 1) => "1 part file was not opened because its path leaves the folder of the STEP XML file",
-            (Self::Outside, _) => "part files were not opened because their paths leave the folder of the STEP XML file",
-            (Self::Format, 1) => "1 part file is in a format that is not read from a STEP XML file yet",
-            (Self::Format, _) => "part files are in formats that are not read from a STEP XML file yet",
-            (Self::Nested, 1) => "1 part is described in a STEP XML file of its own, which is not followed yet",
-            (Self::Nested, _) => "parts are described in STEP XML files of their own, which are not followed yet",
-            (Self::Broken, 1) => "1 part file could not be read",
-            (Self::Broken, _) => "part files could not be read",
+    /// What to say of one such file, after its count.
+    fn one(self) -> &'static str {
+        match self {
+            Self::Missing => "part file was not found",
+            Self::Outside => "part file was not opened because its path leaves the folder of the STEP XML file",
+            Self::Format => "part file is in a format that is not read from a STEP XML file yet",
+            Self::Nested => "part is described in a STEP XML file of its own, which is not followed yet",
+            Self::Broken => "part file could not be read",
+        }
+    }
+
+    /// And of several.
+    fn many(self) -> &'static str {
+        match self {
+            Self::Missing => "part files were not found",
+            Self::Outside => "part files were not opened because their paths leave the folder of the STEP XML file",
+            Self::Format => "part files are in formats that are not read from a STEP XML file yet",
+            Self::Nested => "parts are described in STEP XML files of their own, which are not followed yet",
+            Self::Broken => "part files could not be read",
         }
     }
 }
@@ -65,9 +69,9 @@ struct PartFiles<'a> {
     /// Each file by its path below the folder, read once however many parts name it.
     read: HashMap<String, std::result::Result<StepFeature, (Why, Option<String>)>>,
     /// The files not read, with the parts that name them.
-    unread: BTreeMap<Unread, Vec<String>>,
+    unread: BTreeMap<Unread, Named>,
     /// Parts read from another file than the one named first.
-    replaced: Vec<String>,
+    replaced: Named,
 }
 
 impl PartFiles<'_> {
@@ -132,7 +136,7 @@ impl PartFiles<'_> {
                 match self.open(file) {
                     Ok(key) => {
                         if let Some((_, named, _)) = unread.first() {
-                            self.replaced.push(format!("`{}`: `{}` was read in place of `{named}`", part.label(), file.path));
+                            self.replaced.add(|| format!("`{}` in place of `{named}` (part `{}`)", file.path, part.label()));
                         }
                         unread.clear();
                         keys.push(key);
@@ -145,7 +149,7 @@ impl PartFiles<'_> {
             }
         }
         for why in unread {
-            self.unread.entry(why).or_default().push(part.label().to_string());
+            self.unread.entry(why).or_default().add(|| format!("`{}`", part.label()));
         }
         // One part can name a file twice.
         let mut seen = std::collections::HashSet::new();
@@ -155,29 +159,21 @@ impl PartFiles<'_> {
 
     /// What to say of the files that were not read: a sentence for each reason, with how many.
     fn unread(&self) -> Vec<String> {
-        let mut by_why: BTreeMap<Why, Vec<String>> = BTreeMap::new();
+        let mut by_why: BTreeMap<Why, Named> = BTreeMap::new();
         for ((why, path, detail), parts) in &self.unread {
-            let named = listed(parts.iter().map(|p| format!("`{p}`")).collect(), 5);
-            let parts = if parts.len() == 1 { format!("part {named}") } else { format!("parts {named}") };
-            let detail = detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default();
-            by_why.entry(*why).or_default().push(format!("`{path}` ({parts}){detail}"));
+            by_why.entry(*why).or_default().add(|| {
+                let one = if parts.count == 1 { "part" } else { "parts" };
+                let detail = detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default();
+                format!("`{path}` ({one} {parts}){detail}")
+            });
         }
-        by_why
-            .into_iter()
-            .map(|(why, files)| {
-                let n = files.len();
-                let count = if n == 1 { String::new() } else { format!("{n} ") };
-                format!("{count}{}: {}", why.say(n), listed(files, LISTED))
-            })
-            .collect()
+        by_why.into_iter().map(|(why, files)| format!("{}: {files}", counted(files.count, why.one(), why.many()))).collect()
     }
 }
 
-/// `items` with commas between them, the first `most` by name.
-fn listed(items: Vec<String>, most: usize) -> String {
-    let more = items.len().saturating_sub(most);
-    let named = items.into_iter().take(most).collect::<Vec<_>>().join(", ");
-    if more > 0 { format!("{named} and {more} more") } else { named }
+/// `1 part file was not found`, or how many `were`.
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// The path of a part file below the folder of its STEP XML file, with `/` between folders; an
@@ -231,12 +227,13 @@ fn frame(f: &Frame) -> Option<Mat> {
 struct Layout {
     plan: Plan,
     parts: Vec<(usize, Option<usize>)>,
-    warnings: Vec<String>,
+    /// The placements that are no rigid ones.
+    refused: Named,
 }
 
 fn layout(structure: &Structure) -> Layout {
     let label = |i: usize| structure.parts.get(i).map_or("", |p| p.label());
-    let mut out = Layout { plan: Plan::default(), parts: Vec::new(), warnings: Vec::new() };
+    let mut out = Layout { plan: Plan::default(), parts: Vec::new(), refused: Named::default() };
     let mut slot_of: HashMap<usize, usize> = HashMap::new();
     let mut open: VecDeque<(usize, Option<usize>)> = VecDeque::new();
     let slot = |part: usize, plan: &mut Plan| {
@@ -257,8 +254,7 @@ fn layout(structure: &Structure) -> Layout {
         out.parts.push((part, parent));
         for usage in structure.parts.get(part).into_iter().flat_map(|p| &p.children) {
             let Some(transform) = transform(&usage.placement) else {
-                let name = usage.name.as_deref().unwrap_or(label(usage.part));
-                out.warnings.push(format!("`{name}` was left out of `{}`: its position is scaled, sheared, mirrored or too far away", label(part)));
+                out.refused.add(|| format!("`{}` of `{}`", usage.name.as_deref().unwrap_or(label(usage.part)), label(part)));
                 continue;
             };
             let slot = *slot_of.entry(usage.part).or_insert_with(|| {
@@ -295,7 +291,7 @@ pub(super) fn add(
         return Err(failed(format!("the assembly has more than {} different parts", import::MAX_COMPONENTS)));
     }
     let folder = Path::new(path).parent().filter(|f| !f.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut files = PartFiles { xml: path, folder, options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Vec::new() };
+    let mut files = PartFiles { xml: path, folder, options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Named::default() };
     let stop = s.stop_token();
     let mut contents: Vec<(Option<usize>, Vec<String>)> = Vec::new();
     for (part, slot) in &layout.parts {
@@ -311,12 +307,22 @@ pub(super) fn add(
         return Err(failed(nothing_read(&unread)));
     }
     let mut said = warnings;
-    said.extend(layout.warnings);
+    if layout.refused.count > 0 {
+        let parts = counted(layout.refused.count, "part was", "parts were");
+        said.push(format!("{parts} left out because the position is scaled, sheared, mirrored or too far away: {}", layout.refused));
+    }
     said.extend(unread);
-    said.append(&mut files.replaced);
+    if files.replaced.count > 0 {
+        said.push(format!(
+            "{}: {}",
+            counted(files.replaced.count, "part was read from another file", "parts were read from other files"),
+            files.replaced
+        ));
+    }
     if !skipped.is_empty() {
-        let kinds = skipped.iter().map(|(kind, n)| format!("{n} {kind}")).collect();
-        said.push(format!("not read from the STEP XML file: {}", listed(kinds, LISTED)));
+        let mut kinds = Named::default();
+        skipped.iter().for_each(|(kind, n)| kinds.add(|| format!("{n} {kind}")));
+        said.push(format!("not read from the STEP XML file: {kinds}"));
     }
 
     let before = DesignSnapshot::of(s);
@@ -386,10 +392,17 @@ impl Build<'_> {
                 features.push(id);
             }
         }
-        // What the import of each file says, once however often the file is used.
-        let mut by_file: Vec<(&String, &StepFeature)> = read.iter().filter_map(|(key, sf)| Some((key, sf.as_ref().ok()?))).collect();
-        by_file.sort_unstable_by_key(|(key, _)| *key);
-        said.extend(by_file.iter().flat_map(|(key, sf)| sf.warnings.iter().map(move |w| format!("{key}: {w}"))));
+        // What the import of each file says, once however many files or parts it is about.
+        let mut by_warning: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (key, warning) in read.iter().flat_map(|(key, sf)| sf.iter().flat_map(|sf| &sf.warnings).map(move |w| (key, w))) {
+            by_warning.entry(warning).or_default().push(key);
+        }
+        said.extend(by_warning.into_iter().map(|(warning, mut keys)| {
+            keys.sort_unstable();
+            let mut files = Named::default();
+            keys.iter().for_each(|key| files.add(|| format!("`{key}`")));
+            format!("{files}: {warning}")
+        }));
 
         let first = *features.first().ok_or_else(|| EngineError::Other(format!("{path}: the import made no feature")))?;
         let stand_up = if options.y_up { super::turn_up(s, &placed)? } else { None };
@@ -517,7 +530,7 @@ mod tests {
         let xml = dir.path().join("a.stpx").to_string_lossy().into_owned();
         let options = super::super::step_options(&solidcraft_derive::json!({}), "doc.open").unwrap();
         let mut files =
-            PartFiles { xml: &xml, folder: dir.path(), options: &options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Vec::new() };
+            PartFiles { xml: &xml, folder: dir.path(), options: &options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Named::default() };
         let part = |name: &str, path: &str| {
             let structure = Structure { files: vec![File { path: path.into(), format: None }], ..Default::default() };
             (structure, step_xml::Part { name: Some(name.into()), geometry: vec![0], ..Default::default() })
@@ -536,7 +549,7 @@ mod tests {
         let folder = Path::new("nowhere");
         let options = super::super::step_options(&solidcraft_derive::json!({}), "doc.open").unwrap();
         let mut files =
-            PartFiles { xml: "nowhere/a.stpx", folder, options: &options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Vec::new() };
+            PartFiles { xml: "nowhere/a.stpx", folder, options: &options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Named::default() };
         let sf = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(1.0, 1.0, 1.0))
             .and_then(|b| {
                 solidcraft_kernel::step_export_bodies(
@@ -553,7 +566,7 @@ mod tests {
         };
         let part = step_xml::Part { name: Some("B".into()), geometry: vec![0], alternatives: vec![1], ..Default::default() };
         assert_eq!(files.of_part(&structure, &part), ["b.stp"]);
-        assert_eq!((files.unread(), files.replaced.as_slice()), (vec![], &["`B`: `b.stp` was read in place of `b.jt`".to_string()][..]));
+        assert_eq!((files.unread(), files.replaced.to_string()), (vec![], "`b.stp` in place of `b.jt` (part `B`)".to_string()));
         let alone = step_xml::Part { alternatives: Vec::new(), ..part };
         assert!(files.of_part(&structure, &alone).is_empty());
         assert_eq!(files.unread(), ["1 part file is in a format that is not read from a STEP XML file yet: `b.jt` (part `B`): some format"]);

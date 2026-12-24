@@ -166,7 +166,7 @@ fn units_of_length_by_name() {
     }
     assert_eq!(LengthUnit::of("cubit", None), None);
     let furlongs = MM.replace("metre", "furlong");
-    let error = read(file(&[&furlongs, &part("a", &shape("a.stp")), &stored("a.stp")].concat()).as_bytes());
+    let error = read(file(&[furlongs, part("a", &shape("a.stp")), stored("a.stp")].concat()).as_bytes());
     assert_eq!(error, Err(Error::UnknownUnit("millifurlong".into())));
 }
 
@@ -179,7 +179,7 @@ fn a_placement_that_cannot_be_read_leaves_its_part_out() {
         let bolt = part("bolt", &(shape("bolt.stp") + &occurrence("bolt.1") + &occurrence("bolt.2")));
         let read = read_ok(&file(&[MM, &top, &bolt, &stored("bolt.stp")].concat()));
         assert_eq!(read.structure.parts[0].children.len(), 1, "{placement}");
-        assert_eq!(read.warnings, ["`bolt.1` was left out of `top`: its position can't be read or is not a rigid one"], "{placement}");
+        assert_eq!(read.warnings, ["1 part was left out because the position can't be read or is not a rigid one: `bolt.1` of `top`"], "{placement}");
     }
 }
 
@@ -330,6 +330,29 @@ fn repeated_subassemblies_do_not_multiply_without_end() {
     assert_eq!(read(file(&(MM.to_string() + &deep.collect::<String>())).as_bytes()), Err(Error::TooManyLevels));
 }
 
+/// Each placement costs the same however many there are: with a search through all of them for each,
+/// this file is over the reader's limit of steps.
+#[test]
+fn a_part_can_be_placed_thousands_of_times() {
+    let names: Vec<String> = (0..20_000).map(|i| format!("b{i}")).collect();
+    let placed: String = names.iter().map(|n| usage(n, &matrix("1 0 0 0 1 0 0 0 1", "1 2 3"))).collect();
+    let occurrences: String = names.iter().map(|n| occurrence(n)).collect();
+    let xml = file(&[MM.to_string(), part("bolt", &(occurrences + &shape("bolt.stp"))), part("top", &placed), stored("bolt.stp")].concat());
+    let read = read_ok(&xml);
+    let top = read.structure.tops.first().and_then(|t| read.structure.parts.get(*t)).unwrap();
+    assert_eq!((top.children.len(), read.warnings.len()), (names.len(), 0));
+}
+
+/// A message names the first few of many and says how many more there are.
+#[test]
+fn a_long_list_is_cut_with_its_count() {
+    let mut named = Named::default();
+    for i in 0..25 {
+        named.add(|| i.to_string());
+    }
+    assert_eq!((named.count, named.to_string()), (25, "0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 and 5 more".into()));
+}
+
 #[test]
 fn other_schemas_are_named_and_refused() {
     let refused = |namespace: &str| read(file_in(namespace, "").as_bytes()).unwrap_err();
@@ -351,7 +374,7 @@ fn other_schemas_are_named_and_refused() {
     assert_eq!(read(b"<?xml version='1.0'?><html><body/></html>"), Err(Error::NotStepXml("html".into())));
     // The third edition's namespace written the other ways the registry has them.
     for namespace in [ED3.replace("http:", "https:"), ED3.replace("/ed-3", "/-ed-3"), format!("{ED3}/")] {
-        read_ok(&file_in(&namespace, &[&part("a", &shape("a.stp")), &stored("a.stp")].concat()));
+        read_ok(&file_in(&namespace, &[part("a", &shape("a.stp")), stored("a.stp")].concat()));
     }
 }
 

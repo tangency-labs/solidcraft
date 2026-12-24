@@ -23,7 +23,7 @@ const MAX_ATTRIBUTES: usize = 256;
 
 /// Most steps from one element to another while the table is looked through. A file made so that a
 /// long list is gone through again for each of many elements reaches it; see [`Tree::is_exhausted`].
-const MAX_STEPS: u64 = 1_000_000_000;
+const MAX_STEPS: u64 = 200_000_000;
 
 /// The elements the reader looks at, sorted. An element of another name is passed over.
 const KEPT: &[&str] = &[
