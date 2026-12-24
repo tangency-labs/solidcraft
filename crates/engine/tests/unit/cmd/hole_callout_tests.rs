@@ -268,6 +268,27 @@ fn a_callout_counts_only_the_points_that_cut_material() {
     }
 }
 
+/// A counterbore or countersink over a hole already drilled cuts only its recess: still a hole.
+#[test]
+fn a_callout_counts_a_recess_cut_over_a_drilled_hole() {
+    for recess in [json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 3}), json!({"type": "countersink", "cs_diameter": 10})] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 6, "name": "Pilot"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+        run(&mut s, "sketch.point", json!({"point": [15, 15], "id": "new"}));
+        run(&mut s, "sketch.point", json!({"point": [45, 15], "id": "drilled"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut hole = json!({"sketch": "Pts", "points": ["new", "drilled"], "diameter": 6, "name": "H"});
+        if let (Some(hole), Some(recess)) = (hole.as_object_mut(), recess.as_object()) {
+            hole.extend(recess.clone());
+        }
+        run(&mut s, "solid.hole", hole);
+        let c = callout_with(&mut s, "H", Some("new"), json!({}));
+        assert_eq!(c["callout"]["count"], 2, "{recess}: {c}");
+    }
+}
+
 /// #24862: a Coincident merges `c1.center` into `l1.end`, and both ids name the one point. A Hole
 /// at `q`, `c1.center` and `l1.end` drills two holes, so each callout counts two, and both ids of
 /// the merged point find its hole at (10, 0).

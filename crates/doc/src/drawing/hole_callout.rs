@@ -757,7 +757,8 @@ fn measure(
 }
 
 /// How many of the feature's `holes` cut material in `own`, the model just after the feature: a
-/// hole that cut none (off the part, or where a hole already is) left no face of its bore.
+/// hole that cut none (off the part, or where the same hole already is) left no face of its bore,
+/// counterbore or countersink.
 fn cut_holes(own: &ModelState, id: u64, holes: &[crate::eval::HoleSpot]) -> usize {
     let start = format!("F{id}:");
     let mut faces = BTreeSet::new();
@@ -768,7 +769,12 @@ fn cut_holes(own: &ModelState, id: u64, holes: &[crate::eval::HoleSpot]) -> usiz
         .iter()
         .filter(|spot| {
             let bore = bore_prefix(id, spot.point);
-            faces.range(bore.clone()..).next().is_some_and(|n| n.starts_with(&bore))
+            let hole = bore.trim_end_matches("bore:");
+            // Over a hole already drilled, only the recess is new.
+            ["bore", "cbore", "csink"].iter().any(|part| {
+                let start = format!("{hole}{part}:");
+                faces.range(start.clone()..).next().is_some_and(|n| n.starts_with(&start))
+            })
         })
         .count()
 }
