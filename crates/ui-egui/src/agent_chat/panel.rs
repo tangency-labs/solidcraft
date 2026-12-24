@@ -122,6 +122,10 @@ pub enum PanelAction {
     NavigateEntity(super::entity_links::EntityRef),
     /// Toggle whether Assistant-opened tabs automatically become the active tab.
     SetFollowOpenedTabs(bool),
+    /// Turn the design's notes on or off (`design_notes.record`, #33142).
+    SetSaveNotes(bool),
+    /// Delete the notes the open design keeps (`design_notes.clear`, #33142).
+    DeleteSavedNotes,
     /// Insert a quoted excerpt from an Assistant reply into the composer.
     QuoteSelection {
         text: String,
@@ -200,6 +204,12 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
         PanelAction::NavigateEntity(entity) => super::entity_links::navigate(app, ctx, &entity),
         PanelAction::SetFollowOpenedTabs(follow) => app.preferences.agent_follow_opened_tabs = follow,
+        PanelAction::SetSaveNotes(on) => {
+            if let Err(e) = app.run("design_notes.record", json!({"on": on})) {
+                app.agent_chat.notice(e, true);
+            }
+        }
+        PanelAction::DeleteSavedNotes => super::delete_saved_notes(app),
         PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
     }
 }
@@ -288,6 +298,10 @@ pub struct PanelView {
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
     pub follow_opened_tabs: bool,
+    /// The open design records what each turn changed in its notes (`design_notes.record`).
+    pub save_notes: bool,
+    /// How many notes the open design keeps: with none there is nothing to delete.
+    pub saved_notes: usize,
     /// Allowed model IDs configured in Preferences → Assistant for this agent (empty: show all).
     pub visible_models: Vec<String>,
 }
@@ -329,6 +343,8 @@ impl PanelView {
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
+            save_notes: app.session.doc.design_notes.record,
+            saved_notes: app.session.doc.design_notes.entries.len(),
             visible_models,
         }
     }
@@ -1219,6 +1235,16 @@ fn header(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut
                 if follow.clicked() {
                     chat.actions.push(PanelAction::SetFollowOpenedTabs(!view.follow_opened_tabs));
                 }
+                // The side panel has this row in the menu of its shared header (`Product::Assistant`).
+                if view.saved_notes > 0 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
+                    let more = ui_kit::icon_button_at(ui, rect, "dots", tr!("ui.panel_host.menu"));
+                    solidcraft_ui_registry::publish_target("agent_chat:more", more.rect);
+                    let row = ui_kit::Item::action("delete_notes", &super::delete_notes_label(view.saved_notes), "delete");
+                    if ui_kit::Menu::button_items(&more, &[row.alias("agent_chat:delete_notes")]).is_some() {
+                        chat.actions.push(PanelAction::DeleteSavedNotes);
+                    }
+                }
             });
         });
     });
@@ -1604,6 +1630,7 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                     // Choose faces, edges, features and bodies on purpose, then OK.
                     let picker = ui_kit::button(ui, tr!("ui.agent_chat_pick_context"), ui_kit::Button::Enabled(input_enabled && !view.dialog_open))
                         .backing_on_hover_text(tr!("ui.agent_chat_pick_context_tip"));
+                    solidcraft_ui_registry::publish_rect("agent_chat:pick_context", picker.rect);
                     solidcraft_ui_registry::publish_handle("agent_chat:pick_context", picker.rect.center());
                     pick_clicked = input_enabled && picker.clicked();
                     let mode = view.permission;
@@ -1630,6 +1657,18 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                     let permissions = permissions.backing_on_hover_text(mode.label());
                     solidcraft_ui_registry::publish_rect("agent_chat:permissions", permissions.rect);
                     solidcraft_ui_registry::publish_handle("agent_chat:permissions", permissions.rect.center());
+                    // The design keeps what each turn changed in its notes: a choice saved with
+                    // the design, not with the conversation (#33142). It follows the permissions
+                    // picker, where the row has room, so the controls before it keep their full
+                    // labels at the panel's usual width.
+                    let mut save_notes = view.save_notes;
+                    let notes = ui_kit::checkbox(ui, tr!("ui.agent_chat_save_notes"), &mut save_notes)
+                        .backing_on_hover_text(tr!("ui.agent_chat_save_notes_tip"));
+                    solidcraft_ui_registry::publish_rect("agent_chat:save_notes", notes.rect);
+                    solidcraft_ui_registry::publish_handle("agent_chat:save_notes", notes.rect.center());
+                    if save_notes != view.save_notes {
+                        chat.actions.push(PanelAction::SetSaveNotes(save_notes));
+                    }
                     if let Some(turn) = &chat.turn {
                         let n = turn.changes.to_string();
                         let count = match view.turn_limit {
@@ -3974,6 +4013,8 @@ fn conversation_in_viewport(
     if let Some((n, text)) = edit_done {
         if let (Some(text), Some(p)) = (text.filter(|t| !t.trim().is_empty()), chat.pending.get_mut(n)) {
             p.text = text;
+            // The words were edited: they are what is asked now.
+            p.request = None;
             p.regroup();
         }
         chat.pending_edit = None;
@@ -4888,7 +4929,7 @@ mod tests {
         let ctx = crate::fonts::test_context();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.agent_chat.state = Some(State::Ready);
-        app.agent_chat.unfinished = Some(("make a gearbox".into(), false, None, Vec::new()));
+        app.agent_chat.unfinished = Some(("make a gearbox".into(), false, None, Vec::new(), "make a gearbox".into()));
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(440.0, 720.0));
         let frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
             solidcraft_ui_registry::clear_handles();
@@ -4914,8 +4955,13 @@ mod tests {
 
     /// The composer of `app` drawn once with `events`, as the host draws it, its actions left unrun.
     fn composer_frame(ctx: &egui::Context, app: &mut SolveApp, events: Vec<egui::Event>) {
+        composer_frame_at(ctx, app, events, 440.0);
+    }
+
+    /// [`composer_frame`] in a panel `width` points wide.
+    fn composer_frame_at(ctx: &egui::Context, app: &mut SolveApp, events: Vec<egui::Event>, width: f32) {
         solidcraft_ui_registry::clear_handles();
-        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(440.0, 720.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 720.0));
         let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
             let prefs = AgentPanelPrefs::read(&app.preferences);
@@ -4933,6 +4979,26 @@ mod tests {
         app.agent_chat.state = Some(State::Ready);
         app.agent_chat.input = "Make a plate".to_string();
         app
+    }
+
+    /// #33142: at the panel's usual width (about 380 points) Save notes follows the permissions
+    /// picker, and Pick context, before them, keeps its whole label: it is as wide as in a wide panel.
+    /// Drawn before Pick context, the checkbox took its room and cut its label to "Pick c…".
+    #[test]
+    fn pick_context_keeps_its_whole_label_with_save_notes_at_the_usual_width() {
+        let ctx = crate::fonts::test_context();
+        let mut app = ready_app();
+        let mut drawn = |width: f32| {
+            for _ in 0..3 {
+                composer_frame_at(&ctx, &mut app, Vec::new(), width);
+            }
+            let rect = |id: &str| solidcraft_ui_registry::rect_of(id).unwrap_or_else(|| panic!("{id} is drawn at {width}"));
+            (rect("agent_chat:pick_context"), rect("agent_chat:permissions"), rect("agent_chat:save_notes"))
+        };
+        let (whole, ..) = drawn(1200.0);
+        let (pick, permissions, notes) = drawn(380.0);
+        assert!(pick.width() >= whole.width() - 0.5, "Pick context is {} wide at 380, {} in a wide panel", pick.width(), whole.width());
+        assert!(notes.min.y >= permissions.min.y - 0.5, "Save notes comes after the permissions picker: {notes:?} {permissions:?}");
     }
 
     /// Pick context records where its pill goes (the caret in the box) for the host to open the
@@ -5001,6 +5067,8 @@ mod tests {
             busy_other_tab: None,
             entity_index: Default::default(),
             follow_opened_tabs: true,
+            save_notes: false,
+            saved_notes: 0,
             visible_models: Vec::new(),
         }
     }
