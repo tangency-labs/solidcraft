@@ -13384,6 +13384,79 @@ mod drafts {
             assert_eq!(report.failures, 0, "{}", report.text);
         }
     }
+
+    /// #36571: half an ellipsoid of revolution, a = 40 across and c = 48 up, turned from a
+    /// quarter ellipse, under a round boss R = 10 from z = 38 to 58; the boss's wall drafted
+    /// about z = 48, or offset. The boss's seam is turned away from the dome's.
+    ///
+    /// The wall becomes the cone (or cylinder) r(z) = r0 - (z - 48) t about the dome's axis
+    /// (r0 = 10, t the draft's tangent; or r0 = 10 + d, t = 0). It crosses the dome, z =
+    /// c sqrt(1 - r^2 / a^2), on a circle: (z / c)^2 + ((k - t z) / a)^2 = 1 with k = r0 +
+    /// 48 t, so A z^2 - 2 B z + C = 0 with A = 1/c^2 + t^2/a^2, B = k t / a^2, C = k^2/a^2 - 1,
+    /// and z* = (B + sqrt(B^2 - A C)) / A, r* = k - t z*. Below z* the solid is the dome,
+    /// pi a^2 (z* - z*^3 / (3 c^2)); above it the frustum to z = 58, of height h = 58 - z* and
+    /// radii r* and r1 = r0 - 10 t: pi h (r*^2 + r* r1 + r1^2) / 3.
+    #[test]
+    #[allow(clippy::disallowed_methods, clippy::float_cmp)] // the test's own oracle and cases
+    fn a_boss_on_an_ellipsoid_dome_drafts_and_offsets() {
+        use crate::sweep::{revolve, Curve};
+        all_fixes();
+        let (a, c) = (40.0_f64, 48.0_f64);
+        let line = |start, end| Curve::Line { start, end };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let quarter = Curve::Nurbs {
+            degree: 2,
+            points: vec![[a, 0.0, 0.0, 1.0], [a, 0.0, c, w], [0.0, 0.0, c, 1.0]],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        };
+        let profile = [
+            quarter,
+            line([0.0, 0.0, c], [0.0; 3]),
+            line([0.0; 3], [a, 0.0, 0.0]),
+        ];
+        let tan_one = 0.017_455_064_928_217_585;
+        // (the boss's turn, the draft's angle and tangent, or the offset)
+        let drafts = [
+            (PI / 4.0, FIVE, TAN_FIVE, 0.0),
+            (PI, FIVE, TAN_FIVE, 0.0),
+            (PI, -FIVE, -TAN_FIVE, 0.0),
+            (PI / 4.0, PI / 180.0, tan_one, 0.0),
+            (PI / 4.0, 0.0, 0.0, 1.0),
+            (PI, 0.0, 0.0, -1.0),
+        ];
+        for (turn, angle, t, d) in drafts {
+            let dome = revolve(&profile, [0.0; 3], Z, 2.0 * PI, true).unwrap();
+            let boss = make_cylinder([0.0, 0.0, 38.0], 10.0, 20.0).unwrap();
+            let turned = crate::affine::rotation([0.0; 3], Z, turn).unwrap();
+            boss.transform(&turned).unwrap();
+            let b = crate::boolean::boolean(dome, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let wall = face(&b, &o, |bx| {
+                bx.min().z > 40.0 && bx.max().z - bx.min().z > 1.0
+            });
+            let at = format!("turn {turn}, angle {angle}, offset {d}");
+            let done = if d == 0.0 {
+                draft(&b, &o, &[wall], [0.0, 0.0, 48.0], Z, Z, angle)
+            } else {
+                crate::offset::offset_faces(&b, &o, &[wall], d)
+            };
+            done.unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            let r0 = 10.0 + d;
+            let k = r0 + 48.0 * t;
+            let qa = 1.0 / (c * c) + t * t / (a * a);
+            let qb = k * t / (a * a);
+            let qc = k * k / (a * a) - 1.0;
+            let z = (qb + (qb * qb - qa * qc).sqrt()) / qa;
+            let (r, r1, h) = (k - t * z, r0 - 10.0 * t, 58.0 - z);
+            let want = PI * a * a * (z - z * z * z / (3.0 * c * c))
+                + PI * h * (r * r + r * r1 + r1 * r1) / 3.0;
+            assert!(rel(volume(&b), want) < 1e-6, "{at}: {} {want}", volume(&b));
+            assert!(b.is_manifold_solid().unwrap(), "{at}");
+            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{at}");
+        }
+    }
 }
 
 /// Kernel diagnostics cross the application seam here; the app receives only ops
@@ -16317,6 +16390,100 @@ fn a_shell_thicker_than_a_top_between_two_chamfers_ends_in_a_ridge() {
     assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
     assert_eq!(b.counts().unwrap(), [15, 33, 22]);
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
+/// A plate 20 high that narrows at 45 degrees from 20 wide at x = 60 to 8 wide at x = 66, and
+/// ends in a flat 8 wide run to x = `end`.
+fn tapered_plate(end: f64) -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let at = [
+        [0.0, -10.0],
+        [60.0, -10.0],
+        [66.0, -4.0],
+        [end, -4.0],
+        [end, 4.0],
+        [66.0, 4.0],
+        [60.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let profile: Vec<Curve> = at
+        .iter()
+        .zip(at.iter().cycle().skip(1))
+        .map(|(a, b)| Curve::Line {
+            start: [a[0], a[1], 0.0],
+            end: [b[0], b[1], 0.0],
+        })
+        .collect();
+    extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcraft#37406: [`tapered_plate`] shelled by `t`, open at the top. The plate's section is
+/// 60 20 + (20 + 8) / 2 6 = 1284 plus 8 (end - 66). The cavity is 20 - t deep and its section
+/// is the plate's moved in by `t`: x >= t, |y| <= 10 - t, x <= end - t and |y| <= 70 - t √2 - x,
+/// the 45 degree sides' inset. The inset of the flat's sides, |y| = 4 - t, meets the taper's at
+/// x = 66 + t - t √2 and the end's at x = end - t, so it runs backwards, and is no part of the
+/// cavity, where end - 66 < t (2 - √2): 1.757 at a wall of 3, 1.172 at 2.
+///
+/// End 67, walls 3 and 2. From x = t to 60 + t - t √2 the section is 20 - 2t wide, then it
+/// narrows along the taper to 2 (3 + t - t √2) wide at x = 67 - t:
+/// A = (60 - t √2) (20 - 2t) + (7 - 2t + t √2) (13 - t √2), 826.515 at 3 and 974.029 at 2.
+/// The plate's section is 1292, so the shells are 25840 - 17 A = 11789.250 and
+/// 25840 - 18 A = 8307.47.
+///
+/// End 70, wall 3: the flat keeps 4 - 1.757 of its inset. The section is 20 - 2t wide to
+/// x = 60 + t - t √2, narrows over 6 to 8 - 2t wide at x = 66 + t - t √2, and runs on to
+/// x = 70 - t: A = (60 - t √2) (20 - 2t) + 6 (14 - 2t) + (4 - 2t + t √2) (8 - 2t).
+/// The plate's section is 1316.
+#[test]
+fn a_shell_thicker_than_a_flat_past_a_taper_ends_the_cavity_square() {
+    all_fixes();
+    let r = std::f64::consts::SQRT_2;
+    let vanished =
+        |t: f64| (60.0 - t * r) * (20.0 - 2.0 * t) + (7.0 - 2.0 * t + t * r) * (13.0 - t * r);
+    let kept = |t: f64| {
+        (60.0 - t * r) * (20.0 - 2.0 * t)
+            + 6.0 * (14.0 - 2.0 * t)
+            + (4.0 - 2.0 * t + t * r) * (8.0 - 2.0 * t)
+    };
+    for (end, t, section, cavity) in [
+        (67.0, 3.0, 1292.0, vanished(3.0)),
+        (67.0, 2.0, 1292.0, vanished(2.0)),
+        (70.0, 3.0, 1316.0, kept(3.0)),
+    ] {
+        // outside: 8 walls, the floor and the rim; inside: the floor and 6 walls, or 8 with the
+        // flat's sides
+        let counts = if end == 67.0 {
+            [17, 42, 28]
+        } else {
+            [19, 48, 32]
+        };
+        let b = tapered_plate(end);
+        let body = 20.0 * section;
+        assert!(rel(volume(&b), body) < 1e-12, "{}", volume(&b));
+        let o = order(&b);
+        let open = through(&b, &o, [30.0, 0.0, 20.0]);
+        shell(&b, &o, &[open], -t).unwrap();
+        let want = body - (20.0 - t) * cavity;
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{end} {t}: {} {want}",
+            volume(&b)
+        );
+        assert_eq!(b.counts().unwrap(), counts, "{end} {t}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{end} {t}"
+        );
+    }
 }
 
 /// solidcraft#17130, the face that must stay: a 20 x 30 x 10 block with both long sides
@@ -21785,5 +21952,209 @@ fn in_line_slots_whose_bridge_is_thinner_than_two_walls_shell_with_the_bridge_so
         let want = 80.0 * 60.0 * 40.0 - 2.0 * 10.0 * 60.0 * 6.0 - cavity;
         let got = volume(&b);
         assert!(rel(got, want) < 1e-9, "w={w}: {got} != {want}");
+    }
+}
+
+/// solidcraft#37378: a skin of the body moved over another whole, so no face crosses any other.
+/// A 20 cube's side moved 15 over a separate 5 cube 5 beside it left that cube a hollow of the
+/// 35 x 20 x 20 block (13 875). A piece in another's hollow, grown past the hollow's walls or past
+/// the whole outer piece, is one block with it; a wall moved past a hollow leaves the hollow
+/// nowhere, not a piece of its own; and a hollow grown past its whole piece leaves nothing, which
+/// is refused. A move that stops short of the other skin changes neither.
+#[test]
+fn a_face_moved_over_a_whole_piece_or_hollow_leaves_one_block() {
+    all_fixes();
+    let cube = |at: f64, size: f64| make_box([at; 3], [size; 3]).unwrap();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let hollowed = |a: Body, b: Body| op(a, b, crate::BooleanOp::Subtract);
+    let with = |a: Body, b: Body| op(a, b, crate::BooleanOp::Union);
+    // the six sides of the cube from `at` to `at + size`
+    let sides = |at: f64, size: f64| -> Vec<[f64; 3]> {
+        let mid = at + size / 2.0;
+        (0..6)
+            .map(|i| {
+                let mut p = [mid; 3];
+                p[i / 2] = if i % 2 == 0 { at } else { at + size };
+                p
+            })
+            .collect()
+    };
+    let beside = || {
+        let piece = make_box([25.0, 5.0, 5.0], [5.0; 3]).unwrap();
+        with(cube(0.0, 20.0), piece)
+    };
+    let nested = || {
+        with(
+            hollowed(cube(0.0, 40.0), cube(10.0, 20.0)),
+            cube(15.0, 10.0),
+        )
+    };
+    let long = || {
+        let hollow = make_box([25.0, 5.0, 5.0], [5.0; 3]).unwrap();
+        hollowed(make_box([0.0; 3], [40.0, 20.0, 20.0]).unwrap(), hollow)
+    };
+    let pick = |b: &Body, points: &[[f64; 3]]| -> Vec<_> {
+        let o = order(b);
+        points.iter().map(|&p| through(b, &o, p)).collect()
+    };
+    let (side, end) = (vec![[20.0, 10.0, 10.0]], vec![[40.0, 10.0, 10.0]]);
+    let inner = sides(15.0, 10.0);
+    for (what, b, points, by, want, faces) in [
+        (
+            "short of the piece",
+            beside(),
+            &side,
+            3.0,
+            9200.0 + 125.0,
+            12,
+        ),
+        ("over the piece", beside(), &side, 15.0, 14_000.0, 6),
+        (
+            "inside the hollow",
+            nested(),
+            &inner,
+            3.0,
+            56_000.0 + 4096.0,
+            18,
+        ),
+        ("past the hollow", nested(), &inner, 8.0, 64_000.0, 6),
+        ("past the outer piece", nested(), &inner, 20.0, 125_000.0, 6),
+        (
+            "short of the hollow",
+            long(),
+            &end,
+            -5.0,
+            14_000.0 - 125.0,
+            12,
+        ),
+        ("back over the hollow", long(), &end, -20.0, 8000.0, 6),
+    ] {
+        let picked = pick(&b, points);
+        offset_faces(&b, &order(&b), &picked, by).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            rel(volume(&b), want) <= 1e-9,
+            "{what}: {} not {want}",
+            volume(&b)
+        );
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    }
+    let b = hollowed(cube(0.0, 20.0), cube(5.0, 10.0));
+    let picked = pick(&b, &sides(5.0, 10.0));
+    let moved = offset_faces(&b, &order(&b), &picked, -10.0);
+    assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
+    assert!(rel(volume(&b), 7000.0) <= 1e-9, "{}", volume(&b));
+}
+
+/// The closed hollow of a ball stays when no face moved reaches it (#37378), whether the ball is the
+/// body, a piece beside a block or a piece in the block's own hollow, and whether the ball or the
+/// block is moved. A ball of radius 3 with a hollow of radius 1 is 4/3 pi (27 - 1); the ball grown
+/// by 1 is 4/3 pi (64 - 1), and with a 2 mm cube for the hollow 4/3 pi 64 - 8. The 24 mm block with a
+/// side moved out by 2 is 24 x 24 x 26. Grown over a separate 1 mm cube beside it, the ball is the
+/// whole of it, and the block moved over the whole ball fills it.
+#[test]
+fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
+    fn cube(at: f64, size: f64) -> Body {
+        make_box([at; 3], [size; 3]).unwrap()
+    }
+    fn op(a: Body, b: Body, op: crate::BooleanOp) -> Body {
+        crate::boolean::boolean(a, b, op).unwrap().unwrap()
+    }
+    fn hollowed(a: Body, b: Body) -> Body {
+        op(a, b, crate::BooleanOp::Subtract)
+    }
+    fn with(a: Body, b: Body) -> Body {
+        op(a, b, crate::BooleanOp::Union)
+    }
+    fn ball(x: f64, r: f64) -> Body {
+        make_sphere([x, 0.0, 0.0], r).unwrap()
+    }
+    fn shell(c: [f64; 3]) -> Body {
+        hollowed(make_sphere(c, 3.0).unwrap(), make_sphere(c, 1.0).unwrap())
+    }
+    fn alone() -> Body {
+        shell([0.0; 3])
+    }
+    fn beside() -> Body {
+        with(cube(0.0, 24.0), shell([40.0, 12.0, 12.0]))
+    }
+    fn nested() -> Body {
+        with(hollowed(cube(0.0, 24.0), cube(4.0, 16.0)), shell([12.0; 3]))
+    }
+    all_fixes();
+    let sphere = |r3: f64| 4.0 / 3.0 * PI * r3;
+    let grown = 24.0 * 24.0 * 26.0;
+    let near_side = [24.0, 11.0, 13.0];
+    let cases: [(_, fn() -> Body, _, _, _, _); 9] = [
+        ("alone", alone, [3.0, 0.0, 0.0], 1.0, sphere(63.0), 2),
+        (
+            "off its centre",
+            || hollowed(ball(0.0, 3.0), ball(0.6, 1.0)),
+            [3.0, 0.0, 0.0],
+            1.0,
+            sphere(63.0),
+            2,
+        ),
+        (
+            "a cube in it",
+            || hollowed(ball(0.0, 3.0), cube(-1.0, 2.0)),
+            [3.0, 0.0, 0.0],
+            1.0,
+            sphere(64.0) - 8.0,
+            7,
+        ),
+        ("the block", beside, near_side, 2.0, grown + sphere(26.0), 8),
+        (
+            "the block's far side",
+            beside,
+            [0.0, 11.0, 13.0],
+            2.0,
+            grown + sphere(26.0),
+            8,
+        ),
+        (
+            "the ball beside",
+            beside,
+            [43.0, 12.0, 12.0],
+            1.0,
+            13_824.0 + sphere(63.0),
+            8,
+        ),
+        (
+            "round the ball",
+            nested,
+            near_side,
+            2.0,
+            grown - 4096.0 + sphere(26.0),
+            14,
+        ),
+        (
+            "the ball over a cube",
+            || with(alone(), make_box([4.0, -0.5, -0.5], [1.0; 3]).unwrap()),
+            [-3.0, 0.0, 0.0],
+            4.0,
+            sphere(343.0 - 1.0),
+            2,
+        ),
+        (
+            "the block over the ball",
+            beside,
+            near_side,
+            30.0,
+            24.0 * 24.0 * 54.0,
+            6,
+        ),
+    ];
+    for (what, b, at, by, want, faces) in cases {
+        let b = b();
+        let picked = [through(&b, &order(&b), at)];
+        offset_faces(&b, &order(&b), &picked, by).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            rel(volume(&b), want) <= 1e-9,
+            "{what}: {} not {want}",
+            volume(&b)
+        );
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }

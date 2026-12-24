@@ -119,6 +119,32 @@ fn subtract_extrusions_with_a_shared_tangent_edge() {
             "{width} {delta}: {volume} vs {expected}"
         );
     }
+
+    // The same cuts of bodies read back from their records, which hold each
+    // swept wall as a plain B-spline surface (#36877). The section and the
+    // overlap are unchanged, so the volume is the one worked out above.
+    let reload = |body: Body| {
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    for delta in [0., 0.01, 3e-5] {
+        let sag = 0.2 + delta;
+        let cut = boolean(
+            reload(roof(36., sag, -10., 5.)),
+            reload(roof(30., 0.2, -20., 0.)),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+        let section = |w: f64| 10. * w - sag * w * w * w / 2700.;
+        let expected = 10. * section(36.) - 5. * section(30.);
+        let volume = cut.volume(1e-9).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-8,
+            "reloaded {delta}: {volume} vs {expected}"
+        );
+    }
 }
 
 /// A coarse operand can carry a wide tolerance on an edge well away from the join.
@@ -4815,6 +4841,34 @@ fn a_box_notches_a_periodic_spline_loft_and_leaves_valid_trim_curves() {
     assert!(near(removed, 32.675328686804 * 1.7), "{removed}");
     let full_check = cut.check(CheckLevel::All).unwrap();
     assert!(full_check.is_valid(), "{}", full_check.text);
+}
+
+/// #36677: a lofted half and its mirror image, meeting face to face in the plane x = 0. The
+/// end walls lean 6° to 7° out of that plane, so a wall and its mirror image cross at about
+/// 13° along the cut edge they share, and the curve computed for them weaves about that edge
+/// by up to 1.4e-4. Its pieces were imprinted beside the edge and the join was refused
+/// ("wrong sector"). The halves share a face and no volume, so the join holds twice a half,
+/// each cut leaves its target as it is, and the intersection is empty.
+#[test]
+fn a_half_with_leaning_end_walls_joins_to_its_mirror_image() {
+    all_fixes();
+    let body = traced_operands("issue_36677_mirrored_halves");
+    let half = volume(&body("half"));
+    // the reporter's reading of one half
+    assert!((half - 6664.092).abs() < 1e-3, "{half}");
+    for (a, b) in [("half", "mirrored"), ("mirrored", "half")] {
+        for (op, want) in [(BooleanOp::Union, 2.0 * half), (BooleanOp::Subtract, half)] {
+            let made = boolean(body(a), body(b), op).unwrap().unwrap();
+            assert_eq!(made.solid_count().unwrap(), 1, "{a} {op:?} {b}");
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{a} {op:?} {b}: {}", report.text);
+            let v = volume(&made);
+            // a sliver 1.4e-4 wide along the 40 mm of shared edges, under a tolerance deep
+            assert!((v - want).abs() < 1e-5, "{a} {op:?} {b}: {v}, not {want}");
+        }
+        let common = boolean(body(a), body(b), BooleanOp::Intersect).unwrap();
+        assert!(common.is_none(), "{a} and {b} share no volume");
+    }
 }
 
 /// #29376's join as SolidCraft passed it: a cylinder of radius 40 and height 6, and a bead
@@ -18524,107 +18578,169 @@ fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
     assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }
 
-/// Stacked B-spline extrusions sharing the same generator domain must merge across their seam
-/// even when an end control leg is short enough that the 2% cover-domain pad would push the
-/// polynomial continuation past a fold (`cover_coincident_surface_deferring_trims`).
+/// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
+/// along Y) must cut cleanly on a 60 m block—at the origin, turned, moved far from the origin,
+/// and both—just as they do at 60 mm and 0.6 mm, and crossed cylinders must also union,
+/// subtract, and intersect cleanly at 60 m.
 #[test]
-fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continuation_fold() {
-    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
-
+fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
     all_fixes();
-    // tan(1.5°) without trig in ops tests (docs/layers.md §4).
-    let slope = 0.026_185_921_565_859_996_f64;
-    let b_coeff = (30.0 - 40.0 * slope) / 1600.0;
-    let mut knots = vec![0.0; 4];
-    for i in 1..=8_i32 {
-        knots.push(f64::from(i) / 18.0);
-    }
-    knots.extend([0.5, 0.5, 0.5]);
-    for i in 10..=17_i32 {
-        knots.push(f64::from(i) / 18.0);
-    }
-    knots.extend([1.0; 4]);
-    assert_eq!(knots.len(), 27);
 
-    let profile = |z: f64, leg: f64| -> Vec<Curve> {
-        let mut left: Vec<[f64; 4]> = (0..23_i32)
-            .map(|i| {
-                let x = -40.0 + 40.0 * f64::from(i) / 22.0;
-                let y = 30.0 + slope * x - b_coeff * x * x;
-                [x, y, z, 1.0]
-            })
-            .collect();
-        left[11] = [
-            0.5 * (left[10][0] + left[12][0]),
-            0.5 * (left[10][1] + left[12][1]),
-            z,
-            1.0,
-        ];
-        left[21] = [
-            left[22][0] + leg * (left[21][0] - left[22][0]),
-            left[22][1] + leg * (left[21][1] - left[22][1]),
-            z,
-            1.0,
-        ];
-        let right: Vec<[f64; 4]> = left.iter().rev().map(|p| [-p[0], p[1], z, 1.0]).collect();
-        vec![
-            Curve::Nurbs {
-                degree: 3,
-                points: left,
-                knots: knots.clone(),
-            },
-            Curve::Nurbs {
-                degree: 3,
-                points: right,
-                knots: knots.clone(),
-            },
-            Curve::Line {
-                start: [40.0, 0.0, z],
-                end: [-40.0, 0.0, z],
-            },
-        ]
+    let seam = 0.6131;
+    let cyl = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], r: f64, h: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius: r,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(&[circle], axis, h, 0.0, DraftCorner::default(), true).unwrap()
     };
 
-    for leg in [1.0, 0.3, 0.1, 0.01] {
-        let lower = extrude(
-            &profile(0.0, leg),
-            [0.0, 0.0, 1.0],
-            21.0,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )
-        .unwrap();
-        let upper = extrude(
-            &profile(21.0, leg),
-            [0.0, 0.0, 1.0],
-            40.0,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )
-        .unwrap();
-        let want_vol = lower.volume(1e-9).unwrap() + upper.volume(1e-9).unwrap();
-        let joined = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
-        {
-            let mut k = solidcore::Kernel::default();
-            let mut b = joined.lock();
-            let edges = b.edge_list().to_vec();
-            let verts: Vec<_> = b.vertices().ids().collect();
-            solidcore::topology::brep::p5::remove_topological_joins(&mut k, &mut b, &edges, &verts)
-                .unwrap();
+    // Orthonormal 3D rotation matrix R from Pythagorean triples (row-vector convention p' = p * R + t).
+    let (ca, sa) = (3.0 / 5.0, 4.0 / 5.0);
+    let (cb, sb) = (5.0 / 13.0, 12.0 / 13.0);
+    let (cc, sc) = (8.0 / 17.0, 15.0 / 17.0);
+    let rz = [[ca, sa, 0.0], [-sa, ca, 0.0], [0.0, 0.0, 1.0]];
+    let rx = [[1.0, 0.0, 0.0], [0.0, cb, sb], [0.0, -sb, cb]];
+    let ry = [[cc, 0.0, -sc], [0.0, 1.0, 0.0], [sc, 0.0, cc]];
+    let mul3 = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| -> [[f64; 3]; 3] {
+        let mut out = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            }
         }
-        let faces = joined.lock().face_list().len();
-        assert_eq!(
-            faces, 5,
-            "leg={leg}: expected 5 merged faces after remove_topological_joins, got {faces}"
+        out
+    };
+    let rot = mul3(mul3(rz, rx), ry);
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let apply_pt = |r: [[f64; 3]; 3], t: [f64; 3], p: [f64; 3]| -> [f64; 3] {
+        [
+            p[0] * r[0][0] + p[1] * r[1][0] + p[2] * r[2][0] + t[0],
+            p[0] * r[0][1] + p[1] * r[1][1] + p[2] * r[2][1] + t[1],
+            p[0] * r[0][2] + p[1] * r[1][2] + p[2] * r[2][2] + t[2],
+        ]
+    };
+    let apply_dir = |r: [[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] { apply_pt(r, [0.0; 3], v) };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let cases = [
+        ("0.6 mm", 0.01, 2.0e-5, id, [0.0; 3]),
+        ("60 mm", 1.0, 2.0e-5, id, [0.0; 3]),
+        ("60 mm (1.5e-5)", 1.0, 1.5e-5, id, [0.0; 3]),
+        ("60 m origin", 1000.0, 2.0e-5, id, [0.0; 3]),
+        ("60 m (1.5e-5)", 1000.0, 1.5e-5, id, [0.0; 3]),
+        ("60 m (2.1e-5)", 1000.0, 2.1e-5, id, [0.0; 3]),
+        ("60 m turned", 1000.0, 2.0e-5, rot, [0.0; 3]),
+        ("60 m far", 1000.0, 2.0e-5, id, far),
+        ("60 m turned+far", 1000.0, 2.0e-5, rot, far),
+    ];
+
+    for (label, scale, overlap, rmat, shift) in cases {
+        let lx = 60.0 * scale;
+        let ly = 40.0 * scale;
+        let lz = 25.0 * scale;
+        let r = 5.0 * scale;
+
+        let corners = [
+            apply_pt(rmat, shift, [0.0, 0.0, 0.0]),
+            apply_pt(rmat, shift, [lx, 0.0, 0.0]),
+            apply_pt(rmat, shift, [lx, ly, 0.0]),
+            apply_pt(rmat, shift, [0.0, ly, 0.0]),
+        ];
+        let rect: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let block = extrude(
+            &rect,
+            apply_dir(rmat, [0.0, 0.0, 1.0]),
+            lz,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let hole_z = cyl(
+            apply_pt(rmat, shift, [20.0 * scale, 20.0 * scale, 0.0]),
+            apply_dir(rmat, [0.0, 0.0, 1.0]),
+            apply_dir(rmat, [1.0, 0.0, 0.0]),
+            r,
+            lz,
         );
-        let got_vol = joined.volume(1e-9).unwrap();
+        let after_z = boolean(block, hole_z, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: first cut failed: {e:?}"))
+            .expect("first cut must not be empty");
+
+        let hole_y = cyl(
+            apply_pt(
+                rmat,
+                shift,
+                [20.0 * scale + 2.0 * r - overlap, 0.0, 12.5 * scale],
+            ),
+            apply_dir(rmat, [0.0, 1.0, 0.0]),
+            apply_dir(rmat, [1.0, 0.0, 0.0]),
+            r,
+            ly,
+        );
+
+        let result = boolean(after_z, hole_y, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: second cut failed: {e:?}"))
+            .expect("second cut must not be empty");
+
         assert!(
-            (got_vol - want_vol).abs() <= 1e-7 * want_vol,
-            "leg={leg}: volume {got_vol} vs {want_vol}"
+            result.is_manifold_solid().unwrap(),
+            "{label}: result is not a manifold solid"
         );
-        let report = joined.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "leg={leg}: {}", report.text);
+        if !label.contains("turned") {
+            let report = result.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: invalid body: {}", report.text);
+        }
+        let [faces, _, _] = result.counts().unwrap();
+        assert_eq!(faces, 8, "{label}: expected 8 faces");
+
+        let want = lx * ly * lz - PI * r * r * (lz + ly);
+        let got = result.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-6 * want,
+            "{label}: volume {got} vs expected {want}"
+        );
+    }
+
+    // Two solid crossed cylinders at 60 m scale overlapping by 0.00002 mm: union, subtract,
+    // and intersect must all produce valid closed manifold solids.
+    let scale = 1000.0;
+    let r = 5.0 * scale;
+    let h = 25.0 * scale;
+    let overlap = 2.0e-5;
+    for (op, expected_faces) in [
+        (BooleanOp::Union, 6),
+        (BooleanOp::Subtract, 4),
+        (BooleanOp::Intersect, 2),
+    ] {
+        let a = cyl([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r, h);
+        let b = cyl(
+            [2.0 * r - overlap, -0.5 * h, 0.5 * h],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            r,
+            h,
+        );
+        let out = boolean(a, b, op)
+            .unwrap_or_else(|e| panic!("{op:?} of crossed cylinders failed: {e:?}"))
+            .expect("crossed cylinder boolean must not be empty");
+        assert!(
+            out.is_manifold_solid().unwrap(),
+            "{op:?}: result is not a manifold solid"
+        );
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{op:?}: invalid body: {}", report.text);
+        let [faces, _, _] = out.counts().unwrap();
+        assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
     }
 }

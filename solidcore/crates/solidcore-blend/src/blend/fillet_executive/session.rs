@@ -4291,6 +4291,23 @@ impl<'target> FilletSession<'target> {
         self.executive.concave_overflow_trim = on;
     }
 
+    /// Not upstream (#16948): whether a concave round whose rail leaves its face partway across
+    /// a sharp convex edge and comes back across it rides that edge between the two crossings
+    /// (`fillet_solver/p5/edge_ride.rs`), instead of being refused as running off its face. Off
+    /// by default: a caller turns it on to build again a round that was refused
+    /// ([`Self::left_an_edge_ride`]), so every round that builds without it keeps its result.
+    /// Set it before [`Self::do_filleting`].
+    pub fn set_ride_edges(&mut self, on: bool) {
+        self.executive.ride_edges = on;
+    }
+
+    /// Whether a rail of this session could ride a sharp edge partway ([`Self::set_ride_edges`])
+    /// and was judged as running off its face, the ride being off.
+    #[must_use]
+    pub fn left_an_edge_ride(&self) -> bool {
+        self.executive.left_edge_ride
+    }
+
     /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
     /// (`true`: the ball touches the edge and stays tangent to the other face,
     /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed
@@ -4341,11 +4358,13 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
-    /// (a rail's run off its face handed to the walls beyond it), whatever the session's
-    /// outcome.
+    /// (a rail's run off its face handed to the walls beyond it), or rode a sharp edge partway
+    /// where that is on ([`Self::set_ride_edges`], #16948), whatever the session's
+    /// outcome: a blend that took either and failed is built again with the trim off, and gets
+    /// main's refusal.
     #[must_use]
     pub fn took_concave_overflow_trim(&self) -> bool {
-        self.executive.took_concave_overflow_trim
+        self.executive.took_concave_overflow_trim || self.executive.took_edge_ride
     }
 
     /// Whether a rail of this session's blends crosses a gap in its face that the blend ends at,
@@ -4522,6 +4541,16 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn fit_open_limit(&self) -> Option<f64> {
         self.executive.fit_open_limit()
+    }
+
+    /// Not the fork's: where the blend built has a round carried on behind a notch to the one
+    /// facing it, the largest radius that builds without that, which the round would have been
+    /// refused with, and the middle of its edge as it was: for a caller that finds the result
+    /// unusable. `None` where no round was carried on.
+    #[must_use]
+    pub fn size_carried_past(&self) -> Option<(f64, Option<crate::math::Point3>)> {
+        let held = self.executive.held_end.as_ref()?;
+        Some((held.refusal.fit, held.at))
     }
 
     /// Not the fork's: whether the blends were refused for taking polygon faces whole
@@ -5099,22 +5128,23 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 }
                 crate::blend::blend_corner::end::EndEdges::Refused(refusal) => Some(refusal),
             };
+            let fit_edge = |refusal: &crate::blend::blend_corner::end::EndRefusal| {
+                refusal
+                    .edge
+                    .map(|e| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e)))
+            };
+            if let Some(held) = corner.refusal_carried_past.take() {
+                let edge = fit_edge(&held);
+                // the edge's middle; one that cannot be read leaves the size without a point
+                let at = held.edge.and_then(|e| {
+                    let rec = target.edge(e).ok()?;
+                    let t = rec.interval.evaluate(0.5);
+                    rec.curve.as_ref()?.evaluate_point(k, t).ok()
+                });
+                executive.hold_end(held, edge, at);
+            }
             if let Some(refusal) = refusal {
-                executive.error.note_error(
-                    crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
-                    Some(&refusal.comment),
-                );
-                // the refusal's typed reason, for an application to answer (not the fork's)
-                if refusal.reason.is_some() {
-                    executive.error.no_room = refusal.reason;
-                }
-                executive.note_fit_radius(
-                    refusal.fit,
-                    refusal
-                        .edge
-                        .map(|e| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))),
-                    crate::blend::fillet_executive::p3::FitKind::Radius,
-                );
+                executive.note_end_refusal(&refusal, fit_edge(&refusal));
                 return Err(SolidError::blend(
                     "SmBlendCorner::CalcEndEdgeGeom",
                     crate::error::blend::BlendFailure::CornerRefused,
@@ -7871,6 +7901,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
     }
     fn trims_concave_overflow(&self) -> bool {
         self.executive.concave_overflow_trim
+    }
+    fn rides_edges(&self) -> bool {
+        self.executive.ride_edges
     }
     fn runs_on_past_gaps(&self) -> bool {
         self.executive.options.run_on_past_gaps
