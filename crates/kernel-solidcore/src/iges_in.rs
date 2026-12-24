@@ -705,7 +705,7 @@ struct Tr<'a> {
     curves: HashMap<u64, (Curve, [f64; 2])>,
     /// Read B-spline curves whole: while an edge of a B-rep is read, which its vertices bound.
     whole: bool,
-    /// The B-splines (126, 128) whose start and end values name no part of them.
+    /// The B-splines (126, 128) that could not be cut to their start and end values.
     unclear: RefCell<BTreeSet<i64>>,
 }
 
@@ -1766,13 +1766,13 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
     Ok((s, t.warnings))
 }
 
-/// Says which B-splines were read whole because their start and end values name no part of them:
-/// one line for the whole file, kept past the cap on warnings.
+/// Says which B-splines were read whole because their start and end values name no part of them,
+/// or solidcore refused the cut: one line for the whole file, kept past the cap on warnings.
 fn note_unclear_parts(t: &mut Tr) {
     let unclear = t.unclear.take();
     let Some(first) = unclear.first().and_then(|s| usize::try_from(*s).ok()) else { return };
-    let (count, are) = if unclear.len() == 1 { ("1 B-spline".into(), "has") } else { (format!("{} B-splines", unclear.len()), "have") };
-    let note = format!("{count} {are} no usable start and end values and came in whole (the first is {})", t.describe(first));
+    let (count, whose) = if unclear.len() == 1 { ("1 B-spline".into(), "its") } else { (format!("{} B-splines", unclear.len()), "their") };
+    let note = format!("{count} could not be cut to {whose} start and end values and came in whole (the first is {})", t.describe(first));
     t.warnings.push(note);
 }
 

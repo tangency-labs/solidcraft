@@ -574,6 +574,43 @@ fn a_drill_point_round_trips_through_iges() {
     round_trip(&drilled);
 }
 
+/// The export writes the profile of a revolved spline with the range of the face on it as its start
+/// and end values, which the import cuts it to (#39396). A round cut across the side of a turned
+/// solid leaves a face on a part of its profile, with an edge that is higher in some places than
+/// in others: it comes back closed and the same size, with nothing said.
+#[test]
+fn a_revolved_spline_cut_across_its_side_round_trips_through_iges() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let q = Vec2::new;
+    let segs = vec![
+        Seg2::Line { a: q(0.0, 0.0), b: q(10.0, 0.0) },
+        Seg2::Cubic { p0: q(10.0, 0.0), p1: q(14.0, 10.0), p2: q(6.0, 20.0), p3: q(8.0, 30.0) },
+        Seg2::Line { a: q(8.0, 30.0), b: q(0.0, 30.0) },
+        Seg2::Line { a: q(0.0, 30.0), b: q(0.0, 0.0) },
+    ];
+    let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+    let turned = crate::revolve(&Plane::XY, &[region], Vec2::ZERO, Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap();
+    round_trip(&turned);
+    let across = cylinder(Vec3::new(0.0, 35.0, -30.0), Vec3::Z, 20.0, 60.0).unwrap();
+    let cut = boolean(&turned, &across, BoolOp::Cut).unwrap().unwrap();
+    round_trip(&cut);
+
+    // The file does name a part of the profile: a revolution (120) on a spline (126) used over
+    // less than its knots.
+    let body = ExportBody { name: "cut".into(), body: &cut, color: None };
+    let text = iges_export_bodies(&[body], &StepHeader::default()).unwrap();
+    let f = parse(text.as_bytes(), &utf8_field).unwrap();
+    let part = f.des.iter().filter(|(_, d)| d.typ == 120).any(|(seq, _)| {
+        let profile = f.params.get(&f.params[seq][2].trim().parse::<usize>().unwrap()).unwrap();
+        let at = |i: usize| num(&profile[i]).unwrap();
+        let (k, m) = (at(1) as usize, at(2) as usize);
+        let knots = at(7 + k + m + 1) - at(7);
+        let values = 7 + k + m + 2 + 4 * (k + 1);
+        profile[0].trim() == "126" && at(values + 1) - at(values) < 0.9 * knots
+    });
+    assert!(part, "the export writes no part of a profile");
+}
+
 /// A composite curve (102) names its children by pointer, and nothing stops a tree whose every
 /// node names the same child twice. Twenty levels under the depth cap is a million leaf visits
 /// and thirty is 2^30; only counting the work sees that, because the depth never grows past the
