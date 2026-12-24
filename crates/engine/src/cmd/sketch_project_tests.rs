@@ -580,7 +580,7 @@ fn a_face_whose_hole_touches_its_outer_edge_projects_with_a_current_link() {
 #[test]
 fn a_face_whose_holes_touch_at_a_corner_point_projects_with_a_current_link() {
     for (turn, shift) in [(0.0_f64, [0.0, 0.0]), (17.0, [123.4, -56.7])] {
-        let (sin, cos) = turn.to_radians().sin_cos();
+        let (sin, cos) = turn.to_radians().det_sin_cos();
         let at = |x: f64, y: f64| [x * cos - y * sin + shift[0], x * sin + y * cos + shift[1]];
         let top = |z: f64| json!({"plane": {"face": [at(1.0, 1.0)[0], at(1.0, 1.0)[1], z]}});
         let mut s = Session::default();
