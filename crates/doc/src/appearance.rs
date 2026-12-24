@@ -643,7 +643,6 @@ impl Document {
         let names_cell: std::cell::OnceCell<std::sync::Arc<crate::history_names::Names>> = std::cell::OnceCell::new();
         let mut lookup: Option<crate::name_lookup::FaceNameLookup<'_>> = None;
         let seam_adj_cell: std::cell::OnceCell<HashMap<usize, Vec<usize>>> = std::cell::OnceCell::new();
-        let explicit_split_cell: std::cell::OnceCell<std::collections::HashSet<usize>> = std::cell::OnceCell::new();
         let mut slots: Option<FaceColorSlots> = None;
 
         for f in &overrides {
@@ -671,11 +670,10 @@ impl Document {
                 continue;
             }
             // By name: the named face, every piece a later feature cut it into and the same-named
-            // pieces joined to them. A Split Face piece keeps its own colour when explicitly
-            // assigned, shares it across an unsplit curved-surface seam with unassigned seam
-            // siblings, and never crosses a split line (#34786). The cap of one profile of an
-            // extrude is named by its own sides, so the other profiles' caps are not it. Else by
-            // the point.
+            // pieces joined to them. A Split Face piece shares its colour across an unsplit
+            // curved-surface seam, where the last colour given to either side wins, and never
+            // across a split line (#34786). The cap of one profile of an extrude is named by its
+            // own sides, so the other profiles' caps are not it. Else by the point.
             if let Some(n) = &f.name {
                 let lookup = lookup.get_or_insert_with(|| {
                     let names = names_cell.get_or_init(|| crate::naming::names(b));
@@ -684,15 +682,13 @@ impl Document {
                 let named = lookup.look_faces(n, face_count);
                 let hits = if lookup.is_split_piece_match(n, &named) {
                     let seam_adj = seam_adj_cell.get_or_init(|| seam_adjacency(b));
-                    let explicit_split = explicit_split_cell.get_or_init(|| explicit_split_piece_faces(&overrides, lookup, face_count));
                     let candidates = lookup.faces_with_stem_slice(n);
-                    seam_joined(seam_adj, candidates, named, Some(explicit_split))
+                    seam_joined(seam_adj, candidates, named)
                 } else if named.is_empty() {
                     let candidates = lookup.faces_with_stem_slice(n);
                     if crate::history_names::names_split_piece(n) {
                         let seam_adj = seam_adj_cell.get_or_init(|| seam_adjacency(b));
-                        let explicit_split = explicit_split_cell.get_or_init(|| explicit_split_piece_faces(&overrides, lookup, face_count));
-                        near_seam_pieces(b, seam_adj, candidates, p, Some(explicit_split))
+                        near_seam_pieces(b, seam_adj, candidates, p)
                     } else {
                         near_pieces(b, candidates.to_vec(), p)
                     }
@@ -806,46 +802,26 @@ impl FaceColorSlots {
 }
 
 /// Adjacency map of faces meeting along an unsplit curved-surface seam (never across an authored
-/// Split Face line).
+/// Split Face line). A split line drawn exactly on the seam cuts no new edge, so the kernel does
+/// not know it: there the names tell the sides apart (`#[F3:split:left]`, `#[F3:split:right]`).
 fn seam_adjacency(b: &crate::ModelBody) -> HashMap<usize, Vec<usize>> {
+    let names = crate::naming::names(b);
+    let sides = |face: usize| -> BTreeSet<&str> {
+        let (core, _) = names.faces.get(face).map_or(("", ""), |n| crate::history_names::instance_suffix(n));
+        let around = crate::piece_names::piece_parts(core).map(|(_, around)| around).unwrap_or_default();
+        around.into_iter().filter(|q| crate::history_names::is_piece_role(q)).collect()
+    };
     let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (x, y) in solidcraft_kernel::seam_face_pairs(&b.body) {
+    for (x, y) in solidcraft_kernel::seam_face_pairs(&b.body).into_iter().filter(|&(x, y)| sides(x) == sides(y)) {
         adj.entry(x).or_default().push(y);
         adj.entry(y).or_default().push(x);
     }
     adj
 }
 
-/// Faces that have an explicit split-piece override of their own in `overrides`: seam propagation
-/// from a neighbouring piece never overwrites them.
-fn explicit_split_piece_faces(
-    overrides: &[&FaceLook],
-    lookup: &crate::name_lookup::FaceNameLookup<'_>,
-    face_count: usize,
-) -> std::collections::HashSet<usize> {
-    let mut explicit = std::collections::HashSet::new();
-    for f in overrides {
-        if f.strict_name {
-            continue;
-        }
-        let Some(n) = &f.name else { continue };
-        let named = lookup.look_faces(n, face_count);
-        if lookup.is_split_piece_match(n, &named) {
-            explicit.extend(named);
-        }
-    }
-    explicit
-}
-
 /// `group` with every face of `candidates` reachable from it solely through unsplit curved-surface
-/// seams (`seam_adj`), skipping any face in `skip` (faces that carry an explicit split-piece
-/// colour of their own).
-fn seam_joined(
-    seam_adj: &HashMap<usize, Vec<usize>>,
-    candidates: &[usize],
-    mut group: Vec<usize>,
-    skip: Option<&std::collections::HashSet<usize>>,
-) -> Vec<usize> {
+/// seams (`seam_adj`).
+fn seam_joined(seam_adj: &HashMap<usize, Vec<usize>>, candidates: &[usize], mut group: Vec<usize>) -> Vec<usize> {
     if group.is_empty() || seam_adj.is_empty() {
         group.sort_unstable();
         return group;
@@ -856,7 +832,7 @@ fn seam_joined(
     while let Some(g) = queue.pop() {
         let Some(neighbours) = seam_adj.get(&g) else { continue };
         for &h in neighbours {
-            if wanted.contains(&h) && !skip.is_some_and(|s| s.contains(&h)) && seen.insert(h) {
+            if wanted.contains(&h) && seen.insert(h) {
                 group.push(h);
                 queue.push(h);
             }
@@ -867,15 +843,9 @@ fn seam_joined(
 }
 
 /// Point-fallback for a split-piece name whose numbered piece is gone: stays on the piece holding
-/// `p` and any unassigned sibling connected to it across an unsplit curved-surface seam, never
-/// crossing an authored split line.
-fn near_seam_pieces(
-    b: &crate::ModelBody,
-    seam_adj: &HashMap<usize, Vec<usize>>,
-    hits: &[usize],
-    p: Vec3,
-    skip: Option<&std::collections::HashSet<usize>>,
-) -> Vec<usize> {
+/// `p` and any sibling connected to it across an unsplit curved-surface seam, never crossing an
+/// authored split line.
+fn near_seam_pieces(b: &crate::ModelBody, seam_adj: &HashMap<usize, Vec<usize>>, hits: &[usize], p: Vec3) -> Vec<usize> {
     if hits.is_empty() {
         return Vec::new();
     }
@@ -887,7 +857,7 @@ fn near_seam_pieces(
     let size = b.body.size();
     let seed = [1e-6, 1e-4, 1e-2].into_iter().find_map(|k| hit_within(size * k + 1e-9)).or_else(|| hit_within(pick_tolerance(b)));
     let Some(seed) = seed else { return Vec::new() };
-    seam_joined(seam_adj, &candidates, vec![seed], skip)
+    seam_joined(seam_adj, &candidates, vec![seed])
 }
 
 /// `named` together with any sibling pieces sharing `face_name`'s stem across an unsplit
@@ -896,7 +866,7 @@ fn near_seam_pieces(
 pub fn seam_connected_split_pieces(b: &crate::ModelBody, face_name: &str, named: &[usize]) -> Vec<usize> {
     let seam_adj = seam_adjacency(b);
     let candidates = crate::naming::faces_with_stem(b, face_name);
-    seam_joined(&seam_adj, &candidates, named.to_vec(), None)
+    seam_joined(&seam_adj, &candidates, named.to_vec())
 }
 
 /// Of faces sharing one name stem, those joined (by shared B-rep edges) to the one that holds `p`:
@@ -1573,9 +1543,6 @@ mod tests {
     fn reference_apply_overrides(doc: &Document, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
         let overrides: Vec<&FaceLook> = doc.appearances.faces.iter().filter(|f| f.body == b.definition_name()).collect();
         let seam_adj = seam_adjacency(b);
-        let names = crate::naming::names(b);
-        let lookup = crate::name_lookup::FaceNameLookup::new(&names);
-        let explicit_split = explicit_split_piece_faces(&overrides, &lookup, b.body.face_count());
         for f in overrides {
             let (p, look) = (crate::apply_point(&b.source_transform, f.point), f.look.clone());
             if f.strict_name {
@@ -1600,11 +1567,11 @@ mod tests {
             if let Some(n) = &f.name {
                 let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_look(b, *i, n)).collect();
                 let hits = if crate::name_lookup::is_split_piece_match(b, n, &named) {
-                    seam_joined(&seam_adj, &crate::naming::faces_with_stem(b, n), named, Some(&explicit_split))
+                    seam_joined(&seam_adj, &crate::naming::faces_with_stem(b, n), named)
                 } else if named.is_empty() {
                     let candidates = crate::naming::faces_with_stem(b, n);
                     if crate::history_names::names_split_piece(n) {
-                        near_seam_pieces(b, &seam_adj, &candidates, p, Some(&explicit_split))
+                        near_seam_pieces(b, &seam_adj, &candidates, p)
                     } else {
                         near_pieces(b, candidates, p)
                     }
@@ -2002,8 +1969,7 @@ mod tests {
         let (back_idx, back_name, back_former, back_pt) = back_face.expect("expected 1 unassigned 270-degree back face");
 
         // Subcase 1: live split-role names (`F2:side:c1#[F4:split:right]#1`, `#2`) share colour
-        // across the cylinder's own seam when only one half of the stripe is painted, keep each
-        // piece's own colour when both halves have distinct overrides (in either order), and never
+        // across the cylinder's own seam, where the last colour given to either half wins, and never
         // bleed across the split lines onto the unassigned 270-degree sibling (`#[F4:split:left]`).
         doc.appearances.faces.push(FaceLook {
             body: body.name.clone(),
@@ -2022,8 +1988,7 @@ mod tests {
             stripe_faces[1].1,
         );
         assert!(single_colors.iter().all(|(i, l)| *i != back_idx && l == &stripe_look));
-        // Assigning a distinct colour to the second seam half keeps both colours on their own
-        // halves, regardless of which override comes first.
+        // Painted again on the other side of the seam, the whole stripe takes the last colour.
         for reverse in [false, true] {
             let mut distinct_doc = doc.clone();
             distinct_doc.appearances.faces = vec![
@@ -2049,8 +2014,8 @@ mod tests {
             }
             let distinct = distinct_doc.face_colors(body);
             assert_eq!(distinct.len(), 2, "reverse={reverse}: {distinct:?}");
-            assert!(distinct.iter().any(|(i, l)| *i == stripe_faces[0].0 && l == &stripe_look), "reverse={reverse}: {distinct:?}");
-            assert!(distinct.iter().any(|(i, l)| *i == stripe_faces[1].0 && l == &black_look), "reverse={reverse}: {distinct:?}");
+            let last = if reverse { &stripe_look } else { &black_look };
+            assert!(distinct.iter().all(|(_, l)| l == last), "reverse={reverse}: {distinct:?}");
             assert!(distinct.iter().all(|(i, _)| *i != back_idx), "reverse={reverse}: {distinct:?}");
         }
         doc.appearances.faces.push(FaceLook {

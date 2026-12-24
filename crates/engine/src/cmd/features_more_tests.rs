@@ -12902,3 +12902,57 @@ fn a_split_cylinder_painted_in_0_70_0_opens_with_whole_half_coloured() {
     assert!((red_area - half_area).abs() < 1e-3, "expected full painted half area {half_area:.6} mm^2, got {red_area:.6} mm^2");
     assert_eq!(colors.len(), 2, "other half across the split lines must stay unpainted: {colors:?}");
 }
+
+/// A split line drawn exactly on the cylinder's seam cuts no new edge: the colour still stays on
+/// its own side of it, and painting that side again replaces its colour (#34786).
+#[test]
+fn a_colour_stays_on_its_side_of_a_split_along_the_seam() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "E"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "E", "distance": 11.5, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [6, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 6]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on_quarter = [8.0_f64.sqrt(), 8.0_f64.sqrt(), 5.0];
+    run(&mut s, "solid.split_face", json!({"faces": [on_quarter], "body": "B", "sketch": "S", "loops": true}));
+    for color in ["#00ff00", "#ff0000"] {
+        run(&mut s, "appearance.assign", json!({"faces": [on_quarter], "body": "B", "color": color}));
+    }
+    let state = s.model.state();
+    let body = state.body("B").expect("body B");
+    let colors = s.doc.face_colors(body);
+    let red = solidcraft_doc::appearance::Look::custom([255, 0, 0], 1.0);
+    assert!(!colors.is_empty() && colors.iter().all(|(_, look)| look == &red), "only the last colour shows: {colors:?}");
+    let faces = body.body.faces(0.05).unwrap();
+    let painted: f64 = colors.iter().map(|(i, _)| faces.iter().find(|f| f.index == *i).expect("face info").area).sum();
+    let quarter = std::f64::consts::PI * 2.0 * 11.5;
+    assert!((painted - quarter).abs() < 1e-3, "expected the painted quarter {quarter:.6} mm^2, got {painted:.6} mm^2");
+}
+
+/// Painting one side of an unsplit seam green and then painting the other side of the same seam
+/// red makes the whole logical quarter red (last colour wins across the seam, #34786).
+#[test]
+fn repainting_the_other_side_of_a_seam_replaces_the_whole_quarters_colour() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": "Z", "radius": 6, "height": 11.5, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5.656854, -5.656854]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5.656854, 5.656854]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[6, 0, 5]], "body": "B", "sketch": "S", "loops": true}));
+    run(&mut s, "appearance.assign", json!({"faces": [[4.500666, -3.967873, 5]], "body": "B", "color": "#00ff00"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[4.500666, 3.967873, 5]], "body": "B", "color": "#ff0000"}));
+    let state = s.model.state();
+    let body = state.body("B").expect("body B");
+    let colors = s.doc.face_colors(body);
+    let red = solidcraft_doc::appearance::Look::custom([255, 0, 0], 1.0);
+    assert_eq!(colors.len(), 2, "both seam halves must be coloured: {colors:?}");
+    assert!(colors.iter().all(|(_, look)| look == &red), "last colour must win across the seam: {colors:?}");
+    let faces = body.body.faces(0.05).unwrap();
+    let painted: f64 = colors.iter().map(|(i, _)| faces.iter().find(|f| f.index == *i).expect("face info").area).sum();
+    let quarter = std::f64::consts::PI * 3.0 * 11.5;
+    assert!((painted - quarter).abs() < 1e-3, "expected full painted quarter {quarter:.6} mm^2, got {painted:.6} mm^2");
+}
