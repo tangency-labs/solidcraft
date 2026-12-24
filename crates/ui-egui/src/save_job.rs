@@ -1772,8 +1772,17 @@ mod tests {
         assert!(!path.exists() && h.app.session.is_dirty(), "nothing written, nothing lost");
         let (text, _, error) = h.app.status.clone().unwrap();
         assert!(error && text.contains("plugin files"), "{text}");
-        assert!(h.app.status_save_sc, "the toast offers Save as .sc");
+        assert!(h.app.status_save_sc && h.app.offers_save_sc(), "the toast offers Save as .sc");
         h.frame();
+        // #39411: another design in front, with the message still shown, is not offered it.
+        let shown = h.app.session.uid;
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.frame();
+        assert!(h.app.status_save_sc, "the message is still the one shown");
+        assert!(h.app.session.uid != shown && !h.app.offers_save_sc(), "not for the other design");
+        h.app.run("view.previous_tab", json!({})).unwrap();
+        h.frame();
+        assert_eq!(h.app.session.uid, shown);
         // Any other message takes the offer away.
         h.app.set_status("Saved", false);
         assert!(!h.app.status_save_sc);

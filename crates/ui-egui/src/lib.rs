@@ -5502,6 +5502,12 @@ impl SolveApp {
         self.status_use_rebuilt && self.notice_frame.status_history.0 == self.session.uid
     }
 
+    /// Whether the toast's Save as .sc is still about the design in front: the button saves that
+    /// one, so it is not offered over another tab's design (#39411).
+    pub(crate) fn offers_save_sc(&self) -> bool {
+        self.status_save_sc && self.notice_frame.status_history.0 == self.session.uid
+    }
+
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
     pub fn set_status_sticky(&mut self, s: impl Into<String>) {
         self.set_localized_status_sticky(i18n::tr_diagnostic(&s.into()));
