@@ -1233,6 +1233,8 @@ fn edge_picks_on_bodies_apart_keep_the_body_they_lie_on() {
     assert!((low - 11980.0).abs() < 0.02 && (high - 11980.0).abs() < 0.02, "{low} {high}");
 }
 
+mod sketch_face_plane_saved;
+
 /// The halves of a split box share the edges along the cut: a pick on one is refused naming both
 /// halves, and `body` cuts the half named.
 #[test]
@@ -2459,6 +2461,7 @@ mod curvature_radius;
 mod curved_seam_round;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
+mod draft_hair_hole_saved;
 mod drafted_off_xy_saved;
 mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
@@ -2542,6 +2545,7 @@ mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
+mod shell_hollow_touching_pocket_saved;
 mod shell_lost_pocket_saved;
 mod shelled_ball_saved;
 mod short_pin_under_a_blend;
@@ -2566,9 +2570,11 @@ mod thin_lens_saved;
 mod thin_lofts_join_refused_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
+mod torus_seam_touched_saved;
 mod transform_face_through_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
+mod turned_pocket_wall_lost_saved;
 mod varying_round_curved_side_saved;
 mod window_round_saved;
 mod xz_plane;

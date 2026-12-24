@@ -253,7 +253,7 @@ pub struct OffsetExecutive {
     merge_results: bool,
     create_offset_solid: bool,
     shell_faces: Vec<FaceId>,
-    /// The cavity source's collapsed triangles were given planar charts.
+    /// An open shell's cavity source had collapsed triangles given planar charts.
     pub(super) recharted_shell_triangles: bool,
     /// (not upstream, solidcraft#37182) Which gaps in the offset faces' loops are closed.
     pub(super) loop_gaps: super::step_gaps::LoopGaps,
