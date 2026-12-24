@@ -21,7 +21,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::primitive::api_primitives::{create_box, create_cylinder_on, create_sphere};
@@ -120,15 +120,23 @@ fn clear_marks(b: &mut Brep) -> Result<()> {
 
 /// A point of face `f` at the middle of its parameters and its outward normal there.
 fn outward(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
-    let (Some(surface), Some(fu)) = (face_ops::surface(b, f)?, face_ops::outer_faceuse(b, f)?)
-    else {
+    let Some(surface) = face_ops::surface(b, f)? else {
         return Ok(None);
     };
     let uv = b.face(f)?.uv_domain.evaluate(0.5, 0.5);
     let at = surface.evaluate_point(k, uv)?;
+    Ok(normal_at(k, b, f, uv)?.map(|n| (at, n)))
+}
+
+/// The outward normal of the face `f` at `uv`.
+fn normal_at(k: &Kernel, b: &Brep, f: FaceId, uv: Point2) -> Result<Option<Vec3>> {
+    let (Some(surface), Some(fu)) = (face_ops::surface(b, f)?, face_ops::outer_faceuse(b, f)?)
+    else {
+        return Ok(None);
+    };
     let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
     let same = b.faceuse(fu)?.orientation == OrientType::Same;
-    Ok(Some((at, if same { normal } else { normal * -1.0 })))
+    Ok(Some(if same { normal } else { normal * -1.0 }))
 }
 
 /// The frame at `origin` whose z axis is the unit vector `z`.

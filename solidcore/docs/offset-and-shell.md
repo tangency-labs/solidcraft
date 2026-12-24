@@ -925,12 +925,16 @@ face beside it begins, ends or turns in the layer or on the new plane, or the cy
 beside it ends there. Not where a face beside it rises from it (a pocket's floor), where a plane
 face at the faces beside it (one of them, or one with an edge on one) already lies in the new
 plane, nor where a part of the body that is not behind the face reaches into the layer (a flat on a
-bolt's head alone, past the top of the shaft), which the local operation leaves standing. Outward
+bolt's head alone, past the top of the shaft; a rod or an arm that stands out of a side), which the
+local operation leaves standing. A part stands out where a line from the old plane down meets it
+before the body it stands on; one that ends before the new plane between two walls that face each
+other (a rung between two legs, a slot's floor) has nothing left to stand on and goes with the
+layer. Outward
 it is read off the outline of the face on the surfaces beside it, whose sections are lines and
 circles: a surface ends, two of them no longer meet, a side has no length left, two sides cross or
 a loop of the face is no longer inside the other. Not where a surface beside it is of another kind
-or askew to the plane, is a round the face runs into tangentially (a blend on its edge, which the
-local operation carries), or where two surfaces only touch at a corner or at the new plane. With an
+or askew to the plane, is a round the face runs into tangentially (a blend on its edge or the
+inside of a bend, which the local operation carries), or where two surfaces only touch at a corner or at the new plane. With an
 event the move is built by Booleans with the layer between the two planes
 (`offset_flat_past_neighbours`): inward the body's own part of it is taken away, outward its cells
 on the whole surfaces beside the face are added, each piece of a part or a cell on its own (a

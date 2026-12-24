@@ -22003,6 +22003,81 @@ fn a_flat_moved_past_a_bevel_leaves_what_is_not_behind_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #33705: as above, a rod (radius 3, its axis at z = 4) that stands 8 out of a wall, the top
+/// moved 5 in; 72 pi of the rod is left beside the body below z = 5, whether or not
+///
+/// - the wall leans in 0.1 from the top down to the bottom, over the rod;
+/// - the wall is one of an L's inner corner, so that the top lies on both sides of its plane;
+/// - a hole of radius 2 below the top, its axis at z = 4, runs through the layer's end, so that
+///   the body is not filled there: below z = 5 it takes the circle less the segment above it.
+///
+/// A top with a pocket 3 deep in it is not moved past the pocket's floor: that stays refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_in_leaves_a_rod_on_a_leaning_or_an_inner_wall() {
+    all_fixes();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let rod = |x: f64, y: f64, length: f64| {
+        let b = make_cylinder([x, -4.0, y], 3.0, length).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    let bevelled = |b: Body, bevel: bool, y: f64| {
+        if bevel {
+            let e = edge_through(&b, &order(&b), [10.0, y, 10.0]);
+            blend(&b, Blend::Chamfer, &[e], &[1.5], &[], Corners::Filled).unwrap();
+        }
+        b
+    };
+    let mut wrong = Vec::new();
+    for bevel in [true, false] {
+        // (y = 20 at the top, 19.9 at the bottom; the rod to y = 28)
+        let leaning = x_prism(
+            &[(0.0, 0.0), (19.9, 0.0), (20.0, 10.0), (0.0, 10.0)],
+            0.0,
+            20.0,
+        );
+        let leaning = op(bevelled(leaning, bevel, 20.0), rod(10.0, 12.0, 16.0), union);
+        // (the rod's part past the plane y = 19.9 + z / 100, its axis at 19.94)
+        let below = 20.0 * 5.0 * (19.9 + 19.95) / 2.0;
+        let lean = below + 9.0 * PI * (28.0 - 19.94);
+        let inner = || {
+            // (chamfered before the join: the record's edges of a Boolean's result are not in the
+            // order `blend` counts them in)
+            let b = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+            let rest = make_box([20.0, 0.0, 0.0], [20.0, 40.0, 10.0]).unwrap();
+            let b = op(bevelled(b, bevel, 20.0), rest, union);
+            op(b, rod(10.0, 12.0, 16.0), union)
+        };
+        let corner = 6000.0 + 72.0 * PI;
+        let bore = x_cylinder(-1.0, 5.0, 4.0, 2.0, 42.0);
+        let holed = 4.0 * PI - (4.0 * PI / 3.0 - 3.0_f64.sqrt());
+        let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        let sink = make_box([12.0, 5.0, 7.0], [4.0, 6.0, 4.0]).unwrap();
+        let pocket = op(bevelled(block, bevel, 20.0), sink, cut);
+        let got = face_at_z_moved_with(&pocket, 10.0, (10.0, 10.0), -5.0, Contract::Closed);
+        if got.is_ok() {
+            wrong.push(format!(
+                "pocket, bevel {bevel}: {got:?}, expected a refusal"
+            ));
+        }
+        for (name, b, want) in [
+            ("leaning", leaning, lean),
+            ("inner corner", inner(), corner),
+            ("over a bore", op(inner(), bore, cut), corner - 40.0 * holed),
+        ] {
+            let (b, _) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+            let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), -5.0, Contract::Closed);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!("{name}, bevel {bevel}: {got:?}, expected {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #33705: the top of a 20 x 20 x 10 block, its edge at y = 20 chamfered 1.5, moved 6 in past
 /// closed cylindrical cavities. The layer from z = 4 up goes, so a cavity in it goes with it and
 /// 20 20 4 is left; one the new top cuts is left as a pocket below z = 4:

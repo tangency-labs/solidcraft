@@ -35,7 +35,8 @@
 //! far side: nothing of it is left behind, but the layer ends on it); or a part of the body
 //! joined to the far side of a face they lie wholly behind reaches the layer (a flat on a bolt's
 //! head alone, moved in past the top of the shaft: the shaft is not behind the flat, and
-//! stays). Outward: a wall of another kind, or one askew to the plane, a round the faces run
+//! stays), or something stands out of the walls in the layer (a rod on a side, [`stands_out`]).
+//! Outward: a wall of another kind, or one askew to the plane, a round the faces run
 //! into tangentially (a blend on their edge), two walls that touch at a corner, sides that only
 //! touch at the new plane, though one closes there, or a side that closes there between two that
 //! run on as one line or circle (a groove's axis under the side of a boss).
@@ -43,12 +44,13 @@
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! edges of the faces beside the moved ones and, outward, by the pairs of the outline's sides.
 
-use super::{moved_faces, outward, same_surface, Moved};
+use super::{moved_faces, normal_at, outward, same_surface, Moved};
 use crate::error::Result;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec2, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::query::brep::{BrepQuery, Ray};
 use crate::surface::implicit::AnalyticSupport;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
@@ -70,6 +72,10 @@ const ALONG: f64 = 1e-12;
 /// The sine under which two directions count as parallel: two such lines have no point that
 /// means anything where they meet.
 const PARALLEL: f64 = 1e-9;
+
+/// Where between two points of a face's edges a line is drawn down on it: at the middle, and
+/// near either end, for a face only the rim of which stands out.
+const PARTS: [f64; 5] = [0.5, 0.125, 0.875, 0.01, 0.99];
 
 /// What flat faces moved along their normal pass ([`flat_event`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,10 +111,11 @@ pub fn flat_event(
     let Some(m) = moved_faces(k, b, picked, distance)? else {
         return Ok(None);
     };
-    if !room {
-        return Ok(Some(FlatEvent::NoRoom));
-    }
     let depth = distance.abs();
+    if !room {
+        let out = !m.adds && stands_out(k, b, &m, depth)?;
+        return Ok((!out).then_some(FlatEvent::NoRoom));
+    }
     if m.adds {
         passed(k, b, &m, depth)
     } else {
@@ -168,7 +175,6 @@ fn behind(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<Option<
                 ends = Some(ends.map_or(end, |e| e.min(end)));
             }
         }
-        let mut wholly: Option<bool> = None;
         for e in face4::edges(b, g, None, false, None)? {
             let faces = edge::faces(b, e, None)?;
             if faces.iter().any(|f| m.picked.contains(f)) {
@@ -182,20 +188,6 @@ fn behind(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<Option<
             };
             for h in at {
                 within = within || reached(h);
-            }
-            let [low, high, ..] = at;
-            let joins = high > m.tol
-                && low < depth - m.tol
-                && faces.iter().any(|f| *f != g && !m.beside.contains(f))
-                && !convex(k, b, e)?;
-            if joins {
-                let wholly = match wholly {
-                    Some(known) => known,
-                    None => *wholly.insert(inside_of(k, b, m, g, support.as_ref())?),
-                };
-                if wholly {
-                    return Ok(None);
-                }
             }
         }
     }
@@ -212,45 +204,166 @@ fn behind(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<Option<
     )
 }
 
-/// Whether something stands out of the body, in the layer, on a wall that a face beside the moved
-/// ones only leads to (a rod on the side below a chamfer): it is not behind the moved faces,
-/// though it is one piece with what is. The walls are those met over convex edges in the layer;
-/// not a face that faces the way of the move (under a bolt's head: the shank on it is behind).
-fn stands_out(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<bool> {
-    let mut walls = m.beside.clone();
-    let mut next = 0;
-    while let Some(&g) = walls.get(next) {
-        let led_to = next >= m.beside.len();
-        next += 1;
-        let support = face_ops::surface(b, g)?.and_then(AnalyticSupport::of);
-        for e in face4::edges(b, g, None, false, None)? {
+/// The edges of the face `g` in the layer behind the moved faces, each with a face beyond it.
+fn in_layer(
+    k: &Kernel,
+    b: &Brep,
+    m: &Moved<'_>,
+    depth: f64,
+    g: FaceId,
+) -> Result<Vec<(EdgeId, FaceId)>> {
+    let mut out = Vec::new();
+    for e in face4::edges(b, g, None, false, None)? {
+        let Some([low, high, ..]) = heights(k, b, e, m.origin, m.way)? else {
+            continue;
+        };
+        if high > m.tol && low < depth - m.tol {
             let faces = edge::faces(b, e, None)?;
-            if faces.iter().any(|f| m.picked.contains(f)) {
-                continue;
+            let beyond = |f: &FaceId| *f != g && !m.picked.contains(f);
+            out.extend(faces.into_iter().filter(beyond).map(|f| (e, f)));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether something stands out of the body in the layer (a rod on a wall): it is not behind
+/// the moved faces, though it is one piece with what is. The body itself goes down from the
+/// moved faces over convex edges, each face as steep as the one above it or steeper (`own`: a
+/// chamfer, the wall below it). What is joined to it at an edge that is not convex stands out
+/// where it is the first of the body met from the old plane down; under a bolt's head, or in a
+/// groove, the body is met first. But what ends before the new plane between two walls that face
+/// each other (a rung between two legs, a slot's floor) has nothing left to stand on: it goes
+/// with the layer.
+fn stands_out(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<bool> {
+    let steep = |b: &Brep, f| Ok(outward(k, b, f)?.map_or(f64::MIN, |(_, n)| n.dot(m.way)));
+    let mut own = m.beside.clone();
+    let mut next = 0;
+    while let Some(&g) = own.get(next) {
+        next += 1;
+        for (e, f) in in_layer(k, b, m, depth, g)? {
+            if !own.contains(&f) && steep(b, f)? >= steep(b, g)? - PARALLEL && convex(k, b, e)? {
+                own.push(f);
             }
-            let Some([low, high, ..]) = heights(k, b, e, m.origin, m.way)? else {
-                continue;
-            };
-            if high <= m.tol || low > depth + m.tol {
-                continue;
-            }
+        }
+    }
+    let mut walls = own.clone();
+    let mut feet: Vec<(FaceId, FaceId)> = Vec::new();
+    next = 0;
+    while let Some(&g) = walls.get(next) {
+        next += 1;
+        for (e, f) in in_layer(k, b, m, depth, g)? {
             if convex(k, b, e)? {
-                for f in faces {
-                    let back = outward(k, b, f)?.is_some_and(|(_, n)| n.dot(m.way) > SQUARE);
-                    if !back && !walls.contains(&f) {
-                        walls.push(f);
+                if !walls.contains(&f) {
+                    walls.push(f);
+                }
+            } else if !own.contains(&f) {
+                feet.push((g, f));
+            }
+        }
+    }
+    let mut joined: Vec<FaceId> = Vec::new();
+    for &(_, f) in &feet {
+        if joined.contains(&f) {
+            continue;
+        }
+        let (piece, past) = piece_of(k, b, m, depth, f, &own)?;
+        let on = feet.iter().filter(|(_, f)| piece.contains(f));
+        let on: Vec<FaceId> = on.map(|(g, _)| *g).collect();
+        if past || !face_each_other(k, b, m, &on)? {
+            joined.extend(piece);
+        }
+    }
+    let query = BrepQuery::of_brep(b);
+    for &f in &joined {
+        let over = points_over(k, b, m, depth, f)?;
+        for (i, &p) in over.iter().enumerate() {
+            for &q in over.iter().skip(i + 1) {
+                for part in PARTS {
+                    let ray = Ray::new(p + (q - p) * part, m.way)?;
+                    let Some(hit) = query.first_face_hit(k, b, ray)? else {
+                        continue;
+                    };
+                    if hit.distance > m.tol
+                        && hit.distance < depth - m.tol
+                        && joined.contains(&hit.face)
+                        && normal_at(k, b, hit.face, hit.uv)?
+                            .is_some_and(|n| n.dot(m.way) < -PARALLEL)
+                    {
+                        return Ok(true);
                     }
                 }
-            } else if led_to
-                && low < depth - m.tol
-                && faces.iter().any(|f| *f != g && !m.beside.contains(f))
-                && inside_of(k, b, m, g, support.as_ref())?
-            {
-                return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// The faces joined to `f` in the layer, without those of `own`, and whether an edge of them
+/// reaches past the new plane.
+fn piece_of(
+    k: &Kernel,
+    b: &Brep,
+    m: &Moved<'_>,
+    depth: f64,
+    f: FaceId,
+    own: &[FaceId],
+) -> Result<(Vec<FaceId>, bool)> {
+    let mut piece = vec![f];
+    let mut past = false;
+    let mut next = 0;
+    while let Some(&g) = piece.get(next) {
+        next += 1;
+        for (e, f) in in_layer(k, b, m, depth, g)? {
+            let at = heights(k, b, e, m.origin, m.way)?;
+            past = past || at.is_some_and(|[_, high, ..]| high > depth + m.tol);
+            if !own.contains(&f) && !piece.contains(&f) {
+                piece.push(f);
+            }
+        }
+    }
+    Ok((piece, past))
+}
+
+/// Whether two plane faces of `walls` face each other: each lies in front of the other.
+fn face_each_other(k: &Kernel, b: &Brep, m: &Moved<'_>, walls: &[FaceId]) -> Result<bool> {
+    let mut planes: Vec<(Point3, Vec3)> = Vec::new();
+    for &g in walls {
+        let support = face_ops::surface(b, g)?.and_then(AnalyticSupport::of);
+        if matches!(support, Some(AnalyticSupport::Plane { .. })) {
+            planes.extend(outward(k, b, g)?);
+        }
+    }
+    let facing = |&(p, n): &(Point3, Vec3), &(q, o): &(Point3, Vec3)| {
+        n.dot(o) < -PARALLEL && (q - p).dot(n) > m.tol && (p - q).dot(o) > m.tol
+    };
+    Ok(planes.iter().any(|a| planes.iter().any(|z| facing(a, z))))
+}
+
+/// Points of the edges of `f` in the layer, seen on the old plane.
+fn points_over(k: &Kernel, b: &Brep, m: &Moved<'_>, depth: f64, f: FaceId) -> Result<Vec<Point3>> {
+    let mut out: Vec<Point3> = Vec::new();
+    for e in face4::edges(b, f, None, false, None)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let interval = edge::interval(b, e)?;
+        let [low, high] = curve.directional_ends(k, &interval, m.way)?;
+        let mut points = vec![low, high];
+        for t in [0.0, 0.25, 0.5, 0.75] {
+            points.push(curve.evaluate_point(k, interval.evaluate(t))?);
+        }
+        for p in points {
+            let height = (p - m.origin).dot(m.way);
+            let p = p - m.way * height;
+            if height > -m.tol
+                && height < depth + m.tol
+                && out.iter().all(|q| (p - *q).length() > m.tol)
+            {
+                out.push(p);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a plane face of the body at the faces beside the moved ones (one of them, or one
@@ -281,31 +394,6 @@ fn lies_in(k: &Kernel, b: &Brep, m: &Moved<'_>, depth: f64) -> Result<bool> {
         }
     }
     Ok(false)
-}
-
-/// Whether the moved faces lie wholly on the inner side of the face `g` beside them, on
-/// `support`: of its plane, where it has one; a curved face bends round them.
-fn inside_of(
-    k: &Kernel,
-    b: &Brep,
-    m: &Moved<'_>,
-    g: FaceId,
-    support: Option<&AnalyticSupport>,
-) -> Result<bool> {
-    if !matches!(support, Some(AnalyticSupport::Plane { .. })) {
-        return Ok(true);
-    }
-    let Some((at, n)) = outward(k, b, g)? else {
-        return Ok(true);
-    };
-    for &f in m.picked {
-        for e in face4::edges(b, f, None, false, None)? {
-            if heights(k, b, e, at, n)?.is_some_and(|[_, high, ..]| high > m.tol) {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
 }
 
 /// The surface of a face beside the moved ones, as the planes of the layer cut it: in the
@@ -392,6 +480,16 @@ impl Wall {
                 radius: *radius,
             }),
             _ => None,
+        }
+    }
+
+    /// Whether the old plane only touches the wall.
+    fn tangent(&self, tol: f64) -> bool {
+        match self {
+            Self::Lying { mid, radius, .. } | Self::Ball { mid, radius, .. } => {
+                (mid.abs() - radius).abs() <= tol
+            }
+            Self::Slope { .. } | Self::Upright { .. } => false,
         }
     }
 
@@ -866,8 +964,9 @@ fn passed(k: &Kernel, b: &Brep, m: &Moved<'_>, depth: f64) -> Result<Option<Flat
         }
     }
     let walls = || loops.iter().flatten().map(|s| s.wall);
-    // (a round the faces run into, tangent to them: the general move carries it)
-    if walls().filter_map(|w| w.end()).any(|end| end <= m.tol) {
+    // (a round the faces run into, tangent to them from below or, in a bend, from above: the
+    // general move carries it)
+    if walls().any(|w| w.tangent(m.tol)) {
         return Ok(None);
     }
     let end = walls().filter_map(|w| w.end()).min_by(f64::total_cmp);
