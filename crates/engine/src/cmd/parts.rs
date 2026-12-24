@@ -3368,11 +3368,23 @@ fn resolve_insert_pick(
                 .then(|| pick_cylinder_face(body, pick, None))
                 .flatten()
                 .and_then(|round| named_bore_origin(s, placed, st, source, *component, path, &wall, round, cmd))
+                // At a hole's floor the wall's end points into the material: the face's own way counts.
+                .filter(|origin| points_along(s, origin, placed.path_transform(*component, path), normal.vec(), cmd))
                 .map(SeatOrigin::Named);
             return Ok((wall, path.clone(), named.unwrap_or(SeatOrigin::At(Some(normal.vec())))));
         }
     }
     Err(bad(cmd, format!("pick {} must be on a cylindrical face, rim, or flat face", index + 1)))
+}
+
+/// Whether the named origin's z points along `outward`, a world direction at the placement `at`.
+fn points_along(s: &Session, origin: &Value, at: Option<solidcraft_doc::Mat>, outward: Vec3, cmd: &str) -> bool {
+    let Some(inv) = at.and_then(|m| solidcraft_doc::mat_inverse(&m)) else { return false };
+    let Some(want) = solidcraft_doc::apply_vector(&inv, outward).normalized() else { return false };
+    super::joints::origin_param(s, Some(origin), cmd)
+        .ok()
+        .and_then(|o| solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &o).ok())
+        .is_some_and(|m| Vec3::new(m[2][0], m[2][1], m[2][2]).dot(want) > 1.0 - 1e-9)
 }
 
 /// The centre of the circle `edge` lies on, when the whole loop of face `face` that holds it is
@@ -5905,6 +5917,36 @@ mod tests {
         }
         seated.sort_by(f64::total_cmp);
         assert!(seated.len() == 2 && seated.iter().zip([10.0, 30.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{seated:?}");
+    }
+
+    /// A blind hole that starts inside a bore of nearly its own diameter has one round end, its floor.
+    /// A screw picked on the floor's rim stands on it, on the centre and out of the hole: the wall's
+    /// end there points into the block.
+    #[test]
+    fn a_screw_on_the_floor_of_a_hole_from_a_cross_bore_points_out_of_the_hole() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 30, "body_name": "Block"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [20, -1, 20], "axis": [0, 1, 0], "diameter": 6, "height": 32, "operation": "cut", "targets": ["Block"]}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": [20, 15, 8], "diameter": 5.9, "height": 12, "operation": "cut", "targets": ["Block"]}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Block"}));
+        let on_floor = |e: &&Value| {
+            let mid: Vec<f64> = e["mid"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+            matches!(mid[..], [x, y, z] if (z - 8.0).abs() < 1e-6 && (Vec3::new(x - 20.0, y - 15.0, 0.0).len() - 2.95).abs() < 1e-6)
+        };
+        let rim = edges["edges"].as_array().into_iter().flatten().find(on_floor).unwrap_or_else(|| panic!("no rim on the floor: {edges}"));
+        let pick = json!({"type": "edge", "body": "Block", "index": rim["index"], "point": rim["mid"]});
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 8, "picks": [pick]}));
+        let comp = r["component"].as_u64().unwrap_or(0);
+        let st = s.world_state().unwrap();
+        let screw = st.bodies.iter().find(|b| s.doc.model_body_component(b) == comp).unwrap();
+        let (lo, hi) = (screw.mesh().bounds().min, screw.mesh().bounds().max);
+        // The 3 mm head stands on the floor (z = 8), the 8 mm shank below it.
+        assert!((hi.z - 11.0).abs() < 1e-6 && lo.z.abs() < 1e-6, "{lo:?} {hi:?}");
+        assert!(((lo.x + hi.x) / 2.0 - 20.0).abs() < 1e-6 && ((lo.y + hi.y) / 2.0 - 15.0).abs() < 1e-6, "{lo:?} {hi:?}");
     }
 
     /// Every family's sketches are fully defined when the part is inserted and when it is resized.
