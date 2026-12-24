@@ -37,6 +37,8 @@ enum Element {
 
 #[derive(Clone, Debug)]
 struct Held {
+    /// The design it was taken in (its session): another one can have the same ids.
+    design: u64,
     sketch: u64,
     tool: &'static str,
     element: Element,
@@ -82,7 +84,7 @@ pub(crate) fn held(app: &SolveApp, sk: &Sketch, lp: Vec2) -> Option<Snap> {
         Some(_) => placing(app) == Some(held.tool),
         None => crate::sketch_tools::clicking(),
     };
-    if !same_tool || crate::sketch_view::active_sketch(app) != Some(held.sketch) {
+    if !same_tool || held.design != app.session.uid || crate::sketch_view::active_sketch(app) != Some(held.sketch) {
         return None;
     }
     resolve(sk, &held.element, lp)
@@ -102,7 +104,7 @@ fn resolve(sk: &Sketch, element: &Element, lp: Vec2) -> Option<Snap> {
         }
         Element::Middle(id) => {
             let Some(Shape::Line { a, b }) = sk.shape(sk.curve_index(id)?) else { return None };
-            Some(Snap::At { at: (a + b) * 0.5, label: "Mid", arg: format!("mid:{id}"), curves: vec![id.clone()] })
+            Some(Snap::At { at: a.lerp(b, 0.5), label: "Mid", arg: format!("mid:{id}"), curves: vec![id.clone()] })
         }
         Element::Curve(id) => {
             let index = sk.curve_index(id)?;
@@ -114,47 +116,93 @@ fn resolve(sk: &Sketch, element: &Element, lp: Vec2) -> Option<Snap> {
 /// The place on curve `index` nearest `p`, between its ends unless it is an infinite line.
 fn nearest_on(sk: &Sketch, index: usize, p: Vec2) -> Option<Vec2> {
     let curve = sk.curves.get(index)?;
-    match sk.shape(index) {
-        Some(shape @ Shape::Line { .. }) if curve.infinite => Some(shape.project(p)),
-        Some(shape) => Some(shape.nearest(p)),
-        None if curve.kind.is_freeform() => crate::sketch_tools::nearest_on_polyline(&sk.polyline(index), p),
-        None => None,
-    }
-    .filter(|q| q.is_finite())
+    let at = match sk.shape(index) {
+        Some(shape @ Shape::Line { .. }) if curve.infinite => shape.project(p),
+        _ => sk.segs(index).iter().map(|s| s.point_at(s.closest_param(p))).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)))?,
+    };
+    at.is_finite().then_some(at)
 }
 
-/// What the point can be placed on within `reach` of `lp`, nearest first. At one distance a point
-/// comes before a crossing, a middle and a curve. `last` is the point placed before this one: a
-/// shape can't end where it started.
-fn elements(sk: &Sketch, lp: Vec2, reach: f64, last: Option<Vec2>) -> Vec<Element> {
-    let near = |p: Vec2| p.dist(lp) <= reach && last.is_none_or(|l| l.dist(p) > 1e-9);
+/// The cursor on the sketch's plane, as the elements round it are looked for.
+struct Cursor<'a> {
+    proj: &'a Proj,
+    plane: &'a Plane,
+    /// On screen, and on the plane.
+    pos: Pos2,
+    at: Vec2,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(proj: &'a Proj, plane: &'a Plane, pos: Pos2) -> Option<Self> {
+        Some(Self { proj, plane, pos, at: on_plane(proj, plane, pos)? })
+    }
+
+    /// How far (screen points) the place `p` of the plane is from the cursor. The plane can be
+    /// tilted, so a distance along it says nothing of the one on screen.
+    fn off(&self, p: Vec2) -> Option<f64> {
+        let q = self.proj.to_screen(self.plane.to_world(p))?;
+        Some(on_screen(q).dist(on_screen(self.pos))).filter(|d| d.is_finite())
+    }
+
+    /// A distance along the plane that everything within [`REACH_PX`] on screen lies in: how far the
+    /// ring round the cursor reaches on it, with room for what lies between the points looked at.
+    /// Where the ring runs off the plane (seen nearly edge-on), any distance.
+    fn reach(&self) -> f64 {
+        let mut far = 0.0_f64;
+        for eighth in 0..8_u8 {
+            let to = egui::Vec2::angled(f32::from(eighth) * std::f32::consts::FRAC_PI_4) * REACH_PX;
+            let Some(p) = on_plane(self.proj, self.plane, self.pos + to) else { return f64::MAX };
+            far = far.max(p.dist(self.at));
+        }
+        far * 1.25
+    }
+}
+
+/// The place of the plane under `pos`.
+fn on_plane(proj: &Proj, plane: &Plane, pos: Pos2) -> Option<Vec2> {
+    let (o, d) = proj.ray(pos);
+    plane.intersect_ray(o, d).map(|w| plane.to_local(w)).filter(|p| p.is_finite())
+}
+
+fn on_screen(p: Pos2) -> Vec2 {
+    Vec2::new(f64::from(p.x), f64::from(p.y))
+}
+
+/// What the point can be placed on within [`REACH_PX`] of the cursor, nearest on screen first. At one
+/// distance a point comes before a crossing, a middle and a curve. `last` is the point placed before
+/// this one: a shape can't end where it started.
+fn elements(sk: &Sketch, cursor: &Cursor, last: Option<Vec2>) -> Vec<Element> {
+    let near = |p: Vec2| cursor.off(p).filter(|d| *d <= f64::from(REACH_PX) && last.is_none_or(|l| l.dist(p) > 1e-9));
     let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
     let shown = solidcraft_engine::view::sketch_curves_visible(sk);
     let shown = |i: usize| shown.get(i).copied().unwrap_or(false);
     let mut found: Vec<(f64, u8, Element)> = Vec::new();
-    for p in sk.points.iter().filter(|p| visible.takes(p) && near(p.pos)) {
-        found.push((p.pos.dist(lp), 0, Element::Point(p.id.clone())));
+    for p in sk.points.iter().filter(|p| visible.takes(p)) {
+        if let Some(d) = near(p.pos) {
+            found.push((d, 0, Element::Point(p.id.clone())));
+        }
     }
-    for (at, i, j) in solidcraft_engine::sketch::curve_intersections_near(sk, lp, reach) {
-        if near(at)
-            && shown(i)
+    for (at, i, j) in solidcraft_engine::sketch::curve_intersections_near(sk, cursor.at, cursor.reach()) {
+        if shown(i)
             && shown(j)
-            && let (Some(a), Some(b)) = (sk.curves.get(i), sk.curves.get(j))
+            && let (Some(d), Some(a), Some(b)) = (near(at), sk.curves.get(i), sk.curves.get(j))
         {
-            found.push((at.dist(lp), 1, Element::Crossing(a.id.clone(), b.id.clone(), at)));
+            found.push((d, 1, Element::Crossing(a.id.clone(), b.id.clone(), at)));
         }
     }
     for (i, curve) in sk.curves.iter().enumerate().filter(|(i, _)| shown(*i)) {
         if matches!(curve.kind, CurveKind::Line { .. })
             && let Some(Shape::Line { a, b }) = sk.shape(i)
-            && near((a + b) * 0.5)
-            // A point there is offered as the point.
-            && !sk.points.iter().any(|p| p.pos.dist((a + b) * 0.5) <= 1e-9)
+            && let middle = a.lerp(b, 0.5)
+            && let Some(d) = near(middle)
+            // A point that shows there is offered as the point.
+            && !sk.points.iter().any(|p| visible.takes(p) && p.pos.dist(middle) <= 1e-9)
         {
-            found.push((((a + b) * 0.5).dist(lp), 2, Element::Middle(curve.id.clone())));
+            found.push((d, 2, Element::Middle(curve.id.clone())));
         }
-        if let Some(at) = nearest_on(sk, i, lp).filter(|at| at.dist(lp) <= reach) {
-            found.push((at.dist(lp), 3, Element::Curve(curve.id.clone())));
+        // Where the snap would put the point, which is what is held.
+        if let Some(d) = nearest_on(sk, i, cursor.at).and_then(|at| cursor.off(at)).filter(|d| *d <= f64::from(REACH_PX)) {
+            found.push((d, 3, Element::Curve(curve.id.clone())));
         }
     }
     found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -213,9 +261,9 @@ fn target(app: &mut SolveApp, step: i64) -> Option<Held> {
     let auto = crate::viewport::sketch_point_at(app, &proj, pos);
     let state = crate::open_meshing::shown_world(app);
     let ss = state.sketch(sketch)?;
-    let (lp, reach) = cursor(&proj, &ss.plane, pos)?;
+    let cursor = Cursor::new(&proj, &ss.plane, pos)?;
     let last = app.tool.as_ref().and_then(|t| t.pts.last()).map(|p| p.0);
-    let mut list = elements(&ss.sketch, lp, reach, last);
+    let mut list = elements(&ss.sketch, &cursor, last);
     let auto = auto.and_then(|(at, arg)| of_arg(&ss.sketch, at, &arg?));
     if let Some(i) = auto.as_ref().and_then(|a| list.iter().position(|e| same(e, a))) {
         let first = list.remove(i);
@@ -223,16 +271,7 @@ fn target(app: &mut SolveApp, step: i64) -> Option<Held> {
     }
     let from = held.as_ref().map(|h| &h.element).or(auto.as_ref());
     let to = next(&list, from, step)?;
-    Some(Held { sketch, tool, element: list.swap_remove(to) })
-}
-
-/// The cursor on the sketch plane, and [`REACH_PX`] in sketch millimetres there.
-fn cursor(proj: &Proj, plane: &Plane, pos: Pos2) -> Option<(Vec2, f64)> {
-    let (o, d) = proj.ray(pos);
-    let lp = plane.to_local(plane.intersect_ray(o, d)?);
-    let (a, b) = (proj.to_screen(plane.to_world(lp))?, proj.to_screen(plane.to_world(lp + Vec2::X))?);
-    let px = 1.0 / f64::from(a.distance(b)).max(1e-9);
-    Some((lp, f64::from(REACH_PX) * px))
+    Some(Held { design: app.session.uid, sketch, tool, element: list.swap_remove(to) })
 }
 
 /// Each frame, before the tool follows the cursor: let go of a snap whose element, tool or sketch
@@ -246,8 +285,8 @@ pub(crate) fn update(app: &mut SolveApp, proj: &Proj, pointer: Option<Pos2>) {
         crate::sketch_view::active_sketch(app).and_then(|id| state.sketch(id)).is_some_and(|ss| {
             // Off the view the pointer is on a panel: the snap waits for it.
             let Some(pos) = pointer else { return held(app, &ss.sketch, Vec2::ZERO).is_some() };
-            let Some((lp, _)) = cursor(proj, &ss.plane, pos) else { return false };
-            held(app, &ss.sketch, lp).and_then(|snap| proj.to_screen(ss.plane.to_world(snap.at()))).is_some_and(|at| at.distance(pos) <= RELEASE_PX)
+            let Some(cursor) = Cursor::new(proj, &ss.plane, pos) else { return false };
+            held(app, &ss.sketch, cursor.at).and_then(|snap| cursor.off(snap.at())).is_some_and(|d| d <= f64::from(RELEASE_PX))
         })
     };
     if !keep {

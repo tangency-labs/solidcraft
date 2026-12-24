@@ -202,3 +202,42 @@ fn press_quietly(h: &mut Harness) {
         step(h, json!({ "key": key }));
     }
 }
+
+/// Seen at an angle, a plane's two directions have different scales on screen: the keys step by what
+/// is near the cursor there, not along the plane.
+#[test]
+fn on_a_tilted_plane_the_nearest_on_screen_comes_first() {
+    let mut h = Harness::new();
+    h.app.preferences.look_at_anim = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    // From (20, 20): 2 mm up the view, which sees the plane at 30° and so halves it, and 1.3 mm across.
+    let up = h.app.run("sketch.point", json!({"point":[20,22]})).unwrap();
+    let across = h.app.run("sketch.point", json!({"point":[21.3,20]})).unwrap();
+    assert_ne!(up, across);
+    h.call("ui.camera", json!({"target":[20,20,0],"yaw":0,"pitch":std::f64::consts::FRAC_PI_6,"distance":60}));
+    h.app.start("sketch.point");
+    step(&mut h, json!({"move":{"sketch":[20,20]}}));
+    let mut stops = Vec::new();
+    for _ in 0..2 {
+        step(&mut h, json!({"key":"CloseBracket"}));
+        stops.push(hover(&h).0);
+    }
+    assert!(stops[0].dist(Vec2::new(20.0, 22.0)) < 1e-6 && stops[1].dist(Vec2::new(21.3, 20.0)) < 1e-6, "{stops:?}");
+}
+
+/// Another design can have a sketch, a tool and curves with the same ids: a snap held in the first
+/// must not hold there. Switching designs with tools kept open puts another session, with its own
+/// uid, in the app.
+#[test]
+fn a_held_snap_stays_with_its_design() {
+    let mut h = fixture("sketch.point");
+    let vertical = sketch(&h).curves[1].id.clone();
+    let automatic = hover(&h);
+    hold(&mut h, &format!("on:{vertical}"));
+    let held = hover(&h);
+    assert_ne!(held, automatic);
+    // The same session's contents under another identity, as the other tab's design is.
+    h.app.session.uid += 1_000_000;
+    step(&mut h, json!({"move":{"sketch":NEAR}}));
+    assert_eq!(hover(&h), automatic, "the snap was held in the other design");
+}

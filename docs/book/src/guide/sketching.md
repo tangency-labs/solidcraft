@@ -133,8 +133,9 @@ The snap you stop at is held. On a line, circle, arc or spline, the point slides
 as you move, and nothing else takes it. On a point, crossing or midpoint it stays there. Click to
 place the point with the usual constraint. Esc lets go of the snap and keeps the tool, and so does
 moving well away. The keys work in every 2D sketch tool that places points, also while the value
-boxes show. They are **Next Snap** and **Previous Snap** in Preferences › Keyboard Shortcuts, where
-you can give them other keys: on some keyboard layouts the brackets need AltGr.
+boxes show, until you type a value: then the box takes them as typing. They are **Next Snap** and **Previous Snap** in Preferences › Keyboard Shortcuts, where
+you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
+`.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
 
 ## Geometry
 

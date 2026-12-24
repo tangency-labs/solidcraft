@@ -694,7 +694,7 @@ pub(crate) fn constrain_lined(app: &mut SolveApp, tool: &mut Tool, placed: &[Vec
 }
 
 /// The point of `poly` nearest `p`; None for fewer than two points.
-pub(crate) fn nearest_on_polyline(poly: &[Vec2], p: Vec2) -> Option<Vec2> {
+fn nearest_on_polyline(poly: &[Vec2], p: Vec2) -> Option<Vec2> {
     poly.windows(2)
         .map(|w| {
             let (a, b) = (w[0], w[1]);
