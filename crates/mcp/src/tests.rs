@@ -2407,6 +2407,130 @@ fn batch_coalesces_parameter_edits() {
     assert!(h1.contains("11 mm"), "h1 kept its value after the refused batch: {h1}");
 }
 
+/// #33320: `coalesce_edits` in MCP `batch` — exposed in the tool schema (default false), coalesces
+/// a mixed 12-step run (`set_parameter` / `parameters.change` + `timeline.edit` +
+/// `timeline.delete`) into 1 evaluation in headless mode, preserves bit-for-bit results and undo
+/// history, replays step by step on mid-batch errors (with `rollback: true` and `rollback: false`),
+/// never returns stale values with `delta: true`, and forwards `coalesce_edits: true` to a bridged
+/// app only when asked and `delta` is off.
+#[test]
+fn batch_coalesce_edits_schema_headless_and_bridged_forwarding() {
+    // 1. Schema exposes `coalesce_edits` boolean property.
+    let mut s = server();
+    let list = call(&mut s, 1, "tools/list", json!({}));
+    let batch_tool = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "batch").unwrap();
+    assert_eq!(batch_tool["inputSchema"]["properties"]["coalesce_edits"]["type"], "boolean", "schema must expose coalesce_edits");
+
+    // 2. Headless 12-step mixed batch: 1 evaluation vs step-by-step, bit-for-bit equivalent.
+    let build = |srv: &mut Server| {
+        let r = tool(
+            srv,
+            "batch",
+            json!({"commands": [
+                {"command": "parameters.add", "params": {"name": "p1", "expression": "10 mm"}},
+                {"command": "parameters.add", "params": {"name": "p2", "expression": "12 mm"}},
+                {"command": "parameters.add", "params": {"name": "p3", "expression": "14 mm"}},
+                {"command": "parameters.add", "params": {"name": "p4", "expression": "16 mm"}},
+                {"command": "solid.box", "params": {"length": "p1", "width": "p2", "height": "p3", "body_name": "Base"}},
+                {"command": "solid.box", "params": {"length": "p4", "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B2"}},
+                {"command": "solid.box", "params": {"length": 8, "width": 8, "height": 8, "corner": [80, 0, 0], "operation": "new_body", "body_name": "B3"}},
+                {"command": "solid.box", "params": {"length": 6, "width": 6, "height": 6, "corner": [120, 0, 0], "operation": "new_body", "body_name": "B4"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [160, 0, 0], "operation": "new_body", "body_name": "D1"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "body_name": "D2"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [240, 0, 0], "operation": "new_body", "body_name": "D3"}},
+            ]}),
+        );
+        let res = r["results"].as_array().unwrap();
+        let fid = |i: usize| res[i]["feature"].as_u64().unwrap();
+        (fid(6), fid(7), fid(8), fid(9), fid(10))
+    };
+    let (b3, b4, d1, d2, d3) = build(&mut s);
+    let mut plain = server();
+    assert_eq!(build(&mut plain), (b3, b4, d1, d2, d3));
+
+    let mixed = json!([
+        {"command": "set_parameter", "params": {"name": "p1", "value": "15 mm"}},
+        {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "11"}}},
+        {"command": "timeline.delete", "params": {"feature": d1}},
+        {"command": "parameters.change", "params": {"name": "p2", "expression": "18 mm"}},
+        {"command": "timeline.edit", "params": {"feature": b4, "set": {"length": "9"}}},
+        {"command": "parameters.change", "params": {"name": "p3", "expression": "20 mm"}},
+        {"command": "timeline.delete", "params": {"feature": d2}},
+        {"command": "timeline.edit", "params": {"feature": b3, "set": {"width": "13"}}},
+        {"command": "set_parameter", "params": {"name": "p4", "value": "22 mm"}},
+        {"command": "timeline.delete", "params": {"feature": d3}},
+        {"command": "timeline.edit", "params": {"feature": b4, "set": {"height": "12"}}},
+        {"command": "parameters.change", "params": {"name": "p1", "expression": "25 mm"}},
+    ]);
+    let rc = tool(&mut s, "batch", json!({"commands": mixed, "coalesce_edits": true}));
+    let rp = tool(&mut plain, "batch", json!({"commands": mixed}));
+    let res_c = rc["results"].as_array().unwrap();
+    let res_p = rp["results"].as_array().unwrap();
+    assert_eq!(res_c.len(), 12, "{rc}");
+    let eval_steps_c = res_c.iter().filter(|r| r.get("recomputed").and_then(Value::as_u64).unwrap_or(0) > 0).count();
+    let eval_steps_p = res_p.iter().filter(|r| r.get("recomputed").and_then(Value::as_u64).unwrap_or(0) > 0).count();
+    assert_eq!(eval_steps_c, 1, "only the final step should evaluate in coalesced 12-step run: {rc}");
+    assert!(eval_steps_p >= 9, "default without coalesce_edits evaluates each param/edit step: {eval_steps_p}");
+    assert_eq!(tool(&mut s, "measure", json!({})), tool(&mut plain, "measure", json!({})));
+    assert_eq!(
+        tool(&mut s, "execute", json!({"command": "parameters.list", "params": {}})),
+        tool(&mut plain, "execute", json!({"command": "parameters.list", "params": {}}))
+    );
+    assert_eq!(
+        tool(&mut s, "inspect_design", json!({"measure": false}))["undo"],
+        tool(&mut plain, "inspect_design", json!({"measure": false}))["undo"]
+    );
+
+    // 3. `delta: true` must never return stale step deltas even if `coalesce_edits: true` is passed.
+    let delta_steps = json!([
+        {"command": "parameters.change", "params": {"name": "p1", "expression": "30 mm"}},
+        {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "14"}}},
+    ]);
+    let dc = tool(&mut s, "batch", json!({"commands": delta_steps, "coalesce_edits": true, "delta": true}));
+    let dp = tool(&mut plain, "batch", json!({"commands": delta_steps, "delta": true}));
+    assert_eq!(dc["results"][0]["delta"], dp["results"][0]["delta"], "step 0 delta must not be stale");
+    assert_eq!(dc["results"][1]["delta"], dp["results"][1]["delta"], "step 1 delta must not be stale");
+
+    // 4. Mid-batch failure replays step by step with both rollback: true and rollback: false.
+    for rollback in [true, false] {
+        let mut sc = server();
+        let mut sp = server();
+        let (cb3, _, cd1, _, _) = build(&mut sc);
+        let (pb3, _, pd1, _, _) = build(&mut sp);
+        assert_eq!((cb3, cd1), (pb3, pd1));
+        let failing = json!([
+            {"command": "parameters.change", "params": {"name": "p1", "expression": "35 mm"}},
+            {"command": "timeline.edit", "params": {"feature": cb3, "set": {"height": "0"}}},
+            {"command": "timeline.delete", "params": {"feature": cd1}},
+        ]);
+        let r_c = raw_tool(&mut sc, "batch", json!({"commands": failing, "rollback": rollback, "coalesce_edits": true}));
+        let r_p = raw_tool(&mut sp, "batch", json!({"commands": failing, "rollback": rollback}));
+        let bc: Value = serde_json::from_str(r_c["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let bp: Value = serde_json::from_str(r_p["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bc["failed"], bp["failed"], "rollback={rollback}: {bc} vs {bp}");
+        assert_eq!(bc["completed"], bp["completed"], "rollback={rollback}");
+        assert_eq!(bc["rolled_back"], bp["rolled_back"], "rollback={rollback}");
+        assert_eq!(bc["undone"], bp["undone"], "rollback={rollback}");
+        assert_eq!(tool(&mut sc, "measure", json!({})), tool(&mut sp, "measure", json!({})));
+        assert_eq!(
+            tool(&mut sc, "execute", json!({"command": "parameters.list", "params": {}})),
+            tool(&mut sp, "execute", json!({"command": "parameters.list", "params": {}}))
+        );
+    }
+
+    // 5. Bridged forwarding: forwards `coalesce_edits: true` only when asked and `delta` is false.
+    let batch_params = |b: &Recorder| b.calls.iter().find(|(m, _)| m == "engine.batch").map(|(_, p)| p.clone()).unwrap();
+    let ok_reply = json!({"completed": 2, "results": [{"name": "w"}, {"feature": 1}], "undone": 0});
+    let steps = json!([
+        {"command": "parameters.change", "params": {"name": "w", "expression": "10 mm"}},
+        {"command": "timeline.edit", "params": {"feature": 1, "set": {"height": "12"}}},
+    ]);
+    let (b, _, _) = recorded_batch(Ok(ok_reply.clone()), json!({"commands": steps, "coalesce_edits": true}));
+    assert_eq!(batch_params(&b)["coalesce_edits"], true);
+    let (b, _, _) = recorded_batch(Ok(ok_reply), json!({"commands": steps}));
+    assert!(batch_params(&b).get("coalesce_edits").is_none());
+}
+
 /// Regression: with a full undo history a failed batch reported `undone: 0` and left its
 /// sketches behind (an empty "Sketch1", two sketches named "TapHole").
 #[test]

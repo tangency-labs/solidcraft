@@ -151,7 +151,7 @@ impl Execute {
     }
 }
 
-/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?}`.
+/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?, coalesce_edits?}`.
 #[derive(Deserialize)]
 pub(crate) struct Batch {
     pub commands: Vec<Value>,
@@ -163,6 +163,8 @@ pub(crate) struct Batch {
     pub profile: bool,
     #[serde(default)]
     pub coalesce_parameters: bool,
+    #[serde(default)]
+    pub coalesce_edits: bool,
 }
 
 /// `ui.move {x, y, shift?, ctrl?, alt?, cmd?}`.
