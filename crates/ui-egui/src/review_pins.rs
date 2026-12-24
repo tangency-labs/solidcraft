@@ -616,7 +616,7 @@ pub(crate) fn highlights(app: &SolveApp) -> Vec<(Sel, Color32)> {
         }
         return d.picks.iter().cloned().map(|p| (p, colour)).collect();
     }
-    if app.review.history.is_some() && !app.review.pins_hidden {
+    if app.review.history.is_some() || app.review.pins_hidden {
         return Vec::new();
     }
     app.review.focused_row().into_iter().flat_map(|r| &r.targets).filter_map(|t| t.item.clone().map(|p| (p, colour))).collect()

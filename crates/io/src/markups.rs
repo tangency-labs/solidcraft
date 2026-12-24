@@ -13,7 +13,7 @@
 //! file, makes the change, checks the whole set ([`Set::check`]) and puts the new file in place
 //! whole ([`crate::safe_write`]). So two writers (the window and an agent) wait for each other and
 //! neither loses the other's work, and a crash leaves the last whole file. In the browser there is
-//! one writer and no disk: the file lives where the host keeps files ([`crate::vfs`]).
+//! one writer per page. The web shell checks the stored version before publishing a change.
 //!
 //! This module holds the file and its rules only. Which face a markup is on, and where it is now,
 //! is the engine's (`markup.*` commands in `solidcraft-engine`).
@@ -641,10 +641,18 @@ pub fn for_design(design: &str) -> Option<String> {
 fn browser_set(design: &str) -> Option<String> {
     if let Some(rest) = design.strip_prefix("/disk/") {
         let (id, name) = rest.split_once('/')?;
-        return (!id.is_empty() && !name.is_empty() && !name.contains('/')).then(|| format!("/opfs/disk-{id}{SUFFIX}"));
+        return (!id.is_empty() && !id.starts_with('-') && !name.is_empty() && !name.contains('/')).then(|| format!("/opfs/disk-{id}{SUFFIX}"));
     }
     let name = design.strip_prefix("/opfs/")?;
-    (!name.is_empty() && !name.contains('/')).then(|| beside(design))
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    // Handle ids start with a hex digit. Escape the prefix on *every* local name
+    // starting with disk-, including one already starting with disk--.
+    Some(match name.strip_prefix("disk-") {
+        Some(rest) => format!("/opfs/disk--{rest}{SUFFIX}"),
+        None => beside(design),
+    })
 }
 
 /// The folder of the set at `set` (its lock): the set's path without `.json`.
@@ -685,7 +693,7 @@ pub fn read(set: &str) -> Result<Set, String> {
     parse(&text).map_err(|e| format!("{set}: {e}"))
 }
 
-/// The set's lock, held while it lives (nothing in the browser, which has one writer).
+/// Native file lock. The browser locks the actual write in the web shell.
 struct Held {
     #[cfg(not(target_arch = "wasm32"))]
     _file: std::fs::File,

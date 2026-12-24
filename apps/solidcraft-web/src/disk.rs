@@ -26,6 +26,12 @@ pub const RECOVERY: &str = "recovery.sc";
 pub const LEGACY_RECOVERY: [&str; 1] = ["recovery.solidcraft"];
 pub const RECOVERY_META: &str = "recovery.json";
 
+/// A design may itself be named e.g. Bracket.markups.json. Hide only actual reviews.
+pub fn is_review(name: &str, bytes: &[u8]) -> bool {
+    use solidcraft_engine::io::markups;
+    name.ends_with(markups::SUFFIX) && bytes.len() <= markups::MAX_FILE && std::str::from_utf8(bytes).is_ok_and(|text| markups::parse(text).is_ok())
+}
+
 /// Where what a command wrote to an engine path goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteTo {
@@ -993,6 +999,16 @@ mod tests {
         let p = path("18f-2a", "Bracket v2.solidcraft");
         assert_eq!(p, "/disk/18f-2a/Bracket v2.solidcraft");
         assert_eq!(parse(&p), Some(("18f-2a", "Bracket v2.solidcraft")));
+    }
+
+    #[test]
+    fn a_design_named_like_a_review_stays_visible() {
+        let name = "Bracket.markups.json";
+        let review = br#"{"format":1,"next_id":1,"markups":[]}"#;
+        assert!(is_review(name, review));
+        assert!(!is_review("Bracket.sc", review));
+        assert!(!is_review(name, br#"{"name":"Bracket","features":[]}"#));
+        assert!(!is_review(name, b"PK\x03\x04"));
     }
 
     #[test]

@@ -112,6 +112,9 @@ fn a_browser_review_never_writes_to_the_design_handle() {
     assert_eq!(browser_set("/opfs/a.sc").as_deref(), Some("/opfs/a.sc.markups.json"));
     assert_eq!(browser_set("/disk/18f-2a/a.sc").as_deref(), Some("/opfs/disk-18f-2a.markups.json"));
     assert_ne!(browser_set("/disk/1/a.sc"), browser_set("/disk/2/a.sc"));
+    let local = browser_set("/opfs/disk-18f-2a").unwrap();
+    assert_ne!(Some(local.clone()), browser_set("/disk/18f-2a/a.sc"));
+    assert_ne!(Some(local), browser_set("/opfs/disk--18f-2a"));
     assert_eq!(browser_set("/upload/a.sc"), None);
     assert_eq!(browser_set("/disk/1/sub/a.sc"), None);
 }
