@@ -157,7 +157,7 @@ fn each_format_offers_these_options() {
         "fcstd | FreeCAD | up names history",
         "3dm | Rhino | up names",
         "creo | Creo | up names",
-        "kicad | KiCad PCB | components copper silkscreen holes color thickness component_bodies representation solder_mask",
+        "kicad | KiCad PCB | components copper silkscreen holes stackup color thickness component_bodies representation solder_mask",
         "stl | STL | ",
         "3mf | 3MF | ",
         "obj | OBJ | ",
