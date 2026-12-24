@@ -69,7 +69,13 @@ fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BT
     let heal = || -> solidcore_ops::Result<_> {
         let removed = match closing {
             Closing::OneLoop => solidcore_ops::trim::remove_extending_neighbours(operand, order, &picks)?,
-            Closing::Retrying => solidcore_ops::trim::remove_extending_neighbours_retrying(operand, order, &picks)?,
+            Closing::Retrying => solidcore_ops::trim::remove_extending_neighbours_retrying(operand, order, &picks, |places, attempt| {
+                // (each under the token of its own try, which one closing before it stops)
+                crate::par::first_beside(places, |place| match solidcraft_smlib::stop::token() {
+                    Some(token) => solidcore_ops::cancel::within(&token, || attempt(place)),
+                    None => attempt(place),
+                })
+            })?,
             Closing::CrossingPair => solidcore_ops::trim::remove_feature_with_crossing_patches(operand, order, &picks)?,
         };
         let Some((healed, history)) = removed else {
@@ -6066,6 +6072,28 @@ mod tests {
         assert!(crate::validation::failing_check(&last).unwrap().passed());
         assert_eq!(last.unmeshed_display_faces(), 0);
         assert!(last.contains(Vec3::new(0.05, 0.05, 18.0)), "the side's corner is sharp");
+    }
+
+    /// The ways to close a gap, tried beside each other, give the body that trying them in turn
+    /// gives (as they are where the kernel counts its work): for a tangent chain's middle round,
+    /// which the tries do close, and for a straight round and a flat side of the same block.
+    #[test]
+    fn heals_tried_beside_each_other_give_the_body_of_trying_them_in_turn() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 20.0)).unwrap();
+        let chamfered = chamfer(&block, &[Vec3::new(0.0, 10.0, 0.0)], 10.0).unwrap();
+        let rounded = fillet(&chamfered, &[Vec3::new(0.0, 10.0, 10.0)], 10.0).unwrap();
+        let mut chain = crate::tangent_chain(&rounded, &[Vec3::new(0.0, 0.0, 17.0)]).unwrap();
+        chain.push(Vec3::new(20.0, 0.0, 0.0));
+        let input = fillet(&rounded, &chain, 1.5).unwrap();
+        let rec = crate::native::brep_record(&input).unwrap();
+        for at in [Vec3::new(1.168, 0.44, 10.48), Vec3::new(20.0, 0.44, 0.44), Vec3::new(30.0, 10.0, 10.0)] {
+            let face = std::collections::BTreeSet::from([input.nearest_face(at).unwrap().1]);
+            let heal = || super::heal_extending_curved(&input, &rec, &face).unwrap().map(|b| format!("{:?}", b.record()));
+            let (in_turn, spent) = solidcraft_smlib::stop::within_polls(u64::MAX, heal);
+            assert!(!spent);
+            assert!(in_turn.is_some() || at.x > 2.0, "the middle round heals");
+            assert_eq!(heal(), in_turn, "at {at:?}");
+        }
     }
 
     /// The extension heal of the tangent chain's middle round leaves a slit in a stretched round.
