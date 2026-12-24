@@ -14071,3 +14071,121 @@ fn parts_of_an_older_design_are_taken_from_the_queue() {
         assert!(taken.iter().all(|item| !queue.pending_contains(*item)), "every part published was taken from the queue");
     });
 }
+
+/// #38224, `issue_38224.step`: a 45 x 58.504805 x 41.5471 mm block whose twelve edges bow
+/// 0.0363 mm off one of their faces, in a file of 0.0001 mm accuracy, and a box of
+/// 35.603 x 39.547 x 38.625 mm with a corner at (29.204, 19.425, 20.171), which holds one corner of
+/// the block and parts of three of its edges. Each edge is read just wide enough to cover its gap.
+/// The trim built on it raised it to twice the gap, past what the box's tolerance allows, and the
+/// check refused the cut, the join and the intersection. Now they build, valid, with the body's
+/// tolerance made to allow that edge.
+///
+/// An edge is read as wide as `2 x 0.0363 = 0.0726` and a little (a record's tolerance is twice the
+/// kernel's, which covers the gap), and a trim raises it to twice the gap, 0.1452 in a record,
+/// once: the next trim finds that wide enough. So no edge is over twice as wide as read, whichever
+/// body comes first.
+///
+/// By hand, the two share `15.796 x 39.079805 x 21.3761 = 13195.564855`. A bow moves a face's
+/// outline by 0.0363 at most, so the areas of the faces across one axis by 0.0363 times the length
+/// of the edges round them, and the volume by that times the body's length on the axis. The
+/// result's edges on the block are at most its own, `4 x 145.051905`, and a second set as long for
+/// the crossing: under `0.0363 x 1160.5 = 42.13 mm²`, times 58.505: 2465 mm³ for a join of 150570.
+/// For the shared corner, `4 x 76.252 = 305.01 mm` of edges and its longest side of 39.08: 433 mm³.
+/// The cut keeps the same corner's outline, and the box is straight: 39.547 for 39.08, 438 mm³.
+#[test]
+fn a_block_with_edges_bowed_off_its_faces_is_cut_joined_and_intersected() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/issue_38224.step")).unwrap();
+    let part = &imp.bodies[0].body;
+    let widest = |b: &solidcore_record::brep::Brep| b.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    let read = widest(part.record());
+    assert!(read > 2.0 * 0.0363 && read < 2.1 * 0.0363, "read just over twice the gap, as a record holds it: {read}");
+    let far = Vec3::new(29.204 + 35.603, 19.425 + 39.547, 20.171 + 38.625);
+    let block = box_solid(Vec3::new(29.204, 19.425, 20.171), far).unwrap();
+    let (boxed, whole) = (35.603 * 39.547 * 38.625, 45.0 * 58.504805 * 41.5471);
+    let shared = (45.0 - 29.204) * (58.504805 - 19.425) * (41.5471 - 20.171);
+    for (what, a, b, op, volume, within) in [
+        ("box - part", &block, part, BoolOp::Cut, boxed - shared, 438.0),
+        ("part - box", part, &block, BoolOp::Cut, whole - shared, 2465.0),
+        ("box + part", &block, part, BoolOp::Union, boxed + whole - shared, 2465.0),
+        ("part + box", part, &block, BoolOp::Union, boxed + whole - shared, 2465.0),
+        ("box & part", &block, part, BoolOp::Intersect, shared, 433.0),
+        ("part & box", part, &block, BoolOp::Intersect, shared, 433.0),
+    ] {
+        let made = boolean(a, b, op).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        let v = measure(&made).unwrap().volume;
+        assert!((v - volume).abs() < within, "{what}: {v} against {volume}");
+        assert!(widest(made.record()) <= 2.0 * read, "{what}: {} against {read}", widest(made.record()));
+        assert_valid_record(what, &made);
+    }
+}
+
+/// The full check of `made`'s record accepts it, as the app asks after a Boolean (a kernel test runs
+/// without that step).
+fn assert_valid_record(what: &str, made: &Body) {
+    match crate::validation::check_decoded(what, made.record()).unwrap() {
+        crate::validation::DecodedCheck::Valid => {}
+        crate::validation::DecodedCheck::Refused(why) => panic!("{what}: {why}"),
+    }
+}
+
+/// `issue_38224.step` with the block `sides` instead, in a file of 0.00002 mm accuracy, its edges
+/// straight but for those whose middle control point is one of `bowed`.
+fn block_with_bowed_edges(sides: [f64; 3], bowed: &[[f64; 3]]) -> String {
+    let read = include_str!("../../../../tests/step-regressions/issue_38224.step");
+    let was = [45.0, 58.504805, 41.5471];
+    let mut out = String::new();
+    for line in read.lines() {
+        let point = line.split_once("=CARTESIAN_POINT('',(").and_then(|(id, rest)| Some((id, rest.strip_suffix("));")?)));
+        if let Some((id, at)) = point {
+            let mut at: Vec<f64> = at.split(',').map(|x| x.parse().unwrap()).collect();
+            for ((x, was), side) in at.iter_mut().zip(was).zip(sides) {
+                // a corner's coordinate, or a middle's, 0.0726 out at most
+                *x = (2.0 * *x / was).round() / 2.0 * side;
+            }
+            let near = |b: &&[f64; 3]| b.iter().zip(&at).all(|(b, x)| (b - x).abs() < 0.1);
+            if let Some(b) = bowed.iter().find(near) {
+                at = b.to_vec();
+            }
+            out += &format!("{id}=CARTESIAN_POINT('',({:.10},{:.10},{:.10}));\n", at[0], at[1], at[2]);
+        } else {
+            out += &line.replace("LENGTH_MEASURE(0.0001)", "LENGTH_MEASURE(0.00002)");
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// #38294: five edges of a 54.5038 x 25.9084 x 52.6325 mm block bow 0.006 mm off a face, in a file
+/// of 0.00002 mm accuracy, and it is cut from a cylinder of radius 11.2688 and height 69.1667 about
+/// (3.4206, 27.0605). Every edge of the result is within what the cylinder's tolerance allows, so
+/// the cut is made as it was before #38224 and its edges are as wide as before.
+///
+/// By hand: the block's side at y = 25.9084 is `h = 1.1521` before the axis and meets the cylinder
+/// at `x = 3.4206 + sqrt(11.2688² - h²) = 14.630351`; its side at x = 0 is 3.4206 before the axis.
+/// With `F(u) = (u sqrt(r² - u²) + r² asin(u / r)) / 2` the disc has
+/// `F(11.209751) - F(-3.4206) - 14.630351 h = 120.779105 mm²` in the block. Both of the block's ends
+/// are within the cylinder's height, so 52.6325 mm of it is cut:
+/// `pi r² 69.1667 - 52.6325 x 120.779105 = 21236.306566 mm³`.
+///
+/// Two bowed edges are in the result, 52.6325 and 14.630351 long: a face's outline moves by 0.006
+/// along them at most, 0.404 mm², and the volume by that times the cylinder's 69.1667 mm: 28 mm³.
+///
+/// No edge is wider than the shorter one. Its bow is `4 x 0.006 t (1 - t)` at the part `t` of its
+/// 54.5038 mm, so at its cut end, `t = 14.630351 / 54.5038 = 0.268428`, it is 0.004713 off its face.
+/// The boolean makes it twice that wide, 0.018852 in a record, and the arc it meets there with it.
+#[test]
+fn a_cut_whose_bowed_edges_the_result_allows_is_made_as_before() {
+    let sides = [54.5038, 25.9084, 52.6325];
+    let [x, y, z] = sides;
+    let bow = 0.012; // a parabola's middle control point is twice as far out as its middle
+    let bowed = [[bow, 0.0, z / 2.0], [-bow, y, z / 2.0], [x - bow, y, z / 2.0], [x + bow, y / 2.0, z], [x / 2.0, y + bow, 0.0]];
+    let imp = step_import(&block_with_bowed_edges(sides, &bowed)).unwrap();
+    let part = &imp.bodies[0].body;
+    let rod = cylinder(Vec3::new(3.4206, 27.0605, -2.3721), Vec3::Z, 11.2688, 69.1667).unwrap();
+    let made = boolean(&rod, part, BoolOp::Cut).unwrap().unwrap();
+    assert_valid_record("rod - block", &made);
+    let v = measure(&made).unwrap().volume;
+    assert!((v - 21236.306566).abs() < 28.0, "{v}");
+    let widest = made.record().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    assert!((widest - 0.018852).abs() < 1e-4, "{widest}");
+}

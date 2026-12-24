@@ -77,3 +77,36 @@ fn a_join_of_a_wedge_at_a_shared_corner_refused_by_0_69_0_builds_when_its_design
     let joined = volume(&mut s);
     assert!((joined - plate - wedge).abs() < 2e-4, "rebuilt: {joined} against {}", plate + wedge);
 }
+
+/// #38224: `bowed-block-cut-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is
+/// `tests/step-regressions/issue_38224.step` inserted (a 45 x 58.504805 x 41.5471 block whose
+/// edges bow 0.0363 off a face each) and cut from a box with a corner at (29.204, 19.425, 20.171)
+/// (Combine1). The box's width and height then grew from 20 x 10 to 39.547 x 38.625, so that the
+/// block's corner and three of its edges came to lie in it, which 0.69.0 refused to cut.
+///
+/// The box is `35.603 x 39.547 x 38.625` and the block's corner takes
+/// `(45 - 29.204) x (58.504805 - 19.425) x (41.5471 - 20.171)` out of it. The bows move the
+/// outlines of the cut's faces by 0.0363 at most along its nine edges in the block, two of each
+/// of the corner's three lengths and those three again, `3 x 76.252`: an area under 8.31, times
+/// the box's longest side 39.547, 329 mm³. The design opens as saved, the note says the box came
+/// out differently, and Undo shows it cut.
+#[test]
+fn a_cut_by_a_block_with_bowed_edges_refused_by_0_69_0_builds_when_its_design_is_opened() {
+    let whole = 35.603 * 39.547 * 38.625;
+    let corner = (45.0 - 29.204) * (58.504805 - 19.425) * (41.5471 - 20.171);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bowed-block-cut-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = [("part", 45.0 * 58.504805 * 41.5471, 6), ("box", whole, 6)];
+    holds(&mut s, "shown as saved", &saved);
+    assert!(refusal(&s, "Combine1").is_some(), "0.69.0 refused it");
+    let said = s.settle_recheck(true).join(" ");
+    assert_eq!(refusal(&s, "Combine1"), None, "it builds now");
+    assert!(said.contains("box came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(s.model.state().bodies.len(), 1, "one body");
+    let cut = volume(&mut s);
+    assert!((cut - (whole - corner)).abs() < 329.0, "rebuilt: {cut} against {}", whole - corner);
+}
