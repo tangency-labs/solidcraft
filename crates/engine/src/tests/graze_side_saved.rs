@@ -162,7 +162,7 @@ fn cuts_along_a_spline_side_that_touches_the_flat_stay_as_they_were() {
         14.890_330_579_130_76,
         (0.744_516_528_956_538_1, 2.978_066_115_826_152),
         (0, 9),
-        2845.034_764,
+        2_845.034_764,
     );
     let below = (
         json!([
@@ -176,7 +176,7 @@ fn cuts_along_a_spline_side_that_touches_the_flat_stay_as_they_were() {
         11.790_333_287_033_437,
         (-1.0, 13.790_333_287_033_437),
         (-9, 0),
-        2012.227_272,
+        2_012.227_272,
     );
     for (points, height, (from, thick), (low, high), want) in [through_the_middle, below] {
         let mut s = Session::default();
