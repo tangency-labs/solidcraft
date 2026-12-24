@@ -147,6 +147,12 @@ pub enum DraftRefusal {
 }
 
 impl Draft {
+    /// The unit pull.
+    #[must_use]
+    pub fn pull(&self) -> Vec3 {
+        self.pull
+    }
+
     /// A draft about the plane through `neutral_origin` with normal `neutral_normal`,
     /// pulled along `pull`, by `angle` radians; the directions are made unit.
     ///

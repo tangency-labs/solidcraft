@@ -128,28 +128,35 @@ impl Cone {
         }
     }
 
-    /// Whether one end of this cone's net is a single point: a cone with its tip.
+    /// The point one end of this cone's net is, for a cone with its tip; `None` for any other.
     ///
     /// # Errors
     ///
     /// Those of the net's queries.
-    pub fn ends_in_a_point(&self) -> Result<bool> {
+    pub fn tip(&self) -> Result<Option<Point3>> {
         let net = self.rev.base();
         let last = |along| net.number_control_points(along).saturating_sub(1);
         let (nu, nv) = (last(SurfParamType::U), last(SurfParamType::V));
-        let one_point = |ends: &mut dyn Iterator<Item = (usize, usize)>| -> Result<bool> {
+        let one_point = |ends: &mut dyn Iterator<Item = (usize, usize)>| -> Result<Option<Point3>> {
             let mut first: Option<Point3> = None;
             for (i, j) in ends {
                 let (p, _) = net.control_point(ControlPointForm::EuclideanRational, i, j)?;
                 if *first.get_or_insert(p) != p {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
-            Ok(true)
+            Ok(first)
         };
-        Ok(one_point(&mut (0..=nu).map(|i| (i, 0)))?
-            || one_point(&mut (0..=nu).map(|i| (i, nv)))?
-            || one_point(&mut (0..=nv).map(|j| (0, j)))?
-            || one_point(&mut (0..=nv).map(|j| (nu, j)))?)
+        for ends in [
+            &mut (0..=nu).map(|i| (i, 0)) as &mut dyn Iterator<Item = (usize, usize)>,
+            &mut (0..=nu).map(|i| (i, nv)),
+            &mut (0..=nv).map(|j| (0, j)),
+            &mut (0..=nv).map(|j| (nu, j)),
+        ] {
+            if let Some(tip) = one_point(ends)? {
+                return Ok(Some(tip));
+            }
+        }
+        Ok(None)
     }
 }

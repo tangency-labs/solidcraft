@@ -12023,6 +12023,60 @@ mod drafts {
         assert!(rel(volume(&cone), PI * 100.0 * 20.0 / 3.0) < 1e-9);
     }
 
+    /// What stands on the end a draft would close to a point has nothing left to stand on: a boss on
+    /// a pin's top, and a block round a hole through it. Each is refused as a cone that would
+    /// close within the face, and the body is left as it came in. A little less of an angle leaves
+    /// the boss its rim, and the frustum and the boss are one body.
+    #[test]
+    fn a_draft_to_a_point_under_a_boss_or_round_a_through_hole_is_refused() {
+        all_fixes();
+        // the side of radius 10
+        let wide_side = |b: &crate::Body, o: &Order| {
+            face(b, o, |bx| {
+                let size = bx.max() - bx.min();
+                (size.x - 20.0).abs() < 0.1 && size.y > 1.0 && size.z > 15.0
+            })
+        };
+        let pin = || make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+        let boss = make_cylinder([0.0, 0.0, 20.0], 5.0, 10.0).unwrap();
+        let topped = crate::boolean::boolean(pin(), boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+        let holed = crate::boolean::boolean(block, pin(), crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        for (body, neutral) in [(&topped, [0.0; 3]), (&holed, [0.0, 0.0, 20.0])] {
+            let o = order(body);
+            let before = body.to_smb(false).unwrap();
+            let side = wide_side(body, &o);
+            let refused = draft(body, &o, &[side], neutral, Z, Z, atan((10.0 + 1e-6) / 20.0));
+            let closes = matches!(
+                refused,
+                Err(Error::OffsetRefused {
+                    why: OffsetRefusal::DraftConeCloses,
+                    ..
+                })
+            );
+            assert!(closes, "{neutral:?}: {refused:?}");
+            assert_eq!(body.to_smb(false).unwrap(), before);
+        }
+        let o = order(&topped);
+        draft(
+            &topped,
+            &o,
+            &[wide_side(&topped, &o)],
+            [0.0; 3],
+            Z,
+            Z,
+            atan(0.2),
+        )
+        .unwrap();
+        // 10 at the base, 6 at the top, and the boss
+        let want = PI * 20.0 * (100.0 + 60.0 + 36.0) / 3.0 + PI * 25.0 * 10.0;
+        assert!(rel(volume(&topped), want) < 1e-9);
+    }
+
     /// A cylinder along the pull z whose axis runs parallel to the neutral plane x = c is refused
     /// with what is wrong about it, whether the plane holds the axis (c = 0) or misses it (c = 10),
     /// in the words SolidCraft's draft has given (its `draft_a_cylinder_about_a_plane_*` cases),

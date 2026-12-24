@@ -79,7 +79,8 @@ use crate::surface::implicit::lies_on;
 use crate::surface::implicit::Implicit;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::face::p2::outer_faceuse;
-use crate::topology::{Brep, FaceId};
+use crate::topology::topology_traverser::face_edges;
+use crate::topology::{edge, Brep, FaceId};
 use crate::{Result, SolidError};
 
 pub(crate) use definition::net_sense;
@@ -448,7 +449,7 @@ fn finalize_draft_face(
 
 /// Not upstream (solidcraft#38627): the face on `source` (a cone or cylinder) of `b` drafted by
 /// `draft`, closed to a point at an end where that leaves a radius within twice the body's
-/// tolerance of 0, with its definition ([`Cone::drafted_on_its_net`]); `None` where that gives
+/// tolerance of 0 and nothing stands there ([`end_stands_alone`]), with its definition ([`Cone::drafted_on_its_net`]); `None` where that gives
 /// none. Two points of a rim that small are within reach of each other
 /// at their tolerances: it is no edge the body can hold.
 ///
@@ -459,6 +460,8 @@ fn finalize_draft_face(
 fn on_its_net(
     k: &Kernel,
     b: &Brep,
+    f: FaceId,
+    faces: &[FaceId],
     source: &Surface,
     outward: bool,
     draft: &Draft,
@@ -470,11 +473,61 @@ fn on_its_net(
     let Some((tipped, closing)) = cone.drafted_on_its_net(k, outward, draft, reach)? else {
         return Ok(None);
     };
+    if let Some(tip) = tipped.tip()? {
+        if !end_stands_alone(k, b, f, faces, tip, draft.pull(), reach)? {
+            return Ok(None);
+        }
+    }
     match finalize_draft_face(k, source, outward, &closing, Surface::from(tipped)) {
         Ok(tipped) => Ok(Some(tipped)),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// Whether the end of face `f` of `b` at the height of `tip` along the unit `pull` can close to
+/// that point: every face across an edge there (all of the edge within `reach` of that height)
+/// has only edges with the drafted `faces`, so it goes with its rim. A face that has others, as
+/// the top of a pin round a boss that stands on it, or a block's face round a hole, would be left
+/// with a rim of no size, and what it carries with nothing to stand on.
+///
+/// # Errors
+///
+/// Those of the topology's queries and of the evaluations.
+fn end_stands_alone(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    faces: &[FaceId],
+    tip: Point3,
+    pull: Vec3,
+    reach: f64,
+) -> Result<bool> {
+    for e in face_edges(b, f)? {
+        let span = edge::interval(b, e)?;
+        let Some(curve) = edge::curve(b, e)? else {
+            return Ok(false);
+        };
+        let mut there = true;
+        for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let at = curve.evaluate_point(k, span.evaluate(part))?;
+            there &= (at - tip).dot(pull).abs() <= reach;
+        }
+        if !there {
+            continue;
+        }
+        for cap in edge::faces(b, e, None)? {
+            if faces.contains(&cap) {
+                continue;
+            }
+            for rim in face_edges(b, cap)? {
+                if !edge::faces(b, rim, None)?.iter().any(|g| faces.contains(g)) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Not upstream (solidcraft#38627): `surfaces`, those [`draft_surfaces`] gave `faces` of `b`, with
@@ -503,13 +556,14 @@ pub(crate) fn closed_to_tips(
         let Some(source) = b.face(f)?.surface.as_ref() else {
             continue;
         };
-        if cone.ends_in_a_point()? {
+        if cone.tip()?.is_some() {
             continue;
         }
-        let Some(again) = on_its_net(k, b, source, draft.outward(), draft.draft())? else {
+        let Some(again) = on_its_net(k, b, f, faces, source, draft.outward(), draft.draft())?
+        else {
             continue;
         };
-        if matches!(again.kind(), SurfaceKind::Cone(cone) if cone.ends_in_a_point()?) {
+        if matches!(again.kind(), SurfaceKind::Cone(cone) if cone.tip()?.is_some()) {
             *surface = again;
             any = true;
         }
@@ -521,6 +575,7 @@ fn prepare_draft_face(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
+    faces: &[FaceId],
     draft: &Draft,
 ) -> Result<std::result::Result<PendingDraftFace, DraftRefusal>> {
     let fu = outer_faceuse(b, f)?;
@@ -534,10 +589,12 @@ fn prepare_draft_face(
             Ok(cone) => Surface::from(cone),
             // (solidcraft#38627) closed by no more than the rounding of its angle, or not at all:
             // a small end far from the origin
-            Err(DraftRefusal::ConeCloses) => match on_its_net(k, b, surf, outward, draft)? {
-                Some(tipped) => return Ok(Ok(PendingDraftFace::Ready(Box::new(tipped)))),
-                None => return Ok(Err(DraftRefusal::ConeCloses)),
-            },
+            Err(DraftRefusal::ConeCloses) => {
+                match on_its_net(k, b, f, faces, surf, outward, draft)? {
+                    Some(tipped) => return Ok(Ok(PendingDraftFace::Ready(Box::new(tipped)))),
+                    None => return Ok(Err(DraftRefusal::ConeCloses)),
+                }
+            }
             Err(refusal) => return Ok(Err(refusal)),
         },
         SurfaceKind::Plane(plane) => {
@@ -635,7 +692,7 @@ pub fn draft_surface(
     f: FaceId,
     draft: &Draft,
 ) -> Result<std::result::Result<Surface, DraftRefusal>> {
-    let pending = match prepare_draft_face(k, b, f, draft)? {
+    let pending = match prepare_draft_face(k, b, f, &[f], draft)? {
         Ok(item) => item,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -658,7 +715,7 @@ pub fn draft_surfaces(
     let mut pending = Vec::new();
     for &f in faces {
         k.check_cancelled(OP)?;
-        let item = match prepare_draft_face(k, b, f, draft)? {
+        let item = match prepare_draft_face(k, b, f, faces, draft)? {
             Ok(item) => item,
             Err(refusal) => return Ok(Err(refusal)),
         };
