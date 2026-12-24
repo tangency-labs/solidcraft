@@ -574,6 +574,16 @@ impl Sketch {
     ) -> Result<()> {
         let same_loop = |k: usize, j: usize| depths.is_none_or(|(old, new)| old.get(k) == new.get(j));
         let keep = self.links.clone();
+        // Parameter refresh can rebuild text outside an open group without a direct sketch edit.
+        let outside_groups: BTreeSet<String> = self
+            .groups
+            .iter()
+            .filter(|b| {
+                b.open.as_ref().is_some_and(|o| curves.iter().filter_map(|&i| self.curves.get(i)).any(|c| o.outside.contains(&c.id)))
+                    && self.link(id).is_some_and(|l| l.kind == crate::LinkKind::Text)
+            })
+            .map(|b| b.id.clone())
+            .collect();
         let old_point: BTreeMap<usize, usize> = points.iter().enumerate().map(|(k, p)| (*p, k)).collect();
         let old_curve: BTreeMap<usize, usize> = curves.iter().enumerate().map(|(k, c)| (*c, k)).collect();
         let old_ids: BTreeSet<String> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
@@ -875,6 +885,10 @@ impl Sketch {
             }
         }
         // Nothing refers to the old entities any more: they go without taking anything along.
+        // A rebuild of grouped text is not a user deletion: preserve its group and axis.
+        // Closed groups recapture the outline; open groups keep its replacement member IDs.
+        let keep_groups = (!outside_groups.is_empty() || self.groups.iter().any(|b| b.texts.iter().any(|t| t.link == id)))
+            .then(|| std::mem::take(&mut self.groups));
         let chain_offsets = self.freeform_chain_offsets.clone();
         self.remove_curves(curves);
         // A rebuild is not a user deletion. An unresolved source must still
@@ -890,6 +904,40 @@ impl Sketch {
         }
         // Removal prunes empty links; this one stays.
         self.links = keep;
+        if let Some(groups) = keep_groups {
+            self.groups = groups;
+            let rebuilt: Vec<String> = self.link_curves(id).into_iter().filter_map(|i| self.curves.get(i).map(|c| c.id.clone())).collect();
+            let rebuilt_points: Vec<String> = self.link_points(id).into_iter().filter_map(|i| self.points.get(i).map(|p| p.id.clone())).collect();
+            let existing: BTreeSet<&str> = self.curves.iter().map(|c| c.id.as_str()).collect();
+            let existing_points: BTreeSet<&str> = self.points.iter().map(|p| p.id.as_str()).collect();
+            for group in self.groups.iter_mut().filter(|g| outside_groups.contains(&g.id)) {
+                if let Some(open) = &mut group.open {
+                    open.outside.retain(|cid| existing.contains(cid.as_str()));
+                    open.points.retain(|pid| existing_points.contains(pid.as_str()));
+                    for cid in &rebuilt {
+                        if !open.outside.contains(cid) {
+                            open.outside.push(cid.clone());
+                        }
+                    }
+                    for pid in &rebuilt_points {
+                        if !open.points.contains(pid) {
+                            open.points.push(pid.clone());
+                        }
+                    }
+                }
+            }
+            for group in self.groups.iter_mut().filter(|b| b.is_open() && b.texts.iter().any(|t| t.link == id)) {
+                group.curves.retain(|cid| existing.contains(cid.as_str()));
+                for cid in &rebuilt {
+                    if !group.curves.contains(cid) {
+                        group.curves.push(cid.clone());
+                    }
+                }
+            }
+            if !self.try_recapture_group_text(id) {
+                return Err(crate::SketchError::Invalid("rebuilt text cannot be captured by its group".into()));
+            }
+        }
         Ok(())
     }
 }

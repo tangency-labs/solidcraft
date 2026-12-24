@@ -1,1 +1,0 @@
-exchange: Convert Mesh refuses a cavity that crosses another shell of the mesh, whatever the order of the facets (#27351)
