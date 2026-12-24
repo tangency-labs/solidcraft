@@ -41,6 +41,9 @@ mod recovery;
 
 #[path = "p5/end_sections_fit.rs"]
 mod end_sections_fit;
+
+#[path = "p5/edge_ride.rs"]
+mod edge_ride;
 pub use end_sections_fit::MixedEndRun;
 
 #[path = "p5/rails_fit.rs"]
@@ -100,6 +103,19 @@ pub trait RailClassificationContext {
     /// passed to the end or refused ([`RailsFit::end_rim_passed`]). The live session's says what
     /// its caller set (`FilletSession::set_end_rim_trim`); off everywhere else.
     fn trims_end_rims(&self) -> bool {
+        false
+    }
+    /// Not the fork's (#16948): whether a concave round whose rail leaves its face partway
+    /// across a sharp convex edge rides that edge ([`RailsFit::rides_edge`]) instead of being
+    /// judged as running off its face. The live session's says what its caller set
+    /// (`FilletSession::set_ride_edges`); off everywhere else.
+    fn rides_edges(&self) -> bool {
+        false
+    }
+    /// Not upstream: whether a round whose rail crosses a gap in its face, out over the edge past
+    /// the side edge at an end and back over it, runs on past the gap instead of ending there
+    /// (`FilletSession::set_run_on_past_gaps`); off everywhere else.
+    fn runs_on_past_gaps(&self) -> bool {
         false
     }
     /// The planar cliff closing this rim at the blend's joined endpoint.
