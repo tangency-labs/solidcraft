@@ -1318,7 +1318,7 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
             let asked: String = args.tool.chars().take(40).collect();
             return Err(crate::params::bad(
                 "form.prototype.topology",
-                format!("`tool` `{asked}` is not one of extrude_faces, extrude_edges, delete_faces, delete_edges, dissolve, erase_and_fill, fill_hole, bridge, weld, unweld, thicken, subdivide, crease or uncrease"),
+                format!("`tool` `{asked}` is not one of extrude_faces, extrude_edges, delete_faces, delete_edges, add_face, dissolve, erase_and_fill, fill_hole, bridge, weld, unweld, thicken, subdivide, crease or uncrease"),
             ));
         }
     }
@@ -5629,7 +5629,9 @@ mod tests {
             }
         }
         let error = s.execute("form.prototype.topology", &json!({"tool":"Extrude_Faces","faces":[0]})).unwrap_err().to_string();
-        if !error.starts_with("invalid parameters for `form.prototype.topology`: `tool` `Extrude_Faces` is not one of extrude_faces, ") {
+        if !error.starts_with("invalid parameters for `form.prototype.topology`: `tool` `Extrude_Faces` is not one of extrude_faces, ")
+            || !error.contains(", add_face, ")
+        {
             wrong.push(format!("tool: {error}"));
         }
         let error = s.execute("form.prototype.commit", &json!({"operation":"nope"})).unwrap_err().to_string();
