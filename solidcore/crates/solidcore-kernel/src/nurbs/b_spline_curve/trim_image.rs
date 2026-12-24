@@ -44,9 +44,10 @@
 //! surface's weight at `c`: positive where both are, and the bound's `W_lo > 0` checks it.
 //! The differences `x_i - u0 w_i` are taken control by control before the sum, as the
 //! polynomial trim's derivatives are summed about a control ([`homogeneous_piece`]).
-//! MEASURED (tangency-labs/solidcraft#38974): the exact trims of a plane a hair off a
-//! cylinder's axis, a conic's quadratic arc and the cylinder's own rational quartic, were
-//! never certified before this.
+//! MEASURED (tangency-labs/solidcraft#38974): the trims of a cut whose plane leans 4.2e-5
+//! off a cylinder's axis (diameters 15.1001 to 15.1002), a rational quadratic on the plane
+//! and a rational quartic on the cylinder, were refused here before; composed this way
+//! they clear half the section's own smallest radius (test 13's plane-cylinder rule).
 //!
 //! **The speed** (test 11, [`speed_clears_on_surface`]) is bounded from the same
 //! composition: `|g'| >= (N . n)_lo / (|n| W_hi^2)` in `s`, and in the trim's own

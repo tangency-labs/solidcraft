@@ -104,6 +104,12 @@
 //!   ([`crate::nurbs::b_spline_curve::trim_image`]; at most 4096 pieces, each halved at
 //!   most 64 times, per call, no recursion): the constant metric WR-560 maps the trim by is exact only on a
 //!   plane, and near a pole the exact trim of a smooth curve turns sharply in (u, v).
+//!   Not upstream (tangency-labs/solidcraft#38974): on an edge whose faces lie on one
+//!   plane and one cylinder, that bound is also taken at half the section's own smallest
+//!   radius `R |n . a|` ([`EdgeEnds::section_radius`]) where that is below the tolerance:
+//!   a plane a hair off the axis makes a long ellipse whose ends turn that tightly, and
+//!   the tolerance grows with the ellipse's length while that radius does not. The bound
+//!   covers the whole trim, rational ones included, so a corner is still refused.
 //!   Not upstream (WR-560 extended, tangency-labs/solidcraft#23062): test 11 of a UV
 //!   trim measured on its surface passes over a solution below the tolerance where the
 //!   trim's image `S(c(t))` is proved by the same kind of bound
