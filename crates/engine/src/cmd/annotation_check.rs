@@ -18,7 +18,7 @@ use solidcraft_sketch::ConstraintKind;
 
 use super::CommandSpec;
 use super::annotation::{PlaneNow, plane_now, reference_status, standard_of};
-use super::annotation_rules::{Asked, End, RULES, datums_of, element, fix, judge, named, span};
+use super::annotation_rules::{Asked, End, RULES, datums_of, element, fix, judge, named, shown_on, span};
 use crate::schema::annotation::{CheckCount, CheckFinding, CheckKind, CheckParams, CheckResult, CheckedRecord, UncheckedResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -244,8 +244,8 @@ pub(super) fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, c
         _ => {}
     }
     let st = s.model.state();
-    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &st, plane).ok()?;
-    let span = span(s, plane, sketch, &c.kind, &frame)?;
+    let (shown, frame) = shown_on(s, plane)?;
+    let span = span(s, &shown, plane, sketch, &c.kind, &frame)?;
     if span.one_edge {
         return None;
     }

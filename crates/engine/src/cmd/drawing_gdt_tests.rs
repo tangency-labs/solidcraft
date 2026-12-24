@@ -1333,6 +1333,72 @@ fn a_height_on_an_assemblys_plane_is_a_width_on_a_moved_and_on_a_turned_part() {
     }
 }
 
+/// #36558: a part shown away from where the design has it, after a move that isn't captured, is measured
+/// where it is shown. The height of 30 there is the distance between the same two faces as before.
+#[test]
+fn a_height_on_an_assemblys_plane_stays_a_width_after_a_move_that_is_not_captured() {
+    let corners = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
+    for picked in [corners, json!([{"edge": [0, 0, 15], "body": "Box"}])] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": picked, "type": "vertical", "text_at": [-20, 15]}));
+        let on = json!({"dimension": "k1"});
+        let position = json!({"plane": plane, "controls": on, "at": [-60, 15], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true});
+        run(&mut s, "annotation.frame.add", position);
+        for moved in [false, true] {
+            if moved {
+                let away = json!({"occurrence": part["occurrence"], "translate": [200, 0, 0], "move_grounded": true, "capture": false});
+                run(&mut s, "occurrence.move", away);
+                assert_eq!(s.pending_moves.len(), 1);
+            }
+            let row = format!("{picked}, moved: {moved}");
+            let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on, "characteristic": "position"}));
+            assert_eq!(choices["shape"], "width", "{row}: {choices}");
+            let checked = run(&mut s, "annotation.check", json!({}));
+            assert_eq!(checked["counts"], json!([{"kind": "zone_shape", "count": 1}]), "{row}: {checked}");
+            assert!(checked.get("unchecked").is_none(), "{row}: {checked}");
+        }
+    }
+}
+
+/// #36558: a part shown turned after a move that isn't captured has other faces above each other. From
+/// the corner at the origin up to the one across the block is its height of 30 as made, between the top
+/// and the bottom, which is datum A. Turned a quarter about X it is the block's width of 50, between two
+/// faces square to the bottom.
+#[test]
+fn a_distance_on_a_part_turned_without_a_capture_is_judged_by_the_faces_it_runs_between_now() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let bottom = json!({"point": [40, 25, 0], "path": [part["occurrence"]]});
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": bottom}, "at": [0, -10]}));
+    let corners = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 50, 30], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": corners, "type": "vertical", "text_at": [-20, 15]}));
+    let [parallel, square] = ["parallelism", "perpendicularity"].map(|characteristic| {
+        let to_a = json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [90, 10], "characteristic": characteristic, "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+        run(&mut s, "annotation.frame.add", to_a)["id"].clone()
+    });
+    // Faces square to A can't be parallel to it, and faces parallel to it can't be square to it.
+    let finds = |s: &mut Session, reads: &str, mismatch: &Value| {
+        let listed = run(s, "annotation.list", json!({"kind": "dimension"}));
+        assert_eq!(listed["items"][0]["text"], reads, "{listed}");
+        let checked = run(s, "annotation.check", json!({}));
+        let found: Vec<_> = checked["findings"].as_array().unwrap().iter().map(|f| (&f["kind"], &f["object"]["id"])).collect();
+        assert_eq!(found, [(&json!("angle_mismatch"), mismatch)], "{reads}: {checked}");
+        assert!(checked.get("unchecked").is_none(), "{reads}: {checked}");
+    };
+    finds(&mut s, "30", &square);
+    let turned = json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0], "space": "world", "move_grounded": true, "capture": false});
+    run(&mut s, "occurrence.move", turned);
+    assert_eq!(s.pending_moves.len(), 1);
+    finds(&mut s, "50", &parallel);
+}
+
 /// #36558: a height between two upright edges is told from the ends it is measured to, not from the
 /// points the edges were picked at, which are halfway up; on the part as made and where it was moved.
 #[test]
