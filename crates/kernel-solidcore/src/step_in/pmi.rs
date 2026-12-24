@@ -388,20 +388,30 @@ fn is_tolerance(e: &Entity) -> bool {
 /// no datum, tolerance or dimension, which have lines of their own.
 fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     let mut notes: BTreeSet<u64> = BTreeSet::new();
-    // What each callout or drawn annotation presents, and the annotations each callout is made of.
-    let mut presents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    // The callouts and drawn annotations linked to a datum, tolerance or dimension, and to texts.
+    let mut semantic: BTreeSet<u64> = BTreeSet::new();
+    let mut texts: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    // The annotations each callout is made of.
     let mut contents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut drawings = Vec::new();
     for (id, e) in &ex.entities {
         for r in &e.records {
-            let ref_at = |at: usize| r.params.get(at).and_then(Param::as_ref_id);
             match r.name.as_str() {
                 "PROPERTY_DEFINITION" if r.params.first().and_then(Param::as_str) == Some("semantic text") => {
                     notes.insert(*id);
                 }
                 "DRAUGHTING_MODEL_ITEM_ASSOCIATION" | "DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_PLACEHOLDER" => {
-                    if let (Some(what), Some(drawing)) = (ref_at(2), ref_at(4)) {
-                        presents.entry(drawing).or_default().push(what);
+                    // In a combined record, the attributes are its usage's.
+                    let p = e.record("ITEM_IDENTIFIED_REPRESENTATION_USAGE").unwrap_or(&r.params);
+                    let ref_at = |at: usize| p.get(at).and_then(Param::as_ref_id);
+                    if let (Some(what), Some(drawing)) = (ref_at(2), ref_at(4))
+                        && let Some(w) = ex.get(what)
+                    {
+                        if is_tolerance(w) || is_dimension(w) || is_datum_target(w) || w.has("DATUM_FEATURE") || w.has("DATUM") {
+                            semantic.insert(drawing);
+                        } else if w.has("PROPERTY_DEFINITION") {
+                            texts.entry(drawing).or_default().push(what);
+                        }
                     }
                 }
                 "DRAUGHTING_CALLOUT" => {
@@ -423,19 +433,11 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     }
     // A complex annotation has a record of each of its kinds.
     drawings.dedup();
+    notes.extend(drawings.iter().filter_map(|d| texts.get(d)).flatten());
+    // The file can link the callout or one of the annotations in it.
     let parts: BTreeSet<u64> = contents.values().flatten().copied().collect();
-    let mut drawn = 0;
-    for drawing in drawings.iter().filter(|d| !parts.contains(d)) {
-        // The file can link the callout or one of the annotations in it.
-        let linked = std::iter::once(drawing).chain(contents.get(drawing).into_iter().flatten()).filter_map(|d| presents.get(d));
-        let presented: Vec<(u64, &Entity)> = linked.flatten().filter_map(|w| Some((*w, ex.get(*w)?))).collect();
-        if presented.iter().any(|(_, e)| is_tolerance(e) || is_dimension(e) || is_datum_target(e) || e.has("DATUM_FEATURE") || e.has("DATUM")) {
-            continue;
-        }
-        let texts: Vec<u64> = presented.iter().filter(|(_, e)| e.has("PROPERTY_DEFINITION")).map(|(id, _)| *id).collect();
-        drawn += usize::from(texts.is_empty());
-        notes.extend(texts);
-    }
+    let linked = |d: &u64| semantic.contains(d) || texts.contains_key(d);
+    let drawn = drawings.iter().filter(|&d| !parts.contains(d) && !linked(d) && !contents.get(d).into_iter().flatten().any(linked)).count();
     let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     let mut out = Vec::new();
     if !notes.is_empty() {
