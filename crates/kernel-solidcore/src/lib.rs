@@ -641,6 +641,8 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 /// What [`chamfers_as_before_scope`] holds.
 pub use solidcore_ops::ChamfersAsBeforeScope;
+/// `[width, asked]` of a chamfer this thread built narrower than asked, forgetting it.
+pub use solidcore_ops::blend::take_narrow_rim_chamfer;
 pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
@@ -993,7 +995,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
     let solidcore_ops::Error::OffsetRefused { why, .. } = refusal else { return None };
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,
-        Why::EdgeVanishes => Cause::EdgeVanishes,
+        Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
         Why::LoopsCross { .. } => Cause::LoopsCross,
         Why::LoopGapUncertified => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,

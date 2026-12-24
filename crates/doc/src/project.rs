@@ -2129,6 +2129,112 @@ fn saved_arc_on_circle(sk: &Sketch, link: &Link, pick: Vec2, center: Vec2, radiu
     None
 }
 
+/// Whether nothing in the history up to sketch `sketch_id` (all of it without one) turns a body:
+/// the other features are sketches on fixed planes and extrusions, all in the root component. A
+/// Move, Mirror, pattern, component or plane at an angle can, and the line a sketch holds does not
+/// say how the body lay when it was read, so a line now running another way is then no sign of
+/// another edge (#37144). Suppressed features count: suppressing a Move turns its body back.
+fn history_turns_no_body(doc: &Document, sketch_id: Option<u64>) -> bool {
+    fn fixed(plane: &PlaneRef) -> bool {
+        match plane {
+            PlaneRef::Offset { base, .. } => fixed(base),
+            other => matches!(other, PlaneRef::Origin { .. } | PlaneRef::Custom { .. }),
+        }
+    }
+    let end = sketch_id.and_then(|id| doc.feature_index(id)).map_or(doc.features.len(), |i| i.saturating_add(1));
+    doc.features.iter().take(end).all(|f| {
+        f.component == 0
+            && (sketch_id == Some(f.id)
+                || matches!(&f.kind, crate::FeatureKind::Sketch { plane, .. } if fixed(plane))
+                || matches!(f.kind, crate::FeatureKind::Extrude { .. } | crate::FeatureKind::SurfaceExtrude { .. }))
+    })
+}
+
+/// What a numbered edge link of sketch `sketch_id` keeps to know that its source still lies as
+/// it did ([`solidcraft_sketch::Link::read_planes`]): a digest of the planes of that sketch and
+/// of the sketches extruded before it. Putting one of them on another plane turns a body, or the
+/// direction the link holds, without leaving anything that turns in the history. `None` when the
+/// history turns a body.
+pub fn unturned_planes(doc: &Document, sketch_id: Option<u64>) -> Option<String> {
+    if !history_turns_no_body(doc, sketch_id) {
+        return None;
+    }
+    let end = sketch_id.and_then(|id| doc.feature_index(id)).map_or(doc.features.len(), |i| i.saturating_add(1));
+    let extruded: std::collections::BTreeSet<u64> = doc
+        .features
+        .iter()
+        .take(end)
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Extrude { sketch, .. } | crate::FeatureKind::SurfaceExtrude { sketch, .. } => Some(sketch.0),
+            _ => None,
+        })
+        .collect();
+    let planes: Vec<&PlaneRef> = doc
+        .features
+        .iter()
+        .take(end)
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Sketch { plane, .. } if sketch_id == Some(f.id) || extruded.contains(&f.id) => Some(plane),
+            _ => None,
+        })
+        .collect();
+    serde_json::to_string(&planes).ok().map(|text| crate::config::payload_digest(&text))
+}
+
+/// The edge a numbered edge name meant when its number now finds edge `found`, which does not
+/// run the way the link's straight line does. Numbers follow the axis along which the pieces
+/// spread most, so a change of proportions renumbers them (#37144). It is the one edge with that
+/// number along another axis that runs the way the line does. `None`, keeping `found`, when
+/// `found` runs that way, when the link is not one straight line, or when no one edge does.
+#[allow(clippy::too_many_arguments)]
+fn edge_numbered_before_spread_turned(
+    st: &ModelState,
+    plane: &Plane,
+    sk: &Sketch,
+    link: &Link,
+    body: &str,
+    name: &str,
+    found: usize,
+    at: Vec3,
+) -> Option<usize> {
+    let wires: Vec<Vec<Vec3>> = sk.link_wires(&link.id).into_iter().filter_map(|i| sk.wires.get(i).map(|w| w.pts.clone())).collect();
+    let geom: Vec<LinkGeom> = sk.link_curves(&link.id).into_iter().filter_map(|i| sk.curve_link_geom(i)).collect();
+    let held = straight_direction(&wires, &geom)?;
+    let in_space = link.kind == LinkKind::Include && !wires.is_empty();
+    let runs_as_held = |edge: usize| {
+        resolve_named_edge(st, plane, link.kind, body, edge, at, in_space)
+            .ok()
+            .and_then(|r| straight_direction(&r.wires, &r.geom))
+            .is_some_and(|d| cad_geom::affine::directions_parallel(d.into(), held.into(), cad_geom::affine::PARALLEL_ANGLE))
+    };
+    if runs_as_held(found) {
+        return None;
+    }
+    let target = st.body(body)?;
+    let mut others = crate::naming::edges_numbered_along_any_axis(target, name).into_iter().filter(|e| *e != found && runs_as_held(*e));
+    let one = others.next()?;
+    others.next().is_none().then_some(one)
+}
+
+/// The direction of a link's reading that is one straight line: a 3D wire, or a line on the
+/// sketch plane (in its coordinates). `None` for anything else.
+fn straight_direction(wires: &[Vec<Vec3>], geom: &[LinkGeom]) -> Option<Vec3> {
+    let d = match (wires, geom) {
+        ([wire], []) => {
+            let (a, b) = (*wire.first()?, *wire.last()?);
+            let d = b - a;
+            let tol = 1e-9 * d.len() * (1.0 + d.len());
+            wire.iter().all(|p| cad_geom::vector::length(cad_geom::vector::cross((*p - a).into(), d.into())) <= tol).then_some(d)?
+        }
+        ([], [LinkGeom::Line(a, b)]) => {
+            let d = *b - *a;
+            Vec3::new(d.x, d.y, 0.0)
+        }
+        _ => return None,
+    };
+    (d.len() > 0.0).then_some(d)
+}
+
 /// A numbered revolve rim may have moved normal to the projection plane since it was
 /// picked. Recover only the unique whole edge with the same verified face names, and only
 /// when its exact projection still carries the saved arc. Distance in 3D is deliberately
@@ -3343,11 +3449,14 @@ pub(crate) fn relay_path_texts(sk: &mut Sketch) -> Vec<String> {
                 warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
             }
             // (A missing font was told when the links were set, before the solve.)
-            Ok((geom, _)) => {
-                if let Err(e) = sk.update_link(&id, &geom) {
-                    warn.push(format!("{}: {e}", source.describe()));
+            Ok((geom, _)) => match sk.update_link(&id, &geom) {
+                Ok(_) => {
+                    if sk.is_closed_group_text_link(&id) {
+                        sk.recapture_group_text(&id);
+                    }
                 }
-            }
+                Err(e) => warn.push(format!("{}: {e}", source.describe())),
+            },
             Err(e) => warn.push(format!("{}: {e}", source.describe())),
         }
     }
@@ -3769,7 +3878,7 @@ pub(crate) fn refresh_sketch_links_with(
                 recovered_rim = resolve_split_edge(st, plane, body, name, *at).map(|edge| (edge, None));
             }
             if recovered_rim.is_none() {
-                let Some((body, hit)) = found else {
+                let Some((body, mut hit)) = found else {
                     // An edge between two pieces of a face its feature now builds whole (#25084)
                     // lies inside that face: no edge is taken for it, the projection keeps the
                     // curve it had, and the sketch builds.
@@ -3784,6 +3893,14 @@ pub(crate) fn refresh_sketch_links_with(
                     lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };
+                if relative.is_none()
+                    && !hit.on_point
+                    && l.read_planes.is_some()
+                    && l.read_planes == unturned_planes(doc, sketch_id)
+                    && let Some(edge) = edge_numbered_before_spread_turned(st, plane, sk, l, &body, name, hit.edge, *at)
+                {
+                    hit.edge = edge;
+                }
                 // Recovery depends on the exact saved point, not the display chord's
                 // nearest point. Keep the old name and its evidence through edits.
                 keep_numbered_pick = l.kind == LinkKind::Project
@@ -3933,6 +4050,13 @@ pub(crate) fn refresh_sketch_links_with(
                     if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
                     }
+                    // What is stored from here on was read with the planes as they are now. A link
+                    // without the digest keeps reading by its number.
+                    if l.read_planes.is_some()
+                        && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
+                    {
+                        link.read_planes = unturned_planes(doc, sketch_id);
+                    }
                     if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
                         warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                     }
@@ -3995,6 +4119,9 @@ pub(crate) fn refresh_sketch_links_with(
                 }
                 match updated {
                     Ok(update) => {
+                        if l.kind == LinkKind::Text && sk.is_closed_group_text_link(&l.id) {
+                            sk.recapture_group_text(&l.id);
+                        }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {

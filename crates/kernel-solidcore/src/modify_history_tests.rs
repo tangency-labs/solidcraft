@@ -467,6 +467,23 @@ fn transform_face_tracks_the_retrimmed_cap_and_the_stationary_floor() {
     }
 }
 
+/// DM-1.1 (tangency-labs/solidcraft#16449): the top of the 40 x 30 x 20 block moved down 25 is
+/// refused, and the words say where: the 20 long side edges close at 20 / 25 = 80 % of the
+/// move, 20 mm of the 25 mm, at a corner of the block halfway up (z = 10).
+#[test]
+fn transform_face_refusal_names_the_edge_that_closes_and_how_far_the_move_gets() {
+    let b = cube();
+    let top = Vec3::new(20.0, 15.0, 20.0);
+    let e = crate::transform_face(&b, top, Vec3::Z * -25.0, top, Vec3::Z, 0.0).unwrap_err().to_string();
+    // the enclosure's low end is within 25 * 1e-9 below 20, so the bound reads 19.999999 or 20
+    assert!(
+        e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 19.999999 mm keeps it)")
+            || e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 20 mm keeps it)"),
+        "{e}"
+    );
+    assert!(e.contains(", 10), between faces "), "{e}");
+}
+
 #[test]
 fn transform_face_noop_records_identity_over_the_rounded_input() {
     let b = cube();
@@ -721,6 +738,78 @@ fn two_floors_offset_together_past_a_bore_count_it_once() {
     let want = 60000.0 - 3000.0 - 900.0 - 40.0 * std::f64::consts::PI;
     assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{} not {want}", r.measured_volume().unwrap());
     r.history().unwrap().check(&r, &[&b]).unwrap();
+}
+
+/// `n` x `n` cells of 45 x 45, each a 2 thick plate over a 40 x 40 x 4 pad whose four lower edges
+/// are chamfered 2, all one body, with a point on each chamfer; `ball`: a hollow of radius 0.3 in
+/// each pad, 2 in and 2 up from the middle of its front lower edge.
+fn chamfered_pads(n: u32, ball: bool) -> (Body, Vec<Vec3>) {
+    let side = 45.0 * f64::from(n);
+    let mut b = box_solid(Vec3::Z * 4.0, Vec3::new(side, side, 6.0)).unwrap();
+    let mut chamfers = Vec::new();
+    for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
+        let o = Vec3::new(2.5 + 45.0 * f64::from(i), 2.5 + 45.0 * f64::from(j), 0.0);
+        let at = |x: f64, y: f64, z: f64| o + Vec3::new(x, y, z);
+        b = boolean(&b, &box_solid(o, at(40.0, 40.0, 4.0)).unwrap(), BoolOp::Union).unwrap().unwrap();
+        b = crate::chamfer(&b, &[at(20.0, 0.0, 0.0), at(20.0, 40.0, 0.0), at(0.0, 20.0, 0.0), at(40.0, 20.0, 0.0)], 2.0).unwrap();
+        if ball {
+            b = boolean(&b, &crate::sphere(at(20.0, 2.0, 2.0), 0.3).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        }
+        chamfers.extend([at(20.0, 1.0, 1.0), at(20.0, 39.0, 1.0), at(1.0, 20.0, 1.0), at(39.0, 20.0, 1.0)]);
+    }
+    (b, chamfers)
+}
+
+/// The volume of one cell of [`chamfered_pads`] with its chamfers `d` wide: 45 x 45 x 2 and
+/// 40 x 40 x 4, less four prisms d^2 / 2 x 40, which share d^3 / 3 at each corner. Moved 0.25 into
+/// the pad, a chamfer 2 wide is 2 + 0.25 sqrt 2 wide.
+fn chamfered_cell(d: f64) -> f64 {
+    4050.0 + 6400.0 - 80.0 * d * d + 4.0 / 3.0 * d * d * d
+}
+
+/// The volume of `b` with the faces at `at` moved by -0.25, and the swept spaces and lines the
+/// check of what they ran through took.
+fn moved_chamfers(b: &Body, at: &[Vec3]) -> (f64, [usize; 2]) {
+    crate::swept_face::WORK.set([0, 0]);
+    let r = crate::offset_faces(b, at, -0.25).unwrap();
+    (r.measured_volume().unwrap(), crate::swept_face::WORK.get())
+}
+
+/// #38630: the chamfers of many pads moved in one step. Each only slides its corners along the
+/// upright edges of its own pad and passes no face, so nothing is swept and no line is drawn, for
+/// 4, 16, and 36 faces: it was every chamfer against the walls of every pad.
+#[test]
+fn many_chamfers_moved_at_once_pass_no_face_and_are_not_searched() {
+    let one = chamfered_cell(2.0 + 0.25 * std::f64::consts::SQRT_2);
+    assert!((one - 10_024.245).abs() < 1e-3, "{one}");
+    for n in [1, 2, 3] {
+        let (b, chamfers) = chamfered_pads(n, false);
+        let cells = f64::from(n * n);
+        let was = b.measured_volume().unwrap();
+        assert!((was - cells * chamfered_cell(2.0)).abs() < 1e-6 * cells, "{n}: {was}");
+        let (got, work) = moved_chamfers(&b, &chamfers);
+        assert!((got - cells * one).abs() < 1e-6 * cells, "{n}: {got} not {}", cells * one);
+        assert_eq!(work, [0, 0], "{} faces", chamfers.len());
+    }
+}
+
+/// #38630: with a ball-shaped hollow in the box round one chamfer of each pad, but behind the
+/// chamfer (2 + 2 is past 2.354), the check runs, on what is near each chamfer only. A chamfer has
+/// six places to look from: a point inside it, the middles of its four edges, and the middle of
+/// its way. The ball adds three for each of the six on the chamfer before it and the two beside
+/// that one: 4 x 6 + 3 x 18 = 78 places a pad, with two lines each at most.
+#[test]
+fn chamfers_near_a_hollow_are_searched_against_their_own_pad_only() {
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 0.027;
+    let one = chamfered_cell(2.0 + 0.25 * std::f64::consts::SQRT_2) - ball;
+    for n in [1, 2] {
+        let (b, chamfers) = chamfered_pads(n, true);
+        let pads = usize::try_from(n * n).unwrap();
+        let (got, [_, lines]) = moved_chamfers(&b, &chamfers);
+        let want = f64::from(n * n) * one;
+        assert!((got - want).abs() < 1e-6 * want, "{n}: {got} not {want}");
+        assert!(lines > 0 && lines <= 2 * 78 * pads, "{n}: {lines} lines");
+    }
 }
 
 /// A narrow annular end must be picked on its exact trims, independently of the body's length
@@ -1280,8 +1369,11 @@ mod smlib {
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
             (typed(Why::NotCertified { distance: -0.5 }), "the kernel could not tell whether a face moved in that far would fold over itself"),
-            (typed(Why::EdgeVanishes), "an edge of the wall closes to nothing"),
-            (SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes }), "an edge of the wall closes to nothing"),
+            (typed(Why::EdgeVanishes { closes: None }), "an edge of the wall closes to nothing"),
+            (
+                SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes { closes: None } }),
+                "an edge of the wall closes to nothing",
+            ),
             (typed(Why::Unsound { what: Unsoundness::NotManifoldSolid }), "the walls offset from this body do not close into a solid"),
             (
                 typed(Why::LoopGapUncertified),
@@ -1414,8 +1506,9 @@ mod smlib {
         };
         let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
         let refusal = closed_shell_refusal(&b, 3.0);
-        let vanishes =
-            |r: &solidcore_ops::Error| matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes, .. });
+        let vanishes = |r: &solidcore_ops::Error| {
+            matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes { .. }, .. })
+        };
         assert!(
             matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if vanishes(refusal)),
             "{refusal:?}"
