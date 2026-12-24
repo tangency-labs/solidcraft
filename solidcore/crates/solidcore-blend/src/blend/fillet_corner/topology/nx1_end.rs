@@ -1330,11 +1330,12 @@ fn split_rolled_cap(
 /// its wall). S is where the round's surface meets that line: the ball's section through
 /// it, solved along the filleted edge ([`edge_section`]), with S on the section's arc between
 /// its contacts. Constant radius only; `None` wherever the geometry is not this one (the
-/// caller's picks then decide, as before). A concave round's End is split too (#39124): it adds
-/// its material up to F0 and F1, each continued to N's line, where one face continued over both
-/// sides leaves the other wall and is refused. Where one face takes the cap, the first
-/// construction builds it so (solidcore#3330) and is not asked again unless its body fails the
-/// pointer check: then the End is split here too, and lies on F0 and F1 instead of on one of them.
+/// caller's picks then decide, as before).
+///
+/// A concave round's End is split too where `inside` asks it (#39124): it adds its material up to
+/// F0 and F1, each continued to N's line, where one face continued over both sides leaves the
+/// other wall and is refused. Else it keeps its cap on one face, continued (solidcore#3330), as
+/// every such round that builds without the split is built.
 ///
 /// # Errors
 /// Those of the topology walks, the evaluations and the section solves.
@@ -1347,6 +1348,7 @@ fn notch_split(
     vertex: VertexId,
     sides: [EdgeuseId; 2],
     tol: f64,
+    inside: bool,
 ) -> Result<Option<(SeamEnd, FaceId, EdgeId)>> {
     let SolverObject::ConstantRadius(cr) = solver else {
         return Ok(None);
@@ -1366,7 +1368,9 @@ fn notch_split(
     ) else {
         return Ok(None);
     };
-    if f0 == f1 {
+    // a concave round's End there keeps its cap on one face, extended: the material it adds
+    // under an overhang ends on that face, a valid closed solid (#3330)
+    if f0 == f1 || (!inside && crate::blend::fillet_solver::p5::is_concave_edge(k, target, ef)?) {
         return Ok(None);
     }
     // N: the one other edge at the vertex between F0 and F1
@@ -2071,6 +2075,7 @@ impl FilletCorner {
                     vertex,
                     sides,
                     self.approx_tol_3d,
+                    self.split_inside_at_notch,
                 )? {
                     Some((se, face, edge)) => {
                         end_face = Some(face);

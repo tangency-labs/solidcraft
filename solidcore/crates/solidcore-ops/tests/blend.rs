@@ -42957,10 +42957,9 @@ fn added_between(low: [f64; 2], high: [f64; 2], r: f64) -> f64 {
 /// over the whole end can leave the other wall, and 17 of these 49 pairs of ends were refused:
 /// every one with the lower end "0.5, 1" or the upper end "0.5, -0.5", and some with "0, 0.5"
 /// below. Such a round now ends on both faces, each continued to the line they meet in, and has the
-/// volume worked out by hand. The other 32 built before, on one face continued, up to 0.0036 off
-/// the volume by hand; `without_split` is what each added then, measured. They still build so,
-/// unless that body fails its pointer check: then it is built again with the end split, and has the
-/// volume by hand too.
+/// volume worked out by hand. The other 32 build as before: what each adds is the measured value of
+/// a build without the split, which is up to 0.0036 off the one by hand where an end lies on one
+/// face continued.
 #[test]
 fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
     all_fixes();
@@ -43051,12 +43050,12 @@ fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
                 .unwrap_or_else(|e| panic!("{label}: {e:?}"));
             assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{label}");
             let got = volume(&b) - before;
-            let by_hand = added_between(low, high, 2.0);
-            // (never close to what is not a number: a pair refused before has only the one by hand)
-            let right = [by_hand, before_split]
-                .iter()
-                .any(|v| (got - v).abs() < 1e-5);
-            assert!(right, "{label}: {got}, not {by_hand} or {before_split}");
+            let want = if before_split.is_nan() {
+                added_between(low, high, 2.0)
+            } else {
+                before_split
+            };
+            assert!((got - want).abs() < 1e-5, "{label}: {got}, not {want}");
         }
     }
 }

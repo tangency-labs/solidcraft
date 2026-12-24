@@ -2636,12 +2636,13 @@ fn a_round_on_an_inside_edge_builds_where_both_end_faces_change_slope() {
     }
 }
 
-/// A part whose round was built before #39124 too, but with one end on one face continued: it added
-/// 6.697260 mm³. The end at z = 20 lies on the flat face up to the edge at x = 19.908 and on the one
-/// that rises at 45° beyond it. By hand, over the area between the two walls and the ball's circle:
-/// the height is 54.2368, less `x - 19.908` beyond the edge, which adds 6.700289.
+/// A part whose round was built before #39124 too, with one end on one face continued: it stays as
+/// it was, 6.697260 mm³ by 0.71.0, since only a refused round has its ends split. The end at z = 20
+/// lies on the flat face up to the edge at x = 19.908 and on the one that rises at 45° beyond it, so
+/// a split end would add 6.700289: the area between the two walls and the ball's circle, times the
+/// height of 54.2368, less `x - 19.908` beyond the edge.
 #[test]
-fn a_round_on_an_inside_edge_ends_on_both_faces_where_it_was_built_on_one() {
+fn a_round_on_an_inside_edge_that_builds_on_one_end_face_stays_on_it() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY", "offset":0, "name":"Plan"}));
     run(&mut s, "sketch.line", json!({"points":[[0,0],[19.908,0],[37.646,-34.112],[37.646,30],[0,30]], "closed":true}));
@@ -2654,5 +2655,5 @@ fn a_round_on_an_inside_edge_ends_on_both_faces_where_it_was_built_on_one() {
     let before = volume(&mut s);
     run(&mut s, "solid.fillet", json!({"edges":[[19.908,0,47.1184]], "radius":1.418}));
     let added = volume(&mut s) - before;
-    assert!((added - 6.700_289).abs() < 1e-5, "{added}");
+    assert!((added - 6.697_26).abs() < 1e-5, "{added}");
 }

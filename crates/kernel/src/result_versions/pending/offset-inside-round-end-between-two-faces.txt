@@ -1,1 +1,0 @@
-offset: moving a wall beside an inside round whose end crosses two end faces rebuilds that round split between them (#39124)

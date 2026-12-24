@@ -2057,7 +2057,8 @@ fn pass_on(
         s.set_keep_edges(p.trim.keep_edges);
         // read as the corners are made: an End split at a notch, only on a round's second try
         // (#34108, [`SplitEnds`])
-        s.set_split_ends_at_notches(p.trim.split_ends == SplitEnds::AtNotches);
+        s.set_split_ends_at_notches(p.trim.split_ends != SplitEnds::No);
+        s.set_split_inside_ends_at_notches(p.trim.split_ends == SplitEnds::InsideToo);
         // read as the blends are prepared
         if tolerance_try() == ToleranceTry::Looser {
             s.set_tolerance_factor(LOOSER);
@@ -3905,7 +3906,7 @@ fn blend_impl_tried(
         Some(planned) => (&planned.body, planned.order.as_ref()),
         None => (body, order),
     };
-    let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
+    let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64], split: SplitEnds| {
         or_without_knot_stops(|| {
             or_with_swept_walls(body, order, edges, || {
                 blend_impl_in(
@@ -3919,14 +3920,14 @@ fn blend_impl_tried(
                     corners,
                     options,
                     InTurn::No,
-                    SplitEnds::No,
+                    split,
                 )
             })
         })
     };
     // a round over a hole or boss inside its band: refused where it would lose it
     // ([`band_features`], solidcraft#33635-#33637, #36692)
-    let over = || {
+    let over = |split: SplitEnds| {
         if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
             && setbacks.is_empty()
             && edge_turns.is_empty()
@@ -3935,16 +3936,24 @@ fn blend_impl_tried(
             // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
             // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
             band_features::round_over(body, order, kind, edges, sizes, |copy, copy_order| {
-                build(copy, Some(copy_order), sizes)
+                build(copy, Some(copy_order), sizes, split)
             })
         } else {
             Ok(None)
         }
     };
-    let made = or_size_carried_past(|| match over() {
+    let every_way = |split: SplitEnds| match over(split) {
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
-        Ok(None) => held_or_one_offset(body, || build(body, order, sizes)),
+        Ok(None) => held_or_one_offset(body, || build(body, order, sizes, split)),
+    };
+    let made = or_size_carried_past(|| {
+        let made = every_way(SplitEnds::No);
+        if kind != Blend::Round {
+            return made;
+        }
+        // (not upstream, #39124) last, so that a round built any other way stays as it is
+        or_split_between_end_faces(body, order, edges, made, || every_way(SplitEnds::InsideToo))
     });
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
@@ -4129,7 +4138,9 @@ fn blend_impl_tried(
         // only so is one that builds. How narrow it came out is not noted: the copy is dropped
         let verified = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
-                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+                held_or_one_offset(&copy, || {
+                    build(&copy, mapped.as_ref(), &each, SplitEnds::No)
+                })
             })
         });
         tried.end(&verified);
@@ -4483,13 +4494,17 @@ enum InTurn {
 /// (not upstream, tangency-labs/solidcraft#34108) Whether a blend's fillet sessions build an
 /// End across a notch split along the notch's line, each part of its cap on its own face
 /// ([`FilletSession::set_split_ends_at_notches`]). [`blend_impl_in`] asks it only of a round's
-/// second try, after the first left a body whose pointer check failed, or was refused at an end
-/// between two faces ([`end_refused_on_one_face`]); every blend inside that try (its turns, its
-/// pieces) is asked it too.
+/// second try, after the first left a body whose pointer check failed; every blend inside that
+/// try (its turns, its pieces) is asked it too. That try leaves an inside round's End on one
+/// face. Only a round refused every other way ([`blend_impl_tried`]) is asked for `InsideToo`,
+/// once more ([`or_split_between_end_faces`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitEnds {
     No,
     AtNotches,
+    /// An inside round's too ([`FilletSession::set_split_inside_ends_at_notches`],
+    /// tangency-labs/solidcraft#39124).
+    InsideToo,
 }
 
 /// Where the split pass ([`pass_split_at_contact_crossings`]) may run, per thread: only once
@@ -4620,9 +4635,6 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// every release has built it. Where it is refused and there was such a seam, all of it runs once
 /// more with the seam taken off the chain ([`with_band_seams`], #34107). Refused both times: the
 /// first refusal, or of two size refusals the one whose largest fit is larger.
-///
-/// A round still refused at an end between two faces is built once more with that end split
-/// between them ([`or_split_between_end_faces`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
     body: &Body,
@@ -4651,7 +4663,7 @@ fn blend_impl_in(
             Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
         )
     };
-    let made = match with_band_seams(false, || or_split_at_crossings(run)) {
+    match with_band_seams(false, || or_split_at_crossings(run)) {
         (Err(refused), true) if !stops(&refused) => {
             match with_band_seams(true, || or_split_at_crossings(run)).0 {
                 Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
@@ -4659,25 +4671,7 @@ fn blend_impl_in(
             }
         }
         (made, _) => made,
-    };
-    if kind != Blend::Round || split == SplitEnds::AtNotches {
-        return made;
     }
-    or_split_between_end_faces(body, order, edges, made, || {
-        blend_impl_in(
-            body,
-            order,
-            kind,
-            edges,
-            sizes,
-            edge_turns,
-            setbacks,
-            corners,
-            options,
-            in_turn,
-            SplitEnds::AtNotches,
-        )
-    })
 }
 
 /// (not upstream, tangency-labs/solidcraft#39124) `made`, a round's blend; where it was refused at
@@ -4713,11 +4707,20 @@ fn or_split_between_end_faces(
 /// Whether `e` is how a round is refused whose end lies on one end face continued, where the
 /// round's contact on the other side then runs off its wall: the wall's edge there is nearer
 /// than the continued face. The rail that left the wall is not taken on, or the round's face
-/// is not closed (both status 1001).
+/// is not closed (both status 1001), or a body is left whose pointer check fails.
 fn end_refused_on_one_face(e: &Error) -> bool {
-    matches!(e, Error::BlendFailed { status: 1001, phrase, .. }
-        if phrase.contains("Fillet Solver Error: Unable to Process Rollover")
-            || phrase.contains("Fillet Surface Computation Failure: Fillet Face Creation Error"))
+    match e {
+        Error::NotSolidBecause(crate::SolidTest::PointersInvalid) => true,
+        Error::BlendFailed {
+            status: 1001,
+            phrase,
+            ..
+        } => {
+            phrase.contains("Fillet Solver Error: Unable to Process Rollover")
+                || phrase.contains("Fillet Surface Computation Failure: Fillet Face Creation Error")
+        }
+        _ => false,
+    }
 }
 
 /// Whether one of `edges` ends at a vertex of four edges, of which the one across from it lies
