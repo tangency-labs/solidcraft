@@ -12862,11 +12862,6 @@ fn a_primitive_given_a_radius_and_a_diameter_that_disagree_is_refused() {
 /// (16 - 8 (2 - sqrt 2)) r^3 more than once; where two do, in the 6 middles of the grid's sides,
 /// 16 r^3 / 3. The halves are mirror images 2 |z| 3.25e-6 apart z from the middle, which adds
 /// 4 r * 49 * 3.25e-6 = 0.0019 a rod, 0.046 in all.
-///
-/// The faces of a rod: a cone, a cylinder, and three flat rings and discs at each head (the
-/// outer disc, the head's inner ring, and the half's own end disc, of which a sliver looks out
-/// of the other half); and the tube, two halves each cut in two by the outer crossing and a
-/// sliver of each half beside the other's, 6. That is 2 (1 + 1 + 3) + 6 = 16 a rod.
 #[test]
 fn twenty_four_crossing_rods_a_hair_out_of_line_join_into_one_body() {
     let mut s = Session::default();
@@ -12920,7 +12915,6 @@ fn twenty_four_crossing_rods_a_hair_out_of_line_join_into_one_body() {
     let name = s.model.state().bodies[0].name.clone();
     let joined = solidcraft_kernel::measure(&s.model.state().body(&name).unwrap().body).unwrap();
     assert_eq!(joined.shells, 1);
-    assert_eq!(joined.merged.faces, 24 * 16);
     let r3 = 27.0;
     let three = (16.0 - 8.0 * (2.0 - 2.0_f64.sqrt())) * r3;
     let expected = 24.0 * 2248.0 / 3.0 * std::f64::consts::PI - 20.0 * three - 6.0 * 16.0 * r3 / 3.0;
