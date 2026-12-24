@@ -2472,6 +2472,49 @@ fn a_mirror_of_components_is_a_timeline_feature_that_owns_its_copies() {
     assert!(r.get("feature").is_none(), "{r}");
 }
 
+/// Paste New of a subassembly holding a Mirror of components (#21316): the pasted Mirror owns the
+/// pasted copy, which follows the pasted source, and nothing done to the paste reaches the original.
+#[test]
+fn a_pasted_mirror_of_components_owns_only_the_pasted_copies() {
+    let mut s = Session::default();
+    let (sub, sub_at) = created(&mut s, "Sub");
+    let (_, plate) = created(&mut s, "Plate");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5}));
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [30, 10, 0]}));
+    run(&mut s, "component.activate", json!({"component": sub}));
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": "YZ"}));
+    let (feature, copy) = (r["feature"].as_u64().unwrap(), r["occurrences"][0].as_u64().unwrap());
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == copy).unwrap().parent, sub, "the copy is in Sub");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let originals: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+    let at = |s: &mut Session, id: u64| placed(s, id).0["min"][0].as_f64().unwrap();
+    let (plate_x, copy_x) = (at(&mut s, plate), at(&mut s, copy));
+
+    // Pasted 200 mm along X, away from the plane the original mirrors across.
+    run(&mut s, "component.paste_new", json!({"component": sub, "occurrence": sub_at, "path": [sub_at], "translate": [200, 0, 0]}));
+    let copies = s.doc.component_copies();
+    assert_eq!(copies.len(), 2, "one copy each: {copies:?}");
+    assert!(copies.iter().any(|c| (c.feature, c.occurrence, c.seed) == (feature, copy, plate)), "the original's is as it was: {copies:?}");
+    let pasted = copies.iter().find(|c| c.feature != feature).expect("the pasted Mirror owns its own copy");
+    let (pasted_feature, pasted_copy, pasted_plate) = (pasted.feature, pasted.occurrence, pasted.seed);
+    assert!(!originals.contains(&pasted_copy) && !originals.contains(&pasted_plate), "nothing of the original: {originals:?}");
+    assert_eq!(s.doc.assembly.mirrors.len(), 2, "with its own relation");
+    // It lies as the original does, and follows the pasted plate alone.
+    assert!((at(&mut s, pasted_plate) - plate_x - 200.0).abs() < 1e-6);
+    assert!((at(&mut s, pasted_copy) - copy_x - 200.0).abs() < 1e-6, "{} beside {copy_x}", at(&mut s, pasted_copy));
+    run(&mut s, "occurrence.move", json!({"occurrence": pasted_plate, "translate": [5, 0, 0]}));
+    assert!((at(&mut s, pasted_copy) - copy_x - 195.0).abs() < 1e-6, "the pasted copy follows its source");
+    assert!((at(&mut s, copy) - copy_x).abs() < 1e-6, "the original's copy stays");
+
+    run(&mut s, "timeline.suppress", json!({"feature": pasted_feature.to_string(), "suppressed": true}));
+    assert!(s.doc.active_occurrences().any(|o| o.id == copy), "suppressing the pasted Mirror leaves the original's copy");
+    assert!(!s.doc.active_occurrences().any(|o| o.id == pasted_copy));
+    run(&mut s, "timeline.delete", json!({"feature": pasted_feature}));
+    assert!(s.doc.occurrences.iter().any(|o| o.id == copy), "and so does deleting it");
+    assert!(!s.doc.occurrences.iter().any(|o| o.id == pasted_copy), "the pasted copy goes with its feature");
+    assert_eq!(s.doc.assembly.mirrors.len(), 1, "the original's relation is left");
+}
+
 #[test]
 fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opposite_hand() {
     let (mut s, _, bracket) = mirror_parts();

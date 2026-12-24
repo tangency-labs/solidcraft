@@ -12992,6 +12992,8 @@ fn mirrored_in_yz(make: impl FnOnce(&mut Document)) -> (Document, u64, Model) {
                 bodies: vec![name.as_str().into()],
                 combine: false,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             None,
         )
@@ -13074,6 +13076,8 @@ fn a_mirror_of_a_torus_cut_is_salted_and_one_of_a_box_cut_is_not() {
                     bodies: Vec::new(),
                     combine: false,
                     placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
                 },
                 None,
             )
@@ -13130,6 +13134,8 @@ fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
         bodies: Vec::new(),
         combine: false,
         placements: Vec::new(),
+        components: Vec::new(),
+        occurrences: Vec::new(),
     };
     let id = doc.add_feature(kind, None).unwrap();
     let model = built(&doc);
@@ -17392,7 +17398,15 @@ mod placement_component_table {
             _ => {
                 let hole = *holes.last()?;
                 let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "3 mm".into() };
-                Some(FeatureKind::Mirror { features: vec![FeatureId(hole)], plane, bodies: Vec::new(), combine: false, placements: Vec::new() })
+                Some(FeatureKind::Mirror {
+                    features: vec![FeatureId(hole)],
+                    plane,
+                    bodies: Vec::new(),
+                    combine: false,
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                })
             }
         }?;
         let id = doc.add_feature(kind, None).ok()?;

@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::params::bad;
 use crate::schema::component::PasteNewResult;
 use crate::{Result, Sel, Session};
+use cad_values::Plane;
 use serde_json::Value;
-use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence};
+use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence, PlaneRef};
 
 #[path = "component_clone_external.rs"]
 mod external;
@@ -813,7 +814,9 @@ fn build_to(
     if origin.other_design && s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
         return Err(bad(CMD, "move the timeline marker to the end in this design before pasting"));
     }
-    let owned_feats: Vec<Feature> = source.features.iter().filter(|f| selected.contains(&f.component)).cloned().collect();
+    let inside: BTreeSet<u64> = source.occurrences.iter().filter(|o| selected.contains(&o.parent)).map(|o| o.id).collect();
+    let owned_feats: Vec<Feature> =
+        source.features.iter().filter(|f| selected.contains(&f.component) && !mirrors_only_outside(&f.kind, &inside)).cloned().collect();
     if owned_feats.len() + source.features.len() > MAX_WORK {
         return Err(bad(CMD, "too many features to copy"));
     }
@@ -1577,6 +1580,60 @@ fn build_to(
             scratch.doc_mut().appearances.faces.push(face);
         }
     }
+    // A plane of a copied component as its copy has it.
+    let copied_plane = |doc: &Document, original: &PlaneRef| -> Result<PlaneRef> {
+        let placements = solidcraft_doc::ClonePlacements {
+            occurrences: &occurrences,
+            source_roots: &source_roots,
+            root_path: &clone_path,
+            doc,
+            same_document: !origin.other_design,
+        };
+        let mut plane = original.clone();
+        // Offsets typed in another design's units keep them.
+        if let Some((units, values)) = &other_units {
+            let mut kind = FeatureKind::Sketch { plane, sketch: Default::default() };
+            super::clipboard_foreign::keep_length_units(&mut kind, units, values);
+            let FeatureKind::Sketch { plane: kept, .. } = kind else { return Err(bad(CMD, "copied plane")) };
+            plane = kept;
+        }
+        solidcraft_doc::remap_plane_clone(&mut plane, &features, &bodies, &parameters, Some(&placements)).map_err(|e| bad(CMD, e.to_string()))?;
+        if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(&mut plane), super::sketch::face::anchor(original)) {
+            anchor.component = *components.get(&original.component).ok_or_else(|| bad(CMD, "anchored source component is outside copied graph"))?;
+            anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
+            anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
+        }
+        Ok(plane)
+    };
+    // The copies a copied Mirror of components owns follow their copied sources, across the copied
+    // plane; a plane outside the copy (a mirror's is often the design's own) stands where it stood
+    // beside the parts copied.
+    for old in &feats {
+        let FeatureKind::Mirror { occurrences: copies, .. } = &old.kind else { continue };
+        for relation in source.assembly.mirrors.iter().filter(|m| copies.contains(&m.occurrence)) {
+            let (Some(&occurrence), Some(&mirrored)) = (occurrences.get(&relation.occurrence), occurrences.get(&relation.source)) else { continue };
+            let inside = components.get(&relation.frame).and_then(|frame| Some((copied_plane(&scratch.doc, &relation.plane).ok()?, *frame)));
+            let (plane, frame) = match inside {
+                Some(copied) => copied,
+                None => (plane_within(source, &state, &relation.plane, relation.frame, component)?, root),
+            };
+            if scratch.doc.assembly.mirrors.len() >= solidcraft_doc::occurrence_mirror::MAX_MIRRORS {
+                return Err(bad(CMD, "the design has too many mirrored occurrences"));
+            }
+            let id = features.get(&old.id).copied();
+            let doc = scratch.doc_mut();
+            if let Some(FeatureKind::Mirror { plane: shown, .. }) = id.and_then(|id| doc.feature_mut(id)).map(|f| &mut f.kind) {
+                shown.clone_from(&plane);
+            }
+            doc.assembly.mirrors.push(solidcraft_doc::occurrence_mirror::OccurrenceMirror {
+                occurrence,
+                source: mirrored,
+                plane,
+                frame,
+                local: relation.local,
+            });
+        }
+    }
     // A copied component's canvases and decals come with it, on the copied faces and sketches, as its
     // looks do: a part's decal is part of how it looks. One that cannot follow its plane into the
     // copy is left out, and said so.
@@ -1585,30 +1642,9 @@ fn build_to(
     for image in source.canvases.iter().filter(|c| components.get(&c.component).is_some_and(|new| into != Some(*new))) {
         let Some(&new_component) = components.get(&image.component) else { continue };
         let copy = (|| -> Result<_> {
-            let placements = solidcraft_doc::ClonePlacements {
-                occurrences: &occurrences,
-                source_roots: &source_roots,
-                root_path: &clone_path,
-                doc: &scratch.doc,
-                same_document: !origin.other_design,
-            };
             let mut copy = image.clone();
             copy.component = new_component;
-            // Offsets typed in another design's units keep them.
-            if let Some((units, values)) = &other_units {
-                let mut kind = FeatureKind::Sketch { plane: copy.plane, sketch: Default::default() };
-                super::clipboard_foreign::keep_length_units(&mut kind, units, values);
-                let FeatureKind::Sketch { plane, .. } = kind else { return Err(bad(CMD, "image plane")) };
-                copy.plane = plane;
-            }
-            solidcraft_doc::remap_plane_clone(&mut copy.plane, &features, &bodies, &parameters, Some(&placements))
-                .map_err(|e| bad(CMD, e.to_string()))?;
-            if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(&mut copy.plane), super::sketch::face::anchor(&image.plane)) {
-                anchor.component =
-                    *components.get(&original.component).ok_or_else(|| bad(CMD, "anchored source component is outside copied graph"))?;
-                anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
-                anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
-            }
+            copy.plane = copied_plane(&scratch.doc, &image.plane)?;
             if let Some(follows) = &mut copy.anchor {
                 follows.sketch = *features.get(&follows.sketch).ok_or_else(|| bad(CMD, "followed sketch is outside the copy"))?;
             }
@@ -2220,7 +2256,31 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
         }
     }
+    // A Mirror of components owns the copies of its own copies, never the original's: deleting or
+    // suppressing it must leave the source design alone. A pair not wholly in the copy is dropped.
+    if let FeatureKind::Mirror { components: mirrored, occurrences: copies, .. } = kind {
+        (*mirrored, *copies) =
+            mirrored.iter().zip(copies.iter()).filter_map(|(source, copy)| Some((*occurrences.get(source)?, *occurrences.get(copy)?))).unzip();
+    }
     Ok(())
+}
+
+/// Whether `kind` is a Mirror of components that mirrors none of the placements `inside` the
+/// copied graph: it places nothing in the copy, so it is not copied.
+fn mirrors_only_outside(kind: &FeatureKind, inside: &BTreeSet<u64>) -> bool {
+    let FeatureKind::Mirror { components, occurrences, .. } = kind else { return false };
+    !components.is_empty() && !components.iter().zip(occurrences).any(|(source, copy)| inside.contains(source) && inside.contains(copy))
+}
+
+/// Plane `plane` of component `frame` of `source` where it stands now, in the frame of component
+/// `root`: what a copy of `root` mirrors across when the plane itself is not in the copy.
+fn plane_within(source: &Document, state: &solidcraft_doc::ModelState, plane: &PlaneRef, frame: u64, root: u64) -> Result<PlaneRef> {
+    let world = solidcraft_doc::occurrence_mirror::world_plane(source, Some(state), plane, frame)?;
+    let into = solidcraft_doc::mat_inverse(&source.component_transform(root)).ok_or_else(|| bad(CMD, "invalid component transform"))?;
+    let vector = |v| solidcraft_doc::apply_vector(&into, v);
+    let plane = Plane::new(solidcraft_doc::apply_point(&into, world.origin), vector(world.x), vector(world.y))
+        .ok_or_else(|| bad(CMD, "the mirror plane is degenerate"))?;
+    Ok(PlaneRef::Custom { plane })
 }
 
 /// What copied features point at outside the copy, in words: the external references Paste New
