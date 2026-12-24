@@ -91,6 +91,13 @@ pub enum Error {
         /// The second operand's vertex inside the result.
         at: [f64; 3],
     },
+    /// An intersection of solids that still has the vertex `at` of one operand, though it lies
+    /// outside the other, where the result has nothing: an intersection of the operands was
+    /// missed (tangency-labs/solidcraft#38848).
+    OutsideKept {
+        /// The operand's vertex, outside the other operand and still in the result.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -875,6 +882,7 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
+            Error::OutsideKept { .. } => "OutsideKept",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -1006,6 +1014,7 @@ impl Error {
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
+            | Error::OutsideKept { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -2113,6 +2122,10 @@ impl std::fmt::Display for Error {
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
                 "the union lost material: the operand's point ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+            ),
+            Error::OutsideKept { at: [x, y, z] } => write!(
+                f,
+                "the common part still has the vertex ({x}, {y}, {z}) of one body, but it lies outside the other body: an intersection was missed"
             ),
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
@@ -3676,6 +3689,8 @@ mod remedy_tests {
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::OutsideKept { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
