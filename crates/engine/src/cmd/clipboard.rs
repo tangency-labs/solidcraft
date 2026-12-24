@@ -819,6 +819,49 @@ mod tests {
         assert_eq!((holes_in(&s, "Top"), holes_in(&s, "Under")), (1.0, 1.0));
     }
 
+    /// #39383: a body is the one it was when its hole was copied, not the one that has its name now,
+    /// and the original given another body since does not change that.
+    #[test]
+    fn a_hole_pasted_after_its_bodys_name_went_to_another_changes_the_copied_body() {
+        let mut s = two_plates();
+        cut_top(&mut s, "hole");
+        run(&mut s, "timeline.copy", json!({"features": ["Cut"]}));
+        run(&mut s, "body.rename", json!({"body": "Top", "name": "Lid"}));
+        run(&mut s, "body.rename", json!({"body": "Under", "name": "Top"}));
+        run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+        assert_eq!((holes_in(&s, "Lid"), holes_in(&s, "Top")), (2.0, 0.0), "the name reused");
+
+        let mut s = two_plates();
+        cut_top(&mut s, "hole");
+        run(&mut s, "timeline.copy", json!({"features": ["Cut"]}));
+        run(&mut s, "body.rename", json!({"body": "Top", "name": "Lid"}));
+        let under = json!({"position": [10, 10, 10], "direction": [0, 0, -1], "diameter": 5, "targets": ["Under"]});
+        run(&mut s, "timeline.redefine", json!({"feature": "Cut", "command": "solid.hole", "params": under}));
+        run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+        assert_eq!((holes_in(&s, "Lid"), holes_in(&s, "Under")), (1.0, 1.0), "the original given another body");
+    }
+
+    /// #39383: copied with its body, a hole changes that body's copy, also when the body was renamed
+    /// or deleted between the copy and the paste.
+    #[test]
+    fn a_hole_pasted_with_a_body_renamed_since_changes_the_bodys_copy() {
+        let mut s = two_plates();
+        cut_top(&mut s, "hole");
+        run(&mut s, "timeline.copy", json!({"features": ["TopBox", "Cut"]}));
+        run(&mut s, "body.rename", json!({"body": "Top", "name": "Lid"}));
+        run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+        assert_eq!([holes_in(&s, "Lid"), holes_in(&s, "Under"), holes_in(&s, "Lid (2)")], [1.0, 0.0, 1.0]);
+
+        let mut s = two_plates();
+        cut_top(&mut s, "hole");
+        run(&mut s, "timeline.copy", json!({"features": ["TopBox", "Cut"]}));
+        run(&mut s, "timeline.delete", json!({"features": ["Cut", "TopBox"]}));
+        let reply = run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+        assert_eq!(reply["errors"], json!([]));
+        let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Under").unwrap();
+        assert_eq!((holes_in(&s, &copy), holes_in(&s, "Under")), (1.0, 0.0), "{copy}");
+    }
+
     /// #39383: a hole pasted into another component changes the bodies there, not the ones its
     /// original changes in its own.
     #[test]
