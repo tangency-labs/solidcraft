@@ -120,6 +120,11 @@ impl Island {
 }
 
 impl Aperture {
+    /// A round aperture's diameter in file units, when the aperture is a circle.
+    pub(crate) fn round_diameter(&self) -> Option<f64> {
+        self.round.map(|r| r * 2.0)
+    }
+
     /// Vertices kept for its shape: outer contours and holes.
     pub(crate) fn vertex_count(&self) -> usize {
         self.islands

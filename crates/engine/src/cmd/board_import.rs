@@ -280,7 +280,7 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let outline_box = bounds_of(&read.geom);
     for (label, text) in &sources {
-        let mut d = solidcraft_io::read_excellon(text).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
+        let mut d = solidcraft_io::read_drill_file(text).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
         if let (Some(dec), Some(bounds)) = (d.guessed_decimals, outline_box) {
             fit_guessed_places(&mut d, dec, bounds, label, &mut warnings);
         }
@@ -1283,6 +1283,7 @@ impl Holes {
     fn pick(outline: &Outline, drills: &Drills, warnings: &mut Vec<String>) -> Holes {
         let mut out = Holes { geom: Vec::new(), hits: 0, vias: Vec::new(), slots: 0, skipped: 0, plated: Vec::new() };
         let mut seen = HashSet::new();
+        let mut seen_arcs = HashSet::new();
         let mut repeated = 0;
         let usable = |d: f64, ps: &[Vec2]| d.is_finite() && d > JOIN && ps.iter().all(|p| p.x.is_finite() && p.y.is_finite());
         // A key that is the same for a hole drilled twice at one place.
@@ -1333,7 +1334,10 @@ impl Holes {
             if !usable(sl.diameter, &[sl.a, sl.b]) {
                 warnings.push(format!("skipped a slot from {} to {} whose width is not a usable size", at(sl.a), at(sl.b)));
                 out.skipped += 1;
-            } else if !seen.insert((key(sl.a, sl.diameter), Some(key(sl.b, sl.diameter)))) {
+            } else if !seen.insert({
+                let (ka, kb) = (key(sl.a, sl.diameter), key(sl.b, sl.diameter));
+                (ka.min(kb), Some(ka.max(kb)))
+            }) {
                 repeated += 1;
                 out.skipped += 1;
             } else if !outline.fits_slot(sl.a, sl.b, r) {
@@ -1363,6 +1367,22 @@ impl Holes {
             match Edge::path(arc.c, arc.a, arc.b).filter(|_| !outline_geom.is_empty()) {
                 None => {
                     warnings.push(format!("skipped a curved slot from {} to {} that can't be a slot", at(arc.a), at(arc.b)));
+                    out.skipped += 1;
+                }
+                Some(_)
+                    if !seen_arcs.insert({
+                        let kc = key(arc.c, arc.diameter);
+                        if arc.a.dist(arc.b) <= JOIN {
+                            let kr = key(Vec2::new(arc.c.dist(arc.a), 0.0), arc.diameter);
+                            (kc, kr, kr)
+                        } else {
+                            // Both readers store arcs counter-clockwise from `a` to `b`, so keeping
+                            // order deduplicates identical arcs while keeping complementary ones apart.
+                            (kc, key(arc.a, arc.diameter), key(arc.b, arc.diameter))
+                        }
+                    }) =>
+                {
+                    repeated += 1;
                     out.skipped += 1;
                 }
                 Some(path) if !outline.fits_arc(&path, r) => {

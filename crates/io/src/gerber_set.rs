@@ -233,12 +233,19 @@ fn content_kind(text: &str) -> Option<Content> {
     None
 }
 
-/// The role a Gerber X2 file function gives (`Copper,L1,Top`, `SolderMask,Bot`, `Profile,NP`).
+/// Read a board drill file, whether Excellon (NC drill) or Gerber X2 (`Plated` / `NonPlated`).
+pub fn read_drill_file(text: &str) -> crate::Result<crate::Drills> {
+    if matches!(content_kind(text), Some(Content::Gerber(_))) { crate::read_gerber_drills(text) } else { crate::read_excellon(text) }
+}
+
+/// The role a Gerber X2 file function gives (`Copper,L1,Top`, `SolderMask,Bot`, `Profile,NP`,
+/// `Plated,1,2,PTH,Drill`).
 fn function_role(f: &str) -> SetRole {
     let parts: Vec<&str> = f.split(',').map(str::trim).collect();
     let side = |i: usize| parts.get(i).copied();
     match parts.first().copied() {
         Some("Profile") => SetRole::Outline,
+        Some("Plated" | "NonPlated") => SetRole::Drill,
         Some("Copper") => match side(2) {
             Some("Top") => SetRole::TopCopper,
             Some("Bot") => SetRole::BottomCopper,
