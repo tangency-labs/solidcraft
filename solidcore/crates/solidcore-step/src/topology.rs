@@ -276,7 +276,8 @@ impl Trims for IntersectionTrims {
     }
 }
 
-/// [`read_solids`], with `trims` making the pcurves of uses that have no closed form.
+/// [`read_solids`], with `trims` making the pcurves of uses that have no closed form. [`KernelTrims`]
+/// makes any of them, those on spline surfaces included, which [`read_solids`] refuses.
 pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
     read_solids_in(ex, Some(trims))
 }
