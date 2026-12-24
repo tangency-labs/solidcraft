@@ -60,6 +60,28 @@ fn ends_in_a_step(radius: f64, short: f64) -> bool {
     short > 0.0 && short * short > radius * radius - low * low
 }
 
+/// How far from the edge's line a round of `radius` touches a flat face, seen along the edge: `other`
+/// is the other face's outward unit normal and `up` its direction off the edge, each along the flat
+/// face's direction off the edge and along its normal, and `plain` the distance where the round
+/// touches both planes. Where the other face turns back sooner than that (`turns`), the ball rolls on
+/// onto what it turns into and comes nearer: it lies on the flat face and against that round, whose
+/// centre is a radius behind the other face's plane. A shape that isn't known to be a round counts as
+/// one as large as it is deep.
+fn contact(radius: f64, plain: f64, [other, up]: [[f64; 2]; 2], turns: Option<TurnsBack>) -> f64 {
+    let Some(turns) = turns.filter(|t| t.from < plain) else {
+        return plain;
+    };
+    let turn = turns.radius.unwrap_or(turns.back);
+    let centre = [0, 1].map(|i| turns.from * up[i] - turn * other[i]);
+    let (apart, high) = (radius + turn, radius - centre[1]);
+    let aside = apart * apart - high * high;
+    if aside >= 0.0 {
+        plain.min(centre[0] + aside.sqrt())
+    } else {
+        plain
+    }
+}
+
 /// Where a flat face runs on smoothly into faces that turn back behind its plane.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurnsBack {
@@ -114,7 +136,8 @@ pub struct CarriedFace {
     /// Whether the face itself turns back behind its plane so far before the contact line of a
     /// round of the radius asked that the round, kept only over this face's outline, ends there in
     /// a step higher than [`STEP`] of its radius. The round itself rolls on over what the face turns
-    /// into (solidcraft#38441, #38792).
+    /// into (solidcraft#38441, #38792). Where the other face turns back too, the round may touch this
+    /// one nearer to the edge ([`contact`]) and end on it.
     pub cut_short: bool,
 }
 
@@ -629,21 +652,27 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         let need = radius * half_tan.max(1.0);
         let off = normal.cross(along);
         let off = if off.dot(other) < 0.0 { -off } else { off };
-        let cut_short = turns_back(k, b, (face, e), origin, [normal, off], tol)?
-            .is_some_and(|t| ends_in_a_step(radius, radius * half_tan - t.from));
         let Some(outline) = slab_outline(length, at_start, at_end, need, reach)? else {
             continue;
         };
         let flat =
             plane_normal(k, b, other_face, tol)?.is_some() && other.dot(along).abs() <= SQUARE;
+        // in the other face, square to the edge, to the carried face's outward side
+        let up = other.cross(along);
+        let up = if up.dot(normal) < 0.0 { -up } else { up };
         let other_turns = if flat {
-            // in the other face, square to the edge, to the carried face's outward side
-            let off = other.cross(along);
-            let off = if off.dot(normal) < 0.0 { -off } else { off };
-            turns_back(k, b, (other_face, e), origin, [other, off], tol)?
+            turns_back(k, b, (other_face, e), origin, [other, up], tol)?
         } else {
             None
         };
+        let touches = contact(
+            radius,
+            radius * half_tan,
+            [other, up].map(|d| [d.dot(off), d.dot(normal)]),
+            other_turns,
+        );
+        let cut_short = turns_back(k, b, (face, e), origin, [normal, off], tol)?
+            .is_some_and(|t| ends_in_a_step(radius, touches - t.from));
         out.push(CarriedFace {
             face,
             origin,
@@ -1386,6 +1415,33 @@ mod tests {
         assert!(!ends_in_a_step(10.0, -1.0) && !ends_in_a_step(10.0, 0.0));
         assert!(!ends_in_a_step(10.0, 1.98));
         assert!(ends_in_a_step(10.0, 2.0) && ends_in_a_step(10.0, 25.0));
+    }
+
+    /// A ball of 6.25 between a floor and a wall 2 high whose top round of 1.75 starts at 0.25: the
+    /// round's centre is 1.75 behind the wall and 0.25 up, the ball's 6.25 up and 8 from it, so it
+    /// stands the root of 64 - 36 from there. The wall leaning back by 30 degrees: the round's centre
+    /// is 0.25 along it and 1.75 behind it.
+    #[test]
+    fn a_ball_on_the_other_face_s_round_touches_the_floor_nearer_to_the_edge() {
+        let turns = |radius| {
+            Some(TurnsBack {
+                from: 0.25,
+                back: 1.75,
+                radius,
+            })
+        };
+        let upright = [[1.0, 0.0], [0.0, 1.0]];
+        let near = 28.0_f64.sqrt() - 1.75;
+        assert!((contact(6.25, 6.25, upright, turns(Some(1.75))) - near).abs() < 1e-12);
+        assert!((contact(6.25, 6.25, upright, turns(None)) - near).abs() < 1e-12);
+        assert_eq!(contact(6.25, 6.25, upright, None), 6.25);
+        assert_eq!(contact(0.2, 0.2, upright, turns(Some(1.75))), 0.2);
+        let (c, s) = (0.75_f64.sqrt(), 0.5);
+        let plain = 6.25 * (1.0 - s) / c;
+        let got = contact(6.25, plain, [[c, s], [-s, c]], turns(Some(1.75)));
+        let centre = [-0.25 * s - 1.75 * c, 0.25 * c - 1.75 * s];
+        let to = [got - centre[0], 6.25 - centre[1]];
+        assert!(got < plain && (to[0] * to[0] + to[1] * to[1] - 64.0).abs() < 1e-9);
     }
 
     /// A step 10 long whose wall, from the floor at y = 20 up to y = 36, turns back at the top in

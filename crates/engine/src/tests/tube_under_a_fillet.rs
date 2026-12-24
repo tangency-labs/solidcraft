@@ -408,3 +408,32 @@ fn a_low_step_s_foot_round_is_not_cut_short_beside_a_wider_hole() {
     assert!(made.is_err(), "built with {} mm³", volume(&mut s));
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
 }
+
+/// Two low steps whose top edge and whose floor's front edge are rounded first. The ball at the foot
+/// rolls onto the top round and so touches the floor nearer to the wall than its radius, before the
+/// front round starts: at 1.57 instead of 3 in the first, 3.54 instead of 6.25 in the second. The floor
+/// carries the round whole, and 0.71.0 builds both. The volumes are the exact sections', of arcs and
+/// lines, times the length.
+#[test]
+fn a_foot_s_round_on_the_top_round_keeps_clear_of_the_front_one() {
+    // the wall's place, the depth, the step's height, the three radii and the volume
+    for (wall, deep, high, [top, front, foot], want) in
+        [(2.25, 8.25, 0.8, [0.75, 0.5, 3.0], 3116.094044), (4.75, 18.25, 2.0, [1.75, 1.0, 6.25], 7394.206957)]
+    {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": deep, "height": 12, "body_name": "A"})),
+            (
+                "solid.box",
+                json!({"corner": [0, wall, 12], "length": 30, "width": deep - wall, "height": high, "operation": "join", "targets": ["A"]}),
+            ),
+            ("solid.fillet", json!({"edges": [[5, wall, 12.0 + high]], "radius": top})),
+            ("solid.fillet", json!({"edges": [[5, 0, 12]], "radius": front})),
+            ("solid.fillet", json!({"edges": [[5, wall, 12]], "radius": foot})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "{foot}: {got} mm³, the section gives {want}");
+    }
+}
