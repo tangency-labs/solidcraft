@@ -135,6 +135,13 @@ pub struct FilletLaw {
     pub short_proof: bool,
     /// Not upstream: the work of the fillet's short proofs; `None`: each proof counts by itself.
     pub proof_work: Option<ProofWork>,
+    /// Not upstream: the law was fitted along its edge's arc length
+    /// ([`FilletLaw::along_arc_length`]) to a law without corners, so its pieces join with one
+    /// slope: a slope read off either side of one of its knots differs by rounding alone. On a
+    /// piece halved down to a few hundred-thousandths of the edge that rounding is above what
+    /// [`FilletLaw::corner_parameters`] takes for a corner (a control radius rounds by about
+    /// 1e-16, and the slope divides that by the piece's length).
+    pub joins_smoothly: bool,
 }
 
 impl FilletLaw {
@@ -152,6 +159,7 @@ impl FilletLaw {
             keeps_parameter: false,
             short_proof: false,
             proof_work: None,
+            joins_smoothly: false,
         }
     }
 

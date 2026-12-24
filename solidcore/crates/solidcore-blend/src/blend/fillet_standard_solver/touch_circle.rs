@@ -92,15 +92,18 @@ pub fn fillet_curve_corners(
 /// by up to the slope's jump times a share of the span.
 ///
 /// One piece of a round between its law's corners ([`LawBall::span`]) has none inside it, so
-/// only its curves are looked at. Under [`with_law_corners_as_before`], only the curves are
-/// looked at for any round, as before; each corner found through the law alone is counted
-/// ([`law_only_corners_found`]).
+/// only its curves are looked at, and so for a law fitted along its edge's arc length, which has
+/// none ([`FilletLaw::joins_smoothly`]): the slopes at its knots differ by rounding, and a round
+/// split at such knots, hundred-thousandths of the edge apart, came out off its own edges. Under
+/// [`with_law_corners_as_before`], only the curves are looked at for any round, as before; each
+/// corner found through the law alone is counted ([`law_only_corners_found`]).
 ///
 /// # Errors
 ///
 /// Those of [`fillet_curve_corners`] and `GetKnots`.
 ///
 /// [`FilletLaw::corner_parameters`]: crate::blend::fillet_law::FilletLaw::corner_parameters
+/// [`FilletLaw::joins_smoothly`]: crate::blend::fillet_law::FilletLaw::joins_smoothly
 /// [`LawBall::span`]: crate::blend::fillet_standard_solver::p2::LawBall::span
 pub fn round_corners(
     center_line: &BSplineCurve,
@@ -114,7 +117,11 @@ pub fn round_corners(
     if law_corners_as_before() {
         return Ok(corners);
     }
-    let Some(law) = ball.law.as_ref().filter(|law| law.span.is_none()) else {
+    let Some(law) = ball
+        .law
+        .as_ref()
+        .filter(|law| law.span.is_none() && !law.law.joins_smoothly)
+    else {
         return Ok(corners);
     };
     // (none where the law cannot say, as the solver's `is_at_radius_corner` has it)
