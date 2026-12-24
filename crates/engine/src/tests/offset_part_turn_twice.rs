@@ -214,7 +214,7 @@ fn a_long_part_turns_end_moved_in_then_tilts() {
             [0.700_235_119_494_714_2, 0.713_912_303_736_406_7],
             [-0.995_938_828_401_430_6, 15.175_560_802_074_14],
             -3.919,
-            2729.060_145,
+            2_729.060_145,
         ),
         (
             [17.339_167_371_352_133, 17.042_832_188_905_44, 19.034_037_062_499_45, 9.310_031_058_458_218],
@@ -225,7 +225,7 @@ fn a_long_part_turns_end_moved_in_then_tilts() {
             [-0.185_627_314_907_150_84, -0.982_620_221_632_122_5],
             [-8.131_088_499_326_736, 8.883_220_633_200_42],
             -2.096,
-            5640.530_473,
+            5_640.530_473,
         ),
         (
             [14.191_750_432_884_632, 14.637_115_359_063_01, 15.632_346_856_147_414, 9.017_985_781_058_906],
@@ -236,7 +236,7 @@ fn a_long_part_turns_end_moved_in_then_tilts() {
             [-0.964_089_357_012_757, -0.265_578_070_809_185_55],
             [-7.680_725_958_935_68, 10.463_956_634_337_082],
             2.306,
-            4336.454_032,
+            4_336.454_032,
         ),
     ];
     for ([r0, rm, r1, h], inner, turn, inset, at, axis, origin, angle, want) in parts {
@@ -276,10 +276,10 @@ fn a_tilted_part_turn_0_70_0_made_too_small_is_right_when_rebuilt() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-long-part-turn-0.70.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    assert!((volume(&mut s) - 2725.851_345).abs() < 1e-4, "shown as 0.70.0 saved it: {}", volume(&mut s));
+    assert!((volume(&mut s) - 2_725.851_345).abs() < 1e-4, "shown as 0.70.0 saved it: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("A came out differently") && said.contains("Undo"), "{said}");
     run(&mut s, "edit.undo", json!({}));
-    assert!((volume(&mut s) - 2729.060_145).abs() < 1e-4, "the rebuild: {}", volume(&mut s));
+    assert!((volume(&mut s) - 2_729.060_145).abs() < 1e-4, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
