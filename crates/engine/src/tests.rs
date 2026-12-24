@@ -1847,6 +1847,43 @@ fn a_block_parted_along_its_notch_tip_is_two_bodies_in_designs_saved_by_0_69_0_a
     }
 }
 
+/// #38620: three more notched blocks SolidCraft 0.70.0 saved, in which the body the notch's tip parts
+/// now is not the only one or was worked on since. `beside-another`: a slanted notch leaves `Block`
+/// and `Block (1)`, and the tip parts `Block (1)`, whose second piece is a piece of `Block` by name.
+/// `then-joined`: a box is joined to the parted block, after which its pieces name no body they
+/// come from. `and-renumbered`: the tip parts `Block`, and the new piece takes the name of the saved
+/// `Block (1)`, which is `Block (2)` now. Each opens with the bodies it was saved with and nothing beside them; Undo shows one
+/// body more, of the same volume in all.
+#[test]
+fn a_design_saved_before_a_notch_tip_parted_its_block_opens_without_a_piece_beside_it() {
+    let volumes = |s: &Session| -> Vec<(String, f64)> {
+        let state = s.model.state();
+        let mut all: Vec<_> = state.bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let same = |a: &[(String, f64)], b: &[(String, f64)]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6);
+    for (file, bodies) in [
+        ("notch-tip-parted-beside-another-0.70.0.sc", 2),
+        ("notch-tip-parted-then-joined-0.70.0.sc", 1),
+        ("notch-tip-parted-and-renumbered-0.70.0.sc", 2),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = volumes(&s);
+        assert_eq!(saved.len(), bodies, "{file}: {saved:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{file}: {said}");
+        let kept = volumes(&s);
+        assert!(same(&kept, &saved), "{file}: saved with {saved:?}, opens with {kept:?}");
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = volumes(&s);
+        let total = |v: &[(String, f64)]| v.iter().map(|(_, v)| v).sum::<f64>();
+        assert!(rebuilt.len() == bodies + 1 && (total(&rebuilt) - total(&saved)).abs() < 1e-6, "{file}: {rebuilt:?}");
+    }
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
