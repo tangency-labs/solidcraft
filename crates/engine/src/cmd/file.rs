@@ -174,7 +174,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
-            "overwrite?: bool (replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused); ",
+            "overwrite?: bool (replace the design's file and its drawing files even though another program or computer changed them since they were opened or saved; without it that save is refused); ",
             "sign?: bool (the app's own Save only: sign the save with GnuPG, appending a provenance record; container only; a script or agent is refused); ",
             "signing_key?: fingerprint or user id (default: GnuPG's default signing key) → signature: {method, fingerprint, user_id?} when signed; ",
             "also_export?: [stl|3mf|step] (once the design is written, also export it beside the design file with the same base name, part.sc → part.stl, part.3mf, part.step, as file.export with nothing selected and its default options; an existing file of that name is replaced, each written atomically; default: the design's own choice, its `also_export` property set in Design Properties or with document.metadata.set, none when it has none; [] writes none; an export that fails does not fail the save → also_exported: [{format, path, error?}]; a design with no bodies writes none); ",
@@ -2918,25 +2918,14 @@ pub fn wait_for_kept_designs() {
 /// with the drawing in it and open (`drawing.open_file`); the reply says so as `drawing_file`.
 fn open_drawing_file(s: &mut Session, p: &Value, path: &str) -> Result<Value> {
     let cmd = "doc.open";
-    let drawing = super::drawing_file::read(cmd, path)?;
-    let design = super::drawing_file::drawn_design(&drawing, path)
-        .filter(|design| solidcraft_io::is_design_path(design))
-        .ok_or_else(|| bad(cmd, format!("{path}: the drawing names no design file to draw")))?;
-    // The design path is stored in the file, so it is judged like a linked design's before it is
-    // opened: as stored and as resolved against the drawing file, from its text, before any disk
-    // or network call. A network location not allowed or a device is refused.
-    let stored = drawing.sources.iter().find_map(|source| source.path.as_deref()).unwrap_or_default();
-    for named in [stored, design.as_str()] {
-        if solidcraft_io::vfs::design_path_refusal(named, Some(path)).is_some() {
-            solidcraft_io::vfs::check_design_path(named, Some(path)).map_err(|e| bad(cmd, format!("{path}: the design it draws: {e}")))?;
-        }
-    }
+    let (drawing, disk) = super::drawing_file::read(cmd, path)?;
+    let design = super::drawing_file::design_to_open(cmd, &drawing, path)?;
     let mut again = p.clone();
     if let Some(params) = again.as_object_mut() {
         params.insert("path".into(), json!(design));
     }
     let mut result = open(s, &again)?;
-    let joined = super::drawing_file::attach(cmd, s, path, drawing)?;
+    let joined = super::drawing_file::attach(cmd, s, path, drawing, disk)?;
     if let Some(reply) = result.as_object_mut() {
         reply.insert("drawing_file".into(), serde_json::to_value(joined).map_err(|e| bad(cmd, e.to_string()))?);
     }
@@ -3508,8 +3497,12 @@ fn write(
         if s.read_only {
             return Err(EngineError::Other(format!("{path}: the design was opened read-only; save it to another file with file.save_as")));
         }
-        if !overwrite && s.disk_changed() {
-            return Err(EngineError::FileChangedOnDisk(path.to_owned()));
+        // The drawing files it keeps are written with it, so they are asked about with it.
+        if !overwrite {
+            let changed = s.changed_files();
+            if !changed.is_empty() {
+                return Err(EngineError::FileChangedOnDisk(changed));
+            }
         }
     }
     // A file marked read-only on disk (a PDM marks checked-in files so) is never replaced: Unix
@@ -3537,6 +3530,11 @@ fn write(
     if let Some((from, to)) = &renamed {
         rename_design(s, from, to);
     }
+    // Saved to another file, the design holds a drawing itself when something else changed its
+    // drawing file since: that file stays as it is, and both versions are kept.
+    let own = s.path.as_deref().is_some_and(|own| solidcraft_io::vfs::same_file(own, path));
+    let left: Vec<(u64, String)> =
+        if own { Vec::new() } else { s.changed_drawings().into_iter().filter_map(|id| s.drawing_files.remove_entry(&id)).collect() };
     // The design keeps the choice for its later saves; a save that fails leaves it as it was.
     let kept = s.linked_bodies;
     s.linked_bodies = linked_bodies.unwrap_or(kept);
@@ -3556,6 +3554,7 @@ fn write(
     }
     if r.is_err() {
         s.linked_bodies = kept;
+        s.drawing_files.extend(left);
     }
     if r.is_err()
         && let Some((from, to)) = &renamed
@@ -3710,19 +3709,32 @@ fn host_saving(s: &Session) -> bool {
 /// linked files can stay ([`super::component_link::forget_file_digests`]): the drawings kept in
 /// files of their own and the design, each also where a symbolic link at its path leads, and the
 /// version the design replaces (its `.bak`). Worked out before anything is written, since the
-/// `.bak` can replace a link one of them is. `None` when a link can't be followed.
+/// `.bak` can replace a link one of them is. `None` when a link can't be followed. A drawing
+/// file's `.bak` is listed only when there is one already: an unchanged drawing makes none, and
+/// nothing is cached for one that was not there.
 pub(super) fn files_to_write(s: &Session, path: &str) -> Option<Vec<std::path::PathBuf>> {
     let drawings = s.drawing_files.iter().filter(|(id, _)| s.doc.drawing(**id).is_some()).map(|(_, file)| file.as_str());
     let mut files = Vec::new();
-    for given in drawings.chain([path]) {
-        let given = std::path::Path::new(given);
-        files.push(given.to_path_buf());
-        files.push(solidcraft_io::safe_write::atomic_write_path(given).ok()?);
+    for given in drawings {
+        let backup = list_written(&mut files, given)?;
+        if backup.symlink_metadata().is_ok() {
+            files.push(backup);
+        }
     }
-    // The design's own file came last.
-    let backup = solidcraft_io::safe_write::backup_path(files.last()?);
+    // The design's own file comes last, then its backup.
+    let backup = list_written(&mut files, path)?;
     files.push(backup);
     Some(files)
+}
+
+/// Add the file at `given` to `files`, and where a symbolic link there leads. Returns the name of
+/// its backup. `None` when a link can't be followed.
+fn list_written(files: &mut Vec<std::path::PathBuf>, given: &str) -> Option<std::path::PathBuf> {
+    let given = std::path::Path::new(given);
+    let target = solidcraft_io::safe_write::atomic_write_path(given).ok()?;
+    let backup = solidcraft_io::safe_write::backup_path(&target);
+    files.extend([given.to_path_buf(), target]);
+    Some(backup)
 }
 
 /// Recovery and Save As keep the readable design, but may not replace unread source data.
@@ -4522,6 +4534,11 @@ impl Session {
                 self.refresh();
             }
         }
+        // A copy saved to another file may hold a drawing itself now (`write`).
+        if self.path != done.path {
+            self.drawing_files.retain(|id, _| done.drawing_files.contains_key(id));
+        }
+        self.adopt_drawing_disks(done);
         self.path.clone_from(&done.path);
         self.disk = done.disk;
         self.read_only = done.read_only;
@@ -4531,6 +4548,17 @@ impl Session {
         self.saved = done.saved.clone();
         self.saved_visibility = done.saved_visibility.clone();
         self.linked_bodies = done.linked_bodies;
+    }
+
+    /// Take up which drawing files a save on `done`, a [`Session::scratch`] copy of this session,
+    /// wrote. Also when that save failed: a drawing file written before it did is this design's
+    /// work, not another program's.
+    pub fn adopt_drawing_disks(&mut self, done: &Session) {
+        for (id, disk) in &done.drawing_disks {
+            if self.drawing_files.contains_key(id) && self.drawing_files.get(id) == done.drawing_files.get(id) {
+                self.drawing_disks.insert(*id, *disk);
+            }
+        }
     }
 
     /// The design's file was renamed (browser OPFS rename, or an equivalent host move): keep the
@@ -4559,6 +4587,33 @@ impl Session {
             (Some(path), Some(known)) => solidcraft_io::design_lock::changed_since(path, known),
             _ => false,
         }
+    }
+
+    /// The drawings whose drawing file another program or computer wrote since it was opened or
+    /// last saved, as [`Self::disk_changed`] tells of the design's file. None for a browser's
+    /// save, which writes no drawing file.
+    pub(crate) fn changed_drawings(&self) -> Vec<u64> {
+        if host_saving(self) {
+            return Vec::new();
+        }
+        let mut changed = Vec::new();
+        for (id, file) in &self.drawing_files {
+            if self.doc.drawing(*id).is_some()
+                && let Some(known) = self.drawing_disks.get(id)
+                && solidcraft_io::design_lock::changed_since(file, known)
+            {
+                changed.push(*id);
+            }
+        }
+        changed
+    }
+
+    /// The files a save of the design to its own file would replace although another program or
+    /// computer wrote them since: its own file ([`Self::disk_changed`]) and its drawing files.
+    pub fn changed_files(&self) -> Vec<String> {
+        let mut files: Vec<String> = self.path.iter().filter(|_| self.disk_changed()).cloned().collect();
+        files.extend(self.changed_drawings().iter().filter_map(|id| self.drawing_files.get(id).cloned()));
+        files
     }
 
     /// Container bytes for desktop and browser saves. Only already evaluated bodies
@@ -5024,7 +5079,7 @@ pub fn save_all_skip_reason(s: &Session) -> Option<&'static str> {
     if s.read_only {
         return Some("read_only");
     }
-    if s.disk_changed() {
+    if !s.changed_files().is_empty() {
         return Some("changed_on_disk");
     }
     if s.forms_prototype.is_some() {
@@ -7129,6 +7184,7 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     recovered.read_only = saving.read_only;
     // Where each drawing kept in a file of its own is, so a save writes it there again.
     recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
+    recovered.drawing_disks = saving.drawings;
     if bool_(p, "discard").unwrap_or(false) {
         crate::recovery::remove(&dir, id)?;
     }

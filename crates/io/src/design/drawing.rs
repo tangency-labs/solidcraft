@@ -26,6 +26,7 @@ use solidcraft_doc::format::DRAWING;
 use solidcraft_doc::{Document, ids};
 
 use super::{PackageReader, PackageWriter, VERSION, invalid, is_design_container};
+use crate::design_lock::FileStamp;
 use crate::{IoError, MAX_DESIGN_BYTES, Result, without_byte_order_mark};
 
 /// The part a drawing container keeps its drawing in.
@@ -98,13 +99,27 @@ pub fn read_drawing(bytes: &[u8]) -> Result<Drawing> {
 
 /// Read a drawing from disk (or the browser's files), a container through one seekable handle.
 pub fn read_drawing_file(path: &str) -> Result<Drawing> {
+    read_drawing_file_stamped(path).map(|(drawing, _)| drawing)
+}
+
+/// [`read_drawing_file`] with the stamp of the file as it was read, for checking external changes
+/// before a save, as a design's ([`super::DesignFile::disk`]). None in the browser.
+pub fn read_drawing_file_stamped(path: &str) -> Result<(Drawing, Option<FileStamp>)> {
     let mut source = super::open_regular_file(path)?;
-    if super::is_container_source(&mut source)? {
-        return read_container(source);
-    }
-    let mut bytes = Vec::new();
-    source.take(MAX_DRAWING_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(invalid)?;
-    read_drawing(&bytes)
+    #[cfg(not(target_arch = "wasm32"))]
+    let disk = FileStamp::from_file(&source);
+    #[cfg(target_arch = "wasm32")]
+    let disk: Option<FileStamp> = None;
+    let drawing = if super::is_container_source(&mut source)? {
+        read_container(&mut source)?
+    } else {
+        let mut bytes = Vec::new();
+        source.by_ref().take(MAX_DRAWING_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(invalid)?;
+        read_drawing(&bytes)?
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
+    Ok((drawing, disk))
 }
 
 fn read_container<R: Read + Seek>(source: R) -> Result<Drawing> {

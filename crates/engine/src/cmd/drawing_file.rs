@@ -7,8 +7,9 @@
 //! it draws with the drawing in it, the source rebound to the design itself, so its views draw as
 //! any drawing's do. The session remembers the drawing's file ([`Session::drawing_files`]): saving
 //! the design writes the drawing back there, its source the design's file again, and leaves it out
-//! of the design's own file. `drawing.save_file` puts a drawing of the design in a file of its own
-//! the same way.
+//! of the design's own file. A drawing file is guarded as the design's file is
+//! ([`Session::changed_files`]), replaced only when its drawing changed, and kept as `.bak` then.
+//! `drawing.save_file` puts a drawing of the design in a file of its own the same way.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
+use solidcraft_io::design_lock::FileStamp;
 
 use super::CommandSpec;
 use super::design_link::{absolute, resolve, same_file, stored};
@@ -48,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SAVE_FILE_CONTRACT)
         .output(output_schema_for::<SaveFileResult>)
         .params(
-            "path: a .scdwg file; drawing?: id or name (default: the drawing open) → {path, bytes, drawing, design: the design file it draws, moved_out?: true when it was in the design's own file, which keeps it until the design is saved again}. Writes the drawing as a drawing file of its own beside the design it draws, and keeps it there: later saves of the design write it to that file and leave it out of the design's. The design must be saved first, as the drawing file names it.",
+            "path: a .scdwg file; drawing?: id or name (default: the drawing open); overwrite?: bool (as file.save, when `path` is the file the drawing is kept in already) → {path, bytes, drawing, design: the design file it draws, moved_out?: true when it was in the design's own file, which keeps it until the design is saved again}. Writes the drawing as a drawing file of its own beside the design it draws, and keeps it there: later saves of the design write it to that file and leave it out of the design's. The design must be saved first, as the drawing file names it.",
         ),
 ];
 
@@ -70,31 +72,50 @@ pub(crate) fn drawn_design(drawing: &Drawing, file: &str) -> Option<String> {
     drawing.sources.iter().find_map(|source| source.path.as_deref()).map(|path| absolute(&resolve(Some(file), path)).to_string_lossy().into_owned())
 }
 
-/// The design file the drawing file at `file` draws, whole, when it can be read: where the app
-/// looks for a tab that has it open before opening it again.
-pub fn design_of(file: &str) -> Option<String> {
-    let drawing = read("doc.open", file).ok()?;
-    drawn_design(&drawing, file).filter(|design| solidcraft_io::is_design_path(design))
+/// The design file `drawing`, read from the drawing file `file`, draws, whole, for opening it.
+/// The path is stored in the file, so it is judged like a linked design's before anything looks
+/// at it: as stored and as resolved against the drawing file, from its text, before any disk or
+/// network call. A network location not allowed or a device is refused.
+pub(crate) fn design_to_open(cmd: &str, drawing: &Drawing, file: &str) -> Result<String> {
+    let design = drawn_design(drawing, file)
+        .filter(|design| solidcraft_io::is_design_path(design))
+        .ok_or_else(|| bad(cmd, format!("{file}: the drawing names no design file to draw")))?;
+    let stored = drawing.sources.iter().find_map(|source| source.path.as_deref()).unwrap_or_default();
+    for named in [stored, design.as_str()] {
+        if solidcraft_io::vfs::design_path_refusal(named, Some(file)).is_some() {
+            solidcraft_io::vfs::check_design_path(named, Some(file)).map_err(|e| bad(cmd, format!("{file}: the design it draws: {e}")))?;
+        }
+    }
+    Ok(design)
 }
 
-/// Read the drawing file at `file`.
-pub(crate) fn read(cmd: &str, file: &str) -> Result<Drawing> {
+/// The design file the drawing file at `file` draws, whole, when it can be read and may be
+/// opened: where the app looks for a tab that has it open before opening it again, and for
+/// another SolidCraft that has.
+pub fn design_of(file: &str) -> Option<String> {
+    let (drawing, _) = read("doc.open", file).ok()?;
+    design_to_open("doc.open", &drawing, file).ok()
+}
+
+/// Read the drawing file at `file`, with its stamp.
+pub(crate) fn read(cmd: &str, file: &str) -> Result<(Drawing, Option<FileStamp>)> {
     solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
-    solidcraft_io::read_drawing_file(file).map_err(|e| bad(cmd, format!("{file}: {e}")))
+    solidcraft_io::read_drawing_file_stamped(file).map_err(|e| bad(cmd, format!("{file}: {e}")))
 }
 
 fn open_file(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.open_file";
     let request: OpenFileParams = crate::schema::read(cmd, p)?;
     let file = drawing_path(cmd, &request.path)?;
-    let drawing = read(cmd, file)?;
-    let reply = attach(cmd, s, file, drawing)?;
+    let (drawing, disk) = read(cmd, file)?;
+    let reply = attach(cmd, s, file, drawing, disk)?;
     to_reply(cmd, reply)
 }
 
 /// Put `drawing`, read from the drawing file `file`, into the design `s` holds, which must be the
-/// design it draws, and open it: [`Session::drawing_files`] keeps its file for the design's saves.
-pub(crate) fn attach(cmd: &str, s: &mut Session, file: &str, mut drawing: Drawing) -> Result<OpenFileResult> {
+/// design it draws, and open it: [`Session::drawing_files`] keeps its file for the design's saves,
+/// and [`Session::drawing_disks`] its stamp `disk`.
+pub(crate) fn attach(cmd: &str, s: &mut Session, file: &str, mut drawing: Drawing, disk: Option<FileStamp>) -> Result<OpenFileResult> {
     let Some(design) = s.path.clone() else {
         return Err(bad(cmd, "save the design first: a drawing file names the design file it draws"));
     };
@@ -133,9 +154,19 @@ pub(crate) fn attach(cmd: &str, s: &mut Session, file: &str, mut drawing: Drawin
     let id = drawing.id;
     // Not a change to the design: what it would ask to save is only what it asked before.
     s.join_saved_drawing(Arc::new(drawing));
-    s.drawing_files.insert(id, whole_file.clone());
+    keep(s, id, &whole_file, disk);
     s.open_drawing = Some(id);
     Ok(opened(&whole_file, id, s, &design))
+}
+
+/// Keep the drawing `id` in the drawing file `file`, which was just read or written as `disk`.
+/// Returns whether it was kept in a drawing file before.
+fn keep(s: &mut Session, id: u64, file: &str, disk: Option<FileStamp>) -> bool {
+    match disk {
+        Some(disk) => s.drawing_disks.insert(id, disk),
+        None => s.drawing_disks.remove(&id),
+    };
+    s.drawing_files.insert(id, file.to_owned()).is_some()
 }
 
 fn opened(file: &str, id: u64, s: &Session, design: &str) -> OpenFileResult {
@@ -167,19 +198,25 @@ fn save_file(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((other, _)) = s.drawing_files.iter().find(|(other, path)| **other != id && same_file(Path::new(path), Path::new(&whole_file))) {
         return Err(bad(cmd, format!("{file} is the file of another drawing of this design ({})", ids::encode(*other))));
     }
-    let bytes = file_bytes(s, id, &design, &whole_file).map_err(|e| bad(cmd, e))?;
+    // Its own file again: guarded as the design's saves guard it.
+    let own = s.drawing_files.get(&id).is_some_and(|kept| same_file(Path::new(kept), Path::new(&whole_file)));
+    if own && request.overwrite != Some(true) && s.changed_drawings().contains(&id) {
+        return Err(EngineError::FileChangedOnDisk(vec![whole_file]));
+    }
+    let bytes = file_drawing(s, id, &design, &whole_file).and_then(|drawing| file_bytes(&drawing)).map_err(|e| bad(cmd, e))?;
     solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
-    solidcraft_io::write_atomic(Path::new(&whole_file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
-    let was_kept = s.drawing_files.insert(id, whole_file.clone()).is_some();
+    let disk =
+        solidcraft_io::safe_write::write_design_atomic(Path::new(&whole_file), &bytes).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+    let was_kept = keep(s, id, &whole_file, disk);
     let in_design_file = s.drawing_kept_in_its_file(id);
     let moved_out = !was_kept && in_design_file;
     to_reply(cmd, SaveFileResult { path: whole_file, bytes: bytes.len(), drawing: ids::encode(id), design, moved_out, param_warnings: Vec::new() })
 }
 
-/// The bytes of the drawing file at `file` for the design's drawing `id`, with the design saved at
+/// What the drawing file at `file` holds for the design's drawing `id`, with the design saved at
 /// `design`: the drawing as the design's file would keep it, its own source that file, every source
 /// kept relative to the drawing file's folder.
-pub(crate) fn file_bytes(s: &Session, id: u64, design: &str, file: &str) -> std::result::Result<Vec<u8>, String> {
+fn file_drawing(s: &Session, id: u64, design: &str, file: &str) -> std::result::Result<Drawing, String> {
     let saved = crate::as_saved(&s.doc, &s.visibility, &s.dimension_values);
     let drawing = saved.drawing(id).ok_or_else(|| format!("the design has no drawing {}", ids::encode(id)))?;
     let mut drawing = (**drawing).clone();
@@ -187,7 +224,12 @@ pub(crate) fn file_bytes(s: &Session, id: u64, design: &str, file: &str) -> std:
         let whole = source.path.as_deref().map_or_else(|| absolute(Path::new(design)), |path| absolute(Path::new(path)));
         source.path = Some(stored(Some(file), &whole));
     }
-    let bytes = solidcraft_io::write_drawing_container(&drawing).map_err(|e| format!("{}: {e}", drawing.name))?;
+    Ok(drawing)
+}
+
+/// The bytes of the drawing file that holds `drawing` ([`file_drawing`]).
+fn file_bytes(drawing: &Drawing) -> std::result::Result<Vec<u8>, String> {
+    let bytes = solidcraft_io::write_drawing_container(drawing).map_err(|e| format!("{}: {e}", drawing.name))?;
     if bytes.len() > solidcraft_io::MAX_DESIGN_BYTES {
         return Err(format!("{} is over {} MiB, more than a drawing file may be", drawing.name, solidcraft_io::MAX_DESIGN_BYTES >> 20));
     }
@@ -196,15 +238,24 @@ pub(crate) fn file_bytes(s: &Session, id: u64, design: &str, file: &str) -> std:
 
 /// Write each of the design's drawings kept in a file of its own ([`Session::drawing_files`]) to
 /// that file, for the design saved at `design`: before the design's own file, which leaves them
-/// out ([`Session::design_saved`]). A drawing deleted since is not written.
-pub(crate) fn write_all(s: &Session, design: &str) -> Result<()> {
-    for (&id, file) in &s.drawing_files {
-        if s.doc.drawing(id).is_none() {
+/// out ([`Session::design_saved`]). A drawing deleted since is not written, nor one its file
+/// holds as it is; a file that is replaced is kept as `.bak`, as the design's is.
+pub(crate) fn write_all(s: &mut Session, design: &str) -> Result<()> {
+    let kept: Vec<(u64, String)> =
+        s.drawing_files.iter().filter(|(id, _)| s.doc.drawing(**id).is_some()).map(|(id, file)| (*id, file.clone())).collect();
+    for (id, file) in kept {
+        solidcraft_io::vfs::check(&file).map_err(|e| EngineError::Other(e.to_string()))?;
+        let drawing = file_drawing(s, id, design, &file).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+        if let Ok((held, disk)) = solidcraft_io::read_drawing_file_stamped(&file)
+            && held == drawing
+        {
+            keep(s, id, &file, disk);
             continue;
         }
-        solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
-        let bytes = file_bytes(s, id, design, file).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
-        solidcraft_io::write_atomic(Path::new(file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+        let bytes = file_bytes(&drawing).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+        let disk =
+            solidcraft_io::safe_write::write_design_atomic(Path::new(&file), &bytes).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+        keep(s, id, &file, disk);
         // This drawing is complete. A portal replacement cannot be interrupted, but
         // the next drawing and the design's own file can still be stopped.
         if let Some(progress) = solidcraft_doc::progress::current() {

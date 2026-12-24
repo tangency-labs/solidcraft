@@ -93,9 +93,9 @@ pub struct SaveParams {
     /// Keep the display meshes in the file. Default: false.
     #[serde(default)]
     pub preview: Option<bool>,
-    /// Replace the design's file even though another program or computer changed it since it was
-    /// opened or saved; without it that save is refused. Only matters when the path is the
-    /// design's own file. Default: false.
+    /// Replace the design's file and its drawing files even though another program or computer
+    /// changed them since they were opened or saved; without it that save is refused. Only
+    /// matters when the path is the design's own file. Default: false.
     #[serde(default)]
     pub overwrite: Option<bool>,
     /// Sign the saved design with GnuPG, appending one record to its provenance. Default: false.

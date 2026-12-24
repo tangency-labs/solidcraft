@@ -556,7 +556,10 @@ bracket.scdwg` or `doc.open`) opens the design it draws, in the tab that already
 is one, with the drawing open in Drawing. Saving the design then writes the drawing back to its
 `.scdwg`, not into the design's own file. In Drawing, **Save As** writes the drawing to a new
 `.scdwg`. `drawing.save_file` moves a drawing of a design into a `.scdwg` of its own; the design's
-file leaves it out from its next save. In the web app a drawing opened from a `.scdwg` is saved with
+file leaves it out from its next save. A drawing file is guarded as the design's file is: opening it
+asks when its design is open in another SolidCraft, a save asks before it replaces a `.scdwg` that
+another program or computer changed, and the replaced version is kept as `.scdwg.bak`. A save leaves
+a `.scdwg` whose drawing did not change as it is. In the web app a drawing opened from a `.scdwg` is saved with
 its design.
 
 ## Opening a file while SolidCraft runs
