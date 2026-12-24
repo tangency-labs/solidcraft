@@ -18615,6 +18615,10 @@ fn a_boss_with_a_rounded_foot_shells_past_its_upright_rounds() {
     );
     let misses = footed_boss_misses(&boss, r, f, None, &[r - 1e-4, r + 1e-4]);
     assert!(misses.is_empty(), "{}", misses.join("\n"));
+    // thicker than both rounds together (2 + 1.5): the ends of the foot's corners are then no longer
+    // the points of their mitres nearest the hollow's sharp uprights
+    let misses = footed_boss_misses(&boss, 2.0, 1.5, None, &[3.6, 4.5]);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
     // turned off the axes
     let turn = crate::affine::rotation([7.0, -3.0, 2.0], [0.48, 0.6, 0.64], 0.7).unwrap();
     let misses = footed_boss_misses(&boss, r, f, Some(&turn), &[4.0, 5.5]);
