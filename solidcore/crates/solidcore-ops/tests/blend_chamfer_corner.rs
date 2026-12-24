@@ -2740,6 +2740,78 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
     }
 }
 
+/// SolidCraft #37207 on a square end: a bar 60 long and 16 wide whose top is an arc across it, up
+/// `rise` at its middle, its end's top edge rounded 2 and the straight top edge along its side
+/// chamfered on round the end. The arc meets the bar's side at more than a right angle, the end at
+/// a right one, so the straight edge and the upright one need offsets of their own, and 0.2 took
+/// the upright's: 53 % too little along the top at a rise of 1.5. It takes what the same chamfer takes
+/// from the bar without the round, each distance within the 1 % it may be off (so 2 % of the
+/// section), or is refused with the body as it was. The small ones must build.
+#[test]
+fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
+    all_fixes();
+    for (rise, d, must_build) in [
+        (0.5_f64, 0.2, false),
+        (1.5, 0.2, false),
+        (3.0, 0.2, false),
+        (0.5, 0.05, true),
+        (1.5, 0.05, true),
+    ] {
+        let what = format!("rise {rise}, chamfer {d}");
+        let radius = (64.0 + rise * rise) / (2.0 * rise);
+        let half = det::asin(8.0 / radius);
+        let line = |start, end| Curve::Line { start, end };
+        let profile = [
+            Curve::Arc {
+                center: [0.0, 0.0, 8.0 + rise - radius],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius,
+                start: std::f64::consts::FRAC_PI_2 - half,
+                end: std::f64::consts::FRAC_PI_2 + half,
+            },
+            line([0.0, -8.0, 8.0], [0.0, -8.0, 0.0]),
+            line([0.0, -8.0, 0.0], [0.0, 8.0, 0.0]),
+            line([0.0, 8.0, 0.0], [0.0, 8.0, 8.0]),
+        ];
+        let along = [1.0, 0.0, 0.0];
+        let plain = extrude(&profile, along, 60.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let before = plain.copy().unwrap();
+        let end = edge_at(&before, [60.0, 0.0, 8.0 + rise]);
+        blend(&before, Blend::Round, &[end], &[2.0], &[], Corners::Filled).unwrap();
+        let after = before.copy().unwrap();
+        let picked = edge_at(&after, [20.0, -8.0, 8.0]);
+        let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+        assert_eq!(chain.members.len(), 3, "{what}: the chain");
+        let (untouched, _) = after.to_record().unwrap();
+        let sizes = [d; 3];
+        let filled = Corners::Filled;
+        if let Err(e) = blend(&after, Blend::Chamfer, &chain.members, &sizes, &[], filled) {
+            assert!(!must_build, "{what}: {e:?}");
+            assert!(
+                after.to_record().unwrap().0 == untouched,
+                "{what}: refused, but the body changed"
+            );
+            continue;
+        }
+        assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let within = |b: &Body| {
+            let slab = make_box([20.0, -9.0, 7.0], [10.0, 3.0, 3.0]).unwrap();
+            let intersect = solidcore_ops::BooleanOp::Intersect;
+            let part = solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, intersect);
+            part.unwrap().unwrap().volume(1e-12).unwrap()
+        };
+        let whole = within(&plain);
+        let edge = edge_at(&plain, [20.0, -8.0, 8.0]);
+        blend(&plain, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).unwrap();
+        let (top, want) = (whole - within(&after), whole - within(&plain));
+        assert!(
+            (top - want).abs() < 0.02 * want,
+            "{what}: top {top} vs {want}"
+        );
+    }
+}
+
 /// The chamfer of [`a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face`],
 /// then a small round `r` along its upper edge and on round the end's arc. The rail on the bar's
 /// top turns by a fraction of a degree where the edge runs on into the arc, so the two rounds'
