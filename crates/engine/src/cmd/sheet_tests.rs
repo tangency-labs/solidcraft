@@ -3176,7 +3176,8 @@ fn a_sketch_on_a_flange_face_of_a_reopened_design_is_in_the_flat_patterns_frame(
 
 /// The thickness of a sheet comes from a parameter: the flange's face moves with it, and a
 /// sketch frozen on the old plane cuts a blind pocket in the thicker sheet. The attached
-/// sketch cuts the same hole as one drawn on the thicker sheet in the first place.
+/// sketch keeps its place from the bend (#39066): it cuts the same hole as one drawn as far up
+/// the thicker sheet's flange in the first place.
 #[test]
 fn a_sketch_on_a_sheet_face_follows_the_sheet_when_its_thickness_changes() {
     let build = |t: f64, then: Option<f64>| {
@@ -3185,9 +3186,9 @@ fn a_sketch_on_a_sheet_face_follows_the_sheet_when_its_thickness_changes() {
         run(&mut s, "sheet.manage_rules", json!({"name": "AL", "thickness": "T", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
         base(&mut s, 100.0, 60.0);
         run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t]], "height": 20}));
-        // The hole is drawn 10 mm up the 2 mm flange, in the flat pattern: its bend ends at
-        // y = T + R = 3 and the bend allowance is (R + T/2)·π/2 = π. The coordinates stay as they are.
-        let flat_y = 3.0 - PI - 10.0;
+        // The hole is drawn 10 mm up the flange, in the flat pattern: its bend starts at
+        // y = T + R and the bend allowance is (R + T/2)·π/2.
+        let flat_y = t + 1.0 - (1.0 + t / 2.0) * FRAC_PI_2 - 10.0;
         circle_sketch(&mut s, "Holes", json!({"face": [50, t, 12]}), [30.0, flat_y], 6.0);
         run(&mut s, "sketch.create", json!({"plane": {"face": [10, 30, t]}, "offset": "5 mm", "name": "Above"}));
         run(&mut s, "sketch.finish", json!({}));
@@ -3208,8 +3209,8 @@ fn a_sketch_on_a_sheet_face_follows_the_sheet_when_its_thickness_changes() {
     let (fg, fd) = (flat(&mut grown), flat(&mut direct));
     assert_eq!(fg["pockets"], json!([]), "a blind pocket instead of the hole: {fg}");
     assert_eq!(fg["cutouts"], fd["cutouts"]);
-    // The thicker flange's panel starts at flat y = 4 − 3.927 and z = T + R = 4, so the hole is
-    // 10.215 mm up it: through the whole 3 mm.
+    // The thicker flange's panel starts at z = T + R = 4 and the hole is 10 mm up it, at z = 14:
+    // through the whole 3 mm.
     assert!(!contains(&grown, [30.0, 1.5, 14.2]) && !contains(&grown, [30.0, 0.2, 14.2]) && contains(&grown, [30.0, 1.5, 19.0]));
     // The sketch offset from the base's top face moved up with it: 3 + 5.
     let plane = run(&mut grown, "sketch.inspect", json!({"sketch": "Above"}))["plane"]["origin"][2].as_f64().unwrap_or(f64::NAN);
@@ -3279,14 +3280,19 @@ fn a_sketch_made_on_the_unfolded_sheet_lands_on_the_flange_after_refolding() {
     assert!(!contains(&s, [30.0, 1.25, 12.0]) && contains(&s, [30.0, 1.25, 14.5]));
 }
 
-/// A 100 x 60 plate, its length the parameter `length`, with a flange 20 mm down from its x = 100
-/// edge (issue #39066). The flange's outer face is the plane x = 100.
-fn plate_with_end_flange(s: &mut Session) {
+/// A 100 x 60 plate, its length the parameter `length`.
+fn long_plate(s: &mut Session) {
     run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
     run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
     run(s, "sketch.dimension", json!({"entities": ["l1"], "value": "length = 100"}));
     run(s, "sketch.finish", json!({}));
     run(s, "sheet.flange", json!({"sketch": "P", "body_name": "U"}));
+}
+
+/// [`long_plate`] with a flange 20 mm down from its x = 100 edge (issue #39066). The flange's
+/// outer face is the plane x = 100.
+fn plate_with_end_flange(s: &mut Session) {
+    long_plate(s);
     run(s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 20}));
 }
 
@@ -3337,6 +3343,31 @@ fn a_sketch_on_a_flange_keeps_its_place_when_the_sheet_gets_longer() {
         assert!((volume(&mut plain) - volume(&mut s) - 10.0 * PI).abs() < 1e-3, "length {length}: {}", volume(&mut plain) - volume(&mut s));
         let want = drawn.origin + cad_values::Vec3::new(length - 100.0, 0.0, 0.0);
         assert!(sketch_plane(&s, "K").origin.dist(want) < 1e-6, "length {length}: {:?}, not {want:?}", sketch_plane(&s, "K"));
+    }
+}
+
+/// The same on a flange that leans 60° from the plate, whose face moves along itself too as the
+/// plate gets longer.
+#[test]
+fn a_sketch_on_a_leaning_flange_keeps_its_place_when_the_sheet_gets_longer() {
+    let mut s = Session::default();
+    long_plate(&mut s);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 20, "angle": 60}));
+    let at = {
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        let leans = |i: &usize| body.planar_face(*i).is_some_and(|p| p.normal().x > 0.1 && p.normal().z.abs() > 0.1);
+        let face = (0..body.face_count()).find(leans).unwrap();
+        body.face_centroid(face).unwrap().unwrap().1
+    };
+    run(&mut s, "sketch.create", json!({"plane": {"face": [at.x, at.y, at.z]}, "name": "K"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let drawn = sketch_plane(&s, "K");
+    for length in [130.0, 90.0] {
+        set_length(&mut s, length);
+        let want = drawn.origin + cad_values::Vec3::new(length - 100.0, 0.0, 0.0);
+        let now = sketch_plane(&s, "K");
+        assert!(now.origin.dist(want) < 1e-6 && now.x.dist(drawn.x) < 1e-9, "length {length}: {now:?}, not {want:?}");
     }
 }
 

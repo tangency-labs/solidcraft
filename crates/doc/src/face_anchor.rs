@@ -40,7 +40,7 @@ pub struct FaceAnchor {
     /// drawn; a new anchor never has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moved_frame: bool,
-    /// On a sheet metal panel, where its bend lay in the flat pattern when `coordinates` and
+    /// On a sheet metal panel past a bend, where that bend lay in the flat pattern when `coordinates` and
     /// `x_axis` were taken: the sketch keeps its place from the bend (#39066). An anchor of a
     /// design saved without it keeps its place from the flat pattern's origin until the design is
     /// next edited ([`Document::hold_sheet_sketches`]).
@@ -1306,7 +1306,7 @@ impl Document {
     /// Hold `anchor`, just captured on face `index` of `body` in `state`, to the bend of its sheet
     /// metal panel. An anchor on any other face is left as it is.
     pub fn hold_to_bend(anchor: &mut FaceAnchor, state: &ModelState, body: &ModelBody, index: usize) {
-        anchor.held = crate::sheet_bend_hold::hold_of(state, body, index);
+        anchor.held = crate::sheet_bend_hold::hold_of(state, body, index).filter(|held| !held.is_flat_origin());
     }
 
     /// The design with each sketch an older design keeps on a sheet metal panel held to the panel's
@@ -1326,7 +1326,7 @@ impl Document {
             if !state.surface_sheets.iter().any(|sheet| sheet.body == anchor.target.body) {
                 continue;
             }
-            let Some(held) = self.anchor_hold(anchor, &state) else { continue };
+            let Some(held) = self.anchor_hold(anchor, &state).filter(|held| !held.is_flat_origin()) else { continue };
             let Ok(now) = crate::state_in_face_anchor_frame(self, &state, anchor, feature.component)
                 .and_then(|framed| self.resolve_attached_plane(&self.evaluation_values(), plane, feature.component, &state, &framed))
             else {

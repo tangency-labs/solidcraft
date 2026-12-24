@@ -23,6 +23,11 @@ pub struct BendHold {
 }
 
 impl BendHold {
+    /// Held at the flat's origin itself, as every sketch without a hold is: nothing to keep.
+    pub(crate) fn is_flat_origin(&self) -> bool {
+        self.at == [0., 0.] && self.along[0] == 1.
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         self.at.iter().all(|v| v.is_finite() && v.abs() <= 1e9)
             && self.along.iter().all(|v| v.is_finite())
