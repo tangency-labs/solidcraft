@@ -31576,11 +31576,13 @@ impl<'a> ReplayInputs<'a> {
 /// No motion: [`crate::kernel::Body::is_moved_from`] by it reads two records as the same.
 const UNMOVED: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
-/// `before`, the model Combine `src` found, with the lineage of its tools. A state read from a
-/// saved design has none, so a copy cut with such a tool would not know which body it is a copy
-/// of, and the copies of the later features would miss it (#38275). The step before the Combine
-/// runs again on a scratch copy of its own input, for that lineage alone: every body stays as it
-/// was saved. Any other source, and tools that know their lineage, are left as they are.
+/// `before`, the model Combine `src` found, with the lineage of the tools that the step before the
+/// Combine made or changed. A state just evaluated has it. One read from a saved design, or kept by
+/// the cache, holds every body as it was before a step ([`crate::lineage::Made::Before`]), so the
+/// faces a copy's tool cut would lose the names they had when the design was built (#38275). That
+/// step runs again on a scratch copy of its own input, for the lineage alone: every body stays as it
+/// was saved. A tool an earlier step made has none in a state just evaluated either, so then nothing
+/// runs again. Any other source is left as it is.
 fn with_tool_lineage<'s>(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -31594,16 +31596,18 @@ fn with_tool_lineage<'s>(
     let FeatureKind::Combine { tools, tool_features, .. } = &src.kind else { return unchanged };
     // A tool that cannot be resolved is reported where the tools are taken.
     let Ok(tools) = resolve_body_inputs(doc, before, src, tools, tool_features, &mut None) else { return unchanged };
-    let unknown = |b: &ModelBody| matches!(b.made, Made::Unknown) && tools.iter().any(|t| t.0 == b.name);
-    if !before.bodies.iter().any(unknown) {
-        return unchanged;
-    }
     let results = inputs.history.results;
     let earlier = results.iter().position(|r| r.id == src.id).and_then(|i| results.get(..i));
     let Some(step) = earlier.and_then(|r| r.iter().rev().find(|r| !r.skipped && r.error.is_none())).and_then(|r| doc.feature(r.id)) else {
         return unchanged;
     };
     let Ok(input) = inputs.before(sources, step) else { return unchanged };
+    let made_by_step = |b: &ModelBody| {
+        matches!(b.made, Made::Before) && tools.iter().any(|t| t.0 == b.name) && input.body(&b.name).is_none_or(|was| !was.body.same_shape(&b.body))
+    };
+    if !before.bodies.iter().any(made_by_step) {
+        return unchanged;
+    }
     let mut scratch = input.clone();
     for b in &mut scratch.bodies {
         b.made = Made::Before;
@@ -31616,10 +31620,12 @@ fn with_tool_lineage<'s>(
         return unchanged;
     }
     let mut state = before.clone();
-    for b in state.bodies.iter_mut().filter(|b| unknown(b)) {
+    for b in state.bodies.iter_mut().filter(|b| made_by_step(b)) {
         // A lineage names faces by their place in the body, so only the same body takes it: the same
-        // faces and edges in the same order, each where it was.
+        // faces and edges in the same order, each where it was. A step that reports none leaves the
+        // tool as it is.
         if let Some(again) = scratch.body(&b.name)
+            && matches!(again.made, Made::Traced(_))
             && again.body.is_moved_from(&b.body, &UNMOVED)
         {
             b.made = again.made.clone();
