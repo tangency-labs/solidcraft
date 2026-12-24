@@ -4465,6 +4465,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
                 to_document,
             });
         }
+        crate::preview::mark_drawn_planes(&mut built, s);
         built.stopped = stopped;
         built.placed = placed;
         built.plugin_view = plugin_view;

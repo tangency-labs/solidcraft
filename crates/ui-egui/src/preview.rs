@@ -151,6 +151,9 @@ pub struct PreviewPlane {
     /// The rectangle, in the plane's own coordinates, that covers the face it is made from.
     pub face: Option<solidcraft_engine::geom::Aabb2>,
     pub color: [u8; 4],
+    /// The view draws the plane itself while the preview is shown, if it is not hidden: see
+    /// [`mark_drawn_planes`].
+    pub drawn: bool,
 }
 
 pub struct SketchPreview {
@@ -1757,6 +1760,7 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
                 let mut built = build(&preview.before, &preview.after, colors);
                 built.bounds = state_bounds(&preview.after);
                 cover_plane_faces(&mut built, &preview);
+                mark_drawn_planes(&mut built, s);
                 built
             }))
             .map_err(|_| "the preview failed".to_string()),
@@ -1861,6 +1865,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     };
     b.bounds = state_bounds(&p.after);
     cover_plane_faces(&mut b, &p);
+    mark_drawn_planes(&mut b, s);
     // The radius a previewed fillet used when it reduced the one asked for (a new
     // fillet or an edited one: the feature the replies name).
     // What a feature reports of its result is in its own result's state, as the command's reply
@@ -2542,6 +2547,24 @@ pub(crate) fn cover_plane_faces(b: &mut Built, p: &solidcraft_engine::Preview) {
     }
 }
 
+/// Mark each previewed plane the view draws at its previewed place by itself: one that stays where
+/// `s` has it, and one a joint preview moves with its part. The view draws the latter where it will
+/// draw it after OK, which in an exploded view is not where the preview has it.
+pub(crate) fn mark_drawn_planes(b: &mut Built, s: &Session) {
+    if b.planes.is_empty() {
+        return;
+    }
+    let moves_parts = b.interaction.is_some();
+    let own = solidcraft_engine::view::construction_planes(s);
+    for p in &mut b.planes {
+        let with_part = moves_parts && s.doc.feature(p.feature).is_some_and(|f| f.component != 0);
+        p.drawn = with_part
+            || own.iter().any(|(id, _, at)| {
+                *id == p.feature && at.origin.dist(p.plane.origin) < 1e-6 && at.x.dist(p.plane.x) < 1e-9 && at.y.dist(p.plane.y) < 1e-9
+            });
+    }
+}
+
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
 /// make, or of the body colour for one they change. A new body whose colour is not opaque is
 /// drawn see-through.
@@ -2582,7 +2605,7 @@ fn build_scene(
         match construct.geom {
             solidcraft_engine::doc::construct::ConstructGeom::Point(p) => points.push(p),
             solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) => {
-                planes.push(PreviewPlane { feature: construct.feature, plane, face: None, color: c.added });
+                planes.push(PreviewPlane { feature: construct.feature, plane, face: None, color: c.added, drawn: false });
             }
             solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } => axes.push((origin, dir)),
         }

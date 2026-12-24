@@ -626,6 +626,22 @@ fn a_previewed_plane_is_drawn_where_ok_leaves_it() {
             let made = drawn_quad(&h, "Lid");
             assert!(same_quad(&shown, &made), "box {s}, size {size:?}: previewed at {shown:?}, made at {made:?}");
         }
+
+        // Hidden in the Browser, its own window still previews it.
+        h.app.run("browser.visibility", json!({"items": ["Lid"], "visible": false})).unwrap();
+        h.app.edit_feature(lid);
+        h.settle();
+        h.frames(30);
+        let Some(Kind::AnglePlane { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("{:?}", h.app.dialog) };
+        *angle = "60 deg".into();
+        let shown = previewed_quad(&mut h);
+        assert!(!h.app.session.construction_visible("Lid"), "still hidden");
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        h.app.run("browser.visibility", json!({"items": ["Lid"], "visible": true})).unwrap();
+        h.settle();
+        h.frames(30);
+        let made = drawn_quad(&h, "Lid");
+        assert!(same_quad(&shown, &made), "box {s}, hidden: previewed at {shown:?}, made at {made:?}");
     }
 }
 

@@ -6705,16 +6705,30 @@ fn preview_points(app: &SolveApp) -> &[Vec3] {
 
 /// The construction planes the preview makes or moves, while it is shown, each with the quad it is
 /// drawn as: where and as large as [`construction_quads`] draws the plane once it is made, so OK
-/// doesn't move it (#35251).
+/// doesn't move it (#35251). A plane the preview only moves stays hidden while it is hidden, and
+/// one the view already draws at that place is left to it.
 pub(crate) fn preview_plane_quads(app: &SolveApp) -> Vec<(&crate::preview::PreviewPlane, [Vec3; 4])> {
-    if !app.preview.active || app.preview.rolled_back || app.preview.planes.is_empty() {
+    if !app.preview.active || app.preview.rolled_back {
+        return Vec::new();
+    }
+    let edited = app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
+    let planes: Vec<_> = app
+        .preview
+        .planes
+        .iter()
+        .filter(|p| match app.session.doc.feature(p.feature) {
+            Some(f) if edited != Some(f.id) => !p.drawn && app.session.construction_visible(&f.name),
+            // The plane being edited, or one the preview makes.
+            _ => true,
+        })
+        .collect();
+    if planes.is_empty() {
         return Vec::new();
     }
     let h = origin_size(app.cam.half_height()) * 1.2;
     let bodies = body_bounds(app, &crate::open_meshing::shown_world(app));
-    app.preview
-        .planes
-        .iter()
+    planes
+        .into_iter()
         .map(|p| {
             let auto = auto_plane_extent(&p.plane, h, &bodies, p.face.as_ref());
             (p, plane_quad(&p.plane, crate::plane_resize::extent(app, p.feature, auto)))
