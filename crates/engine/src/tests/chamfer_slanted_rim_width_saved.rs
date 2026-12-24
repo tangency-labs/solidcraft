@@ -151,7 +151,7 @@ fn a_chamfer_0_69_0_made_too_small_near_the_top_of_a_slanted_rim_gets_its_size()
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let got = volume(&mut s);
-    assert!((got - (2694.699_331 - CHAMFER_NEAR_THE_TOP)).abs() < 0.001, "rebuilt: {got}");
+    assert!((got - (2694.699331 - CHAMFER_NEAR_THE_TOP)).abs() < 0.001, "rebuilt: {got}");
 }
 
 /// What a chamfer of 0.2 takes from [`post_notched_near_the_top`] with the notch beside the
