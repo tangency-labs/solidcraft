@@ -3539,11 +3539,11 @@ fn panel_restore_banner(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             ui.set_width((ui.available_width() - t.space_2).max(0.0));
             ui.horizontal_wrapped(|ui| {
                 let (icon, _) = ui.allocate_exact_size(egui::vec2(t.space_16, t.space_16), egui::Sense::hover());
-                crate::icons::paint_ink(ui.painter(), icon, "status_warning", t.form_error);
+                crate::icons::paint_ink(ui.painter(), icon, "status_warning", t.error_ink());
                 ui.label(
                     egui::RichText::new(tr!(app, "ui.panel_layout.restore_failed"))
                         .font(crate::ui_kit::type_face::semibold(t.font_label))
-                        .color(t.form_error),
+                        .color(t.error_ink()),
                 );
                 let retry = ui_kit::button(ui, tr!(app, "ui.panel_layout.try_again"), ui_kit::Button::Primary);
                 crate::scenario::publish_target("prefs:panel_restore_retry", retry.rect);

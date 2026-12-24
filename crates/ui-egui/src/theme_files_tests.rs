@@ -691,6 +691,31 @@ fn built_in_themes_read_and_differ_from_their_base() {
     }
 }
 
+/// #30991: the text of an error message reads on its tinted box in Dark, Light and every built-in
+/// theme file, for every colour vision setting. A red that already reads stays as authored.
+#[test]
+fn error_text_reads_on_its_box_in_every_theme() {
+    crate::test_support::host_data();
+    let own = [false, true].into_iter().flat_map(|dark| {
+        solidcraft_theme::ColorVision::ALL.into_iter().map(move |vision| (format!("dark={dark} {vision:?}"), Tokens::themed(dark, vision)))
+    });
+    let files = builtin().iter().map(|t| (t.id.clone(), resolve(t)));
+    let mut lifted = Vec::new();
+    for (name, t) in own.chain(files) {
+        let ground = solidcraft_theme::composite(t.form_error_fill, t.dialog_body);
+        let ratio = |ink| solidcraft_theme::contrast_ratio(ink, ground);
+        assert!(ratio(t.error_ink()) >= 4.5, "{name}: {:?} on {ground:?} is {:.2}", t.error_ink(), ratio(t.error_ink()));
+        if ratio(t.form_error) >= 4.5 {
+            assert_eq!(t.error_ink(), t.form_error, "{name}: a readable red is kept");
+        } else {
+            lifted.push(name);
+        }
+    }
+    for low in ["dark=true Off", "nord", "solarized-dark"] {
+        assert!(lifted.iter().any(|name| name == low), "{low} was hard to read before: {lifted:?}");
+    }
+}
+
 /// CGA uses only the 16 colours of the IBM Color Graphics Adapter (alpha only on translucent
 /// tokens) and sets every colour, so nothing falls back to Dark's palette.
 #[test]
