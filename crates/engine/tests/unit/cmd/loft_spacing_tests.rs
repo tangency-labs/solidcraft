@@ -289,19 +289,51 @@ fn a_connector_between_3d_sketch_arcs_keeps_the_loft_s_spacing() {
     assert!((near - far).abs() > 1e-5 * near, "{near} near, {far} far");
 }
 
-/// Lofts 0.69.0 builds, whose sections spaced by points on them give no valid body: the walls of
-/// the solids `Gaping` and `Sharp` gape at their edges, `Kinked` has a kink, `Inside out` has no
-/// volume (which no check said), and the skin of `Sheet` gets a weight that is not positive. Each
-/// is then made with the spacing of before #33625, so it is what 0.69.0 made: its volume (mm3; the
-/// sheet's area, mm2) is that release's own, as the walls have no closed form. A section of three
-/// points is an arc through them at its height, closed by its chord in the solids; of two, a
-/// line. `Kinked` and `Inside out` go through circles. The walls of `Sharp` meet at a shallow
-/// angle, and beside their edges cross by 0.0003 mm: it is still not taken for a solid that passes
-/// through itself.
+/// A section's height and its points: three are an arc through them, two a line.
+type Section = (f64, &'static [[f64; 2]]);
+
+/// Lofts `body` through `sections`: as a solid, each arc closed by its chord, or as a sheet.
+fn through_arcs(s: &mut Session, body: &str, sections: &[Section], solid: bool) {
+    let mut picked = vec![];
+    for (i, (z, points)) in sections.iter().enumerate() {
+        let name = format!("{body} {i}");
+        run(s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        match points {
+            [start, through, end] => {
+                run(s, "sketch.arc.three_point", json!({"start": start, "through": through, "end": end, "id": "wall"}));
+                if solid {
+                    run(s, "sketch.line", json!({"points": [end, start]}));
+                }
+            }
+            line => drop(run(s, "sketch.line", json!({"points": line, "ids": ["wall"]}))),
+        }
+        run(s, "sketch.finish", json!({}));
+        picked.push(if solid { json!({"sketch": name}) } else { json!({"sketch": name, "curves": ["wall"]}) });
+    }
+    let command = if solid { "solid.loft" } else { "surface.loft" };
+    run(s, command, json!({"sections": picked, "body_name": body, "name": format!("{body} loft")}));
+}
+
+/// Two solids whose walls the new spacing was said to leave gaping at an edge, by 0.026 mm and
+/// 0.0012 mm: the distance to the shallow wall beside the edge was taken to the wrong stretch of
+/// it. The edge is on the wall, so a new loft has the new spacing here as everywhere, and one
+/// saved by 0.69.0 stays what that release made (the last number, its own volume in mm3).
+///
+/// The new volumes (mm3) are worked out apart from the kernel. A wall is the polynomial through
+/// the sections' homogeneous curves, of degree 3 for four sections and 2 for three; the parameter
+/// of a section is the mean, over the points on the curves at their Greville abscissae and half
+/// way between, of the share of the chord length up to it: 0.235113738 and 0.519332730 for
+/// `Gaping`, 0.580685706 for `Sharp`. The volume is then `∬ z (x_u y_v - x_v y_u) du dv` over the
+/// walls and the last section's area times its height, by Gauss's rule. With the parameters by the
+/// homogeneous control points instead (0.248596861 and 0.530514895; 0.571755444) the same sum
+/// gives what 0.69.0 made, to 1e-12 of it.
+///
+/// Cut at 69 heights the walls of `Gaping` never cross. Those of `Sharp` meet at a shallow angle,
+/// and over a short stretch beside the edges cross by up to 0.009 mm, by 0.003 mm with the old
+/// spacing.
 #[test]
-fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
-    type Section = (f64, &'static [[f64; 2]]);
-    let lofts: [(&str, &[Section], f64); 3] = [
+fn a_loft_whose_walls_only_seemed_to_gape_has_the_new_spacing() {
+    let lofts: [(&str, &[Section], f64, f64); 2] = [
         (
             "Gaping",
             &[
@@ -310,6 +342,7 @@ fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
                 (0.99, &[[17.14, -2.69], [19.54, 5.3], [17.14, 13.29]]),
                 (2.61, &[[37.88, -21.44], [54.15, -3.28], [37.88, 14.88]]),
             ],
+            290.784609137388,
             290.15148666096314,
         ),
         (
@@ -319,41 +352,49 @@ fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
                 (10.0, &[[514.8, -5.6], [515.3, -1.6], [514.8, 2.4]]),
                 (20.0, &[[495.8, -3.7], [510.7, -0.5], [495.8, 2.7]]),
             ],
+            2016.324291617132,
             2057.489316998236,
-        ),
-        (
-            "Sheet",
-            &[
-                (0.0, &[[499.0, -7.0], [499.0, 5.0]]),
-                (10.0, &[[501.0, 0.0], [501.0, 2.0]]),
-                (15.0, &[[497.0, -10.0], [497.0, 17.0]]),
-                (16.0, &[[488.0, -6.0], [518.0, -1.0], [488.0, 4.0]]),
-                (20.0, &[[444.0, -84.0], [599.0, -1.0], [444.0, 81.0]]),
-            ],
-            59092.05252133777,
         ),
     ];
     let mut s = crate::session();
-    for (body, sections, _) in &lofts {
-        let solid = *body != "Sheet";
-        let mut picked = vec![];
-        for (i, (z, points)) in sections.iter().enumerate() {
-            let name = format!("{body} {i}");
-            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
-            match points {
-                [start, through, end] => {
-                    run(&mut s, "sketch.arc.three_point", json!({"start": start, "through": through, "end": end, "id": "wall"}));
-                    if solid {
-                        run(&mut s, "sketch.line", json!({"points": [end, start]}));
-                    }
-                }
-                line => drop(run(&mut s, "sketch.line", json!({"points": line, "ids": ["wall"]}))),
-            }
-            run(&mut s, "sketch.finish", json!({}));
-            picked.push(if solid { json!({"sketch": name}) } else { json!({"sketch": name, "curves": ["wall"]}) });
+    for (body, sections, ..) in &lofts {
+        through_arcs(&mut s, body, sections, true);
+    }
+    let mut old = serde_json::from_str::<Value>(&s.doc.to_json()).unwrap();
+    old_spacing(&mut old);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    for (body, _, new, before) in lofts {
+        for (s, want, spaced_anew) in [(&mut s, new, true), (&mut old, before, false)] {
+            assert_eq!(measured(s, &format!("{body} loft")), spaced_anew, "{body}");
+            let got = size(s, body);
+            assert!((got - want).abs() < 1e-9 * want, "{body}, new spacing {spaced_anew}: {got} against {want}");
+            let check = solidcraft_kernel::validity(&s.world_state().unwrap().body(body).unwrap().body);
+            assert!(check.ok(), "{body}: {check:?}");
         }
-        let command = if solid { "solid.loft" } else { "surface.loft" };
-        run(&mut s, command, json!({"sections": picked, "body_name": body, "name": format!("{body} loft")}));
+    }
+}
+
+/// Lofts 0.69.0 builds, whose sections spaced by points on them give no valid body: `Kinked` has a
+/// kink, `Inside out` has no volume (which no check said), and the skin of `Sheet` gets a weight
+/// that is not positive. Each is then made with the spacing of before #33625, so it is what 0.69.0
+/// made: its volume (mm3; the sheet's area, mm2) is that release's own, as the walls have no
+/// closed form. `Kinked` and `Inside out` go through circles.
+#[test]
+fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
+    let lofts: [(&str, &[Section], f64); 1] = [(
+        "Sheet",
+        &[
+            (0.0, &[[499.0, -7.0], [499.0, 5.0]]),
+            (10.0, &[[501.0, 0.0], [501.0, 2.0]]),
+            (15.0, &[[497.0, -10.0], [497.0, 17.0]]),
+            (16.0, &[[488.0, -6.0], [518.0, -1.0], [488.0, 4.0]]),
+            (20.0, &[[444.0, -84.0], [599.0, -1.0], [444.0, 81.0]]),
+        ],
+        59092.05252133777,
+    )];
+    let mut s = crate::session();
+    for (body, sections, _) in &lofts {
+        through_arcs(&mut s, body, sections, false);
     }
     type Circle = (f64, [f64; 2], f64);
     let rounds: [(&str, [Circle; 4], f64); 2] = [
