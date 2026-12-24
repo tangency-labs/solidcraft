@@ -17280,15 +17280,18 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
                 builds,
                 ..
             }) if reason.is_some() => {
-                // a round: 2.999, built at: the size next under the full round's 3 that a
-                // search for the largest takes (its steps are 0.001 for these rounds), not the
-                // kernel's 2.99 (3 less its margin), which that search then passed (#27832);
+                // a round asked past 3: 3 itself, the plate's full round, built at. One refused at
+                // 3: 2.999, built at: the size next under it that a search for the largest takes
+                // (its steps are 0.001 for these rounds), not the kernel's 2.99 (3 less its
+                // margin), which that search then passed (#27832);
                 // with the setback neither builds at its corner, so no size is named (0). A
                 // chamfer: the kernel's 2.99, built at
                 if *case == "plate setback" {
                     assert!(!*builds && *size == 0.0, "{case}: {r:?}");
                 } else {
-                    let named = if *kind == FitKind::Radius {
+                    let named = if *case == "plate r 3.01" {
+                        3.0
+                    } else if *kind == FitKind::Radius {
                         2.999
                     } else {
                         2.99
@@ -17349,6 +17352,28 @@ fn a_cube_or_a_bar_rounded_at_half_its_width_is_a_ball_or_a_capsule() {
                 near.is_some(),
                 "{size:?} at {r}: the pole reaches the end face's centre"
             );
+        }
+    }
+}
+
+/// Past half its width no round fits, and the refusal names the size that does: half the width,
+/// the ball or the capsule. A cube 20 across asked at 10.001 or 10.1 named 9.99, the kernel's
+/// bound of 10 less its margin, though 9.9999 builds, and 10 the ball.
+#[test]
+fn a_cube_or_a_bar_rounded_past_half_its_width_names_half_its_width() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for size in [[20.0, 20.0, 20.0], [20.0, 20.0, 50.0]] {
+        for r in [10.001, 10.1, 12.0] {
+            let b = make_box([0.0; 3], size).unwrap();
+            let e = box_edges(&b, size);
+            match blend(&b, Blend::Round, &e, &[r], &[], Corners::Filled) {
+                Err(Error::TooLarge {
+                    size: named,
+                    builds: true,
+                    ..
+                }) => assert!((named - 10.0).abs() < 1e-9, "{size:?} at {r}: {named}"),
+                other => panic!("{size:?} at {r}: {other:?}"),
+            }
         }
     }
 }
