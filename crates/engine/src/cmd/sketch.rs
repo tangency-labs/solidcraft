@@ -4326,12 +4326,15 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
 /// "`d1` (`A`)", since that is the name the person changed. `None` when no other driving
 /// dimension takes part, or a changed one has no parameter to name. `before` holds the
 /// dimensions' values from before the change, by constraint id: the hint to set one to the
-/// other is given only when that keeps them as they were (#34371 review).
+/// other is given only when that keeps them as they were (#34371 review), and not when
+/// `fixed_involved` (a fixed curve takes part in the conflict): two equal lengths up to a fixed
+/// line add up to its distance, so setting one to the other is refused again.
 pub(crate) fn dimensions_holding(
     sk: &Sketch,
     changed: &[String],
     conflict: &[String],
     before: &std::collections::BTreeMap<String, f64>,
+    fixed_involved: bool,
     expr_of: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
     let is_name = |e: &str| e.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && e.chars().all(|c| c.is_alphanumeric() || c == '_');
@@ -4379,7 +4382,7 @@ pub(crate) fn dimensions_holding(
         _ => false,
     };
     let keep_equal = match (own.as_slice(), others.as_slice()) {
-        ([(a, _, ka, ia)], [(b, _, kb, ib)]) if ka == kb && was_equal(ia, ib) => {
+        ([(a, _, ka, ia)], [(b, _, kb, ib)]) if !fixed_involved && ka == kb && was_equal(ia, ib) => {
             format!(" (set {b} to the expression {a} to keep them equal)")
         }
         _ => String::new(),

@@ -2164,6 +2164,28 @@ fn a_length_held_by_a_dimension_and_a_fixed_line_names_both() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// Two lines of 25 end to end, up to a line fixed at x = 50 (#34371 review): they were equal,
+/// but setting one to the other would still be refused, since together they must make 50. The
+/// message names both reasons and does not tell the person to keep them equal.
+#[test]
+fn a_length_held_by_an_equal_dimension_and_a_fixed_line_is_not_told_to_equal_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [25, 0]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", [50, 0]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l2.end", [50, 30]], "ids": ["wall"], "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "25", "text_at": [12, 10]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "25", "text_at": [38, 10]}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let params: Vec<String> = sk.constraints.iter().filter_map(|c| c.param.clone()).collect();
+    let [a, b] = params.as_slice() else { panic!("two dimensions: {params:?}") };
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["wall"], "fixed": true}));
+    let e = err(&mut s, "parameters.change", json!({"name": a, "expression": "35"}));
+    assert!(e.contains(&format!("`{a}` is already set by `{b}`")), "{e}: names the other dimension");
+    assert!(e.contains("`wall` (a line) is fixed, so it cannot move"), "{e}: names the fixed line");
+    assert!(!e.contains("to keep them equal"), "{e}: 35 and 35 do not make 50");
+}
+
 /// A conflict that is there without the fixed line does not blame it: the parallel lines' angles
 /// to a third line disagree whether or not an unrelated line is fixed.
 #[test]

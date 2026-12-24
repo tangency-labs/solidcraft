@@ -8941,8 +8941,8 @@ fn sketch_conflict_error(
     }
     // Another driving dimension in the conflict is what the person changes next (#34270).
     let expr_of = |name: &str| doc.param(name).map(|p| p.expr.clone());
-    let held = cmd::dimensions_holding(sketch, &changed, &report.failing, before, &expr_of);
     let fixed = if report.folded.is_empty() { cmd::fixed_in_conflict(sketch, &report.failing) } else { String::new() };
+    let held = cmd::dimensions_holding(sketch, &changed, &report.failing, before, !fixed.is_empty(), &expr_of);
     let why = report.failure(|f| match held {
         Some(held) => format!("its constraints would conflict ({f}): {held}{fixed}"),
         None => format!("its constraints would conflict ({f}){fixed}"),
