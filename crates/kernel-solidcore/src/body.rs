@@ -1087,6 +1087,16 @@ pub const FACE_AREA_ACCURACY: f64 = 1e-8;
 /// 4.9 s for all of them); 1e-5 to 1e-3 were no faster (#34711).
 pub const FACE_CENTROID_ACCURACY: f64 = 1e-6;
 
+/// solidcore's answer for a face's area and centroid as [`Body::face_centroid`] gives it: `None`
+/// for a face of no area or one the kernel refuses to measure.
+fn read_centroid(found: solidcore_ops::Result<solidcore_ops::FaceCentroid>) -> Result<Option<(f64, Vec3)>> {
+    match found {
+        Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
+        Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
+        Err(e) => Err(ops_failure("face centroid", e)),
+    }
+}
+
 impl Body {
     /// Whether this body's lazily placed record has been moved: a placement's geometry was
     /// needed exactly ([`crate::ops::transform_matrix`]). Derived from the move's own state, so
@@ -1149,6 +1159,15 @@ impl Body {
     /// left to the end of its feature ([`crate::validation::check_kept`]).
     pub(crate) fn left_unchecked(self, what: &str, operands: &[&Body]) -> Body {
         let unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
+    /// [`Body::left_unchecked`] for a result valid by construction ([`crate::validation::Unchecked::proved`]):
+    /// the feature's end makes its SMLib form beside the evaluation, as its check would have,
+    /// and checks it only where SMLib's import refuses its record.
+    pub(crate) fn left_proved(self, what: &str) -> Body {
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, what, &[]);
+        unchecked.proved = true;
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
@@ -4638,13 +4657,15 @@ impl Body {
         let (ops, order) = &*form;
         guard("faces", || {
             crate::watch::under_stop(|| {
-                (0..body.record.faces.len())
-                    .map(|index| {
+                body.face_centroids(&form)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, measured)| {
                         if crate::watch::stopped() {
                             return Err(KernelError::Stopped("face measurement cancelled".into()));
                         }
                         let unmeasured = FaceInfo { index, area: 0.0, centroid: Vec3::ZERO, plane_normal: None };
-                        let (area, centroid) = match body.face_centroid(index) {
+                        let (area, centroid) = match measured.unwrap_or_else(|| body.face_centroid(index)) {
                             Ok(Some(measured)) => measured,
                             Err(error @ KernelError::Stopped(_)) => return Err(error),
                             Ok(None) | Err(_) => return Ok(unmeasured),
@@ -4987,22 +5008,48 @@ impl Body {
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        let found = guard("face centroid", || match body.face_centroid(order, face_index, FACE_CENTROID_ACCURACY) {
-            Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
-            Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
-            Err(e) => Err(ops_failure("face centroid", e)),
-        })?;
-        if let Some(c) = found
-            && let Ok(mut kept) = self.faces_measured.centroids.lock()
-        {
+        let found = guard("face centroid", || read_centroid(body.face_centroid(order, face_index, FACE_CENTROID_ACCURACY)))?;
+        if let Some(c) = found {
+            self.keep_centroid(face_index, c);
+        }
+        Ok(found)
+    }
+
+    /// [`Body::face_centroid`] of every face, in face order: those already kept, and the rest
+    /// measured together ([`solidcore_ops::Body::face_centroids`]: side by side on the kernel's
+    /// threads, each the same to the bit as measured alone) and kept. `None` for a face that call
+    /// gave no answer for (it was stopped, or a face's measurement panicked): ask for it alone.
+    fn face_centroids(&self, form: &OpsForm) -> Vec<Option<Result<Option<(f64, Vec3)>>>> {
+        let (body, order) = &**form;
+        let kept = self.faces_measured.centroids.lock().map(|kept| kept.clone()).unwrap_or_default();
+        let mut found: Vec<_> = (0..self.record.faces.len()).map(|i| kept.get(i).copied().flatten().map(|c| Ok(Some(c)))).collect();
+        let missing: Vec<usize> = found.iter().enumerate().filter(|(_, c)| c.is_none()).map(|(i, _)| i).collect();
+        if missing.is_empty() {
+            return found;
+        }
+        let Ok(measured) = body.face_centroids(order, &missing, FACE_CENTROID_ACCURACY) else { return found };
+        for (index, measured) in missing.into_iter().zip(measured) {
+            let measured = read_centroid(measured);
+            if let Ok(Some(c)) = measured {
+                self.keep_centroid(index, c);
+            }
+            if let Some(slot) = found.get_mut(index) {
+                *slot = Some(measured);
+            }
+        }
+        found
+    }
+
+    /// Keeps face `face_index`'s area and centroid for the next time it is asked for.
+    fn keep_centroid(&self, face_index: usize, centroid: (f64, Vec3)) {
+        if let Ok(mut kept) = self.faces_measured.centroids.lock() {
             if kept.len() <= face_index {
                 kept.resize(face_index + 1, None);
             }
             if let Some(slot) = kept.get_mut(face_index) {
-                *slot = Some(c);
+                *slot = Some(centroid);
             }
         }
-        Ok(found)
     }
 
     /// The area of face `face_index` from its exact surface and trim (#22556): solidcore's
@@ -5397,6 +5444,21 @@ impl Body {
         Ok(n.map(|n| solidcraft_kernel_api::UnitNormal { value: n.value, bound: n.bound }))
     }
 
+    /// Side edge midpoints and radius for a full round, given the two
+    /// (wall, edge) pairs and end caps in record order.
+    ///
+    /// # Errors
+    /// A mesh, invalid indices or failure to query the exact body.
+    pub fn full_round_section(&self, walls: [(usize, usize); 2], caps: [usize; 2]) -> Result<Option<([Vec3; 2], f64)>> {
+        let [a, b] = walls;
+        let side = |(face, edge)| self.edge_line(edge).map(|line| (face, edge, line.direction.into()));
+        let (Some(first), Some(second)) = (side(a), side(b)) else { return Ok(None) };
+        let form = self.exact_form("full round")?;
+        let (body, order) = &*form;
+        let section = body.full_round_section(order, [first, second], caps).map_err(|e| ops_failure("full round", e))?;
+        Ok(section.map(|s| (s.points.map(Vec3::from), s.radius)))
+    }
+
     /// The rim of faces `faces`: the edges with a face of the set on one side only, in record
     /// order ([`solidcore_ops::Body::rim_edges`]). Empty when the faces close up on their own.
     ///
@@ -5695,6 +5757,20 @@ impl Body {
         Ok(found.into_iter().map(|c| c.map(members_closest)).collect())
     }
 
+    /// [`Body::closest_to_point`] of each pair of `pairs`, its point against its one face, in
+    /// order, in one kernel call ([`solidcore_ops::Body::closest_on_faces`]): the search
+    /// structures over the whole body are made once, not once a face. `None` and stops as in
+    /// [`Body::closest_to_points`].
+    ///
+    /// # Errors
+    /// As [`Body::closest_to_points`].
+    pub fn closest_on_faces(&self, pairs: &[(usize, [f64; 3])]) -> Result<Vec<Option<solidcraft_kernel_api::MembersClosest>>> {
+        let form = self.exact_form("closest on faces")?;
+        let (body, order) = &*form;
+        let found = crate::watch::under_stop(|| body.closest_on_faces(order, pairs)).map_err(|e| ops_failure("closest on faces", e))?;
+        Ok(found.into_iter().map(|c| c.map(members_closest)).collect())
+    }
+
     /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body, proved for
     /// every point of it ([`solidcore_ops::Body::form_clearance`]). Stops with the work over this
     /// thread.
@@ -5792,8 +5868,26 @@ impl Body {
         if let Some(p) = points.iter().find(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())) {
             return Err(KernelError::Invalid(format!("point classification: the point {p} is not finite")));
         }
-        if self.mesh.is_some() || points.len() < 2 {
+        if points.len() < 2 {
             return points.iter().map(|&p| self.classify_point(p)).collect();
+        }
+        if let Some(mesh) = &self.mesh {
+            // These are the imported body's own facets. Prepare them once for the whole batch.
+            let mesh = mesh.to_mesh();
+            let boundary = cad_geom::simplify::MeshDistance::new(&mesh);
+            let tolerance = self.record.tolerance;
+            return Ok(points
+                .iter()
+                .map(|&p| {
+                    if boundary.measure(p) <= tolerance {
+                        PointClass::OnBoundary
+                    } else if mesh.contains(p) {
+                        PointClass::Inside
+                    } else {
+                        PointClass::Outside
+                    }
+                })
+                .collect());
         }
         let at: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
         // Its kernel's classes of them all, before its record is made.
@@ -5827,6 +5921,32 @@ impl Body {
         let (body, _) = &*form;
         let points = body.material_points(max).map_err(|e| ops_failure("material points", e))?;
         Ok(points.into_iter().map(Vec3::from).collect())
+    }
+
+    /// Points on every face, about `spacing` apart, each with the area of its face it stands for,
+    /// the spacing coarsened to keep to about `max` points at most
+    /// ([`solidcore_ops::Body::area_samples`]): points of the faces' own surfaces inside their
+    /// trims, exact, no mesh. A face the kernel cannot open, cut or evaluate gives none and is
+    /// listed as unsampled. Stops with the work over this thread.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a spacing that is not a length above zero or a `max` of
+    /// zero; [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body, a
+    /// record the kernel refuses and the kernel's failure.
+    pub fn area_samples(&self, spacing: f64, max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
+            return Err(KernelError::Invalid(format!("area samples: a spacing of {spacing} mm and at most {max} points")));
+        }
+        let form = self.exact_form("area samples")?;
+        let (body, order) = &*form;
+        let made = guard("area samples", || {
+            crate::watch::under_stop(|| body.area_samples(order, spacing, max)).map_err(|e| ops_failure("area samples", e))
+        })?;
+        Ok(solidcraft_kernel_api::AreaSamples {
+            spacing: made.spacing,
+            points: made.points.into_iter().map(|p| solidcraft_kernel_api::AreaSample { face: p.face, point: p.point, area: p.area }).collect(),
+            unsampled: made.unsampled,
+        })
     }
 
     /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
@@ -6299,7 +6419,11 @@ impl Body {
                     .as_ref()
                     .map(|all| std::sync::Arc::new(part.faces.iter().map(|&f| all.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
                 let history = crate::history::of_part(&part, &counts);
-                let piece = Body::from_record(part.brep)?.with_face_sources(sources).inherit_regularization_protection(self);
+                // A cut copies each face with the bound it states and proves none: a face built fast
+                // stays unchecked in its piece (#38045).
+                let unchecked = crate::rigor::unchecked_from(&history, &[self]);
+                let piece =
+                    Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_face_sources(sources).inherit_regularization_protection(self);
                 Ok(piece.with_checked_history(Some(history), &counts))
             })
             .collect()
@@ -6308,11 +6432,11 @@ impl Body {
     /// [`Body::parts`] as the kernel holding this body cuts it
     /// ([`solidcraft_kernel_api::HeldBody::parts`]): each part adopted with its history over
     /// `[self]` ([`crate::adopt::made_from`]), and with what solidcore's parts keep beside the
-    /// shape: each face's construction source, from the face of this body it is (by the
-    /// history), and this body's regularization protection. `Ok(None)` when no other kernel
-    /// holds the body or its kernel gives no answer, or one with another number of parts than
-    /// groups (logged): the record answers then. A position that is not a lump is refused as
-    /// the record path refuses it; the kernel's own refusal (or panic) is returned.
+    /// shape: each face's construction source and whether it is unchecked, from the face of this
+    /// body it is (by the history), and this body's regularization protection. `Ok(None)` when no
+    /// other kernel holds the body or its kernel gives no answer, or one with another number of
+    /// parts than groups (logged): the record answers then. A position that is not a lump is
+    /// refused as the record path refuses it; the kernel's own refusal (or panic) is returned.
     fn held_parts(&self, groups: &[Vec<usize>]) -> Result<Option<Vec<Body>>> {
         use crate::history::FaceOrigin;
         let Some(held) = self.held_body() else { return Ok(None) };
@@ -6325,7 +6449,11 @@ impl Body {
             log::warn!("the body {} holds answers {} parts for {} groups; its record answers", held.backend(), made.len(), groups.len());
             return Ok(None);
         }
-        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self)).collect::<Result<Vec<_>>>()?;
+        let still_unchecked = |part: Body| match part.history().map(|h| crate::rigor::unchecked_from(h, &[self])) {
+            Some(unchecked) => part.with_unchecked_faces(unchecked),
+            None => part,
+        };
+        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self).map(still_unchecked)).collect::<Result<Vec<_>>>()?;
         let Some(all) = self.face_sources.as_ref() else {
             return Ok(Some(parts.into_iter().map(|p| p.inherit_regularization_protection(self)).collect()));
         };
@@ -6620,8 +6748,21 @@ thread_local! {
     pub(crate) static EDGE_POINTS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
-/// rest at the evaluator's points (capped).
+/// An edge's curve as a spline's knots and homogeneous control points, when it is one.
+pub(crate) fn edge_spline(c: &Curve) -> Option<(&[f64], Vec<solidcraft_geom::bspline::HPoint>)> {
+    use solidcraft_geom::bspline::HPoint;
+    match c {
+        Curve::Spline { knots, points } => Some((knots, points.iter().map(|p| HPoint::weighted(v3(*p), 1.0)).collect())),
+        Curve::RationalSpline { knots, homogeneous } => {
+            Some((knots, homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// Points of an edge's curve over its interval: lines by their ends, the rest at the evaluator's
+/// points (capped). A spline lies within `chord` of the polyline all along it
+/// ([`solidcraft_geom::bspline::strays`]); another curve is judged at each segment's middle.
 pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
     let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
@@ -6637,6 +6778,9 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
     // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
     // round on a large part would be left as one straight segment. Below a micron, only `chord`.
+    // A segment those accept is still halved where a spline leaves it by more than `chord`
+    // elsewhere: an S-shaped stretch crosses its own chord at the middle (#37225).
+    let spline = edge_spline(e.parameters());
     let half_turn = (DISPLAY_ANGLE * 0.5).det_cos();
     // Depth first, the left half first. `done` holds the points from `t0` up to the start of the
     // segment looked at, `ahead` the points after it, the nearest last: the segment runs from the
@@ -6653,7 +6797,8 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
         // The turn between the two half chords, by the law of cosines: half the segment's own.
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
-        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let strays = || spline.as_ref().is_some_and(|(knots, ctrl)| solidcraft_geom::bspline::strays(knots, ctrl, [a, b], [pa, pb], chord));
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord || strays() {
             ahead.push((m, pm));
         } else if let Some(next) = ahead.pop() {
             done.push(next);
@@ -6877,6 +7022,20 @@ fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
     }
 }
 
+/// Whether a run supported just inside a curve leaves the part at its tip.
+///
+/// # Errors
+/// A point classification failed on one of the solids.
+pub fn leaves_support_edge<'a>(solids: impl IntoIterator<Item = &'a Body>, probes: cad_geom::plane_geom::EdgeRunProbes) -> Result<bool> {
+    solidcore_ops::measure::leaves_support_edge(solids, probes, |body, point| {
+        body.classify_point(point).map(|class| match class {
+            PointClass::Inside => solidcore_ops::PointClass::Inside,
+            PointClass::Outside => solidcore_ops::PointClass::Outside,
+            PointClass::OnBoundary => solidcore_ops::PointClass::OnBoundary,
+        })
+    })
+}
+
 /// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`
 /// leaves open beside it, each in turn on what the ones before left
 /// ([`solidcore_ops::edge_contacts::open_stretches_among`]); a mesh body among them cuts nothing.
@@ -6970,6 +7129,17 @@ mod section_tests {
         assert!(matches!(section_failure(what, solidcore_ops::Error::Unsupported("material on both sides")), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
+    }
+
+    /// Area samples asked for under a stopped token end as `Stopped`, not with the points.
+    #[test]
+    fn area_samples_stop_with_the_work_over_the_thread() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        assert!(!body.area_samples(0.5, 1000).unwrap().points.is_empty());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let made = stop.within(|| body.area_samples(0.5, 1000));
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
     }
 
     /// Cancelled and out-of-fuel work reaches the caller as `Stopped`, in the words a failure had:

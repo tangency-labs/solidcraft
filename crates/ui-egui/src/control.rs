@@ -567,7 +567,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     // The time of the readings answered ahead on a copy, before the run here (in `total_ms`).
     let mut ahead_ms = 0.0;
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
-    let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
+    let mut failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // Whether the step before left the design for the next edit to evaluate.
     let mut after_deferred = false;
@@ -599,6 +599,32 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
         let mut replay_run = false;
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
+            // The last step, a save, is written on the `save` worker as an agent's save sent alone
+            // is (`handle_saving_off_thread`): the batch is answered once it is taken up, as
+            // `batch_saved` goes on from here.
+            if i + 1 == steps.len()
+                && !timed
+                && !after_deferred
+                && active_run.is_none()
+                && let Some(save) = save_command(step)
+                && !save_waits(app)
+                && let Ok(params) = step_params(step)
+                && let Some(caller) = app.batch_save_caller.take()
+            {
+                let tail = Box::new(BatchTail {
+                    uid: app.session.uid,
+                    document_id: app.session.document_id.clone(),
+                    index: i,
+                    command: command(step).map(str::to_string),
+                    results: std::mem::take(&mut results),
+                    checkpoint,
+                    failing_before,
+                });
+                match crate::save_job::start_batch_save(app, save, params, caller, tail) {
+                    Ok(()) => return Outcome::Deferred,
+                    Err(tail) => BatchTail { results, failing_before, .. } = *tail,
+                }
+            }
             // Only where a failure can be undone: the run is run again step by step then.
             let mut deferring = defer_edits && checkpoint.is_some() && defers_to_next_edit(steps, i);
             if !after_deferred && deferring {
@@ -680,6 +706,65 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
         rows,
         clock.ms() + ahead_ms,
     ))
+}
+
+/// A batch whose last step, a save, is written on the `save` worker (`batch_steps`): what
+/// [`batch_saved`] answers it with once the save is taken up.
+pub(crate) struct BatchTail {
+    /// The design the batch runs on.
+    uid: u64,
+    document_id: String,
+    /// The save's step, and its command as the batch names it.
+    index: usize,
+    command: Option<String>,
+    /// The results of the steps before it.
+    results: Vec<Value>,
+    checkpoint: Option<u64>,
+    failing_before: solidcraft_engine::batch_failing::Before,
+}
+
+/// The reply of a batch whose last step, a save, ended with `saved`, as [`batch_steps`] gives it
+/// for a save run here: its checkpoint dropped, or the design rolled back to it when the save
+/// failed. The checkpoint is the batch's design's, in its own tab if another one is shown now.
+pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Value, String>) -> Value {
+    let BatchTail { uid, document_id, index, command, mut results, checkpoint, failing_before } = tail;
+    let owns = |session: &solidcraft_engine::Session| session.uid == uid && session.document_id == document_id;
+    let shown = owns(&app.session);
+    let restore = |app: &mut SolveApp, params: Value| {
+        if shown {
+            let (revision, selected) = (app.session.revision, app.session.selection.clone());
+            let r = app.session.execute("edit.restore_checkpoint", &params).map_err(|e| e.to_string());
+            let _ = app.after_command("edit.restore_checkpoint", &params, revision, selected, r.clone());
+            r.is_ok()
+        } else {
+            app.docs.background_mut().find(|slot| owns(&slot.session)).is_some_and(|slot| {
+                let Ok(result) = slot.session.execute("edit.restore_checkpoint", &params) else { return false };
+                if result.get("form_restored").and_then(Value::as_bool) == Some(true) {
+                    slot.clear_forms();
+                }
+                true
+            })
+        }
+    };
+    match saved {
+        Ok(v) => {
+            results.push(v);
+            if let Some(id) = checkpoint {
+                let _ = restore(app, json!({"checkpoint": id, "forget": true}));
+            }
+            let reply = json!({"completed": results.len(), "results": results, "undone": 0});
+            let owner = if shown { Some(&app.session) } else { app.docs.background().find(|session| owns(session)) };
+            match owner {
+                Some(session) => failing_before.add_to(session, reply),
+                None => reply,
+            }
+        }
+        Err(e) => {
+            let restored = checkpoint.is_some_and(|id| restore(app, json!({"checkpoint": id})));
+            let failed = json!({"index": index, "command": command, "error": e});
+            json!({"completed": index, "results": results, "failed": failed, "undone": if restored { index } else { 0 }, "rolled_back": restored})
+        }
+    }
 }
 
 /// `engine.script {commands}` (or the bare array): each step runs as `engine.execute` runs it, so
@@ -1006,9 +1091,15 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
 /// [`handle`], except that an agent's `file.save` or `file.save_as` on the desktop is written on
 /// the `save` worker the window's own Save uses (`save_job`, #29137): `Outcome::Deferred`, and
 /// `save_job::tick` answers once the save is taken up. A save the window would not start there
-/// at once runs here, as [`handle`] runs it.
+/// at once runs here, as [`handle`] runs it. So is the save an agent's `engine.batch` ends with
+/// ([`batch_steps`]): the steps before it run here, and the batch is answered once it is taken up.
 pub(crate) fn handle_saving_off_thread(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
-    let Some(command) = save_off_thread(app, req) else { return handle(app, ctx, req) };
+    let Some(command) = save_off_thread(app, req) else {
+        app.batch_save_caller = batch_saves_off_thread(app, req).then(|| crate::save_job::BatchCaller::of(app, req)).flatten();
+        let out = handle(app, ctx, req);
+        app.batch_save_caller = None;
+        return out;
+    };
     as_agent_request(
         app,
         req,
@@ -1021,24 +1112,39 @@ pub(crate) fn handle_saving_off_thread(app: &mut SolveApp, ctx: &egui::Context, 
 /// (a file operation under way, a design still rebuilding, a Form being edited) stays as it was.
 /// The agents' off-thread preference and a headless app (`apply_off_thread` unset) keep it here.
 fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str> {
-    if cfg!(target_arch = "wasm32")
-        || app.services.persist_design.is_some()
-        || app.apply_off_thread.is_none()
-        || !app.preferences.agent_off_thread
-        || !matches!(req.method.as_str(), "engine.execute" | "command")
-    {
+    if !agent_saves_off_thread(app) || !matches!(req.method.as_str(), "engine.execute" | "command") {
         return None;
     }
     let id = save_command(&req.params)?;
+    (!save_waits(app)).then_some(id)
+}
+
+/// Whether the desktop writes an agent's save on the `save` worker ([`save_off_thread`]).
+fn agent_saves_off_thread(app: &SolveApp) -> bool {
+    !cfg!(target_arch = "wasm32") && app.services.persist_design.is_none() && app.apply_off_thread.is_some() && app.preferences.agent_off_thread
+}
+
+/// Whether a save would not go straight to writing in [`SolveApp::run`]: it waits, or is refused.
+fn save_waits(app: &SolveApp) -> bool {
     let session = &app.session;
-    let waits = app.file_load_holds()
+    app.file_load_holds()
         || app.file_picker.is_some()
         || app.saving.is_some()
         || crate::edit_in_place::saving_finish_host(app)
         || session.forms_prototype.is_some()
         || session.provisional
-        || session.rechecking();
-    (!waits).then_some(id)
+        || session.rechecking()
+}
+
+/// Whether an agent's `engine.batch` may write the save it ends with on the `save` worker
+/// ([`batch_steps`] decides at that step). Not with `timings` or `profile`, which time the save
+/// as it runs here.
+fn batch_saves_off_thread(app: &SolveApp, req: &ControlRequest) -> bool {
+    if !agent_saves_off_thread(app) || req.method != "engine.batch" {
+        return false;
+    }
+    let timed = ["timings", "profile"].iter().any(|k| req.params.get(*k).and_then(Value::as_bool) == Some(true));
+    !timed && req.params.get("commands").and_then(Value::as_array).and_then(|steps| steps.last()).and_then(save_command).is_some()
 }
 
 /// The reply to an agent's save written off the window thread, as `dispatch` and
@@ -1820,6 +1926,7 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_occurrences, &b.hidden_occurrences)
             && same_items(&a.hidden_origin, &b.hidden_origin)
             && same_items(&a.hidden_sketches, &b.hidden_sketches)
+            && a.hidden_sketch_copies == b.hidden_sketch_copies
             && same_items(&a.shown_sketches, &b.shown_sketches)
             && same_items(&a.hidden_joints, &b.hidden_joints)
             && same_items(&a.hidden_joint_origins, &b.hidden_joint_origins)
@@ -2397,11 +2504,15 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     use solidcraft_engine::capture;
     let w = q.width.clamp(16.0, 8192.0) as u32;
     let h = q.height.clamp(16.0, 8192.0) as u32;
+    if q.transparent == Some(true) && q.labels.is_some() {
+        return err("ui.render: `transparent` and `labels` cannot be used together".to_string());
+    }
     match q.supersample {
         None | Some(1 | 2) => scene.supersample = q.supersample,
         Some(f) => return err(format!("`supersample` must be 1 or 2, not {f}")),
     }
     let captured = match q.labels {
+        None if q.transparent == Some(true) => capture::png_transparent(&mut scene, cam, w, h).map(|png| (png, None)),
         Some(params::RenderLabels::Bodies) => {
             capture::png_with_body_labels(session, &mut scene, cam, w, h, false).map(|(png, labels)| (png, Some(labels)))
         }
@@ -2414,7 +2525,8 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     // What drew it (gpu, gpu-software or cpu), and the warning a CPU render carries.
     let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "warning": capture::warning(png.renderer)});
     if let Some(path) = q.path {
-        if let Err(e) = vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
+        // Through vfs like a screenshot: the web app stores it or hands it out (#34697).
+        if let Err(e) = vfs::write(&path, &png.bytes) {
             return err(e);
         }
         reply["path"] = json!(path);
@@ -2684,6 +2796,9 @@ pub(crate) fn handle_background_slot(
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
+    // Links an app-only model brings into a background tab are read again later within its folders.
+    let brought_in =
+        req.app_only.then(|| request_scope_for_control(session, req).ok().flatten().map(|scope| (session.doc.links.clone(), scope))).flatten();
     let reply = if req.chat_turn.is_some() {
         let chat = shared_chat.unwrap_or(agent_chat);
         let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
@@ -2694,6 +2809,9 @@ pub(crate) fn handle_background_slot(
     } else {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
     };
+    if let Some((before, scope)) = brought_in {
+        crate::linked_source::remember_links_brought_in(&before, &session.doc.links, &scope);
+    }
     session.set_background_checks(background);
     reply
 }
@@ -2843,7 +2961,6 @@ fn background_only_refusal(id: &str) -> Option<String> {
                 | "file.revert_saved"
                 | "file.save_all"
                 | "file.send_to_slicer"
-                | "component.insert_design"
                 | "doc.recover"
                 | "view.pick"
                 | "timeline.play"
@@ -3343,7 +3460,7 @@ pub(crate) mod tests {
         let base = crate::timeline::kept_tip(&h.app.session.doc, kept[0].base).unwrap();
         assert!(base.contains("Body1 as it was saved") && base.contains("Use Rebuilt Body"), "{base}");
         assert!(crate::timeline::kept_tip(&h.app.session.doc, kept[0].remove.unwrap()).is_some());
-        assert_eq!(crate::timeline::kept_items(&h.app.session.doc, kept[0].base).len(), 1);
+        assert_eq!(crate::timeline::kept_items(&h.app.session, kept[0].base).len(), 1);
         let box1 = h.app.session.doc.features[0].id;
         assert!(crate::timeline::kept_tip(&h.app.session.doc, box1).is_none());
 
@@ -3386,6 +3503,44 @@ pub(crate) mod tests {
         assert!(!h.app.offers_rebuilt());
         h.frame();
         assert!(!h.app.offers_rebuilt());
+    }
+
+    /// #37253: a wheel whose hub and rim 0.69.0 saved as one body opens as one. The message says so with
+    /// the button that makes them two, which the menus of the steps that keep it one have too.
+    #[test]
+    fn a_body_saved_as_one_offers_its_separate_bodies() {
+        let mut h = crate::scenario::Harness::new();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+        let reply = h.app.run("doc.open", json!({"path": fixture})).unwrap();
+        h.app.home.open = false;
+        let wheels = |h: &crate::scenario::Harness| h.app.session.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).count();
+        assert_eq!(wheels(&h), 1);
+        h.app.set_status(reply["warnings"].to_string(), false);
+        crate::timeline::offer_rebuilt(&mut h.app, &reply);
+        h.frame();
+        assert!(h.app.offers_rebuilt(), "{reply}");
+        let pattern = h.app.session.doc.features.iter().find(|f| f.name == "Pat").unwrap().id;
+        let items = |h: &crate::scenario::Harness| crate::timeline::kept_items(&h.app.session, pattern).len();
+        assert_eq!(items(&h), 1);
+        let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+        let module = modules.into_iter().find(|m| m["role"] == "notices").unwrap();
+        let entries = module["root"]["kind"]["feed"]["entries"].as_array().unwrap();
+        let switch = entries
+            .iter()
+            .flat_map(|n| n["kind"]["notice"]["actions"].as_array().unwrap())
+            .find(|a| a["id"].as_str().is_some_and(|id| id.ends_with("/use_rebuilt")))
+            .unwrap();
+        h.call_queued("ui.intent", json!({"node": switch["id"], "instance": module["instance"], "act": "activate", "phase": "commit"}));
+        for _ in 0..2000 {
+            if wheels(&h) == 2 {
+                break;
+            }
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!((wheels(&h), items(&h)), (2, 0));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!((wheels(&h), items(&h)), (1, 1));
     }
 
     /// The edit window of the feature that made a kept body sends the body's name back: OK leaves the
@@ -6921,6 +7076,38 @@ pub(crate) mod tests {
         let v = vfs::scoped(Some(vfs::PathScope::new([root.clone()])), || save_screenshot(&image, Some(&outside)));
         assert!(v["ok"] == false && v["error"].as_str().is_some_and(|e| e.contains("outside the folders this agent may use")), "{v}");
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing written outside");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A model render is written through `vfs` too, so the web app stores it or hands it out as a
+    /// download instead of failing in `std::fs` (#34697). A folder the scope may only read takes
+    /// no render, which shows the write goes through `vfs::write`, not a read check and std.
+    #[test]
+    fn model_renders_are_written_through_vfs() {
+        if !crate::gpu::test_picture_renderer() {
+            return;
+        }
+        let base = vfs::temp_dir().join(format!("solidcraft-render-vfs-{}", std::process::id()));
+        let (root, read_only) = (base.join("root"), base.join("read-only"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&read_only).unwrap();
+        let scope = || Some(vfs::PathScope::new([root.clone(), read_only.clone()]).with_read_only([read_only.clone()]));
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        let mut call = |path: &std::path::Path| {
+            let (req, _rx) = ControlRequest::new("ui.render", json!({"path": path.to_string_lossy(), "width": 32, "height": 32}));
+            vfs::scoped(scope(), || match handle(&mut app, &crate::fonts::test_context(), &req) {
+                Outcome::Done(v) => v,
+                Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
+            })
+        };
+        let inside = root.join("render.png");
+        assert_eq!(call(&inside)["ok"], true);
+        assert!(image::load_from_memory_with_format(&std::fs::read(&inside).unwrap(), image::ImageFormat::Png).is_ok());
+        let v = call(&read_only.join("render.png"));
+        assert_eq!(v["ok"], false, "a folder the scope may only read takes no render: {v}");
+        assert_eq!(std::fs::read_dir(&read_only).unwrap().count(), 0, "nothing written in the read-only folder");
         let _ = std::fs::remove_dir_all(&base);
     }
 

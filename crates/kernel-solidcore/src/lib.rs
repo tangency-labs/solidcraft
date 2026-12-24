@@ -73,7 +73,7 @@ pub use splitface::{
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
-pub use swept_volume::{swept_volume, swept_volume_along};
+pub use swept_volume::{swept_parts, swept_volume, swept_volume_along, swept_volume_direct};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -162,6 +162,7 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
+pub use solidcore_ops::with_searched_sizes;
 pub use solidcore_ops::with_voids_kept;
 pub mod loft_blend;
 mod loft_centerline;
@@ -295,6 +296,7 @@ pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
+pub use blend::blend_too_large;
 pub use blend::built_fit_note;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
@@ -311,6 +313,7 @@ pub use blend::largest_fit_note;
 pub use blend::named_blend_fit;
 pub use blend::named_fit;
 pub use blend::names_largest_fit;
+pub use blend::paired_riser_rounds;
 pub use blend::scale_fit_note;
 pub use blend::sewn_seam_changing_chamfer_side;
 pub use blend::smooth_picks;
@@ -358,6 +361,7 @@ pub use body::SurfaceKind;
 pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
+pub use body::leaves_support_edge;
 pub use body::open_stretches_among;
 pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
@@ -384,6 +388,7 @@ pub use bridge::chain_closes;
 pub use bridge::curve_chain_of_edges;
 pub use bridge::frames;
 pub use bridge::frames_across;
+pub use bridge::open_loop_of_edge;
 pub use bridge::sample_grid;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
@@ -518,6 +523,7 @@ pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
+pub use loft_centerline::loft_sheet_along_centerline;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -589,6 +595,7 @@ pub use point_path::face_section_along;
 pub use point_path::path_segs;
 pub use point_path::piece_points;
 pub use point_path::piece_spans;
+pub use point_path::point_path_outline;
 pub use point_path::point_path_points;
 pub use point_path::project_onto_face;
 pub use point_path::projection_folds;
@@ -634,6 +641,9 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 /// What [`chamfers_as_before_scope`] holds.
 pub use solidcore_ops::ChamfersAsBeforeScope;
+/// `[width, asked]` of a chamfer this thread built narrower than asked, forgetting it.
+pub use solidcore_ops::blend::take_narrow_rim_chamfer;
+pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::angle_between_deg;
@@ -733,6 +743,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::record_note;
 pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
@@ -797,6 +808,8 @@ pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::RimCircle;
 pub use surface_kind::RoundFeature;
+pub use surface_kind::Terminal;
+pub use surface_kind::TerminalKind;
 pub use surface_kind::axial_face_section;
 pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;
@@ -820,6 +833,7 @@ pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::sweep_face_count;
+pub use surface_kind::terminals;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
@@ -842,6 +856,7 @@ pub use surface_trim::trim_dropped_keep;
 pub use surface_trim::trim_sheet_keep;
 pub use surface_untrim::UntrimHoles;
 pub use surface_untrim::untrim;
+pub use surfaces::SpaceLoftPoint;
 pub use surfaces::SpaceLoftSection;
 pub use surfaces::as_surface;
 pub use surfaces::copy_faces;
@@ -849,11 +864,14 @@ pub use surfaces::extend;
 pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::extrude_sheet_whole_curves;
+pub use surfaces::fill_closed_shells;
+pub use surfaces::flat_space_region;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
 pub use surfaces::loft_sheet_shaped;
+pub use surfaces::loft_sheet_space_connected;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;
@@ -870,6 +888,7 @@ pub use surfaces::reverse_faces;
 pub use surfaces::revolve_sheet;
 pub use surfaces::revolve_sheet_legacy_sides;
 pub use surfaces::revolve_sheet_whole_curves;
+pub use surfaces::space_loft_curve_point;
 pub use surfaces::space_loft_section_closed;
 pub use surfaces::stitch;
 pub use surfaces::sweep_sheet;
@@ -882,6 +901,7 @@ pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
 pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;
@@ -891,6 +911,7 @@ pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;
 pub use tolerance_heal::HealPreferenceForTests;
+pub use tolerance_heal::LoopHeal;
 pub use tolerance_heal::SeamHeal;
 pub use tolerance_heal::ToleranceHeal;
 pub use tolerance_heal::heal_curve_cusps;
@@ -949,16 +970,17 @@ pub use solidcraft_kernel_api::error::{KernelError, Result};
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
 /// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-/// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
-/// carries; `None` where it names none.
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+/// solidcore-ops' (the status a generic kernel failure stands for, `generic_status`, and the one
+/// a `BlendFailed` stands for) that a refusal carries; `None` where it names none.
 pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
     use solidcore_ops::Error as Ops;
     use solidcraft_smlib::Error as SmError;
     let status = match error {
-        SmError::Status(s)
-        | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
-        | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+        SmError::Status(s) => Some(*s),
+        SmError::Refused(ops) | SmError::RefusedWithDiagnostic { refusal: ops, .. } => match ops {
+            Ops::BlendFailed { status, .. } => Some(*status),
+            ops => ops.generic_status(),
+        },
         _ => None,
     };
     let offset = match error {
@@ -976,9 +998,9 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
     let solidcore_ops::Error::OffsetRefused { why, .. } = refusal else { return None };
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,
-        Why::EdgeVanishes => Cause::EdgeVanishes,
+        Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
         Why::LoopsCross { .. } => Cause::LoopsCross,
-        Why::LoopGapUncertified => Cause::LoopGap,
+        Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
         _ => return None,

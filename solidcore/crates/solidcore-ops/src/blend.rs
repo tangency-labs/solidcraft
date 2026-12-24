@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
 use solidcore::blend::blend_corner::mixed_saddle::{
-    curved_rim_plan, mixed_saddle_plan, MixedSaddlePlan,
+    curved_rim_plan, leaning_rim_plan, mixed_saddle_plan, MixedSaddlePlan,
 };
 use solidcore::blend::blend_corner::rollover::{
     chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain,
@@ -63,15 +63,17 @@ use solidcore::blend::chain_seams::{
     sphere_seam_turns_off_corners, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
-    faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
+    faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
+    wedge_at_middle,
 };
 use solidcore::blend::contact_crossings::{may_cross_seams, split_at_contact_crossings};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
+pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
-    FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -84,8 +86,10 @@ use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
 };
 use solidcore::blend::round_room::rounds_cross;
+use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls,
+    band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
+    with_band_seams, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -107,27 +111,33 @@ use solidcore::topology::Snapshot;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
-use crate::error::status;
+use crate::body::{
+    finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
+};
+use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod apex_cone;
 mod attempt_features;
+mod ball_filled;
 mod band_features;
 mod bore_cone;
 mod carry_on;
 mod consume;
 mod exact_round;
+mod fill_past_flat;
 mod past_opening;
 mod past_voids;
 mod resize;
 mod rim_cone;
 mod room;
 mod round_into_wall;
+mod taken_whole;
 mod wall_carried_down;
 pub use band_features::BandFeatureKind;
+pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
@@ -139,7 +149,7 @@ pub use resize::{
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
 pub use solidcore::blend::fit_search::{
-    fit_step, largest_that_fits, FitRefusal, FitSearch, FIT_CANDIDATES,
+    fit_step, largest_that_fits, largest_that_fits_near, FitRefusal, FitSearch, FIT_CANDIDATES,
 };
 
 /// A fillet chain removed from a copy, with the input record entities that survive the edit.
@@ -434,6 +444,32 @@ pub struct BlendOptions {
     /// changed (a second pass, an end piece), checks its own input. `false` (the default):
     /// the input is checked.
     pub input_checked: bool,
+    /// Build only a pair of equal rounds that consumes the riser between their treads
+    /// (`docs/generic-blend.md`), and refuse anything else with [`Error::NoRoom`]. The pair
+    /// places a round elsewhere than the ordinary blend does, so a caller asks for it only once
+    /// every ordinary way it has, its own retries included, has refused. `false` (the default):
+    /// the ordinary blend.
+    pub paired_riser: bool,
+    /// (tangency-labs/solidcore#3466) Build a convex blend refused as running into an open run
+    /// of walls all square to its face, that its edge runs into at its end, cut off by those
+    /// walls carried on ([`round_into_wall::blend_into_walls`]), as the last answer to the
+    /// refusal. For a caller's own last try, once its other answers to the refusal (a blend of
+    /// the edges one at a time, a face carried on) refuse too. `false` (the default): refused,
+    /// as before, and counted ([`square_wall_refusals`]).
+    pub square_wall_runs: bool,
+}
+
+/// [`square_wall_refusals`].
+static SQUARE_WALL_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times a blend asked without [`BlendOptions::square_wall_runs`] came to a refusal the
+/// option answers, on any thread of this process since it started. Up to the first of them a
+/// blend asked with the option does what one asked without it does, so a caller whose blend was
+/// refused while this did not change has its last try's answer already: the same refusal. (A
+/// blend on another thread can only change it needlessly, for one more try.)
+#[must_use]
+pub fn square_wall_refusals() -> u64 {
+    SQUARE_WALL_REFUSALS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far
@@ -447,6 +483,19 @@ pub enum EdgeOverflow {
     /// The round rolls past the far edge on the face continued and is trimmed at its crease
     /// with the face beyond, swallowing the edge (how designs saved before #30466 were built).
     RollPast,
+    /// As [`Self::KeepEdges`], and a concave round, alone or of several edges, whose contact line
+    /// leaves its face partway across a sharp convex edge and comes back across it rolls on that
+    /// edge between the two crossings, where it is refused without (#16948). Asked only to build
+    /// again a round that was refused and left such a ride out ([`edge_rides_left`]): a round
+    /// that builds without it keeps its result.
+    RideEdges,
+}
+
+impl EdgeOverflow {
+    /// Whether a lone round keeps the far edge of a face it is bigger than.
+    fn keeps_edges(self) -> bool {
+        self != Self::RollPast
+    }
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -936,6 +985,7 @@ fn narrowed(s: &FilletSession<'_>, error: Error) -> Error {
         {
             Error::FaceClosesToPoint {
                 at: Some([p.x, p.y, p.z]),
+                walls_gap: s.narrowing_walls_gap(),
             }
         }
         _ => error,
@@ -1354,12 +1404,31 @@ struct ConcaveTrim {
     auto_turn_asked: std::cell::Cell<bool>,
     /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
     met_a_turn: std::cell::Cell<bool>,
+    /// What a session of the blend noted of polygon faces its blends take whole
+    /// ([`PolygonLimit`]).
+    limit: std::cell::Cell<PolygonLimit>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
+    /// The pieces of the chain taken off the seams between them ([`off_short_seam_pieces`]).
+    pieces: PieceLength,
     /// Its sessions build an End across a notch split along the notch's line
     /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
     /// ([`SplitEnds`]).
-    split_ends_at_notches: bool,
+    split_ends: SplitEnds,
+    /// Its concave rounds ride a sharp edge partway ([`EdgeOverflow::RideEdges`]).
+    ride_edges: bool,
+}
+
+/// What the sessions of a blend noted of the polygon faces its blends take whole
+/// ([`taken_whole::at_limit_apart`]).
+#[derive(Clone, Copy, Default)]
+struct PolygonLimit {
+    /// Refused for taking them whole exactly at their limit, within the edges' tolerance
+    /// ([`FilletSession::polygons_taken_at_their_limit`]).
+    at: bool,
+    /// Some taken nearly whole, within the fit margin of the limit
+    /// ([`FilletSession::polygons_near_their_limit`]).
+    near: bool,
 }
 
 impl ConcaveTrim {
@@ -1391,36 +1460,100 @@ impl ConcaveTrim {
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
+            limit: std::cell::Cell::new(PolygonLimit::default()),
             keep_edges: true,
-            split_ends_at_notches: false,
+            pieces: PieceLength::Short,
+            split_ends: SplitEnds::No,
+            ride_edges: false,
         }
+    }
+
+    /// This trim, its rounds riding edges where `overflow` asks for it.
+    fn riding(mut self, overflow: EdgeOverflow) -> Self {
+        self.ride_edges = overflow == EdgeOverflow::RideEdges;
+        self
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
     fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
-        self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self.keep_edges = overflow.keeps_edges();
+        self
+    }
+
+    /// This trim, its blend's concave edges each one edge across the seams that split them.
+    fn off_seams(mut self) -> Self {
+        self.pieces = PieceLength::AnyConcave;
         self
     }
 
     /// This trim, its sessions splitting an End at a notch as `split` says.
     fn splitting(mut self, split: SplitEnds) -> Self {
-        self.split_ends_at_notches = split == SplitEnds::AtNotches;
+        self.split_ends = split;
         self
     }
 
     /// Runs `f` with the concave-overflow trim on; if a session took that trim and then failed
     /// (other than cancellation or fuel exhaustion), runs `f` again with the trim off on the
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
-    /// failure).
+    /// failure). All of it once more at a looser tolerance where that is what is left to try
+    /// ([`or_at_a_looser_tolerance`]).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        let trim = Self::on();
-        match f(&trim) {
-            Err(e)
-                if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-            {
-                f(&Self::with(false))
+        or_at_a_looser_tolerance(|| {
+            let trim = Self::on();
+            match f(&trim) {
+                Err(e)
+                    if trim.taken.get()
+                        && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                {
+                    f(&Self::with(false))
+                }
+                other => other,
             }
-            other => other,
+        })
+    }
+}
+
+/// Whether a try of a round of varying radius runs it on past its ends to the curved sides that
+/// come back there, and whether a pass of it was run on so ([`or_without_rim_reach`]).
+struct RimReach {
+    on: bool,
+    taken: std::cell::Cell<bool>,
+}
+
+impl RimReach {
+    /// Runs `f` in this mode, noting whether it ran a round on so.
+    fn run<T>(&self, k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let (out, taken) = k.with_rim_reach(self.on, f);
+        self.taken.set(self.taken.get() || taken);
+        out
+    }
+}
+
+/// `run`, and once more on the untouched body with no round run on to a curved side at its ends
+/// ([`Kernel::with_rim_reach`]), where the first run took that and was refused: a round of
+/// varying radius can build only without it, as 0.70.0 built it (tangency-labs/solidcraft#38310).
+/// When the second is refused too, the first refusal stands. One that builds is built as before.
+fn or_without_rim_reach<T>(run: impl Fn(&RimReach) -> Result<T>) -> Result<T> {
+    let mode = |on| RimReach {
+        on,
+        taken: std::cell::Cell::new(false),
+    };
+    let first = mode(true);
+    let refused = match run(&first) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Err(e) if first.taken.get() => e,
+        other => return other,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match crate::attempts::run("ops.blend.without_rim_reach", || run(&mode(false))) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
         }
     }
 }
@@ -1806,9 +1939,10 @@ fn pass_split_at_contact_crossings(
     }
     b.with_rollback(
         |b| {
-            let Some(pieces) = split_at_contact_crossings(k, b, p.edges, radii)? else {
+            let Some(split) = split_at_contact_crossings(k, b, p.edges, radii)? else {
                 return Ok(None);
             };
+            let pieces = split.pieces;
             // a crossing the edit made no vertex at (within an end vertex's tolerance) splits
             // nothing: no pass again
             if pieces.iter().all(|each| each.len() < 2) {
@@ -1835,7 +1969,12 @@ fn pass_split_at_contact_crossings(
                 ..p.clone()
             };
             let mut stopped = Stopped::default();
-            Ok(Some(pass(k, b, again, &mut stopped)?))
+            // the creases the pieces roll over, their contacts lying past them, taken as tangent
+            // by the roll-over for this pass alone (`Kernel::rolled_creases`)
+            let before = std::mem::replace(&mut k.rolled_creases, split.rolled_creases);
+            let made = pass(k, b, again, &mut stopped);
+            k.rolled_creases = before;
+            Ok(Some(made?))
         },
         |r| matches!(r, Ok(Some(Ok(_)))),
     )
@@ -1909,7 +2048,11 @@ fn pass_on(
         s.set_keep_edges(p.trim.keep_edges);
         // read as the corners are made: an End split at a notch, only on a round's second try
         // (#34108, [`SplitEnds`])
-        s.set_split_ends_at_notches(p.trim.split_ends_at_notches);
+        s.set_split_ends_at_notches(p.trim.split_ends == SplitEnds::AtNotches);
+        // read as the blends are prepared
+        if tolerance_try() == ToleranceTry::Looser {
+            s.set_tolerance_factor(LOOSER);
+        }
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
         // read as the corners are made
@@ -1989,6 +2132,7 @@ fn pass_on(
         }
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
+        s.set_ride_edges(p.trim.ride_edges);
         let call = SessionCall {
             corner,
             patches: p.patches,
@@ -1997,7 +2141,10 @@ fn pass_on(
         let ran = match step {
             // the marks go with the session: read them before it drops
             Ok(Ok(set_back)) => match s.do_filleting(k, None) {
-                Ok(()) => s.corner_patch_faces().map(|marked| Ok((set_back, marked))),
+                Ok(()) => {
+                    note_carried_past(s.size_carried_past());
+                    s.corner_patch_faces().map(|marked| Ok((set_back, marked)))
+                }
                 Err(e) => {
                     if p.overflow.is_some()
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
@@ -2044,12 +2191,19 @@ fn pass_on(
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
         }
+        if s.left_an_edge_ride() {
+            RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
+        }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
         }
         if s.met_a_turn() {
             p.trim.met_a_turn.set(true);
         }
+        let mut limit = p.trim.limit.get();
+        limit.at |= s.polygons_taken_at_their_limit();
+        limit.near |= s.polygons_near_their_limit();
+        p.trim.limit.set(limit);
         ran
     };
     let (set_back, marked) = match done? {
@@ -2387,8 +2541,9 @@ fn take_first_pass_faces(b: &mut Brep) -> solidcore::Result<Vec<MadeBlendFace>> 
     Ok(found)
 }
 
-/// A planner of [`mixed_saddle_passes`]: [`mixed_saddle_plan`] before the single pass,
-/// [`curved_rim_plan`] after every other route refused ([`curved_rim_in_passes`]).
+/// A planner of [`mixed_saddle_passes`]: [`mixed_saddle_plan`], then [`leaning_rim_plan`]
+/// before the single pass, [`curved_rim_plan`] after every other
+/// route refused ([`curved_rim_in_passes`]).
 type SaddlePlanner =
     fn(&Kernel, &mut Brep, &[EdgeId], &[f64]) -> solidcore::Result<MixedSaddlePlan>;
 
@@ -2397,7 +2552,8 @@ type SaddlePlanner =
 /// edges or mitres continuing its wall edges. A rim built first keeps the caller's turns at
 /// its other corners; with a swept turn asked anywhere a mitre plan is not taken (`None`), as
 /// a swept rim corner at a picked wall leaves no mitre to continue. Arc plans mitre their
-/// isolated first edges.
+/// isolated first edges. A rim between leaning walls is a blend of its own, built with every
+/// route one asked alone has ([`blend_on_body_inner`]).
 #[allow(clippy::too_many_arguments)]
 fn mixed_saddle_passes(
     k: &mut Kernel,
@@ -2433,28 +2589,79 @@ fn mixed_saddle_passes(
         (Turn::Mitre, Vec::new())
     };
     let outer_log = k.blend_face_log.take();
-    if outer_log.is_some() {
+    if outer_log.is_some() || plan.first_alone() {
         k.blend_face_log = Some(BlendFaceLog::default());
     }
-    let first_res = pass_or_refuse(
-        k,
-        b,
-        together(
-            &first_edges,
-            Section::Round(&first_sizes),
-            first_turn,
-            &first_turns,
+    let first_res = if plan.first_alone() {
+        let first_picks = plan.first_picks();
+        let list = b.edge_list();
+        let at: Vec<usize> = first_edges
+            .iter()
+            .filter_map(|e| list.iter().position(|x| x == e))
+            .collect();
+        let turns: Vec<EdgeTurn> = first_picks
+            .iter()
+            .filter_map(|&i| edge_turns.get(i).copied())
+            .collect();
+        let mut first_crossing = Vec::new();
+        let rim = blend_on_body_inner(
+            k,
+            b,
+            None,
+            Blend::Round,
+            &at,
+            &first_sizes,
+            &turns,
             &[],
-            options.contract,
+            Corners::Filled,
+            options,
+            &mut first_crossing,
+            Some(expect),
+            false,
             trim,
-        ),
-    );
-    let first_log = std::mem::replace(&mut k.blend_face_log, outer_log);
+        );
+        for [a, z] in first_crossing {
+            if let (Some(&oa), Some(&oz)) = (first_picks.get(a), first_picks.get(z)) {
+                crossing.push([oa, oz]);
+            }
+        }
+        rim.map(|rim| {
+            rim.map(|rim| {
+                for (&pick, was_dropped) in first_picks.iter().zip(rim.dropped) {
+                    if let (true, Some(flag)) = (was_dropped, dropped.get_mut(pick)) {
+                        *flag = true;
+                    }
+                }
+                k.blend_face_log
+                    .iter()
+                    .flat_map(|log| log.sessions.iter().flatten())
+                    .map(|made| made.face)
+                    .collect::<Vec<FaceId>>()
+            })
+        })
+    } else {
+        pass_or_refuse(
+            k,
+            b,
+            together(
+                &first_edges,
+                Section::Round(&first_sizes),
+                first_turn,
+                &first_turns,
+                &[],
+                options.contract,
+                trim,
+            ),
+        )
+        .map(|made| made.map(|made| made.faces))
+    };
+    let logged = outer_log.is_some();
+    let first_log = std::mem::replace(&mut k.blend_face_log, outer_log).filter(|_| logged);
     let first_made = match first_res? {
-        Ok(made) => made,
+        Ok(faces) => faces,
         Err(e) => return Ok(Some(Err(e))),
     };
-    let Some(second) = plan.prepare_second_pass(k, b, &first_made.faces)? else {
+    let Some(second) = plan.prepare_second_pass(k, b, &first_made)? else {
         return Ok(Some(Err(Error::NoRoom)));
     };
     for pick_idx in second.dropped_picks {
@@ -2582,9 +2789,10 @@ fn mixed_saddle_passes(
 /// before the round it meets there. Each other asked edge is then what is left of it, the
 /// edges carrying its tag, rounded at its size in a second pass that is handed the faces the
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
-/// `dropped`. Two rounds coupled at a mitre or an overflowing end go first together. Where none goes
-/// first, or all do, the edges are rounded together as before. Every pass turns as `turn`. The
-/// result is `fresh`, untagged.
+/// `dropped`. Where a first round took one whole that it runs on into, all are first tried in one
+/// pass, which leaves none sharp ([`chain_as_one`]). Two rounds coupled at a mitre or an
+/// overflowing end go first together. Where none goes first, or all do, the edges are rounded
+/// together as before. Every pass turns as `turn`. The result is `fresh`, untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
 fn overflow_first(
     k: &mut Kernel,
@@ -2598,6 +2806,7 @@ fn overflow_first(
     overflowing: &[EdgeId],
     coupled: &[[EdgeId; 2]],
     dropped: &mut [bool],
+    expect: Expect,
     contract: Contract,
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Brep>> {
@@ -2729,6 +2938,20 @@ fn overflow_first(
         untagged(&mut fresh)?;
         return Ok(Ok(fresh));
     }
+    // the picks a round of a lead edge runs on into, and the input for them all in one pass where
+    // it takes one of them whole. Failing to tell is none, a cancel aside
+    let run_on = match rounds_run_into(k, &mut fresh, &again, sizes, &goes_first) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        run_on => run_on.unwrap_or_default(),
+    };
+    let mut whole = if run_on.is_empty() {
+        None
+    } else {
+        match brep_copy(k, &fresh) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            copy => copy.ok().map(|copy| (copy, k.blend_face_log.clone())),
+        }
+    };
     let lead_pass = together(
         &lead,
         section(&lead_sizes),
@@ -2756,6 +2979,27 @@ fn overflow_first(
             }
         }
         if !left {
+            let taken = if run_on.contains(&i) {
+                whole.take()
+            } else {
+                None
+            };
+            if let Some((whole, log)) = taken {
+                // the faces logged so far are the first round's, given up if the one pass builds
+                let first_log = std::mem::replace(&mut k.blend_face_log, log);
+                let note = crate::session::note();
+                let all = (edges, sizes, edge_turns);
+                match chain_as_one(k, b, whole, all, section, turn, expect, contract, trim)? {
+                    Ok(Some(made)) => {
+                        dropped.fill(false);
+                        return Ok(Ok(made));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Ok(Err(e)),
+                }
+                k.blend_face_log = first_log;
+                crate::session::note_back(note);
+            }
             if let Some(flag) = dropped.get_mut(i) {
                 *flag = true;
             }
@@ -2776,8 +3020,73 @@ fn overflow_first(
             return Ok(Err(e));
         }
     }
+    // only of rounds that are built: a refusal above keeps its own reason, which other
+    // constructions of the blend are tried for
+    if dropped.contains(&true) {
+        let sharp = solidcore::blend::run_out::leaves_sharp(k, b, edges, sizes, dropped)?;
+        if let Some(&e) = sharp.and_then(|i| edges.get(i)) {
+            let at = edge_end_points(b, e)?.map(|[p, q]| {
+                let mid = p + (q - p) * 0.5;
+                [mid.x, mid.y, mid.z]
+            });
+            return Ok(Err(Error::StripEdgeLeftSharp { at }));
+        }
+    }
     untagged(&mut fresh)?;
     Ok(Ok(fresh))
+}
+
+/// The picks `all` (edges of `b`, sizes, turns) in one pass on `whole` (the untouched input, a
+/// copy in `b`'s order), where the round going first took a pick whole that it runs on into
+/// ([`rounds_run_into`]): a ball rolled along both leaves neither sharp (#37198). The result is
+/// untagged and has passed the operation's own check. `None` where the pass or that check fails.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+#[allow(clippy::too_many_arguments)] // as overflow_first
+fn chain_as_one(
+    k: &mut Kernel,
+    b: &Brep,
+    mut whole: Brep,
+    all: (&[EdgeId], &[f64], &[EdgeEndTurns]),
+    section: fn(&[f64]) -> Section<'_>,
+    turn: Turn,
+    expect: Expect,
+    contract: Contract,
+    trim: &ConcaveTrim,
+) -> solidcore::Result<Result<Option<Brep>>> {
+    let (edges, sizes, edge_turns) = all;
+    let (order, copied) = (b.edge_list(), whole.edge_list());
+    let again: Option<Vec<EdgeId>> = edges
+        .iter()
+        .map(|e| {
+            let at = order.iter().position(|x| x == e)?;
+            copied.get(at).copied()
+        })
+        .collect();
+    let Some(again) = again else {
+        return Ok(Ok(None));
+    };
+    let turns: Vec<(EdgeId, EdgeEndTurns)> = again
+        .iter()
+        .copied()
+        .zip(edge_turns.iter().copied())
+        .collect();
+    let build = || {
+        let proved = proved_as_given(k, &whole, expect, contract)?;
+        let one = together(&again, section(sizes), turn, &turns, &[], contract, trim);
+        if let Err(e) = pass_or_refuse(k, &mut whole, one)? {
+            return Ok(Err(e));
+        }
+        untagged(&mut whole)?;
+        finish(k, whole, proved)
+    };
+    match build() {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => Ok(Err(e)),
+        Ok(Ok(made)) => Ok(Ok(Some(made))),
+        Ok(Err(_)) | Err(_) => Ok(Ok(None)),
+    }
 }
 
 /// What the Roll-over's second pass asked on its own is asked ([`chain_alone`]).
@@ -3513,6 +3822,36 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
+    if options.paired_riser {
+        let round = one_radius(kind, sizes)
+            && corners == Corners::Filled
+            && setbacks.is_empty()
+            && edge_turns.is_empty()
+            && !any_swept(options.turn, edge_turns);
+        return if round {
+            paired_riser(body, order, edges, sizes, options)
+        } else {
+            Err(Error::NoRoom)
+        };
+    }
+    // (not upstream, #38112) mitred equal chamfers of a corner whose third edge was chamfered
+    // before: what the concave one's fill lacks past that earlier flat, planned on the body as
+    // it is now and joined on once they are made ([`fill_past_flat`]). With such a fill both are
+    // made on a copy, installed at the end: a stop between them leaves `body` as it came in
+    let past_flats = if kind == Blend::Chamfer
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && options.chamfer_corner == ChamferCorner::Mitre
+    {
+        fill_past_flat::plan(body, order, edges, sizes)?
+    } else {
+        None
+    };
+    let given = body;
+    let (body, order) = match &past_flats {
+        Some(planned) => (&planned.body, planned.order.as_ref()),
+        None => (body, order),
+    };
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_with_swept_walls(body, order, edges, || {
             blend_impl_in(
@@ -3532,23 +3871,53 @@ fn blend_impl_tried(
     };
     // a round over a hole or boss inside its band: refused where it would lose it
     // ([`band_features`], solidcraft#33635-#33637, #36692)
-    let over = if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
-        && setbacks.is_empty()
-        && edge_turns.is_empty()
-        && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
-    {
-        // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
-        // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
-        band_features::round_over(body, order, kind, edges, sizes, |copy, copy_order| {
-            build(copy, Some(copy_order), sizes)
-        })
-    } else {
-        Ok(None)
+    let over = || {
+        if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
+            && setbacks.is_empty()
+            && edge_turns.is_empty()
+            && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
+        {
+            // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
+            // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
+            band_features::round_over(body, order, kind, edges, sizes, |copy, copy_order| {
+                build(copy, Some(copy_order), sizes)
+            })
+        } else {
+            Ok(None)
+        }
     };
-    let made = match over {
+    let made = or_size_carried_past(|| match over() {
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
         Ok(None) => held_or_one_offset(body, || build(body, order, sizes)),
+    });
+    // (not upstream) an equal chamfer refused by all of that: the half-space it takes
+    let made = match made {
+        Err(refused)
+            if kind == Blend::Chamfer
+                && setbacks.is_empty()
+                && !any_swept(options.turn, edge_turns) =>
+        {
+            // one size for all, or one an edge (checked: the refusal is not of the arguments)
+            let each: Vec<f64> = (0..edges.len())
+                .filter_map(|i| sizes.get(i).or_else(|| sizes.first()).copied())
+                .collect();
+            cut_where_refused(
+                body,
+                order,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+                refused,
+            )
+            .map(|made| Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            })
+        }
+        made => made,
     };
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
@@ -3585,6 +3954,24 @@ fn blend_impl_tried(
         },
         made => made,
     };
+    if let (Ok(blended), Some(planned)) = (&made, &past_flats) {
+        let failed = crate::session::failed_so_far();
+        let made = match crate::attempts::run_opt("ops.blend.fill_past_flat", || {
+            fill_past_flat::join(body, blended, &planned.fills, options)
+        }) {
+            Ok(Some(filled)) => filled,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            // the chamfers as they were made
+            Ok(None) | Err(_) => {
+                crate::session::failure_back(failed);
+                blended.clone()
+            }
+        };
+        planned.install(given)?;
+        return Ok(made);
+    }
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -3633,11 +4020,44 @@ fn blend_impl_tried(
     // 0.994347 (the bound 1.004347 less 0.01) where the reduced round was then built at 1.004.
     // Where the refusal carries the bound, the size built first is the search's own next under
     // it, the size that search ends on where every size under the bound builds; the estimate is
-    // built only where that one is not. Two blends more for a refusal at most, never a search.
-    let under_the_bound = below
-        .filter(|_| kind == Blend::Round && fit == FitKind::Radius)
-        .and_then(|bound| candidate_under(bound, asked, estimate));
-    for size in under_the_bound.into_iter().chain([estimate]) {
+    // built only where that one is not. Never a search.
+    // Where the rounds take a face whole, the bound itself comes first: rounds of a plate, a bar
+    // or a cube at half its width across are its full round, capsule or ball, which build at the
+    // bound and nowhere past it. It is built, and named, as a refusal shows it: at six decimals,
+    // rounded down, so the size read off the refusal is the size that built (a third of 20 shown
+    // as 6.666667 is past the bound). One blend more again, and none for a caller that searches
+    // on from the size named ([`with_searched_sizes`]).
+    let round_bound = below.filter(|_| kind == Blend::Round && fit == FitKind::Radius);
+    let at_the_bound = round_bound
+        .filter(|_| {
+            why == Some(RoomReason::FaceConsumed)
+                && corners == Corners::Filled
+                && !SEARCHED_SIZES.with(std::cell::Cell::get)
+        })
+        .and_then(shown_below)
+        .filter(|&size| size > estimate && size < asked);
+    let under_the_bound = round_bound.and_then(|bound| candidate_under(bound, asked, estimate));
+    // (#31451) and, once the caller's own check has refused one of those builds, the search's
+    // grid point next under the estimate: that check can refuse a knife-edge just under the
+    // bound (a corner piece thinner than about 1e-4) where the next grid size passes it. Four
+    // blends more for a refusal at most, never a search.
+    // A size that reads as the size asked to six decimals, which is how an application words it
+    // ("5" for 4.9999999), would offer the size just refused: it is not named, and where neither
+    // is any other the grid point next under the size asked is built instead.
+    let is_smaller = |size: &f64| *size < asked && !reads_alike(*size, asked);
+    let mut sizes_tried: Vec<f64> = at_the_bound
+        .into_iter()
+        .chain(under_the_bound)
+        .chain([estimate])
+        .filter(is_smaller)
+        .collect();
+    if sizes_tried.is_empty() {
+        sizes_tried.extend(candidate_under(asked, asked, 0.0).filter(is_smaller));
+    }
+    let mut kept_refused = false;
+    let mut next = 0;
+    while let Some(&size) = sizes_tried.get(next) {
+        next += 1;
         // on a copy: a blend that builds changes the body it is given
         let copied = match order {
             Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
@@ -3650,10 +4070,36 @@ fn blend_impl_tried(
         let each = vec![size; sizes.len()];
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
-        let verified = build(&copy, mapped.as_ref(), &each);
+        // as the blend asked was built, its retry with one offset included: a size that builds
+        // only so is one that builds. How narrow it came out is not noted: the copy is dropped
+        let verified = not_noting_narrow_rims(|| {
+            held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+        });
         tried.end(&verified);
         match verified {
-            Ok(_) => return Err(too_large(size, true)),
+            // A size named is one the caller keeps: where it judges a result as it keeps it
+            // (`BlendOptions::judge`), its verdict on this build decides too. The blend itself
+            // takes a judge's pass and leaves a fail to the level-2 check, so a size whose
+            // build the caller's own check refuses would otherwise be named (#31451: 4.999943
+            // offered, then refused by the application's check). It is asked apart from this
+            // thread, as the blend asks it: its own calls would take the refusal's code.
+            Ok(_) => {
+                let kept_fails = match options.judge {
+                    Some(judge) => judged_between_calls(copy, judge)? == Some(false),
+                    None => false,
+                };
+                if !kept_fails {
+                    return Err(too_large(size, true));
+                }
+                if !kept_refused {
+                    kept_refused = true;
+                    if let Some(under) =
+                        candidate_under(estimate, asked, 0.0).filter(|c| !sizes_tried.contains(c))
+                    {
+                        sizes_tried.push(under);
+                    }
+                }
+            }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             // not built at this size: the next, or no size
             Err(_) => {}
@@ -3813,9 +4259,107 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// `size` rounded down to the six decimals a refusal shows it with: the largest number of six
+/// decimals not past it, but for the rounding `size` was computed with (half of 20 comes as
+/// 9.999999999999998, and is 10). `None` where that is not a positive number.
+#[expect(
+    clippy::float_arithmetic,
+    reason = "a size as it is written, not geometry"
+)]
+fn shown_below(size: f64) -> Option<f64> {
+    let nearest: f64 = format!("{size:.6}").parse().ok()?;
+    let shown = if nearest - size > 1e-9 {
+        format!("{:.6}", nearest - 1e-6).parse().ok()?
+    } else {
+        nearest
+    };
+    (shown.is_finite() && shown > 0.0).then_some(shown)
+}
+
+thread_local! {
+    /// [`with_searched_sizes`] is running on this thread.
+    static SEARCHED_SIZES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with a round it makes on this thread refused as too large naming the size a search for
+/// the largest that fits starts from and ends on ([`largest_that_fits`]: the next of its sizes
+/// under the bound, or the kernel's estimate), never the bound itself: for a caller that reduces
+/// a round to fit from the size its refusal names, whose result is saved with designs and so
+/// must not follow what a refusal suggests to a reader.
+pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SEARCHED_SIZES.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SEARCHED_SIZES.with(|c| c.replace(true)));
+    f()
+}
+
 thread_local! {
     /// How many blends this thread has run keeping edges ([`edges_kept`]).
     static EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// The least size the sessions of this thread's blend built past by carrying a round on
+    /// behind a notch (`FilletSession::size_carried_past`), with a point on its edge.
+    static CARRIED_PAST: std::cell::Cell<Option<(f64, Option<Vec3>)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Notes `size` in [`CARRIED_PAST`] where it is the least so far.
+fn note_carried_past(size: Option<(f64, Option<Vec3>)>) {
+    if let Some(size) = size {
+        CARRIED_PAST.with(|c| {
+            if c.get().is_none_or(|least| size.0 < least.0) {
+                c.set(Some(size));
+            }
+        });
+    }
+}
+
+/// `run`; where it fails without naming a size, though a session of it built a blend with a
+/// round carried on behind a notch (its result was then found unusable, or a hole lost), the
+/// refusal for its size that round would have had without that: too large, with the kernel's
+/// estimate.
+fn or_size_carried_past(run: impl FnOnce() -> Result<Blended>) -> Result<Blended> {
+    let was = CARRIED_PAST.with(|c| c.replace(None));
+    let made = run();
+    let size = CARRIED_PAST.with(|c| c.replace(was));
+    let sized = matches!(made, Err(Error::TooLarge { size, .. }) if size > 0.0);
+    match (made, size) {
+        (Err(e), Some((size, at)))
+            if !sized
+                && !matches!(
+                    e,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+        {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                at: at.map(|p| [p.x, p.y, p.z]),
+                face: None,
+                why: None,
+                builds: false,
+                below: None,
+            })
+        }
+        (Ok(made), size) => {
+            // a blend that is a step of another one: what it carried on is that one's too
+            note_carried_past(size);
+            Ok(made)
+        }
+        (made, _) => made,
+    }
+}
+
+thread_local! {
+    /// How many fillet sessions of this thread left a ride out ([`edge_rides_left`]).
+    static RIDES_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -3858,6 +4402,15 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
 #[must_use]
 pub fn edges_kept() -> u64 {
     EDGES_KEPT.with(std::cell::Cell::get)
+}
+
+/// How many of this thread's fillet sessions judged a concave round's contact line as running
+/// off its face where [`EdgeOverflow::RideEdges`] may roll the ball on the edge it leaves across
+/// (a count that only grows). A caller whose blend was refused and sees the count unchanged knows
+/// that asking for [`EdgeOverflow::RideEdges`] gives the same refusal.
+#[must_use]
+pub fn edge_rides_left() -> u64 {
+    RIDES_LEFT.with(std::cell::Cell::get)
 }
 
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
@@ -3917,11 +4470,97 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
     (made, left)
 }
 
+/// Which try at a blend this thread is in ([`or_at_a_looser_tolerance`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToleranceTry {
+    /// None yet: outside the blend.
+    Outside,
+    /// The first, at the tolerance worked out from the edges.
+    First,
+    /// The second, at [`LOOSER`] times it.
+    Looser,
+}
+
+/// How much looser the second try of [`or_at_a_looser_tolerance`] is: the factor the first
+/// already has over how accurately the edges are known (`TOL_FACTOR`), once more. The edges and
+/// vertices it leaves stay some 16 times the body's tolerance, far inside the check's bound on
+/// them (1000 times).
+const LOOSER: f64 = 4.0;
+
+thread_local! {
+    static TOLERANCE_TRY: std::cell::Cell<ToleranceTry> =
+        const { std::cell::Cell::new(ToleranceTry::Outside) };
+}
+
+fn tolerance_try() -> ToleranceTry {
+    TOLERANCE_TRY
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(ToleranceTry::First)
+}
+
+/// `run` in the try `state`, the state before put back after it.
+fn in_tolerance_try<T>(state: ToleranceTry, run: impl FnOnce() -> T) -> T {
+    let was = TOLERANCE_TRY.try_with(|c| c.replace(state));
+    let made = run();
+    if let Ok(was) = was {
+        let _ = TOLERANCE_TRY.try_with(|c| c.set(was));
+    }
+    made
+}
+
+/// Whether `e` is how a blend is refused whose pieces miss each other at a corner: the corner's
+/// edges are not made, or the body they leave is not closed or not valid.
+fn apart_at_a_corner(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::BlendFailed {
+            class: solidcore::error::ErrorKind::CornerEdgesNotComputed,
+            ..
+        } | Error::NotSolid
+            | Error::NotSolidBecause(crate::SolidTest::PointersInvalid | crate::SolidTest::Invalid)
+    )
+}
+
+/// (not upstream, tangency-labs/solidcraft#36577) `run`, a whole blend; where it is refused
+/// because its pieces miss each other at a corner ([`apart_at_a_corner`]), once more with its
+/// blends approximated to [`LOOSER`] times the tolerance. Two edges of a body meet to within
+/// their own tolerances only, and their blends' ends miss each other by several times that: on
+/// the rim of a thickened loft split along its sides, by 8.3e-5 mm where 7.4e-5 mm is allowed.
+/// Only a refused blend comes to it, its result passes the checks every blend's does, and where
+/// it does not build the first refusal stands. A blend inside a blend is part of its try.
+fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    if tolerance_try() != ToleranceTry::Outside {
+        return run();
+    }
+    let refused = match in_tolerance_try(ToleranceTry::First, &run) {
+        Err(e) if apart_at_a_corner(&e) => e,
+        other => return other,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match in_tolerance_try(ToleranceTry::Looser, || {
+        crate::attempts::run("ops.blend.looser_tolerance", &run)
+    }) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
+}
+
 /// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`]. Every
 /// route of [`blend_routes`] runs first as it does without the split; only where they all
 /// refuse and a session saw a round whose contact may cross a seam does the blend run again
 /// with the split as the last thing tried. Where that does not build either, the first
-/// refusal stands.
+/// refusal stands, and the whole of it may be tried once more at a looser tolerance
+/// ([`or_at_a_looser_tolerance`]).
+///
+/// All of that runs with a cylinder's seam that lies inside the blend's band left where it is, as
+/// every release has built it. Where it is refused and there was such a seam, all of it runs once
+/// more with the seam taken off the chain ([`with_band_seams`], #34107). Refused both times: the
+/// first refusal, or of two size refusals the one whose largest fit is larger.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
     body: &Body,
@@ -3941,26 +4580,52 @@ fn blend_impl_in(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
         )
     };
-    if seam_split() != SeamSplit::Off {
-        return run();
+    if band_seams_asked() {
+        return or_split_at_crossings(run);
     }
-    match with_seam_split(SeamSplit::Watching(false), run) {
-        (Err(refused), SeamSplit::Watching(true))
-            if !matches!(
-                refused,
-                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-            ) =>
-        {
-            match with_seam_split(SeamSplit::Armed, run).0 {
-                Ok(made) => Ok(made),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    Err(e)
-                }
-                Err(_) => Err(refused),
+    let stops = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    match with_band_seams(false, || or_split_at_crossings(run)) {
+        (Err(refused), true) if !stops(&refused) => {
+            match with_band_seams(true, || or_split_at_crossings(run)).0 {
+                Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
+                made => made,
             }
         }
         (made, _) => made,
     }
+}
+
+/// What `run` ([`blend_routes`]) makes, and where it is refused and a session saw a round whose
+/// contact may cross a seam, what it makes with the split ([`blend_impl_in`]); the whole of it
+/// perhaps once more at a looser tolerance ([`or_at_a_looser_tolerance`]).
+fn or_split_at_crossings(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
+    or_at_a_looser_tolerance(|| {
+        if seam_split() != SeamSplit::Off {
+            return run();
+        }
+        match with_seam_split(SeamSplit::Watching(false), &run) {
+            (Err(refused), SeamSplit::Watching(true))
+                if !matches!(
+                    refused,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+            {
+                match with_seam_split(SeamSplit::Armed, &run).0 {
+                    Ok(made) => Ok(made),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => Err(e),
+                    Err(_) => Err(refused),
+                }
+            }
+            (made, _) => made,
+        }
+    })
 }
 
 /// The routes of [`blend_impl_in`], without the split's last try.
@@ -4010,6 +4675,29 @@ fn blend_routes(
                 .unwrap_or(0.0)
         })
         .collect();
+    if in_turn == InTurn::No
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && matches!(kind, Blend::Round | Blend::Chamfer)
+        && !any_swept(turn, edge_turns)
+    {
+        let asked = Asked {
+            order,
+            edges,
+            each: &each,
+            edge_turns,
+            split,
+        };
+        match crate::attempts::run_opt("ops.blend.step_ends", || {
+            step_ends_on_original(body, asked, kind, options)
+        }) {
+            Ok(Some(made)) => return Ok(made),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
     // (#24060) chamfers whose convex and concave edges meet tangentially, folding back: the
     // convex edges first, then the concave ones on what they left
     if kind == Blend::Chamfer && in_turn == InTurn::No && corners == Corners::Filled {
@@ -4153,10 +4841,11 @@ fn blend_routes(
     // (not upstream) a lone chamfer wider than a face beside its edge whose far edge is concave
     // (a low step's top edge), asked to keep edges: it runs from its distance on the wider face
     // to that far edge, before the executives carry the narrow face on under it (#27668's
-    // shelf, which a chamfer rolled past keeps)
+    // shelf, which a chamfer rolled past keeps); a straight edge's only: a rim's chamfer is the
+    // executives' where they build it, and planned past its narrow side only once they refuse
     if kind == Blend::Chamfer
         && edges.len() == 1
-        && options.edge_overflow == EdgeOverflow::KeepEdges
+        && options.edge_overflow.keeps_edges()
         && in_turn == InTurn::No
         && setbacks.is_empty()
         && corners == Corners::Filled
@@ -4170,7 +4859,10 @@ fn blend_routes(
                 &each,
                 options.contract,
                 options.judge,
-                RunOutPlan::PastNarrowSide { keep_edges: true },
+                RunOutPlan::PastNarrowSide {
+                    keep_edges: true,
+                    rims: false,
+                },
             )
         }) {
             Ok(Some(made)) => {
@@ -4221,6 +4913,21 @@ fn blend_routes(
             }
             Ok(None) | Err(_) => {}
         }
+        // two rounds on the long edges of a narrow flat strip, wider than it, where what they take
+        // off is known. Before the executives, which can build a strip between uneven corners
+        // with one of the two edges left as it was and say nothing (tangency-labs/solidcraft#36478)
+        if kind == Blend::Round {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            if let Some(blended) = blend_swallowed_strips(body, asked, kind, options)? {
+                return Ok(blended);
+            }
+        }
     }
     let mut crossing = Vec::new();
     // whether a session built an Auto turn other than as the Mitre: where none did, the blend
@@ -4229,6 +4936,9 @@ fn blend_routes(
     // whether a session came to a Turn corner, the one corner whose making reads the turns
     // ([`FilletSession::met_a_turn`])
     let met_a_turn = std::cell::Cell::new(false);
+    // whether a session refused the blend for taking polygon faces whole exactly at their
+    // limit ([`taken_whole::at_limit_apart`])
+    let limit = std::cell::Cell::new(PolygonLimit::default());
     let first = crate::attempts::run("ops.blend.session", || {
         blend_session(
             body,
@@ -4243,6 +4953,7 @@ fn blend_routes(
             &mut crossing,
             &auto_turn_asked,
             &met_a_turn,
+            &limit,
             split,
         )
     });
@@ -4282,6 +4993,7 @@ fn blend_routes(
                     &mut crossing,
                     &auto_turn_asked,
                     &met_a_turn,
+                    &limit,
                     split,
                 )
             }) {
@@ -4365,6 +5077,7 @@ fn blend_routes(
                     &mut crossing,
                     &std::cell::Cell::new(false),
                     &std::cell::Cell::new(false),
+                    &limit,
                     split,
                 );
                 tried.end(&session);
@@ -4522,6 +5235,7 @@ fn blend_routes(
                 options,
                 leaning_only,
                 split,
+                false,
             ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
@@ -4536,6 +5250,50 @@ fn blend_routes(
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
                     Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    // (not upstream) blends that take a polygon face nearly whole, a strip of it narrower than
+    // the fit margin left, which the traced build failed to make: each blend alone, the bodies
+    // intersected, which keeps the strip ([`taken_whole::at_limit_apart`]). Refusals are not
+    // this: they say what to change
+    let blended = match blended {
+        Err(failed)
+            if in_turn == InTurn::No
+                && limit.get().near
+                && matches!(kind, Blend::Round | Blend::Chamfer)
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !matches!(
+                    failed,
+                    Error::Cancelled
+                        | Error::OutOfFuel { .. }
+                        | Error::ChangedMeanwhile
+                        | Error::TooLarge { .. }
+                        | Error::NoRoom
+                ) =>
+        {
+            let note = crate::session::note();
+            match crate::attempts::run_opt("ops.blend.taken_whole_near_limit", || {
+                taken_whole::at_limit_apart(body, order, kind, edges, &each, options)
+            }) {
+                Ok(Some(made)) => {
+                    return Ok(Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made,
+                    });
+                }
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    Err(failed)
                 }
             }
         }
@@ -4581,6 +5339,26 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {}
             }
+            // (not upstream) two chamfers on the long edges of a narrow flat strip, wider than it:
+            // they meet in a crease along it, where what that takes off is known
+            // (tangency-labs/solidcraft#36478). Only here, so that chamfers that build keep their
+            // result; the rounds were tried before the executives
+            if kind == Blend::Chamfer
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && !any_swept(turn, edge_turns)
+            {
+                let asked = Asked {
+                    order,
+                    edges,
+                    each: &each,
+                    edge_turns,
+                    split,
+                };
+                if let Some(blended) = blend_swallowed_strips(body, asked, kind, options)? {
+                    return Ok(blended);
+                }
+            }
             // (not upstream) a convex blend whose bands swallow a face with two or more of its
             // edges: the blend of the part with that face taken out and its neighbours extended
             // to meet, where that lies within the part ([`consume::blend_consuming_faces`])
@@ -4617,10 +5395,14 @@ fn blend_routes(
             // (not upstream) a convex round wider than a face beside its edge whose far edge is
             // concave (a low step's top edge): the round keeps that edge, or rolled past it is
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
-            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past)
-            if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
-                let keep_edges =
-                    edges.len() == 1 && options.edge_overflow == EdgeOverflow::KeepEdges;
+            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past);
+            // a whole circular rim's round or chamfer likewise, its section turned about the
+            // rim's axis ([`solidcore::blend::rim_run_out`])
+            if matches!(kind, Blend::Round | Blend::Chamfer)
+                && in_turn == InTurn::No
+                && !any_swept(turn, edge_turns)
+            {
+                let keep_edges = edges.len() == 1 && options.edge_overflow.keeps_edges();
                 let note = crate::session::note();
                 let code = crate::session::code_now();
                 match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
@@ -4632,7 +5414,10 @@ fn blend_routes(
                         &each,
                         options.contract,
                         options.judge,
-                        RunOutPlan::PastNarrowSide { keep_edges },
+                        RunOutPlan::PastNarrowSide {
+                            keep_edges,
+                            rims: true,
+                        },
                     )
                 }) {
                     Ok(Some(made)) => {
@@ -4718,6 +5503,59 @@ fn blend_routes(
                     Ok(None) | Err(_) => crate::session::note_back(note),
                 }
             }
+            // a polygon face its blends take whole exactly at its limit (a point or a segment
+            // within the edges' tolerance): each blend alone, the bodies intersected, which
+            // builds the face's limiting topology (a roof's ridge, a pyramid's apex)
+            // ([`taken_whole::at_limit_apart`])
+            let taken_at_limit = in_turn == InTurn::No
+                && limit.get().at
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::FaceConsumed),
+                        ..
+                    }
+                );
+            if taken_at_limit {
+                // a round within the tolerance of the limit is built at it, the radius the
+                // kernel's bound names (`below`): one coincidence, the faces' rims then one
+                // edge, as at the limit itself, not two surfaces a tolerance apart that the
+                // intersection would have to tell from one. A chamfer's bound is its offset's,
+                // not its distance's: chamfers are built at their own size, their planes meeting
+                // in one line either way. Edges of several radii keep their own: the bound is
+                // one face's, and is no radius for the others
+                let one_size = each.iter().all(|r| each.first() == Some(r));
+                let at = match (&refused, kind) {
+                    (
+                        Error::TooLarge {
+                            below: Some(bound), ..
+                        },
+                        Blend::Round,
+                    ) if one_size && bound.is_finite() && *bound > 0.0 => {
+                        vec![*bound; each.len()]
+                    }
+                    _ => each.clone(),
+                };
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.taken_whole_at_limit", || {
+                    taken_whole::at_limit_apart(body, order, kind, edges, &at, options)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
             let full_round = in_turn == InTurn::No
                 && kind == Blend::Round
                 && corners == Corners::Filled
@@ -4745,7 +5583,106 @@ fn blend_routes(
                     Ok(None) | Err(_) => {}
                 }
             }
+            // (not upstream) every edge of a convex part of planes rounded where the ball fills
+            // it across (a cube at half its side, a square bar at half its width): the ball or
+            // the capsule the rounds leave ([`ball_filled::ball_filled`])
+            let filled = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::FaceConsumed),
+                        ..
+                    }
+                );
+            if filled {
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.ball_filled", || {
+                    ball_filled::ball_filled(body, order, kind, edges, &each, options)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // (tangency-labs/solidcore#3466) last, a blend running into an open run of walls
+            // all square to its face, cut off by them ([`round_into_wall::blend_into_walls`]):
+            // after every other answer, which it would otherwise take the place of
+            let square_runs = matches!(kind, Blend::Round | Blend::Chamfer)
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::FaceClosesToPoint { .. }
+                        | Error::TooLarge {
+                            why: Some(RoomReason::RunsIntoMaterial),
+                            ..
+                        }
+                );
+            if square_runs && !options.square_wall_runs {
+                SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            } else if square_runs {
+                let note = crate::session::note();
+                let asked = Asked {
+                    order,
+                    edges,
+                    each: &each,
+                    edge_turns,
+                    split,
+                };
+                match crate::attempts::run_opt("ops.blend.into_square_walls", || {
+                    square_walls(body, asked, kind, options)
+                }) {
+                    Ok(Some(made)) => return Ok(made),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
             Err(refused)
+        }
+        // the chamfers of such strips where the kernel's own came out as no closed solid, or were
+        // refused for anything else but the picks: nothing above is tried for those
+        Err(refused)
+            if kind == Blend::Chamfer
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !matches!(
+                    refused,
+                    Error::Cancelled
+                        | Error::OutOfFuel { .. }
+                        | Error::ChangedMeanwhile
+                        | Error::Argument
+                        | Error::EdgeNotBlendable { .. }
+                ) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            match blend_swallowed_strips(body, asked, kind, options)? {
+                Some(blended) => return Ok(blended),
+                None => Err(refused),
+            }
         }
         other => other,
     };
@@ -4782,6 +5719,48 @@ fn blend_routes(
         }
         other => other,
     }
+}
+
+/// The rounds of [`BlendOptions::paired_riser`].
+fn paired_riser(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    radii: &[f64],
+    options: BlendOptions,
+) -> Result<Blended> {
+    with_body("paired_riser", body, |k, b| {
+        with_made_faces(k, b, |k, b| {
+            let Some(picked) = asked_edges_on(b, order, edges) else {
+                return Ok(Err(Error::Argument));
+            };
+            let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+            {
+                let mut session = FilletSession::new(k, b)?;
+                session.prepare_per_edge_constant_radius(
+                    k,
+                    &picked,
+                    radii,
+                    &[FilletSurfaceGeneratorType::Circular],
+                    1,
+                    0.5,
+                )?;
+                if !session.consume_riser(k)? {
+                    return Ok(Err(Error::NoRoom));
+                }
+            }
+            Ok(
+                finish_under(k, std::mem::take(b), expect, options.contract)?.map(|(made, _)| {
+                    *b = made;
+                    Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made: Vec::new(),
+                    }
+                }),
+            )
+        })
+    })?
 }
 
 /// The asked blends of [`crossing_in_turns`]: the edges at `edges` (through `order`, or the
@@ -4903,8 +5882,11 @@ fn crossing_in_turns(
     // the turns in the body's order, else the other way round: the result is the same either
     // way, but where the rounds only just cross, the later turn's blend can refuse one order
     // and build the other (a round 0.01 past the size at which the bands meet)
+    // (solidcraft#37439) or build it with a speck of an edge beside the crossing: then the other
+    // order is built too, and the body with fewer edges is the answer
     let forward: Vec<usize> = (0..turns).collect();
     let backward: Vec<usize> = (0..turns).rev().collect();
+    let mut held: Option<(Body, Vec<usize>)> = None;
     for sequence in [forward, backward] {
         let turned = Turned {
             places: &places,
@@ -4918,17 +5900,50 @@ fn crossing_in_turns(
             },
             caps: None,
             whole: kind == Blend::Chamfer,
+            strips: 0,
+            measured: false,
+            alone: false,
         };
-        if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
-            body.take_from(&out);
-            return Ok(Some(Blended {
-                dropped: vec![false; edges.len()],
-                holes: Vec::new(),
-                made,
-            }));
+        let built = match in_turns(body, turned, &sequence) {
+            // the other order is only a comparison: out of work, the one already built stands
+            Err(Error::OutOfFuel { .. }) if held.is_some() => break,
+            built => built?,
+        };
+        let Some((out, made, _)) = built else {
+            continue;
+        };
+        if let Some((first, _)) = &held {
+            if out.counts()?[1] < first.counts()?[1] {
+                held = Some((out, made));
+            }
+        } else {
+            let specks = speck_edges(&out, each)? > speck_edges(body, each)?;
+            held = Some((out, made));
+            if !specks {
+                break;
+            }
         }
     }
-    Ok(None)
+    let Some((out, made)) = held else {
+        return Ok(None);
+    };
+    body.take_from(&out);
+    Ok(Some(Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
+}
+
+/// How many specks of an edge `body` has beside blends of the sizes `each`
+/// ([`solidcore::query::edge::speck_edges`]).
+///
+/// # Errors
+/// The kernel's errors from reading the body.
+fn speck_edges(body: &Body, each: &[f64]) -> Result<usize> {
+    read_body("speck_edges", body, |_, b| {
+        solidcore::query::edge::speck_edges(b, each)
+    })
 }
 
 /// (#26813) The rounds of `asked` built in two steps where their chain passes a vertex at
@@ -5288,6 +6303,9 @@ fn pinched_wall_in_turns(
             },
             caps: None,
             whole: false,
+            strips: 0,
+            measured: false,
+            alone: false,
         };
         if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
             if !body.take_from_unchanged(&out, seen) {
@@ -5455,6 +6473,9 @@ fn turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        strips: 0,
+        measured: false,
+        alone: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -5571,6 +6592,9 @@ fn sides_turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        strips: 0,
+        measured: false,
+        alone: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, ..))) => {
@@ -5594,6 +6618,18 @@ struct Turned<'a> {
     caps: Option<f64>,
     /// (#19967) Whether a later turn takes an edge only while its ends are still `body`'s.
     whole: bool,
+    /// (tangency-labs/solidcraft#36478) How many of the turns, from the first, are each the two
+    /// long edges of a strip their blends swallow ([`strips_then_the_rest`]).
+    strips: usize,
+    /// Whether what the turns after them take is measured even where the strips cut no edge back.
+    measured: bool,
+    /// Whether each turn is a blend of its own, with every route a blend asked alone has
+    /// ([`InTurn::No`]; [`square_walls`]). A turn must then ask for fewer edges than the blend
+    /// it is a turn of. A later turn takes only the asked edges themselves, their ends still
+    /// `body`'s: none that an earlier turn joined to one of them for a while (the next window's
+    /// top), and it is refused where an earlier blend took part of one (two edges with less
+    /// than the blend's size of wall between them).
+    alone: bool,
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -5668,6 +6704,9 @@ fn in_turns(
         build,
         caps,
         whole,
+        strips,
+        measured,
+        alone,
     } = turned;
     let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
@@ -5708,6 +6747,7 @@ fn in_turns(
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(t))
             .collect();
         let later = sequence.first() != Some(&t);
+        let mut cut_back = measured;
         let found = with_body("blend_in_turns", &out, |k, b| {
             let (mut at, mut sizes, mut turns_for_at, mut along) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -5718,7 +6758,7 @@ fn in_turns(
                     if picked_on(b, e).is_none_or(|(_, p)| p != i) {
                         continue;
                     }
-                    if whole
+                    if (whole || strips > 0)
                         && later
                         && !same_ends(
                             edge_end_points(b, e)?,
@@ -5726,7 +6766,23 @@ fn in_turns(
                             edge::tolerance(b, e)?,
                         )?
                     {
-                        return Ok(Ok::<_, Error>(None));
+                        if whole {
+                            return Ok(Ok::<_, Error>(None));
+                        }
+                        cut_back = true;
+                    }
+                    // the walls taken away and given back in an earlier turn join edges in one
+                    // line and part them again, each with the marks of all: the asked edge is
+                    // the one with its own ends
+                    if alone
+                        && later
+                        && !same_ends(
+                            edge_end_points(b, e)?,
+                            ends_of.get(i).copied().flatten(),
+                            edge::tolerance(b, e)?,
+                        )?
+                    {
+                        continue;
                     }
                     match build {
                         TurnBuild::Blend {
@@ -5784,6 +6840,17 @@ fn in_turns(
         let Some((at, sizes, turns_for_at, along)) = found else {
             return Ok(None);
         };
+        // past a strip's blends, an edge they cut back ends in the crease with them: its blend is
+        // kept only where it runs on there as its bar does, not where it stops at the edge's end
+        let bars = match build {
+            TurnBuild::Blend { kind, .. } if cut_back && t >= strips => {
+                let Some(volume) = volume_less_bars(&out, kind, &at, &sizes)? else {
+                    return Ok(None);
+                };
+                Some(volume)
+            }
+            _ => None,
+        };
         let turn = match build {
             TurnBuild::Sides {
                 distance,
@@ -5801,6 +6868,21 @@ fn in_turns(
                 InTurn::Yes,
             )
             .map(|()| Vec::new()),
+            TurnBuild::Blend { kind, options, .. } if t < strips => {
+                match blend_running_out(
+                    &out,
+                    None,
+                    kind,
+                    &at,
+                    &sizes,
+                    options.contract,
+                    options.judge,
+                    RunOutPlan::PastSwallowedStrip,
+                )? {
+                    Some(made) => Ok(made),
+                    None => return Ok(None),
+                }
+            }
             TurnBuild::Blend {
                 kind,
                 each: _,
@@ -5817,7 +6899,7 @@ fn in_turns(
                 &[],
                 Corners::Filled,
                 options,
-                InTurn::Yes,
+                if alone { InTurn::No } else { InTurn::Yes },
                 split,
             )
             .map(|made| made.made),
@@ -5827,6 +6909,11 @@ fn in_turns(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => return Ok(None),
         };
+        if let Some(want) = bars {
+            if !solidcore::blend::run_out::same_volume(out.volume(1e-12)?, want) {
+                return Ok(None);
+            }
+        }
         with_body("blend_in_turns", &out, |_, b| {
             let faces = b.face_list().to_vec();
             for i in &made {
@@ -5865,6 +6952,52 @@ fn in_turns(
         Ok(Ok::<_, Error>(made))
     })??;
     Ok(Some((out, made, seen)))
+}
+
+/// The volume of `body` less the bars of its edges `at` (places in its own edge list) blended at
+/// `sizes` ([`solidcore::blend::run_out::bars`]); `None` where an edge has no bar or one of them
+/// cannot be cut.
+///
+/// # Errors
+/// The kernel's errors from the plan, the booleans and the volume.
+fn volume_less_bars(body: &Body, kind: Blend, at: &[usize], sizes: &[f64]) -> Result<Option<f64>> {
+    use solidcore::blend::run_out::{bars, RunOutKind};
+    let kind = match kind {
+        Blend::Chamfer => RunOutKind::Chamfer,
+        Blend::Round => RunOutKind::Round,
+        _ => return Ok(None),
+    };
+    let whole = body.copy()?;
+    let planned = with_body("blend_bars", &whole, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = at.iter().map(|&i| native.get(i).copied()).collect();
+        Ok(Ok::<_, Error>(match picked {
+            Some(picked) => bars(k, b, &picked, kind, sizes)?,
+            None => None,
+        }))
+    })??;
+    let Some(plans) = planned else {
+        return Ok(None);
+    };
+    let mut out = whole.copy()?;
+    for p in &plans {
+        let bar = Prism::of(p).body(p)?;
+        let within = crate::boolean::boolean(whole.copy()?, bar, crate::BooleanOp::Intersect)?;
+        let Some(within) = within else {
+            return Ok(None);
+        };
+        let pieces = blend_pieces(&within, p)?;
+        if pieces.is_empty() {
+            return Ok(None);
+        }
+        for piece in pieces {
+            let Some(cut) = crate::boolean::boolean(out, piece, crate::BooleanOp::Subtract)? else {
+                return Ok(None);
+            };
+            out = cut;
+        }
+    }
+    Ok(Some(out.volume(1e-12)?))
 }
 
 /// The points of `e`'s two vertices; `None` for an edge without both.
@@ -5969,6 +7102,9 @@ fn full_round_in_turns(
         },
         caps: Some(radius),
         whole: false,
+        strips: 0,
+        measured: false,
+        alone: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -5982,6 +7118,88 @@ fn full_round_in_turns(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
+}
+
+/// The blend `kind` of `asked`, refused as running into walls all square to its face, cut off by
+/// them ([`round_into_wall::blend_into_walls`]). Edges in more than one run of joined edges (a
+/// window's top and bottom edges) are blended a run at a time on a copy of `body`, each run as a
+/// blend of its own on what the ones before it left, so the result is that of a feature per run:
+/// in the body's own edge order, whatever order they were picked in, else the other way round.
+/// `body` takes the result. `None`, `body` untouched, where no such walls are planned or a run
+/// is refused both ways.
+///
+/// # Errors
+/// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
+/// where `body` changed while this was built.
+fn square_walls(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    let blended = |made| Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    };
+    let Some(&size) = each.first() else {
+        return Ok(None);
+    };
+    let Some(run_of) = round_into_wall::separate_square_runs(body, order, edges, size)? else {
+        return Ok(round_into_wall::blend_into_walls(
+            body, order, kind, edges, each, options, false, split, true,
+        )?
+        .map(blended));
+    };
+    if each.iter().any(|&r| r != size) {
+        return Ok(None);
+    }
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    let mut by_place: Vec<(usize, usize)> =
+        places.iter().copied().zip(run_of.iter().copied()).collect();
+    by_place.sort_unstable();
+    let mut sequence: Vec<usize> = Vec::new();
+    for (_, run) in by_place {
+        if !sequence.contains(&run) {
+            sequence.push(run);
+        }
+    }
+    let turn_of: Vec<Option<usize>> = run_of.iter().copied().map(Some).collect();
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind,
+            each,
+            edge_turns,
+            options,
+            split,
+        },
+        caps: None,
+        whole: false,
+        strips: 0,
+        measured: false,
+        alone: true,
+    };
+    let backwards: Vec<usize> = sequence.iter().rev().copied().collect();
+    for sequence in [sequence, backwards] {
+        if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
+            return Ok(Some(blended(made)));
+        }
+    }
+    Ok(None)
 }
 
 /// [`blend_impl`]'s kernel session on `body`; `crossing` as [`blend_on_body`] fills it.
@@ -5999,6 +7217,7 @@ fn blend_session(
     crossing: &mut Vec<[usize; 2]>,
     auto_turn_asked: &std::cell::Cell<bool>,
     met_a_turn: &std::cell::Cell<bool>,
+    limit: &std::cell::Cell<PolygonLimit>,
     split: SplitEnds,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
@@ -6014,6 +7233,10 @@ fn blend_session(
         if trim.met_a_turn.get() {
             met_a_turn.set(true);
         }
+        let (mut all, noted) = (limit.get(), trim.limit.get());
+        all.at |= noted.at;
+        all.near |= noted.near;
+        limit.set(all);
         ran?
     };
     // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
@@ -6024,14 +7247,42 @@ fn blend_session(
     } else {
         EdgeOverflow::RollPast
     };
-    if overflow == EdgeOverflow::KeepEdges {
+    if overflow.keeps_edges() {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    let trim = ConcaveTrim::on().overflowing(overflow).splitting(split);
+    let trim = ConcaveTrim::on()
+        .overflowing(overflow)
+        .splitting(split)
+        .riding(options.edge_overflow);
     let tried = crate::attempts::begin("ops.session.run");
-    let first = run(crossing, &trim);
-    tried.end(&first);
-    match first {
+    let built = run(crossing, &trim);
+    tried.end(&built);
+    // A blend whose rail leaves its face where a seam splits its concave edge: built once more
+    // with the edge whole, since the walls past the face trim one blend, not two joined there
+    // (solidcraft#32172). Refused too, the larger of the two sizes is named.
+    let mut whole = None;
+    if let Err(Error::TooLarge {
+        why: Some(RoomReason::RailLeavesFace),
+        ..
+    }) = &built
+    {
+        if split_by_seams(body, order, edges, each)? {
+            let mut crossed = Vec::new();
+            let trim = ConcaveTrim::on()
+                .overflowing(overflow)
+                .splitting(split)
+                .off_seams();
+            match crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim)) {
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(e) => whole = Some(e),
+                made => {
+                    *crossing = crossed;
+                    return made;
+                }
+            }
+        }
+    }
+    let made = match built {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface
         // overflow, as a session reported taking it) that then failed: the blend without that
         // trim on the untouched `body`, so it is refused as before the trim, never worse (a
@@ -6048,6 +7299,50 @@ fn blend_session(
             })
         }
         other => other,
+    };
+    match (made, whole) {
+        (Err(e), Some(whole)) => Err(larger_fit(e, whole)),
+        (made, _) => made,
+    }
+}
+
+/// Whether a seam splits a concave edge of the chain `edges` of `body` (blended at `sizes`, one
+/// an edge) into pieces that [`off_short_seam_pieces`] leaves apart for their length
+/// ([`PieceLength::AnyConcave`]). `false` where the question cannot be asked: asked only of a
+/// blend that has been refused, it decides whether that is built once more.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn split_by_seams(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    sizes: &[f64],
+) -> Result<bool> {
+    if edges.len() < 2 || sizes.len() != edges.len() {
+        return Ok(false);
+    }
+    let read = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let picked: Vec<EdgeId> = edges.iter().filter_map(|&i| list.get(i).copied()).collect();
+        if picked.len() != edges.len() {
+            return Ok(false);
+        }
+        let short = short_seam_piece_faces(k, b, &picked, sizes, PieceLength::Short)?;
+        let any = short_seam_piece_faces(k, b, &picked, sizes, PieceLength::AnyConcave)?;
+        Ok(any.len() > short.len())
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("split_by_seams", &copy, |k, b| read(k, b, &mapped.edges))
+        }),
+        None => measure_body("split_by_seams", body, |k, b| {
+            let list = b.edge_list().to_vec();
+            read(k, b, &list)
+        }),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
     }
 }
 
@@ -6340,20 +7635,24 @@ fn blend_on_body_inner(
         && corners == Corners::Filled
         && picked.len() >= 3
     {
-        if let Some(res) = mixed_saddle_passes(
-            k,
-            b,
-            &picked,
-            each,
-            edge_turns,
-            options,
-            expect,
-            &mut dropped,
-            crossing,
-            trim,
-            mixed_saddle_plan,
-        )? {
-            return Ok(res);
+        // Then the smaller round between leaning walls (#36776): the plan says from the edges
+        // whether the corner is one, and a pass it does not build is a refusal, as there.
+        for planner in [mixed_saddle_plan as SaddlePlanner, leaning_rim_plan] {
+            if let Some(res) = mixed_saddle_passes(
+                k,
+                b,
+                &picked,
+                each,
+                edge_turns,
+                options,
+                expect,
+                &mut dropped,
+                crossing,
+                trim,
+                planner,
+            )? {
+                return Ok(res);
+            }
         }
     }
     let section: fn(&[f64]) -> Section<'_> = match kind {
@@ -6384,7 +7683,8 @@ fn blend_on_body_inner(
             // a closed face's seam that touches the chain, or cuts off a piece of it no longer
             // than the chamfer reaches: moved off the chain first, on a copy, the pieces joined,
             // as for the rounds below (#19691, solidcore#3474)
-            let (picked, each) = match off_short_seam_pieces(k, b, &picked, &picked, each)? {
+            let off = off_short_seam_pieces(k, b, &picked, &picked, each, trim.pieces)?;
+            let (picked, each) = match off {
                 Some(off) => {
                     *b = off.body;
                     let each: Vec<f64> = off
@@ -6501,7 +7801,7 @@ fn blend_on_body_inner(
     // off no longer than the blend reaches, or a seam that touches the chain: the seam moved off
     // the chain first, on a copy, the pieces joined (#19691, #23648, #19689, solidcore#3474)
     let (picked, sizes, asked, places, remapped_turns) =
-        match off_short_seam_pieces(k, b, &picked, &asked, &sizes)? {
+        match off_short_seam_pieces(k, b, &picked, &asked, &sizes, trim.pieces)? {
             Some(off) => {
                 *b = off.body;
                 let sizes = off
@@ -6802,6 +8102,7 @@ fn blend_on_body_inner(
                 &overflowing,
                 &coupled,
                 &mut first_picks,
+                expect,
                 contract,
                 trim,
             )
@@ -6901,7 +8202,8 @@ struct OffSeamPieces {
 }
 
 /// A copy of `b` with the chain `picked` (blended at `sizes`, one an edge) taken off the seams
-/// of closed faces where a seam's vertex cuts off a piece of it no longer than its size, or
+/// of closed faces where a seam's vertex cuts off a piece of it no longer than its size (or, for
+/// [`PieceLength::AnyConcave`], a concave piece of any length), or
 /// where a seam touches it at a vertex ([`chain_off_short_seam_pieces`]; a size is how far a
 /// round reaches from its edge at a right wedge), with each pick as it is on the copy and its
 /// place in `picked`, and `asked` as the copy's edges.
@@ -6917,11 +8219,12 @@ fn off_short_seam_pieces(
     picked: &[EdgeId],
     asked: &[EdgeId],
     sizes: &[f64],
+    length: PieceLength,
 ) -> solidcore::Result<Option<OffSeamPieces>> {
     if sizes.len() != picked.len() || !sizes.iter().all(|&s| size_ok(s)) {
         return Ok(None);
     }
-    if short_seam_piece_faces(k, b, picked, sizes)?.is_empty() {
+    if short_seam_piece_faces(k, b, picked, sizes, length)?.is_empty() {
         return Ok(None);
     }
     // a copy's ids are its own: the picks are mapped through the copy
@@ -6943,7 +8246,7 @@ fn off_short_seam_pieces(
                 .unwrap_or(a)
         })
         .collect();
-    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes, &[]) {
+    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes, &[], length) {
         Ok(Some(kept)) => Ok(Some(OffSeamPieces {
             body: c,
             kept,
@@ -7559,6 +8862,37 @@ pub fn chamfer_first_faces_ordered(
     edges: &[usize],
     facing: [f64; 3],
 ) -> Result<Vec<(usize, bool)>> {
+    chamfer_first_faces_by(body, order, edges, facing, faces_along)
+}
+
+/// [`chamfer_first_faces_ordered`] for a direction that was carried from one frame to another:
+/// leans that differ by rounding alone are a tie (the kernel's
+/// [`solidcore::blend::chamfer_side::faces_along_steady`]), so an edge whose two faces lean alike
+/// takes the same one whatever the direction's last digits.
+///
+/// # Errors
+/// As [`chamfer_first_faces_ordered`].
+pub fn chamfer_first_faces_steady_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    facing: [f64; 3],
+) -> Result<Vec<(usize, bool)>> {
+    chamfer_first_faces_by(body, order, edges, facing, faces_along_steady)
+}
+
+/// How far an edge's two faces lean along a direction, as [`faces_along`] gives it.
+type LeansOf = fn(&Kernel, &mut Brep, EdgeId, Vec3) -> solidcore::Result<[(FaceId, f64); 2]>;
+
+/// The first faces of [`chamfer_first_faces_ordered`], each edge's two leans as `leans_of` gives
+/// them.
+fn chamfer_first_faces_by(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    facing: [f64; 3],
+    leans_of: LeansOf,
+) -> Result<Vec<(usize, bool)>> {
     if edges.is_empty() || !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0)
     {
         return Err(Error::Argument);
@@ -7574,7 +8908,7 @@ pub fn chamfer_first_faces_ordered(
         }
         let mut leans = Vec::new();
         for &e in &picked {
-            leans.push(faces_along(
+            leans.push(leans_of(
                 k,
                 b,
                 e,
@@ -7647,6 +8981,12 @@ pub struct CarriedFace {
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane: `1.0` or `-1.0`.
     pub other_side: f64,
+    /// The other face's outward unit normal along `across` and along the carried face's normal,
+    /// where that face is a plane.
+    pub other: Option<[f64; 2]>,
+    /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
+    /// edge's line, and how far back.
+    pub other_turns: Option<[f64; 2]>,
 }
 
 impl CarriedFace {
@@ -7667,6 +9007,40 @@ impl CarriedFace {
             room,
         )
         .map_err(|_| Error::Argument)
+    }
+
+    /// The space behind the other face, as far as `room` from the edge's line, where that face
+    /// is a plane (the kernel's [`solidcore::blend::carried_face::behind_other`]): a blend adds
+    /// no material there. It leaves out the corner a round of that face's far edge took off.
+    #[must_use]
+    pub fn behind_other(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        self.other.map(|other| {
+            solidcore::blend::carried_face::behind_other(
+                v(self.along),
+                v(self.across),
+                self.length,
+                other,
+                self.other_turns,
+                room,
+            )
+        })
+    }
+
+    /// The space in front of the other face, as [`CarriedFace::behind_other`] gives the one behind
+    /// it: where a blend adds its material.
+    #[must_use]
+    pub fn before_other(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        self.other.map(|other| {
+            solidcore::blend::carried_face::before_other(
+                v(self.along),
+                v(self.across),
+                self.length,
+                other,
+                room,
+            )
+        })
     }
 }
 
@@ -7753,9 +9127,79 @@ fn carried_face_indices(
             depth: c.depth,
             reach: c.reach,
             other_side: c.other_side,
+            other: c.other,
+            other_turns: c.other_turns,
         });
     }
     Ok(Ok(out))
+}
+
+/// What stands up on a carried face (the kernel's [`solidcore::blend::carried_face::Raised`]):
+/// the edges of its feet by index, their outlines, and the bores that run down through it past the
+/// face, in the frame of the face's slab ([`CarriedFace::origin`], `along`, `across`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Raised {
+    /// The edges of its feet on the face.
+    pub rims: Vec<usize>,
+    /// Its feet's outlines there.
+    pub feet: Vec<solidcore_record::Region2>,
+    /// The bores' outlines there.
+    pub bores: Vec<solidcore_record::Region2>,
+}
+
+/// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
+/// but not what the edge `picked` runs round: the faces and edges indexed by `order`.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the faces or the edges; the kernel's refusals; those of
+/// [`Body::copy_with_order`].
+pub fn raised_ordered(
+    body: &Body,
+    order: &crate::Order,
+    c: &CarriedFace,
+    picked: usize,
+) -> Result<Raised> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("raised", &copy, |k, b| {
+        let (Some(&face), Some(&e)) = (mapped.faces.get(c.face), mapped.edges.get(picked)) else {
+            return Ok(Err(Error::Argument));
+        };
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let carried = solidcore::blend::carried_face::CarriedFace {
+            face,
+            origin: v(c.origin),
+            along: v(c.along),
+            across: v(c.across),
+            outline: c.outline,
+            length: c.length,
+            ends: c.ends,
+            depth: c.depth,
+            reach: c.reach,
+            other_side: c.other_side,
+            other: None,
+            other_turns: None,
+        };
+        let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
+        Ok(raised
+            .rims
+            .iter()
+            .map(|r| mapped.edges.iter().position(|g| g == r))
+            .collect::<Option<Vec<_>>>()
+            .map(|rims| Raised {
+                rims,
+                feet: raised
+                    .feet
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+                bores: raised
+                    .bores
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+            })
+            .ok_or(Error::Exception))
+    })?
 }
 
 /// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
@@ -7827,6 +9271,32 @@ pub fn carried_loop_ordered(
             outline: found.outline,
             depth: found.depth,
         })))
+    })?
+}
+
+/// The turns to blend `body`'s edges at indices `edges` (through `order`) in, one after
+/// another, each edge by its place in `edges`, where two of them run on into each other past a
+/// step that no one corner joins (the kernel's [`solidcore::blend::run_on::run_on_turns`]).
+/// `None` where no two do, or where no order builds them so.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the edges; the kernel's refusals; those of
+/// [`Body::copy_with_order`].
+pub fn run_on_turns_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+) -> Result<Option<Vec<Vec<usize>>>> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("run_on_turns", &copy, |k, b| {
+        let mut ids = Vec::new();
+        for &edge in edges {
+            match mapped.edges.get(edge) {
+                Some(&e) if b.edge_list().contains(&e) => ids.push(e),
+                _ => return Ok(Err(Error::Argument)),
+            }
+        }
+        Ok(Ok(solidcore::blend::run_on::run_on_turns(k, b, &ids)?))
     })?
 }
 
@@ -8144,7 +9614,9 @@ fn blend_running_out(
     which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
-        plan, plan_past_narrow_ends, plan_past_narrow_side, plan_past_swallowed_edges, RunOutKind,
+        plan, plan_chamfer_cut, plan_past_narrow_ends, plan_past_narrow_side,
+        plan_past_overlapping_strips, plan_past_swallowed_chain, plan_past_swallowed_strip,
+        plan_past_swallowed_strips, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -8174,10 +9646,22 @@ fn blend_running_out(
         }
         let planned = match which {
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
-            RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
+            // bands that overlap on a strip are the strip plans' to hold to what they take
+            RunOutPlan::PastSwallowedEdges => plan_past_swallowed_chain(k, b, &picked, kind, each)?,
+            RunOutPlan::PastOverlappingStrips => {
+                plan_past_overlapping_strips(k, b, &picked, kind, each)?
+            }
+            RunOutPlan::PastSwallowedStrip => plan_past_swallowed_strip(k, b, &picked, kind, each)?,
+            RunOutPlan::PastSwallowedStrips => {
+                plan_past_swallowed_strips(k, b, &picked, kind, each)?
+            }
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
-            RunOutPlan::PastNarrowSide { keep_edges } => {
-                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges)?
+            RunOutPlan::ChamferCut => match kind {
+                RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each)?,
+                RunOutKind::Round => None,
+            },
+            RunOutPlan::PastNarrowSide { keep_edges, rims } => {
+                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?
             }
         };
         let Some(plans) = planned else {
@@ -8188,6 +9672,20 @@ fn blend_running_out(
     })??;
     let Some((plans, expect)) = planned else {
         return Ok(None);
+    };
+    // a chamfer that keeps the far edge leaves all that stands on its faces standing, and never
+    // a piece loose: what stood on the floor of a pocket in the strip it takes off, say
+    let whole = if kind == RunOutKind::Chamfer && matches!(which, RunOutPlan::PastNarrowSide { .. })
+    {
+        Some(snapshot.solid_count()?)
+    } else {
+        None
+    };
+    // the chamfers whose bars can take all that a boss stands on ([`stands_on_what_is_taken`])
+    let carriers = if kind == RunOutKind::Chamfer && which == RunOutPlan::PastOverlappingStrips {
+        plans.clone()
+    } else {
+        Vec::new()
     };
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
@@ -8226,7 +9724,13 @@ fn blend_running_out(
         let Some(within) = within else {
             return Ok(None);
         };
-        let mut pieces = blend_pieces(&within, p)?;
+        let mut pieces = match &p.takes {
+            Some(takes) => match pieces_between_ends(&within, source, takes)? {
+                Some(pieces) => pieces,
+                None => return Ok(None),
+            },
+            None => blend_pieces(&within, p)?,
+        };
         let limits = if p.has_stops() {
             read_body("blend_running_out", &snapshot, |k, b| {
                 p.limits(k, b).map(Some)
@@ -8261,6 +9765,33 @@ fn blend_running_out(
         if pieces.is_empty() {
             return Ok(None);
         }
+        if which == RunOutPlan::PastOverlappingStrips {
+            let mut within = true;
+            for piece in &pieces {
+                within &= p.within_picks(&corners_of(piece)?);
+            }
+            if !within {
+                // where the edge goes on past a notch, what it takes reaches under the notch
+                // through material the strip's other blends take there: this one ends with its
+                // edge, whatever they took of the part before it
+                let Some(span) = p.pick_span() else {
+                    return Ok(None);
+                };
+                [prism.from, prism.to] = span;
+                let short = crate::boolean::boolean(
+                    snapshot.copy()?,
+                    prism.body(p)?,
+                    crate::BooleanOp::Intersect,
+                )?;
+                let Some(short) = short else {
+                    return Ok(None);
+                };
+                pieces = blend_pieces(&short, p)?;
+                if pieces.is_empty() {
+                    return Ok(None);
+                }
+            }
+        }
         let op = if p.concave {
             crate::BooleanOp::Union
         } else {
@@ -8274,11 +9805,15 @@ fn blend_running_out(
             blended = next;
         }
         // The part as cut is kept unless it came apart and what came loose can be left
-        // standing. A failure here leaves it so too, except a stop.
-        if !p.concave && !p.cut_together {
-            match leaving_what_stands(out, &blended, &pieces, p) {
+        // standing. A failure here leaves it so too, except a stop, or where all that stands
+        // has to stay.
+        // What stands on a swallowed strip stands on neither face the round runs on to: it would
+        // be carried down askew, so the part coming apart is refused below.
+        if !p.concave && !p.cut_together && which != RunOutPlan::PastOverlappingStrips {
+            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
                 Ok(Some(standing)) => blended = standing,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(_) if whole.is_some() => return Ok(None),
                 Ok(None) | Err(_) => {}
             }
         }
@@ -8309,6 +9844,30 @@ fn blend_running_out(
     let Some(out) = built else {
         return Ok(None);
     };
+    // a strip's cuts leave the part in as many pieces as it was, nothing on its own; a closed void
+    // they open is one shell less, and they close none off
+    if matches!(
+        which,
+        RunOutPlan::PastSwallowedStrip
+            | RunOutPlan::PastSwallowedStrips
+            | RunOutPlan::PastOverlappingStrips
+    ) {
+        let (solids, shells) = solids_and_shells(&snapshot)?;
+        let (left, bounding) = solids_and_shells(&out)?;
+        if left > solids {
+            if let Some(at) = stands_on_what_is_taken(&out, &carriers)? {
+                return Err(Error::ChamferUnderBoss { at: Some(at) });
+            }
+        }
+        if left != solids || bounding > shells {
+            return Ok(None);
+        }
+    }
+    if let Some(whole) = whole {
+        if out.solid_count()? > whole {
+            return Ok(None);
+        }
+    }
     // Check the made faces (what the booleans left of the prisms' marked faces, however a
     // face was cut or covered), then read their indices again off the finished body.
     let made: Vec<usize> = with_body("blend_running_out", &out, |k, b| {
@@ -8341,6 +9900,203 @@ fn blend_running_out(
     Ok(Some(made))
 }
 
+/// The blends of narrow flat strips' two long edges that swallow them, where what they take off is
+/// known ([`RunOutPlan::PastSwallowedStrip`]): alone, or with other edges asked besides, each
+/// strip's pair first and then the others on what that left ([`in_turns`]). An edge the strips'
+/// blends take away (a strip's end) is not found again, so nothing asked is left out unsaid. A
+/// round whose edge they cut back is not built so, its corner with them being the executives'; a
+/// chamfer is where it runs on to leave the part ([`volume_less_bars`]). Chamfers that cannot be
+/// built so are cut together from the part as it was ([`RunOutPlan::PastSwallowedStrips`]). What is
+/// left, strips side by side round a prism or split by a notch, is cut together too, no piece
+/// reaching past the faces its picks end on ([`RunOutPlan::PastOverlappingStrips`]). `None`,
+/// `body` and the kernel error noted so far as they were, where there is no such strip or a step
+/// is refused.
+///
+/// # Errors
+/// [`Error::Cancelled`], [`Error::OutOfFuel`] and [`Error::ChangedMeanwhile`], and
+/// [`Error::ChamferUnderBoss`] where all that a boss stands on would go.
+fn blend_swallowed_strips(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    let measured = crate::attempts::run_opt("ops.blend.running_out_strip", || {
+        if asked.edges.len() == 2 {
+            blend_running_out(
+                body,
+                asked.order,
+                kind,
+                asked.edges,
+                asked.each,
+                options.contract,
+                options.judge,
+                RunOutPlan::PastSwallowedStrip,
+            )
+        } else {
+            strips_then_the_rest(body, asked, kind, options)
+        }
+    });
+    let made = match measured {
+        Ok(None) | Err(_) if !stopped(&measured) => {
+            crate::attempts::run_opt("ops.blend.running_out_strips_side_by_side", || {
+                blend_running_out(
+                    body,
+                    asked.order,
+                    kind,
+                    asked.edges,
+                    asked.each,
+                    options.contract,
+                    options.judge,
+                    RunOutPlan::PastOverlappingStrips,
+                )
+            })
+        }
+        measured => measured,
+    };
+    match made {
+        Ok(Some(made)) => Ok(Some(Blended {
+            dropped: vec![false; asked.edges.len()],
+            holes: Vec::new(),
+            made,
+        })),
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::ChamferUnderBoss { .. }),
+        ) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            Ok(None)
+        }
+    }
+}
+
+/// Whether an attempt ended because the work was stopped or its body changed, so that nothing
+/// else may be tried.
+fn stopped<T>(attempt: &Result<T>) -> bool {
+    matches!(
+        attempt,
+        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)
+    )
+}
+
+/// [`blend_swallowed_strips`] for more edges than one strip's two: the faces made, or `None`
+/// where no strip is swallowed, or an edge is not found again or a turn refused and they are not
+/// chamfers known to be cut together.
+///
+/// # Errors
+/// The kernel's errors from the plan and the turns; [`Error::ChangedMeanwhile`].
+fn strips_then_the_rest(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    use solidcore::blend::run_out::{overlaps_past_pairs, swallowed_strips, RunOutKind};
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    let run_out = match kind {
+        Blend::Chamfer => RunOutKind::Chamfer,
+        Blend::Round => RunOutKind::Round,
+        _ => return Ok(None),
+    };
+    // read on a copy, which keeps the body's own order of edges, so that `body` is not opened
+    // where there is no strip
+    let (copy, copied_order) = match order {
+        Some(o) => body
+            .copy_with_order(o)
+            .map(|(copy, mapped)| (copy, Some(mapped)))?,
+        None => (body.copy()?, None),
+    };
+    let found = with_body("blend_strips", &copy, |k, b| {
+        let native = b.edge_list().to_vec();
+        let listed = copied_order.as_ref().map_or(&native, |o| &o.edges);
+        let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| listed.get(i).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        let places: Option<Vec<usize>> = picked
+            .iter()
+            .map(|e| native.iter().position(|n| n == e))
+            .collect();
+        let pairs = swallowed_strips(k, b, &picked, run_out, each)?;
+        // two chamfers side by side past a strip's pair: the later one is held to its bar
+        let measured = run_out == RunOutKind::Chamfer
+            && overlaps_past_pairs(k, b, &picked, run_out, each, &pairs)?;
+        Ok(Ok(places.map(|places| (places, pairs, measured))))
+    })??;
+    let Some((places, pairs, measured)) = found else {
+        return Ok(None);
+    };
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let turn_of: Vec<Option<usize>> = (0..edges.len())
+        .map(|i| {
+            Some(
+                pairs
+                    .iter()
+                    .position(|pair| pair.contains(&i))
+                    .unwrap_or(pairs.len()),
+            )
+        })
+        .collect();
+    let turns = turn_of.iter().flatten().max().map_or(0, |&t| t + 1);
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind,
+            each,
+            edge_turns,
+            options,
+            split,
+        },
+        caps: None,
+        whole: kind == Blend::Round,
+        strips: pairs.len(),
+        measured,
+        alone: false,
+    };
+    let sequence: Vec<usize> = (0..turns).collect();
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    match in_turns(body, turned, &sequence) {
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
+            Ok(Some(made))
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        // an edge the strips' chamfers took away or cut back: all from the part as it was
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                each,
+                options.contract,
+                options.judge,
+                RunOutPlan::PastSwallowedStrips,
+            )
+        }
+    }
+}
+
 /// Which plan [`blend_running_out`] asks the kernel for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunOutPlan {
@@ -8348,8 +10104,18 @@ enum RunOutPlan {
     /// into a curved one ([`solidcore::blend::run_out::plan_past_narrow_ends`]).
     PastNarrowEnds,
     /// Before the executives: a convex chain whose mitred bands swallow one of its edges
-    /// ([`solidcore::blend::run_out::plan_past_swallowed_edges`]).
+    /// ([`solidcore::blend::run_out::plan_past_swallowed_chain`]).
     PastSwallowedEdges,
+    /// The two long edges of a narrow flat strip their blends swallow, rounds before the
+    /// executives and chamfers after they refused ([`solidcore::blend::run_out::plan_past_swallowed_strip`]).
+    PastSwallowedStrip,
+    /// Chamfers of such strips and of other edges, cut together from the part as it was, where the
+    /// others cannot be chamfered on what the strips' left
+    /// ([`solidcore::blend::run_out::plan_past_swallowed_strips`]).
+    PastSwallowedStrips,
+    /// Blends of such strips whose volume is not known, each piece they take held between the
+    /// faces its picks end on ([`solidcore::blend::run_out::plan_past_overlapping_strips`]).
+    PastOverlappingStrips,
     /// After the executives refused: edges ending on a narrow curved face
     /// ([`solidcore::blend::run_out::plan`]).
     Refused,
@@ -8359,7 +10125,14 @@ enum RunOutPlan {
     PastNarrowSide {
         /// The round keeps the far edge ([`EdgeOverflow::KeepEdges`]).
         keep_edges: bool,
+        /// A whole circular rim gets its turned plan too: only after the executives refused it,
+        /// so a rim chamfer they build (before them, this plan is tried for straight edges
+        /// alone) stays theirs.
+        rims: bool,
     },
+    /// After the executives refused: equal chamfers between flat faces whose ends are flat, cut
+    /// as the half-space they take ([`solidcore::blend::run_out::plan_chamfer_cut`]).
+    ChamferCut,
 }
 
 /// A run-out's section carried along its edge's line, as the record's planar region.
@@ -8368,6 +10141,12 @@ struct Prism {
     section: solidcore_record::Loop2,
     from: f64,
     to: f64,
+    /// A whole circular rim's run-out: its section's pieces in space and the axis they are
+    /// turned a whole turn about, instead of the prism ([`solidcore::blend::run_out::RunOut::about`]).
+    turned: Option<(
+        Vec<solidcore::blend::run_out::SectionPiece>,
+        solidcore::blend::run_out::RevolveAxis,
+    )>,
 }
 
 impl Prism {
@@ -8379,6 +10158,7 @@ impl Prism {
         let v2 = |p: [f64; 2]| Vec2::new(p[0], p[1]);
         let section = match p.section {
             RunOutSection::Triangle(corners) => Loop2::polygon(&corners.map(v2)),
+            RunOutSection::Quad(corners) => Loop2::polygon(&corners.map(v2)),
             RunOutSection::PastSide {
                 centre,
                 radius,
@@ -8448,6 +10228,7 @@ impl Prism {
             section,
             from: p.from,
             to: p.to,
+            turned: p.about.map(|axis| (p.section_pieces(), axis)),
         }
     }
 
@@ -8457,17 +10238,53 @@ impl Prism {
     /// itself, before any boolean, where each holds the plan's point whole.
     ///
     /// # Errors
-    /// The kernel's errors from the extrusion and the face lookups.
+    /// The kernel's errors from the extrusion or the turn, and the face lookups.
     fn body(&self, p: &solidcore::blend::run_out::RunOut) -> Result<Body> {
-        let body = crate::prism::extrude_planar_regions(
-            &self.plane,
-            &[solidcore_record::Region2 {
-                outer: self.section.clone(),
-                holes: Vec::new(),
-            }],
-            self.from,
-            self.to,
-        )?;
+        let body = if let Some((pieces, axis)) = &self.turned {
+            use solidcore::blend::run_out::SectionPiece;
+            let a3 = |v: Vec3| [v.x, v.y, v.z];
+            let profile: Vec<crate::sweep::Curve> = pieces
+                .iter()
+                .map(|piece| match *piece {
+                    SectionPiece::Line { start, end } => crate::sweep::Curve::Line {
+                        start: a3(start),
+                        end: a3(end),
+                    },
+                    SectionPiece::Arc {
+                        centre,
+                        axis,
+                        reference,
+                        radius,
+                        start,
+                        end,
+                    } => crate::sweep::Curve::Arc {
+                        center: a3(centre),
+                        axis: a3(axis),
+                        reference: a3(reference),
+                        radius,
+                        start,
+                        end,
+                    },
+                })
+                .collect();
+            crate::sweep::revolve(
+                &profile,
+                a3(axis.origin),
+                a3(axis.direction),
+                std::f64::consts::TAU,
+                true,
+            )?
+        } else {
+            crate::prism::extrude_planar_regions(
+                &self.plane,
+                &[solidcore_record::Region2 {
+                    outer: self.section.clone(),
+                    holes: Vec::new(),
+                }],
+                self.from,
+                self.to,
+            )?
+        };
         let mut on = vec![p.face_point];
         for (end, full) in [(self.from, p.from), (self.to, p.to)] {
             if end != full {
@@ -8533,14 +10350,13 @@ fn without_run_out_marks(b: &mut Brep) -> solidcore::Result<()> {
     Ok(())
 }
 
-/// The pieces of `within` that hold `p`'s inside point, each as a body. A piece is made from
+/// The pieces of `within`, each as a body with where its corners are. A piece is made from
 /// `within`'s record, which carries no attribute: each face of it takes the mark
 /// ([`RunOutMade`]) of the face of `within` it is.
 ///
 /// # Errors
-/// The kernel's errors from the record, the classification and the marks.
-fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<Vec<Body>> {
-    let inside = [p.inside.x, p.inside.y, p.inside.z];
+/// The kernel's errors from the record and the marks.
+fn marked_pieces(within: &Body) -> Result<Vec<(Body, Vec<Vec3>)>> {
     let (record, order) = within.to_record()?;
     let marked: Vec<bool> = {
         let b = within.lock();
@@ -8554,25 +10370,66 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
     for region in record.material_regions() {
         let part = record.part(&[region]).map_err(|_| Error::Exception)?;
         let (piece, made) = Body::from_record(&part.brep, true)?;
+        if made.faces.len() != part.faces.len() {
+            return Err(Error::Exception);
+        }
+        let mut b = piece.lock();
+        for (&f, &from) in made.faces.iter().zip(&part.faces) {
+            if *marked.get(from as usize).ok_or(Error::Exception)? {
+                b.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
+                )
+                .map_err(status)?;
+            }
+        }
+        drop(b);
+        let corners = part.brep.vertices.iter();
+        let corners = corners.map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
+        pieces.push((piece, corners.collect()));
+    }
+    Ok(pieces)
+}
+
+/// The pieces of `within` that hold `p`'s inside point, each as a body ([`marked_pieces`]).
+///
+/// # Errors
+/// The kernel's errors from the record, the classification and the marks.
+fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<Vec<Body>> {
+    let inside = [p.inside.x, p.inside.y, p.inside.z];
+    let mut pieces = Vec::new();
+    for (piece, _) in marked_pieces(within)? {
         if piece.classify_point(inside)? == crate::PointClass::Inside {
-            let mut b = piece.lock();
-            if made.faces.len() != part.faces.len() {
-                return Err(Error::Exception);
-            }
-            for (&f, &from) in made.faces.iter().zip(&part.faces) {
-                if *marked.get(from as usize).ok_or(Error::Exception)? {
-                    b.add_attribute(
-                        EntityRef::Face(f),
-                        Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
-                    )
-                    .map_err(status)?;
-                }
-            }
-            drop(b);
             pieces.push(piece);
         }
     }
     Ok(pieces)
+}
+
+/// The pieces of `within`, the material of `of` in a run-out's prism, that lie between the flat
+/// faces its edge ends on, each as a body ([`marked_pieces`]); `None` where a piece reaches
+/// through one of those faces or together they are not what the blend `takes`.
+///
+/// # Errors
+/// The kernel's errors from the record, the marks and the volumes.
+fn pieces_between_ends(
+    within: &Body,
+    of: &Body,
+    takes: &solidcore::blend::run_out::Takes,
+) -> Result<Option<Vec<Body>>> {
+    let mut pieces = Vec::new();
+    let mut volumes = Vec::new();
+    for (piece, corners) in marked_pieces(within)? {
+        match takes.between_ends(&corners) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => return Ok(None),
+        }
+        volumes.push(piece.volume(1e-10)?);
+        pieces.push(piece);
+    }
+    let hollow = solids_and_shells(of)?.1 > 1;
+    Ok(takes.are(&volumes, hollow).then_some(pieces))
 }
 
 /// `out` less run-out `p`'s `pieces` with what stands on the edge's faces within the band left
@@ -8584,7 +10441,9 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
 /// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
 /// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
 /// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
-/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`.
+/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
+/// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
+/// bridge's other foot holds it).
 ///
 /// # Errors
 /// The kernel's errors from the counts, the prisms, the booleans and the classification.
@@ -8593,11 +10452,12 @@ fn leaving_what_stands(
     cut: &Body,
     pieces: &[Body],
     p: &solidcore::blend::run_out::RunOut,
+    keep_all: bool,
 ) -> Result<Option<Body>> {
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
     use solidcore::Point2 as P;
     let loose = cut.solid_count()?;
-    if loose <= out.solid_count()? {
+    if !keep_all && loose <= out.solid_count()? {
         return Ok(None);
     }
     let mut kept = Vec::new();
@@ -8662,7 +10522,55 @@ fn leaving_what_stands(
         result = less;
     }
     // a piece nothing can hold still comes loose; what can stand stands beside it
-    Ok((result.solid_count()? < loose).then_some(result))
+    Ok((keep_all || result.solid_count()? < loose).then_some(result))
+}
+
+/// A corner of a piece of `cut` that lies wholly within the chamfers' full bars `carriers`, for a
+/// part that those chamfers, ending with their edges, left in more pieces than it was: a boss on an
+/// end face whose whole foot they took. `None` where there is no such piece.
+///
+/// # Errors
+/// The kernel's errors from the record, the prisms and the booleans.
+fn stands_on_what_is_taken(
+    cut: &Body,
+    carriers: &[solidcore::blend::run_out::RunOut],
+) -> Result<Option<[f64; 3]>> {
+    if carriers.is_empty() {
+        return Ok(None);
+    }
+    for (piece, corners) in marked_pieces(cut)? {
+        let mut rest = Some(piece);
+        for p in carriers {
+            let Some(r) = rest else { break };
+            rest = crate::boolean::boolean(r, Prism::of(p).body(p)?, crate::BooleanOp::Subtract)?;
+        }
+        if let (None, Some(at)) = (rest, corners.first()) {
+            return Ok(Some([at.x, at.y, at.z]));
+        }
+    }
+    Ok(None)
+}
+
+/// Where the corners of `body` are.
+///
+/// # Errors
+/// The kernel's errors from the record.
+fn corners_of(body: &Body) -> Result<Vec<Vec3>> {
+    let (record, _) = body.to_record()?;
+    Ok(record
+        .vertices
+        .iter()
+        .map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))
+        .collect())
+}
+
+/// How many solids `body` is of, and how many shells bound them.
+///
+/// # Errors
+/// The kernel's errors from the record.
+fn solids_and_shells(body: &Body) -> Result<(usize, usize)> {
+    let (record, _) = body.to_record()?;
+    Ok((record.material_regions().len(), record.shells.len()))
 }
 
 /// The air behind the fill, before selecting its connected pieces.
@@ -8742,6 +10650,15 @@ fn prism_slab(
     use solidcore_record::{Loop2, Region2, Vec2};
     let r = |v: Vec3| solidcore_record::Vec3::new(v.x, v.y, v.z);
     for s in p.backing_slabs() {
+        // an opening in the face too shallow for the slab to show (#38092)
+        let shown = measure_body("prism_slab", out, |k, b| {
+            Ok(Ok(p.slab_shows_ends(k, b, &s)?))
+        });
+        match shown.and_then(|known| known) {
+            Ok(true) => {}
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(false) | Err(_) => continue,
+        }
         let plane = solidcore_record::Plane {
             origin: r(s.origin),
             x: r(s.x),
@@ -9183,6 +11100,82 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
+    let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
+    match chamfer_sides_by_executives(
+        body, order, edges, along, distance, second, contract, in_turn,
+    ) {
+        Err(refused) if equal && in_turn == InTurn::No => {
+            let each = vec![distance; edges.len()];
+            cut_where_refused(body, order, edges, &each, contract, None, refused).map(|_| ())
+        }
+        made => made,
+    }
+}
+
+/// (not upstream) An equal chamfer of `edges` (distances `each`) that everything else has `refused`,
+/// between flat faces whose ends are flat: the half-space it takes, cut as its prism
+/// ([`RunOutPlan::ChamferCut`]), and the faces made. Tried last, so nothing built otherwise
+/// changes, and only for want of room or a blend that failed to build: invalid input (a face
+/// picked that is not its edge's) stands, as the cut is not told the faces picked and would build
+/// past the mistake.
+///
+/// # Errors
+/// `refused`, with what was noted of it, where the cut is not made; a cancel, a spent budget or a
+/// change of the body meanwhile as it comes.
+fn cut_where_refused(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    each: &[f64],
+    contract: Contract,
+    judge: Option<FinishJudge>,
+    refused: Error,
+) -> Result<Vec<usize>> {
+    let tried = match &refused {
+        Error::BlendFailed { class, .. } => *class != solidcore::error::ErrorKind::InvalidInput,
+        Error::NoRoom | Error::TooLarge { .. } => true,
+        _ => false,
+    };
+    if !tried {
+        return Err(refused);
+    }
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    match crate::attempts::run_opt("ops.blend.chamfer_cut", || {
+        blend_running_out(
+            body,
+            order,
+            Blend::Chamfer,
+            edges,
+            each,
+            contract,
+            judge,
+            RunOutPlan::ChamferCut,
+        )
+    }) {
+        Ok(Some(made)) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            Err(refused)
+        }
+    }
+}
+
+/// [`chamfer_sides_impl`] as the executives build it, built once more as [`or_with_swept_walls`]
+/// does where it is refused.
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sides_by_executives(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    in_turn: InTurn,
+) -> Result<()> {
     or_with_swept_walls(body, order, edges, || {
         chamfer_sides_impl_in(
             body, order, edges, along, distance, second, contract, in_turn,
@@ -9190,7 +11183,7 @@ fn chamfer_sides_impl(
     })
 }
 
-/// [`chamfer_sides_impl`] built once: [`chamfer_sides_once`], outside a turn held or with
+/// [`chamfer_sides_by_executives`] built once: [`chamfer_sides_once`], outside a turn held or with
 /// one offset ([`held_or_one_offset`]).
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_impl_in(
@@ -9214,26 +11207,31 @@ fn chamfer_sides_impl_in(
     }
 }
 
-/// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain or a
-/// single edge station by station (its setback held at every station where its wedge varies),
-/// `attempt` again with those chamfered with one offset for the chain, as before T-7073, whose
-/// answer (its result or its refusal, word for word) is then the blend's. The station solve
+/// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a creased
+/// closed rim or a single edge station by station (its setback held at every station where its
+/// wedge varies), `attempt` again with those chamfered with one offset for the chain, as before T-7073,
+/// whose answer (its result or its refusal, word for word) is then the blend's. The station solve
 /// does not yet trace every chain main builds: a chain whose end is trimmed by a side face over
 /// a cove (`fillets/23831-chamfer-chain-folds-onto-a-step-over-a-cove`), or whose trace loops
-/// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
+/// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`),
+/// or a closed rim whose walls meet in creases, where its bands do not close up (the foot of a
+/// loft from a circle to a polygon, solidcraft#38005).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        open_chains_held_stationwise, with_open_chains_one_offset,
+        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
     };
     let before = open_chains_held_stationwise();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
     let edits = body.edits_now();
-    let again =
-        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
+    let again = || {
+        noting_narrow_rims(|| {
+            crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt))
+        })
+    };
     let made = attempt();
     match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
@@ -9322,6 +11320,37 @@ fn chamfer_sides_once(
         ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
         ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
     };
+    let sized = (distance, second, size);
+    let run = |length| chamfer_sides_session(body, order, edges, along, sized, contract, length);
+    let reaches = vec![size.right_wedge_reach(); edges.len()];
+    let refused = match run(PieceLength::Short) {
+        // once more with the edge whole, as in [`blend_session`] (solidcraft#32172)
+        Err(
+            e @ Error::TooLarge {
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            },
+        ) if split_by_seams(body, order, edges, &reaches)? => e,
+        made => return made,
+    };
+    match run(PieceLength::AnyConcave) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e) => Err(larger_fit(refused, e)),
+        made => made,
+    }
+}
+
+/// [`chamfer_sides_impl`]'s kernel session on `body`, the pieces of `length` taken off the seams
+/// that split the chain.
+fn chamfer_sides_session(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    (distance, second, size): (f64, ChamferSecond, ChamferSize),
+    contract: Contract,
+    length: PieceLength,
+) -> Result<()> {
     ConcaveTrim::run_or_retry(|trim| {
         with_body("chamfer_sides", body, |k, b| {
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
@@ -9350,7 +11379,14 @@ fn chamfer_sides_once(
             // pieces chamfered along different sides stay apart: joined, one edge runs along one
             // face
             let off = if across.iter().all(Option::is_some) {
-                chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach), &faces)
+                chain_off_short_seam_pieces(
+                    k,
+                    b,
+                    &picked,
+                    std::slice::from_ref(&reach),
+                    &faces,
+                    length,
+                )
             } else {
                 Ok(None)
             };
@@ -9729,6 +11765,21 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
+    law_corners_or_as_before(body, || {
+        fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+    })
+}
+
+/// [`fillet_variable_chain_from_section`]'s one attempt.
+fn fillet_variable_chain_once(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
+) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
         return Err(Error::Argument);
@@ -9741,58 +11792,67 @@ pub fn fillet_variable_chain_from_section(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
-    ConcaveTrim::run_or_retry(|trim| {
-        with_body("fillet_variable_chain", body, |k, b| {
-            let list = b.edge_list();
-            let mut ids = Vec::new();
-            for &i in edges {
-                let Some(&e) = list.get(i) else {
-                    return Ok(Err(Error::Argument));
-                };
-                if ids.contains(&e) {
-                    return Ok(Err(Error::Argument));
+    or_without_rim_reach(|reach| {
+        ConcaveTrim::run_or_retry(|trim| {
+            with_body("fillet_variable_chain", body, |k, b| {
+                let list = b.edge_list();
+                let mut ids = Vec::new();
+                for &i in edges {
+                    let Some(&e) = list.get(i) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    if ids.contains(&e) {
+                        return Ok(Err(Error::Argument));
+                    }
+                    ids.push(e);
                 }
-                ids.push(e);
-            }
-            let [x, y, z] = start;
-            let Some(laws) =
-                FilletLaw::chain_of_radii(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)?
-            else {
-                return Ok(Err(Error::Unsupported(
-                    "a radius law along edges that are not one open tangent chain",
-                )));
-            };
-            let laws = laws
-                .into_iter()
-                .map(|law| law.with_section(section))
-                .collect();
-            let expect = blend_expect(k, b, contract)?;
-            let (r0, r1) = (
-                radii.first().copied().unwrap_or(0.0),
-                radii.last().copied().unwrap_or(0.0),
-            );
-            let p = Pass {
-                edges: &ids,
-                section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-                laws,
-                setbacks: &[],
-                earlier: &[],
-                patches: false,
-                overflow: None,
-                // one chain: its rounds run on into each other, none turns at a side edge
-                turn: Turn::Mitre,
-                edge_turns: &[],
-                chamfer_corner: ChamferCorner::Mitre,
-                roll_over: RollOverStep::No,
-                contract,
-                trim,
-                seam_split: false,
-            };
-            if let Err(e) = pass_or_refuse(k, b, p)? {
-                return Ok(Err(e));
-            }
-            done(k, b, expect, contract)
-        })?
+                let [x, y, z] = start;
+                let Some(laws) = FilletLaw::chain_of_radii(
+                    k,
+                    b,
+                    &ids,
+                    Vec3::new(x, y, z),
+                    degree,
+                    knots,
+                    radii,
+                )?
+                else {
+                    return Ok(Err(Error::Unsupported(
+                        "a radius law along edges that are not one open tangent chain",
+                    )));
+                };
+                let laws = laws
+                    .into_iter()
+                    .map(|law| law.with_section(section))
+                    .collect();
+                let expect = blend_expect(k, b, contract)?;
+                let (r0, r1) = (
+                    radii.first().copied().unwrap_or(0.0),
+                    radii.last().copied().unwrap_or(0.0),
+                );
+                let p = Pass {
+                    edges: &ids,
+                    section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
+                    laws,
+                    setbacks: &[],
+                    earlier: &[],
+                    patches: false,
+                    overflow: None,
+                    // one chain: its rounds run on into each other, none turns at a side edge
+                    turn: Turn::Mitre,
+                    edge_turns: &[],
+                    chamfer_corner: ChamferCorner::Mitre,
+                    roll_over: RollOverStep::No,
+                    contract,
+                    trim,
+                    seam_split: false,
+                };
+                if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
+                    return Ok(Err(e));
+                }
+                done(k, b, expect, contract)
+            })?
+        })
     })
 }
 
@@ -9814,6 +11874,52 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
+    law_corners_or_as_before(body, || {
+        fillet_variable_once(
+            body, order, edge, start, degree, knots, radii, contract, section,
+        )
+    })
+}
+
+/// COMPROMISE: `attempt`, and where it failed after a round was split at a corner of its
+/// radius law that the angle test on the round's curves does not see (a jump of the law's slope
+/// too slight for it), `attempt` again with such corners left to that test, as before: the
+/// round built smoothly across the corner, a little off its balls there. That answer, its
+/// result or its refusal, is then the fillet's. The split does not yet build every such corner:
+/// a corner 0.04 mm from the end of a 40 mm edge (1.5 to 2.99854 to 3, at 0.999) left a face on no
+/// piece, where the round as before builds. A cancellation, a fuel limit
+/// or a body changed meanwhile ends it at once.
+fn law_corners_or_as_before<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
+    use solidcore::blend::fillet_standard_solver::touch_circle::{
+        law_only_corners_found, with_law_corners_as_before,
+    };
+    let before = law_only_corners_found();
+    // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
+    // result only on the body still so
+    let edits = body.edits_now();
+    let made = attempt();
+    match made {
+        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
+        Err(_) if law_only_corners_found() == before => made,
+        Err(_) => {
+            crate::body::expecting_unchanged(body, edits, || with_law_corners_as_before(&attempt))
+        }
+    }
+}
+
+/// [`fillet_variable_impl`]'s one attempt.
+#[allow(clippy::too_many_arguments)] // [`fillet_variable_impl`]'s
+fn fillet_variable_once(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edge: usize,
+    start: VariableStart,
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    contract: Contract,
+    section: RoundSection,
+) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
@@ -9825,90 +11931,313 @@ fn fillet_variable_impl(
     if matches!(start, VariableStart::Point(p) if p.iter().any(|x| !x.is_finite())) {
         return Err(Error::Argument);
     }
-    ConcaveTrim::run_or_retry(|trim| {
-        with_body("fillet_variable", body, |k, b| {
-            let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
-            let Some(&e) = edges.get(edge) else {
-                return Ok(Err(Error::Argument));
-            };
-            if order.is_some() && !b.edge_list().contains(&e) {
-                return Ok(Err(Error::Argument));
-            }
-            let reversed = match start {
-                VariableStart::Vertex(start) => {
-                    let Some(&v) = b.vertex_list().get(start) else {
-                        return Ok(Err(Error::Argument));
-                    };
-                    let Some(reversed) = room::runs_back(b, e, v)? else {
-                        return Ok(Err(Error::Argument));
-                    };
-                    reversed
+    or_without_rim_reach(|reach| {
+        ConcaveTrim::run_or_retry(|trim| {
+            with_body("fillet_variable", body, |k, b| {
+                let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+                let Some(&e) = edges.get(edge) else {
+                    return Ok(Err(Error::Argument));
+                };
+                if order.is_some() && !b.edge_list().contains(&e) {
+                    return Ok(Err(Error::Argument));
                 }
-                VariableStart::Point([x, y, z]) => {
-                    let edge = b.edge(e)?;
-                    let Some(curve) = edge.curve.as_ref() else {
-                        return Ok(Err(Error::Argument));
-                    };
-                    let lo = curve.evaluate_point(k, edge.interval.min())?;
-                    let hi = curve.evaluate_point(k, edge.interval.max())?;
-                    let point = Vec3::new(x, y, z);
-                    point_distance(hi, point)?.value < point_distance(lo, point)?.value
-                }
-            };
-            // a law wider than its band's room is no refusal of its own: the round overflows
-            // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
-            // checks refuse what does not build (§3.3 to §3.5)
-            let law = FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
-            // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
-            // ends there are two circles of one ball, which the closed round joins only where they
-            // nearly coincide. Where the round then fails with no reason of its own (a generic
-            // failure, or a result that is not a solid), the failure is given as that corner, the
-            // failure kept as its cause; a typed refusal is passed on as it is
-            let corner =
-                law_corner_where_it_closes(k, b, e, &law)?.and_then(|_| Names::of(b).edge(e));
-            let named = |error: Error| match corner {
-                Some(edge)
-                    if error.is_generic_kernel_failure()
-                        || matches!(
-                            error,
-                            Error::BlendFailed { .. } | Error::NotSolid | Error::NotSolidBecause(_)
-                        ) =>
-                {
-                    Error::LawCornerWhereItCloses {
-                        edge,
-                        cause: Box::new(error),
+                let reversed = match start {
+                    VariableStart::Vertex(start) => {
+                        let Some(&v) = b.vertex_list().get(start) else {
+                            return Ok(Err(Error::Argument));
+                        };
+                        let Some(reversed) = room::runs_back(b, e, v)? else {
+                            return Ok(Err(Error::Argument));
+                        };
+                        reversed
                     }
+                    VariableStart::Point([x, y, z]) => {
+                        let edge = b.edge(e)?;
+                        let Some(curve) = edge.curve.as_ref() else {
+                            return Ok(Err(Error::Argument));
+                        };
+                        let lo = curve.evaluate_point(k, edge.interval.min())?;
+                        let hi = curve.evaluate_point(k, edge.interval.max())?;
+                        let point = Vec3::new(x, y, z);
+                        point_distance(hi, point)?.value < point_distance(lo, point)?.value
+                    }
+                };
+                // a law wider than its band's room is no refusal of its own: the round overflows
+                // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
+                // checks refuse what does not build (§3.3 to §3.5)
+                let law =
+                    FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
+                // A seam splits the representation, not the requested round. Give every
+                // continuation its share of one law, rather than ending a variable round
+                // at the seam or repeating the whole law on each piece.
+                let mut chain = vec![e];
+                chain.extend(
+                    runs_on_across_seams(k, b, &[e], 10.0)?
+                        .into_iter()
+                        .map(|piece| piece.edge),
+                );
+                let laws = if chain.len() == 1 {
+                    vec![law.clone()]
+                } else {
+                    // A vertex inside the chain is a seam's, not an end the law can start from.
+                    if let VariableStart::Vertex(start) = start {
+                        let Some(&v) = b.vertex_list().get(start) else {
+                            return Ok(Err(Error::Argument));
+                        };
+                        for &piece in chain.iter().skip(1) {
+                            if room::runs_back(b, piece, v)?.is_some() {
+                                return Ok(Err(Error::Argument));
+                            }
+                        }
+                    }
+                    let edge = b.edge(e)?;
+                    let curve = edge.curve.as_ref().ok_or_else(|| {
+                        SolidError::invalid_input("fillet_variable", "an edge without a curve")
+                    })?;
+                    let start_point = match start {
+                        VariableStart::Point([x, y, z]) => Vec3::new(x, y, z),
+                        VariableStart::Vertex(_) => curve.evaluate_point(
+                            k,
+                            if reversed {
+                                edge.interval.max()
+                            } else {
+                                edge.interval.min()
+                            },
+                        )?,
+                    };
+                    let Some(laws) =
+                        FilletLaw::chain_of_radii(k, b, &chain, start_point, degree, knots, radii)?
+                    else {
+                        return Ok(Err(Error::Unsupported(
+                    "a radius law across seams requires one open chain: split a closed loop at a physical end",
+                )));
+                    };
+                    // A piece with a corner inside it reads the law in its parameter
+                    // (`FilletLaw::along_arc_length` declines it). The other pieces must too:
+                    // read along arc length, their radius would change at another rate where
+                    // the pieces meet, and the two rounds would end on different circles of
+                    // one ball, leaving the body open.
+                    let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
+                    laws.into_iter()
+                        .map(|law| {
+                            let law = law.with_section(section);
+                            if cornered {
+                                law.keeping_parameter()
+                            } else {
+                                law
+                            }
+                        })
+                        .collect()
+                };
+                // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
+                // ends there are two circles of one ball, which the closed round joins only where they
+                // nearly coincide. Where the round then fails with no reason of its own (a generic
+                // failure, or a result that is not a solid), the failure is given as that corner, the
+                // failure kept as its cause; a typed refusal is passed on as it is
+                let corner =
+                    law_corner_where_it_closes(k, b, e, &law)?.and_then(|_| Names::of(b).edge(e));
+                let named = |error: Error| match corner {
+                    Some(edge)
+                        if error.is_generic_kernel_failure()
+                            || matches!(
+                                error,
+                                Error::BlendFailed { .. }
+                                    | Error::NotSolid
+                                    | Error::NotSolidBecause(_)
+                            ) =>
+                    {
+                        Error::LawCornerWhereItCloses {
+                            edge,
+                            cause: Box::new(error),
+                        }
+                    }
+                    _ => error,
+                };
+                let expect = blend_expect(k, b, contract)?;
+                let (r0, r1) = (
+                    radii.first().copied().unwrap_or(0.0),
+                    radii.last().copied().unwrap_or(0.0),
+                );
+                let p = Pass {
+                    edges: &chain,
+                    section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
+                    laws,
+                    setbacks: &[],
+                    earlier: &[],
+                    patches: false,
+                    overflow: None,
+                    // one edge: no two rounds meet to turn
+                    turn: Turn::Mitre,
+                    edge_turns: &[],
+                    chamfer_corner: ChamferCorner::Mitre,
+                    roll_over: RollOverStep::No,
+                    contract,
+                    trim,
+                    seam_split: false,
+                };
+                if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
+                    return Ok(Err(named(e)));
                 }
-                _ => error,
-            };
-            let expect = blend_expect(k, b, contract)?;
-            let (r0, r1) = (
-                radii.first().copied().unwrap_or(0.0),
-                radii.last().copied().unwrap_or(0.0),
-            );
-            let p = Pass {
-                edges: &[e],
-                section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-                laws: vec![law],
-                setbacks: &[],
-                earlier: &[],
-                patches: false,
-                overflow: None,
-                // one edge: no two rounds meet to turn
-                turn: Turn::Mitre,
-                edge_turns: &[],
-                chamfer_corner: ChamferCorner::Mitre,
-                roll_over: RollOverStep::No,
-                contract,
-                trim,
-                seam_split: false,
-            };
-            if let Err(e) = pass_or_refuse(k, b, p)? {
-                return Ok(Err(named(e)));
-            }
-            Ok(done(k, b, expect, contract)?.map_err(named))
-        })?
+                Ok(done(k, b, expect, contract)?.map_err(named))
+            })?
+        })
     })
+}
+
+/// Build the step's independent Ends on the original supports. Combining their solids
+/// trims the ribs on the separating face as well as the face itself. Nothing is committed
+/// to the input body until every End and the final boolean have passed their contracts.
+fn step_ends_on_original(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    // one snapshot, and how often `body` had been opened to change when it was taken: the
+    // plan, every End and the result's contract read only it, the picks through `order`
+    // mapped onto its own edges, so all of them see one revision of the body
+    let (snapshot, mapped, seen) = if let Some(o) = asked.order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let Some(places) = native_places(&snapshot, mapped.as_ref(), asked.edges)? else {
+        return Ok(None);
+    };
+    let plan = measure_body("blend_step_ends", &snapshot, |k, b| {
+        let picked: Option<Vec<EdgeId>> = places
+            .iter()
+            .map(|&i| b.edge_list().get(i).copied())
+            .collect();
+        match picked {
+            Some(picked) => solidcore::blend::blend_corner::step_ends::plan(
+                k,
+                b,
+                &picked,
+                asked.each,
+                if kind == Blend::Chamfer {
+                    SectionKind::Chamfer
+                } else {
+                    SectionKind::Round
+                },
+            ),
+            None => Ok(None),
+        }
+    })?;
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    // what the result must be, as the input says: the blend's own contract and judge
+    let expect = with_body("blend_step_ends", &snapshot, |k, b| {
+        Ok(Ok::<_, Error>(
+            blend_expect(k, b, options.contract)?.judged_by(options.judge),
+        ))
+    })??;
+    let mut out = None;
+    let mut dropped = vec![false; asked.edges.len()];
+    for group in plan.groups {
+        let part = snapshot.copy()?;
+        let mut edges = Vec::new();
+        let mut sizes = Vec::new();
+        let mut turns = Vec::new();
+        for &i in &group {
+            edges.push(*places.get(i).ok_or(Error::Argument)?);
+            sizes.push(*asked.each.get(i).ok_or(Error::Argument)?);
+            if let Some(&turn) = asked.edge_turns.get(i) {
+                turns.push(turn);
+            }
+        }
+        let built = blend_impl_in(
+            &part,
+            None,
+            kind,
+            &edges,
+            &sizes,
+            &turns,
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::Yes,
+            asked.split,
+        )?;
+        for (&i, &gone) in group.iter().zip(&built.dropped) {
+            if let Some(slot) = dropped.get_mut(i) {
+                *slot = gone;
+            }
+        }
+        tag_step_end_faces(&part, &built.made)?;
+        out = Some(match out {
+            None => part,
+            Some(previous) => crate::boolean::boolean_with(
+                previous,
+                part,
+                if plan.concave {
+                    crate::BooleanOp::Union
+                } else {
+                    crate::BooleanOp::Intersect
+                },
+                options.contract,
+            )?
+            .ok_or(Error::Empty)?,
+        });
+    }
+    let out = out.ok_or(Error::Empty)?;
+    // the combined solid meets the blend's contract as a single End's does, before its faces
+    // are read and before anything is installed
+    with_body("blend_step_ends", &out, |k, b| {
+        done(k, b, expect, options.contract)
+    })??;
+    let made = take_step_end_faces(&out)?;
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(Blended {
+        dropped,
+        holes: Vec::new(),
+        made,
+    }))
+}
+
+fn tag_step_end_faces(part: &Body, made: &[usize]) -> Result<()> {
+    with_body("blend_step_ends", part, |_, b| {
+        let faces = b.face_list().to_vec();
+        for &i in made {
+            let face = *faces.get(i).ok_or_else(|| {
+                SolidError::invalid_input(
+                    "blend_step_ends",
+                    "an End's face is absent from its result",
+                )
+            })?;
+            b.add_attribute(
+                EntityRef::Face(face),
+                Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+            )?;
+        }
+        Ok(Ok::<_, Error>(()))
+    })?
+}
+
+fn take_step_end_faces(out: &Body) -> Result<Vec<usize>> {
+    with_body("blend_step_ends", out, |_, b| {
+        let mut made = Vec::new();
+        for (i, face) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<_> = b
+                .entity_attributes(EntityRef::Face(face))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() {
+                made.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(face), h)?;
+            }
+        }
+        Ok(Ok::<_, Error>(made))
+    })?
 }
 
 #[cfg(test)]

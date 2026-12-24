@@ -242,7 +242,9 @@ fn how_to(state: &WeldPanelState) -> &'static [&'static str] {
 
 fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick: bool, event: &mut WeldPanelEvent) {
     group(host, "where", |sink| {
-        for (step, id) in how_to(state).iter().zip(["how_to_1", "how_to_2", "how_to_3"]) {
+        // (a saved row of spots follows its edge: the steps place spots one by one)
+        let steps = if state.weld_type == WeldType::Spot && state.spot_row.is_some() { &[][..] } else { how_to(state) };
+        for (step, id) in steps.iter().zip(["how_to_1", "how_to_2", "how_to_3"]) {
             render(sink, [Field::hint(id, step)]);
         }
         let kind = state.where_kind();
@@ -568,7 +570,7 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if !finished(state.weld_type) {
         return;
     }
-    group_titled(host, "face", "Finish", |sink| {
+    group_titled(host, "face", tr!("ui.design_properties.finish"), |sink| {
         let chosen = finish_choice(sink, state, "face_profile", tr!("ui.weld.section.face"));
         // the chosen finish by name under the icons, and what blended toes are
         render(sink, [Field::hint("face_chosen", tr(chosen))]);
