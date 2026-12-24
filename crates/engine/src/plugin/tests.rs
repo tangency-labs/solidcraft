@@ -7484,6 +7484,121 @@ mod exporters {
     }
 
     #[test]
+    fn exporter_step_bytes_respect_the_hosts_command_check() {
+        let (mut s, root) = installed("step-host-check");
+        s.set_command_check(Some(std::sync::Arc::new(|name, params, _| {
+            if name == "file.export_step" {
+                assert_eq!(params, &json!({"scope":"visible"}));
+                Err("STEP export refused by the host".into())
+            } else {
+                Ok(())
+            }
+        })));
+        let before = s.doc.to_json();
+        let revision = s.design_token().revision;
+        {
+            let mut host = design_host(s.scratch());
+            host.session.plugin_state.exporter_bytes = true;
+            host.begin_transaction().unwrap();
+            let refusal = host.run_command("file.export_step", &json!({"scope":"visible"})).unwrap_err().to_string();
+            assert!(refusal.contains("STEP export refused by the host"), "{refusal}");
+            let session = host.transaction.as_ref().unwrap_or(&host.session);
+            assert_eq!(session.doc.to_json(), before);
+            assert_eq!(session.design_token().revision, revision);
+        }
+        assert!(files(&root).is_empty());
+    }
+
+    #[test]
+    fn exporter_sheet_bytes_are_read_only_and_keep_file_commands_confined() {
+        for bent in [false, true] {
+            let (mut s, root) = installed(if bent { "bent-bytes" } else { "flat-bytes" });
+            s.execute("file.new", &json!({})).unwrap();
+            for (id, p) in [
+                ("sketch.create", json!({"plane":"XY", "name":"Base"})),
+                ("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})),
+                ("sketch.finish", json!({})),
+                ("sheet.flange", json!({"sketch":"Base"})),
+            ] {
+                s.execute(id, &p).unwrap();
+            }
+            if bent {
+                s.execute("sheet.flange", &json!({"edges":[[50,0,2.5]],"height":20})).unwrap();
+            }
+            // file.new may reset session state; restore the installed package location.
+            s.plugin_state.plugins_dir = Some(root.join("plugins"));
+            let count = s.doc.features.len();
+            let revision = s.design_token().revision;
+            let mut host = design_host(s.scratch());
+            host.session.plugin_state.exporter_bytes = true;
+            host.begin_transaction().unwrap();
+            let commands = json!(["sheet.flat_pattern", "sheet.export_dxf", "file.export_step"]);
+            assert!(parse_manifest(exporter_manifest(commands).to_string().as_bytes(), "smp").is_ok());
+            host.run_command("sheet.flat_pattern", &json!({"summary":true})).unwrap();
+            for (command, params, field) in
+                [("file.export_step", json!({}), "step"), ("sheet.export_dxf", json!({"units":"inches","bend_lines":false}), "dxf")]
+            {
+                let reply = host.run_command(command, &params).unwrap();
+                let bytes = reply[field].as_str().unwrap();
+                if field == "step" {
+                    assert!(bytes.starts_with("ISO-10303-21;"));
+                } else {
+                    assert!(bytes.contains("$INSUNITS"));
+                    // Layer-table declarations remain even when no bend entities are drawn.
+                    let bend_lines = |dxf: &str| {
+                        let lines: Vec<_> = dxf.lines().map(str::trim).collect();
+                        let (pairs, _) = lines.as_chunks::<2>();
+                        let mut line = false;
+                        let mut count = 0;
+                        for &[code, value] in pairs {
+                            if code == "0" {
+                                line = value == "LINE";
+                            } else if line && code == "8" && matches!(value, "BEND_UP" | "BEND_DOWN") {
+                                count += 1;
+                            }
+                        }
+                        count
+                    };
+                    assert_eq!(bend_lines(bytes), 0);
+                    let with_bends = host.run_command("sheet.export_dxf", &json!({"units":"inches","bend_lines":true})).unwrap();
+                    assert_eq!(bend_lines(with_bends["dxf"].as_str().unwrap()) > 0, bent);
+                }
+                // Exercise manifest checking, the runtime's read-only catalogue and final output.
+                // This fixture returns the JSON reply verbatim; a real exporter decodes `field`
+                // and returns that string's UTF-8 bytes instead.
+                let (package, version) = API.split_once('@').unwrap();
+                let args = params.to_string();
+                let escaped = args.replace('"', "\\22");
+                let source = include_str!("exporter_fixture.wat")
+                    .replace("__PACKAGE__", package)
+                    .replace("__VERSION__", version)
+                    .replace("document.inspect", command)
+                    .replace("2080", "2300")
+                    .replace("i32.const 2048\n      i32.const 16", &format!("i32.const 2048\n      i32.const {}", command.len()))
+                    .replace("i32.const 2300\n      i32.const 2", &format!("i32.const 2300\n      i32.const {}", args.len()))
+                    .replace("(i32.const 2300) \"{}\"", &format!("(i32.const 2300) \"{escaped}\""));
+                let dir = root.join("plugins/smp");
+                std::fs::write(dir.join("exporter.wasm"), wat::parse_str(source).unwrap()).unwrap();
+                std::fs::write(dir.join("plugin.json"), exporter_manifest(json!([command])).to_string()).unwrap();
+                let output = at(&root, "part.smp");
+                s.execute("file.export", &json!({"path":output,"format":"smp.copy"})).unwrap();
+                let saved: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+                assert_eq!(saved[field], reply[field]);
+                std::fs::remove_file(output).unwrap();
+            }
+            for command in ["sheet.export_dxf", "file.export_step"] {
+                assert!(host.run_command(command, &json!({"path":at(&root,"escape.step")})).is_err());
+            }
+            assert!(host.run_command("sheet.export_dxf", &json!({"profile":at(&root,"profile.json")})).is_err());
+            assert_eq!(host.transaction.as_ref().unwrap().doc.features.len(), count);
+            assert_eq!(host.transaction.as_ref().unwrap().design_token().revision, revision);
+            assert_eq!(s.doc.features.len(), count);
+            assert_eq!(s.design_token().revision, revision);
+            assert!(files(&root).is_empty());
+        }
+    }
+
+    #[test]
     fn an_exporter_reaches_no_other_path_and_may_only_read() {
         let (mut s, root) = installed("no-files");
         let failure = s.execute("file.export", &json!({"path": at(&root, "x.bad"), "format": "smp.write"})).unwrap_err().to_string();
