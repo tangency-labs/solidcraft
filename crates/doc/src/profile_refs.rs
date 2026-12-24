@@ -206,10 +206,10 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
 /// the drawn curves make no profile. Without nesting or gaps this is `All`, and so it is for a
 /// sketch past the limits the nesting is worked out within, as before. Otherwise the material
 /// profiles, by index where they are the solved sketch's own profiles and by their outer curves
-/// where projected references cut the drawn profiles into more; [`ProfileSel::DrawnMaterial`]
+/// where projected references cut the drawn profiles into more; [`ProfileSel::DrawnMaterialFilled`]
 /// where no such name finds them again.
 ///
-/// A feature saves [`ProfileSel::DrawnMaterial`] for this, so the pick is worked out again from
+/// A feature saves [`ProfileSel::DrawnMaterialFilled`] for this, so the pick is worked out again from
 /// the sketch on every evaluation and follows an outline drawn again with new curves (#33362).
 pub fn default_profile_selection(ss: &SolvedSketch) -> ProfileSel {
     default_profile_selection_within(ss, MAX_DEFAULT_PROFILES, true)
@@ -226,7 +226,7 @@ fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_
         return ProfileSel::All;
     }
     let sketch = searched.as_ref().unwrap_or(&ss.sketch);
-    let gaps = if gap_limit { solidcraft_sketch::enclosed_gaps(sketch, &ps) } else { solidcraft_sketch::every_enclosed_gap(sketch, &ps) };
+    let gaps = if gap_limit { solidcraft_sketch::enclosed_gaps(sketch, &ps) } else { solidcraft_sketch::every_enclosed_gap(sketch, &ps, true) };
     let Some(material) = material_of(ss, &ps, &gaps) else { return ProfileSel::All };
     // Profiles of the solved sketch itself are named by index; drawn profiles of a sketch with
     // projected references by curves.
@@ -239,7 +239,7 @@ fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_
     };
     match profile_selection_indices(ss, &sel) {
         Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => sel,
-        _ => ProfileSel::DrawnMaterial,
+        _ => ProfileSel::DrawnMaterialFilled,
     }
 }
 
@@ -268,7 +268,7 @@ fn material_of<'a>(ss: &SolvedSketch, ps: &'a [solidcraft_sketch::Profile], gaps
     Some(material)
 }
 
-/// What a saved [`ProfileSel::DrawnMaterial`] takes on a rebuild: the rule of
+/// What a saved default pick ([`ProfileSel::is_drawn_material`]) takes on a rebuild: the rule of
 /// [`default_profile_selection`] with no limit, so that a sketch growing past one never changes
 /// which regions are holes, and with no naming, so that the regions are the same whether or not
 /// curve ids find them (#33362).
@@ -279,9 +279,10 @@ pub(crate) enum DrawnPick {
     Material(Vec<solidcraft_sketch::Profile>),
 }
 
-pub(crate) fn drawn_pick(ss: &SolvedSketch) -> DrawnPick {
+pub(crate) fn drawn_pick(ss: &SolvedSketch, selection: &ProfileSel) -> DrawnPick {
     let (ps, searched) = drawn_geometry(ss);
-    let gaps = solidcraft_sketch::every_enclosed_gap(searched.as_ref().unwrap_or(&ss.sketch), &ps);
+    let fill_twice_covered = *selection != ProfileSel::DrawnMaterial;
+    let gaps = solidcraft_sketch::every_enclosed_gap(searched.as_ref().unwrap_or(&ss.sketch), &ps, fill_twice_covered);
     match material_of(ss, &ps, &gaps) {
         None => DrawnPick::Every,
         Some(material) => DrawnPick::Material(material.into_iter().cloned().collect()),
@@ -358,7 +359,7 @@ pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &
     // The default pick takes every profile too while the sketch has no loop inside another.
     let every = match selection {
         ProfileSel::All => true,
-        ProfileSel::DrawnMaterial => matches!(drawn_pick(ss), DrawnPick::Every),
+        ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => matches!(drawn_pick(ss, selection), DrawnPick::Every),
         _ => false,
     };
     if !every {
@@ -653,7 +654,7 @@ fn selection_indices_in(
     let indices = match selection {
         ProfileSel::All => (0..ss.profiles.len()).collect(),
         ProfileSel::Indices { indices } => indices.clone(),
-        ProfileSel::DrawnMaterial => match drawn_pick(ss) {
+        ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => match drawn_pick(ss, selection) {
             DrawnPick::Every => drawn_profile_indices(ss),
             DrawnPick::Material(material) => profiles_inside(ss, &material),
         },
@@ -789,7 +790,7 @@ fn selection_indices_in(
                     return Err(DocError::Invalid("a mixed profile selection cannot hold another".into()));
                 }
                 // Each pick names one profile; the default pick is a rule for the whole sketch.
-                if matches!(pick, ProfileSel::DrawnMaterial) {
+                if pick.is_drawn_material() {
                     return Err(DocError::Invalid("a mixed profile selection cannot hold the default pick (`drawn_material`)".into()));
                 }
                 for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone)? {
