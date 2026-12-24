@@ -332,6 +332,8 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                             name: "Extrude1",
                             icon_accent: crate::workspace::feature_icon_accent(kind, icon),
                             selected: false,
+                            editing: false,
+                            recent: false,
                             hovered: false,
                             dim: false,
                             suppressed: false,
