@@ -625,7 +625,9 @@ pub(crate) fn rolled_rail_turns_back(
 ///   or on the edge of S that runs on from W, where that edge only passes R within its
 ///   tolerance and is proved to run beyond the segment as the rail comes to it
 ///   ([`runs_beyond_segment`], #33644: a foot round's edge leaves W along E's line, so it
-///   stays within its tolerance of R well past W). The second only where W is farther from R
+///   stays within its tolerance of R well past W). The second only for a round, whose end face
+///   can stop at W instead ([`short_top_end`]): a chamfer's would keep an edge from W to R that
+///   lies on that edge, and its corner at W builds. And only where W is farther from R
 ///   than a loop's gap closes ([`LOOP_GAP_ZONES`] of the body's tolerance, and the rounding of
 ///   the distance itself): nearer, the corner's end at W is closed and the blend builds without
 ///   the cap edge.
@@ -661,6 +663,7 @@ pub(crate) fn rail_passes_side_edge_end(
     let generator = solver.fsg.as_ref().map(
         crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
     );
+    let round = matches!(generator, Some(FilletSurfaceGeneratorType::Circular));
     let constant_section = matches!(
         generator,
         Some(FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Linear)
@@ -830,7 +833,9 @@ pub(crate) fn rail_passes_side_edge_end(
     // decided below, not by the tolerance
     let passing = match (class.point_class(), class.object()) {
         (PointClassType::Face, _) => None,
-        (PointClassType::Edge, Some(EntityRef::Edge(n))) if n != e && past > closes => Some(n),
+        (PointClassType::Edge, Some(EntityRef::Edge(n))) if round && n != e && past > closes => {
+            Some(n)
+        }
         _ => return Ok(None),
     };
     // the cap edge from R to W on S: no boundary edge of S crosses it
@@ -861,7 +866,6 @@ pub(crate) fn rail_passes_side_edge_end(
         }
     }
     // the round's own end from R back to W, where P is a plane square to the blend
-    let round = matches!(generator, Some(FilletSurfaceGeneratorType::Circular));
     let other = offsets
         .get(1 - rail)
         .and_then(|&across| section.contact(1 - rail, across));
