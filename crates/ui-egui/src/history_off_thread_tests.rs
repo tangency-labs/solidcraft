@@ -3704,7 +3704,11 @@ fn two_linked_plates(tag: &str) -> (Harness, [u64; 2], std::path::PathBuf) {
         h.app.run("component.insert_design", json!({"path": part, "translate": [x, 0, 0]})).unwrap()["component"].as_u64().unwrap()
     });
     h.app.run("file.save_as", json!({"path": folder.join("assembly.sc")})).unwrap();
-    assert!(h.app.session.doc.links.values().all(|link| link.path.starts_with("parts/")), "{:?}", h.app.session.doc.links);
+    // Saving writes relative paths to the file only; a design recovered from an older autosave
+    // holds them in its links.
+    for (name, component) in ["a", "b"].into_iter().zip(components) {
+        h.app.session.doc_mut().links.get_mut(&component).unwrap().path = format!("parts/{name}.sc");
+    }
     h.app.tree.picked_components = components.to_vec();
     h.app.status = None;
     h.app.apply_off_thread = Some(Duration::ZERO);
