@@ -208,9 +208,10 @@ fn a_row_with_a_crease_gives_no_result() {
     assert_eq!(common_knots_within(&given, 1e-6).unwrap(), None);
 }
 
-/// A cubic of seven points on `0⁴, knots, 1⁴` with the heights `y`, at `z`, whose points stand at
-/// 100 times their knots' averages: x(t) = 100 t, so it runs at 100 along x whatever its heights.
-fn along_x(knots: [f64; 3], y: [f64; 7], z: f64) -> Curve {
+/// A cubic on `0⁴, knots, 1⁴` with the heights `y` (four more than the knots), at `z`, whose
+/// points stand at 100 times their knots' averages: x(t) = 100 t, so it runs at 100 along x
+/// whatever its heights.
+fn along_x<const K: usize, const P: usize>(knots: [f64; K], y: [f64; P], z: f64) -> Curve {
     let mut u = vec![0.0; 4];
     u.extend(knots);
     u.extend([1.0; 4]);
@@ -225,9 +226,9 @@ fn along_x(knots: [f64; 3], y: [f64; 7], z: f64) -> Curve {
 /// `c` with each interior knot full, its Bezier pieces, and the knot `from` then moved to `to`:
 /// the same curve, the two pieces beside that knot on new widths.
 fn joint_moved(c: &Curve, from: f64, to: f64) -> Curve {
-    let full = c.knots()[4..7]
-        .iter()
-        .fold(c.clone(), |c, &t| c.insert_knot(t, 2).unwrap());
+    let full = inner_knots(c)
+        .into_iter()
+        .fold(c.clone(), |c, t| c.insert_knot(t, 2).unwrap());
     let knots = full.knots().iter().map(|&u| if u == from { to } else { u });
     Curve::new(full.cpts().to_vec(), 3, knots.collect()).unwrap()
 }
@@ -270,6 +271,83 @@ fn rows_moved_onto_a_shared_knot_come_out_on_simple_knots() {
         }
         let off = certified_distance(own, c).unwrap();
         assert!(off <= 5e-6 + 1e-10, "{off:e}");
+    }
+}
+
+/// The same with the rows' first joints shared, which is where the ends' speeds are read: C2
+/// cubics with x = 100 t on the inner knots 0.2, 0.5, 0.8 and 0.2 + 8e-7, 0.4, 0.7, their first
+/// joints both at m = 0.2 + 4e-7. A row whose first Bezier piece was w wide, its second point b =
+/// w v / 3 from its first (v its speed at the start: x' = 100 and y' = 3 (y1 - y0) / w = 3 / w, up
+/// or down), keeps that point as given, so it starts at |v| w / m there: 2e-6 of it slower in the
+/// first row, faster in the second. On its own knots each starts at |v| again: 101.1185398 becomes
+/// 101.1187421, and 101.1189354 becomes 101.1187332. The second point follows the union's first
+/// knot: m as given, where both rows have the point w v / 3, and 0.2 on their own knots, where it
+/// is 0.2 v / 3. The first row's (w = 0.2) stays, and the second row's comes back by 8e-7 |v| / 3
+/// = 2.7e-5, along its tangent. The end points are the given ones bit for bit, and at the far end,
+/// where no joint moved, the second point from the end stays within rounding. Of the near pair 0.2
+/// is the union's first knot and is kept; 0.2 + 8e-7 goes (5e-7 off): nine points a row.
+#[test]
+fn rows_whose_first_joint_was_shared_start_at_their_own_speeds() {
+    let (one, other, shared) = (0.2, 0.2 + 8e-7, 0.2 + 4e-7);
+    let low = along_x([one, 0.5, 0.8], [0.0, 1.0, -1.0, 1.0, -1.0, 1.0, 0.0], 0.0);
+    let high = along_x([other, 0.4, 0.7], [1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0], 5.0);
+    let mut given = [
+        joint_moved(&low, one, shared),
+        joint_moved(&high, other, shared),
+    ];
+    make_compatible_exact(&mut given).unwrap();
+    let made = common_knots_within(&given, 5e-6).unwrap().unwrap();
+    assert!(made.bound <= 5e-6, "{}", made.bound);
+    // the speed at the start, from the first two points and the first inner knot
+    let starts = |c: &Curve| 3.0 * dist_cpt_cpt(c.cpts()[1], c.cpts()[0]) / c.knots()[4];
+    for ((c, g), w) in made.curves.iter().zip(&given).zip([one, other]) {
+        let (p, q) = (c.cpts(), g.cpts());
+        assert_eq!(p.len(), 9);
+        let inner = &c.knots()[4..9];
+        for (k, want) in inner.iter().zip([0.2, 0.4, 0.5, 0.7, 0.8]) {
+            assert!((k - want).abs() <= 1e-12, "{inner:?}");
+        }
+        let own = (100.0 * 100.0 + 9.0 / (w * w)).sqrt();
+        assert!((starts(g) - own * w / shared).abs() <= 1e-9);
+        assert!((starts(c) - own).abs() <= 1e-9, "{}", starts(c));
+        let moved = dist_cpt_cpt(p[1], q[1]);
+        assert!((moved - own * (w - 0.2) / 3.0).abs() <= 1e-9, "{moved:e}");
+        assert_eq!((p[0], p[8]), (q[0], q[q.len() - 1]));
+        assert!(dist_cpt_cpt(p[7], q[q.len() - 2]) <= 1e-9);
+    }
+}
+
+/// Two knots within 1e-6 of each other, which a loft would have shared, are not left on a surface:
+/// C2 cubics with x = 100 t and one inner knot each, 0.5 and 0.5 + gap, both given at the middle
+/// of the two. The speed jumps there by 100 · 2 gap (halves 0.5 wide, each gap / 2 longer or
+/// shorter), so the knot is off by that times 0.5 / 6, over 1.3e-5, and stays full in place. On
+/// their own knots the union has these two only, its first and its last, both kept: 4 + 2 = 6
+/// points a row, fewer than the 4 + 3 given, each row its cubic within rounding. Only their
+/// distance decides: 8e-7 apart there is no result, 1.2e-6 apart (each joint moved by 6e-7) both
+/// stay.
+#[test]
+fn two_knots_a_loft_would_share_are_not_both_left() {
+    let rows = |gap: f64| {
+        let (one, other, shared) = (0.5, 0.5 + gap, 0.5 + gap / 2.0);
+        let low = along_x([one], [0.0, 1.0, -1.0, 1.0, 0.0], 0.0);
+        let high = along_x([other], [1.0, 0.0, 2.0, -1.0, 1.0], 5.0);
+        [
+            joint_moved(&low, one, shared),
+            joint_moved(&high, other, shared),
+        ]
+    };
+    for c in rows(8e-7) {
+        assert_eq!(c.cpts().len(), 7);
+        assert_eq!(c.remove_knot(0.5 + 4e-7, 1, 5e-6).unwrap().removed, 0);
+    }
+    assert_eq!(common_knots_within(&rows(8e-7), 5e-6).unwrap(), None);
+    let made = common_knots_within(&rows(1.2e-6), 5e-6).unwrap().unwrap();
+    assert!(made.bound <= 1e-10, "{}", made.bound);
+    for c in &made.curves {
+        assert_eq!(c.cpts().len(), 6);
+        for (k, want) in c.knots()[4..6].iter().zip([0.5, 0.5 + 1.2e-6]) {
+            assert!((k - want).abs() <= 1e-12, "{:?}", c.knots());
+        }
     }
 }
 

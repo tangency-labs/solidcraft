@@ -48,8 +48,9 @@
 //! the same curve, on knots moved by no more than [`KNOT_SHIFT`]; a joint whose speed jumps by
 //! more than such a shift explains is the curve's own, and gives no result as before. The knots
 //! that nearly agree are then two, and the removal takes one of them away where the tolerance
-//! allows; where it does not, there is no result, so no surface gets two knots the sharing would
-//! have made one.
+//! allows; where it leaves two within [`KNOT_SHIFT`] of each other, there is no result. (The
+//! sharing reaches farther in a column shorter than its degree in mm, a cubic under 3 mm: two
+//! knots it made one can then both stay here, farther apart than [`KNOT_SHIFT`].)
 //!
 //! The first and last distinct interior knots of the union are kept. Removing a knot of
 //! multiplicity `s` at index `r` moves only the control points `r - p` to `r - s`, so with the
@@ -59,6 +60,14 @@
 //! control points as the union has them, bit for bit, so its ends, and its first derivative
 //! there, are the union's (checked, not only argued). Curves that meet end to end, or run on
 //! from each other at a speed, still do.
+//!
+//! That union is the given curves' own, unless they were first put on their own knots: then it
+//! is the union of the curves on those. Their end points are still the given ones bit for bit,
+//! and their directions there the given ones within rounding, but a curve whose first knot `u`
+//! went back by `d` (at most [`KNOT_SHIFT`]) starts at `u / (u - d)` times the given speed, a
+//! change of up to about `1e-6 / u`, and its second point is the one on the union's first knot
+//! there; the same at the other end. The speeds are those the curves had before their joints were
+//! moved, so curves that ran on from each other then do so again.
 //!
 //! Deviations: none (no upstream counterpart). Non-rational 3D curves with clamped knots only:
 //! a rational or 2D curve gives no result (the caller keeps the exact union).
@@ -92,15 +101,21 @@ pub struct CommonKnots {
 /// `curves` (at least two, each moved onto `[0, 1]` affinely) on one degree and one knot
 /// vector: the exact union of their knots ([`make_compatible_exact`]) less every knot all of
 /// them let go of within `tol`, the first and last distinct interior knots kept (module docs).
-/// Each result lies within `tol` of its own curve (certified), and its first two and last two
-/// control points are the exact union's, bit for bit.
+/// Each result lies within `tol` of its own curve (certified), its end points the curve's.
+///
+/// Its first two and last two control points are the exact union's, bit for bit, and so its end
+/// derivatives, unless a curve keeps a full knot as given and all are first put on their own
+/// knots (module docs, "Shared knots"). `tol` then holds against the given curve on its own knots
+/// ([`CommonKnots::bound`]), the union is of the curves on those, and the end derivatives keep
+/// their directions (within rounding) but may change in length, by up to about `1e-6` over the
+/// length of the curve's first (last) knot span, relative.
 ///
 /// `None` where nothing is gained or nothing is proved: a rational or 2D curve, a curve with a
 /// crease or a jump of speed inside (a knot as full as its degree that cannot be thinned, the
 /// curves on their own knots too), a union with no knot that can go, two knots left closer than
 /// a surface keeps apart (or than [`KNOT_SHIFT`], the curves on their own knots), a certified
-/// bound past `tol`, or a curve whose first two or last two points moved. The caller then keeps
-/// the exact union.
+/// bound past `tol`, or a curve whose first two or last two points the removal moved. The caller
+/// then keeps the exact union.
 ///
 /// # Errors
 ///
@@ -137,7 +152,8 @@ pub fn common_knots_within(curves: &[Curve], tol: f64) -> Result<Option<CommonKn
     for c in &mut given {
         c.reparam_to_interval(Interval::new(0.0, 1.0))?;
     }
-    // the curves the results are certified against, and what putting them there took
+    // the curves the results are certified against, what putting them there took, and how close
+    // two knots of a result may be
     let (mut own, mut spent, mut least) = (given.clone(), 0.0, EFF_ZERO_PARAM);
     let mut on_simple = smoothed(&own, tol)?;
     if on_simple.is_none() {
@@ -224,8 +240,11 @@ pub fn common_knots_within(curves: &[Curve], tol: f64) -> Result<Option<CommonKn
 const SMOOTH_SHARE: f64 = 0.01;
 
 /// The most a knot moves where a curve is put back on its own knots ([`on_their_own_speed`]):
-/// the fraction below which the kernel takes the two sides of a first derivative as one, by which
-/// a loft's sections share a knot (`sweep::loft_sections`' `ONE_DERIVATIVE`, the same number).
+/// the fraction below which the kernel takes the two sides of a first derivative as one, within
+/// which a loft's sections share a knot (`sweep::loft_sections`' `ONE_DERIVATIVE`, the same
+/// number). Two knots left closer than this give no result. A column shorter than its degree in mm
+/// shares knots farther apart (`runs::MIN_CONTROL_GAP`): a joint that moved by more than this
+/// gives no result, and two it had made one may both stay where they are farther apart than this.
 const KNOT_SHIFT: f64 = EFF_ZERO_SQRT;
 
 /// How far, in units of the last place of a curve's largest coordinate, taking a knot it does not
