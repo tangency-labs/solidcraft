@@ -57,8 +57,10 @@ fn inside(body: &ModelBody, edges: &[usize]) -> Result<f64, &'static str> {
             segs.extend(along.iter().rev().map(Seg2::reversed));
         }
     }
-    let area = solidcraft_kernel::affine::loop_signed_area(&Loop2 { segs }).map_err(|_| NOT_READ)?.value.abs();
-    if area.is_finite() { Ok(area) } else { Err(NOT_READ) }
+    let signed = solidcraft_kernel::affine::loop_signed_area(&Loop2 { segs }).map_err(|_| NOT_READ)?;
+    let area = signed.value.abs();
+    // Very far from the origin rounding eats the figure: the kernel says by how much at most.
+    if area.is_finite() && signed.bound <= 1e-6 * area { Ok(area) } else { Err(NOT_READ) }
 }
 
 /// The edges in order round the one closed loop they make, each with whether it is run from its

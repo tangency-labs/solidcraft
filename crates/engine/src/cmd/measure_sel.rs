@@ -1200,6 +1200,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             Some(Ok(area_mm2)) => {
                 let length = |item: &Item| ["length_mm", "circumference", "arc_length"].iter().find_map(|key| item.json[*key].as_f64());
                 out.enclosed = Some(EnclosedArea { area_mm2, perimeter_mm: described.iter().filter_map(length).sum() });
+                // Arcs that close a loop can be holes in a row too: their spacing stays.
+                if described.len() > 2 && described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) {
+                    out.spacing = spacing(cmd, &described).ok();
+                }
             }
             // Round edges that make no loop are holes in a row or round a bolt circle.
             Some(Err(why)) if described.len() > 2 && !described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) => {

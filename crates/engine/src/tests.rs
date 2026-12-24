@@ -4975,6 +4975,20 @@ fn measure_items_gives_the_area_inside_a_loop_of_edges() {
     near(enclosed(&mut s, vec![edge([-10.0, 0.0, 5.0]), edge([-10.0, 5.0, 5.0])]), (12.5 * pi, 10.0 + 5.0 * pi));
     let slot = [[3.0, 0.0, 5.0], [8.0, 2.0, 5.0], [13.0, 0.0, 5.0], [8.0, -2.0, 5.0]].map(edge);
     near(enclosed(&mut s, slot.to_vec()), (24.0 + 4.0 * pi, 12.0 + 4.0 * pi));
+
+    // Three arcs that close a loop are round items beside one another too: the area comes with their spacing.
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let on = |degrees: f64, r: f64| [r * degrees.to_radians().cos(), r * degrees.to_radians().sin()];
+    for start in [0.0, 120.0, 240.0] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": on(start, 10.0), "through": on(start + 60.0, 14.0), "end": on(start + 120.0, 10.0)}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut"}));
+    let arcs = [60.0, 180.0, 300.0].map(|a| on(a, 14.0)).map(|[x, y]| edge([x, y, 5.0]));
+    let r = run(&mut s, "inspect.measure", json!({"items": arcs}));
+    assert!(r["enclosed"]["area_mm2"].as_f64().unwrap() > 100.0 * pi && r["spacing"].is_object(), "{r}");
 }
 
 /// The closest distance between a face and an edge, line or face that ends (#16270, #16271): a

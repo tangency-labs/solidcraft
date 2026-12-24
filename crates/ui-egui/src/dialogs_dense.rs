@@ -2967,7 +2967,7 @@ fn measure_rows(
         let hint = match (*spacing, *enclosed) {
             (true, _) => tr!("measure.spacing_hint"),
             (_, true) => tr!("measure.enclosed_hint"),
-            _ => tr("pick one or two vertices, edges or faces"),
+            _ => tr!("pick one or two vertices, edges or faces"),
         };
         render(host, [crate::tool_form::Field::hint("measure", hint)]);
         return;
@@ -2976,7 +2976,7 @@ fn measure_rows(
         render(host, [Field::content("measure_error", crate::tool_form::Content::Error(e))]);
         return;
     }
-    if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object()) {
+    if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object() && !*enclosed) {
         // Each item's diameter only: a row's own figures follow.
         for (i, it) in r["items"].as_array().into_iter().flatten().enumerate() {
             let label = tr!("measure.item", number = &(i + 1).to_string());
