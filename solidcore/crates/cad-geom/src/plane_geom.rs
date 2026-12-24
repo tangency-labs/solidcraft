@@ -1242,6 +1242,23 @@ mod same_cut_tests {
     }
 }
 
+/// Whether two unit normals point in the same direction within a cosine deficit.
+pub fn normals_aligned(a: Vec3, b: Vec3, cosine_deficit: f64) -> bool {
+    a.dot(b) >= 1.0 - cosine_deficit
+}
+
+#[cfg(test)]
+mod normal_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn mesh_facet_normal_alignment_respects_direction() {
+        assert!(normals_aligned(Vec3::Z, Vec3::Z, 1e-6));
+        assert!(!normals_aligned(Vec3::Z, -Vec3::Z, 1e-6));
+        assert!(!normals_aligned(Vec3::Z, Vec3::X, 1e-6));
+    }
+}
+
 #[cfg(test)]
 mod swept_through_tests {
     use super::*;

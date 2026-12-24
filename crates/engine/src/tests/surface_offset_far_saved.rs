@@ -80,7 +80,8 @@ fn a_far_holes_wall_and_mouth_0_70_0_left_apart_are_kept_and_join_when_rebuilt()
 /// top has its curved side again and 0.69.0 refused the offset.
 ///
 /// It opens as saved: the plate alone, 220 * 3 - (220 - 180) * 1 = 620 mm³. The rebuild leaves the
-/// plate as it was, so nothing is said of it, and adds the sheet that was missing, 220 mm².
+/// plate as it was, so nothing is said of it, and adds the sheet that was missing, 220 mm², which
+/// is said.
 #[test]
 fn an_imported_plates_top_whose_offset_0_69_0_refused_offsets_when_opened() {
     let mut s = open("surface-offset-fine-net-side-refused-0.69.0.sc");
@@ -89,7 +90,8 @@ fn an_imported_plates_top_whose_offset_0_69_0_refused_offsets_when_opened() {
     assert!(s.world_state().unwrap().body("O").is_none(), "no sheet was saved");
     assert!((volume(&mut s) - 620.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.is_empty(), "{said}");
+    let added = "O was not in the design when it was saved: this version of SolidCraft builds it from the same steps. It is shown; if it should not be there, remove it";
+    assert_eq!(said, added);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let m = run(&mut s, "inspect.measure", json!({}));
     let of = |name: &str, what: &str| m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()[what].as_f64().unwrap();
