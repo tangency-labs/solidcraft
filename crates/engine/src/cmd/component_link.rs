@@ -3253,12 +3253,13 @@ fn evaluate_parsed_design(
     }
     // The pieces a join of an older design split a body into, named as that design has them.
     let mut to_check = Vec::new();
-    if part.doc.pieces_named_before {
+    if part.doc.has_names_to_settle() {
         let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
         to_check = super::piece_names::settle(&mut part, stale.as_ref());
         // A body kept as one is linked as the design had it: there is nothing to check here.
         to_check.retain(|note| !note.contains(super::KEPT_AS_ONE));
     }
+    to_check.extend(super::kept_body::settle_linked(&mut part, bytes));
     // What to check is said at each read, so an evaluation that says it is not kept.
     if fresh
         && to_check.is_empty()
@@ -10369,6 +10370,8 @@ mod tests {
     /// updated link's bodies is evaluated again for them (#23896).
     #[test]
     fn update_links_evaluates_only_the_changed_link_and_what_depends_on_it() {
+        // The siblings stay "unchanged", with no evaluation, only while their READS entries are there (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-dependents-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -12449,6 +12452,8 @@ mod tests {
 
     #[test]
     fn parallel_left_out_open_and_update_links_are_deterministic_and_deduplicate_shared_parts() {
+        // Leaf3 stays "unchanged", with no evaluation, only while its READS entry is there (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-par-links-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
