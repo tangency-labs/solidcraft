@@ -8,7 +8,8 @@
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_feature_sheet_metal::flat::{round_axis, same_axis};
+use solidcraft_feature_sheet_metal::flat::{plane_along_axis, round_axis, same_axis};
+use solidcraft_geom::PlaneGeom;
 
 use crate::Document;
 use crate::eval::{Model, ModelState};
@@ -19,6 +20,10 @@ use crate::sheet::FoldedBend;
 
 /// Bend notes a design may hold.
 pub const MAX_BEND_NOTES: usize = 1000;
+
+/// A bend note lies on an annotation plane seen along its bend: one whose normal is within this
+/// many degrees of the bend's axis, so the bend shows there as its arc (RFC 0025 §4.6).
+pub const PLANE_ALONG_BEND_DEG: f64 = 15.0;
 
 /// Where a bend's note shows. Its text is the bend's own ([`Document::bend_note_shown`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,7 +79,7 @@ impl Document {
         let state = model.state();
         let sheet = noted_sheet(&state, note)?;
         let bends = self.placed_bends(&state, sheet).map_err(|e| Status::Failed(e.to_string()))?;
-        let (bend, radius) = self.noted_bend(model, note, &bends)?;
+        let (bend, radius) = self.noted_bend(model, &state, sheet, note, &bends)?;
         // The bend's middle, moved across the sheet onto the named face.
         let anchor = round_axis(bend.at, bend.axis, radius).unwrap_or(bend.at);
         let (scale, digits) = note_scale(&self.units);
@@ -94,7 +99,7 @@ impl Document {
         let (scale, digits) = note_scale(units);
         let mut texts: Vec<(usize, String)> = notes
             .iter()
-            .filter_map(|note| self.noted_bend(model, note, &bends).ok())
+            .filter_map(|note| self.noted_bend(model, &state, sheet, note, &bends).ok())
             .map(|(bend, _)| (bend.info.index, self.bend_text(sheet, &bend.info, scale, digits)))
             .collect();
         texts.sort_by_key(|(index, _)| *index);
@@ -102,12 +107,29 @@ impl Document {
         texts
     }
 
-    /// The one of `bends` `note`'s face lies round, and the face's radius.
-    fn noted_bend<'a>(&self, model: &Model, note: &BendNote, bends: &'a [FoldedBend]) -> std::result::Result<(&'a FoldedBend, f64), Status> {
+    /// The one of `sheet`'s `bends` that `note`'s face lies round, and the face's radius. Flanges on
+    /// stretches of one edge bend round one axis: there it is the bend the sheet made the face for,
+    /// and ambiguous where the sheet can't tell which that is.
+    fn noted_bend<'a>(
+        &self,
+        model: &Model,
+        state: &ModelState,
+        sheet: &crate::SurfaceSheet,
+        note: &BendNote,
+        bends: &'a [FoldedBend],
+    ) -> std::result::Result<(&'a FoldedBend, f64), Status> {
         let cylinder = self.face_cylinder(model, &note.face)?;
         let tol = 1e-4 * cylinder.radius.max(1.0);
-        let bend = bends.iter().find(|b| same_axis(b.axis, (cylinder.origin, cylinder.axis), tol));
-        let bend = bend.ok_or_else(|| Status::lost(format!("face `{}` is no longer round a bend", note.face.name)))?;
+        let round: Vec<&FoldedBend> = bends.iter().filter(|b| same_axis(b.axis, (cylinder.origin, cylinder.axis), tol)).collect();
+        let own = || {
+            let joint = sheet.bend_joint_for_face(&note.face.name, state.body(&sheet.body)?)?;
+            round.iter().find(|b| b.info.index.checked_sub(1).and_then(|i| sheet.bends.get(i)).is_some_and(|line| line.joint == joint)).copied()
+        };
+        let bend = match round.as_slice() {
+            [] => return Err(Status::lost(format!("face `{}` is no longer round a bend", note.face.name))),
+            [bend] => *bend,
+            _ => own().ok_or_else(|| Status::Ambiguous(Vec::new()))?,
+        };
         Ok((bend, cylinder.radius))
     }
 
@@ -132,9 +154,9 @@ impl Document {
     }
 
     /// The inner face of each bend of sheet-metal body `body` (the design's own), by persistent
-    /// name, in the bend table's order: what Bend Notes adds a note on. A bend whose face has no
-    /// name is left out.
-    pub fn bend_faces(&self, model: &Model, body: &str) -> crate::Result<Vec<ModelFace>> {
+    /// name, in the bend table's order, with the direction of its axis: what Bend Notes adds a
+    /// note on. A bend whose face has no name is left out.
+    pub fn bend_faces(&self, model: &Model, body: &str) -> crate::Result<Vec<(ModelFace, Vec3)>> {
         let state = model.state();
         let sheet =
             state.surface_sheets.iter().find(|s| s.body == body).ok_or_else(|| crate::DocError::Invalid(crate::sheet::not_sheet_metal(body)))?;
@@ -144,12 +166,28 @@ impl Document {
             let pick = crate::drawing::dimension::EdgePick::Point(inner);
             if let Ok(face) = self.face_reference(model, &pick, &[])
                 && face.body == body
-                && !faces.contains(&face)
+                && !faces.iter().any(|(f, _)| *f == face)
             {
-                faces.push(face);
+                faces.push((face, bend.axis.1));
             }
         }
         Ok(faces)
+    }
+
+    /// The annotation plane of `component` a note on a bend whose axis runs `way` lies on: the
+    /// first whose normal is along the axis within [`PLANE_ALONG_BEND_DEG`]. None: no plane sees
+    /// the bend so, and the note faces the screen.
+    pub fn bend_note_plane(&self, model: &Model, component: u64, way: Vec3) -> Option<u64> {
+        let planes: Vec<_> = self.annotations.planes.iter().filter(|p| p.component == component).collect();
+        if planes.is_empty() {
+            return None;
+        }
+        let state = model.state();
+        let vals = self.param_values().0;
+        planes
+            .into_iter()
+            .find(|p| self.annotation_plane_frame(&vals, &state, p).is_ok_and(|f| plane_along_axis(f.normal(), way, PLANE_ALONG_BEND_DEG)))
+            .map(|p| p.id)
     }
 }
 

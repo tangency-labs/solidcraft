@@ -5072,6 +5072,92 @@ fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
     assert_eq!(run(&mut included, "bend_note.list", json!({}))["notes"][0]["text"], "B1 UP 122° R1");
 }
 
+/// Flanges on stretches of one edge bent by one angle bend round one axis: each note reads its own
+/// bend and points to the middle of it, and the flat gets every text. On the 100 mm edge: two 90°
+/// bends with a 45° one between them (middles at x 20, 50 and 80), then two that meet, 20 and 30
+/// high (middles at x 20 and 70).
+#[test]
+fn notes_on_two_flanges_of_one_edge_each_read_their_own_bend() {
+    for (case, segments, middles) in [
+        ("apart", json!([{"from": 0, "to": 0.4}, {"from": 0.4, "to": 0.6, "angle": "45 deg"}, {"from": 0.6, "to": 1}]), &[20.0, 50.0, 80.0][..]),
+        ("meeting", json!([{"from": 0, "to": 0.4}, {"from": 0.4, "to": 1, "height": "30 mm"}]), &[20.0, 70.0][..]),
+    ] {
+        let mut s = Session::default();
+        let rule = json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        base(&mut s, 100.0, 60.0);
+        run(&mut s, "sheet.flange", json!({"edges": [{"point": [50, 0, 2], "segments": segments}], "height": 20, "angle": "90 deg"}));
+        run(&mut s, "sheet.bend_notes.add", json!({}));
+        let list = run(&mut s, "bend_note.list", json!({}));
+        let bends = s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds");
+        let notes = list["notes"].as_array().cloned().unwrap_or_default();
+        assert_eq!((bends.len(), notes.len()), (middles.len(), middles.len()), "{case}: {list}");
+        let (first, last) = (bends[0].axis, bends[bends.len() - 1].axis);
+        assert!((last.0 - first.0).cross(first.1).len() < 1e-6 && last.1.cross(first.1).len() < 1e-9, "{case}, one axis: {bends:?}");
+        let mut found = Vec::new();
+        for bend in &bends {
+            let text = bend.info.note(solidcraft_doc::sheet::AngleDisplay::Bend, 1.0, 3);
+            let note = notes.iter().find(|n| n["text"] == text.as_str()).unwrap_or_else(|| panic!("{case}: no note reads {text}: {list}"));
+            let x = note["anchor"][0].as_f64().unwrap_or(f64::NAN);
+            assert!((x - bend.at.x).abs() < 1e-6, "{case}, {text}: {note}, its bend at {:?}", bend.at);
+            found.push(x);
+        }
+        found.sort_by(f64::total_cmp);
+        assert!(found.iter().zip(middles).all(|(a, b)| (a - b).abs() < 1.5), "{case}: {found:?}");
+        let body = s.model.state().surface_sheets[0].body.clone();
+        let flat: Vec<usize> = s.doc.flat_bend_notes(&s.model, &body, "mm").into_iter().map(|(index, _)| index).collect();
+        assert_eq!(flat, (1..=middles.len()).collect::<Vec<_>>(), "{case}");
+    }
+}
+
+/// Three flanges on one edge, edited to two: a note whose bend can't be told any more says so. It
+/// used to take the first bend round the axis, so several notes read `B1` at one spot.
+#[test]
+fn a_note_whose_bend_cannot_be_told_from_the_others_on_its_edge_reads_no_bend() {
+    let mut s = Session::default();
+    let rule = json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    base(&mut s, 100.0, 60.0);
+    let edges = |segments: Value| json!([{"point": [50, 0, 2], "segments": segments}]);
+    let three = json!([{"from": 0, "to": 0.4}, {"from": 0.4, "to": 0.6, "height": "30 mm"}, {"from": 0.6, "to": 1}]);
+    run(&mut s, "sheet.flange", json!({"edges": edges(three), "height": 20, "angle": "90 deg"}));
+    let flange = s.doc.features.last().map(|f| f.id).expect("a flange");
+    run(&mut s, "sheet.bend_notes.add", json!({}));
+    let read = |s: &mut Session| -> Vec<(String, Option<f64>)> {
+        let list = run(s, "bend_note.list", json!({}));
+        let notes = list["notes"].as_array().cloned().unwrap_or_default();
+        notes.iter().map(|n| (n["status"].as_str().unwrap_or_default().to_string(), n["anchor"][0].as_f64())).collect()
+    };
+    let before = read(&mut s);
+    assert!(before.len() == 3 && before.iter().all(|(status, _)| status == "ok"), "{before:?}");
+    let two = json!([{"from": 0, "to": 0.5}, {"from": 0.5, "to": 1, "height": "30 mm"}]);
+    run(&mut s, "timeline.edit", json!({"feature": flange, "set": {"edges": edges(two)}}));
+    assert_eq!(s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds").len(), 2);
+    let after = read(&mut s);
+    let mut shown: Vec<f64> = after.iter().filter(|(status, _)| status == "ok").filter_map(|(_, x)| *x).collect();
+    let ok = shown.len();
+    shown.sort_by(f64::total_cmp);
+    shown.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    assert!(shown.len() == ok && ok < 3, "no two notes read one bend: {after:?}");
+    assert!(after.iter().all(|(status, x)| status == "ok" || (["ambiguous", "lost"].contains(&status.as_str()) && x.is_none())), "{after:?}");
+}
+
+#[test]
+fn a_bend_note_lies_on_the_annotation_plane_that_sees_its_bend_end_on() {
+    // `shop_bend`'s bend runs along x. The top plane's normal (z) is square to it, so a note
+    // added with only that plane faces the screen; the right side's normal is x, along the bend,
+    // so with that plane too the note lies on it (within 15° of the axis, RFC 0025 §4.6).
+    let mut s = shop_bend(90.0, None);
+    run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}));
+    let id = run(&mut s, "sheet.bend_notes.add", json!({}))["notes"][0].as_u64().expect("a note");
+    assert_eq!(s.doc.bend_notes.iter().find(|n| n.id == solidcraft_doc::ids::ObjectId::numbered(id)).map(|n| n.plane), Some(None));
+    run(&mut s, "bend_note.delete", json!({"id": id}));
+    let right = run(&mut s, "annotation.plane.add", json!({"on": {"view": "right"}}))["plane"].as_u64().expect("a plane");
+    let id = run(&mut s, "sheet.bend_notes.add", json!({}))["notes"][0].as_u64().expect("a note");
+    assert_eq!(s.doc.bend_notes.iter().find(|n| n.id == solidcraft_doc::ids::ObjectId::numbered(id)).map(|n| n.plane), Some(Some(right)));
+    assert_eq!(run(&mut s, "bend_note.list", json!({}))["notes"][0]["plane"], right);
+}
+
 #[test]
 fn a_bend_notes_radius_reads_in_the_designs_unit_as_the_flat_views_does() {
     // The same part in a millimetre and an inch design: the rule's 1 mm radius is `R1` in the one

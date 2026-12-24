@@ -1932,6 +1932,159 @@ fn a_weld_rows_eye_hides_only_its_own_symbol() {
     assert!(crate::model_weld_symbols::drawn_rect(second).is_some(), "the row's eye shows it again");
 }
 
+/// A sheet with an edge flange and one bend note on its bend; the note's id.
+fn sheet_with_a_bend_note(h: &mut Harness) -> u64 {
+    for (id, p) in [
+        ("sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true})),
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+        ("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "90 deg"})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    h.app.run("sheet.bend_notes.add", json!({})).unwrap()["notes"][0].as_u64().unwrap()
+}
+
+/// Takes the bend away: the sheet's last feature, its edge flange, deleted.
+fn lose_the_bend(h: &mut Harness) {
+    let flange = h.app.session.doc.features.last().map(|f| f.name.clone()).unwrap();
+    h.app.run("timeline.delete", json!({"feature": flange})).unwrap();
+}
+
+/// A note whose flange is suppressed is not lost, as `bend_note.list` says: it is not drawn, its
+/// row fades without a warning, and both come back with the flange. A note hidden with its
+/// annotation plane fades its row too.
+#[test]
+fn a_suppressed_or_plane_hidden_bend_note_fades_its_row_and_is_not_lost() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let right = h.app.run("annotation.plane.add", json!({"on": {"view": "right"}})).unwrap()["plane"].as_u64().unwrap();
+    let id = sheet_with_a_bend_note(&mut h);
+    h.frames(3);
+    let note = |h: &Harness| crate::model_bend_notes::worked(&h.app)[0].clone();
+    let drawn = || crate::model_bend_notes::drawn_rect(id).is_some();
+    assert!(drawn() && !note(&h).faded());
+    let flange = h.app.session.doc.features.last().map(|f| f.name.clone()).unwrap();
+    for suppressed in [true, false] {
+        h.app.run("timeline.suppress", json!({"feature": flange, "suppressed": suppressed})).unwrap();
+        h.frames(3);
+        let status = h.app.run("bend_note.list", json!({})).unwrap()["notes"][0]["status"].clone();
+        assert_eq!(status, if suppressed { "suppressed" } else { "ok" });
+        assert!(!note(&h).lost && note(&h).faded() == suppressed, "{:?}", note(&h));
+        assert_eq!(drawn(), !suppressed);
+        assert!(crate::scenario::handle_at("row:B1 UP 90° R1").is_some(), "{:?}", crate::browser::drawn_rows());
+    }
+    h.app.run("annotation.plane.edit", json!({"plane": right, "set": {"hidden": true}})).unwrap();
+    h.frames(3);
+    assert!(note(&h).faded() && !note(&h).lost && !drawn(), "{:?}", note(&h));
+}
+
+/// Of three flanges on one edge, one goes: `bend_note.list` finds the last note's bend ambiguous,
+/// not lost, and it is marked all the same, where it was with the text it had.
+#[test]
+fn a_bend_note_that_finds_no_bend_is_marked_whatever_the_reason() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let edges = |segments: serde_json::Value| json!([{"point": [50, 0, 2], "segments": segments}]);
+    let three = json!([{"from": 0, "to": 0.3}, {"from": 0.3, "to": 0.6, "angle": "45 deg"}, {"from": 0.6, "to": 1}]);
+    for (id, p) in [
+        ("sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true})),
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+        ("sheet.flange", json!({"edges": edges(three), "height": 20, "angle": "90 deg"})),
+        ("sheet.bend_notes.add", json!({})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    h.frames(3);
+    let before = crate::model_bend_notes::worked(&h.app);
+    assert!(before.len() == 3 && before.iter().all(|n| !n.lost && n.text.is_some()), "{before:?}");
+    let flange = h.app.session.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let two = json!([{"from": 0, "to": 0.5, "angle": "45 deg"}, {"from": 0.5, "to": 1}]);
+    h.app.run("timeline.edit", json!({"feature": flange, "set": {"edges": edges(two)}})).unwrap();
+    h.frames(3);
+    let list = h.app.run("bend_note.list", json!({})).unwrap();
+    let after = crate::model_bend_notes::worked(&h.app);
+    let mut marked = 0;
+    for ((note, was), said) in after.iter().zip(before.iter()).zip(list["notes"].as_array().unwrap()) {
+        assert_eq!(note.lost, said["status"] != "ok", "{note:?}: {said}");
+        if note.lost {
+            marked += 1;
+            assert!(note.text == was.text && !note.faded(), "{note:?}, was {was:?}");
+        }
+    }
+    assert!(marked > 0 && list.to_string().contains("ambiguous"), "{list}");
+}
+
+/// A note whose bend goes stays where it was last drawn, with its text, marked lost, in its own
+/// design only: another design's note with the same id (ids are per design) whose bend was lost
+/// before it was ever drawn gets none of it. That note has no place to be drawn, and its row
+/// names it as a lost bend note.
+#[test]
+fn a_lost_bend_note_keeps_its_own_designs_place_and_one_never_drawn_is_named_lost() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let a = sheet_with_a_bend_note(&mut h);
+    h.frames(3);
+    assert!(crate::model_bend_notes::drawn_rect(a).is_some());
+    lose_the_bend(&mut h);
+    h.frames(3);
+    let note = |h: &Harness, id: u64| {
+        crate::model_bend_notes::worked(&h.app).iter().find(|n| n.id == solidcraft_engine::doc::ids::ObjectId::numbered(id)).cloned().unwrap()
+    };
+    let lost = note(&h, a);
+    assert!(lost.lost && lost.text.as_deref() == Some("B1 UP 90° R1"), "{lost:?}");
+    assert!(crate::model_bend_notes::drawn_rect(a).is_some(), "drawn where it last was");
+    // Another design: the same note id, its bend lost before any frame drew it.
+    crate::documents::new_tab(&mut h.app);
+    let b = sheet_with_a_bend_note(&mut h);
+    assert_eq!(a, b, "the two designs' notes share an id");
+    lose_the_bend(&mut h);
+    h.frames(3);
+    let unseen = note(&h, b);
+    assert!(unseen.lost && unseen.text.is_none(), "not the other design's text: {unseen:?}");
+    assert!(crate::model_bend_notes::drawn_rect(b).is_none(), "no place to draw it");
+    assert!(crate::scenario::handle_at("row:Bend note (its bend was not found)").is_some(), "{:?}", crate::browser::drawn_rows());
+}
+
+/// RFC 0025 §4.6: a sheet's bend notes are drawn at their bends with the bend's own text, and listed
+/// under Bend Notes in the root's Annotations folder; that group's eye hides them all, one undo step.
+#[test]
+fn a_bend_note_is_drawn_at_its_bend_with_its_text_and_its_eye_hides_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    for (id, p) in [
+        ("sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true})),
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+        ("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "90 deg"})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    let id = h.app.run("sheet.bend_notes.add", json!({})).unwrap()["notes"][0].as_u64().unwrap();
+    h.frames(3);
+    let rect = crate::model_bend_notes::drawn_rect(id).expect("the note is drawn");
+    assert!(rect.width() > 20.0 && rect.height() > 8.0, "{rect:?}");
+    assert!(crate::scenario::handle_at("row:Bend Notes").is_some(), "{:?}", crate::browser::drawn_rows());
+    assert!(crate::scenario::handle_at("row:B1 UP 90° R1").is_some(), "{:?}", crate::browser::drawn_rows());
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:Bend Notes");
+    h.frames(2);
+    assert!(!crate::model_bend_notes::shown(&h.app), "the group's eye hides them");
+    assert!(crate::model_bend_notes::drawn_rect(id).is_none());
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+}
+
 /// `n` plates standing on a base `pitch` mm apart, a fillet weld on each (`holes`: the base is also
 /// drilled in the gaps): the weld ids, in the plates' order.
 fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {

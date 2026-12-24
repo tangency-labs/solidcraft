@@ -3637,8 +3637,9 @@ impl SurfaceSheet {
     /// conversion, not a persistent corner reference. Missing or ambiguous panels/bends return
     /// `None`, and a support panel with no bend on its `b` anchor is not a flange.
     pub fn bend_joint_for_face(&self, name: &str, body: &crate::ModelBody) -> Option<usize> {
+        let very = crate::name_lookup::very_face(body, name);
         let mut joints = self.parts.iter().enumerate().filter_map(|(face, part)| {
-            crate::name_lookup::face_has_name(body, face, name)
+            very.map_or_else(|| crate::name_lookup::face_has_name(body, face, name), |very| very == face)
                 .then_some(part.as_ref())
                 .flatten()
                 .and_then(|part| self.bend_joint_for_part(&part.part))
