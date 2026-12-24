@@ -12,6 +12,8 @@ use serde_json::Value;
 use solidcraft_doc::drawing::hole_callout::{self as doc, MAX_DECIMALS};
 use solidcraft_doc::thread_forms::ThreadHand;
 
+use super::present;
+
 /// A Hole feature, by its id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoleFeatureParam(pub u64);
@@ -78,10 +80,11 @@ pub struct CalloutParams {
     /// else `en`.
     #[serde(default)]
     pub language: Option<String>,
-    /// Where the count of holes alike goes: `before` (the default, `2× Ø6 THRU`) or `after`
-    /// (`Ø6 THRU (x2)`).
-    #[serde(default)]
-    pub count: CountPlaceParam,
+    /// Explicit `before` gives `2× Ø6 THRU`; explicit `after` gives `Ø6 THRU (x2)`.
+    /// If omitted, use the drawing's configured count position and symbol, or the legacy prefix.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CountPlaceParam")]
+    pub count: Option<CountPlaceParam>,
 }
 
 /// Where a hole callout writes its count of holes alike, when more than one.

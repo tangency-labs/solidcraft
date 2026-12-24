@@ -21,6 +21,7 @@ fn strict_keeps_todays_errors() {
         ("drawing.hole_callout", json!({"feature": 1, "decimals": 2.5})),
         ("drawing.hole_callout", json!({"feature": 1, "units": 5})),
         ("drawing.hole_callout", json!({"feature": 1, "language": 5})),
+        ("drawing.hole_callout", json!({"feature": 1, "count": null})),
     ]);
 }
 

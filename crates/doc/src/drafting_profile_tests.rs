@@ -4,7 +4,7 @@ use crate::DocError;
 use crate::display_units::{DecimalMarker, DimensionValue, MAX_DECIMALS, NumberFormat, format_dimension, format_number};
 use crate::drafting_profile::DraftingProfile;
 use crate::expr::Kind;
-use crate::tolerance::{DecimalsRow, GeneralTolerance, Indicator, RangeRow, Repeat, Role, Tolerance, TolerancePresentation};
+use crate::tolerance::{CountPosition, DecimalsRow, GeneralTolerance, Indicator, RangeRow, Repeat, Role, Tolerance, TolerancePresentation};
 
 fn profile(id: &str) -> DraftingProfile {
     DraftingProfile::library().into_iter().find(|p| p.id == id).unwrap()
@@ -81,6 +81,37 @@ fn a_profile_is_saved_whole() {
     }
     let saved = serde_json::to_value(profile("asme_y14_5")).unwrap();
     assert_eq!(saved["repeat"], "x");
+}
+
+#[test]
+fn count_position_is_optional_and_saved_only_when_chosen() {
+    let mut invalid = serde_json::to_value(DraftingProfile::default()).unwrap();
+    invalid["count_position"] = serde_json::Value::Null;
+    assert!(DraftingProfile::from_record(invalid).is_err());
+    for mut profile in DraftingProfile::library() {
+        let old = serde_json::to_value(&profile).unwrap();
+        assert!(old.get("count_position").is_none(), "built-ins keep their existing saved fields");
+        assert_eq!(serde_json::from_value::<DraftingProfile>(old).unwrap(), profile);
+        for position in [CountPosition::Before, CountPosition::After] {
+            profile.count_position = Some(position);
+            let saved = serde_json::to_value(&profile).unwrap();
+            assert_eq!(DraftingProfile::from_record(saved.clone()).unwrap(), profile);
+            assert_eq!(saved["count_position"], if position == CountPosition::Before { "before" } else { "after" });
+        }
+    }
+}
+
+#[test]
+fn dimensions_take_count_position_and_symbol_from_the_same_profile() {
+    for (repeat, symbol) in [(Repeat::Times, "×"), (Repeat::X, "X")] {
+        let mut profile = DraftingProfile { repeat, count_position: Some(CountPosition::After), ..DraftingProfile::default() };
+        assert_eq!(dimension(&profile, 2), format!("Ø40.00 ±0.05 (2{symbol})"));
+        assert_eq!(dimension(&profile, 1), "40.00 ±0.05");
+        profile.count_position = Some(CountPosition::Before);
+        assert_eq!(dimension(&profile, 2), format!("2{symbol} Ø40.00 ±0.05"));
+        profile.count_position = None;
+        assert_eq!(dimension(&profile, 2), format!("2{symbol} Ø40.00 ±0.05"));
+    }
 }
 
 /// A built-in that changed after a drawing took its copy is reported with both versions, and
@@ -164,8 +195,19 @@ fn hostile_profiles_never_panic() {
         json!({"by_range": {"unit": "mm", "ranges": [{"up_to": null, "deviation": 1}, {"up_to": 5, "deviation": 1}], "angle": 1e300}}),
         json!({"by_range": {"unit": "in", "ranges": [{"up_to": 4, "deviation": 0.1}], "angle": null}}),
     ];
-    let fields =
-        ["id", "version", "name", "edition", "number", "length_decimals", "angle_decimals", "tolerance_decimals", "repeat", "general_tolerance"];
+    let fields = [
+        "id",
+        "version",
+        "name",
+        "edition",
+        "number",
+        "length_decimals",
+        "angle_decimals",
+        "tolerance_decimals",
+        "repeat",
+        "count_position",
+        "general_tolerance",
+    ];
     let base = serde_json::to_value(DraftingProfile::default()).unwrap();
     let (mut read, mut accepted) = (0, 0);
     for _ in 0..20_000 {

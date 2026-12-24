@@ -4,7 +4,8 @@ use crate::display_units::{
 };
 use crate::expr::Kind;
 use crate::tolerance::{
-    DecimalsRow, DimensionWarning, Frame, GeneralTolerance, Indicator, RangeRow, Repeat, Role, Tolerance, TolerancePresentation, ToleranceText,
+    CountPosition, DecimalsRow, DimensionWarning, Frame, GeneralTolerance, Indicator, RangeRow, Repeat, Role, Tolerance, TolerancePresentation,
+    ToleranceText,
 };
 use crate::{DocError, Result};
 use cad_geom::det::DetMath;
@@ -29,6 +30,7 @@ fn style() -> DimensionStyle {
         decimals: 0,
         tolerance_decimals: 2,
         repeat: Repeat::Times,
+        count_position: CountPosition::Before,
     }
 }
 
@@ -661,6 +663,7 @@ fn dimension_seeded_100k_never_panics_and_is_deterministic() {
             decimals: (random(&mut seed) % 11) as u8,
             tolerance_decimals: (random(&mut seed) % 11) as u8,
             repeat: if bits & 32 == 0 { Repeat::Times } else { Repeat::X },
+            count_position: if bits & 64 == 0 { CountPosition::Before } else { CountPosition::After },
         };
         let first = format_dimension(&v, &s);
         let second = format_dimension(&v, &s);
@@ -845,6 +848,41 @@ fn repeat_counts_use_the_unitless_number_format() {
         }
         v.count = 1;
         assert_eq!(format_dimension(&v, &s).unwrap().count, None);
+    }
+}
+
+#[test]
+fn after_counts_keep_their_symbol_in_decimal_and_presented_dimensions() {
+    let mut s = style();
+    s.count_position = CountPosition::After;
+    s.unit = "in".into();
+    s.decimals = 3;
+    s.number.groups = true;
+    let mut v = value(25.4, Tolerance::None);
+    v.count = 10_000;
+    for (repeat, symbol) in [(Repeat::Times, "×"), (Repeat::X, "X")] {
+        s.repeat = repeat;
+        let text = format_dimension(&v, &s).unwrap();
+        assert_eq!(text.count, None);
+        assert_eq!(text.count_after.as_deref(), Some(format!(" (10\u{202f}000{symbol})").as_str()));
+        assert_eq!(text.plain(), format!("1,000 (10\u{202f}000{symbol})"));
+        assert_eq!(
+            format_presented_dimension(&v, &s, &DimensionPresentation::default(), "mm").unwrap().plain(),
+            format!("1,000 in (10\u{202f}000{symbol})")
+        );
+    }
+    v.count = 1;
+    assert_eq!(format_dimension(&v, &s).unwrap().plain(), "1,000");
+
+    s.unit = "deg".into();
+    s.decimals = 0;
+    s.repeat = Repeat::Times;
+    v.nominal = 30f64.to_radians();
+    v.kind = Kind::Angle;
+    v.count = 2;
+    for (angle, expected) in [(AngleFormat::Decimal, "30° (2×)"), (AngleFormat::DegreesMinutes, "30°00′ (2×)")] {
+        let presentation = DimensionPresentation { angle, ..Default::default() };
+        assert_eq!(format_presented_dimension(&v, &s, &presentation, "mm").unwrap().plain(), expected);
     }
 }
 

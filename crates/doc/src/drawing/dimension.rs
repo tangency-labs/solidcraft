@@ -3917,6 +3917,7 @@ fn resolve_display(
                 decimals: d.decimals,
                 tolerance_decimals: tol_decimals,
                 repeat: Repeat::Times,
+                count_position: crate::tolerance::CountPosition::Before,
             };
             let tol_enum = if is_symmetric(*plus, *minus) {
                 Tolerance::Symmetric { deviation: *plus }
@@ -3983,6 +3984,7 @@ fn resolve_display(
                 decimals: d.decimals,
                 tolerance_decimals: tol_decimals,
                 repeat: Repeat::Times,
+                count_position: crate::tolerance::CountPosition::Before,
             };
             let Ok((upper_str, lower_str)) = format_limits_pair(*upper, *lower, expr_kind, &style) else {
                 return (plain_fallback(), None, warnings);

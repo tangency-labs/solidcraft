@@ -511,6 +511,7 @@ pub struct AngleDimensionRuns {
     pub nominal: DegreesMinutes,
     pub tolerance: AngleToleranceRuns,
     pub count: Option<String>,
+    pub count_after: Option<String>,
     pub indicator: Option<String>,
     pub frame: Frame,
     pub underline: bool,
@@ -595,6 +596,9 @@ impl PresentedDimension {
                     text.push(' ');
                     text.push_str(unit);
                 }
+                if let Some(count) = &dimension.count_after {
+                    text.push_str(count);
+                }
                 if dimension.frame == Frame::Parentheses {
                     text.push(')');
                 }
@@ -634,6 +638,9 @@ impl PresentedDimension {
                         text.push_str(indicator);
                         text.push_str(&lower.plain());
                     }
+                }
+                if let Some(count) = &dimension.count_after {
+                    text.push_str(count);
                 }
                 if dimension.frame == Frame::Parentheses {
                     text.push(')');
@@ -772,6 +779,7 @@ pub fn format_angle_dimension_runs(value: &DimensionValue, style: &DimensionStyl
         nominal,
         tolerance,
         count: metadata.count,
+        count_after: metadata.count_after,
         indicator: metadata.indicator,
         frame: metadata.frame,
         underline: metadata.underline,
@@ -1134,7 +1142,14 @@ mod number_tests {
         let alternate = format_alternate_length(25.4, "mm", &to_greek_mu, &number).unwrap().unwrap();
         assert_eq!((alternate.number.text.as_str(), alternate.number.value, alternate.unit), ("25400.00", 25_400.0, "\u{b5}m"));
 
-        let mut style = DimensionStyle { unit: "mm".into(), number, decimals: 2, tolerance_decimals: 2, repeat: crate::tolerance::Repeat::Times };
+        let mut style = DimensionStyle {
+            unit: "mm".into(),
+            number,
+            decimals: 2,
+            tolerance_decimals: 2,
+            repeat: crate::tolerance::Repeat::Times,
+            count_position: crate::tolerance::CountPosition::Before,
+        };
         let value = DimensionValue {
             nominal: 25.4,
             kind: Length,

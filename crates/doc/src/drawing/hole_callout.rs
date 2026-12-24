@@ -2198,13 +2198,31 @@ fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64) -> std::r
 /// then the counterbore or countersink. Both depths read from the face the hole starts on. A
 /// tapped hole whose thread runs its length is one line, the thread in place of the drill.
 pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
+    text_count(c, style, None)
+}
+
+/// Text for a request without an explicit legacy count choice. Only a profile with a saved
+/// position opts in; older profiles keep the same text as [`text`].
+pub fn text_with_profile(c: &HoleCallout, style: &TextStyle, profile: &crate::drafting_profile::DraftingProfile) -> Result<Vec<String>> {
+    text_count(c, style, profile.count_position.map(|position| (position, profile.repeat)))
+}
+
+fn text_count(
+    c: &HoleCallout,
+    style: &TextStyle,
+    profile_count: Option<(crate::tolerance::CountPosition, crate::tolerance::Repeat)>,
+) -> Result<Vec<String>> {
     style.validate()?;
     let len = |mm: f64| length(mm, style);
     let diameter = len(c.diameter)?;
-    let (count, after) = match (c.count > 1, style.count) {
-        (false, _) => (String::new(), String::new()),
-        (true, CountPlace::Before) => (format!("{}× ", c.count), String::new()),
-        (true, CountPlace::After) => (String::new(), format!(" (x{})", c.count)),
+    let (count, after) = match (c.count > 1, profile_count, style.count) {
+        (false, _, _) => (String::new(), String::new()),
+        (true, Some((position, repeat)), _) => {
+            let (before, after) = position.runs(&c.count.to_string(), repeat);
+            (before.unwrap_or_default(), after.unwrap_or_default())
+        }
+        (true, None, CountPlace::Before) => (format!("{}× ", c.count), String::new()),
+        (true, None, CountPlace::After) => (String::new(), format!(" (x{})", c.count)),
     };
     // A thread at least as deep as a blind hole runs its length: one line, as with no depth of
     // its own (the feature keeps a thread within the hole's wall, so it is never deeper).
@@ -2339,6 +2357,39 @@ mod tests {
         assert_eq!(text(&cb, &after).unwrap(), ["Ø6.6 THRU (x2)", "⌴ Ø11.0 ↧ 6.8"]);
         let one = callout(1, Extent::Through, Form::Simple);
         assert_eq!(text(&one, &after).unwrap(), ["Ø6.6 THRU"]);
+    }
+
+    #[test]
+    fn a_profile_count_changes_only_the_first_line_and_keeps_legacy_choices() {
+        use crate::drafting_profile::DraftingProfile;
+        use crate::tolerance::{CountPosition, Repeat};
+        let style = style("mm", 2, "en");
+        for (repeat, symbol) in [(Repeat::Times, "×"), (Repeat::X, "X")] {
+            let mut profile = DraftingProfile { repeat, ..DraftingProfile::default() };
+            for form in
+                [Form::Simple, Form::Counterbore { diameter: 11.0, depth: 6.8 }, Form::Countersink { diameter: 12.0, angle: 90f64.to_radians() }]
+            {
+                let mut c = callout(2, Extent::Through, form);
+                c.diameter = 6.0;
+                let legacy = text(&c, &style).unwrap();
+                assert_eq!(legacy[0], "2× Ø6.00 THRU");
+                assert_eq!(text_with_profile(&c, &style, &profile).unwrap(), legacy, "an old profile keeps legacy count text, even with Repeat::X");
+                profile.count_position = Some(CountPosition::Before);
+                let before = text_with_profile(&c, &style, &profile).unwrap();
+                assert_eq!(before[0], format!("2{symbol} Ø6.00 THRU"));
+                assert_eq!(before[1..], legacy[1..]);
+                profile.count_position = Some(CountPosition::After);
+                let after = text_with_profile(&c, &style, &profile).unwrap();
+                assert_eq!(after[0], format!("Ø6.00 THRU (2{symbol})"));
+                assert_eq!(after[1..], legacy[1..], "a recess line is unchanged");
+                let explicit = text(&c, &TextStyle { count: CountPlace::After, ..style.clone() }).unwrap();
+                assert_eq!(explicit[0], "Ø6.00 THRU (x2)");
+                assert_eq!(explicit[1..], legacy[1..]);
+                c.count = 1;
+                assert_eq!(text_with_profile(&c, &style, &profile).unwrap()[0], "Ø6.00 THRU");
+                profile.count_position = None;
+            }
+        }
     }
 
     #[test]

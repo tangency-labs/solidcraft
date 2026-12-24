@@ -72,7 +72,7 @@ fn invalid_profile_settings_leave_drawing_selection_and_history_unchanged() {
         },
         {
             let mut v = default.clone();
-            v["count_position"] = json!("after");
+            v["count_position"] = json!("middle");
             v
         },
     ] {
@@ -84,12 +84,51 @@ fn invalid_profile_settings_leave_drawing_selection_and_history_unchanged() {
 }
 
 #[test]
+fn only_an_omitted_count_uses_the_drawing_profile() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+    run(&mut s, "sketch.point", json!({"point": [15, 15], "id": "p0"}));
+    run(&mut s, "sketch.point", json!({"point": [45, 15], "id": "p1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made_holes = run(
+        &mut s,
+        "solid.hole",
+        json!({"sketch": "Pts", "points": ["p0", "p1"], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4, "name": "Holes"}),
+    );
+
+    let at = |s: &mut Session, count: Option<&str>| {
+        let mut params = json!({"feature": made_holes["feature"], "point": "p0"});
+        if let Some(count) = count {
+            params["count"] = json!(count);
+        }
+        run(s, "drawing.hole_callout", params)["lines"].clone()
+    };
+    let recess = "⌴ Ø11.00 ↧ 4.00";
+    assert_eq!(at(&mut s, None), json!(["2× Ø6.00 THRU", recess]));
+    let made = run(&mut s, "drawing.create", json!({}));
+    let mut profile = made["profile"].clone();
+    profile["count_position"] = json!("after");
+    for (repeat, symbol) in [("times", "×"), ("x", "X")] {
+        profile["repeat"] = json!(repeat);
+        run(&mut s, "drawing.set", json!({"profile": profile}));
+        let expected = format!("Ø6.00 THRU (2{symbol})");
+        assert_eq!(at(&mut s, None), json!([expected.as_str(), recess]));
+        assert_eq!(at(&mut s, Some("before")), json!(["2× Ø6.00 THRU", recess]));
+        assert_eq!(at(&mut s, Some("after")), json!(["Ø6.00 THRU (x2)", recess]));
+    }
+    run(&mut s, "drawing.close", json!({}));
+    assert_eq!(at(&mut s, None), json!(["2× Ø6.00 THRU", recess]));
+}
+
+#[test]
 fn a_saved_profile_copy_reopens_without_a_library_upgrade() {
     let folder = Folder::new("drawing-profile-copy");
     let mut s = design();
     let made = run(&mut s, "drawing.create", json!({}));
     let mut profile = made["profile"].clone();
     profile["version"] = json!(17);
+    profile["count_position"] = json!("after");
     profile["length_decimals"] = json!(4);
     run(&mut s, "drawing.set", json!({"profile":profile}));
     run(&mut s, "file.save", json!({"path":folder.path("profiles.solidcraft")}));

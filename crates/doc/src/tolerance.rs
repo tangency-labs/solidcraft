@@ -62,6 +62,28 @@ pub enum Repeat {
     X,
 }
 
+/// Where a repeated dimension's count sits; an after count has its own parentheses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountPosition {
+    #[default]
+    Before,
+    After,
+}
+
+impl CountPosition {
+    pub(crate) fn runs(self, count: &str, repeat: Repeat) -> (Option<String>, Option<String>) {
+        let symbol = match repeat {
+            Repeat::Times => '×',
+            Repeat::X => 'X',
+        };
+        match self {
+            Self::Before => (Some(format!("{count}{symbol} ")), None),
+            Self::After => (None, Some(format!(" ({count}{symbol})"))),
+        }
+    }
+}
+
 /// Text runs for a future paper layout; the symmetric run already includes its ± sign.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToleranceText {
@@ -166,12 +188,14 @@ pub struct DimensionStyle {
     /// so their decimal places match (except an unsigned zero deviation).
     pub tolerance_decimals: u8,
     pub repeat: Repeat,
+    pub count_position: CountPosition,
 }
 
 /// Typed runs and layout metadata, with a single-line form for headless consumers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DimensionText {
     pub count: Option<String>,
+    pub count_after: Option<String>,
     pub indicator: Option<String>,
     /// Retained for inspection; limits replace this run in both plain text and layout.
     pub nominal: String,
@@ -217,6 +241,9 @@ impl DimensionText {
                 }
                 text.push_str(lower);
             }
+        }
+        if let Some(count) = &self.count_after {
+            text.push_str(count);
         }
         if self.frame == Frame::Parentheses {
             text.push(')');
@@ -285,17 +312,14 @@ pub fn format_dimension(value: &DimensionValue, style: &DimensionStyle) -> Resul
             warnings.push(DimensionWarning::RoundingOutsideTolerance);
         }
     }
-    let count = if value.count > 1 {
-        let repeat = match style.repeat {
-            Repeat::Times => '×',
-            Repeat::X => 'X',
-        };
-        Some(format!("{}{repeat} ", format_number(f64::from(value.count), 0, &style.number)?.text))
+    let (count, count_after) = if value.count > 1 {
+        style.count_position.runs(&format_number(f64::from(value.count), 0, &style.number)?.text, style.repeat)
     } else {
-        None
+        (None, None)
     };
     Ok(DimensionText {
         count,
+        count_after,
         indicator: value.indicator.map(|i| {
             match i {
                 Indicator::Diameter => "Ø",

@@ -231,7 +231,7 @@ impl JsonSchema for ProfileParam {
                 "marker":{"enum":["point","comma"]},"groups":{"type":"boolean"},"leading_zero":{"type":"boolean"},
                 "trailing_zeros":{"type":"boolean"},"ties":{"enum":["half_even","half_away_from_zero"]}}},
             "length_decimals":decimals,"angle_decimals":decimals,"tolerance_decimals":decimals,
-            "repeat":{"enum":["times","x"]},"general_tolerance":general,"trailing_zeros_outside_mm":{"type":"boolean"},
+            "repeat":{"enum":["times","x"]},"count_position":{"enum":["before","after"]},"general_tolerance":general,"trailing_zeros_outside_mm":{"type":"boolean"},
             "border_zones":border_zones
         }}]})
     }

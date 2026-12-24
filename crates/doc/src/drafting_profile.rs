@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::display_units::{DecimalMarker, DimensionStyle, MAX_DECIMALS, NumberFormat};
 use crate::expr::Kind;
-use crate::tolerance::{GeneralTolerance, Repeat};
+use crate::tolerance::{CountPosition, GeneralTolerance, Repeat};
 use crate::{DocError, Result};
 
 /// The longest id, and the longest name or edition, in characters.
@@ -40,6 +40,10 @@ pub struct DraftingProfile {
     pub angle_decimals: u8,
     pub tolerance_decimals: u8,
     pub repeat: Repeat,
+    /// Where repeat counts go. Missing keeps legacy callout text and the dimension prefix.
+    /// An explicit position opts callouts into the profile's repeat symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_position: Option<CountPosition>,
     /// The ± a dimension with no tolerance of its own takes: none in the built-ins (ISO 2768-1's
     /// values wait for a reviewed table); a template gives its own. A copy saved before this
     /// field existed reads with none.
@@ -79,6 +83,9 @@ impl DraftingProfile {
     /// remain unreadable and retained, rather than being silently normalized on save.
     pub fn from_record(value: serde_json::Value) -> Result<Self> {
         let object = value.as_object().ok_or_else(|| invalid("a drafting profile is an object"))?;
+        if object.get("count_position").is_some_and(serde_json::Value::is_null) {
+            return Err(invalid("a drafting profile's count position is before or after"));
+        }
         if object.get("number").is_some_and(|number| !number.is_object()) {
             return Err(invalid("a drafting profile's number format is an object"));
         }
@@ -112,6 +119,7 @@ impl DraftingProfile {
             angle_decimals: 2,
             tolerance_decimals: 2,
             repeat,
+            count_position: None,
             general_tolerance: GeneralTolerance::None,
         }
     }
@@ -180,7 +188,14 @@ impl DraftingProfile {
             Kind::Angle => self.angle_decimals,
             Kind::Unitless | Kind::Mass | Kind::Volume | Kind::Area => return Err(invalid("a dimension is a length or an angle")),
         };
-        Ok(DimensionStyle { unit: unit.into(), number: self.number, decimals, tolerance_decimals: self.tolerance_decimals, repeat: self.repeat })
+        Ok(DimensionStyle {
+            unit: unit.into(),
+            number: self.number,
+            decimals,
+            tolerance_decimals: self.tolerance_decimals,
+            repeat: self.repeat,
+            count_position: self.count_position.unwrap_or_default(),
+        })
     }
 
     /// The built-in this copy came from, when it isn't the same any more: this copy's version
