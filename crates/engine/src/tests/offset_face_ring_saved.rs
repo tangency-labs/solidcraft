@@ -113,21 +113,23 @@ fn a_face_with_rounds_all_round_it_is_not_moved_out_from_under_them() {
     }
 }
 
-/// #38230: a revolved part whose outer wall is an arc of a little more than half a circle, so that
-/// the wall reaches 0.002 past its flat end. The end moved in by `d` leaves the wall past it as a
-/// lip: the wall meets the moved end on the inside of the arc's top, not on the outside.
+/// The half section of a revolved part whose outer wall is an arc of a little more than half a
+/// circle: the wall's start on the end at z 0, a point on it, and its foot at the lower end.
+type Lipped = [[f64; 2]; 3];
+
+/// The part of #38230 moved once, and the one moved twice.
+const REACHES_PAST: Lipped = [[17.554, 0.0], [21.333, -3.648], [17.947, -7.296]];
+const MOVED_TWICE: Lipped = [[11.342, 0.0], [14.341, -2.23], [11.384, -4.46]];
+
+/// The volume of the part of that half section turned by `turn` degrees, its end moved in by `depth`
+/// (0: not moved) and the wall past the end left as a lip, so that the wall meets the end on the
+/// inside of the arc's top.
 ///
-/// The wall ends 1.96 degrees past its top, which was taken for a round that is tangent to the end
-/// and was carried on straight, so that only the outside meeting was left: 8376.493 at 1.106.
-///
-/// By hand, with the arc's centre `(a, b)` and radius `r` from its three points: the volume is
-/// `pi` times the integral of `x^2 dy` along the arc, from its foot at the lower end to the inner
-/// meeting. At `x = a + r c`, `y = b + r s`, `t` the angle, the integral is `r F`,
-/// `F = a^2 s + a r (t + s c) + r^2 (s - s^3 / 3)`: 9697.759 before the move, 8821.688 at 1.106.
-#[test]
-fn an_end_moved_in_below_a_wall_that_reaches_past_it_keeps_the_lip() {
-    let [p, q, e]: [[f64; 2]; 3] = [[17.554, 0.0], [21.333, -3.648], [17.947, -7.296]];
-    // the circle through the three points
+/// By hand, with the arc's centre `(a, b)` and radius `r` from its three points: the volume is half
+/// the turn times the integral of `x^2 dy` along the arc, from its foot at the lower end to the
+/// inner meeting. At `x = a + r c`, `y = b + r s`, `t` the angle, the integral is `r F`,
+/// `F = a^2 s + a r (t + s c) + r^2 (s - s^3 / 3)`.
+fn lipped([p, q, e]: Lipped, turn: f64, depth: f64) -> f64 {
     let square = |[x, y]: [f64; 2]| x * x + y * y;
     let twice = 2.0 * (p[0] * (q[1] - e[1]) + q[0] * (e[1] - p[1]) + e[0] * (p[1] - q[1]));
     let a = (square(p) * (q[1] - e[1]) + square(q) * (e[1] - p[1]) + square(e) * (p[1] - q[1])) / twice;
@@ -137,52 +139,64 @@ fn an_end_moved_in_below_a_wall_that_reaches_past_it_keeps_the_lip() {
         let (c, s) = ((x - a) / r, (y - b) / r);
         a * a * s + a * r * (s.det_atan2(c) + s * c) + r * r * (s - s * s * s / 3.0)
     };
-    let part = |end: [f64; 2]| PI * r * (along(end) - along(e));
-    assert!((part(p) - 9_697.759).abs() < 1e-3, "{}", part(p));
+    let up = -depth - b;
+    let end = if depth == 0.0 { p } else { [a - (r * r - up * up).sqrt(), -depth] };
+    turn.to_radians() / 2.0 * r * (along(end) - along(e))
+}
+
+/// The part of [`lipped`] with its end where it was drawn.
+fn lipped_part([p, q, e]: Lipped, turn: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": p, "through": q, "end": e}));
+    run(&mut s, "sketch.line", json!({"points": [e, [0, e[1]]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, e[1]], [0, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], p]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": turn}));
+    s
+}
+
+/// #38230: a wall that reaches 0.002 past the flat end it stands on. The end moved in leaves the
+/// wall past it as a lip.
+///
+/// The wall ends 1.96 degrees past its top, which was taken for a round that is tangent to the end
+/// and was carried on straight, so that only the outside meeting was left: 8376.493 at 1.106.
+#[test]
+fn an_end_moved_in_below_a_wall_that_reaches_past_it_keeps_the_lip() {
+    assert!((lipped(REACHES_PAST, 360.0, 0.0) - 9_697.759).abs() < 1e-3);
+    assert!((lipped(REACHES_PAST, 360.0, 1.106) - 8_821.688).abs() < 1e-3);
     for d in [0.1, 1.106] {
-        let up = -d - b;
-        let lipped = part([a - (r * r - up * up).sqrt(), -d]);
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
-        run(&mut s, "sketch.arc.three_point", json!({"start": p, "through": q, "end": e}));
-        run(&mut s, "sketch.line", json!({"points": [e, [0, e[1]]]}));
-        run(&mut s, "sketch.line", json!({"points": [[0, e[1]], [0, 0]]}));
-        run(&mut s, "sketch.line", json!({"points": [[0, 0], p]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
-        assert!(rel(volume(&mut s), part(p)) < 1e-9, "before: {} against {}", volume(&mut s), part(p));
+        let mut s = lipped_part(REACHES_PAST, "360 deg");
+        let (before, after) = (lipped(REACHES_PAST, 360.0, 0.0), lipped(REACHES_PAST, 360.0, d));
+        assert!(rel(volume(&mut s), before) < 1e-9, "before: {} against {before}", volume(&mut s));
         run(&mut s, "solid.transform_face", json!({"face": [4.0, 3.0, 0], "translate": [0, 0, d]}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
-        assert!(rel(volume(&mut s), lipped) < 1e-9, "{d}: {} against {lipped}", volume(&mut s));
+        assert!(rel(volume(&mut s), after) < 1e-9, "{d}: {} against {after}", volume(&mut s));
     }
 }
 
-/// TEMPORARY (#38230), to be removed after one run: it fails on purpose. The kernel prints what
-/// each move carries the wall on to; this gives the volumes after each move, for the end moved in
-/// by 1.51 at once and by 0.302 and then 1.208.
+/// #38230: an end moved in twice ends where one move of the whole distance does, the lip kept:
+/// 1405.340 at 0.302 and 1194.441 at 1.51.
 ///
-/// By hand, as above with half the turn in place of `pi`: 1467.047 before, 1405.340 at 0.302, and
-/// at 1.51 1194.441 with the lip and 982.110 without. The wall's circle, centre `(12.017, -2.224)`
-/// and radius 2.324, crosses the end moved by 1.51 at x 9.805 (the lip's inside) and 14.229.
+/// The first move leaves the wall a torus held as a B-spline. The second carried that on by a
+/// quarter of the turn its tube leaves open, up to z 1.281, short of the end moved to 1.51: only
+/// the outside meeting was left, 982.110.
 #[test]
-fn probe_an_end_moved_in_twice() {
-    let mut found = Vec::new();
+fn an_end_moved_in_twice_keeps_the_lip_as_one_move_does() {
+    const TURN: f64 = 193.98;
+    assert!((lipped(MOVED_TWICE, TURN, 0.302) - 1_405.340).abs() < 1e-3);
+    assert!((lipped(MOVED_TWICE, TURN, 1.51) - 1_194.441).abs() < 1e-3);
     for steps in [vec![1.51], vec![0.302, 1.208]] {
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
-        run(&mut s, "sketch.arc.three_point", json!({"start": [11.342, 0], "through": [14.341, -2.23], "end": [11.384, -4.46]}));
-        run(&mut s, "sketch.line", json!({"points": [[11.384, -4.46], [0, -4.46]]}));
-        run(&mut s, "sketch.line", json!({"points": [[0, -4.46], [0, 0]]}));
-        run(&mut s, "sketch.line", json!({"points": [[0, 0], [11.342, 0]]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "193.98 deg"}));
+        let mut s = lipped_part(MOVED_TWICE, "193.98 deg");
         let mut z = 0.0;
         for d in &steps {
             let at = [-0.414_083_182_411_344_56, 3.377_309_858_162_868, z];
-            let answer = s.execute("solid.transform_face", &json!({"face": at, "translate": [0, 0, d]}));
+            run(&mut s, "solid.transform_face", json!({"face": at, "translate": [0, 0, d]}));
             z += d;
-            found.push(format!("{steps:?} at {z}: {} ({:?})", volume(&mut s), answer.err().map(|e| e.to_string())));
+            let want = lipped(MOVED_TWICE, TURN, z);
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{steps:?} at {z}: {:?}", s.model.results);
+            assert!(rel(volume(&mut s), want) < 1e-9, "{steps:?} at {z}: {} against {want}", volume(&mut s));
         }
     }
-    panic!("{found:#?}");
 }

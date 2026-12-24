@@ -56,6 +56,7 @@ use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
+use crate::surface::extend::TorusForm;
 use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
 use crate::surface::recognise::analytic_of;
@@ -290,6 +291,10 @@ const ROUND_TRIES: usize = 8;
 /// into: just under half, so the ends never meet, and never lap each other.
 const TUBE_SHARE: f64 = 0.49;
 
+/// The part of a full turn that the two ends of a torus carried on once already leave between them
+/// when they carry on again ([`tube_share`]): the 0.02 [`TUBE_SHARE`] leaves of a whole turn.
+const TUBE_GAP: f64 = 1.0 - 2.0 * TUBE_SHARE;
+
 /// `base` extended as [`extended_by_margin`] does, for a local operation (Offset Face,
 /// Transform Face), where a face that stays carries on to meet the one that moves: a torus
 /// carries on round its own tube, as a cylinder or a sphere carries on as itself, not straight
@@ -312,23 +317,20 @@ pub(super) fn carried_on_by_margin(
     if margin == 0.0 || !round {
         return extended_by_margin(k, base, margin);
     }
-    probe_surface(k, "base", base);
     let Some(torus) = as_torus(k, base)? else {
-        eprintln!("38230 not a torus, carried on straight by {margin}");
         return extended_by_margin(k, base, margin);
     };
-    probe_surface(k, "taken as", &torus);
     let share = match torus_of(&torus) {
         Some((carrier, minor)) => {
             let tube = carrier.step_uv_domain().v_interval().length().to_radians();
             TUBE_SHARE * minor * (core::f64::consts::TAU - tube).max(0.0)
         }
-        None => margin,
+        None => match TorusForm::read(k, &torus) {
+            Ok(Some(form)) => return carried_on_form(k, &torus, &form, margin),
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => margin,
+        },
     };
-    eprintln!(
-        "38230 margin {margin}, share {share}, labelled {}",
-        torus_of(&torus).is_some()
-    );
     if margin <= share {
         return carried_round(k, &torus, &BoxSide::ALL, margin);
     }
@@ -342,6 +344,35 @@ pub(super) fn carried_on_by_margin(
         Some(grown) => carried_round(k, &grown, &axis, margin),
         None => Ok(grown),
     }
+}
+
+/// How far each end of the tube of `form`, a torus carried on once already, may go: half of what
+/// is left open but for [`TUBE_GAP`] of a turn, or a quarter of it where that is more, which is
+/// what any B-spline round a circle is given. The gap after one move is what the next one finds,
+/// so a share of it alone would close it to nothing in a few moves.
+fn tube_share(form: &TorusForm) -> f64 {
+    let left = form.tube_open_length();
+    let gap = TUBE_GAP * core::f64::consts::TAU * form.minor();
+    (0.5 * (left - gap)).max(0.25 * left)
+}
+
+/// `torus`, a torus with no label (`form` read off it), carried on round its tube and its axis by
+/// `margin` as a labelled one is ([`carried_on_by_margin`]). Extended as any B-spline it went a
+/// quarter of the open turn at each end of its tube, however far it was asked, and a face moved a
+/// second time could lie past that: the wall no longer met it on the inside of the lip (#38230).
+///
+/// # Errors
+///
+/// Only a cancellation.
+fn carried_on_form(k: &Kernel, torus: &Surface, form: &TorusForm, margin: f64) -> Result<Surface> {
+    let (axis, tube): (Vec<BoxSide>, Vec<BoxSide>) = BoxSide::ALL
+        .iter()
+        .partition(|&&side| form.round_the_axis(side));
+    let by = |base: &Surface, sides: &[BoxSide], margin: f64| {
+        as_far_as_it_goes(base, margin, &|asked| form.extended(k, base, sides, asked))
+    };
+    let grown = by(torus, &tube, margin.min(tube_share(form)))?;
+    by(&grown, &axis, margin)
 }
 
 /// The largest angle, in degrees, between a moved face and one beside it that counts as running
@@ -488,29 +519,6 @@ fn meet_at_an_angle(
     Ok(true)
 }
 
-/// TEMPORARY (#38230), to be removed after one run: prints `surface`'s kind, its box, and the
-/// middle of each of its sides as its distance from the z axis and its height.
-fn probe_surface(k: &Kernel, what: &str, surface: &Surface) {
-    let kind = match surface.kind() {
-        SurfaceKind::Torus(_) => "torus",
-        SurfaceKind::SurfOfRevolution(_) => "revolution",
-        SurfaceKind::BSpline(_) => "B-spline",
-        SurfaceKind::OffsetSurface(_) => "offset",
-        _ => "other",
-    };
-    let Ok(domain) = surface.natural_uv_domain_with_nurb(k) else {
-        eprintln!("38230 {what}: {kind}, no box");
-        return;
-    };
-    eprintln!("38230 {what}: {kind}, box {domain:?}");
-    for side in BoxSide::ALL {
-        if let Ok(p) = surface.evaluate_point(k, side.point(&domain, 0.5)) {
-            let (rho, turn) = (det::hypot(p.x, p.y), det::atan2(p.y, p.x).to_degrees());
-            eprintln!("38230   {side:?}: rho {rho}, z {}, turn {turn}", p.z);
-        }
-    }
-}
-
 /// The torus `surface` is, or is the offset of, and its minor radius; `None` where it is held as
 /// anything else.
 fn torus_of(surface: &Surface) -> Option<(&Surface, f64)> {
@@ -534,22 +542,31 @@ fn torus_of(surface: &Surface) -> Option<(&Surface, f64)> {
 ///
 /// Only a cancellation.
 fn carried_round(k: &Kernel, torus: &Surface, sides: &[BoxSide], margin: f64) -> Result<Surface> {
-    let mut asked = margin;
-    for _ in 0..ROUND_TRIES {
-        let tried = torus.extended_sides_keeping_parameters(
+    as_far_as_it_goes(torus, margin, &|asked| {
+        let made = torus.extended_sides_keeping_parameters(
             k,
             sides,
             crate::surface::extend::Continuity::Natural,
             asked,
-        );
-        match &tried {
-            Ok(made) => {
-                eprintln!("38230 asked {asked} of {sides:?}: {:?}", made.sides);
-                probe_surface(k, "carried on", &made.surface);
-            }
-            Err(e) => eprintln!("38230 asked {asked} of {sides:?}: refused, {e}"),
-        }
-        match tried {
+        )?;
+        Ok(made.surface)
+    })
+}
+
+/// `torus` as `extend` carries it on by `margin`, or by the longest of [`ROUND_TRIES`] shorter
+/// reaches it is not refused at; `torus` itself where there is none.
+///
+/// # Errors
+///
+/// Only a cancellation.
+fn as_far_as_it_goes(
+    torus: &Surface,
+    margin: f64,
+    extend: &dyn Fn(f64) -> Result<Surface>,
+) -> Result<Surface> {
+    let mut asked = margin;
+    for _ in 0..ROUND_TRIES {
+        match extend(asked) {
             Err(SolidError::ExtendRefused { distance, .. }) => {
                 // as far as the refusal says it goes, else half as far
                 asked = distance
@@ -558,7 +575,7 @@ fn carried_round(k: &Kernel, torus: &Surface, sides: &[BoxSide], margin: f64) ->
             }
             Err(e) if e.is_cancelled() => return Err(e),
             Err(_) => break,
-            Ok(made) => return Ok(made.surface),
+            Ok(made) => return Ok(made),
         }
     }
     Ok(torus.clone())

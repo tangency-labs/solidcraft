@@ -2740,6 +2740,7 @@ pub mod local_iso;
 mod measure;
 mod sides;
 mod uniform;
+pub use analytic::TorusForm;
 pub use sides::round_the_axis;
 pub use sides::{AxisRun, ExtendedSides, SideExtension};
 
