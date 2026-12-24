@@ -628,6 +628,7 @@ fn replies_match_the_output_schema() {
     let required: Vec<&str> = schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     assert!(!required.contains(&"param_warnings"));
     assert!(!required.contains(&"shared"), "`shared` is left out when nothing shared moved");
+    assert!(!required.contains(&"reverted") && !required.contains(&"warning"), "`reverted` and `warning` are left out when nothing was put back");
 
     let mut s = crate::session();
     let comp = s.execute("component.create", &json!({"name": "Extrusion"})).unwrap_or_else(|e| panic!("{e}"));

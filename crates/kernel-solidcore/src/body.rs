@@ -5923,6 +5923,32 @@ impl Body {
         Ok(points.into_iter().map(Vec3::from).collect())
     }
 
+    /// Points on every face, about `spacing` apart, each with the area of its face it stands for,
+    /// the spacing coarsened to keep to about `max` points at most
+    /// ([`solidcore_ops::Body::area_samples`]): points of the faces' own surfaces inside their
+    /// trims, exact, no mesh. A face the kernel cannot open, cut or evaluate gives none and is
+    /// listed as unsampled. Stops with the work over this thread.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a spacing that is not a length above zero or a `max` of
+    /// zero; [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body, a
+    /// record the kernel refuses and the kernel's failure.
+    pub fn area_samples(&self, spacing: f64, max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
+            return Err(KernelError::Invalid(format!("area samples: a spacing of {spacing} mm and at most {max} points")));
+        }
+        let form = self.exact_form("area samples")?;
+        let (body, order) = &*form;
+        let made = guard("area samples", || {
+            crate::watch::under_stop(|| body.area_samples(order, spacing, max)).map_err(|e| ops_failure("area samples", e))
+        })?;
+        Ok(solidcraft_kernel_api::AreaSamples {
+            spacing: made.spacing,
+            points: made.points.into_iter().map(|p| solidcraft_kernel_api::AreaSample { face: p.face, point: p.point, area: p.area }).collect(),
+            unsampled: made.unsampled,
+        })
+    }
+
     /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
     /// loose one is already kept, so a pick needs no warm-up for this body.
     pub(crate) fn has_ray_box(&self) -> bool {
@@ -7095,6 +7121,17 @@ mod section_tests {
         assert!(matches!(section_failure(what, solidcore_ops::Error::Unsupported("material on both sides")), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
+    }
+
+    /// Area samples asked for under a stopped token end as `Stopped`, not with the points.
+    #[test]
+    fn area_samples_stop_with_the_work_over_the_thread() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        assert!(!body.area_samples(0.5, 1000).unwrap().points.is_empty());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let made = stop.within(|| body.area_samples(0.5, 1000));
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
     }
 
     /// Cancelled and out-of-fuel work reaches the caller as `Stopped`, in the words a failure had:
