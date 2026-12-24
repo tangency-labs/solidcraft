@@ -81,8 +81,10 @@ pub(crate) enum Kind {
 pub(crate) enum End {
     /// A face, at `at`, with its normal there when it is known.
     Face { at: Vec3, normal: Option<Vec3> },
-    /// An edge, or the feature a frame's size dimension measures.
-    Point(Vec3),
+    /// An edge.
+    Edge(Vec3),
+    /// The feature a frame's size dimension measures.
+    Measured(Vec3),
     /// The line of dimension `constraint` of annotation plane `plane`, where the view draws it: a
     /// datum's on a size dimension.
     Dimension { plane: u64, constraint: String },
@@ -209,9 +211,9 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
                     .iter()
                     .find(|c| c.id == *constraint)
                     .and_then(|c| sketch.constraint_points(&c.kind).first().and_then(|i| sketch.point(*i)))
-                    .map(|p| End::Point(to_world(p))),
+                    .map(|p| End::Measured(to_world(p))),
                 (ModelControls::Face { .. }, _) => end.map(|end| End::Face { at: end.at, normal: end.normal }),
-                (ModelControls::Edge { .. }, _) => end.map(|end| End::Point(end.at)),
+                (ModelControls::Edge { .. }, _) => end.map(|end| End::Edge(end.at)),
             };
             let shown = !plane.hidden && frame.is_some();
             let at = to_world(Vec2::new(at[0], at[1]));
@@ -264,7 +266,7 @@ pub(crate) fn keep_dimension_lines(tile: Rect, plane: u64, constraint: &str, lin
 /// on screen, and with what. None behind the camera, and on a dimension the tile doesn't draw.
 pub(crate) fn drawn_end(painter: &egui::Painter, proj: &Proj, kind: Kind, end: &End, rect: Rect) -> Option<(Pos2, Sign)> {
     let at = match end {
-        End::Face { at, .. } | End::Point(at) => proj.to_screen(*at)?,
+        End::Face { at, .. } | End::Edge(at) | End::Measured(at) => proj.to_screen(*at)?,
         End::Dimension { plane, constraint } => {
             let (tile, box_centre) = (painter.clip_rect(), rect.center());
             let foot = DIMENSION_LINES.with(|d| {

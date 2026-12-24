@@ -470,8 +470,8 @@ fn leader_end(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<End> {
             let plane = world.body(body).and_then(|b| crate::viewport::cover_plane(b, *index));
             Some(End::Face { at: clicked.unwrap_or(*point), normal: plane.map(|p| p.normal()) })
         }
-        Sel::Edge { point, .. } => Some(End::Point(clicked.unwrap_or(*point))),
-        _ => clicked.map(End::Point),
+        Sel::Edge { point, .. } => Some(End::Edge(clicked.unwrap_or(*point))),
+        _ => None,
     }
 }
 
