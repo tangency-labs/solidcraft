@@ -708,11 +708,12 @@ fn what_the_reader_has_no_kind_for_is_listed() {
         .replace("#319,#312)", "#319,#315)");
     // A callout can be written as the kind of callout it is, alone or beside its supertype.
     let subtype = records.replace("#315=DRAUGHTING_CALLOUT(", "#315=GEOMETRICAL_TOLERANCE_CALLOUT(");
+    let dimension = records.replace("#315=DRAUGHTING_CALLOUT(", "#315=DIMENSION_CALLOUT(");
     let subtypes = records.replace(
         "#315=DRAUGHTING_CALLOUT('F1',(#316));",
         "#315=(DRAUGHTING_CALLOUT((#316))GEOMETRICAL_TOLERANCE_CALLOUT()REPRESENTATION_ITEM('F1'));",
     );
-    for records in [on_annotations, combined, shared, subtype, subtypes] {
+    for records in [on_annotations, combined, shared, subtype, dimension, subtypes] {
         assert_eq!(edited(&[(END, &records)]), read, "{records}");
     }
     assert_eq!(
