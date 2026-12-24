@@ -2362,7 +2362,8 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
 }
 
 /// The joined record `r` sewn where its faces share edges, each sewn face with the history of
-/// the face of `r` it was (from `faces`; `None` where that can't be told).
+/// the face of `r` it was (from `faces`; `None` where that can't be told). The gap solidcore keeps
+/// between a tube's edges round a turn (`trim_extend::turn`) is worked out from this distance.
 fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option<Vec<FaceProv>>)> {
     let (body, h) = imp::stitched(r, r.tolerance * 10.0, false)?;
     // A stitched face keeps the tag of the joined record's face it was.

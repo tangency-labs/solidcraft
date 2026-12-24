@@ -534,6 +534,8 @@ length across there. A row not proved so goes on as before.
 A sheet trimmed within a closed cylinder has no turn left open in its surface, so its limit comes
 from its own boundary: `trim_extend::turn` reads the arc from the edge moved to the first ruling of
 the sheet it would meet, before anything is built, and only where that arc is certain.
+It stops 21 of the body's tolerances short of that ruling: nearer than 20, ten times the tolerance a
+record of the body holds, sewing the sheet's faces again joins the two edges.
 A curve's proportional extension (§6.7) refuses with `LengthNotMet`, naming no distance: the
 growth asked was not bracketed or found, or its certified enclosure is not within 1e-7 d of d.
 

@@ -25,9 +25,10 @@ use std::f64::consts::TAU;
 
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
+use crate::curve::from_parameters::intersection_tolerance;
 use crate::error::Result;
 use crate::kernel::Kernel;
-use crate::math::{det, Point2, Point3};
+use crate::math::{det, Point3};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cylinder_circle::Cylinder;
@@ -41,17 +42,25 @@ use crate::topology::{Brep, EdgeId, FaceId};
 use super::curved::{normal_at, winds_left};
 use super::{is_straight, loops_of, Use};
 
-/// How near two edges of a sheet may come, in multiples of the body's tolerance, before they are
-/// taken as one: the face constructor merges a loop's vertices within it, and an application
-/// sews a sheet's faces within it.
-const MERGED: f64 = 10.0;
+/// How near a point must be to an edge to be on it, in multiples of the body's tolerance, as
+/// `side_extend` takes it.
+const ON_EDGE: f64 = 10.0;
 
-/// The gap, in multiples of the body's tolerance, that must stay between a moved edge and the one
-/// it comes round to, each of them with [`MERGED`] about it, and a tolerance more. Half tubes of
-/// several radii built with a gap of 2.1e-4 at the tolerance 1e-5, and not with 2e-4.
-const GAP: f64 = 2.0 * MERGED + 1.0;
+/// The distance an application sews a sheet's faces again within, in multiples of the tolerance
+/// its record of the body holds ([`gap_needed`]).
+const SEWN: f64 = 10.0;
 
-/// How much more than [`GAP`] is left at the distance named as building, in multiples of the
+/// The gap that must stay between a moved edge and the one it comes round to, in a sheet of
+/// tolerance `tol`. The stitcher glues two free vertices nearer than the distance it sews at
+/// (`heal::stitch::p2`, `do_stitching`): [`SEWN`] times the record's tolerance, which is twice
+/// the body's ([`intersection_tolerance`]), so 20 times `tol`. One `tol` more is kept, as a moved
+/// edge strays by up to a tenth of it. Measured at the tolerance 1e-5: no tube of 24 built with a
+/// gap of 1.9e-4, and 23 did with 2.1e-4.
+fn gap_needed(tol: f64) -> f64 {
+    SEWN * intersection_tolerance(tol) + tol
+}
+
+/// How much more than [`gap_needed`] is left at the distance named as building, in multiples of the
 /// body's tolerance: every tube tried built with 30 in all, and one did not with 21.
 const CLEAR: f64 = 9.0;
 
@@ -65,10 +74,10 @@ pub struct TurnRoom {
     pub limit: f64,
     /// The distance to name as building for every picked edge, short of the least of their limits
     /// by nine tolerances (half of that where two picked edges meet); none where one of them may
-    /// not build there: its room is not certain; its
-    /// face's surface may not reach that far (a face trimmed within less than a turn of the
-    /// cylinder, or one whose way out crosses the ruling its closed surface starts and ends at);
-    /// or the distance is within the body's tolerance, which moves no edge.
+    /// not build there: its room is not certain; its face's surface may not reach that far (a
+    /// face trimmed within less than a turn of the cylinder, or one whose way out crosses the
+    /// ruling its closed surface starts and ends at); or the distance is within the body's
+    /// tolerance, which moves no edge.
     pub builds: Option<f64>,
 }
 
@@ -210,6 +219,35 @@ fn seam_of(k: &Kernel, s: &Surface) -> Result<Option<Point3>> {
     Ok(None)
 }
 
+/// Whether every edge of `outer`, the outer loop of a face on `s` (cylinder `on`), lies on the
+/// border of the box of `s`: a ruling on one of the two the box ends at, any other edge on one of
+/// its end circles. A face with no other loop is then all of a surface less than a turn round.
+/// Read off the outline, not the box the face keeps, which a trimmed face may keep whole.
+fn fills_box(k: &Kernel, s: &Surface, outer: &[Use], on: &Cylinder, tol: f64) -> Result<bool> {
+    let near = ON_EDGE * tol;
+    let dom = s.natural_uv_domain_with_nurb(k)?;
+    // opposite corners of the box: one on each end ruling, one on each end circle
+    let corners = [
+        s.evaluate_point(k, dom.min())?,
+        s.evaluate_point(k, dom.max())?,
+    ];
+    for u in outer {
+        let on_border = match ruling(k, u, on, tol)? {
+            Some([p, _]) => corners.iter().any(|c| on.runs_along_axis(*c, p, near)),
+            None => hull_heights(&u.curve, on)?.is_some_and(|[lo, hi]| {
+                corners.iter().any(|c| {
+                    let h = on.height(*c);
+                    lo >= h - near && hi <= h + near
+                })
+            }),
+        };
+        if !on_border {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The room of edge `e` of face `f`: how far it may move, and the distance named as building
 /// ([`TurnRoom`]).
 fn room_of(
@@ -220,8 +258,8 @@ fn room_of(
     picked: &[(FaceId, EdgeId)],
 ) -> Result<Option<(f64, Option<f64>)>> {
     let tol = b.tolerance();
-    let near = MERGED * tol;
-    let gap = GAP * tol;
+    let near = ON_EDGE * tol;
+    let gap = gap_needed(tol);
     let Some(on) = cylinder_of(k, b, f)? else {
         return Ok(None);
     };
@@ -261,7 +299,7 @@ fn room_of(
     let inward = into.dot(round) * if left { 1.0 } else { -1.0 };
     let out = if inward < 0.0 { round } else { -round };
     // The edges beside it run back into the face square to it: carried on all the way round they
-    // leave their height by less than the edges are told apart by.
+    // leave their height by less than what is still on an edge.
     let rise = near / (TAU * on.radius);
     for back in [-before.direction(k, true)?, after.direction(k, false)?] {
         if back.dot(on.axis).abs() > rise || back.dot(out) >= 0.0 {
@@ -299,7 +337,8 @@ fn room_of(
             }
             let way = way_to(p);
             if way <= gap || turn - way <= near {
-                // another edge along the picked one: no telling them apart
+                // another edge along the picked one: no room between them, or no telling them
+                // apart
                 return Ok(None);
             }
             let share = if picked.iter().any(|(_, x)| *x == u.edge) {
@@ -307,7 +346,7 @@ fn room_of(
             } else {
                 1.0
             };
-            if least.is_none_or(|(w, s, _)| way * share < w * s) {
+            if least.is_none_or(|(w, s, _)| (way - gap) * share < (w - gap) * s) {
                 least = Some((way, share, g));
             }
         }
@@ -315,24 +354,7 @@ fn room_of(
     let Some((way, share, facing)) = least else {
         return Ok(None);
     };
-    let whole = loops.len() == 1 && {
-        // Read off the outline, not the box the face keeps, which a trimmed face may keep whole:
-        // the surface's corners lie on the picked ruling and the one met, at the edge's heights.
-        let mut all = true;
-        let (min, max) = (dom.min(), dom.max());
-        for uv in [
-            min,
-            Point2::new(max.x, min.y),
-            max,
-            Point2::new(min.x, max.y),
-        ] {
-            let corner = surface.evaluate_point(k, uv)?;
-            let (w, h) = (way_to(corner), on.height(corner));
-            all &= (w <= near || turn - w <= near || (w - way).abs() <= near)
-                && ((h - low).abs() <= near || (h - high).abs() <= near);
-        }
-        all
-    };
+    let whole = loops.len() == 1 && fills_box(k, surface, outer, &on, tol)?;
     let reaches = match seam_of(k, surface)? {
         // the surface's own limit is the same way's
         None if whole && facing == f => return Ok(None),

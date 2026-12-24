@@ -3456,6 +3456,26 @@ mod tests {
         }
     }
 
+    /// The half tube drawn as two quarter arcs, -90° to 0° and 0° to 90°: each face is all of its own
+    /// quarter of the cylinder, no closed one. Its side at y = -10 has the same half turn, 10 π,
+    /// before it comes to the other face's. That is past nothing of its own surface, which has
+    /// three quarters of a turn left, so 32 is refused naming the distance that fits, and it builds:
+    /// 20 (10 π + that) in area.
+    #[test]
+    fn a_half_tube_of_two_drawn_arcs_names_the_distance_that_fits() {
+        let quarter = |start: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: PI / 2.0 };
+        let tube = crate::extrude_sheet(&Plane::XY, &[vec![quarter(-PI / 2.0), quarter(0.0)]], 0.0, 20.0).unwrap();
+        assert_eq!(tube.face_count(), 2);
+        let at = [Vec3::new(0.0, -10.0, 10.0)];
+        let e = extend_surface(&tube, &at, &natural(32.0)).unwrap_err().to_string();
+        assert!(e.contains("wrap round its surface past a full turn"), "{e}");
+        let fits = solidcraft_kernel_api::fit::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+        assert!(fits <= 10.0 * PI && 10.0 * PI - fits < 1e-3, "{e}");
+        let out = extend_surface(&tube, &at, &natural(fits)).unwrap();
+        let want = 20.0 * (10.0 * PI + fits);
+        assert!(rel(area(&out), want) < 1e-6, "{fits}: {} vs {want}", area(&out));
+    }
+
     /// The half tube split all round at z = 10, its side at y = -10 picked below the split and the
     /// one at y = 10 above it. Across the smooth split both sides grow at every height, so they
     /// share the half turn as two whole sides do: 5 π = 15.708 each, not the 10 π that a side
