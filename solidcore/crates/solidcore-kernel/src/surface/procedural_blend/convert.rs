@@ -12,7 +12,7 @@
 //! most [`BLEND_MAX_DEPTH`] deep, with an explicit depth refused past it.
 
 use super::bead::BeadFace;
-use super::chamfer::{ChamferDefinition, ChamferSize};
+use super::chamfer::{ChamferDefinition, ChamferSize, StationSize};
 use super::corner::{CornerDefinition, SetbackFill};
 use super::exact::{ExactClass, ExactRound};
 use super::record::{
@@ -84,6 +84,12 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
     let d = pb.definition();
     let [s0, s1] = pb.supports();
     let supports = [support_record(k, s0, depth)?, support_record(k, s1, depth)?];
+    if let Some(StationSize::Angle(_)) = d.chamfer.and_then(ChamferDefinition::station_size) {
+        return Err(SolidError::Unsupported {
+            operation: OP_TO,
+            reason: "a chamfer of a distance and an angle held at every station has no record",
+        });
+    }
     let radius = match &d.law {
         Some(law) => RadiusRecord::Law(curve_record(law)?),
         None if d
@@ -875,7 +881,7 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
                 None => analytic(SupportKind::Torus, form)?,
             }
         }
-        ExactNetKindRecord::Revolution => AnalyticSupport::derive_revolution(k, &form)?,
+        ExactNetKindRecord::Revolution => AnalyticSupport::derive_labelled_revolution(k, &form)?,
         // (its sphere is the point class's ball, read from the supports below)
         ExactNetKindRecord::BallPatch | ExactNetKindRecord::BSpline => Surface::from(form),
     };
