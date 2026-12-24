@@ -10997,6 +10997,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each mesh body's box, rounded, in order: where the bodies stand.
+    fn mesh_boxes(s: &Session) -> Vec<[i64; 6]> {
+        let world = s.world_state().unwrap();
+        let mut boxes: Vec<[i64; 6]> = world
+            .bodies
+            .iter()
+            .filter(|b| b.body.is_mesh())
+            .map(|b| {
+                let (points, _) = b.body.triangle_mesh().unwrap();
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for p in points.iter() {
+                    for (k, v) in [p.x, p.y, p.z].into_iter().enumerate() {
+                        lo[k] = lo[k].min(v);
+                        hi[k] = hi[k].max(v);
+                    }
+                }
+                let r = |v: f64| (v * 1e6).round() as i64;
+                [r(lo[0]), r(lo[1]), r(lo[2]), r(hi[0]), r(hi[1]), r(hi[2])]
+            })
+            .collect();
+        boxes.sort_unstable();
+        boxes
+    }
+
     /// A design linked as one component keeps the copies of a mesh body it places as one set of
     /// indexed triangles and a placement each: the bodies stand where the design has them, and the
     /// saved file holds the triangles once, also after it is opened again (#24539).
@@ -11007,29 +11031,7 @@ mod tests {
         let assembly_file = dir.path().join("assembly.sc");
         let stl = dir.path().join("Chip.stl");
         std::fs::write(&stl, tetra_stl()).unwrap();
-        // Each mesh body's box, rounded, in order: where the bodies stand.
-        let boxes = |s: &Session| -> Vec<[i64; 6]> {
-            let world = s.world_state().unwrap();
-            let mut boxes: Vec<[i64; 6]> = world
-                .bodies
-                .iter()
-                .filter(|b| b.body.is_mesh())
-                .map(|b| {
-                    let (points, _) = b.body.triangle_mesh().unwrap();
-                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-                    for p in points.iter() {
-                        for (k, v) in [p.x, p.y, p.z].into_iter().enumerate() {
-                            lo[k] = lo[k].min(v);
-                            hi[k] = hi[k].max(v);
-                        }
-                    }
-                    let r = |v: f64| (v * 1e6).round() as i64;
-                    [r(lo[0]), r(lo[1]), r(lo[2]), r(hi[0]), r(hi[1]), r(hi[2])]
-                })
-                .collect();
-            boxes.sort_unstable();
-            boxes
-        };
+        let boxes = mesh_boxes;
 
         let mut source = Session::default();
         run(&mut source, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
@@ -11079,6 +11081,67 @@ mod tests {
         run(&mut reopened, "timeline.compute_all", json!({}));
         assert_eq!(boxes(&reopened), placed);
         assert!(built_once(&reopened), "read again and built anew, the copies share one definition");
+    }
+
+    /// A sphere's seam has vertices apart only in their last bits (`sin(2π)` is not 0), and a copy
+    /// moved along Y makes them equal. Linked, the copies placed twice keep the linking design's
+    /// saved model: the save says nothing about it, the file holds it, and opened again the
+    /// copies stand where they did (#24539).
+    #[test]
+    fn a_linked_sphere_placed_twice_keeps_the_saved_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (obj, part, assembly_file) = (dir.path().join("ball.obj"), dir.path().join("part.sc"), dir.path().join("assembly.sc"));
+        // A UV sphere of radius 5 whose first and last meridians are kept as two sets of vertices.
+        let (rings, segments) = (8, 12);
+        let mut text = String::from("v 0 0 5\n");
+        for i in 1..rings {
+            let polar = std::f64::consts::PI * f64::from(i) / f64::from(rings);
+            for j in 0..=segments {
+                let azimuth = std::f64::consts::TAU * f64::from(j) / f64::from(segments);
+                let (sin, cos) = (cad_geom::det::sin, cad_geom::det::cos);
+                let (x, y, z) = (5.0 * sin(polar) * cos(azimuth), 5.0 * sin(polar) * sin(azimuth), 5.0 * cos(polar));
+                text.push_str(&format!("v {x:?} {y:?} {z:?}\n"));
+            }
+        }
+        text.push_str("v 0 0 -5\n");
+        let at = |i: u32, j: u32| 2 + (i - 1) * (segments + 1) + j;
+        let bottom = at(rings - 1, segments) + 1;
+        for j in 0..segments {
+            text.push_str(&format!("f 1 {} {}\n", at(1, j), at(1, j + 1)));
+            text.push_str(&format!("f {} {} {bottom}\n", at(rings - 1, j + 1), at(rings - 1, j)));
+            for i in 1..rings - 1 {
+                text.push_str(&format!("f {} {} {} {}\n", at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)));
+            }
+        }
+        std::fs::write(&obj, text).unwrap();
+        let seam = 5.0 * cad_geom::det::sin(std::f64::consts::TAU);
+        assert!(seam != 0.0 && seam + 30.0 == 30.0, "the last meridian is off the first, and a copy 30 along Y joins them: {seam:e}");
+
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+        run(&mut source, "file.insert_mesh", json!({"path": obj}));
+        run(&mut source, "occurrence.copy", json!({"component": "ball", "translate": [0, 30, 0]}));
+        run(&mut source, "occurrence.copy", json!({"component": "ball", "translate": [0, 60, 0]}));
+        run(&mut source, "file.save", json!({"path": part}));
+        let placed = mesh_boxes(&source);
+        assert_eq!(placed.len(), 3, "{placed:?}");
+
+        let mut assembly = Session::default();
+        let inserted = run(&mut assembly, "component.insert_design", json!({"path": part}));
+        let comp = inserted["component"].as_u64().unwrap();
+        let held = link_meshes(&assembly, comp, &assembly.doc.links[&comp]);
+        assert_eq!(held.iter().filter(|mesh| mesh.placement.is_some()).count(), 2, "two copies are placed");
+        assert_eq!(mesh_boxes(&assembly), placed);
+
+        let saved = run(&mut assembly, "file.save", json!({"path": assembly_file}));
+        assert!(saved["cache_not_saved"].is_null(), "{saved}");
+        assert!(!saved.to_string().contains("Model cache not saved"), "{saved}");
+        let archive = zip::ZipArchive::new(std::fs::File::open(&assembly_file).unwrap()).unwrap();
+        assert!(archive.file_names().any(|name| name.as_ref().is_ok_and(|name| name == "cache/model.json")), "the file holds the saved model");
+
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": assembly_file}));
+        assert_eq!(mesh_boxes(&reopened), placed, "opened again, the copies stand where they did");
     }
 
     /// A mesh the user moved into a linked component is the user's, not the link's: Update Links

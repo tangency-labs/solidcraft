@@ -39729,14 +39729,33 @@ fn mesh_bodies(
         };
         let definition = &definitions[at].1;
         let body = match mesh.placement {
-            Some(m) => {
-                kernel::place_matrix(&definition.body, m).map_err(|e| DocError::Invalid(format!("mesh `{}` cannot be placed: {e}", mesh.name)))?
-            }
+            Some(m) => kernel::place_matrix(&definition.body, m)
+                .and_then(joined_placed_copy)
+                .map_err(|e| DocError::Invalid(format!("mesh `{}` cannot be placed: {e}", mesh.name)))?,
             None => definition.body.clone(),
         };
-        bodies.push((mesh.name.clone(), body.with_color(mesh.color), placed_mesh::PlacedMesh::new(definition, &m).map(Arc::new)));
+        // A copy whose joined vertices left a triangle out is drawn from its own triangles.
+        let triangles = |body: &Body| body.triangle_mesh().map(|(_, triangles)| triangles.len());
+        let drawn = if triangles(&body) == triangles(&definition.body) { placed_mesh::PlacedMesh::new(definition, &m).map(Arc::new) } else { None };
+        bodies.push((mesh.name.clone(), body.with_color(mesh.color), drawn));
     }
     Ok(bodies)
+}
+
+/// A placed copy of a mesh with the vertices its placement made exactly equal joined into one, as
+/// building the copy from its moved vertices did, and as reading the design's saved model back
+/// does: a copy that kept them apart is not the body read back, so its design's saved model is
+/// left out of the file (#24539). A copy without such vertices is kept as placed.
+fn joined_placed_copy(body: Body) -> kernel::Result<Body> {
+    let Some((positions, triangles)) = body.triangle_mesh() else { return Ok(body) };
+    let mut seen = std::collections::HashSet::with_capacity(positions.len());
+    if positions.iter().all(|p| seen.insert([(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()])) {
+        return Ok(body);
+    }
+    let normals = body.triangle_corner_normals().unwrap_or_default();
+    let diagonals = body.fan_diagonals().unwrap_or_default();
+    let joined = kernel::mesh_body_with_fan_diagonals(positions, triangles, normals, diagonals)?;
+    Ok(joined.with_color(body.color()).with_paint(body.paint().cloned()))
 }
 
 /// Whether `a` and `b` hold the same triangles, shared: a design keeps each placed copy's
