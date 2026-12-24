@@ -2226,6 +2226,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         own2.contains(&b2v2) && ends_seam(&*brep, b2v2)?,
                     ],
                 ];
+                // whether the second definition's vertex in B-rep 1 (B-rep 2) is the nearer one
+                // to the vertex of the other B-rep that both definitions have
+                let second_nearer = [
+                    b2v1 == b2v2
+                        && vertex_distance(&*brep, b1v2, b2v1)?
+                            < vertex_distance(&*brep, b1v1, b2v1)?,
+                    b1v1 == b1v2
+                        && vertex_distance(&*brep, b2v2, b1v1)?
+                            < vertex_distance(&*brep, b2v1, b1v1)?,
+                ];
 
                 // Brep 1 then Brep 2.
                 for which in [1, 2] {
@@ -2270,6 +2280,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     // position) the one placed on that seam stays. The first one made stayed
                     // before: the end of a closed rim's own curve, beside the seam by up to
                     // the rim's tolerance, took the place of the rim's vertex on the seam.
+                    // Both definitions can have that seam's vertex: the end of the rim's
+                    // curve is on the rim's edge, within the tolerance of its vertex, so the
+                    // imprint split nothing there and took the vertex. Then the nearer of the
+                    // two vertices to it stays.
                     let [first, second] = seams;
                     let (own, other) = if which == 1 { (0, 1) } else { (1, 0) };
                     let own_vertices = if which == 1 { &own1 } else { &own2 };
@@ -2278,7 +2292,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         !at(first, own)
                     } else {
                         at(second, other)
-                            && !at(first, other)
+                            && (!at(first, other) || at(second_nearer, own))
                             && !own_vertices.contains(&v1)
                             && !own_vertices.contains(&v2)
                     };
@@ -4734,6 +4748,70 @@ mod tests {
             (def.final_vertex(1), def.final_vertex(2)),
             (Some(c1), Some(b2))
         );
+    }
+
+    /// Two definitions that both have B-rep 2's own vertex at the end of a seam: B found it, and
+    /// A, 4e-7 beside it, was on the edge that ends there, so the imprint took it instead of
+    /// splitting the edge. Of the two vertices the imprint made in B-rep 1, B's is at the seam's
+    /// vertex (distance 0) and A's 4e-7 from it: B's stays, whichever definition is first.
+    #[test]
+    fn glue_keeps_the_nearer_vertex_to_a_seam_vertex_both_definitions_have() {
+        for a_first in [true, false] {
+            let mut k = Kernel::default();
+            let cylinder = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                1.0,
+                2.0,
+            )
+            .unwrap();
+            let on_seam = cylinder
+                .vertices()
+                .ids()
+                .find(|&v| crate::topology::vertex::ends_seam_edge(&cylinder, v).unwrap())
+                .unwrap();
+            // the pool's vertex 1000 + i is at `points[i]`
+            let [a1, b1, seam] = [1000, 1001, 1002].map(vtx);
+            let on = Point3::new(0.0, 0.0, 0.0);
+            let beside = Point3::new(4e-7, 0.0, 0.0);
+            let mut pool = Pool::new();
+            pool.points = vec![beside, on, on];
+            pool.seam = Some((cylinder, on_seam, vec![seam]));
+            let b = H(100, ClassObjectKind::Other);
+            let e = Brep::new();
+            let mut m =
+                ProtoTopologyManager::new(&k, (b, &e), (b, &e), b, 1e-5, 1e-3, -1.0).unwrap();
+            let pv = m.new_proto_vertex(on, 1e-5).unwrap();
+            m.add_proto_vertex(pv);
+            let r = region_pc(H(50, ClassObjectKind::Region));
+            let mut defs = [
+                (a1, beside, PointClassType::Edge, edg(7)),
+                (b1, on, PointClassType::Vertex, seam),
+            ];
+            if !a_first {
+                defs.reverse();
+            }
+            for (v1, p, class, object) in defs {
+                let mut vd = VertexDefinition::new(&k, &pool, &r, &r, p, 1e-5, 1e-6, None).unwrap();
+                vd.set_final_vertex(1, Some(v1));
+                vd.set_final_vertex(2, Some(seam));
+                vd.set_src_topo(2, class, Some(object)).unwrap();
+                let id = m.insert_vertex_definition(vd).unwrap();
+                m.add_vertex_definition(pv, id).unwrap();
+            }
+
+            m.glue_coincident_brep_vertices(&mut k, &mut pool, &mut NoMates)
+                .unwrap();
+            // (the vertex that stays, the one glued away)
+            assert_eq!(pool.glued, [(b1, a1)], "A first: {a_first}");
+            let left = m.proto_vertex(pv).unwrap().vertex_definitions().to_vec();
+            assert_eq!(left.len(), 1);
+            let def = m.vertex_def(left[0]).unwrap();
+            assert_eq!(
+                (def.final_vertex(1), def.final_vertex(2)),
+                (Some(b1), Some(seam))
+            );
+        }
     }
 
     #[test]
