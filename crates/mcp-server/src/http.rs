@@ -688,7 +688,7 @@ fn accept_loop<'scope>(
     let result = loop {
         let accept = || {
             #[cfg(test)]
-            if shared.accept_errors.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            if shared.accept_errors.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 return Err(io::Error::other("injected accept failure"));
             }
             listener.accept()
