@@ -266,7 +266,7 @@ At 0.51.0 this gives 898 commands and 27 tools.
 
 ### Tests
 
-- `python/tests/`: seven pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
+- `python/tests/`: pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
   build):
   - every MCP tool in `tools/list` has a method, so a tool added without regenerating fails here;
   - a volume matching its closed form exactly;

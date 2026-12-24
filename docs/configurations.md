@@ -266,7 +266,7 @@ value lists support up to 128 expressions. These bounds are checked before saved
 decoded. Driven appearance/material rules and repeated fixed-point evaluation are outside
 the current rule scope.
 
-Newly saved designs use file format 12, including optional durable face attachments and
+Newly saved designs include optional durable face attachments and
 analytic offset boundary identities and qualified adaptive whole-profile references, including
 holes. Older designs upgrade on opening without
 changing their existing configuration values. Older SolidCraft versions must be updated to

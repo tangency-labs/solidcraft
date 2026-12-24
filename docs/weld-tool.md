@@ -226,7 +226,7 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`, `converted`) and `status_reason` its `why`.
   `statuses: ["built"]` lists only the welds that build. Nothing is saved.
 - `execution_class` is reserved and always `null` / empty: no record holds an execution class.
-- Both sides of a two-sided weld share one set of settings today, so its two sides are equal.
+- A weld on both sides may give its other side settings of its own in `other_side`; without it the two sides share one set of settings.
 
 Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it
 returns where a weld can run between them, from planar faces and straight edges:
