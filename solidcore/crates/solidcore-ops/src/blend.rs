@@ -10526,6 +10526,15 @@ fn prism_slab(
     use solidcore_record::{Loop2, Region2, Vec2};
     let r = |v: Vec3| solidcore_record::Vec3::new(v.x, v.y, v.z);
     for s in p.backing_slabs() {
+        // an opening in the face too shallow for the slab to show (#38092)
+        let shown = measure_body("prism_slab", out, |k, b| {
+            Ok(Ok(p.slab_shows_ends(k, b, &s)?))
+        });
+        match shown.and_then(|known| known) {
+            Ok(true) => {}
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(false) | Err(_) => continue,
+        }
         let plane = solidcore_record::Plane {
             origin: r(s.origin),
             x: r(s.x),
