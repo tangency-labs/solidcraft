@@ -441,6 +441,77 @@ fn shell_of_a_stitched_railed_loft_with_split_rims() {
     }
 }
 
+/// #24206: a 40 × 20 × 10 block with one spline wall whose knots end in five triple breaks
+/// 1.2e-8 apart, shelled 1.5 mm with the top open. The breaks are a rounding under the knot
+/// clean-up's distance, and the shell extends the wall's offset on them.
+///
+/// The wall is the cubic with points (40, 20), (33, 26), (20, 14), (8, 27), (0, 20) and one knot
+/// at its middle; the area under it is 870.7 mm² by the integral of its two Bezier pieces, so the
+/// block is 8707 mm³. 2794.751476 mm³ is the shell 0.69.0 builds of the same wall with the clean
+/// knot vector.
+#[test]
+fn a_shell_of_a_wall_with_very_close_breaks_builds() {
+    let step = include_str!("../src/tests/fixtures/shell-close-knot-wall.step");
+    let imported = solidcraft_io::step_import_feature(step.as_bytes(), "wall.step").expect("the STEP reads");
+    let mut doc = solidcraft_doc::Document::new("Close breaks");
+    let feature = doc.add_feature(imported.kind, None).expect("the import is added");
+    doc.feature_mut(feature).expect("the import").body_names = imported.body_names;
+    let mut s = crate::session_new(doc);
+    let solid = volume(&s);
+    assert!((solid - 8707.0).abs() < 1e-6, "block: {solid}");
+    run(&mut s, "solid.shell", json!({"faces": [[20, 5, 10]], "thickness": 1.5}));
+    sound(&s);
+    let got = volume(&s);
+    assert!((got - 2_794.751_476).abs() < 1e-5, "shell volume {got}");
+}
+
+/// #24206: a 40 × 20 × 10 block with one quadratic spline wall whose two double breaks are
+/// 1.67e-9 apart, just before its end: closer than the knot clean-up can spread them.
+///
+/// The block is 40 × 20 × 10 = 8000 mm³. The wall bulges from y = 20 as the quadratic with
+/// points (40, 20), (22, 26), (0, 20), whose height is 3 mm at its middle; the area under a
+/// parabola's arc over its 40 mm chord is 2/3 × 40 × 3 = 80 mm², times 10 = 800 mm³.
+#[test]
+fn a_wall_with_close_breaks_before_its_end_imports() {
+    let step = include_str!("../src/tests/fixtures/shell-close-knot-quadratic-wall.step");
+    let imported = solidcraft_io::step_import_feature(step.as_bytes(), "wall.step").expect("the STEP reads");
+    let mut doc = solidcraft_doc::Document::new("Close breaks at the end");
+    let feature = doc.add_feature(imported.kind, None).expect("the import is added");
+    doc.feature_mut(feature).expect("the import").body_names = imported.body_names;
+    let s = crate::session_new(doc);
+    sound(&s);
+    let solid = volume(&s);
+    assert!((solid - 8800.0).abs() < 1e-6, "block: {solid}");
+}
+
+/// `shell-close-knot-quadratic-wall-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
+/// the block of `shell-close-knot-quadratic-wall.step`, imported. 0.69.0 refused a shell of it.
+/// Opened now it is the same 8800 mm³, and it shells 1.5 mm with the top open.
+///
+/// By hand: the wall is the parabola (x, y) = (40 − 36u − 4u², 20 + 12u(1 − u)) for u from 0 to 1.
+/// The cavity is 10 − 1.5 = 8.5 mm deep, and its section lies between y = 1.5, x = 1.5,
+/// x = 38.5 and the parabola moved 1.5 mm along its inward normal,
+/// (x, y) + 1.5 (−y′, x′) / √(x′² + y′²), with x′ = −36 − 8u and y′ = 12 − 24u. That curve
+/// reaches x = 38.5 at u = 0.029167 and x = 1.5 at u = 0.974428, and the integral of y − 1.5
+/// over x between them, taken numerically, is 707.614943 mm². So the shell is
+/// 8800 − 8.5 × 707.614943 = 2785.272986 mm³.
+#[test]
+fn a_wall_with_close_breaks_saved_by_0_69_0_opens_and_shells() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-close-knot-quadratic-wall-0.69.0.sc");
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    sound(&s);
+    let solid = volume(&s);
+    assert!((solid - 8800.0).abs() < 1e-6, "block: {solid}");
+    run(&mut s, "solid.shell", json!({"faces": [[20, 5, 10]], "thickness": 1.5}));
+    sound(&s);
+    let got = volume(&s);
+    assert!((got - 2_785.272_986).abs() < 1e-4, "shell volume {got}");
+}
+
 /// A cylinder cut through the wall of a closed shell into its void (#20766).
 /// SMLib boolean difference creates cellular decomposition in void space outside
 /// the solid; the export must omit void-void partition faces rather than failing.
@@ -695,6 +766,71 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
     let want = 4564.0 + 4.0 * std::f64::consts::PI / 3.0 * (64.0 - 27.0);
     let got = volume(&s);
     assert!((got - want).abs() < 1e-6 * want, "ball cavity: shell volume {got}, want {want}");
+}
+
+/// #14741: a 100 × 100 × 30 box shelled 3 mm with its top open, a 25.5 × 25.5 pillar on its floor
+/// (z 3 to 28), and the pillar shelled 2 mm with its top open: its hollow is 21.5 × 21.5 from z 2,
+/// and what is left of its top is the ring round the mouth. A second shell, Both and 2 mm, was
+/// refused because "the walls would meet along a line", whatever was picked.
+///
+/// - A pick in the mouth is on no face, at any thickness and in every direction.
+/// - Opened at the ring, Both puts 1 mm inside, from each side of the pillar's 2 mm wall:
+///   2 − 2 · 1 = 0 is left between them, so an inside wall must be thinner than 1 mm.
+/// - Both and 1 mm fits, 0.5 mm each way. The body grown by 0.5 (the ring stays at z 28) is
+///   101² · 31 − 93² · 27 + 26.5² · 24.5 − 20.5² · 25.5 = 89196.75, and the hollow, the body
+///   drawn in by 0.5, is 99² · 29 − 95² · 27 + 24.5² · 25.5 − 22.5² · 26.5 = 42444.75:
+///   46752 mm³ of wall. The open ring parts the pillar's lining from the rest, so it is two
+///   bodies: the lining is 22.5² · 26.5 − 20.5² · 25.5 = 2699.25, the rest 44052.75.
+/// - Before its own shell the pillar takes the 2 mm: grown by 1 the body is
+///   102² · 32 − 92² · 27 + 27.5² · 24 = 122550, and the hollow is
+///   98² · 28 − 96² · 27 + 23.5² · 26 = 34438.5: 88111.5 mm³ of wall.
+#[test]
+fn a_second_shell_both_ways_builds_or_names_the_wall_that_fits() {
+    let part = |shelled: bool| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 30, "body_name": "Part"}));
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 30]], "thickness": 3}));
+        let pillar = json!({"corner": [-12.75, -12.75, 3], "length": 25.5, "width": 25.5, "height": 25, "operation": "join", "targets": ["Part"]});
+        run(&mut s, "solid.box", pillar);
+        if shelled {
+            run(&mut s, "solid.shell", json!({"faces": [[3, -5, 28]], "thickness": 2}));
+        }
+        s
+    };
+    let shell = |at: [f64; 3], thickness: f64, direction: &str| json!({"body": "Part", "faces": [at], "thickness": thickness, "direction": direction, "tangent_chain": true});
+    let (mouth, ring) = ([7.42, -6.51, 28.0], [11.75, 0.0, 28.0]);
+
+    let mut s = part(true);
+    let before = s.doc.to_json();
+    for (direction, thickness) in [("both", 2.0), ("both", 1.0), ("outside", 2.0), ("inside", 0.5)] {
+        let error = s.execute("solid.shell", &shell(mouth, thickness, direction)).unwrap_err().to_string();
+        assert!(
+            error.contains("no face at [7.42, -6.51, 28]") && error.contains("pick a face the body still has"),
+            "{direction} {thickness}: {error}"
+        );
+        assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+    }
+    let error = s.execute("solid.shell", &shell(ring, 2.0, "both")).unwrap_err().to_string();
+    // 1 mm is exactly half the pillar's 2 mm wall, which the kernel names as such.
+    assert!(error.contains("exactly half the width between two opposite faces") && error.contains("than 1 mm"), "{error}");
+    assert!(error.contains("for Both, enter twice as much, and go thinner, not thicker"), "{error}");
+    assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+
+    for (shelled, at, thickness, want) in [(true, ring, 1.0, vec![2699.25, 44052.75]), (false, mouth, 2.0, vec![88111.5])] {
+        let mut s = part(shelled);
+        run(&mut s, "solid.shell", shell(at, thickness, "both"));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let state = s.model.state();
+        for body in &state.bodies {
+            assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+            assert!(body.body.is_manifold_solid().unwrap(), "closed");
+        }
+        let mut got: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        got.sort_by(f64::total_cmp);
+        assert_eq!(got.len(), want.len(), "thickness {thickness}: {got:?}, want {want:?}");
+        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "thickness {thickness}: shell volumes {got:?}, want {want:?}");
+    }
 }
 
 /// `shell-cavity-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI: the 40 × 40 × 20

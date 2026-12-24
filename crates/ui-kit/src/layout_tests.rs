@@ -805,6 +805,39 @@ fn elided_list_row_shows_full_text_on_hover() {
     );
 }
 
+/// A section heading cut to the dialog's width shows all of it on hover, as a caption does
+/// (#30209): a refused-faces group heading such as "Rounds that can't follow the drafted walls".
+#[test]
+fn elided_section_heading_shows_full_text_on_hover() {
+    let ctx = crate::test_support::context();
+    let title = "Rounds that can't follow the drafted walls";
+    let input = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+        time: Some(time),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+        events,
+        ..Default::default()
+    };
+    let draw = |ui: &mut Ui| {
+        ui.set_max_width(140.0);
+        section_heading(ui, title);
+    };
+    let initial = crate::test_support::raw_frame(&ctx, input(0.0, vec![]), draw);
+    assert!(
+        crate::test_support::text_shapes(&initial).any(|t| t.galley.text() == title.to_uppercase() && t.galley.elided),
+        "the long heading should be elided at 140 pt"
+    );
+    let rect = registry::rect_of(&format!("dialog:heading:{title}")).expect("heading rect");
+    let hover = egui::pos2(rect.left() + 16.0, rect.center().y);
+    let mut output = crate::test_support::raw_frame(&ctx, input(0.1, vec![egui::Event::PointerMoved(hover)]), draw);
+    for step in 1..=4 {
+        output = crate::test_support::raw_frame(&ctx, input(0.1 + step as f64 * 0.25, vec![]), draw);
+    }
+    assert!(
+        crate::test_support::text_shapes(&output).any(|t| t.galley.text() == title && !t.galley.elided),
+        "hovering an elided heading must show its full text"
+    );
+}
+
 /// #9083: a theme name too long for its card (an imported theme can be named anything) is cut
 /// with an ellipsis on the card, and hovering the card shows the whole name.
 #[test]
