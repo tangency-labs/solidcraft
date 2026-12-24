@@ -1465,12 +1465,16 @@ fn fillet_fitted(
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
     // A radius asked exactly may open a cavity into its round. A reduced round stops short of the
-    // cavity, and a tapered one is built as it was before a round could open one, so the features
-    // after it in a saved design find the cavity they were made on.
+    // cavity, so the features after it in a saved design find the cavity they were made on.
     match fit {
         crate::FilletFit::Exact => fillet_as_fitted(body, edges, r, fit, turn),
         _ => kernel::with_voids_kept(|| fillet_as_fitted(body, edges, r, fit, turn)),
     }
+}
+
+/// `blend`, with a closed cavity it reaches left whole where `as_saved`, else open into it.
+fn cavities_as<T>(as_saved: bool, blend: impl FnOnce() -> T) -> T {
+    if as_saved { kernel::with_blends_through_voids(blend) } else { blend() }
 }
 
 /// [`fillet_fitted`]'s work.
@@ -6466,6 +6470,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plain_face_names,
         piece_face_names,
         old_cap_names,
+        opens_cavities,
         participants,
         shell_piece_order,
         kernel_piece_order,
@@ -6507,6 +6512,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
         && *old_cap_names == b.old_cap_names
+        && *opens_cavities == b.opens_cavities
         && *participants == b.participants
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
@@ -20283,6 +20289,9 @@ fn blend_raw(
     if mb.name.starts_with(KEEP_EDGES_FAIL_BODY) && matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. }) {
         return Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()));
     }
+    // A blend that once cut straight through a closed cavity keeps doing so in a design saved
+    // then ([`Feature::opens_cavities`]), so the features after it find the cavity's walls.
+    let as_saved = !f.opens_cavities && f.kind.cuts_through_cavities();
     let input = mb.traced();
     let (mut used, mut tapered) = (None, Vec::new());
     // The blended body, and the lineage of what the last blend started from.
@@ -20314,7 +20323,7 @@ fn blend_raw(
                 crate::FilletCorner::Rolling => (kernel::fillet_setback(&mb.body, edges, r, &corners)?, input),
             }
         }
-        FeatureKind::Fillet { style: crate::FilletStyle::Chord, .. } => (kernel::fillet_chord(&mb.body, edges, r)?, input),
+        FeatureKind::Fillet { style: crate::FilletStyle::Chord, .. } => (cavities_as(as_saved, || kernel::fillet_chord(&mb.body, edges, r))?, input),
         FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, start, mid, smooth }, tangent_chain, .. } => {
             let r2 = val(vals, radius2, Kind::Length)?;
             let mut pts = vec![(0.0, r), (1.0, r2)];
@@ -20322,7 +20331,7 @@ fn blend_raw(
                 pts.push((*t, val(vals, e, Kind::Length)?));
             }
             let law = kernel::RadiusSpline::of_points(&pts, *smooth)?;
-            law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
+            cavities_as(as_saved, || law_by_law(input, edges, start.0, &law, *tangent_chain, warning))?
         }
         FeatureKind::Fillet { style: crate::FilletStyle::Spline { start, knots, radii }, tangent_chain, .. } => {
             let mut values = vec![r];
@@ -20330,11 +20339,12 @@ fn blend_raw(
                 values.push(val(vals, e, Kind::Length)?);
             }
             let law = crate::FilletStyle::spline(knots, values);
-            law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
+            cavities_as(as_saved, || law_by_law(input, edges, start.0, &law, *tangent_chain, warning))?
         }
         FeatureKind::Fillet { fit: crate::FilletFit::Taper, .. } => {
-            // No cavity opens into it, as in [`fillet_fitted`].
-            let (b, tapers) = kernel::with_voids_kept(|| kernel::fillet_tapered(&mb.body, edges, r))?;
+            // The constant round it tries first does not open a cavity ([`fillet_fitted`]); where
+            // the taper keeps the full radius, the round it then builds does.
+            let (b, tapers) = cavities_as(as_saved, || kernel::with_voids_kept(|| kernel::fillet_tapered(&mb.body, edges, r)))?;
             if let Some(note) = tapered_note(&tapers) {
                 append_warning(warning, note);
             }
@@ -20355,7 +20365,7 @@ fn blend_raw(
         FeatureKind::Chamfer { distance2, angle, flip, .. } => {
             // what an earlier chamfer on this thread noted is not this one's
             let _ = kernel::take_narrow_rim_chamfer();
-            let b = chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip)?;
+            let b = cavities_as(as_saved, || chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip))?;
             if let Some([width, asked]) = kernel::take_narrow_rim_chamfer() {
                 append_warning(warning, narrow_chamfer_note(width, asked));
             }

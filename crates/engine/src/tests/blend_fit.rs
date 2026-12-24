@@ -2498,6 +2498,144 @@ fn a_round_of_a_lofted_foot_saved_by_0_69_0_rebuilds_as_saved() {
     assert!((volume(&mut opened) - saved).abs() < 1e-3, "rebuilt as saved: {}", volume(&mut opened));
 }
 
+/// A 40 x 20 x 20 block with a closed cavity 8 x 16 x 8, 2 in from the block's top and its x = 40
+/// face, as in the tests above.
+fn block_with_a_cavity(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 20}));
+    run(s, "solid.box", json!({"corner": [30, 2, 10], "length": 8, "width": 16, "height": 8, "operation": "cut"}));
+}
+
+/// The edge between that block's top and its x = 40 face blended by each blend that is no round of
+/// one radius or chamfer of one size (#36428). The block less the cavity is 16000 - 1024 = 14976.
+///
+/// A round of radius r takes `(1 - π/4) r²` along the block's 20. Its axis is r in and r below the
+/// edge, the cavity starts 2 in and 2 below it, so with `h = r - 2` and `a` measured from the axis
+/// towards the edge, the part of the cavity's section past the circle runs over `a` from
+/// `√(r² - h²)` to `h`, `h - √(r² - a²)` deep, along the cavity's 16: that was cavity already, so
+/// the round opened into the cavity leaves `14976 - 20 (1 - π/4) r² + 16 ∫`. The taper keeps 7 (its
+/// faces have the room), the variable round is 8 all along, and a chord of 10 across a right angle
+/// is a radius of `√50`: 14765.7713, 14705.1575 and 14761.5606.
+///
+/// A chamfer of legs p and q takes `20 p q / 2`; the part of its triangle past (2, 2) is that
+/// triangle scaled by `t = 1 - 2/p - 2/q`, so it leaves `14976 - 10 p q + 16 t² p q / 2`. For 7 x 4
+/// that is 14706.2857, and for 7 at 30 degrees, q = `7 / √3`, 14703.9940.
+///
+/// Saved without `opens_cavities`, each is built as before, the cavity's part taken twice.
+#[test]
+fn every_blend_reaching_a_cavity_opens_it() {
+    let corner = 1.0 - PI / 4.0;
+    let round = |r: f64| {
+        let h = r - 2.0;
+        let low = (r * r - h * h).sqrt();
+        let under = |x: f64| (x * (r * r - x * x).sqrt() + r * r * (x / r).det_asin()) / 2.0;
+        (20.0 * corner * r * r, 16.0 * (h * (h - low) - (under(h) - under(low))))
+    };
+    let chamfer = |p: f64, q: f64| {
+        let t = 1.0 - 2.0 / p - 2.0 / q;
+        (10.0 * p * q, 16.0 * t * t * p * q / 2.0)
+    };
+    for (command, mut params, (taken, already)) in [
+        ("solid.fillet", json!({"radius": 7, "fit": "taper"}), round(7.0)),
+        ("solid.fillet", json!({"type": "variable", "radius": 8, "radius2": 8, "start": [40, 0, 20]}), round(8.0)),
+        ("solid.fillet", json!({"type": "chord", "radius": 10}), round(50f64.sqrt())),
+        ("solid.chamfer", json!({"distance": 7, "distance2": 4}), chamfer(7.0, 4.0)),
+        ("solid.chamfer", json!({"distance": 7, "angle": "30 deg"}), chamfer(7.0, 7.0 / 3f64.sqrt())),
+    ] {
+        let mut s = Session::default();
+        block_with_a_cavity(&mut s);
+        params["edges"] = json!([[40, 10, 20]]);
+        params["name"] = json!("Blend");
+        let said = params.to_string();
+        run(&mut s, command, params);
+        assert_eq!(feature_error(&s, "Blend"), None, "{said}");
+        let (open, want) = (volume(&mut s), 14976.0 - taken + already);
+        assert!((open - want).abs() < 1e-3, "{said}: {open} vs {want}");
+
+        let id = s.doc.find_feature("Blend").unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().opens_cavities = false;
+        s.refresh();
+        let (kept, was) = (volume(&mut s), 14976.0 - taken);
+        assert!((kept - was).abs() < 1e-3, "{said}, as saved before: {kept} vs {was}");
+    }
+}
+
+/// A two-distance fillet saved before a chamfer of two sizes opened cavities, converted to that
+/// chamfer: it opens the cavity as a new one does, 14706.2857 as in the test above and not the
+/// 14976 - 280 = 14696 of one cut straight through. The same where the fillet is converted while it
+/// is short of the cavity, 2 x 1.5, and then made 7 x 4.
+#[test]
+fn an_older_fillet_converted_to_a_chamfer_opens_the_cavity() {
+    let want = 14976.0 - 280.0 + 16.0 * (3.0_f64 / 14.0) * (3.0 / 14.0) * 14.0;
+    for (first, second, later) in [(7.0, 4.0, false), (2.0, 1.5, true)] {
+        let mut s = Session::default();
+        block_with_a_cavity(&mut s);
+        let fillet = json!({"edges": [[40, 10, 20]], "type": "two_distance", "distance": first, "distance2": second, "name": "Blend"});
+        run(&mut s, "solid.fillet", fillet);
+        let id = s.doc.find_feature("Blend").unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().opens_cavities = false;
+        run(&mut s, "solid.convert_blend", json!({"feature": "Blend", "target": "chamfer"}));
+        if later {
+            run(&mut s, "timeline.edit", json!({"feature": "Blend", "set": {"distance": "7 mm", "distance2": "4 mm"}}));
+        }
+        assert_eq!(feature_error(&s, "Blend"), None, "{first} x {second}");
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "{first} x {second}: {got} vs {want}");
+    }
+}
+
+/// A cavity 8 x 16 x 8 lying 3 in from the x = 40 face and 1 below the top of the 40 x 20 x 20
+/// block, so the two legs of a chamfer do not reach it alike. The first distance, 7, runs along the
+/// top face and the second, 4, down the side; `flip` swaps them. A chamfer of legs p (in x) and q
+/// (in z) takes `20 p q / 2 = 280`, and the part of its triangle past (3, 1) is that triangle
+/// scaled by `t = 1 - 3/p - 1/q`, already empty along the cavity's 16. For 7 x 4, t = 9/28 and
+/// that is `16 · 81 · 28 / (2 · 784)` = 162/7; flipped, 4 x 7, t = 3/28 and it is 18/7.
+#[test]
+fn a_two_size_chamfer_keeps_its_sides_in_a_lopsided_cavity() {
+    for (flip, already) in [(false, 162.0 / 7.0), (true, 18.0 / 7.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 20}));
+        run(&mut s, "solid.box", json!({"corner": [29, 2, 11], "length": 8, "width": 16, "height": 8, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[40, 10, 20]], "distance": 7, "distance2": 4, "flip": flip, "name": "Blend"}));
+        assert_eq!(feature_error(&s, "Blend"), None, "flip {flip}");
+        let (got, want) = (volume(&mut s), 14976.0 - 280.0 + already);
+        assert!((got - want).abs() < 1e-3, "flip {flip}: {got} vs {want}");
+    }
+}
+
+/// Blends of those kinds too small to reach the cavity, which starts 2 in from each face, leave it
+/// closed: a round of 3 takes `(1 - π/4) 9` along the 20, a chord of 4 is a radius of `√8`, and a
+/// chamfer of 2 x 1 takes `20 · 2 · 1 / 2`.
+#[test]
+fn a_blend_short_of_a_cavity_leaves_it_closed() {
+    let corner = 1.0 - PI / 4.0;
+    for (command, mut params, taken) in [
+        ("solid.fillet", json!({"radius": 3, "fit": "taper"}), 180.0 * corner),
+        ("solid.fillet", json!({"type": "variable", "radius": 3, "radius2": 3, "start": [40, 0, 20]}), 180.0 * corner),
+        ("solid.fillet", json!({"type": "chord", "radius": 4}), 160.0 * corner),
+        ("solid.chamfer", json!({"distance": 2, "distance2": 1}), 20.0),
+    ] {
+        let mut s = Session::default();
+        block_with_a_cavity(&mut s);
+        params["edges"] = json!([[40, 10, 20]]);
+        let said = params.to_string();
+        run(&mut s, command, params);
+        let (now, want) = (volume(&mut s), 14976.0 - taken);
+        assert!((now - want).abs() < 1e-3, "{said}: {now} vs {want}");
+    }
+}
+
+/// SolidCraft 0.70.0 saved `chamfer-into-cavity-0.70.0.sc`: the block and cavity above, the edge
+/// chamfered 7 x 4 straight through the cavity, then the cavity's floor moved up 1. It opens and
+/// rechecks with nothing to say, at `14976 - 280 + 8 · 16` = 14824.
+#[test]
+fn a_two_size_chamfer_through_a_cavity_saved_by_0_70_0_stays() {
+    let (mut s, said) = opened_as_saved("chamfer-into-cavity-0.70.0.sc");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let kept = volume(&mut s);
+    assert!((kept - 14824.0).abs() < 1e-6, "as saved: {kept}");
+}
+
 /// A design saved by the 0.69.0 release (#36573): a sphere of 50 joined with a 20 x 20 x 75 box from
 /// its centre, one upright edge leaving the sphere at its pole, the three edges there rounded 4. The
 /// same corner on the sphere's equator has the same volume (solidcore-ops

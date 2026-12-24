@@ -229,6 +229,7 @@ pub use blend::run_on_turns_ordered;
 pub use blend::square_wall_refusals;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
+pub use blend::with_blends_through_voids;
 pub use blend::with_estimated_sizes;
 pub use blend::with_searched_sizes;
 pub use blend::with_voids_kept;

@@ -165,6 +165,7 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
+pub use solidcore_ops::with_blends_through_voids;
 pub use solidcore_ops::with_searched_sizes;
 pub use solidcore_ops::with_voids_kept;
 pub mod loft_blend;

@@ -2716,3 +2716,8 @@ pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
 pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
+
+/// `f` as it is: the stub refuses every blend.
+pub fn with_blends_through_voids<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}

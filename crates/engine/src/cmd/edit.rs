@@ -3441,6 +3441,10 @@ fn convert_blend(s: &mut Session, p: &Value) -> Result<Value> {
     let behind_marker = prev_marker.is_some_and(|m| m <= pos);
     let mut nf = f.clone();
     nf.kind = new_kind;
+    // As in [`redefine`]: a blend converted into a kind it was not saved as opens cavities.
+    if !f.kind.cuts_through_cavities() && nf.kind.cuts_through_cavities() {
+        nf.opens_cavities = true;
+    }
     if behind_marker {
         s.doc_mut().marker = Some(pos + 1);
     }
@@ -6602,6 +6606,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             *swept_through = true;
         }
         slot.kind = kind;
+        // A blend edited into a kind it was not saved as opens cavities, as a new one does.
+        if !old.kind.cuts_through_cavities() && slot.kind.cuts_through_cavities() {
+            slot.opens_cavities = true;
+        }
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
                 slot.pattern_names_in_order = slot.pins_every_body_name();

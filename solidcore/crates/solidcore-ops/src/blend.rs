@@ -145,7 +145,7 @@ pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
 };
-pub use past_voids::with_voids_kept;
+pub use past_voids::{with_blends_through_voids, with_voids_kept};
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };
@@ -3886,6 +3886,32 @@ fn blend_impl_tried(
         } else {
             Err(Error::NoRoom)
         };
+    }
+    // (tangency-labs/solidcraft#36428) a chord-length round that reaches a void opens it
+    if kind == Blend::Chord
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && edge_turns.is_empty()
+    {
+        let inner = BlendOptions {
+            judge: None,
+            ..options
+        };
+        let size = sizes.iter().copied().reduce(f64::max);
+        let opened =
+            past_voids::blend_opening_voids(body, order, edges, options, size, |filled, at| {
+                blend_impl_tried(
+                    filled, None, kind, at, sizes, edge_turns, setbacks, corners, inner,
+                )
+                .map(|b| b.made)
+            })?;
+        if let Some(made) = opened {
+            return Ok(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            });
+        }
     }
     // (not upstream, #38112) mitred equal chamfers of a corner whose third edge was chamfered
     // before: what the concave one's fill lacks past that earlier flat, planned on the body as
@@ -11579,6 +11605,26 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
+    // (tangency-labs/solidcraft#36428) a chamfer that reaches a void opens it; faces named by
+    // index are not found again on the filled part, so such a chamfer is built as it is
+    if in_turn == InTurn::No && !matches!(along, Along::Faces(_)) {
+        let options = BlendOptions {
+            contract,
+            ..BlendOptions::default()
+        };
+        let size = match second {
+            ChamferSecond::Distance(second) => Some(distance.max(second)),
+            ChamferSecond::Angle(_) => None,
+        };
+        let opened =
+            past_voids::blend_opening_voids(body, order, edges, options, size, |filled, at| {
+                chamfer_sides_impl(filled, None, at, along, distance, second, contract, in_turn)
+                    .map(|()| Vec::new())
+            })?;
+        if opened.is_some() {
+            return Ok(());
+        }
+    }
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
     match chamfer_sides_by_executives(
         body, order, edges, along, distance, second, contract, in_turn,
@@ -12288,6 +12334,20 @@ fn fillet_variable_chain_once(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
+    // (tangency-labs/solidcraft#36428) a round that reaches a void opens it
+    let options = BlendOptions {
+        contract,
+        ..BlendOptions::default()
+    };
+    let size = radii.iter().copied().reduce(f64::max);
+    let opened =
+        past_voids::blend_opening_voids(body, None, edges, options, size, |filled, at| {
+            fillet_variable_chain_once(filled, at, start, degree, knots, radii, section)
+                .map(|()| Vec::new())
+        })?;
+    if opened.is_some() {
+        return Ok(());
+    }
     held_run_on_first(|run_on, curved, work| {
         or_without_rim_reach(|reach| {
             ConcaveTrim::run_or_retry(|trim| {
@@ -12495,6 +12555,28 @@ fn fillet_variable_once(
     }
     if matches!(start, VariableStart::Point(p) if p.iter().any(|x| !x.is_finite())) {
         return Err(Error::Argument);
+    }
+    // (tangency-labs/solidcraft#36428) a round that reaches a void opens it; a start vertex
+    // named by index is not found again on the filled part, so such a round is built as it is
+    if matches!(start, VariableStart::Point(_)) {
+        let options = BlendOptions {
+            contract,
+            ..BlendOptions::default()
+        };
+        let size = radii.iter().copied().reduce(f64::max);
+        let opened =
+            past_voids::blend_opening_voids(body, order, &[edge], options, size, |filled, at| {
+                let &[edge] = at else {
+                    return Err(Error::Argument);
+                };
+                fillet_variable_once(
+                    filled, None, edge, start, degree, knots, radii, contract, section,
+                )
+                .map(|()| Vec::new())
+            })?;
+        if opened.is_some() {
+            return Ok(());
+        }
     }
     held_run_on_first(|run_on, curved, work| {
         or_without_rim_reach(|reach| {
