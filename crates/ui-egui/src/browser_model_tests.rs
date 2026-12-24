@@ -1386,6 +1386,33 @@ fn browser_hides_component_pattern_and_mirror_copies_by_default_and_shows_count(
     assert!(!collapsed_again.contains(&vec![bracket_mirror]), "mirror copy hidden again");
 }
 
+/// Double-clicking a face of a hidden copy makes that copy's own placement active: its source's row
+/// is the one marked, so the tree still shows where a new sketch will go.
+#[test]
+fn browser_marks_the_source_row_when_a_hidden_copy_is_active() {
+    let mut h = Harness::new();
+    let (_, screw, screw_copies, bracket, bracket_mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    let marked = |h: &mut Harness| {
+        h.frames(4);
+        super::ACTIVE_PLACEMENT_ROWS.with(|rows| rows.borrow_mut().clear());
+        h.frames(1);
+        let mut rows = super::ACTIVE_PLACEMENT_ROWS.with(|rows| rows.borrow().clone());
+        rows.dedup();
+        rows
+    };
+    for (copy, source) in [(screw_copies[2], screw), (bracket_mirror, bracket)] {
+        let component = h.app.session.doc.occurrences.iter().find(|o| o.id == copy).unwrap().component;
+        h.app.run("component.activate", json!({"component": component, "path": [copy]})).unwrap();
+        assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some([copy].as_slice()), "the copy itself is active");
+
+        assert_eq!(h.call("ui.prefs", json!({"browser_hide_pattern_copies": true}))["ok"], true);
+        assert_eq!(marked(&mut h), [vec![source]], "hidden, the copy is marked on its source's row");
+
+        assert_eq!(h.call("ui.prefs", json!({"browser_hide_pattern_copies": false}))["ok"], true);
+        assert_eq!(marked(&mut h), [vec![copy]], "listed, the copy is marked on its own row");
+    }
+}
+
 #[test]
 fn browser_revealing_or_picking_hidden_pattern_copy_resolves_to_source_row() {
     let mut h = Harness::new();

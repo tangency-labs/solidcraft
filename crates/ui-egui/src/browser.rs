@@ -260,8 +260,8 @@ pub(crate) fn hide_pattern_copies(app: &SolveApp) -> bool {
 
 /// Resolve an occurrence path to the visible Browser row representing it: when
 /// `browser_hide_pattern_copies` is enabled, each pattern or same-component mirror copy segment
-/// maps to its root source occurrence within the same parent. Falls back to `path` if the mapped
-/// path is not a valid placement.
+/// maps to its root source occurrence. A copy and its source are active occurrences of the same
+/// parent (`model::pattern_copy_map`), so the mapped path is a placement whenever `path` is one.
 fn visible_occurrence_path(app: &SolveApp, path: &[u64]) -> Vec<u64> {
     if !hide_pattern_copies(app) || path.is_empty() {
         return path.to_vec();
@@ -278,8 +278,7 @@ fn visible_occurrence_path(app: &SolveApp, path: &[u64]) -> Vec<u64> {
     if map.is_empty() {
         return path.to_vec();
     }
-    let mapped: Vec<u64> = path.iter().map(|id| map.get(id).copied().unwrap_or(*id)).collect();
-    if mapped != path && app.session.doc.placement_frame(&mapped).is_ok() { mapped } else { path.to_vec() }
+    path.iter().map(|id| map.get(id).copied().unwrap_or(*id)).collect()
 }
 
 /// Open the rows that hold a body and no others: the document, the placements down to it, its
@@ -2009,6 +2008,8 @@ struct Lit {
     paths: Vec<Vec<u64>>,
     /// Visible source placements mapped from a currently selected hidden pattern or mirror copy.
     mapped_occurrences: std::collections::HashSet<Vec<u64>>,
+    /// The row of the active placement: its source's when it is a hidden copy.
+    active: Option<Vec<u64>>,
     components: Vec<u64>,
     /// The feature of what is under the pointer in the 3D view, and of the face or edge picked
     /// there ([`Lit::features_from_view`]), once worked out this frame.
@@ -2160,7 +2161,8 @@ impl Lit {
         // A body both holding the selection and under the pointer leads to its placement once.
         paths.sort_unstable();
         paths.dedup();
-        Lit { selected, holding, hovered, paths, mapped_occurrences, components, from_view: None }
+        let active = app.session.active_occurrence_path.as_deref().map(|path| visible_occurrence_path(app, path));
+        Lit { selected, holding, hovered, paths, mapped_occurrences, active, components, from_view: None }
     }
 
     fn any(&self) -> bool {
@@ -3207,6 +3209,8 @@ pub(crate) struct PlacementRowWork {
 thread_local! {
     pub(crate) static PLACEMENT_ROW_WORK: std::cell::Cell<PlacementRowWork> =
         const { std::cell::Cell::new(PlacementRowWork { rows: 0, painted: 0, decorated: 0 }) };
+    /// The placement rows marked active, as they were drawn.
+    pub(crate) static ACTIVE_PLACEMENT_ROWS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -3243,7 +3247,7 @@ fn occurrence_rows_inner(
     let key = &placement.key;
     let open = is_open(app, key, true);
     let on_screen = rows.next_visible();
-    let active = app.session.active_occurrence_path.as_deref() == Some(path)
+    let active = acts.lit.active.as_deref() == Some(path)
         || (app.session.active_occurrence_path.is_none() && app.session.active_component == placement.component && placement.first);
     let visible = !on_screen || app.session.occurrence_visible(path);
     let own_visible = !on_screen || !app.session.occurrence_hidden(path);
@@ -3269,6 +3273,10 @@ fn occurrence_rows_inner(
     app.tree.remember(key);
     #[cfg(test)]
     count_placement_row(|work| work.rows += 1);
+    #[cfg(test)]
+    if active {
+        ACTIVE_PLACEMENT_ROWS.with(|rows| rows.borrow_mut().push(path.to_vec()));
+    }
     let (appearance, colour_bar, cut) =
         placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
     // A catalogue part adds its configuration after the placement name. Keep the instance
