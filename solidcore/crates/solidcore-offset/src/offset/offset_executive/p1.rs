@@ -3229,9 +3229,11 @@ impl OffsetExecutive {
         }
         let mut pairs = Vec::new();
         let edges_after = face_edges(original, input_faceuse_face(original, after)?)?;
-        if !face_edges(original, input_faceuse_face(original, before)?)?
-            .iter()
-            .any(|e| edges_after.contains(e))
+        let kf = std::env::var("KF").unwrap_or_default();
+        if kf.contains('s')
+            || !face_edges(original, input_faceuse_face(original, before)?)?
+                .iter()
+                .any(|e| edges_after.contains(e))
         {
             pairs.push([before, after]);
         }
@@ -3249,7 +3251,9 @@ impl OffsetExecutive {
                 }
                 let other_face = input_faceuse_face(original, other)?;
                 let normal = crate::query::pull_side::normal_at(kernel, original, other_face, at)?;
-                if normal.is_some_and(|n| reach - n.dot(out).abs() <= original.tolerance()) {
+                if kf.contains('t')
+                    || normal.is_some_and(|n| reach - n.dot(out).abs() <= original.tolerance())
+                {
                     pairs.push([faceuse, other]);
                 }
             }
