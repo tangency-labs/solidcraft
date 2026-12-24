@@ -13,7 +13,6 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::certified::Verdict;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
-use solidcore::mass::enclosure::{volume_sign_within_cells, VolumeSign};
 use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, PropertyAttributes};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
@@ -45,6 +44,7 @@ use solidcore_record::brep::Brep as Record;
 use crate::error::status;
 use crate::session::{measure_body, read_body, read_held, run, with_body, with_body_proof};
 use crate::split::copies_of;
+use crate::sweep::{faces_inward, CROSSES_ITSELF};
 use crate::{Error, Result};
 
 /// A kernel body, with its own lock: the kernel's operations take `&mut Brep`, even to measure.
@@ -1501,11 +1501,7 @@ pub(crate) fn finish_closed(
 }
 
 /// As [`finish_closed`], for a body swept or lofted from an outline: refused
-/// ([`Error::Refused`]) where its volume is proved negative. An outline that crosses itself a
-/// hair beside a corner gives walls whose sides, read there, face the wrong way: the space
-/// inside is then taken for the space outside, and the body has no volume, though it is a closed
-/// manifold (https://github.com/tangency-labs/solidcraft/issues/39380). A sign not proved within
-/// [`SWEPT_SIGN_CELLS`] refuses nothing.
+/// ([`CROSSES_ITSELF`]) where its faces are proved to face in ([`faces_inward`]).
 ///
 /// # Errors
 /// As [`finish_closed`], and the kernel's cancellation.
@@ -1534,28 +1530,10 @@ pub(crate) fn finish_swept_under(
     if expect.solid && proof.is_none() && faces_inward(k, &b)? {
         return Ok(Err(Error::Refused {
             operation: "sweep",
-            reason: "the profile crosses itself beside a corner",
+            reason: CROSSES_ITSELF,
         }));
     }
     Ok(Ok((b, proof)))
-}
-
-/// Most cells [`faces_inward`] reads a body's volume in.
-const SWEPT_SIGN_CELLS: usize = 1 << 12;
-
-/// Whether the closed `b` is proved to have a negative volume. It is read on a copy: reading it
-/// makes the trims a face lacks, which can widen the body's tolerances.
-///
-/// # Errors
-/// The kernel's cancellation; any other failure leaves the sign not proved.
-fn faces_inward(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool> {
-    let sign =
-        brep_copy(k, b).and_then(|mut copy| volume_sign_within_cells(k, &mut copy, SWEPT_SIGN_CELLS));
-    match sign {
-        Ok(sign) => Ok(matches!(sign, VolumeSign::Negative(_))),
-        Err(e) if e.is_cancelled() => Err(e),
-        Err(_) => Ok(false),
-    }
 }
 
 /// As [`finish`], with the proof its solid test made on the result, if it made one (a solid

@@ -37,6 +37,7 @@ use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT, ZONE
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
+use solidcore::mass::enclosure::{volume_sign_within_cells, VolumeSign};
 use solidcore::math::Transform;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_surface::{
@@ -68,7 +69,7 @@ use solidcore::sweep::segments::{
 use solidcore::sweep::skin_ends::{SkinEnd, SkinStarts};
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
-use solidcore::topology::brep::p3::new_brep;
+use solidcore::topology::brep::p3::{brep_copy, new_brep};
 use solidcore::topology::brep::p4::stitch_faces;
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::brep::p8::{
@@ -584,7 +585,7 @@ fn making(
 }
 
 /// [`making`], the new body keeping the proof its result test made ([`finish_proved`],
-/// [`finish_under`]), so the next proved operation that takes it does not prove it again.
+/// [`finish_swept_under`]), so the next proved operation that takes it does not prove it again.
 fn making_held(
     call: &'static str,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<Out<(Brep, Option<Outward>)>>,
@@ -1512,6 +1513,33 @@ pub fn sweep_placed(
         }
         (Err(_), Err(refused)) => Err(refused),
         (Err(e), Ok(_)) => Err(e),
+    }
+}
+
+/// Why a closed body swept or lofted from an outline is refused where its faces face in
+/// ([`faces_inward`]; SMLib's own sweeps refuse it with the same words).
+pub const CROSSES_ITSELF: &str = "the profile crosses itself beside a corner";
+
+/// Most cells [`faces_inward`] reads a body's volume in.
+const SWEPT_SIGN_CELLS: usize = 1 << 12;
+
+/// Whether the closed `body`, swept or lofted in `k` from an outline, is proved to have a negative
+/// volume. An outline that crosses itself a hair beside a corner gives walls that, read there,
+/// face the wrong way: the space inside is then taken for the space outside, and the body has no
+/// volume, though it is a closed manifold and passes the validity check, which reads the walls at
+/// the same place (tangency-labs/solidcraft#39380). `false` where the sign is not proved within
+/// [`SWEPT_SIGN_CELLS`]. It is read on a copy, as reading it makes the trims a face lacks, which
+/// can widen the body's tolerances.
+///
+/// # Errors
+/// The kernel's cancellation.
+pub fn faces_inward(k: &mut Kernel, body: &Brep) -> solidcore::Result<bool> {
+    let sign = brep_copy(k, body)
+        .and_then(|mut copy| volume_sign_within_cells(k, &mut copy, SWEPT_SIGN_CELLS));
+    match sign {
+        Ok(sign) => Ok(matches!(sign, VolumeSign::Negative(_))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
     }
 }
 
