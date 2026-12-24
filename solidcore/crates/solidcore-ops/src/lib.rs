@@ -261,6 +261,7 @@ pub use body::make_cone;
 pub use body::make_cylinder;
 pub use body::make_point;
 pub use body::make_sphere;
+pub use body::make_tetrahedron;
 pub use body::make_torus;
 pub use body::make_wedge;
 pub use body::make_wire;

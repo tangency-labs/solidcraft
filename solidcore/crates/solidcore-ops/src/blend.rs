@@ -125,6 +125,7 @@ mod bore_cone;
 mod carry_on;
 mod consume;
 mod exact_round;
+mod fill_past_flat;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -3830,6 +3831,24 @@ fn blend_impl_tried(
             Err(Error::NoRoom)
         };
     }
+    // (not upstream, #38112) mitred equal chamfers of a corner whose third edge was chamfered
+    // before: what the concave one's fill lacks past that earlier flat, planned on the body as
+    // it is now and joined on once they are made ([`fill_past_flat`]). With such a fill both are
+    // made on a copy, installed at the end: a stop between them leaves `body` as it came in
+    let past_flats = if kind == Blend::Chamfer
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && options.chamfer_corner == ChamferCorner::Mitre
+    {
+        fill_past_flat::plan(body, order, edges, sizes)?
+    } else {
+        None
+    };
+    let given = body;
+    let (body, order) = match &past_flats {
+        Some(planned) => (&planned.body, planned.order.as_ref()),
+        None => (body, order),
+    };
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_with_swept_walls(body, order, edges, || {
             blend_impl_in(
@@ -3932,6 +3951,24 @@ fn blend_impl_tried(
         },
         made => made,
     };
+    if let (Ok(blended), Some(planned)) = (&made, &past_flats) {
+        let failed = crate::session::failed_so_far();
+        let made = match crate::attempts::run_opt("ops.blend.fill_past_flat", || {
+            fill_past_flat::join(body, blended, &planned.fills, options)
+        }) {
+            Ok(Some(filled)) => filled,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            // the chamfers as they were made
+            Ok(None) | Err(_) => {
+                crate::session::failure_back(failed);
+                blended.clone()
+            }
+        };
+        planned.install(given)?;
+        return Ok(made);
+    }
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,

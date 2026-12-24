@@ -959,6 +959,16 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   ending at a corner whose every edge is picked never leaves (in turns that corner would be the
   mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
+- **A concave and a convex chamfer meeting across an earlier chamfer's flat.** The corner of one
+  concave and two convex edges, one of the convex ones chamfered before (a step's foot and the
+  floor's outer edge after the step's upright edge): the two picks end at the two vertices of the
+  floor's edge along that flat, each an End on its plane. The concave chamfer's fill stops there,
+  where the mitre of the three has it run on under the flat to the other chamfer. What is missing
+  is the tetrahedron between the floor and the three flats, a 3x3 solve per corner. It is planned
+  before the chamfers and joined on after them, only where the three flats meet strictly between
+  the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
+  #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
+  Mitre only.
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
