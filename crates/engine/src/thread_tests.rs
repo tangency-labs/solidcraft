@@ -7763,3 +7763,54 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
     assert_eq!(reply["thread"]["designation"], "M20");
     assert_eq!(s.model.state().threads.len(), 1);
 }
+
+/// Each listed thread as (body, x of its axis), in order of x, and whether that body reaches it.
+fn threads_and_their_bodies(s: &mut Session) -> Vec<(String, f64, bool)> {
+    let listed = run(s, "model.threads", json!({}));
+    let mut out: Vec<(String, f64, bool)> = listed["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            let body = t["body"].as_str().unwrap_or_default().to_string();
+            let x = t["axis_point"][0].as_f64().unwrap_or(f64::NAN);
+            let reaches = s.model.state().body(&body).is_some_and(|b| {
+                let b = b.body.exact_bounds().unwrap();
+                (b.min.x - 1e-6..=b.max.x + 1e-6).contains(&x)
+            });
+            (body, x, reaches)
+        })
+        .collect();
+    out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// A Split Body, or a cut that leaves a body in pieces, takes each thread along with the piece
+/// that has its wall. A plane along a hole's axis leaves half the thread in each piece, so both
+/// list it.
+#[test]
+fn threads_go_with_the_pieces_of_a_split_body() {
+    for modeled in [false, true] {
+        for (command, divide, want) in [
+            ("solid.split_body", json!({"body": "Plate", "plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}}), vec![15.0, 45.0]),
+            ("solid.box", json!({"corner": [28, -1, -1], "length": 4, "width": 42, "height": 12, "operation": "cut"}), vec![15.0, 45.0]),
+            ("solid.split_body", json!({"body": "Plate", "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}}), vec![15.0, 15.0, 45.0]),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+            for x in [15, 45] {
+                run(&mut s, "solid.hole", json!({"position": [x, 20, 10], "thread": "M6", "depth": 8, "modeled": modeled}));
+            }
+            run(&mut s, command, divide.clone());
+            let threads = threads_and_their_bodies(&mut s);
+            let at: Vec<f64> = threads.iter().map(|t| t.1).collect();
+            assert!(at.len() == want.len() && at.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{modeled} {divide}: {threads:?}");
+            assert!(threads.iter().all(|t| t.2), "{modeled} {divide}: a thread is listed on a body that does not reach it: {threads:?}");
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(threads_and_their_bodies(&mut reopened), threads, "{modeled} {divide}: after reopening");
+            if want.len() == 3 {
+                assert_ne!(threads[0].0, threads[1].0, "{modeled} {divide}: both halves of the split hole: {threads:?}");
+            }
+        }
+    }
+}

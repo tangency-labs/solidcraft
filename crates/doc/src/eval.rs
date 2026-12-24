@@ -2721,6 +2721,8 @@ impl ModelState {
             None => self.name_kept_by.remove(&f.id),
             Some(kept_by) => self.name_kept_by.insert(f.id, kept_by),
         };
+        // Once the pieces of a divided body have their names, its thread records go with them.
+        threads_to_pieces(self, doc, before, f);
         // What a cut that split a body says, with the pieces named as they are now (#29302).
         let names_before: Option<Vec<String>> =
             (self.bodies.len() > before.bodies.len() && takes_material(doc, f, 0)).then(|| before.bodies.iter().map(|b| b.name.clone()).collect());
@@ -27370,6 +27372,79 @@ fn dedup_threads(st: &mut ModelState) {
         });
     }
     st.modelled_threads.retain(|_, made| !made.is_empty());
+}
+
+/// Whether `body` has some of thread `t`'s wall: a cylinder on its axis, between the diameters of
+/// the thread, that runs along part of its length.
+fn has_thread_wall(body: &Body, t: &ThreadInfo) -> bool {
+    let tol = (t.radius * 1e-6).max(1e-6);
+    let low = t.radius.min(t.major_diameter * 0.5 - t.pitch) - tol;
+    let high = t.radius.max(t.major_diameter * 0.5) + tol;
+    let thread = (t.axis_point.into(), t.axis.vec().into(), (t.start, t.end));
+    (0..body.face_count()).any(|face| {
+        let Some(kernel::FaceSurface::Cylinder { radius, .. }) = kernel::face_surface(body, face) else { return false };
+        if radius < low || radius > high {
+            return false;
+        }
+        let Some(wall) = kernel::exact_cylinder_face(body, face) else { return false };
+        let wall = (wall.axis_point.into(), wall.axis.vec().into(), (wall.start, wall.end));
+        kernel::coaxial_overlap(thread, wall, tol, 1e-6) > tol
+    })
+}
+
+/// A body divided into `pieces` (its own name among them) takes each thread record to the pieces
+/// that have its wall, a copy for each when it was divided along the thread. A record no piece
+/// has the wall of stays as it was.
+fn split_threads(st: &mut ModelState, source: &str, pieces: &[String]) {
+    if pieces.len() < 2 {
+        return;
+    }
+    let bodies = &st.bodies;
+    let carry = |t: ThreadInfo, out: &mut Vec<ThreadInfo>| {
+        if t.body != source {
+            return out.push(t);
+        }
+        let mut held = pieces.iter().filter(|name| bodies.iter().any(|b| b.name == **name && has_thread_wall(&b.body, &t))).peekable();
+        if held.peek().is_none() {
+            return out.push(t);
+        }
+        out.extend(held.map(|name| ThreadInfo { body: name.clone(), ..t.clone() }));
+    };
+    for list in std::iter::once(&mut st.threads).chain(st.modelled_threads.values_mut()) {
+        if list.iter().any(|t| t.body == source) {
+            for t in std::mem::take(list) {
+                carry(t, list);
+            }
+        }
+    }
+}
+
+/// Give the thread records of each body that `f` divided to its pieces ([`split_threads`]).
+fn threads_to_pieces(st: &mut ModelState, doc: &Document, before: &ModelState, f: &Feature) {
+    let split = match &f.kind {
+        FeatureKind::Split { body, .. } => Some(body),
+        _ if takes_material(doc, f, 0) => None,
+        _ => return,
+    };
+    let sources: std::collections::BTreeSet<String> =
+        st.threads.iter().chain(st.modelled_threads.values().flatten()).map(|t| t.body.clone()).collect();
+    if sources.is_empty() {
+        return;
+    }
+    let old: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    for source in sources {
+        let pieces: Vec<String> = st
+            .bodies
+            .iter()
+            .filter(|b| {
+                let new_piece = !old.contains(b.name.as_str())
+                    && (split.is_some_and(|body| body.0 == source) || b.split_from.as_deref() == Some(source.as_str()) || b.kept_removed);
+                b.name == source || new_piece
+            })
+            .map(|b| b.name.clone())
+            .collect();
+        split_threads(st, &source, &pieces);
+    }
 }
 
 /// Assign cosmetic and modelled thread records to the exact output lumps after a union splits its
