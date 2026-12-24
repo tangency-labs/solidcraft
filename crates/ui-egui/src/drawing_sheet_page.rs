@@ -30,6 +30,8 @@
 
 use cad_geom::det::DetMath;
 
+pub(crate) mod auto_marks;
+
 mod centre_ends;
 mod detail_region;
 pub(crate) mod text_snap;
@@ -315,6 +317,8 @@ pub struct Page {
     /// The sheet's pictures' pixels on the GPU: they change apart from the marks, as each is drawn.
     pictures: PictureTextures,
     view_tools: view_tools::State,
+    /// The automatic centre marks and lines the last frame drew, and the one picked (#34859).
+    auto_marks: auto_marks::State,
     /// The object under the pointer on the last frame, as the selection names it: what a
     /// right-click's menu is about.
     hover: Option<solidcraft_engine::Sel>,
@@ -346,6 +350,7 @@ impl Default for Page {
             marks: None,
             pictures: PictureTextures::default(),
             view_tools: Default::default(),
+            auto_marks: Default::default(),
             hover: None,
             parts_list: None,
             drawn_at: None,
@@ -535,7 +540,23 @@ pub fn fit(app: &mut SolveApp) {
 
 /// Clear the selected view or cancel its drag.
 pub(crate) fn clear_view_selection(app: &mut SolveApp) -> bool {
-    view_tools::clear(app)
+    view_tools::clear(app) || auto_marks::clear(app)
+}
+
+/// The automatic centre mark or line under screen point `at` on the sheet the last frame drew,
+/// inside its view: `None` where something placed on the view is under the pointer (#34859).
+pub(crate) fn auto_mark_under(app: &SolveApp, at: Pos2) -> Option<drawing_scene::AutoMarkState> {
+    let (_, on_screen) = app.drawing_workspace.page.drawn_at?;
+    let over_placed = match &app.drawing_workspace.page.hover {
+        Some(solidcraft_engine::Sel::Drawing { object, .. }) => {
+            app.session.drawing(drawing_scene::CMD).ok().is_none_or(|drawing| drawing.view(*object).is_none())
+        }
+        _ => false,
+    };
+    if over_placed {
+        return None;
+    }
+    auto_marks::at(app, on_screen.paper(at), on_screen)
 }
 
 /// The sheet's selected drawing view, shared by every camera that shows that sheet.
@@ -768,6 +789,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             return true;
         }
     };
+    auto_marks::keep(app, view.auto_marks.clone());
     // A view worked out beside the window, or text waiting for its font: look again soon.
     if working || view.waiting_for_fonts {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -997,6 +1019,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let selected_balloon = view_tools::sole_selected_balloon(app, &drawing);
     let hovered_balloon_tip = hover_screen.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, selected_balloon, p, at));
     let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
+    // An automatic centre mark or line lights under the pointer inside its view, not over what sits on it.
+    let hovered_mark = hover
+        .filter(|_| owns_tools && !placing && hovered_balloon_tip.is_none() && hit.is_none_or(|hit| hit.kind == ObjectKind::View))
+        .and_then(|p| auto_marks::at(app, p, at));
     let hovered_object = hovered_balloon_tip.map(|(id, _)| id).or_else(|| hit.map(|hit| hit.object));
     app.drawing_workspace.page.hover =
         hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });
@@ -1074,12 +1100,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
     }
-    // An automatic centre mark a click picked is lit too, though it is no object of the sheet's own (#32487).
-    if let Some(picked) = crate::drawing_workspace::picked_auto_mark(app)
-        && drawing.view(picked.hit.view).is_some_and(|picked_view| picked_view.sheet == sheet)
-    {
-        paint_strokes(&painter, &at, &picked.hit.strokes, Stroke::new(t.space_2 * 0.75, t.accent));
-    }
+    auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref());
     for (r, text, colour, view) in state_words {
         say(&painter, r, text, colour, view);
     }
@@ -1263,17 +1284,6 @@ fn view_states(
 }
 
 /// A view's state in words on a chip above its box `r`, for every state alike.
-/// The straight strokes of `items` (paper millimetres) over the sheet in `stroke`: each piece from
-/// its start to its end, which is all of an automatic centre mark's or line's.
-fn paint_strokes(painter: &egui::Painter, at: &OnScreen, items: &[Item], stroke: Stroke) {
-    for item in items {
-        let Item::Stroke { path, .. } = item else { continue };
-        for seg in path {
-            painter.line_segment([at.screen(seg.start()), at.screen(seg.end())], stroke);
-        }
-    }
-}
-
 fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u64) {
     let t = Tokens::get();
     let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);

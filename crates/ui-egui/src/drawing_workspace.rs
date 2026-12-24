@@ -83,8 +83,6 @@ pub struct State {
     /// The centre marks the Center Mark tool turns to lie along the next straight edge clicked
     /// (Align to Edge, #32487); none while it adds marks.
     centre_align: Option<Vec<u64>>,
-    /// The automatic centre mark or line a click on the sheet picked (#32487): Delete hides it.
-    pub(crate) auto_mark: Option<PickedAutoMark>,
     parts_list: Option<parts_list::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
@@ -170,7 +168,6 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
         app.drawing_workspace.centre_align = None;
-        app.drawing_workspace.auto_mark = None;
         app.drawing_workspace.balloon = None;
         app.drawing_workspace.balloon_edit = None;
         app.drawing_workspace.image = None;
@@ -277,6 +274,11 @@ pub(crate) fn left_for_new(app: &SolveApp) -> Option<&solidcraft_engine::doc::dr
 /// reverse. Drawing's own is kept only while its objects are still there.
 pub(crate) fn swap_selection(app: &mut SolveApp) {
     select_receiver(app, active(app));
+}
+
+/// Whether the selection is the sheet's, not the model's.
+pub(crate) fn selection_is_drawings(app: &SolveApp) -> bool {
+    app.drawing_workspace.selection_is_drawings
 }
 
 pub(crate) fn select_receiver(app: &mut SolveApp, drawings: bool) {
@@ -597,7 +599,6 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.centre_line = None;
     app.drawing_workspace.centre_align = None;
-    app.drawing_workspace.auto_mark = None;
     app.drawing_workspace.balloon = None;
     app.drawing_workspace.balloon_edit = None;
     app.drawing_workspace.image = None;
@@ -608,41 +609,6 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.table_window = None;
     app.drawing_workspace.settings = None;
     open
-}
-
-/// An automatic centre mark or centre line a click on the sheet picked (#32487): what
-/// [`drawing_scene::automatic_mark_at`] found, where the click was on paper and the band it looked
-/// in, and the session's revision then. It is no object of the drawing's, so it isn't in the
-/// selection; Delete hides it, Escape lets it go. Screen state only, never saved.
-///
-/// [`drawing_scene::automatic_mark_at`]: solidcraft_engine::drawing_scene::automatic_mark_at
-#[derive(Clone, Debug)]
-pub(crate) struct PickedAutoMark {
-    pub hit: solidcraft_engine::drawing_scene::AutoMarkHit,
-    pub at: Vec2,
-    pub band_mm: f64,
-    pub revision: u64,
-}
-
-/// The automatic centre mark a click picked, while the drawing is as it was then.
-pub(crate) fn picked_auto_mark(app: &SolveApp) -> Option<&PickedAutoMark> {
-    app.drawing_workspace.auto_mark.as_ref().filter(|picked| picked.revision == app.session.revision)
-}
-
-/// Hides the automatic centre mark a click picked (`drawing.auto_center_mark.hide`, one undo step):
-/// whether one was picked. What fails says why on the status line.
-pub(crate) fn hide_picked_auto_mark(app: &mut SolveApp) -> bool {
-    let Some(picked) = picked_auto_mark(app).cloned() else {
-        app.drawing_workspace.auto_mark = None;
-        return false;
-    };
-    app.drawing_workspace.auto_mark = None;
-    let at = [picked.at.x, picked.at.y];
-    let params = serde_json::json!({"view": solidcraft_engine::doc::ids::encode(picked.hit.view), "at": at, "band_mm": picked.band_mm});
-    if let Err(error) = app.run("drawing.auto_center_mark.hide", params) {
-        app.set_status(error, true);
-    }
-    true
 }
 
 /// Finish, from a placing tool's card or a right-click on the sheet (D08): the tool in hand keeps
@@ -661,10 +627,6 @@ pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
 /// Esc closes a window: Apply Drawing Template first, then Drawing Settings.
 pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
-    // An automatic centre mark a click picked goes first, as a selection would (#32487).
-    if app.drawing_workspace.auto_mark.take().is_some() {
-        return true;
-    }
     if placing_break(app) && app.drawing_workspace.breaks.as_mut().is_some_and(|draft| draft.first.take().is_some()) {
         return true;
     }

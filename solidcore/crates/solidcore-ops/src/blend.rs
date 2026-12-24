@@ -70,8 +70,9 @@ use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendF
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
+pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
-    runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -4068,7 +4069,11 @@ fn blend_impl_tried(
         let each = vec![size; sizes.len()];
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
-        let verified = build(&copy, mapped.as_ref(), &each);
+        // as the blend asked was built, its retry with one offset included: a size that builds
+        // only so is one that builds. How narrow it came out is not noted: the copy is dropped
+        let verified = not_noting_narrow_rims(|| {
+            held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+        });
         tried.end(&verified);
         match verified {
             // A size named is one the caller keeps: where it judges a result as it keeps it
@@ -11137,26 +11142,31 @@ fn chamfer_sides_impl_in(
     }
 }
 
-/// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain or a
-/// single edge station by station (its setback held at every station where its wedge varies),
-/// `attempt` again with those chamfered with one offset for the chain, as before T-7073, whose
-/// answer (its result or its refusal, word for word) is then the blend's. The station solve
+/// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a creased
+/// closed rim or a single edge station by station (its setback held at every station where its
+/// wedge varies), `attempt` again with those chamfered with one offset for the chain, as before T-7073,
+/// whose answer (its result or its refusal, word for word) is then the blend's. The station solve
 /// does not yet trace every chain main builds: a chain whose end is trimmed by a side face over
 /// a cove (`fillets/23831-chamfer-chain-folds-onto-a-step-over-a-cove`), or whose trace loops
-/// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
+/// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`),
+/// or a closed rim whose walls meet in creases, where its bands do not close up (the foot of a
+/// loft from a circle to a polygon, solidcraft#38005).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        open_chains_held_stationwise, with_open_chains_one_offset,
+        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
     };
     let before = open_chains_held_stationwise();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
     let edits = body.edits_now();
-    let again =
-        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
+    let again = || {
+        noting_narrow_rims(|| {
+            crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt))
+        })
+    };
     let made = attempt();
     match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,

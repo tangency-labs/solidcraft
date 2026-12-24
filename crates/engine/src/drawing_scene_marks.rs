@@ -50,6 +50,10 @@ pub(super) struct Mark {
     pub kind: ObjectKind,
     pub group: Option<Group>,
     pub why: Option<String>,
+    /// An automatic centre mark's or centre line's rim, which names it to
+    /// `drawing.auto_center_mark.exclude` (#34859), and whether it is a centre line. None for
+    /// everything else, a bolt circle included.
+    pub rim: Option<(solidcraft_doc::drawing::dimension::ModelEdge, bool)>,
 }
 
 fn missing(status: solidcraft_doc::drawing::dimension::Status) -> String {
@@ -154,7 +158,7 @@ pub(super) fn centre_groups(
             Ok(group) => (Some(group), None),
             Err(why) => (None, Some(why)),
         };
-        groups.push(Mark { object: mark.id, view: mark.view, kind: ObjectKind::CentreMark, group, why });
+        groups.push(Mark { object: mark.id, view: mark.view, kind: ObjectKind::CentreMark, group, why, rim: None });
     }
     for (i, line) in lines.into_iter().enumerate() {
         let (apart, line_group, iso) = view_info.get(&line.view).copied().unwrap_or((None, drawing.line_group, false));
@@ -181,7 +185,7 @@ pub(super) fn centre_groups(
             Ok(group) => (Some(group), None),
             Err(why) => (None, Some(why)),
         };
-        groups.push(Mark { object: line.id, view: line.view, kind: ObjectKind::CentreLine, group, why });
+        groups.push(Mark { object: line.id, view: line.view, kind: ObjectKind::CentreLine, group, why, rim: None });
     }
     let wanted_circles: Vec<_> = circles.iter().map(|circle| circle.id).collect();
     let resolved_circles = s.doc.resolve_centre_circles(&s.model, drawing, &wanted_circles);
@@ -212,7 +216,7 @@ pub(super) fn centre_groups(
             Ok(group) => (Some(group), None),
             Err(why) => (None, Some(why)),
         };
-        groups.push(Mark { object: circle.id, view: circle.view, kind: ObjectKind::CentreLine, group, why });
+        groups.push(Mark { object: circle.id, view: circle.view, kind: ObjectKind::CentreLine, group, why, rim: None });
     }
     for (id, (frame, at)) in frames {
         let iso = view_info.get(id).is_some_and(|&(_, _, iso)| iso);
@@ -223,7 +227,7 @@ pub(super) fn centre_groups(
                     crate::EngineError::BadParams { msg, .. } => msg.clone(),
                     _ => err.to_string(),
                 };
-                groups.push(automatic(*id, Err(msg)));
+                groups.push(automatic(*id, Err(msg), None));
             }
         }
     }
@@ -291,12 +295,9 @@ fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Sha
     }
 }
 
-/// One automatic mark, centre line or bolt circle of a view, and the rims whose exclusion hides it:
-/// none for a bolt circle or a hole grid's centre line, which goes when every one of its holes' marks
-/// is hidden.
+/// One automatic mark, centre line or bolt circle of a view, and the hole centres it marks.
 pub(super) struct AutoDrawn {
     pub mark: Mark,
-    pub sources: Vec<ModelEdge>,
     /// The hole centres it marks that a dimension may end on ([`AutoPoint`]): a cross's own centre,
     /// a hole grid line's two end holes'. None for a bolt circle or a centre line seen from the side,
     /// which mark no one hole.
@@ -315,7 +316,7 @@ pub(super) struct AutoPoint {
 }
 
 /// View `id`'s automatic marks, centre lines and bolt circles, through `placed` (its frame, and
-/// where its paper origin is moved to), each with the rims that make it ([`AutoDrawn`]): the kinds
+/// where its paper origin is moved to), each with the hole centres it marks ([`AutoDrawn`]): the kinds
 /// it follows keep them ([`Drawing::auto_kinds`]), and its hidden marks are left out. None when its
 /// marks are off, it has no model edges, or no bodies are shown. An error says why it can't be
 /// scanned.
@@ -370,7 +371,8 @@ fn view_automatic(
         let radius = mark.radius * frame.scale().factor();
         let result = group_ends(id, centre, [radius; 2], [style.extension_mm; 4], line_group, iso, style, None);
         let points = mark.sources.first().map(|rim| AutoPoint { at: centre, rim: rim.clone(), reach_mm: radius + style.extension_mm });
-        AutoDrawn { mark: automatic(id, result.map_err(|e| e.to_string())), sources: mark.sources.clone(), points: points.into_iter().collect() }
+        let rim = mark.sources.first().map(|rim| (rim.clone(), false));
+        AutoDrawn { mark: automatic(id, result.map_err(|e| e.to_string()), rim), points: points.into_iter().collect() }
     };
     let hidden: Vec<bool> = candidates.iter().map(|mark| is_excluded(&mark.sources)).collect();
     let holes = hole_marks(&candidates, &edges);
@@ -389,7 +391,7 @@ fn view_automatic(
     for circle in circles.iter().filter(|circle| shown_hole(&circle.holes)) {
         let centre = frame.to_paper(view.basis.to_world(circle.center)) + at;
         let group = bolt_circle_group(id, centre, circle.diameter / 2.0 * frame.scale().factor(), line_group, iso);
-        out.push(AutoDrawn { mark: automatic(id, Ok(group)), sources: Vec::new(), points: Vec::new() });
+        out.push(AutoDrawn { mark: automatic(id, Ok(group), None), points: Vec::new() });
     }
     if kinds.patterns {
         // A line whose holes all lie on one bolt circle drawn (a square of four) is left to it.
@@ -413,7 +415,7 @@ fn view_automatic(
                 .zip([a, b])
                 .zip(reach)
                 .filter_map(|((end, at), reach_mm)| Some(AutoPoint { at, rim: end_hole(*end)?.sources.first()?.clone(), reach_mm }));
-            out.push(AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string())), sources: Vec::new(), points: points.collect() });
+            out.push(AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string()), None), points: points.collect() });
         }
     }
     // The centre line of each round feature the view sees from the side, kept unless one of its
@@ -426,14 +428,15 @@ fn view_automatic(
                 kind: ObjectKind::CentreMark,
                 items: vec![stroke(segment, line_group, iso)],
             });
-            out.push(AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string())), sources: line.sources.clone(), points: Vec::new() });
+            let rim = line.sources.first().map(|rim| (rim.clone(), true));
+            out.push(AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string()), rim), points: Vec::new() });
         }
     }
     Ok(out)
 }
 
 /// View `id`'s automatic marks, lines and bolt circles as the sheet draws them through `frame`,
-/// centred on the view, each with the rims that make it ([`view_automatic`]): those a detail view's
+/// centred on the view, each with the hole centres it marks ([`view_automatic`]): those a detail view's
 /// window leaves nothing of, or that fail, left out. For picking one on the sheet.
 pub(super) fn view_automatic_drawn(
     s: &Session,
@@ -464,12 +467,12 @@ pub(super) fn excludable(s: &Session, id: u64) -> Result<Vec<Vec<ModelEdge>>> {
     Ok(marks.into_iter().chain(arcs).map(|mark| mark.sources).chain(lines.into_iter().map(|line| line.sources)).collect())
 }
 
-fn automatic(view: u64, result: std::result::Result<Group, String>) -> Mark {
+fn automatic(view: u64, result: std::result::Result<Group, String>, rim: Option<(ModelEdge, bool)>) -> Mark {
     let (group, why) = match result {
         Ok(group) => (Some(group), None),
         Err(why) => (None, Some(why)),
     };
-    Mark { object: view, view, kind: ObjectKind::CentreMark, group, why }
+    Mark { object: view, view, kind: ObjectKind::CentreMark, group, why, rim }
 }
 
 /// Explain annotations whose view has no drawable frame.
@@ -481,7 +484,7 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         .centre_marks
         .iter()
         .filter(|mark| mark.view == id)
-        .map(|mark| Mark { object: mark.id, view: id, kind: ObjectKind::CentreMark, group: None, why: Some(manual_why.clone()) })
+        .map(|mark| Mark { object: mark.id, view: id, kind: ObjectKind::CentreMark, group: None, why: Some(manual_why.clone()), rim: None })
         .collect();
     marks.extend(drawing.centre_lines.iter().filter(|line| line.view == id).map(|line| Mark {
         object: line.id,
@@ -489,6 +492,7 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         kind: ObjectKind::CentreLine,
         group: None,
         why: Some(manual_why.clone()),
+        rim: None,
     }));
     marks.extend(drawing.centre_circles.iter().filter(|circle| circle.view == id).map(|circle| Mark {
         object: circle.id,
@@ -496,6 +500,7 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         kind: ObjectKind::CentreLine,
         group: None,
         why: Some(manual_why.clone()),
+        rim: None,
     }));
     if drawing.view(id).is_some_and(|view| view.centre_marks.is_some()) {
         let reason = if let Some(apart) = apart {
@@ -506,7 +511,7 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
                 status.reason().unwrap_or_else(|| "view was left out".into())
             )
         };
-        marks.push(automatic(id, Err(reason)));
+        marks.push(automatic(id, Err(reason), None));
     }
     marks
 }

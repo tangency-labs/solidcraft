@@ -630,8 +630,16 @@ impl Canvas<'_> {
                 crate::viewport::select(app, Some(pick(self.drawing.id, view)), false, false);
             }
             state.drag = Some(Drag { view, from, pointer, revision: app.session.revision });
+        } else if self.response.clicked()
+            && let Some(mark) = self.auto_mark_clicked(app)
+        {
+            // An automatic centre mark or line inside its view is picked on its own (#34859).
+            super::auto_marks::pick(app, mark);
         } else if self.response.clicked() {
             // The model's click: replace, or add and toggle with Shift and Ctrl; nothing clears.
+            if !add {
+                super::auto_marks::clear(app);
+            }
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
             let only = sole_selected_balloon(app, self.drawing);
             let hit = hover
@@ -641,23 +649,7 @@ impl Canvas<'_> {
                         .or_else(|| drawing_scene::hit(self.objects, self.at.paper(point), HOVER_BAND / self.at.scale).map(|hit| hit.object))
                 })
                 .filter(|object| self.drawing.has_object(*object));
-            // A plain click on an automatic centre mark or line of a view picks that one alone, so
-            // Delete hides it (#32487): it is the view's, not an object a selection can hold.
-            let band = (HOVER_BAND / self.at.scale).min(drawing_scene::MAX_AUTO_MARK_BAND_MM);
-            let automatic = hover
-                .zip(hit)
-                .filter(|(_, object)| !add && !toggle && self.drawing.view(*object).is_some_and(|view| view.centre_marks.is_some()))
-                .and_then(|(point, view)| {
-                    let at = self.at.paper(point);
-                    let found = drawing_scene::automatic_mark_at(&mut app.session, view, at, band).ok().flatten()?;
-                    Some((found, at))
-                });
-            let picked = automatic.is_some();
-            // The ordinary selection is cleared first: `select.clear` moves the revision on, and the
-            // automatic pick is stamped with the revision it then holds, so Delete doesn't find it stale.
-            crate::viewport::select(app, hit.filter(|_| !picked).map(|object| pick(self.drawing.id, object)), add, toggle);
-            app.drawing_workspace.auto_mark =
-                automatic.map(|(hit, at)| crate::drawing_workspace::PickedAutoMark { hit, at, band_mm: band, revision: app.session.revision });
+            crate::viewport::select(app, hit.map(|object| pick(self.drawing.id, object)), add, toggle);
         }
 
         if let Some(region) = state.region {
@@ -741,6 +733,20 @@ impl Canvas<'_> {
             state.live.clear();
         }
         app.drawing_workspace.page.view_tools = state;
+    }
+
+    /// The automatic centre mark or line a click lands on: one under the pointer inside its view,
+    /// with no balloon tip or object placed on the view over it.
+    fn auto_mark_clicked(&self, app: &SolveApp) -> Option<drawing_scene::AutoMarkState> {
+        let point = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point))?;
+        if balloon_tip_at(self.balloons, sole_selected_balloon(app, self.drawing), point, self.at).is_some() {
+            return None;
+        }
+        let paper = self.at.paper(point);
+        if drawing_scene::hit(self.objects, paper, HOVER_BAND / self.at.scale).is_some_and(|hit| hit.kind != ObjectKind::View) {
+            return None;
+        }
+        super::auto_marks::at(app, paper, self.at)
     }
 
     /// The selection as the shared drag moves it: each selected thing of the drawing, each moving its

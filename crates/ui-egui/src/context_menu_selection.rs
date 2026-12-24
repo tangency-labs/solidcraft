@@ -2,7 +2,8 @@
 
 use crate::SolveApp;
 use crate::context_menu::{
-    ALIGN_MARKS, COPY_TO_SHEET, MOVE_TO_SHEET, TITLE_LOGO, TITLE_LOGO_REMOVE, id_of, restore_picked, strs, title_logo, to_sheet,
+    ALIGN_MARKS, COPY_TO_SHEET, HIDE_AUTO_MARK, MOVE_TO_SHEET, SHOW_HIDDEN_AUTO_MARKS, TITLE_LOGO, TITLE_LOGO_REMOVE, id_of, restore_picked, strs,
+    title_logo, to_sheet,
 };
 use crate::ui_kit::Item;
 use egui::Pos2;
@@ -129,6 +130,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
         ALIGN_MARKS => {
             let marks = strs(p, "marks").iter().filter_map(|mark| solidcraft_engine::doc::ids::decode(mark)).collect();
             crate::drawing_workspace::start_aligning_marks(app, marks);
+        }
+        HIDE_AUTO_MARK => {
+            if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                crate::drawing_sheet_page::auto_marks::hide(app, view, p["reference"].clone());
+            }
+        }
+        SHOW_HIDDEN_AUTO_MARKS => {
+            if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                crate::drawing_sheet_page::auto_marks::show_hidden(app, view);
+            }
         }
         TITLE_LOGO | TITLE_LOGO_REMOVE => title_logo(app, item.id == TITLE_LOGO_REMOVE, p.clone()),
         MOVE_TO_SHEET | COPY_TO_SHEET if item.params.is_some() => to_sheet(app, &item.id, p.clone()),

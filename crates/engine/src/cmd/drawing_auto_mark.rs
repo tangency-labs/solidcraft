@@ -102,7 +102,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
             "view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); edge: model edge pick with optional occurrence path: a rim of a centre mark (an arc's too, whatever the view's kinds draw now), ",
-            "or of a round feature whose centre line it drops. ",
+            "or of a round feature whose centre line it drops; ",
+            "or reference: that rim as drawing.scene's auto_marks or inspect name it, instead of edge. ",
             "Refused on a view that draws another configuration or position. One undo step."
         )),
     CommandSpec::new(INCLUDE, "Include Automatic Center Mark", crate::checked!("drawing.auto_center_mark.include", include))
@@ -111,7 +112,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&INCLUDE_CONTRACT)
         .output(output_schema_for::<RuleResult>)
-        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); reference: saved exclusion as returned by inspect, even when lost; allowed on a view that draws another configuration or position, to clean up a saved rule. One undo step."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); reference: saved exclusion as returned by inspect, even when lost, or all: true for every one of the view's; allowed on a view that draws another configuration or position, to clean up a saved rule. One undo step."),
 ];
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -228,9 +229,7 @@ fn hide(s: &mut Session, p: &Value) -> Result<Value> {
     crate::drawing_view::check_centre_view(s.drawing(HIDE)?, id, "an automatic centre mark exclusion", HIDE)?;
     let at = cad_values::Vec2::new(request.at[0], request.at[1]);
     let found = crate::drawing_scene::automatic_mark_at(s, id, at, band).map_err(|e| bad(HIDE, e.to_string()))?;
-    let edge = found
-        .and_then(|hit| hit.sources.into_iter().next())
-        .ok_or_else(|| bad(HIDE, "no automatic centre mark or line of the view is drawn there"))?;
+    let edge = found.map(|mark| mark.reference).ok_or_else(|| bad(HIDE, "no automatic centre mark or line of the view is drawn there"))?;
     let changed = s.edit_drawing(HIDE, |d| {
         let i = d.view_index(id).ok_or_else(|| bad(HIDE, "the drawing has no such view"))?;
         let view = d.views.get_mut(i).map(Arc::make_mut).ok_or_else(|| bad(HIDE, "the view no longer exists"))?;
@@ -278,7 +277,11 @@ fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(EXCLUDE, "automatic centre marks are disabled on this view"));
     }
     crate::drawing_view::check_centre_view(s.drawing(EXCLUDE)?, id, "an automatic centre mark exclusion", EXCLUDE)?;
-    let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|e| bad(EXCLUDE, e.to_string()))?;
+    let edge: ModelEdge = match (request.edge, request.reference) {
+        (Some(edge), None) => s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(EXCLUDE, e.to_string()))?,
+        (None, Some(reference)) => serde_json::from_value(reference).map_err(|e| bad(EXCLUDE, format!("`reference`: {e}")))?,
+        _ => return Err(bad(EXCLUDE, "give `edge` or `reference`, not both")),
+    };
     let sources = crate::drawing_scene::excludable_automatic_marks(s, id).map_err(|e| bad(EXCLUDE, e.to_string()))?;
     if !sources.iter().any(|sources| sources.contains(&edge)) {
         return Err(bad(EXCLUDE, "the edge is not part of an eligible automatic centre mark or line"));
@@ -299,11 +302,20 @@ fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
 fn include(s: &mut Session, p: &Value) -> Result<Value> {
     let request: IncludeParams = crate::schema::read(INCLUDE, p)?;
     let id = request.view.resolve(s, INCLUDE)?;
-    let reference: ModelEdge = serde_json::from_value(request.reference).map_err(|e| bad(INCLUDE, e.to_string()))?;
+    let reference: Option<ModelEdge> = match (request.reference, request.all) {
+        (Some(reference), false) => Some(serde_json::from_value(reference).map_err(|e| bad(INCLUDE, e.to_string()))?),
+        (None, true) => None,
+        _ => return Err(bad(INCLUDE, "give `reference` or `all: true`, not both")),
+    };
     let changed = s.edit_drawing(INCLUDE, |d| {
         let i = d.view_index(id).ok_or_else(|| bad(INCLUDE, "the drawing has no such view"))?;
         let view = d.views.get_mut(i).map(Arc::make_mut).ok_or_else(|| bad(INCLUDE, "the view no longer exists"))?;
         let rule = view.centre_marks.as_mut().ok_or_else(|| bad(INCLUDE, "automatic centre marks are disabled on this view"))?;
+        let Some(reference) = reference else {
+            let any = !rule.exclude.is_empty();
+            rule.exclude.clear();
+            return Ok(any);
+        };
         let Some(index) = rule.exclude.iter().position(|item| *item == reference) else { return Ok(false) };
         rule.exclude.remove(index);
         Ok(true)
