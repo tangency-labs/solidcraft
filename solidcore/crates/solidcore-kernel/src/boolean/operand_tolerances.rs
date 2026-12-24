@@ -30,7 +30,9 @@ use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::calculate_bounding_box as face_box;
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::p2::{cover_widest_tolerance, widest_tolerance};
+use crate::topology::brep::p2::{
+    cover_widest_tolerance, set_tolerance as brep_set_tolerance, widest_tolerance,
+};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
@@ -468,13 +470,16 @@ fn rests_past(k: &Kernel, a: &Brep, b: &Brep, finer: f64) -> Result<bool> {
 
 /// Works at a zone that keeps a cylinder sunk a hair into a flat face apart from it
 /// ([`distinct_sunk_cylinders`]), unless two flat faces, or two cylindrical ones, are in contact
-/// only at the zones the operands came with ([`rests_past`]).
-fn resolve_sunk_cylinders(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+/// only at the zones the operands came with ([`rests_past`]). The finer of those two zones, for the
+/// result to go back to ([`CarriedTolerance::back_to`]), where the operands left it.
+fn resolve_sunk_cylinders(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<Option<f64>> {
     let depth = distinct_sunk_cylinders(k, a, b)?.min(distinct_sunk_cylinders(k, b, a)?);
     if depth == f64::INFINITY || rests_past(k, a, b, zone_tolerance(FEATURE_MARGIN * depth))? {
-        return Ok(());
+        return Ok(None);
     }
-    tighten_for_clearance(k, a, b, depth)
+    let came = a.tolerance().min(b.tolerance());
+    tighten_for_clearance(k, a, b, depth)?;
+    Ok((a.tolerance().min(b.tolerance()) < came).then_some(came))
 }
 
 type CircularRims = BTreeMap<[u64; 3], Vec<(RadialSupport, Point3, f64)>>;
@@ -623,7 +628,11 @@ fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
     if zone < trial.tolerance() {
         tightened(k, &mut trial, zone)?;
     }
-    match check_brep(k, &mut trial, CheckLevel::Level2) {
+    is_valid(k, &mut trial)
+}
+
+fn is_valid(k: &mut Kernel, body: &mut Brep) -> Result<bool> {
+    match check_brep(k, body, CheckLevel::Level2) {
         Ok(c) => Ok(c.is_valid()),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -659,16 +668,20 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// distinct boundaries require a finer imprint ([`tighten_for_clearance`]), then at a vertex
 /// whose tolerance holds a whole edge of the other body ([`squeezed_into_balls`]).
 ///
+/// The zone the result can go back to ([`CarriedTolerance::back_to`]), where the operands work at
+/// a finer one only to tell a cylinder from the flat face it is sunk a hair into.
+///
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
-pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<Option<f64>> {
     tightened_to_finer(k, a, b)?;
     resolve_distinct_corner_feet(k, a, b)?;
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
-    resolve_sunk_cylinders(k, a, b)?;
+    let came = resolve_sunk_cylinders(k, a, b)?;
     squeezed_into_balls(k, b, a)?;
-    squeezed_into_balls(k, a, b)
+    squeezed_into_balls(k, a, b)?;
+    Ok(came)
 }
 
 /// `a` and `b`, the operands of a boolean, made to agree on a tolerance that resolves the finer
@@ -1053,7 +1066,11 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
 /// the check refused a sound result (`SmBrep` tests #59 and #82). The part cut by the box, with
 /// the part's tolerance, was made (tangency-labs/solidcraft#32173).
 #[derive(Debug, Clone, Copy)]
-pub struct CarriedTolerance(f64);
+pub struct CarriedTolerance {
+    widest: f64,
+    /// The zone tolerance the result goes back to ([`Self::back_to`]).
+    came: Option<f64>,
+}
 
 impl CarriedTolerance {
     /// How much wider than an operand brought it an entity may have become, as a share of its
@@ -1075,7 +1092,17 @@ impl CarriedTolerance {
                 most = most.max(widest);
             }
         }
-        Ok(Self(most))
+        Ok(Self {
+            widest: most,
+            came: None,
+        })
+    }
+
+    /// With the zone tolerance the operands `came` with, where [`matched_tolerances`] made them
+    /// finer for the boolean alone.
+    #[must_use]
+    pub fn back_to(self, came: Option<f64>) -> Self {
+        Self { came, ..self }
     }
 
     /// Raises the tolerance of the result `r` to cover its widest entity's
@@ -1086,9 +1113,33 @@ impl CarriedTolerance {
     /// Those of [`cover_widest_tolerance`].
     pub fn cover(self, k: &Kernel, r: &mut Brep) -> Result<()> {
         let widest = widest_tolerance(r)?;
-        if widest >= LARGE_SMALL_SIZE_RATIO * r.tolerance() && widest <= self.0 * (1.0 + Self::HAIR)
+        if widest >= LARGE_SMALL_SIZE_RATIO * r.tolerance()
+            && widest <= self.widest * (1.0 + Self::HAIR)
         {
             cover_widest_tolerance(k, r)?;
+        }
+        Ok(())
+    }
+
+    /// Gives the result `r` the zone tolerance the operands came with ([`Self::back_to`]). The
+    /// finer one served to place the result's faces and edges, which are now its own. Kept, it
+    /// would hold every later operation on the body to it, and a shell of the join of a block
+    /// and a pin a hair past its side was refused for that. A result that is valid only at the
+    /// finer tolerance, such as a sliver no wider than the operands' own, keeps it.
+    ///
+    /// # Errors
+    /// Those of the copy and the tolerance walks; a cancellation or an unported test in the check.
+    pub fn give_back(self, k: &mut Kernel, r: &mut Brep) -> Result<()> {
+        let Some(zone) = self.came else {
+            return Ok(());
+        };
+        if zone <= r.tolerance() || r.faces().ids().next().is_none() {
+            return Ok(());
+        }
+        let mut trial = brep_copy(k, r)?;
+        brep_set_tolerance(k, &mut trial, zone, true, true)?;
+        if is_valid(k, &mut trial)? {
+            brep_set_tolerance(k, r, zone, true, true)?;
         }
         Ok(())
     }
@@ -1097,6 +1148,10 @@ impl CarriedTolerance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn carrying(widest: f64) -> CarriedTolerance {
+        CarriedTolerance { widest, came: None }
+    }
 
     /// A result keeps a tolerance wider than any an operand brought, for the check to refuse; one
     /// an operand brought is covered, by a thousandth of it. An operand whose own tolerance does
@@ -1112,23 +1167,23 @@ mod tests {
         edge::set_tolerance(&mut wide, e, 0.04, true, true).unwrap();
         let before = wide.tolerance();
         let brought = CarriedTolerance::of([&wide, &plain]).unwrap();
-        assert_eq!(brought.0.to_bits(), plain.tolerance().to_bits());
-        CarriedTolerance(0.039).cover(&k, &mut wide).unwrap();
+        assert_eq!(brought.widest.to_bits(), plain.tolerance().to_bits());
+        carrying(0.039).cover(&k, &mut wide).unwrap();
         assert_eq!(wide.tolerance().to_bits(), before.to_bits());
         // (a hair wider than what was brought, as an edge is once its trims are made)
         let mut raised = brep_copy(&mut k, &wide).unwrap();
-        CarriedTolerance(0.04 / (1.0 + 2e-5))
+        carrying(0.04 / (1.0 + 2e-5))
             .cover(&k, &mut raised)
             .unwrap();
         assert!(raised.tolerance() > 4e-5, "{}", raised.tolerance());
-        CarriedTolerance(0.04).cover(&k, &mut wide).unwrap();
+        carrying(0.04).cover(&k, &mut wide).unwrap();
         assert!(
             wide.tolerance() > 4e-5 && wide.tolerance() < 5e-5,
             "{}",
             wide.tolerance()
         );
         let brought = CarriedTolerance::of([&plain, &wide]).unwrap();
-        assert_eq!(brought.0.to_bits(), 0.04_f64.to_bits());
+        assert_eq!(brought.widest.to_bits(), 0.04_f64.to_bits());
     }
 
     /// Parallel supports inside the native coincidence reach must not shrink
@@ -1214,10 +1269,46 @@ mod tests {
         let mut k = Kernel::default();
         let d = 1.5e-5;
         let (mut block, mut cylinder) = block_and_sunk_cylinder(&mut k, Point3::ZERO, d);
-        matched_tolerances(&mut k, &mut block, &mut cylinder).unwrap();
+        let own = block.tolerance();
+        let came = matched_tolerances(&mut k, &mut block, &mut cylinder).unwrap();
+        assert_eq!(came, Some(own));
         for zone in [block.tolerance(), cylinder.tolerance()] {
             assert!((zone - d / 8.0).abs() <= 1e-6 * d, "{zone}");
         }
+    }
+
+    /// A body made finer for the boolean goes back to the zone it came with, every face, edge and
+    /// vertex with it; a pair that was not made finer leaves its result as it is; and a slab
+    /// 1.5e-5 thick, whose two sides would be one at 1e-5 each, stays at the finer zone.
+    #[test]
+    fn a_result_goes_back_to_the_zone_its_operands_came_with() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut block = create_box(&mut k, Point3::ZERO, 40.0, 30.0, 10.0).unwrap();
+        let own = block.tolerance();
+        let fine = zone_tolerance(FEATURE_MARGIN * 1.5e-5);
+        tightened(&mut k, &mut block, fine).unwrap();
+        carrying(own).give_back(&mut k, &mut block).unwrap();
+        assert!(block.tolerance() < own);
+        let carried = carrying(own).back_to(Some(own));
+        carried.give_back(&mut k, &mut block).unwrap();
+        assert_eq!(block.tolerance(), own);
+        assert!(block
+            .faces()
+            .ids()
+            .all(|f| block.face(f).unwrap().tolerance >= own));
+        assert!(block
+            .edges()
+            .ids()
+            .all(|e| block.edge(e).unwrap().tolerance >= own));
+        assert!(block
+            .vertices()
+            .ids()
+            .all(|v| block.vertex(v).unwrap().tolerance >= own));
+        let mut slab = create_box(&mut k, Point3::ZERO, 40.0, 30.0, 1.5e-5).unwrap();
+        tightened(&mut k, &mut slab, fine).unwrap();
+        carried.give_back(&mut k, &mut slab).unwrap();
+        assert!(slab.tolerance() < own);
     }
 
     /// A leaning cylinder is as deep as at its shallower end on the flat face. The block spans

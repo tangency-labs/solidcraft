@@ -8750,6 +8750,48 @@ fn a_cylinder_sunk_just_past_the_tolerance_has_its_groove_in_common_with_the_box
     }
 }
 
+/// A pin through a block, along its side and 1.5e-5 past it, joined and cut (solidcraft#21194).
+/// The finer tolerance that tells the pin's wall from the side is the boolean's alone: the
+/// results have the operands' own, and the join hollowed from below, 0.4 thick, is the join
+/// hollowed. Held to the finer one, the shell was refused.
+///
+/// By hand, the join is the block and the pin's two ends, 1 long each, less nothing over 1e-5.
+/// The cavity is the block's inset, 39.2 × 29.2 and open below, 9.6 high, and the pin's, of
+/// radius 4.6, from 0.6 below the block to 0.6 above it, of which the block's cavity takes the
+/// part between: 0.6 below and 1.0 above are left.
+#[test]
+fn a_pin_a_hair_past_a_blocks_side_leaves_the_result_its_tolerance() {
+    all_fixes();
+    let own = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+    let own = own.to_record().unwrap().0.tolerance;
+    for d in [1.1e-5, 1.5e-5, 1.9e-5] {
+        let made = |op: BooleanOp| {
+            let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+            let pin = solidcore_ops::make_cylinder([20.0, 5.0 - d, -1.0], 5.0, 12.0).unwrap();
+            boolean(block, pin, op).unwrap().unwrap()
+        };
+        let cut = made(BooleanOp::Subtract);
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        assert_eq!(cut.to_record().unwrap().0.tolerance, own, "{d}");
+        let joined = made(BooleanOp::Union);
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        let (record, order) = joined.to_record().unwrap();
+        assert_eq!(record.tolerance, own, "{d}");
+        assert!(near(volume(&joined), 12_000.0 + 50.0 * PI), "{d}");
+        let below = joined
+            .face_at(&order, [3.0, 20.0, 0.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::offset::shell(&joined, &order, &[below], -0.4).unwrap();
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        assert_eq!(joined.solid_count().unwrap(), 1, "{d}");
+        let cavity = 39.2 * 29.2 * 9.6 + PI * 4.6 * 4.6 * (0.6 + 1.0);
+        let want = 12_000.0 + 50.0 * PI - cavity;
+        let got = volume(&joined);
+        assert!((got - want).abs() < 1e-3, "{d}: {got} vs {want}");
+    }
+}
+
 /// One tool with a cylinder sunk 1.5e-5 into a block's top and, bridged to it above, a 6 × 5
 /// foot 3e-6 over the same top. The foot is in contact at the bodies' own tolerance and would
 /// not be at the one that tells the cylinder from the top, so the union keeps the first

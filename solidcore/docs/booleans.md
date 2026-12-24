@@ -612,6 +612,11 @@ would not (a foot 3e-6 above the face the cylinder is sunk into), the operands k
 they came with (`rests_past`), and the groove is read as without this step. They keep them too
 where one of them is not valid at the finer zone.
 
+The finer zone of a sunk cylinder is the boolean's alone. The result gets the zone its operands came
+with (`CarriedTolerance::give_back`), so that a later shell or fillet is not held to the finer one.
+A result that is valid only at the finer zone, such as a sliver no wider than the operands' own,
+keeps it.
+
 The sites move to the rule one at a time (§10, "The coincidence rule in migration"). Reading it:
 - the side test of an edge use (`is_edgeuse_side_in_surface`, `topology/edgeuse/p2.rs`; the
   check's Loop test 2): a sample of the edge, dropped onto the surface, lies on a non-periodic

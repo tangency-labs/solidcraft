@@ -103,13 +103,14 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
 /// Last, a tolerance `carried` in by an operand is made one the result's own allows
-/// ([`CarriedTolerance::cover`]).
+/// ([`CarriedTolerance::cover`]), and a zone made finer for the boolean alone is given back
+/// ([`CarriedTolerance::give_back`]).
 fn after_boolean(k: &mut Kernel, r: &mut Brep, carried: CarriedTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
     carried.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
-    Ok(())
+    carried.give_back(k, r)
 }
 
 /// What the operands make a boolean's result: a solid when every operand is one under
@@ -298,14 +299,14 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             latitudes_from_axis(&mut cb, true)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
-        matched_tolerances(k, &mut ca, &mut cb)?;
+        let came = matched_tolerances(k, &mut ca, &mut cb)?;
         let primary_orig_slots = ca
             .faces()
             .ids()
             .next_back()
             .map_or(0, |f| f.index().saturating_add(1));
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let carried = CarriedTolerance::of([&ca, &cb])?;
+        let carried = CarriedTolerance::of([&ca, &cb])?.back_to(came);
         let held = if op == BooleanOp::Union {
             Held::of(k, &[&ca, &cb], expect)?
         } else {
@@ -522,9 +523,9 @@ fn union_pair(
     contract: Contract,
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
-    matched_tolerances(k, &mut a, &mut b)?;
+    let came = matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let carried = CarriedTolerance::of([&a, &b])?.back_to(came);
     let mut r = sm::boolean_union(k, a, b)?;
     after_boolean(k, &mut r, carried)?;
     let done = finished(k, r, expect, contract)?;
@@ -539,9 +540,9 @@ fn union_pair_constrained(
     contract: Contract,
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
-    matched_tolerances(k, &mut a, &mut b)?;
+    let came = matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let carried = CarriedTolerance::of([&a, &b])?.back_to(came);
     let mut r = sm::boolean_union_constrained(k, a, b)?;
     after_boolean(k, &mut r, carried)?;
     let done = finished(k, r, expect, contract)?;
@@ -618,14 +619,14 @@ fn intersect_pair(
     contract: Contract,
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
-    matched_tolerances(k, &mut a, &mut b)?;
+    let came = matched_tolerances(k, &mut a, &mut b)?;
     let primary_orig_slots = a
         .faces()
         .ids()
         .next_back()
         .map_or(0, |f| f.index().saturating_add(1));
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let carried = CarriedTolerance::of([&a, &b])?.back_to(came);
     let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
     finish_or_refute_empty(
         k,
@@ -1132,8 +1133,8 @@ fn union_step(
     booleans: &AtomicBool,
 ) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
-    matched_tolerances(k, &mut a, &mut b)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let came = matched_tolerances(k, &mut a, &mut b)?;
+    let carried = CarriedTolerance::of([&a, &b])?.back_to(came);
     let mut r = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
         Apart::NotProved(a, b) => {
@@ -1374,9 +1375,11 @@ fn imprinted(body: Body, tool: Body, contract: Contract) -> Result<(Body, [usize
             Contract::Proved => Expect::under(k, &mut a, proof, contract)?,
         };
         sized_tolerances(k, &mut a, &mut t)?;
-        matched_tolerances(k, &mut a, &mut t)?;
+        let came = matched_tolerances(k, &mut a, &mut t)?;
+        let carried = CarriedTolerance::of([&a, &t])?.back_to(came);
         let options = MergeOptions::new(false, true, false, false, true);
-        let r = sm::boolean_with_options(k, a, t, BooleanOperation::Imprint, options)?.result;
+        let mut r = sm::boolean_with_options(k, a, t, BooleanOperation::Imprint, options)?.result;
+        carried.give_back(k, &mut r)?;
         finished(k, r, expect, contract)
     })?;
     match d {
