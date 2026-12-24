@@ -8481,6 +8481,73 @@ fn a_picked_fillet_moves_with_both_faces_it_rolls_on_about_its_own_axis() {
     );
 }
 
+/// [`block`] with a slot from x = 12 to 16, 5 deep and 5 back from its front y = 0, which cuts
+/// the front's top edge into a stretch of 12 and one of 14. The top is 600 - 20, its loop
+/// 110 long. 10 faces, 24 edges and 16 vertices, three edges at each.
+fn slotted_block() -> Body {
+    let slot = make_box([12.0, -1.0, 5.0], [4.0, 6.0, 6.0]).unwrap();
+    crate::boolean::boolean(block(), slot, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// Rounds round one stretch of the slotted front edge and on round a corner of the top come off
+/// together, and the top and the front then meet along both stretches: only the stretch that was
+/// round is rounded again (solidcraft#38796; the other one was rounded too, with no message, and
+/// one with a round of another radius was refused). The top of [`slotted_block`] moved by `d`.
+///
+/// The slotted block is 600 (10 + d) - 20 (5 + d). A round of radius r takes (1 - pi/4) r^2 off
+/// per length, and at a corner of the top two of them overlap in a mitre: at the height where
+/// each is s = r - sqrt(r^2 - u^2) wide, the square s^2 is counted twice, in all the integral of
+/// s^2 over u from 0 to r, (5/3 - pi/2) r^3. At an inside corner (the slot's back) the two run on
+/// to their mitre and s^2 is missing instead.
+#[test]
+fn only_the_stretch_that_was_round_is_rounded_again_when_the_top_moves() {
+    all_fixes();
+    let round = |b: &Body, at: &[[f64; 2]], r: f64| {
+        let edges: Vec<usize> = at.iter().map(|&[x, y]| edge_at(b, [x, y, 10.0])).collect();
+        let sizes = vec![r; edges.len()];
+        blend(b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+    };
+    let (edge, mitre) = (1.0 - PI / 4.0, 5.0 / 3.0 - PI / 2.0);
+    // the front's left stretch and the left side's edge
+    let left = [[6.0, 0.0], [0.0, 10.0]];
+    for d in [2.0, -1.0] {
+        let sharp = 600.0 * (10.0 + d) - 20.0 * (5.0 + d);
+        let top = [[20.0, 15.0, 10.0]];
+
+        // 12 + 20 of radius 1, one corner: 2 faces, and at the slot, the corner and the back one
+        // vertex more each
+        let b = slotted_block();
+        round(&b, &left, 1.0);
+        let both = sharp - edge * 32.0 + mitre;
+        moved_to(&b, &top, d, both, [12, 29, 19]);
+
+        // the right stretch 1.5, square at both its ends
+        let b = slotted_block();
+        round(&b, &left, 1.0);
+        round(&b, &[[23.0, 0.0]], 1.5);
+        moved_to(&b, &top, d, both - edge * 2.25 * 14.0, [13, 32, 21]);
+
+        // every edge of the top but the right stretch 0.5: 110 - 14 long, four outside corners
+        // (one at the slot's mouth) and two inside ones; the rounds at the ends of the right
+        // stretch take its ends
+        let b = slotted_block();
+        let loop_but_one = [
+            [6.0, 0.0],
+            [0.0, 10.0],
+            [15.0, 20.0],
+            [30.0, 10.0],
+            [12.0, 2.5],
+            [14.0, 5.0],
+            [16.0, 2.5],
+        ];
+        round(&b, &loop_but_one, 0.5);
+        let off = edge * 0.25 * 96.0 - (4.0 - 2.0) * mitre * 0.125;
+        moved_to(&b, &top, d, sharp - off, [17, 39, 24]);
+    }
+}
+
 /// A picked round whose new radius would be zero is refused as an offset that collapses,
 /// naming the face, the distance and the radius it reaches: the fillet of
 /// [`l_prism_with_a_concave_fillet`] (radius 10) by -10 (into the body) has the radius
