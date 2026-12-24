@@ -1268,7 +1268,7 @@ fn a_height_between_two_upright_edges_is_told_from_the_ends_it_is_measured_to() 
             let height = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "type": "vertical", "text_at": [moved - 20, 15]}));
             assert!((height["measured"].as_f64().unwrap() - (right - left).abs()).abs() < 1e-6, "{row}: {height}");
             let on = json!({"dimension": "k1"});
-            let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on}));
+            let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on, "characteristic": "position"}));
             assert_eq!(choices["shape"], shape, "{row}: {choices}");
             // A diameter zone fits no distance between two faces, and nothing is asked of a step's.
             run(
