@@ -296,7 +296,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             curves?: exact|arcs (default exact: an ellipse as ELLIPSE, splines, text outlines and other Béziers as SPLINE; arcs: tangent arcs and lines within 0.001 mm, for machines that read only those), \
              text?: cut|etch (default cut: letters that text cut through the sheet are cut contours on layer TEXT; etch: single contours on layer ETCH and the sheet keeps its material there; text machined to a depth is always on ETCH), \
              bend_notes?: bool (default false: a note beside each bend line on layer BEND_NOTES, `B1 UP 90° R1`, its angle the included angle \
-              when the body's rule has angle_display: included), note_height?: mm (default 3), \
+              when the body's rule has angle_display: included, and beside each formed bead), note_height?: mm (default 3), \
              hardware_notes?: bool (default false: the file is the sheet and its mounting holes, with no mention of the press-in hardware; true: a note beside each press-in hardware hole on layer HARDWARE, `M3 nut`, as high as note_height, with layers: roles), \
              bend_lines?: bool (default true; false leaves BEND_UP and BEND_DOWN out, for a cutter that would cut them), \
              markings?: bool (default true; false leaves the letter contours on TEXT/ETCH and the notes of bends and formed beads out, for a cutter that would etch them; hardware_notes has its own switch), \

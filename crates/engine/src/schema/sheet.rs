@@ -1571,11 +1571,12 @@ pub struct ExportDxfParams {
     /// is always on ETCH. Default: cut.
     #[serde(default)]
     pub text: Option<DxfTextParam>,
-    /// A note beside each bend line on layer BEND_NOTES, `B1 UP 90° R1`. Default: false.
+    /// A note beside each bend line, `B1 UP 90° R1`, and each formed bead, `BEAD UP D2 W10`, on
+    /// layer BEND_NOTES. Default: false.
     #[serde(default)]
     pub bend_notes: Option<bool>,
-    /// How high those notes' letters are, in mm. Default: 3; only a call with `bend_notes` uses
-    /// it, but a value out of range is refused either way.
+    /// How high the letters of `bend_notes` and `hardware_notes` are, in mm. Default: 3; a call
+    /// with neither doesn't use it, but a value out of range is refused either way.
     #[serde(default)]
     pub note_height: Option<DxfNoteHeight>,
     /// A note beside each press-in hardware hole on layer HARDWARE, `M3 nut`, as high as

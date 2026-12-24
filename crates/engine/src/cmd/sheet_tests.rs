@@ -4909,10 +4909,11 @@ fn markings_off_leaves_out_the_notes_of_bends_and_beads() {
         let file = solidcraft_io::read_dxf_file(r["dxf"].as_str().unwrap()).unwrap();
         let (mut notes, mut formed) = (0, 0);
         for entity in file.entities() {
-            match file.layer(entity.layer()).unwrap().name() {
-                "BEND_NOTES" => notes += 1,
-                "FORM_UP" | "FORM_DOWN" => formed += 1,
-                _ => {}
+            // A note is a text on any layer: the sheet has no other.
+            if matches!(entity.geometry(), DxfShape::Text { .. }) {
+                notes += 1;
+            } else if matches!(file.layer(entity.layer()).unwrap().name(), "FORM_UP" | "FORM_DOWN") {
+                formed += 1;
             }
         }
         (notes, formed)
