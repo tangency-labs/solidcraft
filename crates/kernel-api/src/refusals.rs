@@ -101,6 +101,15 @@ pub enum EmbossRefusal {
     /// profiles that a length would change by more than a tenth (`SIZE_TOLERANCE` in feature-plastic).
     #[error("this face curves too much under the profiles for them to keep their size within 10%: make them smaller, or use Normal to sketch")]
     CurvesTooMuch,
+    /// Normal to face on a cone, torus or freeform face: the profiles have more lines and curves
+    /// than are checked against the face.
+    #[error("the profiles have {count} lines and curves, and at most {most} go onto a curved face: emboss them in parts, or use Normal to sketch")]
+    TooDetailed {
+        /// How many lines and curves the profiles have.
+        count: usize,
+        /// How many are taken.
+        most: usize,
+    },
     /// Normal to face: the face has no normal at a point under the profiles.
     #[error("the target face has no normal under the profiles")]
     NoNormal,

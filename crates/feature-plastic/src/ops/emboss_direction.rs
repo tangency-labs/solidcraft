@@ -250,8 +250,24 @@ pub fn lay_on_normal(plane: &Plane, mid: Vec2, at: Vec3, normal: Vec3) -> Result
     Ok(Plane { origin: vec(f.origin), x: vec(f.x), y: vec(f.y) })
 }
 
-/// Points of the profiles' outlines and holes to check a face under, in `plane`: every
-/// segment's ends and points between, about 400 in all.
+/// The most lines and curves of the profiles checked against a curved face: each asks the kernel
+/// for a point of the face and its normal there.
+pub const MAX_SEGMENTS: usize = 4_000;
+
+/// Refuses profiles of more than [`MAX_SEGMENTS`] lines and curves.
+///
+/// # Errors
+/// [`EmbossRefusal::TooDetailed`].
+pub fn checked_detail(regions: &[Region2]) -> Result<(), EmbossRefusal> {
+    let count: usize = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).map(|l| l.segs.len()).sum();
+    if count > MAX_SEGMENTS {
+        return Err(EmbossRefusal::TooDetailed { count, most: MAX_SEGMENTS });
+    }
+    Ok(())
+}
+
+/// Points of the profiles' outlines and holes to check a face under, in `plane`: the start of
+/// every segment, and points along it while they stay about 400 in all.
 #[must_use]
 pub fn outline_samples(plane: &Plane, regions: &[Region2]) -> Vec<Vec3> {
     let segs: Vec<_> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).collect();
@@ -639,6 +655,15 @@ mod tests {
         let strip = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
         let plane = Plane { origin: Vec3::ZERO, x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 1.0, z: 0.0 } };
         assert_eq!(outline_samples(&plane, &[strip]).len(), 400);
+    }
+
+    #[test]
+    fn profiles_of_too_many_segments_are_refused() {
+        let corners = |n: usize| (0..n).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect::<Vec<_>>();
+        let of = |n: usize| [Region2 { outer: Loop2::polygon(&corners(n)), holes: vec![] }];
+        assert_eq!(checked_detail(&of(MAX_SEGMENTS)), Ok(()));
+        let count = MAX_SEGMENTS + 1;
+        assert_eq!(checked_detail(&of(count)), Err(EmbossRefusal::TooDetailed { count, most: MAX_SEGMENTS }));
     }
 
     #[test]

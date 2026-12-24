@@ -359,6 +359,7 @@ fn face_on_sphere(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[
 /// outlines the face is not checked.
 #[allow(clippy::too_many_arguments)]
 fn face_on_curved(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64, stop: bool) -> Result<Body> {
+    ops::checked_detail(regions)?;
     let mid = ops::middle(regions)?;
     let (_, line, start) = ops::line_under(plane, mid, at)?;
     let (laid, anchor, normal, stretch) = guard("emboss normal to face", || {
@@ -521,12 +522,23 @@ fn trim_overlap(body: &Body, rec: &Brep, face: usize, depth: f64, pieces: Vec<Bo
     } else {
         cell(body, rec, face, (0.0, hi)).and_then(|layer| solidcraft_kernel::boolean(&layer, body, BoolOp::Intersect))
     };
-    // Nothing spills over an ordinary wall. A face the thin layer cannot be built over keeps its
-    // pieces as they are.
-    let Ok(Some(spill)) = spill else { return Ok(pieces) };
+    let spill = match spill {
+        Ok(Some(spill)) => spill,
+        // Nothing spills over an ordinary wall.
+        Ok(None) => return Ok(pieces),
+        Err(stop @ KernelError::Stopped(_)) => return Err(stop),
+        // A face the thin layer cannot be built over keeps its pieces as they are.
+        Err(_) => return Ok(pieces),
+    };
+    let spilt = spill.exact_bounds()?;
     let mut kept = Vec::new();
     for piece in pieces {
-        kept.extend(solidcraft_kernel::boolean(&piece, &spill, BoolOp::Cut)?);
+        // The layer spills into the face's holes too: a piece clear of them stays whole.
+        if !piece.exact_bounds()?.meets(&spilt) {
+            kept.push(piece);
+        } else {
+            kept.extend(solidcraft_kernel::boolean(&piece, &spill, BoolOp::Cut)?);
+        }
     }
     Ok(kept)
 }
@@ -945,6 +957,24 @@ mod tests {
             volume(&result) - volume(body)
         };
         assert!((added(&shell) - added(&ball)).abs() < 1e-6, "{} vs {}", added(&shell), added(&ball));
+    }
+
+    #[test]
+    fn an_emboss_beside_a_cross_hole_in_its_wall_is_the_same_as_without_the_hole() {
+        // A 4 mm hole through the post along x; the profile is on the wall at y = +10.
+        let drill = solidcraft_kernel::cylinder(Vec3::new(-20., 0., 10.), Vec3::X, 2., 40.).unwrap();
+        let plain = post();
+        let drilled = solidcraft_kernel::boolean(&plain, &drill, BoolOp::Cut).unwrap().unwrap();
+        for (depth, stop) in [(1., false), (1., true), (-1., false), (-1., true)] {
+            let change = |body: &Body| {
+                let face = face_where(body, |s| matches!(s, Surf::Cylinder { r, .. } if (r - 10.).abs() < 1e-9));
+                let at = Vec3::new(0., 10., 10.);
+                let result = emboss_on_face(body, face, at, &facing_y(20.), &[rect(-2., 8., 2., 12.)], depth, EmbossDirection::Sketch, stop).unwrap();
+                volume(&result) - volume(body)
+            };
+            let (with, without) = (change(&drilled), change(&plain));
+            assert!((with - without).abs() < 1e-6 && without.abs() > 1., "{depth} {stop}: {with} vs {without}");
+        }
     }
 
     #[test]
