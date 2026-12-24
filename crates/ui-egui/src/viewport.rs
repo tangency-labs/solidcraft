@@ -528,6 +528,8 @@ pub struct ViewportState {
     /// The middle button is down and no chord button has joined it yet, so its release may still be
     /// a middle click (which centres the view, CATIA) rather than a turn or a zoom.
     pub(crate) chord_press: bool,
+    /// Middle press retained for drag zoom after a side release clears egui's shared origin.
+    pub(crate) chord_origin: Option<Pos2>,
     /// The point a CATIA middle click centred the view on: orbits turn about it until another
     /// middle click or a view change (Home, Fit, a standard view) lets it go (#14589). Zooms,
     /// pans and turns keep it. Each view has its own (`documents::ViewMotion`); read it through
@@ -1121,7 +1123,12 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
     let cam = drawn_camera(app);
     let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
     let bounds = scene_bounds(app);
-    Proj { cam, vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)), rect, bounds: Some(bounds) }
+    Proj {
+        cam,
+        vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)),
+        rect,
+        bounds: Some(bounds.union(&crate::forms_prototype::bounds(app))),
+    }
 }
 
 /// The far plane the picture's projection uses: the grid's fade ends before that plane cuts the
@@ -1533,6 +1540,7 @@ fn base_scene_key_with_names(
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
+    app.session.visibility.hidden_sketch_copies.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     app.session.visibility.hidden_profiles.hash(&mut h);
@@ -1895,6 +1903,7 @@ struct SketchHosts {
     open_sketch: Option<u64>,
     feature_edit: Option<u64>,
     hidden_sketches: Vec<u64>,
+    hidden_sketch_copies: std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
     shown_sketches: Vec<u64>,
     hidden_occurrences: Vec<Vec<u64>>,
     hidden_folders: Vec<String>,
@@ -1927,6 +1936,7 @@ fn sketch_host_names(app: &SolveApp) -> std::sync::Arc<std::collections::HashSet
             && c.open_sketch == s.active_sketch
             && c.feature_edit == s.feature_edit_sketch
             && c.hidden_sketches == s.visibility.hidden_sketches
+            && c.hidden_sketch_copies == s.visibility.hidden_sketch_copies
             && c.shown_sketches == s.visibility.shown_sketches
             && c.hidden_occurrences == s.visibility.hidden_occurrences
             && c.hidden_folders == s.visibility.hidden_folders
@@ -1979,6 +1989,7 @@ fn sketch_host_names(app: &SolveApp) -> std::sync::Arc<std::collections::HashSet
             open_sketch: s.active_sketch,
             feature_edit: s.feature_edit_sketch,
             hidden_sketches: s.visibility.hidden_sketches.clone(),
+            hidden_sketch_copies: s.visibility.hidden_sketch_copies.clone(),
             shown_sketches: s.visibility.shown_sketches.clone(),
             hidden_occurrences: s.visibility.hidden_occurrences.clone(),
             hidden_folders: s.visibility.hidden_folders.clone(),
@@ -7462,6 +7473,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
+    app.session.visibility.hidden_sketch_copies.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     display_opacity_key(app).hash(&mut h);
@@ -9975,6 +9987,22 @@ fn double_click_group_member(app: &mut SolveApp) -> bool {
     let Some(active) = crate::sketch_view::active_sketch(app) else { return false };
     let id = match app.viewport.hover.clone() {
         Some(Hit::SketchCurve { sketch, id, .. } | Hit::SketchPoint { sketch, id, .. }) if sketch == active => id,
+        Some(Hit::Profile { sketch, index }) if sketch == active => {
+            if !crate::sketch_text::is_letter(&app.session, sketch, index) {
+                return false;
+            }
+            let state = crate::open_meshing::session_world(&app.session);
+            let Some(ss) = state.sketch(sketch) else { return false };
+            let Some(profile) = ss.profiles.get(index) else { return false };
+            let found = profile
+                .curve_ids()
+                .into_iter()
+                .find(|cid| ss.sketch.curve_index(cid).is_some_and(|ci| ss.sketch.is_text_curve(ci)) && ss.sketch.closed_group_with(cid).is_some());
+            match found.or_else(|| crate::sketch_text::selected_entity(app)) {
+                Some(entity) => entity,
+                None => return false,
+            }
+        }
         _ => return false,
     };
     let Some(group) = app.session.doc.sketch(active).ok().and_then(|sk| sk.closed_group_with(&id)).map(|b| b.id.clone()) else { return false };
@@ -14461,7 +14489,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // must not open the feature's window over it (#6642).
                 || crate::feature_dims::at(p)
                 || crate::dim_view::model_double_click(app, p));
-        // Double-click a text (an outline or inside a letter; the first click selected it): edit it.
+        // Double-click a text (an outline or inside a letter; the first click selected it): edit it,
+        // unless it belongs to a closed group (a double-click on a closed group opens Edit Group Contents).
         if resp.double_clicked()
             && hover_glyph.is_none()
             && !held
@@ -14469,6 +14498,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.tool.is_none()
             && app.dialog.is_none()
             && let Some(entity) = crate::sketch_text::selected_entity(app)
+            && app.session.active_sketch.and_then(|s| app.session.doc.sketch(s).ok()).is_none_or(|sk| sk.closed_group_with(&entity).is_none())
         {
             crate::sketch_text::open(app, &entity);
         }
@@ -14757,6 +14787,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 app.viewport.hover = None;
                 crate::drag_snap::reset_drag();
                 let link = crate::sketch_view::active_sketch(app).and_then(|sid| app.session.doc.sketch(sid).ok()).and_then(|sk| {
+                    if sk.closed_group_with(id).is_some() || !crate::sketch_text::in_edit_scope(sk, id) {
+                        return None;
+                    }
                     let link = sk
                         .curve_index(id)
                         .and_then(|i| sk.curves.get(i))
@@ -15597,7 +15630,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     // fit must not take away the only control the toast and the chip still give.
     let panel = app.preferences.operations_panel && app.operations.rect.is_some();
     let computing_since = app.computing_shown_since().filter(|_| !panel);
-    let agent_computing = app.agent_computing().is_some() && !panel;
+    let agent_computing = app.agent_computing().is_some() && !panel && !app.agent_quiet();
     // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
     let welds_rebuilding = computing_since.is_none() && app.session.weld_beads_building();
     // Nothing to show or time: an idle window skips the layout. The offer is checked too, as its clock
@@ -15778,9 +15811,9 @@ fn pick_joint_glyph(app: &mut SolveApp, id: u64, add: bool, allow_toggle: bool) 
 /// are only added.
 pub(crate) fn select(app: &mut SolveApp, sel: Option<Sel>, add: bool, toggle: bool) {
     if !add {
-        // A joint or a component picked in the browser (highlighted even when hidden) lets go:
-        // V, Delete and the other commands then act on what the click picked (#34383).
-        app.tree.picked_joints.clear();
+        // Rows picked in the browser (a joint is highlighted even when hidden) let go: V, Delete
+        // and the other commands then act on what the click picked (#34383).
+        crate::browser::let_go_of_picks(app);
         app.tree.picked_components.clear();
     }
     match sel {
@@ -15926,8 +15959,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         return;
     }
     if crate::tspline_edit::active(app) {
-        let size = egui::Vec2::splat(2.0 * crate::cage_edit::POINT_REACH);
-        let handles = crate::tspline_edit::boxed(app, proj, |at| bx.takes_rect(Rect::from_center_size(at, size)));
+        let handles = crate::tspline_edit::boxed(app, proj, &bx);
         crate::tspline_edit::apply_picks(app, handles.into_iter(), add, allow_toggle);
         return;
     }
@@ -16317,9 +16349,12 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         app.dialog = Some(d);
         return;
     }
-    // A marquee that replaces the selection lets a selected weld go too, also when it took nothing.
+    // A marquee that replaces the selection lets a selected weld and rows picked in the browser go
+    // too, as a click does, also when it took nothing.
     if !add {
         app.tree.selected_weld = None;
+        crate::browser::let_go_of_picks(app);
+        app.tree.picked_components.clear();
     }
     let items = serde_json::to_value(&out).unwrap_or_default();
     if app.run("select.set", json!({"items": items, "add": add})).is_ok() {
@@ -18246,6 +18281,26 @@ mod tests {
         assert!(!crossing.rect.contains(proj.to_screen(Vec3::ZERO).unwrap()));
         box_select(&mut h.app, &proj, crossing, false, true);
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [line(0)]);
+    }
+
+    /// A marquee that replaces the selection lets go of what was picked in the Browser, as a click
+    /// does, so Delete can't take a canvas or joint with the bodies boxed. One that adds keeps it.
+    #[test]
+    fn a_marquee_lets_go_of_browser_picks_unless_it_adds() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        let rect = h.app.viewport.rect.unwrap();
+        let canvas = solidcraft_engine::doc::ids::ObjectId::numbered(3);
+        for add in [true, false] {
+            h.app.tree.picked_canvases = vec![canvas];
+            h.app.tree.picked_joints = vec![4];
+            let proj = projection(&h.app, rect);
+            box_select(&mut h.app, &proj, BoxSel::from_drag(rect.left_top(), rect.right_bottom()), add, true);
+            assert!(matches!(h.app.session.selection.as_slice(), [Sel::Body { .. }]), "add={add}: {:?}", h.app.session.selection);
+            let kept = (h.app.tree.picked_canvases.len(), h.app.tree.picked_joints.len());
+            assert_eq!(kept, if add { (1, 1) } else { (0, 0) }, "add={add}");
+        }
     }
 
     #[test]

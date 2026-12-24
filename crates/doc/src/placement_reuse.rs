@@ -737,6 +737,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             continuity: _,
             rails_leaning: _,
             measured_spacing: _,
+            measured_ends: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -1294,6 +1295,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceInset { .. }
         | FeatureKind::SurfaceFillet { .. }
         | FeatureKind::SurfaceChamfer { .. }
         | FeatureKind::MeshConvert { .. }
@@ -1309,6 +1311,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        pieces_never_asked: _,
+        joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
         body_name_log: _,
@@ -1375,6 +1379,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         home_view,
         saved_sections,
         visibility,
+        hidden_sketch_copies,
         point_clouds,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
@@ -1402,6 +1407,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         weld_symbol_look: _,
         weld_execution_class: _,
         bend_notes: _,
+        // Design notes record changes; no feature reads them.
+        design_notes: _,
         // The names of deleted features only label error messages.
         deleted_feature_names: _,
     } = a;
@@ -1443,6 +1450,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *visibility == b.visibility
+        && *hidden_sketch_copies == b.hidden_sketch_copies
         && *point_clouds == b.point_clouds
 }
 
@@ -1481,6 +1489,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        old_cap_names,
         participants,
         touching,
         keep_removed,
@@ -1514,6 +1523,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *old_cap_names == b.old_cap_names
         && *participants == b.participants
         && *touching == b.touching
         && *keep_removed == b.keep_removed
