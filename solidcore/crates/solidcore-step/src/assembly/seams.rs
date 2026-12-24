@@ -2573,11 +2573,14 @@ impl Assembly<'_> {
     /// A spindle torus's face is read on such a revolution too. On its inner sheet
     /// ([`spindle_inner_sheet`]) ∂u × ∂v points into the tube, and some files take the face's
     /// sense from out of the tube instead: a patch of it then runs clockwise about ∂u × ∂v, and
-    /// the faces beside it agree with its loops either way. So such a face is completed only where
-    /// every face beside it is a cylinder or a cone, the walls of holes drilled in it. A patch
-    /// with a flat beside it is turned over, as its loops say.
+    /// the faces beside it agree with its loops either way. Where every face beside it is a
+    /// cylinder or a cone, the walls of holes drilled in it, it is completed as the rest of the
+    /// sheet. Beside any other face the loops say neither, so it is completed and noted, and
+    /// [`Self::finish`] reads it as the patch, turned over, where the shell so completed encloses
+    /// a volume of the wrong sign.
     fn complete_revolved_outside(&mut self, fi: usize, users: &HashMap<u32, Vec<(usize, bool)>>, sides: &HashMap<usize, bool>) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
+        let origin = face.origin;
         let (Some(loops), Some(ax)) = (rims(face), axis(&face.surface)) else { return Ok(false) };
         let (Kind::Revolved(profile), [Some(first), Some(last)]) = (&ax.kind, ax.poles) else { return Ok(false) };
         let solidcore_record::brep::Natural::Range(a, b) = profile.natural() else { return Ok(false) };
@@ -2604,7 +2607,8 @@ impl Assembly<'_> {
         let round_wall =
             |gi: usize| gi == fi || self.faces.get(gi).is_some_and(|g| matches!(g.surface, BSurface::Cylinder { .. } | BSurface::Cone { .. }));
         let holes_only = loops.iter().flatten().all(|(e, _)| users.get(e).into_iter().flatten().all(|&(gi, _)| round_wall(gi)));
-        if spindle_inner_sheet(profile, &ax, self.tol) && !holes_only {
+        let either_way = !holes_only && spindle_inner_sheet(profile, &ax, self.tol);
+        if either_way && self.read_as_patch.contains(&origin) {
             return Ok(false);
         }
         let about = Perpendicular::new(&ax);
@@ -2629,7 +2633,19 @@ impl Assembly<'_> {
         face.loops.splice(0..0, seam);
         face.outer = Some(0);
         face.extent = None;
+        if either_way {
+            self.completed_either_way.push(origin);
+        }
         Ok(true)
+    }
+
+    /// Whether a face lies on a surface that has the inner sheet of a spindle torus
+    /// ([`spindle_inner_sheet`]): only then can [`Self::finish`] need a second reading.
+    pub(super) fn has_spindle_inner_sheet(&self) -> bool {
+        self.faces
+            .iter()
+            .filter(|f| matches!(f.surface, BSurface::PlacedRevolution { .. }))
+            .any(|f| axis(&f.surface).is_some_and(|ax| matches!(&ax.kind, Kind::Revolved(profile) if spindle_inner_sheet(profile, &ax, self.tol))))
     }
 
     /// Loop `l` on the sphere about `o` whose frame's axes are `x` and `y`, where it encloses a
