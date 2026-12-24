@@ -36,6 +36,12 @@ along sampled face directions. This handles tilted thin plates while keeping cur
 practical to drive. It is not exact continuous collision detection: locally thin walls in
 a larger body, unsampled face directions and very small geometric details remain limitations.
 
+Every pair of the set is checked where a drive starts. At the positions after that, a pair that
+stands as it stood at the start, one body against the other, is not checked again: parts fixed to
+each other, or carried together by one moving part, cost those positions nothing. What counts is
+where the bodies are, not how they are joined, so a pair that a motion link or a closed loop moves
+after all is checked.
+
 A drive does not check every position of that even spacing. It goes from one checked position to the
 next as far as the pairs of the set allow: of each pair, how far one body moves against the other
 (the corners of its box, in the other's frame) may be the gap between their boxes at the start of
