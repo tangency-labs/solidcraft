@@ -1981,7 +1981,7 @@ mod tests {
             .unwrap()
     }
 
-    /// A 44.3 x 5.9 x 19.7 block with a slot across it (20.6 <= x <= 23.4, up to y = 4.7) shelled
+    /// A 44.3 x 5.9 x 20 block with a slot across it (20.6 <= x <= 23.4, up to y = 4.7) shelled
     /// 2.1 with the top open. The hollow is two pits from z = 2.1 up, 2.1 <= x <= 18.5 and
     /// 25.5 <= x <= 42.2, both 2.1 <= y <= 3.8. The middle of the top lies 2.95, or 1.41 walls, from
     /// the long sides, so no point of it is two walls clear. With both pits cut nothing is lost, and with one of them
@@ -2000,7 +2000,7 @@ mod tests {
             )
             .unwrap()
         };
-        let whole = block(&mut k, [0.0; 3], [44.3, 5.9, 19.7]);
+        let whole = block(&mut k, [0.0; 3], [44.3, 5.9, 20.0]);
         let slot = block(&mut k, [20.6, -1.0, -1.0], [2.8, 5.7, 21.7]);
         let part = boolean_difference(&mut k, whole, slot).unwrap();
         let open = [top(&k, &part)];
