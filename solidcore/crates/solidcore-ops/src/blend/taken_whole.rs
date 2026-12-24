@@ -24,13 +24,16 @@
 //! material beside its own edge, and two blends meeting at a vertex whose third edge stays sharp
 //! meet where each one's surface crosses the other's, which is what the intersection keeps. So
 //! every picked edge is convex and each of its ends a vertex of three edges, two of them picked
-//! (the face's), and the blends have one size.
+//! (the face's), and the blends have one size. The third edge is convex too: at an inside corner
+//! of the face (a plus's) a blend alone ends at the corner, where the blends together go on to
+//! meet, and the intersection would keep the wedge between.
 //!
 //! Chamfers need no mitres: a chamfer of a straight edge between two planes, built alone, is the
 //! part cut by the chamfer's plane, so the chamfers alone intersected are the part cut by every
 //! chamfer's plane, corners of three chamfers included (a cube 6 across, its twelve edges
 //! chamfered at 3: the rhombic dodecahedron `|x| + |y|, |y| + |z|, |z| + |x| <= 3` about its
-//! centre).
+//! centre). Every edge at their ends is convex, as a mitre's third edge is: at an inside corner
+//! a chamfer alone ends at the corner, not at its plane.
 //!
 //! Volumes of the limiting bodies (pinned in the blend tests): a block `L × W × H` (`L ≥ W`), its
 //! four top edges chamfered at `W / 2`, keeps `L W (H − W/2) + W² (3L − W) / 12` (a hip roof);
@@ -41,7 +44,10 @@ use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandl
 use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
 
-use super::{blend_expect, blend_impl_in, done, Blend, BlendOptions, Corners, InTurn};
+use super::{
+    blend_expect, blend_impl_in, done, Blend, BlendOptions, Corners, EdgeOverflow, InTurn,
+    SplitEnds,
+};
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
 
@@ -59,7 +65,7 @@ impl AttributeHandlers for TakenWholeMade {}
 /// which the kernel refused as taking polygon faces whole exactly at their limit, built as the
 /// module says. `body` takes the result; the faces the blends made, by index in its face list.
 /// `None`, `body` untouched, where the blends are not such (two sizes, fewer than two edges, an
-/// edge concave or curved, an end not a mitre of two picked edges), a blend alone is refused
+/// edge concave or curved, an end not a mitre of two picked edges at a convex corner), a blend alone is refused
 /// or an intersection gives nothing.
 ///
 /// # Errors
@@ -112,28 +118,32 @@ pub(super) fn at_limit_apart(
             }
             // a chamfer of a straight edge between planes, alone, is the part cut by its plane
             // (its ends cut through the planes it ends on), so the chamfers alone intersected
-            // are the part cut by every chamfer's plane, whatever meets at their corners
+            // are the part cut by every chamfer's plane, however many meet at a convex corner
+            let mut mitres = kind == Blend::Round;
             if kind == Blend::Chamfer {
                 for f in edge::faces(b, e, None)? {
                     let planar = match solidcore::topology::face::p2::surface(b, f)? {
                         Some(surface) => surface.is_planar(k, solidcore::math::EFF_ZERO)?.is_planar,
                         None => false,
                     };
-                    if !planar {
-                        return Ok(Ok(None));
-                    }
+                    mitres |= !planar;
                 }
-                continue;
             }
-            // a round's each end a mitre: a vertex of three edges, two of them picked
+            // each end of any other a mitre: a vertex of three edges, two of them picked. No edge
+            // at an end of either is concave: there the blend alone ends at the corner
             for v in edge::vertices(b, e, None)? {
                 let Some(v) = v else {
                     return Ok(Ok(None));
                 };
                 let at = vertex::edges(b, v, None)?;
                 let picks = at.iter().filter(|x| picked.contains(x)).count();
-                if at.len() != 3 || picks != 2 {
+                if mitres && (at.len() != 3 || picks != 2) {
                     return Ok(Ok(None));
+                }
+                for third in at.into_iter().filter(|x| !picked.contains(x)) {
+                    if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, third)? {
+                        return Ok(Ok(None));
+                    }
                 }
             }
         }
@@ -146,6 +156,9 @@ pub(super) fn at_limit_apart(
     // the caller's judge is asked of the body it keeps ([`done`] below)
     let inner = BlendOptions {
         judge: None,
+        // rounds asked together roll past a face lower than their radius; one asked alone keeps
+        // that face's far edge, another shape
+        edge_overflow: EdgeOverflow::RollPast,
         ..options
     };
     let mut out: Option<Body> = None;
@@ -169,6 +182,7 @@ pub(super) fn at_limit_apart(
                 Corners::Filled,
                 inner,
                 InTurn::Yes,
+                SplitEnds::No,
             )
         });
         let made = match alone_made {
