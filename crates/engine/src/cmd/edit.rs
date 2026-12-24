@@ -5288,6 +5288,19 @@ pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     }
 }
 
+/// A surface loft keeps whether it builds construction curves while its editing handles are drawn,
+/// when `params` leave that choice out. An explicit true or false wins. A new loft has no stored
+/// feature, so it keeps the default, which leaves construction curves out.
+pub(super) fn keep_edited_omit_construction(before: &FeatureKind, params: &Value, after: &mut FeatureKind) {
+    if params.get("omit_construction").is_some_and(|v| !v.is_null()) {
+        return;
+    }
+    let FeatureKind::SurfaceLoft { omit_construction: was, .. } = before else { return };
+    if let FeatureKind::SurfaceLoft { omit_construction, .. } = after {
+        *omit_construction = *was;
+    }
+}
+
 /// What an edit that `dropped` that mark says of the loft `id`: its walls follow the rails now.
 /// Nothing where its rails were taken away: with fewer than three it never leant.
 fn moved_onto_its_rails(s: &Session, id: u64, dropped: bool) -> Option<String> {
@@ -5632,7 +5645,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("faced").or_insert_with(|| json!(faced));
         parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
-    if let FeatureKind::SurfaceBoundary { omit_construction, .. } = &old.kind
+    if let FeatureKind::SurfaceBoundary { omit_construction, .. } | FeatureKind::SurfaceNetwork { omit_construction, .. } = &old.kind
         && cid == "surface.boundary"
         && let Some(parameters) = params.as_object_mut()
     {

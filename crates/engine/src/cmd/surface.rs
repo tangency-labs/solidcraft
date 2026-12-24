@@ -551,7 +551,7 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `omit_construction` (default true): a construction curve is not built into the surface; false
 /// keeps building one, as features saved before it have.
-fn omit_construction(p: &Value, cmd: &str) -> Result<bool> {
+pub(super) fn omit_construction(p: &Value, cmd: &str) -> Result<bool> {
     match p.get("omit_construction") {
         None | Some(Value::Null) => Ok(true),
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`omit_construction` must be true or false")),
@@ -3665,6 +3665,119 @@ mod tests {
         assert!(only_patch.contains("every picked curve is construction geometry"), "{only_patch}");
         let mixed = patch.execute("surface.boundary", &json!({"sketch": "S", "curves": ["a", "c1"]})).unwrap_err().to_string();
         assert!(mixed.contains("cannot be a side of this boundary"), "{mixed}");
+
+        // A network of curves follows the same rule. Two parallel lines 10 mm long and 10 mm
+        // apart rule a wall of area 100. A construction line between them is not a third curve:
+        // mixing it in is refused, and a network of only construction lines says why. Asked to
+        // keep construction curves, the line at y = 5 with the one at y = 0 is a wall of area 50.
+        // A design that never saved the field still has that wall, and an edit that leaves the
+        // choice out keeps it. A curve the sketch does not have is still reported as that curve.
+        let mut net = Session::default();
+        run(&mut net, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut net, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+        run(&mut net, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["b"]}));
+        run(&mut net, "sketch.line", json!({"points": [[0, 5], [10, 5]], "ids": ["c1"]}));
+        run(&mut net, "sketch.line", json!({"points": [[0, 8], [10, 8]], "ids": ["c2"]}));
+        run(&mut net, "sketch.construction", json!({"curves": ["c1", "c2"], "value": true}));
+        run(&mut net, "sketch.finish", json!({}));
+        let before = net.doc.features.len();
+        let only_net = net.execute("surface.boundary", &json!({"sketch": "S", "u": ["c1", "c2"]})).unwrap_err().to_string();
+        assert!(only_net.contains("every picked curve is construction geometry"), "{only_net}");
+        assert_eq!(net.doc.features.len(), before);
+        let mixed_net = net.execute("surface.boundary", &json!({"sketch": "S", "u": ["a", "c1"]})).unwrap_err().to_string();
+        assert!(mixed_net.contains("cannot be a side of this boundary"), "{mixed_net}");
+        assert_eq!(net.doc.features.len(), before);
+        run(&mut net, "surface.boundary", json!({"sketch": "S", "u": ["a", "b"], "body_name": "Open", "name": "OpenNet"}));
+        assert_eq!(faces(&net, "Open"), 1);
+        assert!((area(&net, "Open") - 100.0).abs() < 1e-6, "{}", area(&net, "Open"));
+        let saved: Value = serde_json::from_str(&net.doc.to_json()).unwrap();
+        let recorded = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "OpenNet").unwrap()["omit_construction"].clone();
+        assert_eq!(recorded, json!(true));
+        run(
+            &mut net,
+            "surface.boundary",
+            json!({"sketch": "S", "u": ["a", "c1"], "omit_construction": false, "body_name": "Kept", "name": "KeptNet"}),
+        );
+        assert_eq!(faces(&net, "Kept"), 1);
+        assert!((area(&net, "Kept") - 50.0).abs() < 1e-6, "{}", area(&net, "Kept"));
+        let mut old: Value = serde_json::from_str(&net.doc.to_json()).unwrap();
+        let kept = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "KeptNet").unwrap();
+        kept.as_object_mut().unwrap().remove("omit_construction");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        assert!((area(&reopened, "Kept") - 50.0).abs() < 1e-6, "a network saved before keeps the construction side");
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature": "KeptNet", "command": "surface.boundary", "params": {"sketch": "S", "u": ["a", "c1"], "body_name": "Kept"}}),
+        );
+        assert!((area(&reopened, "Kept") - 50.0).abs() < 1e-6, "an edit keeps the side the network has");
+        let asked = reopened
+            .execute(
+                "timeline.redefine",
+                &json!({"feature": "KeptNet", "command": "surface.boundary", "params": {"sketch": "S", "u": ["a", "c1"], "omit_construction": true, "body_name": "Kept"}}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(asked.contains("cannot be a side of this boundary"), "{asked}");
+        assert!((area(&reopened, "Kept") - 50.0).abs() < 1e-6, "a refused edit leaves the network as it was");
+        let mut gone: Value = serde_json::from_str(&net.doc.to_json()).unwrap();
+        let open = gone["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "OpenNet").unwrap();
+        open["u"][0]["curves"][0] = json!("gone");
+        let missing = Session::new(solidcraft_doc::Document::from_json(&gone.to_string()).unwrap());
+        let id = missing.doc.find_feature("OpenNet").unwrap().id;
+        let err = missing.model.result(id).unwrap().error.as_deref().unwrap_or("no error");
+        assert!(err.contains("curve `gone`") && !err.contains("construction geometry"), "{err}");
+
+        // Editing handles of a surface loft follow the loft as it is stored. The first section is
+        // a 10 mm line meeting a 6 mm construction line, so the outline is 16 mm when construction
+        // curves are kept and 10 mm when they are left out. The second section is a 16 mm line,
+        // 10 mm away, so the kept loft is a wall of area 160. The dialog sends no choice: the
+        // handles of the stored loft stay 16 mm. A new loft's handles, and an explicit true, are
+        // 10 mm. An explicit false stays 16 mm.
+        let mut lofted = Session::default();
+        run(&mut lofted, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut lofted, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+        run(&mut lofted, "sketch.line", json!({"points": [[10, 0], [16, 0]], "ids": ["c"]}));
+        run(&mut lofted, "sketch.construction", json!({"curves": ["c"], "value": true}));
+        run(&mut lofted, "sketch.finish", json!({}));
+        run(&mut lofted, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "B"}));
+        run(&mut lofted, "sketch.line", json!({"points": [[0, 0], [16, 0]], "ids": ["b"]}));
+        run(&mut lofted, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "A", "curves": ["a", "c"]}, {"sketch": "B", "curves": ["b"]}]);
+        run(&mut lofted, "surface.loft", json!({"sections": sections, "omit_construction": false, "body_name": "Lofted", "name": "Loft"}));
+        assert!((area(&lofted, "Lofted") - 160.0).abs() < 1e-6, "{}", area(&lofted, "Lofted"));
+        let mut legacy: Value = serde_json::from_str(&lofted.doc.to_json()).unwrap();
+        legacy["features"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["name"] == "Loft")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("omit_construction");
+        let legacy = Session::new(solidcraft_doc::Document::from_json(&legacy.to_string()).unwrap());
+        let params = json!({"sections": sections});
+        // The outline's length, and how far it reaches along the section. The far point of a
+        // joined line is not labeled with that line's name, so the length is what shows the
+        // construction line is part of the handle.
+        let span = |h: &solidcraft_doc::LoftHandles| h.sections[0].lengths.last().copied().unwrap_or(f64::NAN);
+        let reach = |h: &solidcraft_doc::LoftHandles| h.sections[0].outline.iter().map(|p| p.at[0]).fold(f64::NAN, f64::max);
+        let is = |h: &solidcraft_doc::LoftHandles, want: f64| (span(h) - want).abs() < 1e-6 && (reach(h) - want).abs() < 1e-6;
+        let stored = legacy.loft_handles_of("Loft").unwrap();
+        assert!(is(&stored, 16.0), "{stored:?}");
+        let edited = legacy.loft_handles_editing(Some("Loft"), "surface.loft", &params, None).unwrap();
+        assert!(is(&edited, 16.0), "{edited:?}");
+        let fresh = legacy.loft_handles("surface.loft", &params).unwrap();
+        assert!(is(&fresh, 10.0), "{fresh:?}");
+        let mut drop_it = params.clone();
+        drop_it["omit_construction"] = json!(true);
+        let dropped = legacy.loft_handles_editing(Some("Loft"), "surface.loft", &drop_it, None).unwrap();
+        assert!(is(&dropped, 10.0), "{dropped:?}");
+        let mut keep_it = params.clone();
+        keep_it["omit_construction"] = json!(false);
+        let kept_handles = legacy.loft_handles_editing(Some("Loft"), "surface.loft", &keep_it, None).unwrap();
+        assert!(is(&kept_handles, 16.0), "{kept_handles:?}");
     }
 
     /// Surface Extrude of a fit spline through five points is one wall over the whole curve, as

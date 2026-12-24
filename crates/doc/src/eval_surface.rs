@@ -720,9 +720,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             push_sheet(st, f, numbered(definition.sheet()?));
             Ok(())
         }
-        FeatureKind::SurfaceNetwork { u, v, operation } => {
+        FeatureKind::SurfaceNetwork { u, v, operation, omit_construction } => {
             if !matches!(operation, crate::Operation::NewBody | crate::Operation::Join) {
                 return Err(DocError::Invalid("a boundary surface is a new body or joins the body of its edges".into()));
+            }
+            if *omit_construction {
+                refuse_construction_network(doc, st, &[u.as_slice(), v.as_slice()])?;
             }
             let us = network_sources(doc, vals, st, f, u, ("U", 0))?;
             let vs = network_sources(doc, vals, st, f, v, ("V", u.iter().map(|c| c.edges.len()).sum()))?;
@@ -2838,6 +2841,47 @@ fn boundary_curves<'a>(
         return Err(DocError::Invalid(CONSTRUCTION_BOUNDARY.into()));
     }
     Ok((curves, orders))
+}
+
+/// A network whose construction curves are left out. A point or a body's edges is ordinary
+/// geometry. An unknown sketch id stays, so the builder still reports a missing curve when no
+/// construction curve was involved. A network of only construction curves says why nothing was
+/// built. One that mixes them with anything else is refused: dropping a curve would build a
+/// different patch.
+fn refuse_construction_network(doc: &Document, st: &ModelState, lists: &[&[crate::NetworkCurve]]) -> Result<()> {
+    let mut construction = 0usize;
+    let mut other = 0usize;
+    for curve in lists.iter().copied().flatten() {
+        if curve.point.is_some() || curve.body.is_some() || !curve.edges.is_empty() {
+            other += 1;
+            continue;
+        }
+        let Some(sketch) = curve.sketch else {
+            other += curve.curves.len().max(1);
+            continue;
+        };
+        let Ok(ss) = super::require_sketch(doc, st, sketch.0, "sketch") else {
+            other += curve.curves.len().max(1);
+            continue;
+        };
+        if curve.curves.is_empty() {
+            other += 1;
+            continue;
+        }
+        for id in &curve.curves {
+            match ss.sketch.curve_index(id) {
+                Some(ci) if ss.sketch.curves.get(ci).is_some_and(|drawn| drawn.construction) => construction += 1,
+                _ => other += 1,
+            }
+        }
+    }
+    if construction > 0 && other == 0 {
+        return Err(DocError::Invalid(CONSTRUCTION_ONLY.into()));
+    }
+    if construction > 0 {
+        return Err(DocError::Invalid(CONSTRUCTION_BOUNDARY.into()));
+    }
+    Ok(())
 }
 
 /// What a surface builder sweeps: the boundary loops of the picked profiles, then the picked
