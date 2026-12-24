@@ -1633,9 +1633,9 @@ mod tests {
 
     /// The half tube of radius 10 trimmed out of the whole cylinder, 20 high, from s = 0 to
     /// s = 10 pi (#38414): from either side the other is half a turn off, 10 pi = 31.4159 round,
-    /// less ten tolerances (1e-5) within which the two edges are one. Both moved out together
+    /// less the 21 tolerances (2.1e-5) the two edges need between them. Both moved out together
     /// share it. The side at s = 10 pi goes out to the ruling the surface closes along, and
-    /// builds a tolerance short of the limit; the side at s = 0 lies on that ruling and crosses
+    /// builds nine tolerances short of the limit; the side at s = 0 lies on that ruling and crosses
     /// it at once: no distance is named, nor for the two together. The top is no ruling: it has no
     /// such limit.
     #[test]
@@ -1645,14 +1645,14 @@ mod tests {
         let (b, f) = unrolled_face_on(&mut k, 360.0, 20.0, &half);
         let (far, near) = ([-10.0, 0.0, 10.0], [10.0, 0.0, 10.0]);
         let room = turn_room(&k, &b, f, &[far]).unwrap();
-        assert!((room.limit - (10.0 * PI - 1e-5)).abs() < 1e-9, "{room:?}");
+        assert!((room.limit - (10.0 * PI - 2.1e-5)).abs() < 1e-9, "{room:?}");
         let builds = room.builds.unwrap();
-        assert!((builds - (10.0 * PI - 1.1e-5)).abs() < 1e-9, "{room:?}");
+        assert!((builds - (10.0 * PI - 3e-5)).abs() < 1e-9, "{room:?}");
         let room = turn_room(&k, &b, f, &[near]).unwrap();
-        assert!((room.limit - (10.0 * PI - 1e-5)).abs() < 1e-9, "{room:?}");
+        assert!((room.limit - (10.0 * PI - 2.1e-5)).abs() < 1e-9, "{room:?}");
         assert_eq!(room.builds, None);
         let both = turn_room(&k, &b, f, &[far, near]).unwrap();
-        assert!((both.limit - (5.0 * PI - 0.5e-5)).abs() < 1e-9, "{both:?}");
+        assert!((both.limit - (5.0 * PI - 1.05e-5)).abs() < 1e-9, "{both:?}");
         assert_eq!(both.builds, None);
         assert_eq!(turn_room(&k, &b, f, &[[0.0, 10.0, 20.0]]), None);
     }
@@ -1669,7 +1669,7 @@ mod tests {
         let quarter = [(0.0, 0.0), (5.0 * PI, 0.0), (5.0 * PI, 20.0), (0.0, 20.0)];
         let (b, f) = unrolled_face(&mut k, 20.0, &quarter);
         let room = turn_room(&k, &b, f, &[[0.0, 10.0, 10.0]]).unwrap();
-        assert!((room.limit - (15.0 * PI - 1e-5)).abs() < 1e-9, "{room:?}");
+        assert!((room.limit - (15.0 * PI - 2.1e-5)).abs() < 1e-9, "{room:?}");
         assert_eq!(room.builds, None);
     }
 
@@ -1691,7 +1691,7 @@ mod tests {
         ];
         let (b, f) = unrolled_face_on(&mut k, 360.0, 20.0, &stepped);
         let room = turn_room(&k, &b, f, &[[-10.0, 0.0, 5.0]]).unwrap();
-        assert!((room.limit - (10.0 * PI - 1e-5)).abs() < 1e-9, "{room:?}");
+        assert!((room.limit - (10.0 * PI - 2.1e-5)).abs() < 1e-9, "{room:?}");
         assert!(room.builds.is_some(), "{room:?}");
         let (lower, upper) = ([-10.0, 0.0, 5.0], [0.0, 10.0, 15.0]);
         assert_eq!(turn_room(&k, &b, f, &[upper]), None);
@@ -1702,14 +1702,16 @@ mod tests {
         }
     }
 
-    /// An arm of the face, heights 10 to 20, ends at s = 10, a slot of 11.5 or 12.5 tolerances
-    /// (1e-6) short of the column beside it. Less the ten within which the two are one, it may
-    /// move 1.5 or 2.5 tolerances; a tolerance less is 0.5, within the tolerance and so no
-    /// extension at all (none is named), or 1.5.
+    /// An arm of the face, heights 10 to 20, ends at s = 10, a slot of 30.5 or 31.5 tolerances
+    /// (1e-6) short of the column beside it. Less the 21 the two need between them, it may move
+    /// 9.5 or 10.5 tolerances; nine less is 0.5, within the tolerance and so no extension at all
+    /// (none is named), or 1.5.
     #[test]
     fn a_distance_within_the_tolerance_is_not_named() {
-        for (slot, limit, builds) in [(1.15e-5, 1.5e-6, None), (1.25e-5, 2.5e-6, Some(1.5e-6_f64))]
-        {
+        for (slot, limit, builds) in [
+            (3.05e-5, 9.5e-6, None),
+            (3.15e-5, 1.05e-5, Some(1.5e-6_f64)),
+        ] {
             let mut k = Kernel::default();
             let far = 10.0 + slot;
             let slotted = [

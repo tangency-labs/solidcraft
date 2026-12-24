@@ -27,7 +27,7 @@ use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::Result;
 use crate::kernel::Kernel;
-use crate::math::{det, Point3};
+use crate::math::{det, Point2, Point3};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cylinder_circle::Cylinder;
@@ -46,9 +46,14 @@ use super::{is_straight, loops_of, Use};
 /// sews a sheet's faces within it.
 const MERGED: f64 = 10.0;
 
-/// How much farther apart than [`MERGED`] two edges are left at the distance named as building,
-/// in multiples of the body's tolerance: more than a moved edge strays (a tenth of it).
-const CLEAR: f64 = 1.0;
+/// The gap, in multiples of the body's tolerance, that must stay between a moved edge and the one
+/// it comes round to, each of them with [`MERGED`] about it, and a tolerance more. Half tubes of
+/// several radii built with a gap of 2.1e-4 at the tolerance 1e-5, and not with 2e-4.
+const GAP: f64 = 2.0 * MERGED + 1.0;
+
+/// How much more than [`GAP`] is left at the distance named as building, in multiples of the
+/// body's tolerance: every tube tried built with 30 in all, and one did not with 21.
+const CLEAR: f64 = 9.0;
 
 /// The room the edges of a sheet have round their cylinder ([`room_to_a_turn`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,8 +63,9 @@ pub struct TurnRoom {
     /// The farthest the picked edges may move out together: past it the sheet meets itself
     /// round a full turn.
     pub limit: f64,
-    /// The distance to name as building for every picked edge, a tolerance short of the least of
-    /// their limits; none where one of them may not build there: its room is not certain; its
+    /// The distance to name as building for every picked edge, short of the least of their limits
+    /// by nine tolerances (half of that where two picked edges meet); none where one of them may
+    /// not build there: its room is not certain; its
     /// face's surface may not reach that far (a face trimmed within less than a turn of the
     /// cylinder, or one whose way out crosses the ruling its closed surface starts and ends at);
     /// or the distance is within the body's tolerance, which moves no edge.
@@ -215,6 +221,7 @@ fn room_of(
 ) -> Result<Option<(f64, Option<f64>)>> {
     let tol = b.tolerance();
     let near = MERGED * tol;
+    let gap = GAP * tol;
     let Some(on) = cylinder_of(k, b, f)? else {
         return Ok(None);
     };
@@ -291,7 +298,7 @@ fn room_of(
                 continue;
             }
             let way = way_to(p);
-            if way <= near + CLEAR * tol || turn - way <= near {
+            if way <= gap || turn - way <= near {
                 // another edge along the picked one: no telling them apart
                 return Ok(None);
             }
@@ -308,7 +315,24 @@ fn room_of(
     let Some((way, share, facing)) = least else {
         return Ok(None);
     };
-    let whole = loops.len() == 1 && surface.is_whole_box(k, &fp2::uv_domain(b, f)?)?;
+    let whole = loops.len() == 1 && {
+        // Read off the outline, not the box the face keeps, which a trimmed face may keep whole:
+        // the surface's corners lie on the picked ruling and the one met, at the edge's heights.
+        let mut all = true;
+        let (min, max) = (dom.min(), dom.max());
+        for uv in [
+            min,
+            Point2::new(max.x, min.y),
+            max,
+            Point2::new(min.x, max.y),
+        ] {
+            let corner = surface.evaluate_point(k, uv)?;
+            let (w, h) = (way_to(corner), on.height(corner));
+            all &= (w <= near || turn - w <= near || (w - way).abs() <= near)
+                && ((h - low).abs() <= near || (h - high).abs() <= near);
+        }
+        all
+    };
     let reaches = match seam_of(k, surface)? {
         // the surface's own limit is the same way's
         None if whole && facing == f => return Ok(None),
@@ -318,8 +342,8 @@ fn room_of(
             seam >= way - near && turn - seam > near
         }
     };
-    let limit = (way - near) * share;
-    let builds = (way - near - CLEAR * tol) * share;
+    let limit = (way - gap) * share;
+    let builds = (way - gap - CLEAR * tol) * share;
     // an edge moved no farther than the tolerance has not moved, which an extension refuses
     let named = reaches && builds > tol;
     Ok(Some((limit, named.then_some(builds))))

@@ -1827,7 +1827,8 @@ fn too_long(r: &Refusal) -> bool {
 /// the `target` is too far, that is said with the kernel's reason ([`short_of`]: the last
 /// refusal naming the distance it builds at, else the last). A failure of the work itself
 /// ([`halts`]: it was stopped, or the kernel failed inside) ends the search there: it is the
-/// answer, and no other length is tried.
+/// answer, and no other length is tried. Nor is one past the distance named for a full turn: that
+/// is the turn itself, or short of it by the gap the sheet's edges need between them.
 fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f64) -> Attempted<Option<T>>) -> Result<Reach<T>> {
     let mut refused = None;
     let mut past: Option<Refusal> = None;
@@ -1839,6 +1840,11 @@ fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f
             // once halted the search only runs out its steps, trying nothing
             if let Some(e) = &halted {
                 return Err(Refusal::Other(e.clone()));
+            }
+            // past the distance named before a full turn there is only the gap the edges need
+            match &past {
+                Some(r @ Refusal::TooFar { why: ExtendRefusal::OverATurn, largest: Some(l), .. }) if length > *l => return Err(r.clone()),
+                _ => {}
             }
             attempt(length).inspect_err(|r| {
                 if r.halts() {
@@ -3492,9 +3498,8 @@ mod tests {
 
     /// The up-to search on the half tube toward a target it never reaches (#38414), its first
     /// length 12.5: 12.5 and 25 are built and miss, 50 is refused before anything is built,
-    /// naming the 10 π that fits, that is built and misses, and the 24 bisections between it and
-    /// 50 lie past the turn and are refused unbuilt too. Three extensions are built (one more
-    /// where a bisection ends within a tolerance of the limit), not one for every length tried.
+    /// naming the 10 π that fits, that is built and misses, and the bisections between it and 50
+    /// lie past it and are not tried. Three extensions are built, not one for every length.
     #[test]
     fn an_up_to_search_builds_nothing_past_a_trimmed_tubes_turn() {
         let tube = half_tube();
@@ -3515,9 +3520,9 @@ mod tests {
         let e = got.unwrap_err().to_string();
         assert!(e.contains("can't reach the target") && e.contains("past a full turn"), "{e}");
         assert_eq!(&built[..2], &[12.5, 25.0]);
-        assert!(built.len() == 3 || built.len() == 4, "{built:?}");
-        assert!(built[2..].iter().all(|l| *l <= 10.0 * PI && 10.0 * PI - l < 1e-3), "{built:?}");
-        assert_eq!(built.len() + refused, 28);
+        assert_eq!(built.len(), 3, "{built:?}");
+        assert!(built[2] <= 10.0 * PI && 10.0 * PI - built[2] < 1e-3, "{built:?}");
+        assert_eq!(refused, 1);
     }
 
     /// Arc length of z = x²/20 from 0 to x.
