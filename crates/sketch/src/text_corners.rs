@@ -55,6 +55,26 @@ impl Cut {
 /// the same wherever it stands. More letters than this start the store again.
 const KEPT: usize = 4096;
 
+/// The place in `contour` of the segment at `at` and of the two it meets. A font can end a contour a
+/// rounding error from where it began, and the line that closes it is no segment to the profile
+/// search, which joins its ends: it is passed over to the one behind it, and is beside too.
+fn beside(contour: &[Seg2], at: usize) -> Vec<usize> {
+    let count = contour.len();
+    let mut out = vec![at];
+    for step in [1, count.saturating_sub(1)] {
+        let mut next = at;
+        loop {
+            next = (next + step) % count;
+            out.push(next);
+            let joined = matches!(contour.get(next), Some(Seg2::Line { a, b }) if a.dist(*b) <= ENDPOINT_JOIN_TOL);
+            if !joined || next == at {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The outline `loops` of one glyph with its too tight curves cut to corners that stay within
 /// `noise` of them; `None` where no curve is cut.
 pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> Option<Vec<Vec<Seg2>>> {
@@ -68,7 +88,7 @@ pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> Option<Vec<Vec<S
             // A corner may not reach the rest of its own contour either; the two segments
             // beside the cubic meet it at its ends.
             let pieces = if let Seg2::Cubic { p0, p1, p2, p3 } = *segment {
-                let beside = [at, (at + 1) % count, (at + count - 1) % count];
+                let beside = beside(contour, at);
                 others.push(contour.iter().enumerate().filter(|(i, _)| !beside.contains(i)).map(|(_, s)| *s).collect());
                 let points = [p0, p1, p2, p3];
                 let pieces = if how.any_way {

@@ -12806,6 +12806,54 @@ fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_d
     assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
 }
 
+/// `sketch-text-bold-arial-0.69.2.sc` was saved by the SolidCraft 0.69.2 release with the two fonts
+/// this test writes as the only installed ones: an "I" in bold `Arial`, sketched at 10 mm and
+/// extruded 2 mm as `Label`. Arial Narrow Bold gives "Arial" as its typographic family and comes
+/// first in the folder, so the text was set in it (#36607). Opened now, the design says it came out
+/// differently and keeps the saved body; Undo shows the text in Arial Bold.
+/// The font folder is named in a process of its own, so no other test sees the variable.
+#[test]
+fn a_saved_bold_arial_text_drawn_in_arial_narrow_says_it_came_out_differently() {
+    const CHILD: &str = "SOLIDCRAFT_TEST_BOLD_ARIAL";
+    if std::env::var_os(CHILD).is_none() {
+        // Arial Bold has the outlines of Liberation Sans here and Arial Narrow Bold those of BIZ
+        // UDPGothic, so the areas of their "I" (see the font test above) tell which one was used.
+        // Name ids: 1 family, 4 full name, 16 typographic family.
+        let narrow = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+        let narrow = std::fs::read(narrow).unwrap();
+        let narrow_names = [(1, "Arial Narrow"), (4, "Arial Narrow Bold"), (16, "Arial")];
+        let own = solidcraft_sketch::font_data(None).unwrap();
+        let folder = std::env::temp_dir().join(format!("solidcraft-bold-arial-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let write = |file: &str, font: Option<Vec<u8>>| std::fs::write(folder.join(file), font.unwrap()).unwrap();
+        write("ARIALNB.TTF", solidcraft_testkit::named_font(&narrow, &narrow_names, true, false));
+        write("arialbd.ttf", solidcraft_testkit::named_font(own.bytes(), &[(1, "Arial"), (4, "Arial Bold")], true, false));
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_saved_bold_arial_text_drawn_in_arial_narrow_says_it_came_out_differently", "--test-threads=1"])
+            .env("SOLIDCRAFT_FONT_DIRS", &folder)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sketch-text-bold-arial-0.69.2.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |s: &Session, area: f64| {
+        let volume = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+        assert!((volume - 2.0 * area).abs() < 2e-3, "{volume} against {}", 2.0 * area);
+    };
+    near(&opened, 17.6385);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    near(&opened, 17.6385);
+    run(&mut opened, "edit.undo", json!({}));
+    near(&opened, 13.5557);
+}
+
 /// Break kept one piece under the old curve's id, and a loft connector named that id with a
 /// fraction of it: the connector slid along the section, and the loft twisted to another shape.
 #[test]
