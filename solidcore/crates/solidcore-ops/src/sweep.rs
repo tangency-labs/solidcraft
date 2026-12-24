@@ -95,7 +95,9 @@ pub use solidcore::sweep::skin_round_walls::StationMap;
 /// A profile arc of [`skin_with_round_walls`]: its centre, its axis and its radius.
 pub type ProfileArc = ([f64; 3], [f64; 3], f64);
 
-use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Outward};
+use crate::body::{
+    finish_closed, finish_proved, finish_swept, finish_swept_under, Body, Contract, Expect, Outward,
+};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{read_body, run, with_body};
@@ -1009,7 +1011,7 @@ pub fn extrude(
             cap,
             &DRAFT,
         ) {
-            Ok(TaperExtrude::Solid(r)) => finish_closed(k, r, expect),
+            Ok(TaperExtrude::Solid(r)) => finish_swept(k, r, expect),
             Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
             Err(SolidError::InvalidInput { operation, .. }) if operation == kextrude::OP => {
                 Ok(Err(Error::Argument))
@@ -1050,7 +1052,7 @@ pub fn revolve(
         // a whole turn at most
         let degrees = degrees(angle).min(360.0);
         match directed::revolve(k, &made.refs(), v3(origin), v3(axis), degrees, cap) {
-            Ok(r) => finish_closed(k, r, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(r) => finish_swept(k, r, if cap { Expect::SOLID } else { Expect::FACES }),
             Err(e) => Ok(Err(directed_or_status(e))),
         }
     })
@@ -1737,7 +1739,7 @@ pub fn curve_sweep(
             match curve_sweep_in(k, &made.curves, &along.curves, frame, cap) {
                 Ok(Ok((b, motions))) => {
                     placed = motions;
-                    finish_under(k, b, expect, contract)?
+                    finish_swept_under(k, b, expect, contract)?
                 }
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(status(e)),
@@ -2668,7 +2670,7 @@ fn skinned_loft(
         let curves = made.refs();
         let skin = create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts);
         match skin {
-            Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(r) => finish_swept(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
@@ -2815,7 +2817,7 @@ fn planar_sides(
         return Ok(None);
     }
     b.refresh_cached_topology();
-    finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }).map(Some)
+    finish_swept(k, b, if cap { Expect::SOLID } else { Expect::FACES }).map(Some)
 }
 
 /// Whether a loft section (its plane's normal and its middle) faces back from the section
@@ -3362,7 +3364,7 @@ pub fn loft_with_ends(
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
         match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
-            Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(Ok(b)) => finish_swept(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Ok(Err(status(e))),
         }
@@ -3523,7 +3525,7 @@ pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Body> {
             return Ok(Err(status(e)));
         }
         b.refresh_cached_topology();
-        finish_closed(k, b, Expect::SOLID)
+        finish_swept(k, b, Expect::SOLID)
     })
 }
 
@@ -3610,7 +3612,7 @@ pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> 
             return Ok(Err(status(e)));
         }
         b.refresh_cached_topology();
-        finish_closed(k, b, Expect::SOLID)
+        finish_swept(k, b, Expect::SOLID)
     })
 }
 
@@ -3767,7 +3769,7 @@ pub fn loft_to_point_through(
             return Ok(Err(status(e)));
         }
         b.refresh_cached_topology();
-        finish_closed(k, b, Expect::SOLID)
+        finish_swept(k, b, Expect::SOLID)
     })
 }
 
@@ -3827,7 +3829,7 @@ pub fn sweep_stations(profile: &[Curve], stations: &[Affine], end: Ends) -> Resu
                 Err(e) => return Ok(Err(status(e))),
             }
         }
-        finish_closed(
+        finish_swept(
             k,
             r,
             if end == Ends::Open {
@@ -4087,7 +4089,7 @@ fn screw_swept(
             walls,
         );
         match built {
-            Ok(swept) => Ok(finish_closed(k, swept.brep, Expect::SOLID)?.map(|b| (b, swept.walls))),
+            Ok(swept) => Ok(finish_swept(k, swept.brep, Expect::SOLID)?.map(|b| (b, swept.walls))),
             Err(e) => Ok(Err(status(e))),
         }
     })?;

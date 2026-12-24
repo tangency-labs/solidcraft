@@ -369,8 +369,8 @@ fn stitch_faces_of(
 
 /// Stitches a capped linear sweep whose walls and caps share identical profile curves strictly
 /// within `b.tolerance()`, without squeezing short profile edges or splitting edges at nearby
-/// vertices. `outside` is a face use outside the solid, where the maker knows one.
-fn stitch_exact_sweep(k: &mut Kernel, b: &mut Brep, outside: Option<FaceuseId>) -> Result<()> {
+/// vertices.
+fn stitch_exact_sweep(k: &mut Kernel, b: &mut Brep) -> Result<()> {
     use crate::query::brep::BrepIdentity;
     use crate::topology::brep::p5::stitch_and_orient_exact_sweep;
     let keys = |object| {
@@ -380,7 +380,7 @@ fn stitch_exact_sweep(k: &mut Kernel, b: &mut Brep, outside: Option<FaceuseId>) 
         keys: &keys,
         ..BrepIdentity::default()
     });
-    stitch_and_orient_exact_sweep(k, b, identity, outside)
+    stitch_and_orient_exact_sweep(k, b, identity)
 }
 
 /// Stitches the walls of an uncapped sweep, whose lamina edges are the profile's two
@@ -1720,8 +1720,7 @@ impl PrimitiveCreation {
             let mut analytic_domain = Extent2d::from_bounds(0.0, 0.0, 1.0, distance);
             // A single full-circle sweep into an empty B-rep makes the same convex right cylinder
             // as `create_cylinder`, so `stitch_solid` can orient its shell without a closing ray.
-            let alone = cap_ends && is_empty(brep);
-            let was_empty = alone && curves.len() == 1;
+            let was_empty = cap_ends && curves.len() == 1 && is_empty(brep);
             let mut single_cylinder: Option<FaceId> = None;
             for curve in &curves {
                 let interval = match curve.kind() {
@@ -1849,7 +1848,7 @@ impl PrimitiveCreation {
                 create_face_strict(k, brep, surface, domain)?;
             }
             if cap_ends {
-                let start_caps = planar_faces(k, brep, self.region(), &curves, brep.tolerance())?;
+                planar_faces(k, brep, self.region(), &curves, brep.tolerance())?;
                 let end_curves = if let Some(profile) = end_profile {
                     profile
                 } else {
@@ -1863,7 +1862,7 @@ impl PrimitiveCreation {
                     }
                     translated
                 };
-                let end_caps = planar_faces(k, brep, self.region(), &end_curves, brep.tolerance())?;
+                planar_faces(k, brep, self.region(), &end_curves, brep.tolerance())?;
                 let outside = if brep.face_list().len() == 3 {
                     single_cylinder.and_then(|side| {
                         side_away_from(k, brep, (side, [0.25, 0.5]), (side, [0.75, 0.5]))
@@ -1874,15 +1873,7 @@ impl PrimitiveCreation {
                 if outside.is_some() {
                     stitch_solid(k, brep, outside)?;
                 } else {
-                    // Not upstream (#39380): the caps are parallel, so a cap's side away from
-                    // the other cap is outside the solid, whatever the profile's shape.
-                    let beyond_cap = match (alone, start_caps.first(), end_caps.first()) {
-                        (true, Some(&start), Some(&end)) => {
-                            side_away_from(k, brep, (start, [0.5, 0.5]), (end, [0.5, 0.5]))
-                        }
-                        _ => None,
-                    };
-                    stitch_exact_sweep(k, brep, beyond_cap)?;
+                    stitch_exact_sweep(k, brep)?;
                 }
             } else {
                 // the profile's two copies stay open: the walls are a sheet

@@ -14,7 +14,7 @@ use solidcore_record::{Loop2, Plane, Vec3 as RecordVec3};
 use super::controlled::{kernel_piece, p3, v3, Piece};
 use super::railed::RailSection;
 use super::{making, parse, Curve};
-use crate::body::{finish_closed, Body, Expect};
+use crate::body::{finish_swept, Body, Expect};
 use crate::error::status;
 use crate::session::run;
 use crate::{Error, Result};
@@ -104,7 +104,7 @@ pub fn loft_centerline(
             });
         }
         match kernel_loft_centerline(k, &kernel_sections, &path, cap, homogeneous_spacing) {
-            Ok(made) => finish_closed(
+            Ok(made) => finish_swept(
                 k,
                 made.skin.brep,
                 if cap { Expect::SOLID } else { Expect::FACES },

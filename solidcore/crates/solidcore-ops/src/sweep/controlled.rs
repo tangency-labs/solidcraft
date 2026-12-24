@@ -21,7 +21,7 @@ use solidcore::sweep::stations::{
 use solidcore::topology::{Brep, FaceId};
 
 use super::{bspline, parse, Affine, Curve, KCurve, Made};
-use crate::body::{finish_closed, Body, Expect};
+use crate::body::{finish_swept, Body, Expect};
 use crate::error::status;
 use crate::session::run;
 use crate::{Error, Result};
@@ -401,7 +401,7 @@ fn build(
         end: skin.end_faces,
         walls,
     };
-    Ok(match finish_closed(k, skin.brep, Expect::SOLID)? {
+    Ok(match finish_swept(k, skin.brep, Expect::SOLID)? {
         Ok(b) => Ok((b, faces)),
         Err(e) => Err(e),
     })
