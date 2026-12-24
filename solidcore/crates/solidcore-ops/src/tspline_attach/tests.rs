@@ -3826,6 +3826,137 @@ fn two_tangent_cubics_leave_no_crease_at_their_joint() {
     }
 }
 
+/// A sheet in the plane of a plate `0.2 k` thick, `spans` by 3 cells, attached at `order` to the two
+/// cubic edges of the plate that start at the first of `points`, meet tangent at the fourth and end at the
+/// last (each point times `k`); and at how many of its points the sheet lies turned over.
+fn turned_over_beside_a_plate(
+    points: &[[f64; 2]; 7],
+    k: f64,
+    spans: usize,
+    order: usize,
+) -> (AttachedSheet, usize) {
+    let at = |[x, y]: [f64; 2]| [x * k, y * k, 0.0];
+    let cubic = |points: &[[f64; 2]]| Profile::Nurbs {
+        degree: 3,
+        points: points
+            .iter()
+            .map(|&p| at(p))
+            .map(|[x, y, z]| [x, y, z, 1.0])
+            .collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let (a, b) = (points[0], points[6]);
+    let line = |a, b| Profile::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let profile = [
+        cubic(&points[..4]),
+        cubic(&points[3..]),
+        line(b, [b[0], 1.0]),
+        line([b[0], 1.0], [a[0], 1.0]),
+        line([a[0], 1.0], a),
+    ];
+    let plate = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        0.2 * k,
+        0.0,
+        DraftCorner::Round,
+        true,
+    )
+    .unwrap();
+    let rec = plate.to_record().unwrap().0;
+    let face = face_where(&rec, |p| p[2].abs() < 1e-9 * k);
+    let chain = vec![
+        edge_between(&rec, at(a), at(points[3])),
+        edge_between(&rec, at(points[3]), at(b)),
+    ];
+    let cage = TSpline::flat_cage([k, 0.4 * k], [spans, 3], 3).unwrap();
+    let placed: Vec<solidcore_record::Vec3> = cage
+        .points()
+        .iter()
+        .map(|p| solidcore_record::Vec3::new(p.x, p.y - 0.5 * k, 0.0))
+        .collect();
+    let cage = TSpline::new(cage.mesh().clone(), cage.degree(), &placed, &cage.weights()).unwrap();
+    let tie = Tie {
+        side: Side::T1,
+        order,
+        target: &rec,
+        pins: chain.iter().map(|&(e, _)| (e, face)).collect(),
+        chain,
+    };
+    let sheet = attached_sheet(&cage, &[tie]).unwrap();
+    let mut over = 0;
+    for f in &sheet.faces {
+        let [[u0, u1], [v0, v1]] = f.rect;
+        for i in 0..200 {
+            // closer together towards the face's ends, where an edge may start slowly
+            let s = 0.5 - 0.5 * det::cos(PI * (f64::from(i) + 0.5) / 200.0);
+            for j in 1..20 {
+                let t = f64::from(j) / 20.0;
+                let (_, su, sv) = f
+                    .surface
+                    .derivs([u0 + (u1 - u0) * s, v0 + (v1 - v0) * t])
+                    .unwrap();
+                let z = Vec3::from(su).cross(Vec3::from(sv)).z;
+                over += usize::from(z.is_nan() || z <= 0.0);
+            }
+        }
+    }
+    (sheet, over)
+}
+
+/// A plate's side in two edges that meet tangent, their handles uneven: short beside long at the joint,
+/// so the edge's speed along the side changes many times over within a cell or two. A sheet in the
+/// plate's plane attached to them lies one way up everywhere, on a straight side, a hollow one and one
+/// that swings from side to side, at 3 to 5 spans, and its scaled copies too; it is one body that
+/// passes the check. With the sheet's first row read at the grid's lines alone the row was a few times
+/// too long between them, and every one of these sheets was turned over behind the edge.
+#[test]
+fn a_sheet_beside_a_flat_face_does_not_fold_where_the_edges_speed_changes() {
+    crate::test_corpus::rig_fixes();
+    let straight = [0.0, 0.1, 0.1, 0.4, 0.45, 0.9, 1.0].map(|x| [x, 0.0]);
+    let hollow = [
+        [0.0, 0.05],
+        [0.1, 0.025],
+        [0.38, 0.0],
+        [0.4, 0.0],
+        [0.7, 0.0],
+        [0.75, 0.025],
+        [1.0, 0.05],
+    ];
+    let swinging = [
+        [0.0, -0.05],
+        [0.25, -0.025],
+        [0.2, 0.0],
+        [0.5, 0.0],
+        [0.55, 0.0],
+        [0.9, 0.025],
+        [1.0, 0.05],
+    ];
+    for (shape, points) in [
+        ("straight", straight),
+        ("hollow", hollow),
+        ("swinging", swinging),
+    ] {
+        for order in [1, 2] {
+            for (k, spans) in [(1.0, 3), (1.0, 4), (1.0, 5), (0.1, 4), (1000.0, 4)] {
+                let name = format!("{shape}, G{order}, {spans} spans, size {k}");
+                let (sheet, over) = turned_over_beside_a_plate(&points, k, spans, order);
+                assert_eq!(over, 0, "{name}: points turned over");
+                let seam = &sheet.seams[0];
+                assert!(seam.gap < 1e-9 * k.max(1.0), "{name}: gap {}", seam.gap);
+                assert!(seam.angle < 1e-6, "{name}: angle {}", seam.angle);
+                let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+                let body = Body::from_record(&rec, false).unwrap().0;
+                let check = body.check(crate::check::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "{name}: {check}");
+            }
+        }
+    }
+}
+
 /// Two places that are one point, or lie closer than any span of the grid is meant to be, reach the
 /// sheet as one place, at every size of the part and wherever it stands. A chain's vertex between
 /// two lines or a line and an arc, and the smooth knot of a spline edge, lie on the middle line of

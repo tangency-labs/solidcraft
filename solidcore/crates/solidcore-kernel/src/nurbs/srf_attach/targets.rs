@@ -201,18 +201,37 @@
 //!
 //! at every line of the grid the side is planned on (a thin band's lines are not among them), the turn
 //! above at every place. A line where the row runs along the edge is not read: the row has no part
-//! square to the edge to turn there, so it says nothing of the pull, and `α` runs between the places
+//! square to the edge to turn there, so it says nothing of the pull, which runs between the places
 //! on its two sides as if the line were not there. (A cut that ends a reach keeps the value it was
 //! planned with there; a smooth vertex, which has no other value, is refused, above.) Between the
-//! places `α` is a cubic spline with its knots at those lines, each inner coefficient the values'
-//! broken line at its Greville abscissa
+//! places the pull itself, the length `p = α s` with `s = |n| / |E'|`, is a cubic spline with its knots
+//! at those lines, each inner coefficient the values' broken line at its Greville abscissa
 //! (Schoenberg's approximation: positive, and never outside the values it joins, the coefficients
-//! being convex combinations of them), so `T_1` and `T_2` stay `C2` at a line. It passes through the
-//! vertices' values. Where two edges meet smoothly the pull has one slope on both sides
-//! ([`between`]), so it need not flatten beside each vertex: flattened, it made up its change over
-//! the sliver between a vertex and a line close by, and the strip bent sharply there. At a corner
-//! and at a free end the slope stays 0. With no line between the vertices and no slope it is the
-//! cubic Hermite function above.
+//! being convex combinations of them). It passes through the vertices' values. Where two edges meet
+//! smoothly the pull has one slope on both sides ([`between`]), so it need not flatten beside each
+//! vertex: flattened, it made up its change over the sliver between a vertex and a line close by, and
+//! the strip bent sharply there. At a corner and at a free end the slope stays 0.
+//!
+//! *The length between the lines.* `α = p / s`, and beside a plane or a sphere `s` holds the edge's
+//! speed along the side. A chain with one speed at its smooth vertices ([`super::chain`]) runs
+//! through a whole edge in a cell or two where the edge's handles are uneven, and its speed changes
+//! many times over inside that cell. With `α` run from line to line instead of the length, a row was up
+//! to 3.3 times as long there as the free row asks, and the sheet folded behind it. So `α` is a cubic
+//! spline through `p / s` at the ends and the lines, `C2` as `T_1` and `T_2` must be, and each of its
+//! cells is halved until the row's length is within [`OFF`] of `p` all through it
+//! ([`alpha_through`]). The part is relative, so a part and its scaled copy are halved alike. Where `s`
+//! is constant (a straight wall's edge) `α` is `p` over it and no cell is halved. The new knots are the
+//! rows', so the strip's faces hold them and the saved cage does not. Its slope at an end is the one
+//! that gives the row the pull's slope `p'` there,
+//!
+//! ```text
+//! α' = (p' - α s') / s,
+//! ```
+//!
+//! `s'` from the field's own derivatives ([`across_slope`]). With `s'` left out, `T_1` changed its slope
+//! at a smooth vertex by the jump of `s'`, and the strip creased there. A cell is halved down to
+//! [`SETTLE`]² of a cage span at the least, which ends the halving where `s` runs to 0 (the edge along
+//! `N_u`).
 //!
 //! *Cuts.* A curve only `C1` (a rim a boolean fitted, its pieces a fraction of a cell long) is cut at
 //! its joints at G2, and each cut was a vertex of flat slope with a free row blended from the
@@ -353,14 +372,17 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
+use std::ops::Range;
+
 use crate::error::{Result, SolidError};
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::kernel::CancelToken;
 use crate::math::{det, Vec3};
 use crate::nurbs::crv_basic::Curve;
+use crate::nurbs::crv_fit::p1::interp_knots_and_derivs;
 use crate::nurbs::funcs_basic::CurveFunction;
 use crate::nurbs::geom::Interval;
-use crate::nurbs::knots::Side;
+use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, CPoint, NOW};
 
 use super::chain::SETTLE;
@@ -401,6 +423,13 @@ pub const WRAP_END: &str = "the sheet would wrap around the outside of the conve
 pub const ROW_ALONG: &str =
     "the sheet's points beside the side run along the edge at a place, so the \
      sheet has no direction away from it there";
+
+/// The part of the wanted `α` a cell of its spline may be off before it is halved ([`alpha_through`]):
+/// the row's length is off by as much.
+const OFF: f64 = 0.05;
+
+/// In how many parts a cell of `α` is cut to be read ([`alpha_through`]).
+const CELL_READS: usize = 8;
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -1673,6 +1702,25 @@ impl PullAt {
     fn pull(&self) -> f64 {
         self.alpha * self.across
     }
+
+    /// The slope of `α` here from the pull's slope `pull` and the slope `across` of the length it
+    /// multiplies.
+    fn slope(&self, pull: f64, across: f64) -> f64 {
+        (pull - self.alpha * across) / self.across
+    }
+}
+
+/// The slope along the side of the length across the curve that `α` multiplies, `|n| / |E'|`, at the
+/// start or the end (`at_end`) of `rows`, from inside.
+fn across_slope(rows: &Rows, at_end: bool) -> Result<f64> {
+    let e = rows.end_and_second(at_end)?;
+    let f = Frame::of(&e)?;
+    // the slopes of `E'` and `N_u` in space, and of `n`
+    let t = (xyz(e.e2) - f.t * (2.0 * e.e1.w) - f.p * e.e2.w) / f.w;
+    let nu = (xyz(e.nus) - f.t * e.nu.w - f.p * e.nus.w - f.nu * e.e1.w) / f.w;
+    let n = t.cross(f.nu) + f.t.cross(nu);
+    let across = f.nn.sqrt() / f.t.length();
+    Ok(across * (f.n.dot(n) / f.nn - f.t.dot(t) / f.t.length_squared()))
 }
 
 /// One slope from the slopes on the two sides of a place: 0 where they differ in sign, else their
@@ -1687,12 +1735,12 @@ fn between(a: f64, b: f64) -> f64 {
     }
 }
 
-/// The cubic spline of `α` over a reach from its values at the reach's ends and at the grid's lines
-/// inside it, increasing, with the slopes `ends` at the ends (module notes, The pull between
+/// The cubic spline of the pull over a reach from its values at the reach's ends and at the grid's
+/// lines inside it, increasing, with the slopes `ends` at the ends (module notes, The pull between
 /// vertices): knots at the lines, each inner coefficient the values' broken line at its Greville
 /// abscissa, the second and the last but one the end's value carried along its slope. With no line
 /// inside it is the cubic Hermite function.
-fn pull_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
+fn length_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
     let (Some(a), Some(b)) = (known.first(), known.last()) else {
         return Err(invalid("a pull with no values"));
     };
@@ -1707,24 +1755,24 @@ fn pull_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
             if let [p, q] = w {
                 if x <= q.u {
                     let t = (x - p.u) / (q.u - p.u);
-                    return (1.0 - t) * p.alpha + t * q.alpha;
+                    return (1.0 - t) * p.pull() + t * q.pull();
                 }
             }
         }
-        b.alpha
+        b.pull()
     };
     let count = inner + 4;
     let pts = (0..count)
         .map(|i| {
             let at = knots.iter().skip(i + 1).take(3).sum::<f64>() / 3.0;
             let value = if i == 0 {
-                a.alpha
+                a.pull()
             } else if i == 1 {
-                a.alpha + ends[0] * (at - lo)
+                a.pull() + ends[0] * (at - lo)
             } else if i + 1 == count {
-                b.alpha
+                b.pull()
             } else if i + 2 == count {
-                b.alpha - ends[1] * (hi - at)
+                b.pull() - ends[1] * (hi - at)
             } else {
                 line(at)
             };
@@ -1734,7 +1782,91 @@ fn pull_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
     Curve::new(pts, 3, knots)
 }
 
-/// [`pull_through`]'s spline at `u`: its value and slope.
+/// The cubic spline of `α` over a reach (module notes, The length between the lines): through the
+/// values `at` (`[u, α]`, increasing) with the slopes `ends`, a cell halved where it is off the values
+/// `wanted` gives by more than [`OFF`] of them, down to cells of `least`. A new knot that lies beside
+/// one of `places` goes on it. `wanted` gives `None` where the side has no tangent plane to read.
+fn alpha_through(
+    mut at: Vec<[f64; 2]>,
+    ends: [f64; 2],
+    least: f64,
+    places: &[f64],
+    wanted: &dyn Fn(f64) -> Result<Option<f64>>,
+) -> Result<Curve> {
+    let number = |x: f64| Vec3::new(x, 0.0, 0.0);
+    let mut c = loop {
+        let us: Vec<f64> = at.iter().map(|[u, _]| *u).collect();
+        let values: Vec<Vec3> = at.iter().map(|[_, a]| number(*a)).collect();
+        let (Some(&lo), Some(&hi)) = (us.first(), us.last()) else {
+            return Err(invalid("a pull with no values"));
+        };
+        let knots: Vec<f64> = [lo; 3]
+            .into_iter()
+            .chain(us.iter().copied())
+            .chain([hi; 3])
+            .collect();
+        let c = interp_knots_and_derivs(
+            &values,
+            &us,
+            &KnotVector::from_slice(&knots)?,
+            3,
+            number(ends[0]),
+            number(ends[1]),
+        )?;
+        let mut more = Vec::new();
+        for (w, held) in us.windows(2).zip(c.cpts().windows(4)) {
+            let &[a, b] = w else { continue };
+            if !(b - a >= 2.0 * least) {
+                continue;
+            }
+            let mut off = !held.iter().all(|p| p.x > 0.0);
+            for j in 1..CELL_READS {
+                if off {
+                    break;
+                }
+                let u = a + (b - a) * j as f64 / CELL_READS as f64;
+                if let Some(x) = wanted(u)? {
+                    off = !((pull_at(&c, u)?[0] - x).abs() <= OFF * x);
+                }
+            }
+            if off {
+                let mid = 0.5 * (a + b);
+                let mid = places
+                    .iter()
+                    .copied()
+                    .filter(|p| (p - mid).abs() <= SETTLE * (b - a))
+                    .min_by(|p, q| (p - mid).abs().total_cmp(&(q - mid).abs()))
+                    .unwrap_or(mid);
+                if let Some(x) = wanted(mid)? {
+                    more.push([mid, x]);
+                }
+            }
+        }
+        if more.is_empty() {
+            break c;
+        }
+        at.extend(more);
+        at.sort_by(|p, q| p[0].total_cmp(&q[0]));
+    };
+    // a cell at its least may still have a coefficient that is not positive: it takes the wanted value
+    // at its Greville abscissa, which is positive
+    let sites: Vec<f64> = c
+        .knots()
+        .windows(3)
+        .skip(1)
+        .map(|w| w.iter().sum::<f64>() / 3.0)
+        .collect();
+    for (p, u) in c.cpts_mut().iter_mut().zip(sites) {
+        if !(p.x > 0.0) {
+            if let Some(x) = wanted(u)? {
+                p.x = x;
+            }
+        }
+    }
+    Ok(c)
+}
+
+/// The value and slope at `u` of a spline of [`length_through`] or [`alpha_through`].
 fn pull_at(c: &Curve, u: f64) -> Result<[f64; 2]> {
     let d = c.derivs(u, Side::Right, 1)?;
     match d.as_slice() {
@@ -2316,24 +2448,30 @@ impl SidePlan {
                 (v.pull() - p.pull()) / (v.u - p.u),
                 (q.pull() - w.pull()) / (q.u - w.u),
             );
-            let (sv, sw) = (slope / v.across, slope / w.across);
             if let Some(x) = slopes.get_mut(i) {
-                x[1] = sv;
+                x[1] = slope;
             }
             if let Some(x) = slopes.get_mut(next) {
-                x[0] = sw;
+                x[0] = slope;
             }
         }
         let mut pulls = Vec::new();
         for ((&(first, end), places), ends) in reaches.iter().zip(&known).zip(&slopes) {
+            let c = self.alpha_over(first..end, places, *ends)?;
+            let (lo, hi) = c.param_bounds();
             if let Some(e) = self.starts.get_mut(first) {
-                e.alpha_slope = ends[0];
+                e.alpha_slope = pull_at(&c, lo)?[1];
             }
             if let Some(e) = self.ends.get_mut(end - 1) {
-                e.alpha_slope = -ends[1];
+                e.alpha_slope = -pull_at(&c, hi)?[1];
             }
-            pulls.push((first, end, pull_through(places, *ends)?));
+            pulls.push((first, end, c));
         }
+        // a knot put beside one of `α`'s goes on it
+        self.places
+            .extend(pulls.iter().flat_map(|(_, _, c)| c.knots()));
+        self.places.sort_by(f64::total_cmp);
+        self.places.dedup();
         // the cuts inside a reach take its value and slope, as vertices; those of one field to the
         // side's order are then passed by their run (`run_values`)
         for (first, end, c) in &pulls {
@@ -2353,6 +2491,52 @@ impl SidePlan {
         }
         self.pulls = pulls;
         run_values(self)
+    }
+
+    /// `α` over the reach of the stretches `reach`, from what is `known` at its ends and at the lines
+    /// inside, and the pull's slopes `ends` at its ends (module notes, The length between the lines).
+    fn alpha_over(&self, reach: Range<usize>, known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
+        let missing = || invalid("a stretch without its rows");
+        let rows = self.rows.get(reach.clone()).ok_or_else(missing)?;
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+            return Err(missing());
+        };
+        let ([a, inner @ .., b], [pa, pb]) = (known, ends) else {
+            return Err(invalid("a pull with no values"));
+        };
+        let length = length_through(known, ends)?;
+        let wanted = |u: f64| -> Result<Option<f64>> {
+            let r = rows
+                .iter()
+                .find(|r| u <= r.bounds().1)
+                .ok_or_else(missing)?;
+            let Ok(f) = Frame::of(&r.at(u, false)?) else {
+                return Ok(None);
+            };
+            Ok(Some(
+                pull_at(&length, u)?[0] / PullAt::new(u, 0.0, &f).across,
+            ))
+        };
+        let mut at = vec![[a.u, a.alpha]];
+        for k in inner {
+            if let Some(x) = wanted(k.u)? {
+                at.push([k.u, x]);
+            }
+        }
+        at.push([b.u, b.alpha]);
+        let slopes = [
+            a.slope(pa, across_slope(first, false)?),
+            b.slope(pb, across_slope(last, true)?),
+        ];
+        let span = self
+            .fades
+            .get(reach)
+            .unwrap_or(&[])
+            .iter()
+            .flatten()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        alpha_through(at, slopes, SETTLE * SETTLE * span, &self.places, &wanted)
     }
 
     /// Whether the two stretches meeting at vertex `k` read one field there: one cross derivative

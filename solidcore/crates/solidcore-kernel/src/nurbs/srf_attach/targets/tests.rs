@@ -5,7 +5,7 @@
 //! [`super::super::corner`]'s tests.
 
 use super::*;
-use crate::nurbs::srf_attach::field::{plane, Sense};
+use crate::nurbs::srf_attach::field::{plane, sphere, Sense};
 
 /// A straight edge from `a` to `b`, cubic.
 fn line(a: Vec3, b: Vec3) -> Curve {
@@ -526,6 +526,96 @@ fn a_followed_pull_takes_the_free_row_all_along_the_side() {
         for (p, q) in along.pieces.iter().zip(&unread.pieces) {
             for (x, y) in p.rows.iter().zip(&q.rows) {
                 assert_eq!(x.cpts(), y.cpts(), "G{order}: as with no line there");
+            }
+        }
+    }
+}
+
+/// The row keeps its length where the edge's speed changes inside a cell (module notes, The length
+/// between the lines): a straight edge on the plane z = 0 whose handles, the ways from its ends to its
+/// next control points, are 0.02 and 0.5 of it, so its speed grows 25 times, on a side of two cells. The
+/// free row is square to it and of one length, so the pull is that length all along, to [`OFF`] of it
+/// (a tenth more between the places read), and its own at the ends. The rows of a part and of its scaled
+/// copy have the same knots. A handle of a millionth, where `α` changes more in a least cell than its
+/// spline can follow, still gives rows that leave the neighbour.
+#[test]
+fn a_followed_pull_keeps_its_length_where_the_edge_changes_speed() {
+    let rows = |k: f64, [a, b]: [f64; 2], order: usize| {
+        let pts = [0.0, a, 1.0 - b, 1.0]
+            .map(|x| CPoint::from_point(Vec3::X * (k * x)))
+            .to_vec();
+        let e = Curve::new(pts, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let f = plane(&e, Vec3::Z, Sense::Natural, 2).unwrap();
+        let row = Vec3::Z * (0.2 * k);
+        let side = SideInput {
+            pieces: &[piece(&f, [0.0, 2.0])],
+            order,
+            vertices: &[vertex(row), vertex(row)],
+            corners: [false, false],
+            lines: &[1.0],
+        };
+        let mut plan = side_plan(&side, None).unwrap();
+        plan.follow(&[1.0], &mut |_| Ok(row)).unwrap();
+        side_rows(&plan, [None, None], None).unwrap().pieces[0].clone()
+    };
+    for order in [1, 2] {
+        for handles in [[0.02, 0.5], [0.5, 0.02]] {
+            let mut knots: Option<Vec<f64>> = None;
+            for k in [0.1, 1.0, 1000.0] {
+                let made = rows(k, handles, order);
+                for i in 0..=1000 {
+                    let u = f64::from(i) / 500.0;
+                    let part = cross(&made, u).length() / (0.2 * k);
+                    let most = if i % 1000 == 0 { 1e-12 } else { 1.1 * OFF };
+                    assert!(
+                        (part - 1.0).abs() <= most,
+                        "G{order}, {handles:?}, size {k}: {part} of the row at {u}"
+                    );
+                }
+                let mine = made.rows[1].knots().to_vec();
+                assert_eq!(*knots.get_or_insert_with(|| mine.clone()), mine, "size {k}");
+            }
+        }
+        let made = rows(1.0, [1e-6, 0.5], order);
+        for i in 0..=1000 {
+            let u = f64::from(i) / 500.0;
+            assert!(cross(&made, u).length() > 0.0, "G{order} at {u}");
+        }
+    }
+}
+
+/// [`across_slope`] is the derivative of `|n| / |E'|` along the side, from inside at both ends, of a
+/// rational edge on a plane and a sphere: against the difference quotient over `1e-6` of
+/// the edge, whose own error is that times the second derivative, a few times the length.
+#[test]
+fn the_slope_of_the_length_is_its_derivative() {
+    let e = Curve::new(
+        vec![
+            CPoint::new(1.0, 0.0, 0.0, 1.0),
+            CPoint::new(0.7, 0.7, 0.0, 0.7),
+            CPoint::new(0.0, 2.0, 0.0, 2.0),
+        ],
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    for order in [1, 2] {
+        for f in [
+            plane(&e, Vec3::Z, Sense::Natural, order).unwrap(),
+            sphere(&e, Vec3::ZERO, Sense::Natural, order).unwrap(),
+        ] {
+            let rows = Rows::of(&piece(&f, [0.0, 1.0]), order).unwrap();
+            let across = |u: f64| {
+                let f = Frame::of(&rows.at(u, false).unwrap()).unwrap();
+                PullAt::new(u, 0.0, &f).across
+            };
+            for (at_end, a, b) in [(false, 0.0, 1e-6), (true, 1.0 - 1e-6, 1.0)] {
+                let slope = across_slope(&rows, at_end).unwrap();
+                let want = (across(b) - across(a)) / (b - a);
+                assert!(
+                    (slope - want).abs() < 1e-4 * across(a),
+                    "G{order}, {at_end}: {slope}, not {want}"
+                );
             }
         }
     }
