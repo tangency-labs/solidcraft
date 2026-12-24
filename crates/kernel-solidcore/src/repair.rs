@@ -20,7 +20,8 @@
 //!    edge's, stays as it was.
 //! 3. A loop of free edges no pair explains is a missing face: Patch on that loop is offered (and
 //!    made, and sewn in, when asked), planar only where the faces around it are that plane; where
-//!    they are curved the patch meets them tangent (G1). Extending the neighbours is not done.
+//!    they are curved the patch meets them tangent (G1). Loops in one plane, one around the others,
+//!    are the edges of one flat face with holes. Extending the neighbours is not done.
 //!
 //! Past step 0, nothing is moved: a face rebuilt keeps its surface, a sewn edge keeps its curve (SMLib keeps
 //! one of the pair), a patch is a new face. What was done comes back in [`RepairReport`].
@@ -226,6 +227,45 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         }
         None => std::borrow::Cow::Borrowed(body_step0c),
     };
+    let body_step0d: &Body = &body;
+
+    // 0e. A part SMLib takes whose check still fails a face loop (`SmTrimmingTools::Test #3`
+    // bad orientation, `#4` zero area): a slit loop removed, a face's one outer loop put first,
+    // no geometry moved (#34348). Part of the repair itself, not of the heal `heal_first` asks
+    // for: it runs either way.
+    let own = report
+        .seam_healed
+        .as_ref()
+        .map(|s| s.check.as_ref())
+        .or_else(|| report.cusp_healed.as_ref().map(|c| c.check.as_ref()))
+        .or_else(|| report.gap_repaired.as_ref().map(|g| g.check.as_ref()))
+        .or_else(|| report.healed.as_ref().map(|h| h.check.as_ref()));
+    let loops_healed = if body_step0d.smlib().is_ok() && own.is_none_or(|c| c.is_some()) {
+        match crate::tolerance_heal::heal_face_loops(body_step0d, own.flatten()) {
+            Ok(healed) => healed,
+            Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+            Err(KernelError::Internal(e)) => {
+                log::warn!(target: "repair", "the face loop heal failed: kernel internal error: {e}");
+                if report.heal_failed.is_none() {
+                    report.heal_failed = Some(format!("kernel internal error: {e}"));
+                }
+                None
+            }
+            Err(e) => {
+                log::debug!(target: "repair", "the face loop heal could not run: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let body = match loops_healed {
+        Some((repaired, loop_report)) => {
+            report.loop_healed = Some(loop_report);
+            std::borrow::Cow::Owned(repaired)
+        }
+        None => std::borrow::Cow::Borrowed(body_step0d),
+    };
     let body: &Body = &body;
 
     // 0a. A closed solid proved inside out (a negative volume, #21738), healed as step 0 says,
@@ -275,11 +315,12 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     // Compute holes from the post-stitch free edges: stitch_no_worse can close additional
     // unpaired free edges that lie within its stitch tolerance.
     let remaining = if pairs.is_empty() { free } else { free_edges(current.record())? };
-    for l in &loops_of(current.record(), &remaining) {
+    let loops = loops_of(current.record(), &remaining);
+    for l in &loops {
         report.holes.push(hole(current.record(), l));
     }
     if opts.patch_holes && !report.holes.is_empty() {
-        let (patched, post_gap) = patch_holes(current, &mut report.holes, opts.gap)?;
+        let (patched, post_gap) = patch_holes(current, &loops, &mut report.holes, opts.gap)?;
         current = patched;
         merge_gap_report(&mut report.gap_repaired, post_gap);
     }
@@ -309,6 +350,10 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
                     }
                     if !gap_refused.is_empty() {
                         RepairRefusal::GapRepairRefused { check, refused: gap_refused }.into()
+                    } else if crate::tolerance_heal::only_loop_failures(&check) {
+                        // what is left is face loops the loop heal could not fix: said so, with
+                        // what to do (#34348)
+                        RepairRefusal::LoopsLeft(check).into()
                     } else {
                         RepairRefusal::CheckFails(check).into()
                     }
@@ -329,9 +374,10 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         let changed_after_heal = report.reoriented || !report.rebuilt.is_empty() || !report.sewn.is_empty() || report.holes.iter().any(|h| h.patched);
         report.check = if !changed_after_heal {
             report
-                .seam_healed
+                .loop_healed
                 .as_ref()
-                .map(|s| s.check.clone())
+                .map(|l| l.check.clone())
+                .or_else(|| report.seam_healed.as_ref().map(|s| s.check.clone()))
                 .or_else(|| report.cusp_healed.as_ref().map(|c| c.check.clone()))
                 .or_else(|| report.gap_repaired.as_ref().map(|g| g.check.clone()))
                 .or_else(|| report.healed.as_ref().map(|h| h.check.clone()))
@@ -875,11 +921,34 @@ fn merge_gap_report(slot: &mut Option<crate::GapRepair>, next: Option<crate::Gap
 }
 
 /// `body` with each hole patched (Patch on its loop, at its continuity) and the patches sewn in
-/// along the hole's own edges; a hole whose patch fails keeps why.
-fn patch_holes(body: Body, holes: &mut [Hole], repair_gap: f64) -> Result<(Body, Option<crate::GapRepair>)> {
+/// along the hole's own edges; a hole whose patch fails keeps why. `loops` are the holes' edges, one
+/// for one. A flat loop around others in its plane bounds one face with them
+/// ([`crate::fill::holed_loops`]): a patch on each loop alone would cover the inner ones twice.
+fn patch_holes(body: Body, loops: &[Vec<u32>], holes: &mut [Hole], repair_gap: f64) -> Result<(Body, Option<crate::GapRepair>)> {
     let mut patches = Vec::new();
     let mut tol = body.tolerance();
-    for h in holes.iter_mut() {
+    let edges: Vec<Vec<usize>> = loops.iter().map(|l| l.iter().map(|&e| e as usize).collect()).collect();
+    let mut together = std::collections::HashSet::new();
+    for group in crate::fill::holed_loops(&body, &edges)? {
+        let made = crate::fill::patch_holed_loop(&body, &group);
+        for &k in &group.loops {
+            together.insert(k);
+            let Some(h) = holes.get_mut(k) else { continue };
+            h.continuity = Continuity::G0;
+            match &made {
+                Ok(_) => h.patched = true,
+                Err(e) => h.why = Some(e.to_string()),
+            }
+        }
+        if let Ok(p) = made {
+            tol = tol.max(largest_tolerance(p.record()));
+            patches.push(p);
+        }
+    }
+    for (k, h) in holes.iter_mut().enumerate() {
+        if together.contains(&k) {
+            continue;
+        }
         let spec = crate::PatchSpec { continuity: h.continuity, ..crate::PatchSpec::default() };
         match crate::patch_edges_with(&body, &h.edges, &spec) {
             Ok(p) => {
@@ -976,6 +1045,83 @@ mod tests {
         assert!(report.closed && report.modelling, "{report:?}");
         assert_eq!(report.faces, [5, 6]);
         assert!((measure(&fixed).unwrap().volume - 6000.0).abs() < 1e-6);
+    }
+
+    /// `solid` without its faces at `gone`, repaired with its holes patched: the solid again, each
+    /// missing face one face. The area is checked too: a face covered twice adds to it.
+    #[track_caller]
+    fn comes_back(solid: &Body, gone: &[[f64; 3]], holes: usize) {
+        let want = measure(solid).unwrap();
+        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::picked_face(solid, v3(*p)).unwrap()).collect();
+        let kept: Vec<Vec3> = (0..solid.face_count()).filter(|f| !gone.contains(f)).map(|f| on_face(solid, f)).collect();
+        let open = copy_faces(solid, &kept).unwrap();
+        assert_eq!(open.face_count() + gone.len(), solid.face_count());
+        let (fixed, report) = repair(&open, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
+        assert_eq!(report.holes.len(), holes, "{report:?}");
+        assert!(report.holes.iter().all(|h| h.patched && h.why.is_none() && h.continuity == Continuity::G0), "{report:?}");
+        assert!(report.closed && report.modelling && report.check.is_none(), "{report:?}");
+        assert_eq!(fixed.face_count(), solid.face_count());
+        let got = measure(&fixed).unwrap();
+        assert!((got.volume - want.volume).abs() < 1e-6 * want.volume, "volume {} against {}", got.volume, want.volume);
+        assert!((got.area - want.area).abs() < 1e-6 * want.area, "area {} against {}", got.area, want.area);
+    }
+
+    /// A point inside face `f`, off its edges: the middle of its largest display triangle.
+    fn on_face(body: &Body, f: usize) -> Vec3 {
+        let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-4)).unwrap();
+        let of = m.triangles.iter().zip(&m.tri_face).filter(|(_, g)| **g as usize == f).filter_map(|(t, _)| m.tri(t));
+        let [a, b, c] = of.max_by(|x, y| (x[1] - x[0]).cross(x[2] - x[0]).len().total_cmp(&(y[1] - y[0]).cross(y[2] - y[0]).len())).unwrap();
+        (a + b + c) / 3.0
+    }
+
+    fn cut(a: &Body, b: &Body) -> Body {
+        crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap()
+    }
+
+    fn bore(x: f64, y: f64, z: f64, r: f64, h: f64) -> Body {
+        crate::cylinder(Vec3::new(x, y, z), Vec3::Z, r, h).unwrap()
+    }
+
+    /// #37221: a plate with a hole and no bottom came back closed with the bottom drawn over the hole and
+    /// a dome in it: 3689.35 mm³ instead of 20·20·10 − 9π·10 = 3717.26.
+    #[test]
+    fn a_missing_flat_face_with_holes_comes_back_as_one_face() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let plate = cut(&block, &bore(10.0, 10.0, -1.0, 3.0, 12.0));
+        let v = measure(&plate).unwrap().volume;
+        assert!((v - (4000.0 - 90.0 * std::f64::consts::PI)).abs() < 1e-6, "{v}");
+        comes_back(&plate, &[[1.0, 1.0, 0.0]], 2);
+        // Both ends gone: the bore is a piece of its own.
+        comes_back(&plate, &[[1.0, 1.0, 0.0], [1.0, 1.0, 10.0]], 4);
+        // Two holes, one of them blind and square.
+        let two = cut(&cut(&block, &bore(5.0, 5.0, -1.0, 2.0, 12.0)), &box_solid(Vec3::new(11.0, 11.0, -1.0), Vec3::new(16.0, 17.0, 6.0)).unwrap());
+        comes_back(&two, &[[1.0, 1.0, 0.0]], 3);
+        // A round tube, and a hole a hair from its outer rim.
+        let tube = cut(&bore(0.0, 0.0, 0.0, 10.0, 10.0), &bore(0.0, 0.0, -1.0, 6.0, 12.0));
+        comes_back(&tube, &[[8.0, 0.0, 0.0]], 2);
+        comes_back(&cut(&bore(0.0, 0.0, 0.0, 10.0, 10.0), &bore(8.99, 0.0, -1.0, 1.0, 12.0)), &[[0.0, 0.0, 0.0]], 2);
+        // Round tubes with thin walls, the bore's seam turned from the outside's: the bore was read as
+        // outside the rim round it, and both were covered.
+        for (wall, turn) in [(1.8, 0.19635), (1.0, 0.1), (0.5, 1.0)] {
+            let core = transform(&bore(0.0, 0.0, -1.0, 100.0 - wall, 32.0), Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn).unwrap();
+            let tube = cut(&bore(0.0, 0.0, 0.0, 100.0, 30.0), &core);
+            comes_back(&tube, &[[100.0 - wall / 2.0, 0.0, 0.0]], 2);
+        }
+        // Turned about x by the angle whose cosine is 0.8, and away from the origin.
+        let turned = transform(&plate, Vec3::ZERO, Vec3::ZERO, Vec3::X, (0.6_f64).det_asin()).unwrap();
+        let away = transform(&turned, Vec3::new(100.0, 200.0, 300.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        comes_back(&away, &[[101.0, 200.8, 300.6]], 2);
+    }
+
+    /// A missing flat face around a pin that stands in its bore: the pin's end is a face of its own.
+    #[test]
+    fn a_pin_in_a_missing_faces_bore_gets_its_own_end() {
+        let plate = cut(&box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap(), &bore(10.0, 10.0, -1.0, 6.0, 8.0));
+        let pinned = crate::boolean(&plate, &bore(10.0, 10.0, 0.0, 3.0, 8.0), crate::BoolOp::Union).unwrap().unwrap();
+        let v = measure(&pinned).unwrap().volume;
+        assert!((v - (4000.0 - 7.0 * 27.0 * std::f64::consts::PI)).abs() < 1e-6, "{v}");
+        comes_back(&pinned, &[[1.0, 1.0, 0.0]], 2);
+        comes_back(&pinned, &[[1.0, 1.0, 0.0], [10.0, 10.0, 0.0]], 3);
     }
 
     /// Repair Part says "nothing to repair" only of a part SMLib's check ran on and passed: a
@@ -2091,5 +2237,158 @@ mod tests {
         assert!(crate::validation::failing_check(&repaired).unwrap().passed(), "check passes after repair");
         let vol = measure(&repaired).unwrap().volume;
         assert!((vol - want_vol).abs() <= 1e-4 * want_vol, "{vol} vs {want_vol}");
+    }
+
+    /// The index of `r`'s face whose every edge lies at height `z`.
+    fn face_at_height(r: &b::Brep, z: f64) -> usize {
+        (0..r.faces.len())
+            .find(|&f| {
+                r.faces[f].loops.iter().all(|l| match l {
+                    b::Loop::Edges { edges } => {
+                        edges.iter().all(|u| r.edges[u.edge as usize].vertices.iter().all(|&v| (r.vertices[v as usize].point[2] - z).abs() < 1e-9))
+                    }
+                    b::Loop::Vertex { .. } => false,
+                })
+            })
+            .expect("a face at that height")
+    }
+
+    /// #34348: a STEP part the import flagged for repair failed SMLib's check at face loops (test
+    /// #3, bad orientation, and #4, zero area: a loop of no area fails both), and Repair Part
+    /// refused it as nothing it fixes. A slit (a loop that runs along an edge and back, an edge
+    /// no other face uses) encloses nothing: the repair removes it, the shape unchanged.
+    #[test]
+    fn a_face_loop_of_no_area_is_removed_and_the_part_passes_the_check() {
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut r = good.record().clone();
+        let top = face_at_height(&r, 10.0);
+        let b::Surface::Plane { origin, u_axis, v_axis } = r.faces[top].surface.clone() else { panic!("a box's top is a plane") };
+        let uv = |p: [f64; 3]| {
+            let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+            let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            [dot(d, u_axis) / dot(u_axis, u_axis), dot(d, v_axis) / dot(v_axis, v_axis)]
+        };
+        let tolerance = r.vertices[0].tolerance;
+        let (a, c) = ([3.0, 5.0, 10.0], [7.0, 5.0, 10.0]);
+        let first = u32::try_from(r.vertices.len()).unwrap();
+        r.vertices.push(b::Vertex { point: a, tolerance });
+        r.vertices.push(b::Vertex { point: c, tolerance });
+        let edge = u32::try_from(r.edges.len()).unwrap();
+        let slit = u32::try_from(r.faces[top].loops.len()).unwrap();
+        let face = u32::try_from(top).unwrap();
+        r.edges.push(b::Edge {
+            curve: b::Curve::Line { start: a, end: c },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [first, first + 1],
+            tolerance: r.edges[0].tolerance,
+            uses: vec![
+                b::EdgeUseRef { face, r#loop: slit, position: 0, upper: false },
+                b::EdgeUseRef { face, r#loop: slit, position: 1, upper: true },
+            ],
+        });
+        let pcurve = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(a), uv(c)] };
+        r.faces[top].loops.push(b::Loop::Edges {
+            edges: vec![b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone() }, b::OrientedEdge { edge, forward: false, pcurve }],
+        });
+        let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
+        assert!(bad.smlib_refusal().is_none(), "SMLib takes the part");
+        let before = crate::validation::failing_check(&bad).unwrap().into_failure().expect("the check fails the slit");
+        assert!(
+            before.tests.iter().all(|t| t.name.starts_with("SmTrimmingTools::Test #3") || t.name.starts_with("SmTrimmingTools::Test #4")),
+            "{before}"
+        );
+
+        let (fixed, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let healed = report.loop_healed.as_ref().expect("the loop heal ran");
+        assert_eq!((healed.dropped_loops, healed.reordered_faces), (1, 0), "{healed:?}");
+        assert_eq!(healed.failed, [before.failures, 0], "{healed:?}");
+        assert!(report.changed() && report.closed && report.modelling && report.check.is_none(), "{report:?}");
+        assert_eq!((fixed.face_count(), fixed.edge_count(), fixed.vertex_count()), (6, 12, 8), "a box again");
+        assert!((measure(&fixed).unwrap().volume - 1000.0).abs() < 1e-9);
+        assert!(crate::validation::failing_check(&fixed).unwrap().passed());
+        // Repaired, nothing is left to repair.
+        let opts = RepairOptions { gap: 0.2, patch_holes: false, heal_first: true };
+        assert_eq!(repair(&fixed, &opts).unwrap_err(), KernelError::Repair(RepairRefusal::NothingToRepair));
+    }
+
+    /// #34348: a vertex loop the face already had at a slit's end is not the slit's: removing
+    /// the slit keeps it and its vertex, so the face is left failing the check, not emptied.
+    #[test]
+    fn a_slit_removed_keeps_a_vertex_loop_already_at_its_end() {
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut r = good.record().clone();
+        let top = face_at_height(&r, 10.0);
+        let b::Surface::Plane { origin, u_axis, v_axis } = r.faces[top].surface.clone() else { panic!("a box's top is a plane") };
+        let uv = |p: [f64; 3]| {
+            let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+            let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            [dot(d, u_axis) / dot(u_axis, u_axis), dot(d, v_axis) / dot(v_axis, v_axis)]
+        };
+        let tolerance = r.vertices[0].tolerance;
+        let (a, c) = ([3.0, 5.0, 10.0], [7.0, 5.0, 10.0]);
+        let first = u32::try_from(r.vertices.len()).unwrap();
+        r.vertices.push(b::Vertex { point: a, tolerance });
+        r.vertices.push(b::Vertex { point: c, tolerance });
+        let edge = u32::try_from(r.edges.len()).unwrap();
+        let slit = u32::try_from(r.faces[top].loops.len()).unwrap();
+        let face = u32::try_from(top).unwrap();
+        r.edges.push(b::Edge {
+            curve: b::Curve::Line { start: a, end: c },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [first, first + 1],
+            tolerance: r.edges[0].tolerance,
+            uses: vec![
+                b::EdgeUseRef { face, r#loop: slit, position: 0, upper: false },
+                b::EdgeUseRef { face, r#loop: slit, position: 1, upper: true },
+            ],
+        });
+        let pcurve = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(a), uv(c)] };
+        r.faces[top].loops.push(b::Loop::Edges {
+            edges: vec![b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone() }, b::OrientedEdge { edge, forward: false, pcurve }],
+        });
+        r.faces[top].loops.push(b::Loop::Vertex { vertex: first });
+        let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
+        let before = crate::validation::failing_check(&bad).unwrap().into_failure().expect("the check fails the slit");
+
+        // The vertex loop is not the slit's: it stays, and the check still refuses it (a loop of no
+        // area that is no slit is left as it was). Deleting it with the slit's ends passed the check.
+        let left = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap_err();
+        let KernelError::Repair(RepairRefusal::LoopsLeft(after)) = left else { panic!("{left:?} {before}") };
+        assert!(
+            after.tests.iter().all(|t| t.name.starts_with("SmTrimmingTools::Test #3") || t.name.starts_with("SmTrimmingTools::Test #4")),
+            "{after}"
+        );
+    }
+
+    /// #34348: a face whose hole is listed before its outer loop fails SMLib's check (the first
+    /// loop must be the outer one). The repair lists the outer loop first and changes nothing else.
+    #[test]
+    fn a_face_whose_outer_loop_is_not_first_has_it_put_first() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let pin = crate::cylinder(Vec3::new(10.0, 10.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 12.0).unwrap();
+        let plate = crate::boolean(&block, &pin, crate::BoolOp::Cut).unwrap().expect("a plate with a hole");
+        let mut r = plate.record().clone();
+        let top = face_at_height(&r, 10.0);
+        assert_eq!(r.faces[top].loops.len(), 2, "the top has its edge and the hole");
+        r.faces[top].loops.swap(0, 1);
+        let face = u32::try_from(top).unwrap();
+        for e in &mut r.edges {
+            for u in &mut e.uses {
+                if u.face == face {
+                    u.r#loop = 1 - u.r#loop;
+                }
+            }
+        }
+        let want = measure(&plate).unwrap().volume;
+        let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
+        let before = crate::validation::failing_check(&bad).unwrap().into_failure().expect("the check fails the hole listed first");
+        let (fixed, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let healed = report.loop_healed.as_ref().expect("the loop heal ran");
+        assert_eq!((healed.dropped_loops, healed.reordered_faces), (0, 1), "{healed:?} {before}");
+        assert!(report.check.is_none(), "{report:?}");
+        assert_eq!((fixed.face_count(), fixed.edge_count()), (plate.face_count(), plate.edge_count()));
+        assert!((measure(&fixed).unwrap().volume - want).abs() < 1e-9 * want);
     }
 }

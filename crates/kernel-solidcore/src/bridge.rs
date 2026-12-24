@@ -36,18 +36,32 @@ pub use solidcraft_kernel_api::op_values::Frame;
 /// chain may close. Each is an edge of the body's record (its index) with whether the chain runs
 /// along it. Used with [`frames`], whose chain must be a chain of one face's own edges.
 pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
+    chain_picked(body, at).map(|(chain, _)| chain)
+}
+
+/// [`chain`], with the edge each point picked (its index in the body's edge order), one per point
+/// in `at`: what a caller that names an edge by its pick finds in the chain.
+pub fn chain_picked(body: &Body, at: &[Vec3]) -> Result<(Chain, Vec<usize>)> {
     body.require_brep("blend")?;
     if at.is_empty() || at.len() > 10_000 || at.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid("pick 1 to 10000 points on the edges of a chain".into()));
     }
     let r = body.record();
+    let mut picked: Vec<usize> = Vec::with_capacity(at.len());
     let mut pool: Vec<usize> = Vec::new();
-    for p in at {
+    // Each picked edge's number in the pick (from 1, its first pick), for a refusal to name it.
+    let mut number: Vec<usize> = Vec::new();
+    for (k, p) in at.iter().enumerate() {
         let e = crate::surfaces::edge_near(body, *p).ok_or_else(|| KernelError::Invalid("no edge near a picked point".to_string()))?;
+        picked.push(e);
         if !pool.contains(&e) {
             pool.push(e);
+            number.push(k + 1);
         }
     }
+    // Each edge once, as the chain is made of them; `picked` stays one per point.
+    let distinct = pool.clone();
+    let numbered = |e: usize| distinct.iter().position(|x| *x == e).and_then(|i| number.get(i).copied()).unwrap_or(0);
     let ends = |e: usize| r.edges.get(e).map(|x| x.vertices).ok_or_else(|| KernelError::Invalid("an edge reference".into()));
     let first = pool.remove(0);
     let mut chain = vec![(first, true)];
@@ -69,9 +83,92 @@ pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
         chain.insert(0, (e, forward));
     }
     if !pool.is_empty() {
-        return Err(KernelError::Invalid("the picked edges do not run on from one another".into()));
+        return Err(KernelError::Invalid(not_running_on(r, &chain, [start, end], &pool, &distinct, numbered)));
     }
-    Ok(chain)
+    Ok((chain, picked))
+}
+
+/// The open loop edge `edge` of `body` (the record's edge index, which is the display's) lies on
+/// (the open-loop pick): when `edge` bounds one face (an edge
+/// of a sheet's boundary, or of a hole in it), every edge that bounds one face and runs on from it,
+/// vertex by vertex, round to it again, `edge` first and then in order round the loop. `None` when
+/// `edge` bounds two faces or none, when the open edges at a vertex on the way branch (more than
+/// two meet) or end (the loop does not close), and for a mesh body: the pick is then the edge
+/// alone. Read from the record's topology alone (each edge's uses and end vertices).
+pub fn open_loop_of_edge(body: &Body, edge: usize) -> Option<Vec<usize>> {
+    if body.is_mesh() {
+        return None;
+    }
+    let r = body.record();
+    if r.edges.get(edge).is_none_or(|x| x.uses.len() != 1) {
+        return None;
+    }
+    // Each vertex's open edges: an edge closed on one vertex is listed there twice.
+    let mut at: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    for (e, x) in r.edges.iter().enumerate().filter(|(_, x)| x.uses.len() == 1) {
+        for v in x.vertices {
+            at.entry(v).or_default().push(e);
+        }
+    }
+    let [start, mut v] = r.edges.get(edge)?.vertices;
+    // The walk checks each vertex it passes; the one it starts and ends at is checked here.
+    if at.get(&start).is_none_or(|x| x.len() != 2) {
+        return None;
+    }
+    let mut out = vec![edge];
+    let mut prev = edge;
+    // Each step takes a new edge, so the walk ends within the edge count.
+    while v != start {
+        let next = match at.get(&v).map(Vec::as_slice) {
+            Some(&[a, b]) if a == prev => b,
+            Some(&[a, b]) if b == prev => a,
+            _ => return None,
+        };
+        if out.contains(&next) || out.len() >= r.edges.len() {
+            return None;
+        }
+        out.push(next);
+        let [p, q] = r.edges.get(next)?.vertices;
+        v = if p == v { q } else { p };
+        prev = next;
+    }
+    Some(out)
+}
+
+/// The refusal of picked edges that do not run on from one another (#35276): which two picked
+/// edges (numbered from 1 in the order picked) stop short of each other, how far apart their ends
+/// are, and, when unpicked edges of the body join them across that gap, that picking those joins
+/// them. A left-over edge that meets the run at one of its corners is named as a fork instead.
+fn not_running_on(r: &Brep, chain: &Chain, ends: [u32; 2], rest: &[usize], picked: &[usize], numbered: impl Fn(usize) -> usize) -> String {
+    const PLAIN: &str = "the picked edges do not run on from one another";
+    // A left-over edge that starts at a corner the run already passes through is a fork, not a
+    // gap: the nearest run end is then a whole edge away, and no edge between them is missing.
+    let on_run = |v: u32| chain.iter().any(|(e, _)| r.edges.get(*e).is_some_and(|x| x.vertices.contains(&v)));
+    if let Some(&fork) = rest.iter().find(|e| r.edges.get(**e).is_some_and(|x| x.vertices.iter().any(|v| on_run(*v)))) {
+        return format!(
+            "{PLAIN}: picked edge {} (numbered from 1 in the order picked) forks off at a corner where two of the others already meet",
+            numbered(fork)
+        );
+    }
+    let Ok(Some(gap)) = solidcore_ops::pick::chain_gap(r, ends, rest, picked) else { return PLAIN.into() };
+    let run_end = if gap.end == 0 { chain.first() } else { chain.last() };
+    let Some(&(near, _)) = run_end else { return PLAIN.into() };
+    let (mut a, mut b) = (numbered(near), numbered(gap.edge));
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let mut text = format!("{PLAIN}: picked edges {a} and {b} (numbered from 1 in the order picked) end {} mm apart", mm(gap.distance));
+    match gap.between.len() {
+        0 => {}
+        1 => text.push_str("; the body's edge between them is not picked: pick it too to join them"),
+        n => text.push_str(&format!("; the body's {n} edges between them are not picked: pick them too to join them")),
+    }
+    text
+}
+
+/// A length in mm for a message: to the thousandth, or in two significant figures below that.
+fn mm(v: f64) -> String {
+    if v >= 0.001 { format!("{v:.3}") } else { format!("{v:.1e}") }
 }
 
 /// The edges of `body` a path, rail or boundary pick of edges `edges` (the record's edge indices,
@@ -458,7 +555,7 @@ struct Support {
 
 /// What reading one station hands on to the next: the station's parameters (the hint for the
 /// next projection, which keeps the search on the same side of a periodic or split surface) and
-/// the finite-difference step that worked.
+/// the initial finite-difference step.
 struct Walk {
     hint: Option<[f64; 2]>,
     step: f64,
@@ -590,7 +687,6 @@ impl Support {
         // against the leave direction: the curvature vector is the same either way, the change of
         // curvature turns round with the direction of travel.
         let bend_change = if t.dot(w) < 0.0 { -bend_change } else { bend_change };
-        walk.step = h;
         Ok((Frame { p, leave: w, bend, bend_change }, n))
     }
 }
