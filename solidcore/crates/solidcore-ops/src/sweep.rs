@@ -5130,6 +5130,158 @@ mod tests {
         }
     }
 
+    /// `section`, of lines at one x, turned by `degrees` about the x axis.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test turns its input, within rounding"
+    )]
+    fn turned(mut section: Vec<Curve>, degrees: f64) -> Vec<Curve> {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let turn = |p: &mut [f64; 3]| {
+            let [x, y, z] = *p;
+            *p = [x, cos * y - sin * z, sin * y + cos * z];
+        };
+        for curve in &mut section {
+            if let Curve::Line { start, end } = curve {
+                turn(start);
+                turn(end);
+            }
+        }
+        section
+    }
+
+    /// Turning every section alike turns the loft with them, so the groove whose sides cross (the
+    /// test above) is refused at every angle, and the open one has one volume at every angle. So
+    /// has the step whose edge turns round with its walls leaving to opposite sides, 6104 mm³ as
+    /// in its own test.
+    #[test]
+    fn a_loft_whose_flat_wall_turns_round_is_judged_alike_at_every_angle() {
+        let groove = |width: f64, degrees: f64| -> Vec<Vec<Curve>> {
+            [(0.0, 10.0), (30.0, width), (60.0, width)]
+                .into_iter()
+                .map(|(x, w)| turned(grooved(x, w, 15.0, 0.0), degrees))
+                .collect()
+        };
+        let step = |degrees: f64| -> Vec<Vec<Curve>> {
+            [(0.0, 8.0, 5.0), (30.0, 12.0, 7.0), (60.0, 8.0, 5.0)]
+                .into_iter()
+                .map(|(x, w, h)| {
+                    let corners = [
+                        [0.0, 0.0],
+                        [10.0, 0.0],
+                        [10.0, h],
+                        [w, h],
+                        [w, 10.0],
+                        [0.0, 10.0],
+                    ];
+                    turned(outline(x, &corners), degrees)
+                })
+                .collect()
+        };
+        let volume = |sections: &[Vec<Curve>]| {
+            let body = loft(sections, 2, true).expect("nothing crosses");
+            body.volume(1.0e-3).expect("volume")
+        };
+        let open = volume(&groove(5.0, 0.0));
+        for degrees in [0.0, 17.0, 90.0] {
+            let message = loft(&groove(0.5, degrees), 2, true)
+                .expect_err("the groove's sides cross")
+                .to_string();
+            assert!(message.contains("walls cross"), "{degrees}: {message}");
+            let got = volume(&groove(5.0, degrees));
+            assert!((got - open).abs() < 0.01, "{degrees}: {got} for {open}");
+            let got = volume(&step(degrees));
+            assert!((got - 6104.0).abs() < 0.01, "{degrees}: {got}");
+        }
+    }
+
+    /// The plate 60 by 30 with a V-groove 15 deep and 30 wide at its mouth, its flat floor `floor`
+    /// wide at each of the sections at z = 0, 30 and 60, turned by `degrees` in its sketches, every
+    /// corner then rounded to `decimals` places, as a person types it.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test turns its input, within rounding"
+    )]
+    fn typed_groove(floor: [f64; 3], degrees: f64, decimals: i32) -> Vec<Vec<Curve>> {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let scale = (0..decimals).fold(1.0, |scale, _| scale * 10.0);
+        [0.0, 30.0, 60.0]
+            .into_iter()
+            .zip(floor)
+            .map(|(z, width)| {
+                let f = width / 2.0;
+                let corners = [
+                    [-30.0, -15.0],
+                    [30.0, -15.0],
+                    [30.0, 15.0],
+                    [15.0, 15.0],
+                    [f, 0.0],
+                    [-f, 0.0],
+                    [-15.0, 15.0],
+                    [-30.0, 15.0],
+                ]
+                .map(|[x, y]: [f64; 2]| {
+                    let typed = |value: f64| (value * scale).round() / scale;
+                    [typed(cos * x - sin * y), typed(sin * x + cos * y), z]
+                });
+                corners
+                    .iter()
+                    .zip(corners.iter().cycle().skip(1))
+                    .map(|(a, b)| Curve::Line { start: *a, end: *b })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Rounded corners leave the floor's direction a little different from section to section (at
+    /// 17 degrees and 4 places by 1e-5 radians), but its width is still the parabola through 10,
+    /// 0.5 and 0.5, -0.69 at its least, and both sides of the groove leave it upwards: they cross.
+    #[test]
+    fn a_loft_of_a_groove_typed_as_rounded_numbers_is_refused_when_its_sides_cross() {
+        for degrees in [17.0, 33.0] {
+            for decimals in [2, 3, 4, 6] {
+                let message = loft(&typed_groove([10.0, 0.5, 0.5], degrees, decimals), 2, true)
+                    .expect_err("the groove's sides cross")
+                    .to_string();
+                assert!(
+                    message.contains("walls cross"),
+                    "{degrees} {decimals}: {message}"
+                );
+            }
+        }
+    }
+
+    /// The floor narrows through 10, 2.6 and 0.01: about 9.62 t² - 19.61 t + 10, which stays above
+    /// 0 up to t = 1, so nothing turns round. The section's area is 1800 - 15 (30 + w)/2 =
+    /// 1575 - 7.5 w, and with the mean of w 3.40 the volume is 60 (1575 - 25.5) = 92 969.
+    #[test]
+    fn a_loft_of_a_groove_narrowing_to_nearly_nothing_builds() {
+        for (degrees, decimals) in [(0.0, 4), (17.0, 4), (33.0, 3)] {
+            let body = loft(&typed_groove([10.0, 2.6, 0.01], degrees, decimals), 2, true)
+                .expect("the sides stay apart");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - 92_969.0).abs() < 30.0, "{degrees}: {got}");
+        }
+    }
+
+    /// A square of side 20 turned 40 degrees from each section to the next, three sections 30
+    /// apart: its edges turn round through 80 degrees, rightly. Equal turns space the middle
+    /// section at parameter 1/2, so x = 60t, and with tau = 2t - 1 the corners at t are those of
+    /// the middle square under [[a, -b], [b, a]], a = 1 - k tau², b = tau sin 40, k = 1 - cos 40.
+    /// Its area is 400 (a² + b²) = 400 (1 - 2k tau² + k² tau⁴ + k (2 - k) tau²), whose mean over
+    /// tau in [-1, 1] is 400 (1 - 2k²/15). So V = 24000 (1 - 2k²/15) = 23824.85.
+    #[test]
+    fn a_loft_of_a_twisted_square_builds() {
+        let square = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        let sections: Vec<Vec<Curve>> = [(0.0, -40.0), (30.0, 0.0), (60.0, 40.0)]
+            .into_iter()
+            .map(|(x, degrees)| turned(outline(x, &square), degrees))
+            .collect();
+        let body = loft(&sections, 2, true).expect("a twisted square never crosses itself");
+        let got = body.volume(1.0e-3).expect("volume");
+        assert!((got - 23_824.85).abs() < 0.1, "{got}");
+    }
+
     /// A spline beside the axis (its plane misses it), revolved a whole turn, is a valid band
     /// whatever its knots start at: with parameter 0 inside them, the revolution's frame faces
     /// the point there and not the profile's start, from which its angles are measured.
