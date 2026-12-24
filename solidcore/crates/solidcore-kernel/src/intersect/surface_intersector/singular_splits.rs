@@ -205,6 +205,49 @@ fn singular_point(
     Ok((node.p.distance(seed) <= reach).then_some(node))
 }
 
+/// Not upstream (#37063): how much of the parameter interval of the 3D curve `c` the move of its
+/// start (`start`) or end onto `p` fades out over ([`move_end`]): the part next to that end where the
+/// control polygon is `20 sqrt(d l)` long, `d` the move and `l` the whole polygon's length. The
+/// curvature the fade adds, at most `6 d` over that length squared, is then under a sixtieth of `1 / l`,
+/// so the curve bends no more than before to the eye or to a check, and the move is still along the
+/// curve where it is felt. `None` (the whole curve) where that is not shorter than the curve, or for a
+/// curve [`move_end`] does not move.
+fn fade(c: &Curve, start: bool, p: Point3) -> Option<f64> {
+    let CurveKind::BSpline(b) = c.kind() else {
+        return None;
+    };
+    let nurb = b.nurb.as_ref()?;
+    let degree = nurb.degree();
+    let knots = nurb.knots();
+    if degree == 0 || nurb.cpts().iter().any(|cp| cp.w != NOW) {
+        return None;
+    }
+    let mut points: Vec<(f64, Point3)> = Vec::new();
+    for (i, cp) in nurb.cpts().iter().enumerate() {
+        let span = knots.get(i + 1..=i + degree)?;
+        let at = span.iter().sum::<f64>() / degree as f64;
+        points.push((at, Point3::new(cp.x, cp.y, cp.z)));
+    }
+    if !start {
+        points.reverse();
+    }
+    let legs = || points.iter().zip(points.iter().skip(1));
+    let length: f64 = legs().map(|(a, b)| a.1.distance(b.1)).sum();
+    let &(from, end) = points.first()?;
+    let reach = 20.0 * sqrt(end.distance(p) * length);
+    let mut run = 0.0;
+    for (a, b) in legs() {
+        let leg = a.1.distance(b.1);
+        if run + leg >= reach && leg > 0.0 {
+            let at = a.0 + (b.0 - a.0) * ((reach - run) / leg);
+            let over = (at - from).abs();
+            return (over.is_finite() && over > 0.0).then_some(over);
+        }
+        run += leg;
+    }
+    None
+}
+
 /// Not the fork's (#19957): moves the start (`start`) or the end of the clamped B-spline
 /// `c` onto `(x, y)`, and onto `z` when given (a UV curve keeps its third coordinates), by
 /// the move's blend along the curve; returns a bound, rounded up, on how far any point of
@@ -221,6 +264,13 @@ fn singular_point(
 /// sum to one). Moving the end control point alone confines the move to the last span,
 /// which a marcher's dense knots near a singular point make short: an end moved by 4.5e-5
 /// over a span of 2.6e-5 kinks the curve.
+///
+/// With `over` (#37063) the move fades out over that much of the parameter interval, by
+/// `s² (3 - 2 s)` of the share `s` left of it, and the rest of the curve stays as traced
+/// ([`fade`]). The move is along the curve at its end, where the curve stops short of the point. Far
+/// from there the same move is across the curve: spread over the whole of a curve that turns, a move
+/// of 5e-5 took the middle of the offset of a cube's corner edge 7e-5 off both its surfaces, which
+/// the trace had met to 1e-8.
 ///
 /// A UV curve's move is held in its `domain`: the target lies in it (the tracer clamps
 /// every step into the domains), but the blend moves the points between by up to the move,
@@ -246,6 +296,7 @@ fn move_end(
     y: f64,
     z: Option<f64>,
     domain: Option<Extent2d>,
+    over: Option<f64>,
 ) -> Option<f64> {
     let CurveKind::BSpline(b) = c.kind_mut() else {
         return None;
@@ -285,7 +336,15 @@ fn move_end(
     for (i, (cp, xi)) in nurb.cpts_mut().iter_mut().zip(abscissae).enumerate() {
         let w = if rational { cp.w } else { 1.0 };
         let along = ((xi - lo) / (hi - lo)).clamp(0.0, 1.0);
-        let share = if start { 1.0 - along } else { along };
+        let share = match over {
+            Some(over) => {
+                let away = if start { xi - lo } else { hi - xi };
+                let left = (1.0 - away / over).clamp(0.0, 1.0);
+                left * left * (3.0 - 2.0 * left)
+            }
+            None if start => 1.0 - along,
+            None => along,
+        };
         if (start && i == 0) || (!start && i == last) {
             // the end itself exactly
             cp.x = w * x;
@@ -1072,8 +1131,10 @@ pub(crate) fn split_curves_at_singular_points(
             // both pieces end at the singular point
             let [u1, v1, u2, v2] = node.x;
             let Point3 { x, y, z } = node.p;
-            let lead_move = move_end(c3, false, x, y, Some(z), None);
-            let tail_move = move_end(&mut tail_3, true, x, y, Some(z), None);
+            // (the UV curves share the 3D curve's parameter, so they fade over the same)
+            let (lead_over, tail_over) = (fade(c3, false, node.p), fade(&tail_3, true, node.p));
+            let lead_move = move_end(c3, false, x, y, Some(z), None, lead_over);
+            let tail_move = move_end(&mut tail_3, true, x, y, Some(z), None, tail_over);
             let [dom1, dom2] = uv_domains;
             for (piece, start, (pu, pv), dom) in [
                 (&mut *uv1, false, (u1, v1), dom1),
@@ -1081,7 +1142,8 @@ pub(crate) fn split_curves_at_singular_points(
                 (&mut *uv2, false, (u2, v2), dom2),
                 (&mut tail_uv2, true, (u2, v2), dom2),
             ] {
-                ended &= move_end(piece, start, pu, pv, None, Some(dom)).is_some();
+                let over = if start { tail_over } else { lead_over };
+                ended &= move_end(piece, start, pu, pv, None, Some(dom), over).is_some();
             }
             let (Some(lead_move), Some(tail_move)) = (lead_move, tail_move) else {
                 ended = false;
@@ -1325,9 +1387,10 @@ pub(crate) fn end_curves_at_singular_points(
             let parent_uv2 = core::mem::replace(uv2, uv2.clone_for_evaluation()?);
             let [u1, v1, u2, v2] = node.x;
             let Point3 { x, y, z } = node.p;
-            let moved = move_end(c3, start, x, y, Some(z), None);
-            let ended = move_end(uv1, start, u1, v1, None, Some(uv_domains[0])).is_some()
-                && move_end(uv2, start, u2, v2, None, Some(uv_domains[1])).is_some()
+            let over = fade(c3, start, node.p);
+            let moved = move_end(c3, start, x, y, Some(z), None, over);
+            let ended = move_end(uv1, start, u1, v1, None, Some(uv_domains[0]), over).is_some()
+                && move_end(uv2, start, u2, v2, None, Some(uv_domains[1]), over).is_some()
                 && uv_curve_in_domain(k, uv1, &enlarged[0].0)?
                 && uv_curve_in_domain(k, uv2, &enlarged[1].0)?;
             let grown = moved
@@ -1923,6 +1986,59 @@ mod tests {
             .fold(f64::NEG_INFINITY, f64::max)
     }
 
+    /// The move of an end fades out near that end (#37063). A quarter circle of radius 10 that
+    /// stops 5e-5 short of its end, moved onto it: the move runs along the curve there and across it
+    /// elsewhere. Spread over the whole curve it takes the point at 45 degrees, `tan 22.5` of
+    /// the parameter along, off the circle by that share of the move times `cos 45`, 1.46e-5; faded, every point further from the end than
+    /// `20 sqrt(5e-5 * 5 pi)`, 0.56, stays where it was, and none leaves the circle by 1e-6.
+    #[test]
+    fn a_moved_end_leaves_the_rest_of_the_curve_where_it_was() {
+        let short = 5e-5;
+        let n = 400;
+        let mut pts = Vec::new();
+        let mut knots = vec![0.0];
+        for i in 0..=n {
+            let t = f64::from(i) / f64::from(n);
+            let d = 1.0 + t * t;
+            pts.push((10.0 * (1.0 - t * t) / d, 20.0 * t / d, 0.0));
+            knots.push(t);
+        }
+        knots.push(1.0);
+        let arc = || spline(3, 1, &pts, &[], knots.clone());
+        let cpts = |c: &Curve| {
+            let CurveKind::BSpline(b) = c.kind() else {
+                panic!("not a B-spline")
+            };
+            b.nurb.as_ref().unwrap().cpts().to_vec()
+        };
+        let to = Point3::new(-short, 10.0, 0.0);
+        let off = |c: &Curve| {
+            cpts(c)
+                .iter()
+                .map(|p| (sqrt(p.x * p.x + p.y * p.y) - 10.0).abs())
+                .fold(0.0, f64::max)
+        };
+
+        let mut spread = arc();
+        move_end(&mut spread, false, to.x, to.y, Some(0.0), None, None).unwrap();
+        assert!(off(&spread) > 1.4e-5, "{}", off(&spread));
+
+        let mut faded = arc();
+        let over = fade(&faded, false, to);
+        assert!(over.is_some_and(|o| o < 0.1), "{over:?}");
+        let moved = move_end(&mut faded, false, to.x, to.y, Some(0.0), None, over).unwrap();
+        assert!((moved - short).abs() < 1e-12, "{moved}");
+        assert!(off(&faded) < 1e-6, "{}", off(&faded));
+        let end = cpts(&faded);
+        let last = end.last().unwrap();
+        assert_eq!((last.x, last.y), (to.x, to.y));
+        for (was, now) in cpts(&arc()).iter().zip(&end) {
+            if was.x > 0.6 {
+                assert_eq!((was.x, was.y), (now.x, now.y));
+            }
+        }
+    }
+
     /// A moved UV curve whose control points are in its domain stays in it. The parabola with
     /// the control points `(0,
     /// 0.999)`, `(0.5, 1)` and `(1, 1)` lies in `[0, 1] x [-1, 1]`, and its start moved
@@ -1938,10 +2054,10 @@ mod tests {
         let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
         let (mut uv, mut free) = (quad(), quad());
         // the blend alone leaves the domain
-        move_end(&mut free, true, 0.0, 1.0, None, None).unwrap();
+        move_end(&mut free, true, 0.0, 1.0, None, None, None).unwrap();
         assert!(top(&k, &free) > 1.0 + 2e-4, "{}", top(&k, &free));
         // held, it does not
-        move_end(&mut uv, true, 0.0, 1.0, None, Some(dom)).unwrap();
+        move_end(&mut uv, true, 0.0, 1.0, None, Some(dom), None).unwrap();
         assert_eq!(top_control_point(&uv), 1.0);
         // (to the evaluation's rounding)
         assert!(top(&k, &uv) <= 1.0 + 4.0 * f64::EPSILON, "{}", top(&k, &uv));
@@ -1974,7 +2090,7 @@ mod tests {
         };
         let (mut uv, mut free) = (quad(), quad());
         // the blend alone leaves the domain
-        move_end(&mut free, true, 0.0, 1.0, None, None).unwrap();
+        move_end(&mut free, true, 0.0, 1.0, None, None, None).unwrap();
         assert!(
             (top_point(&free) - 1.0005).abs() < 1e-12,
             "{}",
@@ -1982,7 +2098,7 @@ mod tests {
         );
         assert!(top(&k, &free) > 1.0 + 3e-4, "{}", top(&k, &free));
         // held, it does not
-        move_end(&mut uv, true, 0.0, 1.0, None, Some(dom)).unwrap();
+        move_end(&mut uv, true, 0.0, 1.0, None, Some(dom), None).unwrap();
         assert_eq!(top_point(&uv), 1.0);
         // (to the evaluation's rounding)
         assert!(top(&k, &uv) <= 1.0 + 4.0 * f64::EPSILON, "{}", top(&k, &uv));
@@ -2006,10 +2122,10 @@ mod tests {
         let quad = || spline(2, 2, &pts, &[], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
         let (mut out, mut back) = (quad(), quad());
-        move_end(&mut out, true, 0.0, 0.6, None, Some(dom)).unwrap();
+        move_end(&mut out, true, 0.0, 0.6, None, Some(dom), None).unwrap();
         assert_eq!(top_control_point(&out), 1.2);
         assert!(top(&k, &out) <= 0.9 + 1e-12, "{}", top(&k, &out));
-        move_end(&mut back, true, 0.0, 0.4, None, Some(dom)).unwrap();
+        move_end(&mut back, true, 0.0, 0.4, None, Some(dom), None).unwrap();
         assert!((top_control_point(&back) - 1.15).abs() < 1e-12);
         assert!(top(&k, &back) < 0.81, "{}", top(&k, &back));
     }
@@ -2062,7 +2178,7 @@ mod tests {
         let pts = [(0.0, 0.5, 0.0), (0.5, 1.2, 0.0), (1.0, 0.5, 0.0)];
         let mut out = spline(2, 2, &pts, &[], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         assert!(uv_curve_in_domain(&k, &out, &dom).unwrap());
-        move_end(&mut out, true, 0.0, 1.0, None, Some(dom)).unwrap();
+        move_end(&mut out, true, 0.0, 1.0, None, Some(dom), None).unwrap();
         assert_eq!(top_control_point(&out), 1.2);
         assert!(top(&k, &out) > 1.044, "{}", top(&k, &out));
         assert!(!uv_curve_in_domain(&k, &out, &dom).unwrap());
@@ -2211,7 +2327,7 @@ mod tests {
         );
         let mut lead = parent[0].clone_for_evaluation().unwrap();
         lead.create_by_split_curve(&k, 1.25).unwrap();
-        move_end(&mut lead, false, 0.5, 0.5, None, Some(dom)).unwrap();
+        move_end(&mut lead, false, 0.5, 0.5, None, Some(dom), None).unwrap();
         assert!(least_u(&k, &lead) < 0.5 - 4e-5, "{}", least_u(&k, &lead));
         // so the curve is not split
         assert_eq!((curves_3d.len(), uv1s.len(), uv2s.len()), (1, 1, 1));
@@ -2248,7 +2364,10 @@ mod tests {
         // the cut alone holds
         let mut lead = c3.clone_for_evaluation().unwrap();
         lead.create_by_split_curve(&k, 1.25).unwrap();
-        assert_eq!(move_end(&mut lead, false, 0.5, 0.5, Some(0.0), None), None);
+        assert_eq!(
+            move_end(&mut lead, false, 0.5, 0.5, Some(0.0), None, None),
+            None
+        );
 
         let mut curves_3d = vec![c3.clone_for_evaluation().unwrap()];
         let mut uv1_curves = vec![uv1.clone_for_evaluation().unwrap()];
@@ -2588,10 +2707,9 @@ mod tests {
     /// leaves them along that branch already, to the trace's tolerance. The line `y = 2e-7`
     /// from x = -2 to 2 on the plane of `plane_and_two_saddles`, a cubic with interior knots,
     /// passes 2e-7 beside both branch points `(±1, 0, 0)`; it is split at both and its three
-    /// pieces moved onto them, by the move's blend, which leaves the control point next to
-    /// the lead's end and the tail's start beside the branch (a share of the move; the middle
-    /// piece's two moves, shares summing to one at each control point, take all of it onto
-    /// the line). Turning those onto the branch, as for a trace that turned there, bent a
+    /// pieces moved onto them. The move fades out over `20 sqrt(2e-7)`, 0.009 of a piece 1 long
+    /// (#37063), and the legs next to the ends are longer, so the control point next to the lead's end
+    /// and the one next to the tail's start stay where the trace has them, 2e-7 beside the branch. Turning those onto the branch, as for a trace that turned there, bent a
     /// crossing's pieces at their ends, and booleans that joined through such points
     /// (`boolean_regression_tests`) were refused.
     #[test]
@@ -2612,7 +2730,7 @@ mod tests {
             let cp = cpts_of(&curves_3d[piece]);
             let next = if end == 0 { cp[1] } else { cp[cp.len() - 2] };
             assert!(
-                next.y > 0.0 && next.y < aside,
+                (next.y - aside).abs() < 1e-15,
                 "piece {piece} end {end}: {next:?}"
             );
         }
