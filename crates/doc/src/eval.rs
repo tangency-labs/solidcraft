@@ -981,6 +981,16 @@ impl ModelBody {
         out
     }
 
+    /// The display edges of the open loop display edge `edge` lies on, `edge` first, then each one
+    /// round the loop ([`kernel::open_loop_of_edge`], read from the record's topology): every edge
+    /// of the body that bounds one face (a sheet's boundary, or a hole's in it) and runs on from it
+    /// round to it again. `None` for an edge of two faces, open edges that branch or end before the
+    /// loop closes, and a mesh body: a pick then takes the edge alone. What a click on an open edge
+    /// takes in an input with the open-loop chain.
+    pub fn open_loop(&self, edge: usize) -> Option<Vec<usize>> {
+        kernel::open_loop_of_edge(&self.body, edge)
+    }
+
     /// The display plan of this body at the viewport's display quality
     /// ([`crate::display_quality::current`]; at Normal, the same tolerance and angle as
     /// [`ModelBody::mesh`]), made once per level; `None` when the body has no plan (a mesh body,
@@ -10723,6 +10733,26 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         FeatureKind::SurfaceBlend { from, to, .. } => {
             reads.placed_body(st, &from.body);
             reads.placed_body(st, &to.body);
+        }
+        // A T-spline Surface finds each attached side's chain where its body is shown from this
+        // feature's component, as a blend finds its rims; a side along sketch curves reads its
+        // sketches mapped into this feature's frame, as a sweep's path does.
+        FeatureKind::SurfaceTspline { attached, start, sewn, .. } => {
+            // A fill finds its rim, and a replacement its face, where its body is shown from this
+            // feature's component, as an attached side finds its chain.
+            if let Some(body) = start.as_ref().and_then(|start| start.target(sewn.as_ref())) {
+                reads.placed_body(st, body);
+            }
+            for a in attached {
+                match &a.to {
+                    crate::tspline_surface::AttachTo::Edges { body, .. } => reads.placed_body(st, body),
+                    crate::tspline_surface::AttachTo::Curves { curves } => {
+                        for c in curves {
+                            read_mapped_sketch(&mut reads, c.sketch.0);
+                        }
+                    }
+                }
+            }
         }
         // An extension keeps its points on the bodies they lie on (#32918) and reads a body or
         // face it extends up to where it is shown from the sheet: moving the sheet's part or the
@@ -25666,7 +25696,7 @@ fn profile_with_transform(sketch: &SolvedSketch, relative: &Mat) -> Result<Solve
 
 /// Stored coordinates are converted once into the feature consumer frame: the sketch's plane
 /// (its planar curves are read through it, #16168) and its 3D wires.
-fn path_in_frame<'a>(doc: &Document, sketch: &'a SolvedSketch, consumer: u64) -> Result<std::borrow::Cow<'a, SolvedSketch>> {
+pub(crate) fn path_in_frame<'a>(doc: &Document, sketch: &'a SolvedSketch, consumer: u64) -> Result<std::borrow::Cow<'a, SolvedSketch>> {
     let owner = doc.feature(sketch.feature).map(|f| f.component).unwrap_or(0);
     let inverse =
         crate::mat_inverse(&doc.component_transform(consumer)).ok_or_else(|| DocError::Invalid("path consumer frame is not invertible".into()))?;

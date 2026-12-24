@@ -55,3 +55,22 @@ fn a_board_kept_whole_has_none_of_the_pieces_beside_it() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(volumes(&mut s).len(), 3);
 }
+
+/// Box A, which 0.70.0 refused to split by the round face of T where that only touches its top. The
+/// board joined into T is split now, so T is kept as saved too. T only cuts A: keeping T takes
+/// nothing of A away, and A opens whole, with none of its pieces beside it.
+#[test]
+fn a_kept_cutting_tool_leaves_the_body_it_cuts() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-refused-by-a-kept-tool-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("T came out differently") && said.contains("A came out differently"), "{said}");
+    let of_a = |s: &mut Session| -> Vec<f64> { volumes(s).into_iter().filter(|(_, name)| name.starts_with('A')).map(|(volume, _)| volume).collect() };
+    let whole = 130.0 * 60.0 * 7.0;
+    let kept = of_a(&mut s);
+    assert!(kept.len() == 1 && rel(kept[0], whole) < 1e-9, "{kept:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let pieces = of_a(&mut s);
+    assert!(pieces.len() == 3 && rel(pieces.iter().sum(), whole) < 1e-7, "{pieces:?}");
+}
