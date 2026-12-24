@@ -144,6 +144,14 @@ pub fn sweep_face_count(b: &Body) -> usize {
     b.record().faces.iter().filter(|f| matches!(f.surface, Surface::Sweep { .. })).count()
 }
 
+/// The axes, each a point on it and its direction, of the cylinders, cones, spheres and tori
+/// Offset Face extended beside the faces it moved to make `b`. Known only on the body it returned,
+/// not on one read from a file or changed since.
+#[must_use]
+pub fn extended_rounds(b: &Body) -> &[([f64; 3], [f64; 3])] {
+    b.rounds_extended.as_deref().map_or(&[], Vec::as_slice)
+}
+
 /// Whether `a` and `b` are one surface within `tol` inside `region`, the box of the faces
 /// compared ([`solidcore_ops::face_surface::same_surface`]). A surface or box the kernel
 /// refuses (a number that is not finite, an empty box) is not one surface with any.
@@ -538,6 +546,31 @@ pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
                 .collect()
         })
         .collect())
+}
+
+/// A terminal face of a body (#32651): solidcore's [`solidcore_ops::terminals::Terminal`], its
+/// face the body's face index.
+pub use solidcore_ops::terminals::{Terminal, TerminalKind};
+
+/// The terminal faces of `b` no larger than `max_area` (mm²): the small plane faces bounded by
+/// convex edges only (tips: a pad's top, a pin's end) or concave edges only (floors: a socket's
+/// or a pocket's), as solidcore's [`solidcore_ops::terminals::terminals`] documents. In face
+/// order.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a mesh body, a body the kernel cannot take, a `max_area` that is
+/// negative or not finite, and the kernel's refusals.
+pub fn terminals(b: &Body, max_area: f64) -> Result<Vec<Terminal>> {
+    if b.is_mesh() {
+        return Err(KernelError::Failed("terminals: a mesh body has no exact faces".into()));
+    }
+    if !max_area.is_finite() || max_area < 0.0 {
+        return Err(KernelError::Failed(format!("terminals: the largest area must be a number of mm² from 0, not {max_area}")));
+    }
+    let form = b.ops_body_result("terminals", || KernelError::Failed("terminals: a mesh body has no exact faces".into()))?;
+    let (ops, order) = &*form;
+    solidcore_ops::terminals::terminals(ops, b.record(), order, max_area).map_err(|e| KernelError::Failed(format!("terminals: {e}")))
 }
 
 /// A face's analytic surface as ops' surface of revolution (a plane included).
