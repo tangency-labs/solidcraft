@@ -4662,7 +4662,7 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
     },
-    /// A surface body of one face trimmed back from its edges by `distance` measured along the
+    /// A surface body trimmed back from its outline by `distance` measured along the
     /// face, the surface unchanged (#34969): what is left is the region of the face at least
     /// that far from every edge (an outline offset inwards, rounded where the face turns in),
     /// the regions `keep` points (in the body's own frame) lie in.

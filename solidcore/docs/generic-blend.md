@@ -1207,6 +1207,9 @@ A pocket past its walls is still refused (`blend.rs`). Convex overflow still mov
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
 straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
 `tangent_rollover.rs` `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`.
+Where the ball also rolls past the boss's wall onto the round of its top, and so comes back over the
+ledge, it rests on the ledge and the wall's side rolls alone. Test: `tangent_rollover.rs`
+`a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge`.
 
 A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
 fillets, per the owner (2026-12-10, #2541, #30466). It is a per-fillet choice, the blend's
