@@ -11,7 +11,6 @@ use cad_geom::rigid::Rigid2;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_sheet_metal::{Development, JointKind, Surface};
-use solidcraft_geom::prelude::*;
 
 /// Where a panel is held in the flat pattern, in the coordinates a sketch on its face is drawn in:
 /// from the flat's origin, square onto the line of each bend and seam on the way to the panel. A
