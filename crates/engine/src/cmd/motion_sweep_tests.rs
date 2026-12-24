@@ -1080,8 +1080,20 @@ fn nested_clearance_of_four_pins_in_a_plate() {
 
 #[test]
 fn nested_clearance_limits_of_four_pins_modelled_far_from_the_origin() {
-    let mut s = four_pins_in_a_plate([1700.0, -1800.0, 1900.0]);
-    clearance_joint(&mut s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let mut s = four_pins_in_a_plate([0.0; 3]);
+    let translation = [1845.2118853263376, -1890.822571869319, -1712.343376378244];
+    let axis = [-0.08098265414408819, -0.9799293994297061, -0.18215428038098527];
+    let angle = -0.9569655749742121;
+    for occurrence in ["Fixed", "Moving"] {
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": translation, "axis": axis, "angle": angle}));
+    }
+    // Both parts turn together, so the pin axes and the slider still coincide.
+    let z = [0.807295354886775, 0.009483669577886308, 0.5900714109237742];
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "slider", "a": 0, "b": "Moving", "at": {"occurrence": 0, "point": translation, "z": z}, "name": "Clearance"}),
+    );
     check_nested_lower_limit(&mut s, -2.0, 0.03);
 }
 
