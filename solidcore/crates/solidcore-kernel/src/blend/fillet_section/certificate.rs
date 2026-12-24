@@ -4653,6 +4653,22 @@ pub struct SpanReuse<'a> {
     /// In: how many levels past [`SPAN_MAX_LEVEL`] may be tried. They stop where the span's
     /// least values are over the target: no level certifies it.
     pub deeper: u32,
+    /// In: where this same span, to this same target ([`SpanReuse::to_target`]), ran out of
+    /// levels before ([`SpanReuse::ran_out`]). The levels go on from the one after
+    /// [`SPAN_MAX_LEVEL`]; the ones up to it would only give that bound again.
+    pub resume: Option<SpanRanOut>,
+    /// Out: the span's bound is over the target and nothing but the last level allowed stopped
+    /// it. `None` where it is certified, and where no finer level can certify it.
+    pub ran_out: Option<SpanRanOut>,
+}
+
+/// Where a span's levels ended with its bound over the target ([`SpanReuse::ran_out`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpanRanOut {
+    /// The least bound its levels proved, infinite where they proved none.
+    pub bound: f64,
+    /// The span's least values so far: no level's bound is under them.
+    pub least: f64,
 }
 
 /// [`gn_certify_span`] taking from and giving to its neighbours ([`SpanReuse`]), not the
@@ -4773,6 +4789,12 @@ pub fn gn_certify_span_reusing(
     let mut lb = 0.0_f64;
     // a halved span's pieces over this half: its level one coarser than theirs
     let mut start = reuse.start.min(SPAN_MAX_LEVEL);
+    reuse.ran_out = None;
+    if let Some(at) = reuse.resume {
+        bound_out = at.bound;
+        lb = at.least;
+        start = SPAN_MAX_LEVEL.saturating_add(1);
+    }
     let inherit = reuse.inherit;
     // (`SpanReuse::reads_start` makes the same test: the section build takes a span worked
     // out ahead from another start where this one does not read it)
@@ -4821,11 +4843,14 @@ pub fn gn_certify_span_reusing(
     if stop_over && lb > target {
         return Ok(bound_out);
     }
+    // whether a finer level could still certify the span once the levels end
+    let mut open = true;
     // the last level whose end stations were all solved, and those stations
     let mut solved_ends: Option<(u32, Vec<GnStation>)> = None;
     for level in start..=SPAN_MAX_LEVEL.saturating_add(reuse.deeper) {
         k.check_cancelled(OP_CERTIFY_SPAN)?;
         if level > SPAN_MAX_LEVEL && lb > target {
+            open = false;
             break;
         }
         let pieces = 1_usize << level;
@@ -5002,8 +5027,15 @@ pub fn gn_certify_span_reusing(
             reuse.kept = Some(own);
         }
         if matches!(flow, Flow::Stop) {
+            open = false;
             break;
         }
+    }
+    if open && lb <= target {
+        reuse.ran_out = Some(SpanRanOut {
+            bound: bound_out,
+            least: lb,
+        });
     }
     Ok(bound_out)
 }
@@ -6851,6 +6883,82 @@ mod tests {
         assert!(over > target, "{over}");
         assert_eq!(over, f64::INFINITY);
         assert!(halved.kept.is_none() && halved.first.is_none());
+    }
+
+    /// solidcraft#38239: a span that ran out of levels goes on from the next one, and ends where
+    /// a run of all the levels from 0 ends, bit for bit, without the first ones again. The ball
+    /// of [`a_span_over_its_least_values_stops_at_its_first_piece`], to a target between the
+    /// span's least values and the bound its first levels reach. Every level's bound is over the
+    /// largest fourth derivative on the span and the least values are at its pieces' middles, so
+    /// there is such a target; halving finds one.
+    #[test]
+    fn a_span_out_of_levels_goes_on_from_the_next_one() {
+        let k = Kernel::default();
+        let (big_r, r) = (3.0, 1.0);
+        let (faces, nets, leader, side, feet) =
+            rolled_ball(&k, false, Vec3::ZERO, big_r, r, [10.0, 80.0]);
+        let [f0, f1] = &faces;
+        let [n0, n1] = &nets;
+        let ln = NurbsCurve::of(&leader).unwrap();
+        let rr = [r, r];
+        let station_at = |s: f64| {
+            let [fp, fc] = feet(s);
+            let (pu, pv) = nearest_uv(n0, fp);
+            let (u, v) = nearest_uv(n1, fc);
+            station(&k, [f0, f1], &leader, s, [pu, pv, u, v], rr, side)
+        };
+        let (a, b) = (station_at(0.25), station_at(0.75));
+        let certify = |target: f64, deeper: u32, resume: Option<SpanRanOut>| {
+            let mut reuse = SpanReuse {
+                to_target: true,
+                deeper,
+                resume,
+                ..SpanReuse::default()
+            };
+            let bound = gn_certify_span_reusing(
+                &k,
+                [n0, n1],
+                &ln,
+                [f0, f1],
+                &leader,
+                &a,
+                &b,
+                rr,
+                side,
+                1,
+                target,
+                None,
+                None,
+                None,
+                &mut reuse,
+            )
+            .unwrap();
+            (bound, reuse.ran_out, reuse.first)
+        };
+        let (mut under, mut over) = (0.0, certify(f64::MAX, 0, None).0);
+        assert!(over.is_finite());
+        let mut found = None;
+        for _ in 0..40 {
+            let target = 0.5 * (under + over);
+            let (bound, ran_out, _) = certify(target, 0, None);
+            if let Some(at) = ran_out {
+                assert!(bound > target && at.bound.to_bits() == bound.to_bits());
+                assert!(at.least <= target);
+                found = Some((target, at));
+                break;
+            }
+            if bound <= target {
+                over = target;
+            } else {
+                under = target;
+            }
+        }
+        let (target, at) = found.expect("a target the first levels do not settle");
+        let (whole, whole_out, _) = certify(target, 2, None);
+        let (rest, rest_out, first) = certify(target, 2, Some(at));
+        assert_eq!(rest.to_bits(), whole.to_bits(), "{rest} {whole}");
+        assert_eq!(rest_out.is_some(), whole_out.is_some());
+        assert!(first.is_none_or(|l| l > SPAN_MAX_LEVEL), "{first:?}");
     }
 
     /// A cone of `bot` radius at z = 0 to `top` at z = `height` about the z axis, a whole
