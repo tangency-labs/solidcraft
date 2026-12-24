@@ -42853,6 +42853,25 @@ mod body_name_tests {
         (2..).map(|i| disambiguated_body_name(base, i)).find(|n| st.body(n).is_none()).unwrap_or_else(|| base.to_string())
     }
 
+    /// #36418: a refused cut keeps its own reason, with the contact as a possible cause; where the
+    /// parts fail the check, the contact is the reason given. A stopped search is passed on.
+    #[test]
+    fn a_contact_on_the_cut_is_a_possible_cause_of_a_refused_cut() {
+        let body: crate::BodyName = "P".into();
+        let at = Vec3::new(7.0, -0.0, 59.0);
+        let refused = DocError::Kernel(kernel::KernelError::Failed("no section".into()));
+        let beside = pinched_words(Some(&refused), "the splitting plane", &body, at).to_string();
+        assert!(beside.starts_with("the operation failed: no section. the splitting plane also crosses"), "{beside}");
+        assert!(beside.contains("`P` has no thickness, at (7, 0, 59) mm"), "{beside}");
+        assert!(beside.contains("which may be why"), "{beside}");
+        let alone = pinched_words(None, "the splitting plane", &body, at).to_string();
+        assert!(alone.starts_with("the splitting plane crosses a place where `P`"), "{alone}");
+
+        let stopped = touch_found(Err(kernel::KernelError::Stopped("cancelled".into())));
+        assert!(matches!(stopped, Err(DocError::Kernel(kernel::KernelError::Stopped(_)))));
+        assert!(matches!(touch_found(Err(kernel::KernelError::Failed("no form".into()))), Ok(None)));
+    }
+
     /// Looking the numbers up among the names read once gives the names the search gave, in the
     /// same order, among near spellings and duplicates (#28619).
     #[test]
@@ -42918,13 +42937,68 @@ fn split_by_plane_traced(input: &Traced, plane: &Plane) -> Result<Vec<Traced>> {
 /// there is nothing to split off (#11226, #7514). The kernel decides the sides exactly. `tool`
 /// says where the plane came from, as the user gave it ("the plane through the sketch line").
 fn split_body_by_plane(input: &Traced, plane: &Plane, tool: &str, body: &crate::BodyName) -> Result<Vec<Traced>> {
-    let parts = split_by_plane_traced(input, plane)?;
+    let parts = match split_by_plane_traced(input, plane) {
+        Ok(parts) => parts,
+        // a boolean that refused, not one stopped or broken off
+        Err(e @ DocError::Kernel(kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. } | kernel::KernelError::GrazingCut { .. })) => {
+            return Err(pinched_cut(input, plane, tool, body, Some(&e))?.unwrap_or(e));
+        }
+        Err(e) => return Err(e),
+    };
     if parts.len() == 1 {
         return Err(DocError::Invalid(format!(
             "{tool} does not cut `{body}`: the whole body is on one side of it, so there is nothing to split off"
         )));
     }
+    // The check the feature's end makes of these parts, asked now only where the cut crosses a
+    // contact of the body with itself, to say where: its verdict is kept for that end.
+    let fails = |b: &Body| kernel::failing_check(b).is_ok_and(|c| c.failure().is_some());
+    if EVAL_VALIDATION.get() != kernel::Validation::Off
+        && let Some(refusal) = pinched_cut(input, plane, tool, body, None)?
+        && parts.iter().any(|p| match p.body.lumps() {
+            Ok(lumps) if lumps.len() > 1 => lumps.iter().any(fails),
+            _ => fails(&p.body),
+        })
+    {
+        return Err(refusal);
+    }
     Ok(parts)
+}
+
+/// The refusal of a cut of `body` by `plane` through a place where the body touches itself, naming
+/// the point; `None` where there is no such place, or `body` fails the kernel's check as it is
+/// (what the cut then fails may be its own). `failed` is what the cut itself was refused with
+/// ([`pinched_words`]). A search for the place that was stopped is passed on as stopped.
+fn pinched_cut(input: &Traced, plane: &Plane, tool: &str, body: &crate::BodyName, failed: Option<&DocError>) -> Result<Option<DocError>> {
+    let Some(at) = touch_found(kernel::touch_on_plane(&input.body, &square_to_axes(plane)))? else { return Ok(None) };
+    if !kernel::failing_check(&input.body).is_ok_and(|c| c.failure().is_none()) {
+        return Ok(None);
+    }
+    Ok(Some(pinched_words(failed, tool, body, at)))
+}
+
+/// What a search for a contact on the cutting plane gave: work stopped (cancelled, or out of fuel)
+/// is passed on; a search that failed finds nothing, so the cut's own answer stands.
+fn touch_found(found: std::result::Result<Option<Vec3>, kernel::KernelError>) -> Result<Option<Vec3>> {
+    match found {
+        Err(stopped @ kernel::KernelError::Stopped(_)) => Err(stopped.into()),
+        found => Ok(found.ok().flatten()),
+    }
+}
+
+/// The words for a cut that crosses a contact of the body with itself `at` a point. Where the cut
+/// was refused (`failed`), the contact is not shown to be why: the refusal's own words stay, and
+/// the contact is named beside them as a possible cause.
+fn pinched_words(failed: Option<&DocError>, tool: &str, body: &crate::BodyName, at: Vec3) -> DocError {
+    // to a thousandth of a millimetre; adding zero drops the sign of a minus zero
+    let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
+    let (x, y, z) = (mm(at.x), mm(at.y), mm(at.z));
+    let place = format!("a place where `{body}` has no thickness, at ({x}, {y}, {z}) mm: an edge of the body touches another face there");
+    let remedy = "Move those faces apart, or make them overlap";
+    DocError::Invalid(match failed {
+        Some(e) => format!("{e}. {tool} also crosses {place}, which may be why. {remedy}"),
+        None => format!("{tool} crosses {place}, so the cut face would be pinched to a point. {remedy}"),
+    })
 }
 
 /// The part of `input` on one side of a plane (`None` when nothing is there), with its history.
