@@ -274,6 +274,7 @@ pub use check::CheckReport;
 pub use contact::bodies_touch_along_line;
 pub use contact::flush_contact_points;
 pub use contact::Gap;
+pub use error::EdgeCloses;
 pub use error::Error;
 pub use error::ErrorClass;
 pub use error::FailureCode;
