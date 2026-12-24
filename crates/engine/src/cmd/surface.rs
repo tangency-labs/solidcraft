@@ -10020,6 +10020,157 @@ mod tests {
         assert!((area(&s, "Floor") - 70.0).abs() < 1e-9);
     }
 
+    /// The commands that take a face of another body as their tool (#38548).
+    const TOOL_FACE_COMMANDS: &[&str] = &["surface.trim", "solid.split_face", "surface.extend"];
+
+    /// A sheet 60 wide at z = 2 and the box `Tool`, 10 long, its near face at x = 40 on the parameter
+    /// `X`; with `shift`, the box is in a part shown that far along x. `command` then cuts the sheet
+    /// (100 long), or extends it (20 long), with the face of `Tool` at `[near, 30, 20]`. `pad` is made
+    /// before that.
+    fn sheet_with_a_tool_face(command: &str, shift: f64, near: f64, pad: Option<Value>) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "X", "expression": format!("{} mm", 40.0 - shift)}));
+        if shift != 0.0 {
+            run(&mut s, "component.create", json!({"name": "ToolPart", "grounded": false}));
+        }
+        run(&mut s, "solid.box", json!({"corner": ["X", -5, -10], "length": 10, "width": 70, "height": 40, "operation": "new", "body_name": "Tool"}));
+        if shift != 0.0 {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "ToolPart:1", "space": "world", "translate": [shift, 0, 0]}));
+        }
+        if let Some(pad) = pad {
+            run(&mut s, "solid.box", pad);
+        }
+        let long = if command == "surface.extend" { 20 } else { 100 };
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2, "name": "K"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [long, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "K", "body_name": "Sheet"}));
+        let tool = json!({"body": "Tool", "point": [near, 30, 20]});
+        let p = match command {
+            "surface.trim" => json!({"body": "Sheet", "tool": tool, "keep": [10, 30, 2], "name": "Cut"}),
+            "solid.split_face" => json!({"body": "Sheet", "faces": [[10, 30, 2]], "tool": tool, "name": "Cut"}),
+            _ => json!({"body": "Sheet", "edges": [[20, 30, 2]], "up_to": tool, "name": "Cut"}),
+        };
+        run(&mut s, command, p);
+        s
+    }
+
+    /// The area of the sheet from x = 0 to the tool face: all of it once trimmed or extended, its
+    /// smaller piece once split (at most half of 100 long).
+    fn area_up_to_the_tool(s: &mut Session, command: &str) -> f64 {
+        if command != "solid.split_face" {
+            return area(s, "Sheet");
+        }
+        let faces = run(s, "model.faces", json!({"body": "Sheet"}));
+        let areas: Vec<f64> = faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+        assert!(areas.len() == 2 && (areas[0] + areas[1] - 6000.0).abs() < 1e-6, "{areas:?}");
+        areas[0].min(areas[1])
+    }
+
+    /// Surface Trim, Split Face and Surface Extend up to a face keep to the picked face of the tool
+    /// when a parameter moves its body, as Split Body does (#38548). The sheet is 60 wide, so up to
+    /// the near face at x = 30, 50 and 40 it is 1800, 3000 and 2400. At x = 30 the box's far face
+    /// lies where the near one was picked, and was used instead. Saved and opened again, and with the
+    /// tool in a part shown 7 mm along x, it is the same.
+    #[test]
+    fn a_surface_tool_face_follows_its_body_through_a_parameter_change() {
+        for command in TOOL_FACE_COMMANDS.iter().copied() {
+            for shift in [0.0, 7.0] {
+                let mut made = sheet_with_a_tool_face(command, shift, 40.0, None);
+                let cut = made.doc.find_feature("Cut").unwrap();
+                let slots = cut.kind.face_points().len();
+                assert!(cut.face_names.len() == slots && cut.face_names.iter().all(|n| !n.is_empty()), "{command}: {:?}", cut.face_names);
+                let mut opened = Session::new(solidcraft_doc::Document::from_json(&made.doc.to_json()).unwrap());
+                for s in [&mut made, &mut opened] {
+                    assert!((area_up_to_the_tool(s, command) - 2400.0).abs() < 1e-6, "{command} shifted {shift}");
+                    for (x, want) in [(30.0, 1800.0), (50.0, 3000.0), (40.0, 2400.0)] {
+                        let r = run(s, "parameters.change", json!({"name": "X", "expression": format!("{} mm", x - shift)}));
+                        assert_eq!(r["errors"], json!([]), "{command} shifted {shift}, x = {x}: {r}");
+                        let got = area_up_to_the_tool(s, command);
+                        assert!((got - want).abs() < 1e-6, "{command} shifted {shift}, x = {x}: {got}, not {want}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The picked face is a 2 mm pad's, at x = 38: 38 x 60 = 2280. With the pad suppressed it is gone,
+    /// and the box's own face at x = 40, near enough to the saved point to be taken for it, is not used:
+    /// the feature asks for the face again and leaves the sheet as it was (#38548).
+    #[test]
+    fn a_surface_tool_face_that_is_gone_is_asked_for_again() {
+        for (command, untouched) in TOOL_FACE_COMMANDS.iter().copied().zip([6000.0, 6000.0, 1200.0]) {
+            let pad = json!({"corner": [38, -2, 0], "length": 2, "width": 64, "height": 25, "operation": "join", "targets": ["Tool"], "name": "Pad"});
+            let mut s = sheet_with_a_tool_face(command, 0.0, 38.0, Some(pad));
+            assert!((area_up_to_the_tool(&mut s, command) - 2280.0).abs() < 1e-6, "{command}");
+            run(&mut s, "timeline.suppress", json!({"feature": "Pad", "suppressed": true}));
+            let id = s.doc.find_feature("Cut").unwrap().id;
+            let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+            assert!(error.contains("no longer exists as it was picked; reselect it"), "{command}: {error}");
+            assert!((area(&s, "Sheet") - untouched).abs() < 1e-6, "{command}: {}", area(&s, "Sheet"));
+            assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.face_count(), 1, "{command}");
+            run(&mut s, "timeline.suppress", json!({"feature": "Pad", "suppressed": false}));
+            assert!((area_up_to_the_tool(&mut s, command) - 2280.0).abs() < 1e-6, "{command}: the pad is back");
+        }
+    }
+
+    /// A design saved before the tool face was named has only its point (#38548), and rebuilds as it
+    /// did: with the box at x = 30 its far face, at x = 40, is the one there (2400), and at x = 50 there
+    /// is none. Picked again, the face is named and followed.
+    #[test]
+    fn a_surface_tool_face_saved_by_its_point_alone_is_found_there() {
+        for command in TOOL_FACE_COMMANDS.iter().copied() {
+            let mut saved: Value = serde_json::from_str(&sheet_with_a_tool_face(command, 0.0, 40.0, None).doc.to_json()).unwrap();
+            for feature in saved["features"].as_array_mut().unwrap() {
+                feature.as_object_mut().unwrap().remove("face_names");
+            }
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+            assert!(s.doc.find_feature("Cut").unwrap().face_names.is_empty(), "{command}");
+            assert!((area_up_to_the_tool(&mut s, command) - 2400.0).abs() < 1e-6, "{command}, opened");
+            let r = run(&mut s, "parameters.change", json!({"name": "X", "expression": "30 mm"}));
+            assert_eq!(r["errors"], json!([]), "{command}: {r}");
+            let got = area_up_to_the_tool(&mut s, command);
+            assert!((got - 2400.0).abs() < 1e-6, "{command}, X = 30: {got}");
+            let r = run(&mut s, "parameters.change", json!({"name": "X", "expression": "50 mm"}));
+            assert!(r["errors"].to_string().contains("no face of `Tool` at the "), "{command}: {r}");
+            run(&mut s, "parameters.change", json!({"name": "X", "expression": "40 mm"}));
+            let tool = json!({"body": "Tool", "point": [40, 30, 20]});
+            let set = if command == "surface.extend" { json!({"up_to": {"face": tool}}) } else { json!({"tool": tool}) };
+            run(&mut s, "timeline.edit", json!({"feature": "Cut", "set": set}));
+            let r = run(&mut s, "parameters.change", json!({"name": "X", "expression": "30 mm"}));
+            assert_eq!(r["errors"], json!([]), "{command}: {r}");
+            let got = area_up_to_the_tool(&mut s, command);
+            assert!((got - 1800.0).abs() < 1e-6, "{command}, picked again: {got}");
+        }
+    }
+
+    /// A tool face stands for the surface it lies on, so a slot that splits it into two pieces, or no
+    /// longer does, leaves the cut at x = 40, 2400, as it was when only the point was kept (#38548). The
+    /// slot runs through the box's near face at z = 0 to 1, below the picked point.
+    #[test]
+    fn a_surface_tool_face_split_by_a_slot_still_cuts_there() {
+        for command in TOOL_FACE_COMMANDS.iter().copied() {
+            let slot = json!({"corner": [39, -6, 0], "length": 4, "width": 72, "height": 1, "operation": "cut", "targets": ["Tool"], "name": "Slot"});
+            let mut s = sheet_with_a_tool_face(command, 0.0, 40.0, Some(slot));
+            let cut = s.doc.find_feature("Cut").unwrap().id;
+            let check = |s: &mut Session, when: &str| {
+                assert_eq!(s.model.result(cut).unwrap().error, None, "{command}, {when}");
+                let got = area_up_to_the_tool(s, command);
+                assert!((got - 2400.0).abs() < 1e-6, "{command}, {when}: {got}");
+            };
+            check(&mut s, "picked on a piece");
+            run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
+            check(&mut s, "the piece whole again");
+            let tool = json!({"body": "Tool", "point": [40, 30, 20]});
+            let set = if command == "surface.extend" { json!({"up_to": {"face": tool}}) } else { json!({"tool": tool}) };
+            run(&mut s, "timeline.edit", json!({"feature": "Cut", "set": set}));
+            check(&mut s, "picked whole");
+            run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": false}));
+            check(&mut s, "split after the pick");
+        }
+    }
+
     /// A sheet in a component placed 50 mm along X is cut where it is shown, by a tool of the root
     /// that the root, the active component, reads where it is shown too. The floor is drawn at
     /// local x -50…-40 (y 0…10), so it is shown at x 0…10. A cutting sheet at x = 3 (a tool face

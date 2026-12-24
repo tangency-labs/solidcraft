@@ -29825,13 +29825,8 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             continue;
         }
         let from = if k == 0 { placed.unwrap_or(*p) } else { *p };
-        let scoped;
-        let input = if let Some(body) = f.kind.face_slot_body(k) {
-            scoped = ModelState { bodies: fst.bodies.iter().filter(|b| b.name == body).cloned().collect(), ..ModelState::default() };
-            &scoped
-        } else {
-            &fst
-        };
+        let scoped = slot_body_state(doc, &fst, &f.kind, f.component, k)?;
+        let input: &ModelState = scoped.as_ref().unwrap_or(&fst);
         // Several picks name one face: its pieces are looked up once, for the first.
         if follows_whole_faces && whole.iter().any(|(slot, _)| f.face_names.get(*slot) == Some(n)) {
             whole.push((k, Vec::new()));
@@ -29865,10 +29860,13 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
                 | FeatureKind::Boss { .. }
                 | FeatureKind::SnapFit { .. }
                 | FeatureKind::Rest { .. }
-        ) {
+                | FeatureKind::SurfaceTrim { .. }
+                | FeatureKind::SurfaceExtend { .. }
+        ) || matches!(&f.kind, FeatureKind::SplitFace { faces, face_bodies, .. } if face_bodies.is_empty() && k == faces.len())
+        {
             // Faces that only locate where a surface lies (an extrude's From/To face, a hole's
-            // start or To face, …) stay valid when an unrelated split elsewhere on the same face
-            // appears (#22281) or disappears.
+            // start or To face, the tool face a sheet or a face is cut with, …) stay valid when an
+            // unrelated split elsewhere on the same face appears (#22281) or disappears.
             crate::name_lookup::locate_level_face_on_body(input, body, n, from)
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
@@ -40026,6 +40024,49 @@ pub fn face_point_state<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
     }
 }
 
+/// The model face point `slot` of `kind` is named and found again in, when the slot names its own
+/// body ([`FeatureKind::face_slot_body`]): that body alone, in the frame the point is kept in.
+fn slot_body_state(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64, slot: usize) -> Result<Option<ModelState>> {
+    let Some(name) = kind.face_slot_body(slot) else { return Ok(None) };
+    let mut bodies: Vec<ModelBody> = st.bodies.iter().filter(|b| b.name == name).cloned().collect();
+    for b in &mut bodies {
+        if let Some(m) = slot_body_frame(doc, st, kind, comp, b)? {
+            let shown = st.body_in_frame(b, &m)?;
+            *b = shown;
+        }
+    }
+    Ok(Some(ModelState { bodies, ..ModelState::default() }))
+}
+
+/// The move of `tool` from its own frame into the one its face point is kept in, as the feature
+/// moves it to cut there: Surface Trim's tool point is in the frame of the feature's component, as
+/// is Surface Extend's target point in a design saved before #32918, and the tool point of a Split
+/// Face of one body is in that body's frame (#30986). `None` where the point is on the body's own.
+fn slot_body_frame(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64, tool: &ModelBody) -> Result<Option<Mat>> {
+    if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
+        return Ok(None);
+    }
+    match kind {
+        FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { picks_on_bodies: false, .. } => {
+            let frame = doc.component_transform(comp);
+            let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+            Ok(Some(body_frame_in(doc, comp, &frame, &inverse, &[], tool)))
+        }
+        FeatureKind::SplitFace { faces, body, face_bodies, .. } if face_bodies.is_empty() => {
+            // With no body to split, the split itself says so.
+            let Some(target) = body_at(st, body, &crate::plain(faces)).ok().and_then(|i| st.bodies.get(i)) else { return Ok(None) };
+            let (source, target_frame) = (body_world(doc, tool), body_world(doc, target));
+            if source == target_frame {
+                return Ok(None);
+            }
+            let inverse = crate::mat_inverse(&target_frame)
+                .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", target.name)))?;
+            Ok(Some(crate::mat_mul(&inverse, &source)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Whether a face is a plane that runs along `n` (its normal square to `n`).
 fn plane_along(st: &ModelState, (bi, fi): (usize, usize), n: Vec3) -> bool {
     st.bodies.get(bi).is_some_and(
@@ -40118,20 +40159,16 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         }
         return Ok(names);
     }
-    if matches!(kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. })
-        || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
+    if matches!(
+        kind,
+        FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { .. }
+    ) || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
         || thread_target_bodies(doc, st, kind)?.is_some()
     {
         let mut names = Vec::with_capacity(pts.len());
         for (slot, point) in pts.iter().enumerate() {
-            let scoped;
-            let input = if let Some(body) = kind.face_slot_body(slot) {
-                scoped = ModelState { bodies: st.bodies.iter().filter(|b| b.name == body).cloned().collect(), ..ModelState::default() };
-                &scoped
-            } else {
-                st
-            };
-            names.push(slot_face_name(kind, slot, input, *point));
+            let scoped = slot_body_state(doc, st, kind, comp, slot)?;
+            names.push(slot_face_name(kind, slot, scoped.as_ref().unwrap_or(st), *point));
         }
         return Ok(names);
     }
@@ -40148,13 +40185,17 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             .zip(&pts)
             .enumerate()
             .map(|(slot, (name, p))| {
+                // The tool face of a Split Face is on the tool, not on the body it splits (#38548).
+                if let Some(tool) = slot_body_state(doc, st, kind, comp, slot)? {
+                    return Ok(slot_face_name(kind, slot, &tool, *p));
+                }
                 if !name.is_empty() {
-                    return name;
+                    return Ok(name);
                 }
                 let name = slot_face_name(kind, slot, &own, *p);
-                if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
+                Ok(if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         // Offset Faces on every piece of a split face names the face itself, so the list follows
         // it when an edit changes its pieces (#29170).
         if matches!(kind, FeatureKind::OffsetFace { .. }) {

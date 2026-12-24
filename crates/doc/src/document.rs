@@ -2446,6 +2446,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         face_bodies: Vec<BodyName>,
         plane: PlaneRef,
+        // The tool face is picked (and named), so the split follows it (#38548).
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool: Option<FaceAt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4386,6 +4388,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
+        // A face it goes up to is picked (and named), so the extension follows it (#38548).
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up_to: Option<ExtendTo>,
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
@@ -4593,6 +4597,8 @@ pub enum FeatureKind {
     SurfaceTrim {
         body: BodyName,
         plane: PlaneRef,
+        // The tool face is picked (and named), so the trim follows it (#38548).
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool: Option<FaceAt>,
         /// The complete bounded cutting sheet. Older designs use `tool` for one extended face.

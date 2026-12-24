@@ -2084,11 +2084,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
     Ok(vec![(cmd.to_string(), p)])
 }
 
-/// A tool as a selection again: a plane, else the face at the stored point.
-fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>) -> Option<Sel> {
-    match tool {
-        Some(t) => crate::dialogs::face_sel(&app.session, t.point.0),
-        None => crate::dialogs::plane_sel(&app.session, plane),
+/// A tool as a selection again: a plane, the face the feature named (`name`), which a change
+/// before the feature may have moved off the stored point (#38548), else the face at that point.
+fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>, name: Option<&String>) -> Option<Sel> {
+    match (tool, name.filter(|name| !name.is_empty())) {
+        (Some(t), Some(name)) => crate::dialogs::named_refill_on_body(&app.session, t.body.as_ref(), name, t.point.0),
+        (Some(t), None) => crate::dialogs::face_sel(&app.session, t.point.0),
+        (None, _) => crate::dialogs::plane_sel(&app.session, plane),
     }
 }
 
@@ -2511,12 +2513,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             // The plane, face or body shows in the To Object input; one that can't be picked here is
             // kept as stored.
-            let to_pick = match up_to {
-                Some(ExtendTo::Face(t)) => crate::dialogs::face_sel_on(s, Some(t.body.as_ref()), t.point.0),
+            let to_name = face_names.first().filter(|name| !name.is_empty());
+            let to_pick = match (up_to, to_name) {
+                (Some(ExtendTo::Face(t)), Some(name)) => crate::dialogs::named_refill_on_body(s, t.body.as_ref(), name, t.point.0),
+                (Some(ExtendTo::Face(t)), None) => crate::dialogs::face_sel_on(s, Some(t.body.as_ref()), t.point.0),
                 // A fixed plane is kept below, not swapped for the face nearest its origin.
-                Some(ExtendTo::Plane(PlaneRef::Custom { .. })) => None,
-                Some(ExtendTo::Plane(plane)) => crate::dialogs::plane_sel(s, plane),
-                Some(ExtendTo::Body(name)) => Some(Sel::Body { name: name.to_string() }),
+                (Some(ExtendTo::Plane(PlaneRef::Custom { .. })), _) => None,
+                (Some(ExtendTo::Plane(plane)), _) => crate::dialogs::plane_sel(s, plane),
+                (Some(ExtendTo::Body(name)), _) => Some(Sel::Body { name: name.to_string() }),
                 _ => None,
             };
             match up_to {
@@ -2529,6 +2533,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     extra.insert("up_to".into(), json!("each_other"));
                 }
                 _ if to_pick.is_some() => {}
+                // A named face that is gone is picked again: its old point may lie on another face.
+                Some(ExtendTo::Face(_)) if to_name.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
                     let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
                     extra.insert("up_to".into(), json!({"body": t.body, "point": pt(at)}));
@@ -2644,7 +2650,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                             kept.insert("plane".into(), crate::dialogs::fixed_plane_value(&sheet_frame(), plane));
                             Vec::new()
                         }
-                        _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
+                        _ => tool_sel(app, plane, tool.as_ref(), face_names.first()).into_iter().collect(),
                     },
                 },
             };
@@ -2723,7 +2729,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
                     Vec::new()
                 }
-                _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
+                _ => tool_sel(app, plane, tool.as_ref(), face_names.get(faces.len())).into_iter().collect(),
             };
             // The saved direction in world axes, as a picked direction is: Edit Feature maps both
             // back into the split's component frame, so a component turned since keeps its saved
