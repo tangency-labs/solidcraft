@@ -14,6 +14,7 @@ pub mod blend_corner;
 pub mod blend_refusal;
 pub mod bore_cone;
 pub use solidcore_kernel::blend::blend_setback;
+pub mod boss_footprints;
 pub mod carried_face;
 pub mod chain_seams;
 pub mod chamfer_section;

@@ -1,0 +1,1 @@
+offset: a round or chamfer put back by a face move, as in the fillet: one built with the flat face carried on runs on over a boss it covers (#38278)

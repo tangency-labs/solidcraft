@@ -237,6 +237,7 @@ const ANSWERING: &[&str] = &[
     "extend_sheet_measured",
     "extend_distances_at_corners",
     "face_points",
+    "face_point",
     "trim_by_dropped_curves",
     "stitch",
     "stitch_at_requested_tolerance",
@@ -438,6 +439,8 @@ fn every_entry_point_answers() {
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
+    says("face_point", a.face_point(0));
+    assert!(a.face_point(99).is_err());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));

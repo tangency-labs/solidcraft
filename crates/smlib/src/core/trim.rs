@@ -238,6 +238,14 @@ pub(crate) fn face_points(body: &Body) -> Result<Vec<[f64; 3]>> {
     points_inside(body, &body.own_order())
 }
 
+/// A point inside the face `face` alone, by its place in the body's face order
+/// ([`Body::face_internal_point`]): what the other faces are does not matter to it.
+pub(crate) fn face_point(body: &Body, face: usize) -> Result<[f64; 3]> {
+    finished(body)?;
+    let order = body.own_order();
+    crate::stop::unstoppable(|| ops_on("smlib_brep_face_points", &[("brep", body)], || body.face_internal_point(&order, face)))
+}
+
 fn finished(body: &Body) -> Result<()> {
     if body.kernel_left_unfinished() {
         return Err(Error::Internal("smlib_brep_face_points: the body was left unfinished by an earlier panic".to_owned()));
