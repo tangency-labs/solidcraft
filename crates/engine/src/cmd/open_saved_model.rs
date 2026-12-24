@@ -1025,6 +1025,16 @@ fn add_split_pieces(removed: &mut BTreeSet<String>, saved: &ModelState, rebuilt:
     }
 }
 
+/// How the notice of a kept body calls it: by its name, with the Midsurface that made it in the
+/// saved model where one did (#39192).
+fn said_of(doc: &Document, saved: &ModelState, name: &str) -> String {
+    let maker = saved.body(name).and_then(|body| doc.feature(body.feature));
+    match maker.filter(|f| matches!(f.kind, FeatureKind::SurfaceMidsurface { .. })) {
+        Some(f) => format!("{name}, the midsurface of {},", f.name),
+        None => name.to_string(),
+    }
+}
+
 /// `name`, or a copy of it when a feature of `doc` has it.
 fn free_name(doc: &Document, name: String) -> String {
     let taken = |n: &str| doc.features.iter().any(|f| f.name == n);
@@ -1481,8 +1491,10 @@ fn keep_bodies(
     let bases = kept.iter().map(|k| (k.body.clone(), k.base_id)).collect();
     for k in kept {
         warnings.push(format!(
-            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it; Undo shows the rebuilt one instead",
-            k.body, k.why, k.base
+            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it; Undo shows the rebuilt one instead, and so does Use Rebuilt Body",
+            said_of(opened, saved_state, &k.body),
+            k.why,
+            k.base
         ));
     }
     // A step whose work a kept body still has says that instead, unless what it used up says more.

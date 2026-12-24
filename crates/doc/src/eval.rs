@@ -30258,6 +30258,8 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             }
             (hit, ..) => hit,
         };
+        // A Midsurface's sheets are numbered: an edit can leave the number doubtful (#39192).
+        notes.extend(hit.as_ref().and_then(|hit| crate::name_lookup::moved_sheet_note(input, n, from, hit)));
         match hit {
             // A vertex or an edge point saved with the name of a wall along the extrusion, before
             // such points named none (#12968), stays where it is: the name would move it into the

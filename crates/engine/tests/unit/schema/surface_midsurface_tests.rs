@@ -1161,6 +1161,14 @@ fn a_plate_saved_by_0_69_0_with_a_slit_under_its_rib_rebuilds_whole() {
     assert!(matches!(check(&opened), Ok(solidcraft_kernel::Checked::Failed(_))), "the saved plate has the slit");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    let maker = opened
+        .doc
+        .features
+        .iter()
+        .find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SurfaceMidsurface { .. }))
+        .unwrap_or_else(|| panic!("no midsurface"));
+    assert!(said.contains(&format!("Mid, the midsurface of {}, came out differently", maker.name)), "{said}");
+    assert!(said.contains("Undo shows the rebuilt one instead, and so does Use Rebuilt Body"), "{said}");
     opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
     let (area, warning) = saved_mid(&opened);
     assert!((area - 6000.0).abs() < 1e-6, "rebuilt: {area}");
@@ -1272,8 +1280,46 @@ fn offsets_of_a_midsurface_stay_on_their_ribs_when_these_trade_places() {
             // 5 to one side of its rib: which side is the sheet's own.
             let beside = (at.x - x).abs();
             assert!((got - area).abs() < 1e-6 && (beside - 5.0).abs() < 1e-6, "X0 = {x0}, X1 = {x1}: {name} is {got} mm² at {at:?}");
+            // The number alone tells it from the rib now at its point, or the plate nearer to it.
+            let said = off_warning(&s, name);
+            assert!(said.contains("check that this is still on the right sheet"), "X0 = {x0}, X1 = {x1}: {name} says {said:?}");
         }
     }
+}
+
+/// What the feature that made the body `name` warns of.
+fn off_warning(s: &Session, name: &str) -> String {
+    let state = s.model.state();
+    let made = state.body(name).unwrap_or_else(|| panic!("no body {name}")).feature;
+    s.model.result(made).and_then(|r| r.warning.clone()).unwrap_or_default()
+}
+
+/// #39192: a wall cut shorter than the saved point is not the one picked there, though the two are
+/// parallel. A plate 160 x 50 x 3 with a rib 2 thick along its edge x = 0 and one 40 long at
+/// x = 30, both 12 high; an Offset by 5 of the first's sheet, picked 44 along it, past the other's
+/// end. Both ribs 22 high, their sheets change places in the order: the Offset stays on the one at
+/// the edge, 50 x 23.5.
+#[test]
+fn an_offset_of_a_midsurface_does_not_go_to_a_shorter_rib() {
+    let mut s = design(&[
+        ("parameters.add", json!({"name": "H", "value": "12"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 50, "height": 3, "body_name": "P"})),
+        ("solid.box", json!({"corner": [0, 0, 3], "length": 2, "width": 50, "height": "H", "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [30, 0, 3], "length": 2, "width": 40, "height": "H", "operation": "join", "targets": ["P"]})),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("surface.offset", json!({"faces": [[1, 44, 7.3]], "distance": 5, "body_name": "Off"})),
+    ]);
+    let off = |s: &Session| {
+        let state = s.model.state();
+        let body = state.body("Off").unwrap_or_else(|| panic!("no body Off"));
+        body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"))
+    };
+    let (area, _) = off(&s);
+    assert!((area - 50.0 * 13.5).abs() < 1e-6 && off_warning(&s, "Off").is_empty(), "as drawn: {area}");
+    s.execute("parameters.change", &json!({"name": "H", "value": "22"})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, at) = off(&s);
+    assert!((area - 50.0 * 23.5).abs() < 1e-6 && ((at.x - 1.0).abs() - 5.0).abs() < 1e-6, "{area} at {at:?}");
+    assert_eq!(off_warning(&s, "Off"), "", "its point is on it");
 }
 
 /// #39192: `midsurface-swapped-offset-0.70.0.sc` is that plate with its rib cut from 40 to 30 long

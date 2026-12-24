@@ -2364,10 +2364,10 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
     match locate_in(st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()), name, Some(p)) {
         // A rib's number another face holds now is not the saved face (#33935).
         // Nor is a Midsurface's (#39192).
-        Ok(hit) if !hit.on_point => {
-            Some(renumbered_rib_face(st, name, p, &hit).or_else(|| renumbered_midsurface_face(st, name, p, &hit)).unwrap_or(hit))
-        }
-        Ok(hit) => Some(hit),
+        Ok(hit) => match (!hit.on_point).then(|| renumbered_rib_face(st, name, p, &hit)).flatten() {
+            Some(found) => Some(found),
+            None => settled_midsurface_face(st, name, p, hit),
+        },
         Err(Miss::Gone) => recover_numbered_face_in(st, name, p, round)
             .or_else(|| replaced_side_line(st, name, p))
             .or_else(|| numbered_sheet_face(st, name, p))
@@ -2587,37 +2587,102 @@ fn renumbered_rib_face(st: &ModelState, name: &str, p: Vec3, hit: &FaceHit) -> O
     differs_in_shape(held, hit.face, there, found.face).then_some(found)
 }
 
-/// The sheet that stands for a Midsurface's numbered name (`F3:face:0`) whose face `hit` no
-/// longer holds the saved point `p`: the one other sheet of that Midsurface, on the same body,
-/// exactly at the point, when it is of another shape and the two are flat and not parallel. The
-/// number is the sheet's place in the kernel's face order, which an edit of the part can change (a
-/// plate made longer came after its rib, #39192). `None` keeps `hit`: with no sheet at the point,
-/// or a parallel one, an edit moved the walls (ribs moved by their spacing, or swapped), and the
-/// number still says which was picked.
-fn renumbered_midsurface_face(st: &ModelState, name: &str, p: Vec3, hit: &FaceHit) -> Option<FaceHit> {
+/// What the saved point of a Midsurface's sheet says of the sheet its number finds.
+#[derive(Clone, Copy, Debug)]
+enum SheetNow {
+    /// Nothing against it.
+    Same,
+    /// It is another sheet: this one.
+    Other(FaceHit),
+    /// It is another sheet, and the point does not tell which.
+    Several,
+    /// An edit moved the walls or changed their order, and which of the two cannot be told.
+    Unsure,
+}
+
+/// How a sheet lies to a saved point: how far its surface is from the point, and whether the
+/// sheet itself reaches the place on it nearest the point.
+#[derive(Clone, Copy, Debug)]
+struct SheetAt {
+    gap: f64,
+    reaches: bool,
+}
+
+fn sheet_at(b: &ModelBody, face: usize, p: Vec3) -> Option<SheetAt> {
+    let (foot, _) = solidcraft_kernel::datum::surface_foot_and_normal(solidcraft_kernel::face_surface(&b.body, face)?, p).ok()?;
+    let reaches = b.body.point_lies_on_face(face, foot, saved_point_tolerance(b)).ok()?.is_some();
+    Some(SheetAt { gap: p.dist(foot), reaches })
+}
+
+/// The Midsurface that numbered the sheet `name` (`F3:face:0`) finds as `hit`, and what the saved
+/// point `p` says of that sheet. The number is the sheet's place in the kernel's face order, which
+/// an edit of the part can change (a plate made longer came after its rib, #39192). `None` for
+/// any other name.
+///
+/// Where the numbered sheet no longer holds the point, another sheet at the point is the one picked
+/// when
+/// - the two are at an angle: a wall that moves stays parallel to where it was, and only by chance
+///   would another then pass through a point picked anywhere on the first;
+/// - the numbered one is not in its plane and does not even reach as far as the point: it would
+///   have to have moved and been cut shorter as well.
+///
+/// A parallel sheet at the point is no such sign: ribs moved by their spacing, or swapped, put one
+/// where the other was, and the number is right. Nor is one no farther from the point than the
+/// numbered sheet. Those are told ([`moved_sheet_note`]), not refused.
+fn midsurface_sheet_now<'a>(st: &'a ModelState, name: &str, p: Vec3, hit: &FaceHit) -> Option<(&'a crate::Feature, SheetNow)> {
     let fid = numbered_face_feature(name)?;
     let b = st.bodies.get(hit.body)?;
     if !p.is_finite() || b.body.is_mesh() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES {
         return None;
     }
-    history_feature(b, fid).filter(|f| matches!(f.kind, FeatureKind::SurfaceMidsurface { .. }))?;
-    let names = naming::names(b);
-    let mut there = Vec::new();
-    for (face, own) in names.faces.iter().enumerate() {
-        if numbered_face_feature(own) == Some(fid)
-            && let Some(point) = b.body.point_lies_on_face(face, p, saved_point_tolerance(b)).ok()?
-        {
-            there.push((face, point));
-        }
+    let maker = history_feature(b, fid).filter(|f| matches!(f.kind, FeatureKind::SurfaceMidsurface { .. }))?;
+    let tol = saved_point_tolerance(b);
+    let numbered = sheet_at(b, hit.face, p)?;
+    if numbered.reaches && numbered.gap <= tol {
+        return Some((maker, SheetNow::Same));
     }
-    let [(face, point)] = there.as_slice() else { return None };
-    (differs_in_shape(b, hit.face, b, *face) && flat_and_not_parallel(b, hit.face, *face)).then_some(FaceHit {
-        body: hit.body,
-        face: *face,
-        point: *point,
-        verified: false,
-        on_point: true,
-    })
+    let names = naming::names(b);
+    let of_maker = |own: &String| numbered_face_feature(own) == Some(fid);
+    let others: Vec<(usize, SheetAt)> = (0..names.faces.len())
+        .filter(|&face| face != hit.face && names.faces.get(face).is_some_and(of_maker))
+        .filter_map(|face| Some((face, sheet_at(b, face, p)?)))
+        .filter(|(_, at)| at.reaches)
+        .collect();
+    let there: Vec<usize> = others.iter().filter(|(_, at)| at.gap <= tol).map(|(face, _)| *face).collect();
+    let cut_off = !numbered.reaches && numbered.gap > tol;
+    let picked = |face: usize| differs_in_shape(b, hit.face, b, face) && (cut_off || flat_and_not_parallel(b, hit.face, face));
+    let now = match there.as_slice() {
+        [face] if picked(*face) => match b.body.point_lies_on_face(*face, p, tol).ok()? {
+            Some(point) => SheetNow::Other(FaceHit { body: hit.body, face: *face, point, verified: false, on_point: true }),
+            None => SheetNow::Unsure,
+        },
+        [_, _, ..] if there.iter().all(|face| picked(*face)) => SheetNow::Several,
+        _ if others.iter().any(|(_, at)| cut_off || at.gap <= numbered.gap + tol) => SheetNow::Unsure,
+        _ => SheetNow::Same,
+    };
+    Some((maker, now))
+}
+
+/// The sheet a Midsurface's numbered name stands for, which `hit` found by its number
+/// ([`midsurface_sheet_now`]): `None` when it is another and the saved point `p` does not tell
+/// which, so it is to be picked again. Any other name keeps `hit`.
+fn settled_midsurface_face(st: &ModelState, name: &str, p: Vec3, hit: FaceHit) -> Option<FaceHit> {
+    match midsurface_sheet_now(st, name, p, &hit) {
+        Some((_, SheetNow::Other(found))) => Some(found),
+        Some((_, SheetNow::Several)) => None,
+        _ => Some(hit),
+    }
+}
+
+/// What a feature on the Midsurface's sheet `hit` says when an edit put another of its sheets at
+/// the saved point `p`, or no farther from it, and the number alone chose between them.
+pub(crate) fn moved_sheet_note(st: &ModelState, name: &str, p: Vec3, hit: &FaceHit) -> Option<String> {
+    let (maker, SheetNow::Unsure) = midsurface_sheet_now(st, name, p, hit)? else { return None };
+    Some(format!(
+        "the sheets of {} moved, and another of them is now where `{}` was picked, or as near to it: check that this is still on the right sheet, and select the sheet again if it is not",
+        maker.name,
+        quoted(name)
+    ))
 }
 
 /// Whether faces `f` and `g` of `b` both lie in planes, and those are not parallel.
@@ -3411,8 +3476,7 @@ fn locate_face_on_body_with(st: &ModelState, body: Option<&str>, name: &str, p: 
         && let Some(b) = st.bodies.get(i).filter(|b| !b.body.is_mesh())
     {
         match locate_in(std::iter::once((i, b)), name, Some(p)) {
-            Ok(hit) if !hit.on_point => return Some(renumbered_midsurface_face(st, name, p, &hit).unwrap_or(hit)),
-            Ok(hit) => return Some(hit),
+            Ok(hit) => return settled_midsurface_face(st, name, p, hit),
             Err(Miss::Several) => return None,
             Err(Miss::Gone) => {}
         }
@@ -4295,6 +4359,72 @@ mod tests {
     use crate::Operation;
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
     use cad_geom::det::DetMath;
+
+    /// #39192: a plate 110 x 60 x 4 (halfway plane z = 2) with a rib 2 thick right across at x = 30
+    /// (its sheet at x = 31) and one along x at y = 40 (at y = 41) that stops short of it, and what
+    /// a saved point says of the sheet the number finds, here always the one at y = 41. At a point
+    /// of the rib across, that rib. On the line where the rib across meets the plate, neither can
+    /// be told from the other and the number is of a third: the sheet is to be picked again.
+    #[test]
+    fn a_midsurfaces_number_is_judged_by_the_saved_point() {
+        use crate::{Document, Model, point_expr};
+        let mut doc = Document::default();
+        let mut add = |corner: [f64; 3], [length, width, height]: [&str; 3], operation| {
+            let kind = FeatureKind::Box {
+                corner: point_expr(Vec3::new(corner[0], corner[1], corner[2])),
+                length: length.into(),
+                width: width.into(),
+                height: height.into(),
+                centred: false,
+                turn: None,
+                operation,
+            };
+            doc.add_feature(kind, None).unwrap();
+        };
+        add([0., 0., 0.], ["110", "60", "4"], Operation::NewBody);
+        add([30., 0., 4.], ["2", "60", "20"], Operation::Join);
+        add([50., 40., 4.], ["40", "2", "20"], Operation::Join);
+        let midsurface = FeatureKind::SurfaceMidsurface {
+            body: None,
+            faces: vec![crate::FacePick(Vec3::new(80., 20., 4.))],
+            max_thickness: "7".into(),
+            min_thickness: None,
+            min_aspect: None,
+            carry_holes: true,
+            suppress_holes_below: None,
+            stitch: true,
+            remove_original: false,
+            tolerance: None,
+        };
+        let id = doc.add_feature(midsurface, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let (at, sheets) = st.bodies.iter().enumerate().find(|(_, b)| b.body.is_surface()).unwrap();
+        let on = |p: [f64; 3]| {
+            let p = Vec3::new(p[0], p[1], p[2]);
+            (0..sheets.body.face_count()).filter(|&f| sheets.body.point_lies_on_face(f, p, 1e-6).unwrap().is_some()).collect::<Vec<_>>()
+        };
+        let (along, across) = (on([70., 41., 13.]), on([31., 10., 13.]));
+        assert!(along.len() == 1 && across.len() == 1 && along != across, "{along:?} {across:?}");
+        let name = naming::face_names(sheets)[along[0]].clone();
+        assert!(name.starts_with(&format!("F{id}:face:")), "{name}");
+        let find = |p: [f64; 3]| locate_face(&st, &name, Vec3::new(p[0], p[1], p[2]));
+        assert_eq!(find([70., 41., 13.]).unwrap().face, along[0], "at its own point");
+        assert_eq!(find([31., 10., 13.]).unwrap().face, across[0], "at the other rib's");
+        assert!(on([31., 10., 2.]).len() > 1, "the foot of the rib across is on the plate too");
+        assert!(find([31., 10., 2.]).is_none(), "at the foot of the other rib");
+        // Off every sheet, 6 beside its own: the number stands, and nothing is said.
+        let beside = Vec3::new(70., 47., 13.);
+        let hit = locate_face(&st, &name, beside).unwrap();
+        assert_eq!((hit.face, moved_sheet_note(&st, &name, beside, &hit)), (along[0], None));
+        // 14 beside it, 11 over the plate: the number stands, and says that it is in doubt.
+        let far = Vec3::new(70., 55., 13.);
+        let hit = locate_face(&st, &name, far).unwrap();
+        assert_eq!(hit.face, along[0]);
+        assert!(moved_sheet_note(&st, &name, far, &hit).unwrap().contains("check that this is still on the right sheet"));
+        assert_eq!(at, hit.body);
+    }
 
     #[test]
     fn old_sphere_numbers_require_their_saved_face_edge_or_vertex_picks() {
