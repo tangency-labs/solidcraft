@@ -21617,7 +21617,7 @@ fn issue_34865_inscribed_disc_sheet_thickens_accurately_at_large_scales() {
         let sheet = trim_sheet(&square, &cutter, &[[center, center, 0.0]]).unwrap();
         let thickness = s / 10.0;
         let expected = PI * r * r * thickness;
-        match thicken_lifting_exactly(&sheet, thickness, false) {
+        match super::thicken_lifting_exactly(&sheet, thickness, false) {
             Ok(()) => {
                 let vol = sheet.volume(1e-9).unwrap();
                 let rel_err = (vol - expected).abs() / expected;
