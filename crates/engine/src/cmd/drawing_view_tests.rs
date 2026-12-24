@@ -7339,6 +7339,39 @@ fn a_large_flange_at_full_size_is_hatched_within_the_hatchers_budget() {
     assert!(!flange.filled && flange.strokes.len() > 1000, "{} strokes", flange.strokes.len());
 }
 
+/// A thin dome, 180 mm across, 60 mm high and 10 mm thick, turned from two splines of `degree`.
+fn spline_dome(degree: u8) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 60], [50, 60], [90, 40], [90, 0]], "degree": degree}));
+    run(&mut s, "sketch.line", json!({"points": [[90, 0], [80, 0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[80, 0], [80, 34], [44, 50], [0, 50]], "degree": degree}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 50], [0, 60]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let revolve = json!({"sketch": "S", "profiles": "all", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Dome"});
+    run(&mut s, "solid.revolve", revolve);
+    s
+}
+
+/// #39111: a section through a body turned from splines is hatched. Its outline comes as thousands of
+/// sampled points, which used up the hatcher's budget. Each line still ends on the outline.
+#[test]
+fn a_section_through_a_spline_dome_is_hatched_up_to_its_outline() {
+    use crate::drawing_view::FLATTEN_MM;
+    for (degree, scale) in [(3, "1:2"), (3, "1:1"), (2, "1:1")] {
+        let (mut s, cut) = front_section(spline_dome(degree), &[[0.0, -80.0], [0.0, 20.0]]);
+        edit_view(&mut s, cut, json!({"scale": scale}));
+        let (set, hatches) = drawn_hatches(&s, cut);
+        let dome = hatch_of(&set, &hatches, "Dome");
+        assert!(!dome.filled && dome.strokes.len() > 30, "degree {degree} at {scale}: {} strokes", dome.strokes.len());
+        assert_hatching_inside(dome);
+        for p in dome.strokes.iter().map(stroke_ends).flat_map(|(a, b)| [a, b]) {
+            let off = off_outline(p, &dome.regions);
+            assert!(off <= FLATTEN_MM + 1e-9, "degree {degree} at {scale}: a hatch line ends {off} mm off the outline at {p:?}");
+        }
+    }
+}
+
 /// Every hatch line of the 100 mm flange ends on its cut face's true outline, to within the
 /// flattening the hatcher is given: under the outline's own line.
 #[test]

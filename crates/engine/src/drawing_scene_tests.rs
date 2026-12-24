@@ -1265,6 +1265,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     };
     let drawn = Drawn {
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,
@@ -3060,6 +3061,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         let items = vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }];
         Drawn {
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             group: Some(Arc::new(Group { object: n as u64, kind: ObjectKind::View, items })),
             status: Status::Drawn,
             stats: None,
@@ -3458,6 +3460,7 @@ fn a_views_box_is_what_it_draws() {
     for (items, min, max) in [(vec![], [70.0, 80.0], [130.0, 120.0]), (vec![fill], moved, moved_to), (vec![picture], moved, moved_to)] {
         let drawn = Drawn {
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
             status: Status::Drawn,
             stats: None,
@@ -3721,6 +3724,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             owners: None,
             why: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             chord_mm: None,
             fonts: Vec::new(),
         },
@@ -4086,6 +4090,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
     let group = |items| Group { object: front, kind: ObjectKind::View, items };
     let view = Drawn {
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(group(Vec::new()))),
         status: Status::Drawn,
         stats: None,
@@ -4150,6 +4155,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         owners: None,
         why: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
     };
@@ -4265,6 +4271,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
     let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let view = Drawn {
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() })),
         status: Status::Drawn,
         stats: None,
@@ -8254,6 +8261,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         owners: None,
         why: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
     };
@@ -8422,6 +8430,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
     let left = MAX_RECORDS - lines.iter().map(Group::records).sum::<usize>();
     let view = Drawn {
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(group(10, ObjectKind::View, left - 12))),
         status: Status::Drawn,
         stats: None,
@@ -11707,6 +11716,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             owners: None,
             why: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             chord_mm: Some(CHORD_MM),
             fonts: Vec::new(),
         }

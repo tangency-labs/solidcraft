@@ -532,14 +532,17 @@ fn each_status_gives_its_kind() {
         why: None,
         label: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         records: None,
     };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
-    assert!(
-        view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new(), records: None })
-            .is_none()
-    );
+    assert!(view_finding(7, &ViewState { status: ViewStatus::Drawn, ..failed.clone() }).is_none());
+    // A section view that is drawn but leaves two cut bodies unhatched is listed once for each.
+    let whys = ["Cap isn't hatched: too many lines", "Pin isn't hatched: too many lines"];
+    let unhatched = ViewState { status: ViewStatus::Drawn, unhatched: whys.map(String::from).to_vec(), ..failed };
+    let listed: Vec<_> = unhatched_findings(7, &unhatched).map(|f| (f.kind, f.object, f.why)).collect();
+    assert_eq!(listed, whys.map(|why| (FindingKind::Failed, object_of(CheckedKind::View, 9), why.to_string())));
     // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
     let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
     for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {
