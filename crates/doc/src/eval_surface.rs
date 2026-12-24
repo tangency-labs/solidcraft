@@ -3111,6 +3111,16 @@ pub fn adapted_loft_guide(doc: &Document, st: &ModelState, f: &Feature) -> Resul
     Ok(Some(kernel::point_path_points(&path)))
 }
 
+/// Edge picks are in the loft's frame. Place the bodies once for all sections,
+/// leaving sketch-only lofts free of unrelated component transformations.
+fn loft_section_bodies<'a>(doc: &Document, st: &'a ModelState, f: &Feature, sections: &[SheetSection]) -> Result<std::borrow::Cow<'a, ModelState>> {
+    if sections.iter().any(|section| section.body.is_some()) {
+        crate::eval::state_in_frame(doc, st, f.component)
+    } else {
+        Ok(std::borrow::Cow::Borrowed(st))
+    }
+}
+
 fn guided_loft_inputs(
     doc: &Document,
     st: &ModelState,
@@ -3122,6 +3132,7 @@ fn guided_loft_inputs(
     alignment: (bool, Option<[bool; 2]>),
 ) -> Result<(Vec<Resolved>, kernel::PointPath)> {
     use kernel::Continuity::{G0, G1, G2};
+    let shown = loft_section_bodies(doc, st, f, sections)?;
     let mut resolved = Vec::with_capacity(sections.len());
     for (index, section) in sections.iter().enumerate() {
         let label = format!("Section {}", index + 1);
@@ -3136,7 +3147,7 @@ fn guided_loft_inputs(
             return Err(DocError::Invalid(format!("{label}: guided surface lofts support G0, G1 and G2")));
         }
         let source = if let Some(name) = section.body.as_deref() {
-            let b = st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+            let b = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
             NetSource::Edges(b.body.clone(), crate::plain(&section.edges))
         } else {
             if order != G0 {
@@ -3403,11 +3414,12 @@ fn space_loft_sections(
     f: &Feature,
     sections: &[SheetSection],
 ) -> Result<(Vec<kernel::SpaceLoftSection>, Vec<Vec<bool>>)> {
+    let shown = loft_section_bodies(doc, st, f, sections)?;
     let mut secs = Vec::with_capacity(sections.len());
     let mut joins = Vec::with_capacity(sections.len());
     for (i, sec) in sections.iter().enumerate() {
         if let Some(name) = sec.body.as_deref() {
-            let body = st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+            let body = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
             secs.push(kernel::loft_edge_section(&body.body, &crate::plain(&sec.edges))?);
             joins.push(Vec::new());
             continue;
