@@ -601,6 +601,7 @@ impl Caches {
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             contacts: self.contacts.clone(),
+            past_sides: self.past_sides.clone(),
             ..Self::default()
         };
     }

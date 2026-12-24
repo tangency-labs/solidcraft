@@ -32,8 +32,8 @@ use solidcore::geom::vector2d::Point2;
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::api_queries::brep_bounding_box;
 use solidcore::query::boundary_points::boundary_points;
-use solidcore::query::brep_bounding_box;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -301,10 +301,10 @@ pub fn uncut_at(body: &Body, tool: &Body, result: &Body) -> Result<Option<[f64; 
                 .map(|(&(p, _), _)| p)
                 .collect()
         };
-        let points = read_locked(result, |r| Ok(deep(k, r, points)))?;
-        let points = read_locked(body, |b| Ok(deep(k, b, points)))?;
+        let points = read_locked(result, |r| deep(k, r, points));
+        let points = read_locked(body, |b| deep(k, b, points));
         // (a point of a face's surface need not be one of the face)
-        let on_tool = read_locked(tool, |t| Ok(locate_points(k, t, &points)))?;
+        let on_tool = read_locked(tool, |t| locate_points(k, t, &points));
         Ok(points
             .into_iter()
             .zip(on_tool)
