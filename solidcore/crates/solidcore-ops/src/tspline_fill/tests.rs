@@ -245,10 +245,17 @@ fn assert_start(s: &FillStart) -> Vec<f64> {
         );
         lambdas.push(k.lambda);
     }
-    // a start that was opened is no longer the energy's least, and has no fold instead
-    let solved = cage.start_solve(&s.roles).unwrap().points();
+    // a start that was opened is no longer the energy's least, and has no fold instead: only where
+    // the solved one folds, itself or in the sheet it makes
+    let solved = cage.start_solve(&s.roles).unwrap();
+    let folds = |cage: &TSpline| {
+        cage.folds_flat(1e-6).unwrap()
+            || side_sheet(cage, &s.record, &s.sides, Told::Fill)
+                .is_ok_and(|sheet| sheet.turned_over.is_some())
+    };
     let moved = |(a, b): (&PlainVec3, &PlainVec3)| (a.x - b.x).hypot(a.y - b.y) > 1e-6;
-    if points.iter().zip(&solved).any(moved) {
+    if points.iter().zip(&solved.points()).any(moved) {
+        assert!(folds(&solved), "a start without folds was moved");
         assert!(!cage.folds_flat(1e-6).unwrap(), "opened and still folded");
         return lambdas;
     }

@@ -75,12 +75,17 @@
 //!
 //! # The check
 //!
-//! A fold is `D` at or below [`FOLD`] of the mean at one of `CHECKS²` evenly spaced places of a
-//! square, its sides included. Where the solved sheet has one, that square is cut in two each way
-//! (then in four) for its Gauss–Lobatto points and the solve goes on, [`ROUNDS`] times in all: in a
-//! long narrow arm a square can fold in a spot between its points. The result is given only where
-//! the check finds no fold; otherwise the caller keeps the start it had. A fold between the places
-//! is not seen.
+//! A square is open where `D` is shown to be above [`FOLD`] of the mean all over it, by the Bernstein
+//! coefficients of `D` on each piece where the square is one polynomial (the `flat_sign` module); one
+//! that is not shown to be counts as folded. [`CHECKS`]² places are read first, which settles most
+//! folds at once. **Beside an exact rim** the finished square is no polynomial (a rim can be an arc),
+//! and only those places are read: a fold between them is not seen there. The attachment's own look
+//! at the finished sheet comes after.
+//!
+//! Where the solved sheet has a folded square, that square is cut in two each way (then in four) for
+//! its Gauss–Lobatto points and the solve goes on, [`ROUNDS`] times in all: in a long narrow arm a
+//! square can fold in a spot between its points. The result is given only where the check finds no
+//! fold; otherwise the caller keeps the start it had.
 //!
 //! # Work
 //!
@@ -89,14 +94,17 @@
 //! Deterministic, as the start is.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use super::atlas_layout::interval_at;
 use super::correspondence::{Rows, Station};
+use super::flat_sign::above;
 use super::star_atlas::StarSq;
 use super::start::{Role, Unknowns};
 use super::{Blend, Dir, Side, SplineError, SplineResult, TSpline};
 use crate::basis::Side as Limit;
 use crate::ordered_solve::{Normal, MAX_COORDINATES};
+use crate::parameter_line::basis_bezier;
 use cad_geom::bezier::HPoint;
 use cad_geom::prelude::*;
 use cad_values::Vec3;
@@ -543,6 +551,64 @@ impl SquareNet<'_> {
         Ok([p, d(on_s), d(on_t)])
     }
 
+    /// Whether `rim` puts an exact rim on one of its sides.
+    fn trimmed(&self, rim: &RimAt<'_>) -> bool {
+        let (s, t, chart) = self.square;
+        self.open.iter().any(|&side| {
+            let (over, beside) = side.across().pick((s, t), (t, s));
+            let [lo, hi] = side.across().pick(self.domain[0], self.domain[1]);
+            let touches = if side.is_high() {
+                over[1] == hi
+            } else {
+                over[0] == lo
+            };
+            let place = RimPlace {
+                chart,
+                side,
+                at: beside[0],
+                below: false,
+            };
+            touches && rim(place).is_some()
+        })
+    }
+
+    /// Whether the cage's sheet is shown to be open all over the square (module notes, The check).
+    fn open_over(&self, plane: &Plane) -> SplineResult<bool> {
+        let (s, t, chart) = self.square;
+        if let Some(blends) = &self.blends {
+            let own: Vec<_> = blends
+                .iter()
+                .map(|(b, c)| (b.sv.as_slice(), b.tv.as_slice(), *c))
+                .collect();
+            return open_pieces(&own, [s, t], plane, 1.0);
+        }
+        let Some(atlas) = self.cage.atlas.as_deref() else {
+            return Ok(false);
+        };
+        let here = |q: &StarSq| q.chart == chart && q.rect == [s, t];
+        let Some(k) = atlas.star.squares.iter().position(here) else {
+            return Ok(false);
+        };
+        let Some(face) = atlas.star.faces.get(k) else {
+            return Ok(false);
+        };
+        // the star face, on [0, 9]² whatever the square's size
+        let [pu, pv] = face.degree;
+        let [ku, kv] = &face.knots;
+        let nu = ku.len().saturating_sub(pu + 1).max(1);
+        let own: Vec<_> = face
+            .ctrl
+            .iter()
+            .enumerate()
+            .filter_map(|(n, c)| {
+                let (i, j) = (n % nu, n / nu);
+                Some((ku.get(i..i + pu + 2)?, kv.get(j..j + pv + 2)?, *c))
+            })
+            .collect();
+        let speed = 81.0 / ((s[1] - s[0]) * (t[1] - t[0]));
+        open_pieces(&own, [[0.0, 9.0]; 2], plane, speed)
+    }
+
     /// What the exact rim adds to `S_s` and `S_t` at `at` (module notes, The rim made
     /// exact): zero where no side of the sheet is a side of the square.
     fn rim_term(&self, at: [f64; 2], rim: &RimAt<'_>) -> SplineResult<[Vec3; 2]> {
@@ -588,6 +654,78 @@ impl SquareNet<'_> {
         }
         Ok(out)
     }
+}
+
+/// Per interval between the lines `cuts`, its length and each function's Bernstein coefficients on
+/// it, `knots` theirs; functions with the same knots, as a grid's are, share one.
+#[allow(clippy::type_complexity)]
+fn pieces_of<'a>(
+    cuts: &[f64],
+    knots: &(impl Iterator<Item = &'a [f64]> + Clone),
+) -> SplineResult<Vec<(f64, Vec<Rc<Vec<f64>>>)>> {
+    let mut out = Vec::new();
+    for w in cuts.windows(2) {
+        let &[a, b] = w else { continue };
+        let mut known: Vec<(&[f64], Rc<Vec<f64>>)> = Vec::new();
+        let mut each = Vec::new();
+        for k in knots.clone() {
+            let found = known.iter().find(|(own, _)| *own == k).map(|f| f.1.clone());
+            each.push(if let Some(c) = found {
+                c
+            } else {
+                let c = Rc::new(basis_bezier(k, a, b)?);
+                known.push((k, c.clone()));
+                c
+            });
+        }
+        out.push((b - a, each));
+    }
+    Ok(out)
+}
+
+/// Whether the sheet of the functions `own` (their knots along s and t, their points) is open all
+/// over `rect`, cut where a function has a knot; its determinant times `speed` is the sheet's.
+fn open_pieces(
+    own: &[(&[f64], &[f64], HPoint)],
+    rect: [[f64; 2]; 2],
+    plane: &Plane,
+    speed: f64,
+) -> SplineResult<bool> {
+    let Some((sv, tv, _)) = own.first() else {
+        return Ok(false);
+    };
+    let degree = [sv, tv].map(|k| k.len().saturating_sub(2));
+    let cuts = |[a, b]: [f64; 2], knots: &mut dyn Iterator<Item = f64>| {
+        let mut at: Vec<f64> = knots.filter(|&k| a < k && k < b).collect();
+        at.extend([a, b]);
+        at.sort_by(f64::total_cmp);
+        at.dedup();
+        at
+    };
+    let across = cuts(rect[0], &mut own.iter().flat_map(|f| f.0.iter().copied()));
+    let up = cuts(rect[1], &mut own.iter().flat_map(|f| f.1.iter().copied()));
+    let on_s = pieces_of(&across, &own.iter().map(|f| f.0))?;
+    let on_t = pieces_of(&up, &own.iter().map(|f| f.1))?;
+    let places: Vec<[f64; 2]> = own
+        .iter()
+        .map(|(_, _, c)| plane.of(c.xyz() - plane.at * c.w))
+        .collect();
+    for (ds, bs) in &on_s {
+        for (dt, bt) in &on_t {
+            let mut points = vec![[0.0; 2]; (degree[0] + 1) * (degree[1] + 1)];
+            for ((c, bs), bt) in places.iter().zip(bs).zip(bt) {
+                for (row, b) in points.chunks_exact_mut(degree[0] + 1).zip(bt.iter()) {
+                    for (p, a) in row.iter_mut().zip(bs.iter()) {
+                        *p = [p[0] + c[0] * a * b, p[1] + c[1] * a * b];
+                    }
+                }
+            }
+            if !above(&points, degree, FOLD * plane.mean * ds * dt / speed) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// What a square's places are read from.
@@ -988,7 +1126,7 @@ impl TSpline {
                     break;
                 }
             }
-            if folded {
+            if folded || !(net.trimmed(rim) || net.open_over(plane)?) {
                 out.push(k);
             }
         }

@@ -3270,3 +3270,41 @@ fn a_flat_start_that_folds_is_opened_in_its_plane() {
     let raised = lifted(&start, k, Vec3::new(0.0, 0.0, 1.0));
     assert_eq!(raised.unfolded(&roles, 1e-9, &none, &go).unwrap(), None);
 }
+
+/// A fold too narrow for evenly spaced places is seen: `S = (s + 47 t(1 − t)(s³/3 − 7s²/16 + 5s/48),
+/// t)` on the unit square keeps the square's outline, and its determinant, `1 + 47 t(1 − t)(s² −
+/// 7s/8 + 5/48)`, is `−77/3072` at (7/16, 1/2) and at least 1/48 at every eighth. With 40 for 47 it
+/// is above zero everywhere, and is not told as a fold.
+#[test]
+fn a_fold_between_the_checked_places_is_seen() {
+    for (k, folded) in [(47.0, true), (40.0, false)] {
+        let mut ctrl = Vec::new();
+        for j in 0..4 {
+            // t(1 − t) = (0, 1/3, 1/3, 0) in cubic Bernstein form
+            let lift = if j == 1 || j == 2 { k / 3.0 } else { 0.0 };
+            // s³/3 − 7s²/16 + 5s/48, likewise: s, s², s³ are (0, 1/3, 2/3, 1), (0, 0, 1/3, 1), (0, 0, 0, 1)
+            let bump = [
+                0.0,
+                5.0 / 144.0,
+                10.0 / 144.0 - 7.0 / 48.0,
+                1.0 / 3.0 - 7.0 / 16.0 + 5.0 / 48.0,
+            ];
+            for (i, b) in bump.into_iter().enumerate() {
+                let x = i as f64 / 3.0 + lift * b;
+                ctrl.push(HPoint::weighted(Vec3::new(x, f64::from(j) / 3.0, 0.0), 1.0));
+            }
+        }
+        let clamped = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let ts = TSpline::from_tensor(&Tensor {
+            degree: [3, 3],
+            knots: [clamped.clone(), clamped],
+            ctrl,
+        })
+        .unwrap();
+        for (s, t) in grid_params(ts.domain(), 8) {
+            let [_, ds, dt] = ts.derivs(s, t).unwrap();
+            assert!(ds.cross(dt).z > 0.02, "folded at a checked place");
+        }
+        assert_eq!(ts.folds_flat(1e-9).unwrap(), folded, "{k}");
+    }
+}

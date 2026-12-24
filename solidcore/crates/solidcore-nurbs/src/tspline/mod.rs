@@ -55,6 +55,7 @@ pub mod attach;
 mod cage;
 pub mod correspondence;
 mod extract;
+mod flat_sign;
 mod mesh;
 mod refine;
 pub mod sheet;
