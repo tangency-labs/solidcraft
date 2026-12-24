@@ -4938,6 +4938,70 @@ fn new_joints_generate_type_prefixed_names_or_keep_custom_name() {
     assert_eq!(r3["name"], "CustomRigid");
 }
 
+/// An automatic name says the joint's type, so changing the type changes it to the name a new joint
+/// of that type gets, in one undo; a name somebody typed stays (#36080).
+#[test]
+fn an_automatic_joint_name_follows_the_type_and_a_typed_one_stays() {
+    let mut s = two_cubes();
+    let (a, b) = (occ(&s, "A"), occ(&s, "B"));
+    let sides = json!({"type": "rigid", "a": {"occurrence": a, "face": [5, 5, 10]}, "b": {"occurrence": b, "face": [25, 5, 0]}});
+    let id = run(&mut s, "joint.create", sides)["joint"].clone();
+    let held = |s: &Session| {
+        let j = s.doc.assembly.joints.first().unwrap();
+        (j.kind, j.name.clone())
+    };
+    let was = held(&s);
+    assert_eq!(was, (solidcraft_doc::joints::JointKind::Rigid, "Rigid Joint1".to_string()));
+
+    // The type alone, and the same type again: only a changed type changes the name.
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+    assert_eq!(r["name"], "Cylindrical Joint1", "{r}");
+    assert_eq!(held(&s), (solidcraft_doc::joints::JointKind::Cylindrical, "Cylindrical Joint1".to_string()));
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical", "offset": 1}));
+    assert!(r.get("name").is_none(), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(held(&s), was, "one undo brings back the type and the name");
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "slider", "keep_in_place": true, "name": " "}));
+    assert_eq!(r["name"], "Slider Joint1", "{r}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // A name given with the type is taken, also the one the joint has.
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "slider", "name": "Rigid Joint1"}));
+    assert!(r.get("name").is_none(), "{r}");
+    assert_eq!(held(&s), (solidcraft_doc::joints::JointKind::Slider, "Rigid Joint1".to_string()));
+    run(&mut s, "edit.undo", json!({}));
+
+    // Names nobody but the user gives stay; a copy's name is as automatic as the joint's it copies.
+    for (name, after) in [
+        ("Left hinge", "Left hinge"),
+        ("Rigid Joint", "Rigid Joint"),
+        ("Rigid Joint1 left", "Rigid Joint1 left"),
+        ("Rigid Joint1 (left)", "Rigid Joint1 (left)"),
+        ("Slider Joint1", "Slider Joint1"),
+        ("Rigid Joint01", "Rigid Joint01"),
+        ("Rigid Joint1(2)", "Rigid Joint1(2)"),
+        ("Rigid Joint12", "Cylindrical Joint1"),
+        ("Rigid Joint1 (2)", "Cylindrical Joint1"),
+        ("Rigid Joint1 (2)(3)", "Cylindrical Joint1"),
+    ] {
+        s.doc_mut().assembly.joints[0].name = name.to_string();
+        run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+        assert_eq!(held(&s).1, after, "{name}");
+        run(&mut s, "joint.edit", json!({"joint": id, "type": "rigid", "name": name}));
+    }
+
+    // The next number no joint has.
+    s.doc_mut().assembly.joints[0].name = "Rigid Joint1".to_string();
+    let mut other = s.doc.assembly.joints[0].clone();
+    other.id += 1000;
+    other.name = "Cylindrical Joint1".to_string();
+    other.suppressed = true;
+    s.doc_mut().assembly.joints.push(other);
+    run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+    assert_eq!(held(&s).1, "Cylindrical Joint2");
+}
+
 /// A pick on a part inside a sub-assembly, given with the sub-assembly's occurrence: Frame (a
 /// grounded 40 x 40 x 5 plate) holds Bar, an r4 rod standing on (100, 0, 0), 20 mm tall. The
 /// joint was refused with "no cylindrical face there" alone, and with Bar's path and Frame's
@@ -6902,6 +6966,56 @@ fn uncaptured_joint_moves_and_revert_do_not_corrupt_occurrence_base_transform() 
     run(&mut s, "timeline.delete", json!({"feature": cp2}));
     run(&mut s, "timeline.delete", json!({"feature": cp1}));
     assert_eq!(s.doc.occurrences.iter().find(|o| o.id == b_occ).unwrap().base_transform, None);
+}
+
+/// `occurrence.align` of a part its joints hold to a grounded one: the solve puts it back, so the
+/// reply says `reverted` and names the joint, as `occurrence.move` does (#11723). It used to
+/// answer with the move that was asked for and nothing else, while the part had not moved.
+/// A part joined to nothing moves, and its reply carries no `reverted`.
+#[test]
+fn aligning_a_part_its_joints_hold_says_they_put_it_back() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Free", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "FreeBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    let (b, free) = (occ(&s, "B"), occ(&s, "Free"));
+    let tip = Vec3::new(25.0, 5.0, 0.0);
+    let before = place(&s, "B", tip);
+    // 20 mm across the slider's axis: the joint does not allow it.
+    let held = run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [25, 5, 0], "to": [25, 25, 0]}));
+    assert_eq!(held["reverted"], true, "{held}");
+    assert!(held["warning"].as_str().is_some_and(|w| w.contains("Rail")), "{held}");
+    assert!(near(place(&s, "B", tip), before), "B stays where the joint holds it: {:?} {before:?}", place(&s, "B", tip));
+    // The part joined to nothing moves, and the reply does not say reverted.
+    let moved = run(&mut s, "occurrence.align", json!({"occurrence": free, "from": [50, 0, 0], "to": [50, 20, 0]}));
+    assert!(moved.get("reverted").is_none() && moved.get("warning").is_none(), "{moved}");
+    assert!(near(place(&s, "Free", Vec3::new(50.0, 0.0, 0.0)), Vec3::new(50.0, 20.0, 0.0)));
+}
+
+/// An alignment that moves nothing still commits a placement an earlier `capture: false` alignment
+/// left pending, and the joints put that placement back: the reply says so (`reverted`), and an
+/// alignment that moves nothing with nothing pending says nothing.
+#[test]
+fn an_alignment_that_commits_a_pending_placement_its_joints_hold_says_they_put_it_back() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    let b = occ(&s, "B");
+    let tip = Vec3::new(25.0, 5.0, 0.0);
+    let before = place(&s, "B", tip);
+    // 20 mm across the slider's axis, kept pending: nothing is put back yet.
+    let pending = run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [25, 5, 0], "to": [25, 25, 0], "capture": false}));
+    assert_eq!(pending["pending"], true, "{pending}");
+    // The same point onto itself commits that pending placement, and the joint refuses it.
+    let committed = run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [25, 5, 0], "to": [25, 5, 0]}));
+    assert_eq!(committed["reverted"], true, "{committed}");
+    assert!(committed["warning"].as_str().is_some_and(|w| w.contains("Rail")), "{committed}");
+    assert!(near(place(&s, "B", tip), before), "B stays where the joint holds it: {:?} {before:?}", place(&s, "B", tip));
+    // Nothing is pending now: the same alignment moves nothing and says nothing.
+    let again = run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [25, 5, 0], "to": [25, 5, 0]}));
+    assert!(again.get("reverted").is_none() && again.get("warning").is_none(), "{again}");
 }
 
 #[test]
