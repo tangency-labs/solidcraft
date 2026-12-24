@@ -1346,6 +1346,42 @@ pub fn sweep_face_count(_b: &Body) -> usize {
     0
 }
 
+/// What a terminal face is, under the solidcore build's name (#32651).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalKind {
+    /// Every boundary edge convex: the end of something that stands out.
+    Tip,
+    /// Every boundary edge concave: the floor of something cut in.
+    Floor,
+}
+
+/// A terminal face of a body, under the solidcore build's name (#32651).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Terminal {
+    /// The face, by its index in the body's record.
+    pub face: usize,
+    /// Tip or floor.
+    pub kind: TerminalKind,
+    /// The centroid of the face's area: its centre.
+    pub centroid: [f64; 3],
+    /// A point inside the face.
+    pub point: [f64; 3],
+    /// The face's outward unit normal at `point`.
+    pub normal: [f64; 3],
+    /// The face's area, mm².
+    pub area: f64,
+}
+
+/// The terminal faces of `b` no larger than `max_area` (mm²).
+///
+/// Unanswered in the stub build (`super::unanswered`): no faces.
+///
+/// # Errors
+/// None in the stub build.
+pub fn terminals(_b: &Body, _max_area: f64) -> Result<Vec<Terminal>> {
+    unanswered("terminals", Ok(Vec::new()))
+}
+
 /// Revolve to a plane: how far a profile revolves before the plane stops it, under the solidcore
 /// build's names.
 pub mod revolve_plane {

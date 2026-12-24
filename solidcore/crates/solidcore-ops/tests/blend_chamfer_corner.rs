@@ -1796,6 +1796,270 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
     }
 }
 
+/// A 16.8 x 16 x 10 block (2688) less a notch in its side `x = 16.8`, 2620.8 in all: the
+/// notch's apex edge is the z line through (12, 0) and its two walls leave it along
+/// (24, 7) / 25 and (24, -7) / 25, each 5 long, so the notch is 2 atan(7 / 24) = 32.5 degrees
+/// wide and takes the prism on the triangle of base 2.8 and height 4.8. Each wall is two
+/// faces, the first `first` long from the apex. With `splines` the four wall faces are B-spline
+/// surfaces: each plane written as its biquadratic patch over its own parameters, every row
+/// of control points collinear and evenly spaced, as the walls of an extruded outline of
+/// quadratic Beziers are kept. They are the same planes, point for point and parameter for
+/// parameter, so every volume a chamfer takes off them is a polyhedron's.
+fn v_notched_block(first: f64, splines: bool) -> Body {
+    use solidcore_record::brep::Surface;
+    let at = |l: f64, side: f64| [12.0 + l * 0.96, side * l * 0.28];
+    let corners = [
+        [0.0, -8.0],
+        [16.8, -8.0],
+        at(5.0, -1.0),
+        at(first, -1.0),
+        at(0.0, 1.0),
+        at(first, 1.0),
+        at(5.0, 1.0),
+        [16.8, 8.0],
+        [0.0, 8.0],
+    ];
+    let profile: Vec<Curve> = (0..corners.len())
+        .map(|i| {
+            let (p, q) = (corners[i], corners[(i + 1) % corners.len()]);
+            Curve::Line {
+                start: [p[0], p[1], 0.0],
+                end: [q[0], q[1], 0.0],
+            }
+        })
+        .collect();
+    let block = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    if !splines {
+        return block;
+    }
+    let (mut record, _) = block.to_record().unwrap();
+    let mut walls = 0;
+    for face in &mut record.faces {
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            panic!("the block's faces are planes: {:?}", face.surface)
+        };
+        // the notch's walls are the upright faces that lean in both x and y
+        let normal = [
+            u_axis[1] * v_axis[2] - u_axis[2] * v_axis[1],
+            u_axis[2] * v_axis[0] - u_axis[0] * v_axis[2],
+        ];
+        if normal[0].abs() < 1e-6 || normal[1].abs() < 1e-6 {
+            continue;
+        }
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let point = |u: f64, v: f64| [0, 1, 2].map(|k| origin[k] + u * u_axis[k] + v * v_axis[k]);
+        let us = [u0, (u0 + u1) / 2.0, u1];
+        let vs = [v0, (v0 + v1) / 2.0, v1];
+        face.surface = Surface::Spline {
+            u_knots: vec![u0, u0, u0, u1, u1, u1],
+            v_knots: vec![v0, v0, v0, v1, v1, v1],
+            points: us
+                .iter()
+                .map(|&u| vs.iter().map(|&v| point(u, v)).collect())
+                .collect(),
+        };
+        walls += 1;
+    }
+    assert_eq!(walls, 4, "the notch has two walls of two faces each");
+    let (body, _) = Body::from_record(&record, false).unwrap();
+    // the walls are still B-splines once read: not taken for the planes they lie in
+    let (read, _) = body.to_record().unwrap();
+    let kept = read
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, Surface::Spline { .. }))
+        .count();
+    assert_eq!(kept, 4, "the walls read back as B-splines");
+    body
+}
+
+/// SolidCraft #28112 (the top edges of an extruded letter R, chamfered 0.2, refused where its
+/// bowl meets its leg): two chamfers `d` on the top edges of a notch's walls
+/// ([`v_notched_block`]). The top face is all round the apex but for the notch, so neither
+/// chamfer ends at the apex: each runs on behind it, over its wall's plane continued, to
+/// where it meets the other, on the notch's bisector plane `y = 0` (the body is mirrored in
+/// it). Their rails on the top face cross at (12 - 25 d / 7, 0, 10), `d / sin(a / 2)` from the
+/// apex and `d / tan(a / 2)` = 24 d / 7 behind it along each wall, and the crease runs from
+/// there down to the apex edge at (12, 0, 10 - d).
+///
+/// Each chamfer takes the prism of section `d^2 / 2` along its wall's top edge, cut by
+/// `y = 0` behind the apex and by the block's side `x = 16.8` at the far end. A prism cut by
+/// planes has its section's area times its length through the section's centroid, which is
+/// `d / 3` in from the wall: that line meets `y = 0` (d / 3)(24 / 7) behind the apex and
+/// `x = 16.8` (d / 3)(7 / 24) past the edge's end (the wall leans 7 in 24 against both). So
+/// each takes `d^2 / 2 (5 + (d / 3)(24 / 7 + 7 / 24))` and the two
+/// `5 d^2 + 625 d^3 / 504`.
+///
+/// On plane walls this built at every size. On B-spline walls the corner looked for the
+/// rails' crossing only as far past each wall as half its own length, 0.375 on the first
+/// faces 0.75 long: 24 d / 7 is past that from d = 0.11, and the blend failed with a
+/// bare status (the rails' crossing not converged).
+#[test]
+fn chamfers_in_a_notch_run_on_behind_its_apex_to_their_crossing() {
+    all_fixes();
+    let first = 0.75;
+    for splines in [false, true] {
+        for d in [0.1, 0.2, 0.5, 1.0] {
+            let b = v_notched_block(first, splines);
+            let before = b.volume(1e-10).unwrap();
+            assert!((before - 2620.8).abs() < 1e-9, "{before}");
+            let picks: Vec<usize> = [1.0, -1.0]
+                .iter()
+                .flat_map(|&side| {
+                    [first / 2.0, (first + 5.0) / 2.0]
+                        .map(|l| edge_at(&b, [12.0 + l * 0.96, side * l * 0.28, 10.0]))
+                })
+                .collect();
+            let sizes = vec![d; picks.len()];
+            blend(&b, Blend::Chamfer, &picks, &sizes, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("splines {splines}, {d}: {e}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "splines {splines}, {d}"
+            );
+            let removed = before - b.volume(1e-10).unwrap();
+            let want = 5.0 * d * d + 625.0 * d.powi(3) / 504.0;
+            // the result is a polyhedron and its volume exact: what is left is the rounding
+            // of two volumes near 2620.8 (4.5e-13 a unit in the last place), 3.3e-13 at most
+            // here
+            assert!(
+                (removed - want).abs() <= 1e-11,
+                "splines {splines}, {d}: {removed} vs {want}"
+            );
+            // the crease's two ends are vertices of the result
+            let (record, _) = b.to_record().unwrap();
+            for end in [[12.0 - 25.0 * d / 7.0, 0.0, 10.0], [12.0, 0.0, 10.0 - d]] {
+                let near = record.vertices.iter().any(|v| {
+                    let q = v.point;
+                    (q[0] - end[0]).abs() + (q[1] - end[1]).abs() + (q[2] - end[2]).abs() < 1e-7
+                });
+                assert!(near, "splines {splines}, {d}: no vertex at {end:?}");
+            }
+        }
+    }
+}
+
+/// [`v_notched_block`] with its walls bowed: each of the four wall faces is the extrusion of a
+/// quadratic Bezier over its chord, the middle control point `bow` off the chord's middle
+/// towards the notch's inside, so the two walls of the notch bend apart behind its apex
+/// (a letter's outline is such arcs). The apex stays at (12, 0) and the body mirrored in
+/// `y = 0`. A wall leaves the apex along `(first / 2)(24, +-7) / 25 + bow (7, -+24) / 25`.
+fn bowed_notched_block(first: f64, bow: f64) -> Body {
+    let (c, s) = (0.96, 0.28);
+    let at = |l: f64, side: f64| [12.0 + l * c, side * l * s];
+    let arc = |p: [f64; 2], q: [f64; 2], side: f64| {
+        let m = [
+            (p[0] + q[0]) / 2.0 + bow * s,
+            (p[1] + q[1]) / 2.0 - side * bow * c,
+        ];
+        Curve::Nurbs {
+            degree: 2,
+            points: vec![
+                [p[0], p[1], 0.0, 1.0],
+                [m[0], m[1], 0.0, 1.0],
+                [q[0], q[1], 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        }
+    };
+    let line = |p: [f64; 2], q: [f64; 2]| Curve::Line {
+        start: [p[0], p[1], 0.0],
+        end: [q[0], q[1], 0.0],
+    };
+    let profile = vec![
+        line([0.0, -8.0], [16.8, -8.0]),
+        line([16.8, -8.0], at(5.0, -1.0)),
+        arc(at(5.0, -1.0), at(first, -1.0), -1.0),
+        arc(at(first, -1.0), at(0.0, -1.0), -1.0),
+        arc(at(0.0, 1.0), at(first, 1.0), 1.0),
+        arc(at(first, 1.0), at(5.0, 1.0), 1.0),
+        line(at(5.0, 1.0), [16.8, 8.0]),
+        line([16.8, 8.0], [0.0, 8.0]),
+        line([0.0, 8.0], [0.0, -8.0]),
+    ];
+    extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// As [`chamfers_in_a_notch_run_on_behind_its_apex_to_their_crossing`], on walls that bend
+/// apart behind the apex ([`bowed_notched_block`]). An extruded arc continued past its end
+/// runs on straight along its tangent there, so behind the apex each chamfer runs over its
+/// wall's tangent plane at the apex edge and the two meet as on plane walls: their crease
+/// ends on the apex edge at (12, 0, 10 - d) and on the top face at (12 - d / sin(h), 0, 10),
+/// for walls leaving the apex at the angle `h` to `y = 0`.
+///
+/// The corner sized its search for that crossing from the rails' osculating circles at the
+/// apex. Circles that bend apart stop meeting at a size the rails still cross at (here every
+/// size), and the search then stayed within half a wall face of the apex and failed.
+#[test]
+fn chamfers_in_a_notch_of_walls_bending_apart_still_meet_behind_its_apex() {
+    all_fixes();
+    let first = 0.75;
+    for (bow, d) in [(0.04, 0.2), (0.04, 0.3), (0.01, 0.5)] {
+        let b = bowed_notched_block(first, bow);
+        let picks: Vec<usize> = [1.0, -1.0]
+            .iter()
+            .flat_map(|&side: &f64| {
+                // each arc's middle: its chord's middle moved half the bow
+                [first / 2.0, (first + 5.0) / 2.0].map(|l| {
+                    edge_at(
+                        &b,
+                        [
+                            12.0 + l * 0.96 + bow / 2.0 * 0.28,
+                            side * (l * 0.28 - bow / 2.0 * 0.96),
+                            10.0,
+                        ],
+                    )
+                })
+            })
+            .collect();
+        let sizes = vec![d; picks.len()];
+        blend(&b, Blend::Chamfer, &picks, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("bow {bow}, {d}: {e}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "bow {bow}, {d}"
+        );
+        let (record, _) = b.to_record().unwrap();
+        let low = record.vertices.iter().any(|v| {
+            let q = v.point;
+            (q[0] - 12.0).abs() + q[1].abs() + (q[2] - (10.0 - d)).abs() < 1e-7
+        });
+        assert!(low, "bow {bow}, {d}: no vertex at the crease's low end");
+        // the wall's direction leaving the apex, and its tangents' crossing
+        let (tx, ty) = (
+            first / 2.0 * 0.96 + bow * 0.28,
+            first / 2.0 * 0.28 - bow * 0.96,
+        );
+        let lines = 12.0 - d * tx.hypot(ty) / ty;
+        let top = record.vertices.iter().any(|v| {
+            let q = v.point;
+            (q[0] - lines).abs() + q[1].abs() + (q[2] - 10.0).abs() < 1e-7
+        });
+        assert!(top, "bow {bow}, {d}: no vertex at ({lines}, 0, 10)");
+    }
+}
+
 /// The middles of the octahedron's edges, in the order they are chamfered.
 const OCTAHEDRON_EDGES: [[f64; 3]; 12] = [
     [5.0, 5.0, 0.0],
