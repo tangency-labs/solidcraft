@@ -1351,7 +1351,57 @@ pub(super) fn built_length(s: &Session, e: &str) -> solidcraft_doc::Result<f64> 
 /// product ([`solidcraft_doc::expr::thousands_separator`]). Only for a value being given: a saved
 /// one is read as it was built.
 pub(super) fn typed(e: &str) -> solidcraft_doc::Result<()> {
+    if SAVED_VALUES.with_borrow(|saved| saved.iter().any(|saved| restates(saved, e))) {
+        return Ok(());
+    }
     solidcraft_doc::expr::thousands_separator(e).map_or(Ok(()), |why| Err(solidcraft_doc::DocError::Expr(why)))
+}
+
+/// Whether `given` is the value `saved` again: its text, or [`in_design_unit`] of it.
+fn restates(saved: &str, given: &str) -> bool {
+    saved.trim() == given.trim() || in_design_unit(saved, given)
+}
+
+/// Whether `given` is what a dialog sends in an inch design for `saved`, a value without a unit:
+/// `(1 100) * 1 in`, the size `1 100` is built with there.
+fn in_design_unit(saved: &str, given: &str) -> bool {
+    let unit = || given.trim().strip_prefix('(')?.strip_prefix(saved.trim())?.strip_prefix(") * 1 ");
+    unit().is_some_and(|unit| solidcraft_doc::expr::unit_info(unit).is_some_and(|(kind, _)| kind == Kind::Length))
+}
+
+thread_local! {
+    /// The values that [`typed`] takes as saved ones while a [`SavedValues`] lives.
+    static SAVED_VALUES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While it lives, [`typed`] accepts the values an edited feature was saved with: an edit reads all
+/// of its values again, and a dialog sends them all, also those nobody touched (#38118). Whoever
+/// makes one checks the values the edit changes by itself, without it.
+pub(super) struct SavedValues(Vec<String>);
+
+impl SavedValues {
+    pub(super) fn keep<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
+        Self(SAVED_VALUES.replace(values.into_iter().map(str::to_string).collect()))
+    }
+}
+
+impl Drop for SavedValues {
+    fn drop(&mut self) {
+        SAVED_VALUES.set(std::mem::take(&mut self.0));
+    }
+}
+
+/// Refuses a value of `new` that isn't the one `old`, the same feature before the edit, has in its
+/// place, if it is a number with a thousands separator (#37974).
+pub(super) fn check_changed_values(old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
+    let saved = old.values();
+    for (label, value) in new.values_changed_from(old) {
+        if saved.iter().any(|(at, saved)| *at == label && in_design_unit(saved, value)) {
+            continue;
+        }
+        typed(value).map_err(|why| bad(cmd, format!("{label}: {why}")))?;
+    }
+    Ok(())
 }
 
 /// [`solidcraft_doc::Document::eval`] of a value being given, not of a saved one ([`typed`]).
@@ -4154,7 +4204,8 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     let face = p.get("face").ok_or_else(|| bad(cmd, "needs `face` or `edges`"))?;
     // Read as the extrude below reads it: a unit-less number in a formula is in the design's
     // units, so `=1-w` pulls out in an inch design with `w` = 10 mm.
-    let d = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &distance, Kind::Length)
+    let d = typed(&distance)
+        .and_then(|()| solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &distance, Kind::Length))
         .map_err(|e| bad(cmd, format!("distance: {e}")))?;
     if d.abs() < 1e-9 {
         return Err(bad(cmd, "the distance must not be zero"));
@@ -6720,7 +6771,8 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
         spacing_list: &direction.spacing_list,
         copy_at_end: direction.copy_at_end,
     };
-    let row = solidcraft_doc::pattern_row(&vals, given, alignment).map_err(|e| bad(cmd, format!("direction {k}: {e}")))?;
+    let show = |v| super::sketch_modify::length_shown(&s.doc, v, || format!("{v} mm"));
+    let row = solidcraft_doc::pattern_row_shown(&vals, given, alignment, &show).map_err(|e| bad(cmd, format!("direction {k}: {e}")))?;
     if direction.count.is_none() {
         direction.count = Some(row.count.to_string().into());
     }
