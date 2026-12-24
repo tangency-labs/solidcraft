@@ -200,6 +200,16 @@ fn blended_within<O: CarryOnOps>(
     ops.boolean(rounded, &waste, CarryOnBool::Cut).ok()?
 }
 
+/// Whether `joined`, the union of `body` and of `added`, which lies outside it, holds both
+/// ([`solidcore::blend::carried_face::join_lost_material`]). A volume that cannot be measured
+/// says nothing: `true`.
+fn holds_both<O: CarryOnOps>(ops: &O, body: &O::Body, added: &O::Body, joined: &O::Body) -> bool {
+    let (Ok(b), Ok(a), Ok(j)) = (ops.volume(body), ops.volume(added), ops.volume(joined)) else {
+        return true;
+    };
+    !solidcore::blend::carried_face::join_lost_material([b, a], j)
+}
+
 /// Whether the material `added` to the body reaches behind `c`'s other face, where a blend adds none
 /// ([`CarriedFace::behind_other`]): the slab cut a bore through that face in two, and the blend
 /// filled the end past the slab as a pocket. `false` where the other face is no plane, or where a
@@ -238,7 +248,9 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
 /// `body` fails (the contact line runs only just past it, thinner than the boolean's tolerance,
 /// or the clipped wedge meets `body` along a grazing seam), the blended body less what lies
 /// outside the body, the slab and the kept region, with no composed history; where that fails
-/// too, the first route's failure.
+/// too, the first route's failure. Joining it back can also lose a strip of it with no failure
+/// ([`holds_both`]): then the second route as well, and where that loses some too, or the cut that
+/// gave the added material did, the face gives way to the next.
 ///
 /// A face whose blend fails with the face carried on, that rolls off the other face and
 /// loses the carried face, or whose blend adds material behind the other face
@@ -288,6 +300,9 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(&rounded, &carried, CarryOnBool::Cut)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
+        if !holds_both(ops, &carried, &fill, &rounded) {
+            return Err(None);
+        }
         let sheet = ops
             .face_sheet(c.face)
             .map_err(failed("taking the flat face's sheet"))?;
@@ -347,7 +362,17 @@ pub fn carry_on<O: CarryOnOps>(
                 Ok((joined, kept))
             });
         let (joined, added, history) = match joined_direct {
-            Ok((joined, kept)) => (joined, Some(kept), true),
+            Ok((joined, kept)) if holds_both(ops, body, &kept, &joined) => {
+                (joined, Some(kept), true)
+            }
+            Ok((_, kept)) => {
+                let within = blended_within(ops, body, &slab, &rounded, &keep, room.block);
+                let Some(joined) = within.filter(|joined| holds_both(ops, body, &kept, joined))
+                else {
+                    return Err(None);
+                };
+                (joined, Some(kept), false)
+            }
             Err(first) => {
                 let joined =
                     blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?;

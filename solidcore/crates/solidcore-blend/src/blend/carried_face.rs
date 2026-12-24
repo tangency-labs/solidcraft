@@ -238,6 +238,18 @@ pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom 
     }
 }
 
+/// Whether a body of volume `joined`, the union of a body and material that lies outside it
+/// (`parts`, their volumes), holds less than the two together. A union can come back closed and
+/// without a strip of what was joined: a curvature-continuous round on a part 400 long lost 1941 of
+/// its 290 000 mm³ so (solidcraft#38335), and others 89. What is missing counts past a
+/// ten-thousandth of the added volume and a ten-millionth of the body's, what faces moved by the
+/// join's tolerance and the measuring may come to. `false` for volumes that are not numbers.
+#[must_use]
+pub fn join_lost_material(parts: [f64; 2], joined: f64) -> bool {
+    let [body, added] = parts;
+    body + added - joined > 1e-7 * body.abs() + 1e-4 * added.abs()
+}
+
 /// The space behind the other face of a carried-on edge ([`behind_other`]): `outline` in the
 /// frame (`x`, `y`) from the edge's start, extruded along the edge from `along[0]` to `along[1]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
