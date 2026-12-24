@@ -1097,3 +1097,65 @@ fn a_move_given_as_an_expression_keeps_its_point_over_a_conversion() {
         }
     }
 }
+
+/// A move given as an expression names a point of the net the edit was made on, so a knot put into
+/// the face's net or taken out of it, before or after the edit, leaves it that point's move at every
+/// value of the parameter. On a flat bicubic sheet of 4 by 4 points 10 mm apart, the point at
+/// (10, 20) goes up by h = 8·lift. A knot at the middle of the knots along x puts the rows at x = 0,
+/// 5, 15, 25 and 30 and halves the heights (0, h, 0, 0) of the moved column into (0, h/2, h/2, 0, 0),
+/// whether the knot stands after the edit or is put before it. An edit made on the five rows raises
+/// the one at x = 15 by h; without the knot its net is still those five rows, that one raised.
+#[test]
+fn a_move_given_as_an_expression_keeps_its_point_when_knots_change() {
+    const CORNER: [f64; 3] = [0.0; 3];
+    let halve = |s: &mut Session| {
+        let net = run(s, "model.control_net", json!({"body": "Sheet", "face": CORNER}));
+        let along = if net["control_points"][1][0][0].as_f64().unwrap() > 1.0 { "u" } else { "v" };
+        let k: Vec<f64> = serde_json::from_value(net["knots"][along].clone()).unwrap();
+        let middle = 0.5 * (k[0] + k[k.len() - 1]);
+        run(s, "surface.insert_knot", json!({"body": "Sheet", "face": CORNER, "direction": along, "value": middle, "name": "Knot"}));
+    };
+    let raise = |s: &mut Session, x: f64| {
+        let points = edit_points(s, "Sheet", CORNER);
+        let (at, _) = points.iter().find(|(_, p)| near(*p, [x, 20.0, 0.0])).unwrap_or_else(|| panic!("no point at x = {x}: {points:?}"));
+        run(s, "surface.edit_face", json!({"body": "Sheet", "face": CORNER, "moves": [{"at": at, "by": [0, 0, "8 * lift"]}]}));
+    };
+    for what in ["knot after the edit", "knot put before the edit", "knot taken out before the edit"] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "lift", "expression": "1 mm"}));
+        let points: Vec<Vec<[f64; 3]>> = (0..4).map(|i| (0..4).map(|j| [10.0 * f64::from(i), 10.0 * f64::from(j), 0.0]).collect()).collect();
+        run(&mut s, "surface.from_net", json!({"net": {"control_points": points, "degree": {"u": 3, "v": 3}}, "body_name": "Sheet"}));
+        // where the net is off the plane, with the part of h there
+        let want: &[(f64, f64)] = match what {
+            "knot after the edit" => {
+                raise(&mut s, 10.0);
+                halve(&mut s);
+                &[(5.0, 0.5), (15.0, 0.5)]
+            }
+            "knot put before the edit" => {
+                raise(&mut s, 10.0);
+                let edit_at = s.doc.features.len() - 1;
+                run(&mut s, "timeline.rollback", json!({"position": edit_at}));
+                halve(&mut s);
+                run(&mut s, "timeline.rollback", json!({"position": "end"}));
+                &[(5.0, 0.5), (15.0, 0.5)]
+            }
+            _ => {
+                halve(&mut s);
+                raise(&mut s, 15.0);
+                run(&mut s, "timeline.suppress", json!({"feature": "Knot", "suppressed": true}));
+                &[(15.0, 1.0)]
+            }
+        };
+        for (lift, h) in [("1 mm", 8.0), ("3 mm", 24.0), ("-2 mm", -16.0)] {
+            set_lift(&mut s, lift);
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}, lift {lift}: {:?}", s.model.results);
+            let net: Vec<[f64; 3]> = edit_points(&mut s, "Sheet", CORNER).into_iter().map(|(_, p)| p).collect();
+            assert_eq!(net.len(), 20, "{what}, lift {lift}: 5 by 4 points");
+            let mut off: Vec<[f64; 3]> = net.into_iter().filter(|p| p[2].abs() > 1e-9).collect();
+            off.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let same = off.len() == want.len() && off.iter().zip(want).all(|(p, (x, part))| near(*p, [*x, 20.0, part * h]));
+            assert!(same, "{what}, lift {lift}: {off:?}, not {want:?} of {h}");
+        }
+    }
+}
