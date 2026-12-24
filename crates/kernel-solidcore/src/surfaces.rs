@@ -1746,9 +1746,15 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if thickness.is_finite() && thickness.abs() > 1e6 {
         return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
     }
-    imp::thicken(body, thickness, symmetric).or_else(|refused| match flat_walls(body, thickness, symmetric) {
-        Some(made) => Ok(made),
-        None => Err(refused),
+    imp::thicken(body, thickness, symmetric).or_else(|refused| {
+        // SMLib may still build with the proofs what it refused without them (a symmetric wall
+        // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
+        // too is built face by face. Its answer isn't this refusal, so this one isn't final.
+        if crate::rigor::certified_retry_follows() {
+            crate::rigor::worded_by_rigor();
+            return Err(refused);
+        }
+        flat_walls(body, thickness, symmetric).ok_or(refused)
     })
 }
 
@@ -5254,6 +5260,32 @@ mod tests {
         assert_eq!(count(<[FaceOrigin]>::is_empty), 2);
         let kept = history.edges.iter().filter(|e| matches!(e.origins.as_slice(), [EdgeOrigin::Edge { operand: 0, .. }])).count();
         assert_eq!(kept, sheet.edge_count());
+    }
+
+    /// The wall is built face by face only once SMLib has refused it for good: in a fast run whose
+    /// failure is run again with the proofs, [`thicken`] passes SMLib's refusal on and says that it
+    /// isn't final; the certified run, and a fast run nothing follows, build the wall.
+    #[test]
+    fn walls_are_built_face_by_face_only_after_the_certified_run() {
+        use crate::rigor::{CertifiedRetry, Rigor};
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let a = face([[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [56.0, 0.0, 20.0], [0.0, 0.0, 20.0]]);
+        let b = face([[40.0, 0.0, 0.0], [40.0, 30.0, 0.0], [56.0, 42.0, 20.0], [56.0, 0.0, 20.0]]);
+        let sheet = stitch(&[&a, &b], 0.0).unwrap();
+        let run = |rigor, retried| {
+            let scope = CertifiedRetry::follows(retried);
+            let built = crate::with_rigor(rigor, || thicken(&sheet, 0.6, false)).is_ok();
+            (built, scope.worded_by_rigor())
+        };
+        assert_eq!(run(Rigor::Fast, true), (false, true));
+        assert_eq!(run(Rigor::Certified, true), (true, false));
+        assert_eq!(run(Rigor::Fast, false), (true, false));
     }
 
     /// The sheets a loft makes thicken face by face (#38581): (0,0)-(40,0)-(40,30) at z = 0 to
