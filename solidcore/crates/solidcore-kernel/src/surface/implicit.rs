@@ -118,6 +118,45 @@ impl Implicit {
             }
         }
     }
+
+    /// How far `x` is from the nearest point the equation holds at. That set holds every
+    /// patch of the surface, so this is never more than the distance from a face on it. It is
+    /// [`Self::distance`], but for the second nappe of a cone and, of a torus whose tube
+    /// reaches past its axis, the part beyond the axis: in the half plane of the axis through
+    /// `x` they are the profile's mirror image in the axis.
+    #[must_use]
+    pub fn locus_distance(&self, x: Vec3) -> f64 {
+        let about = |o: Vec3, axis: Vec3| {
+            let v = x - o;
+            let h = v.dot(axis);
+            (h, (v - axis * h).length())
+        };
+        match *self {
+            Self::Plane { .. } => self.distance(x),
+            Self::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => {
+                // the lines rho = r + t h and rho = -(r + t h); rho >= 0, so the nearer one
+                // is the one at |r + t h|
+                let (h, rho) = about(origin, axis);
+                (rho - (radius + tan_angle * h).abs()).abs() / (1.0 + tan_angle * tan_angle).sqrt()
+            }
+            Self::Sphere { centre, radius } => ((x - centre).length() - radius.abs()).abs(),
+            Self::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => {
+                let (h, rho) = about(centre, axis);
+                let off = |a: f64| ((a * a + h * h).sqrt() - minor.abs()).abs();
+                off(rho - major).min(off(rho + major))
+            }
+        }
+    }
 }
 
 /// A polynomial in Bernstein form over a patch, degrees `(p, q)`, `c[i (q + 1) + j]`.
@@ -7469,6 +7508,46 @@ mod tests {
             radius: 50.0,
         };
         assert_eq!(off_surface_bound(&form, &sphere, &form).unwrap(), None);
+    }
+
+    /// [`Implicit::locus_distance`] by hand. The cone of radius `3 - 3 z / 4` has its apex at
+    /// z 4 and slope 3 to 4: `(3, 0, 8)`, beyond the apex, is on its second nappe (0), and 24/5
+    /// from the first's lines, `(3 + 3) / (5/4)`. The torus of radii 2 and 5 reaches past its
+    /// axis: `(3, 0, 0)` is on that part (0), `3 + 2 = 5`, and 4 inside the tube's circle at 2.
+    /// A ring torus, a cylinder and a sphere give their distance.
+    #[test]
+    fn the_locus_distance_reaches_a_cones_second_nappe_and_a_torus_past_its_axis() {
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let cone = |radius: f64, tan_angle: f64| Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis,
+            radius,
+            tan_angle,
+        };
+        let torus = |major: f64, minor: f64| Implicit::Torus {
+            centre: Vec3::ZERO,
+            axis,
+            major,
+            minor,
+        };
+        let sphere = Implicit::Sphere {
+            centre: Vec3::ZERO,
+            radius: 5.0,
+        };
+        for (surface, x, distance, locus) in [
+            (cone(3.0, -0.75), Vec3::new(3.0, 0.0, 8.0), 4.8, 0.0),
+            (cone(3.0, -0.75), Vec3::new(8.0, 0.0, 0.0), 4.0, 4.0),
+            (cone(3.0, 0.0), Vec3::new(0.0, 7.0, 2.0), 4.0, 4.0),
+            (torus(2.0, 5.0), Vec3::new(3.0, 0.0, 0.0), 4.0, 0.0),
+            (torus(300.0, 80.0), Vec3::new(0.0, 300.0, 100.0), 20.0, 20.0),
+            (sphere, Vec3::new(0.0, 3.0, 0.0), 2.0, 2.0),
+        ] {
+            let got = (surface.distance(x), surface.locus_distance(x));
+            assert!(
+                (got.0 - distance).abs() < 1e-12 && (got.1 - locus).abs() < 1e-12,
+                "{surface:?} at {x:?}: {got:?}"
+            );
+        }
     }
 
     /// solidcore#3472: [`cone_radius_floor`] of the frustum r 50 at z 0 to r 30 at z 100

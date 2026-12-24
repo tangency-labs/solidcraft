@@ -1247,7 +1247,7 @@ struct Trace {
 ///
 /// `cache` is the surface's cache when the caller holds it (upstream's
 /// `smsurf_GetSurfaceCache` hands every caller the one cache of the surface); `None`
-/// builds one.
+/// builds one. `whole_curve_reach` is [`SurfaceDropCurve::set_whole_curve_reach`]'s.
 #[allow(clippy::too_many_arguments)]
 fn drop_curve_trace<C: SolutionObject>(
     k: &Kernel,
@@ -1259,10 +1259,12 @@ fn drop_curve_trace<C: SolutionObject>(
     curve_is_on_surface: bool,
     approx_tol_3d: Option<f64>,
     context: Option<DropSolveContext<'_, C>>,
+    whole_curve_reach: Option<f64>,
 ) -> Result<Trace> {
     // prepare the SurfaceDropCurve operation object
     let mut drop = SurfaceDropCurve::new(k, surface, uv_domain, curve, interval)?;
     drop.set_curve_is_on_surface(curve_is_on_surface);
+    drop.set_whole_curve_reach(whole_curve_reach);
 
     // get and checkout surface cache (NER)
     let out = if let Some(cache) = cache {
@@ -1412,8 +1414,75 @@ impl Surface {
         approx_tol_3d: f64,
         keep_all_drop_curves: bool,
         curve_is_on_surface: bool,
+        record: Option<DropFailRecord<'_, O>>,
+        context: Option<DropSolveContext<'_, C>>,
+    ) -> Result<DropAndTrim> {
+        self.drop_and_trim_curve_reaching::<O, C>(
+            k,
+            cache,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            curve_is_on_surface,
+            record,
+            context,
+            None,
+        )
+    }
+
+    /// Not upstream (#31837): [`Surface::drop_and_trim_curve_in`], keeping every piece of a
+    /// curve said to lie on the surface, for a caller that throws the result away where
+    /// [`DropAndTrim::max_drop_to_surf`] is more than half of `reach`. The drop of the whole
+    /// curve is spared where the curve is proved farther than `reach` from the surface
+    /// ([`SurfaceDropCurve::set_whole_curve_reach`]); no UV curve is found then.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::drop_and_trim_curve_in`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn drop_and_trim_curve_within<C: SolutionObject>(
+        &self,
+        k: &Kernel,
+        cache: Option<&mut SurfaceCache<C>>,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        reach: f64,
+    ) -> Result<DropAndTrim> {
+        self.drop_and_trim_curve_reaching::<C, C>(
+            k,
+            cache,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            true,
+            true,
+            None,
+            None,
+            Some(reach),
+        )
+    }
+
+    /// The body of [`Surface::drop_and_trim_curve_in_context`] and
+    /// [`Surface::drop_and_trim_curve_within`].
+    #[allow(clippy::too_many_arguments)]
+    fn drop_and_trim_curve_reaching<O: SolutionObject, C: SolutionObject>(
+        &self,
+        k: &Kernel,
+        cache: Option<&mut SurfaceCache<C>>,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        keep_all_drop_curves: bool,
+        curve_is_on_surface: bool,
         mut record: Option<DropFailRecord<'_, O>>,
         context: Option<DropSolveContext<'_, C>>,
+        whole_curve_reach: Option<f64>,
     ) -> Result<DropAndTrim> {
         // init outputs
         let mut out = DropAndTrim {
@@ -1440,6 +1509,7 @@ impl Surface {
                 Some(approx_tol_3d)
             },
             context,
+            whole_curve_reach,
         )?;
 
         for ((uv, &max_drop), &dev) in trace

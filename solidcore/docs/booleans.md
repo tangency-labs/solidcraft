@@ -1141,7 +1141,12 @@ What the port does today:
   other surface on its own side. The faces past the bands are read by the radial sector, whose
   held steps triple: the step that leaves a band before the surfaces part is halved back towards
   the last one on every face (`Overstep`, `query/edge.rs`), and only faces that part nowhere
-  before a face ends are read as one surface.
+  before a face ends are read as one surface. Where two faces are still taken for one, each
+  one's edges are dropped onto the other's surface, and an edge farther from it than ten
+  tolerances is skipped. The torus's seam circle is on the sphere at its two ends and up to 160
+  mm away between them (radii 300 and 80), and its drop spent the work limit where the circle
+  runs along the sphere's normal; a whole curve proved out of that reach is no longer dropped
+  (`beyond_reach`, `intersect/surface_drop_curve.rs`).
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the

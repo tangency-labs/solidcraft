@@ -81,6 +81,9 @@
 //!   leaves the surface there and the start is skipped, as an empty step-off drop of
 //!   a several-solution start is; upstream's global solve ignores the bound, so it
 //!   always had a candidate. An empty drop not proved so stays the error.
+//! - **A curve out of reach** (#31837). A caller that throws away drops farther than a
+//!   distance can say so ([`SurfaceDropCurve::set_whole_curve_reach`]): the last step, the drop
+//!   of the whole curve, is then spared where the curve is proved farther away.
 //! - The `SM_DEBUG_CODE` drawing blocks and `Dump` are not ported. No recursion
 //!   depends on input; the seam search loop is bounded (19 steps) as upstream.
 
@@ -113,6 +116,7 @@ use crate::math::{EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p2::drop_vectors;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::SurfaceCache;
@@ -637,6 +641,62 @@ pub struct SurfaceDropCurve<'s> {
     pub curve_knot_vector: Option<Vec<f64>>,
     /// `m_pCurveBreaks`: the sorted curve break parameters (`None`: not made yet).
     pub curve_breaks: Option<Vec<f64>>,
+    /// Not upstream (#31837): the drop distance past which the caller throws the whole curve's
+    /// drop away ([`Self::set_whole_curve_reach`]).
+    whole_curve_reach: Option<f64>,
+}
+
+/// Not upstream (#31837): whether `curve` is proved farther than `reach` from `surface` at a
+/// point of `interval` where a drop of the whole curve measures its distance; `false` where that
+/// is not known.
+///
+/// The points are the ends, inside the interval, of the spans of the curve's cache (its knots,
+/// and the splits that leave no span turning more than 15 degrees). The drop walks those spans
+/// and drops the curve at each end, and a trace that does not get past an end gives no UV curve,
+/// so a drop that succeeds has a foot for each of these points.
+///
+/// The distance is from the whole cylinder, cone, sphere or torus
+/// ([`Implicit::locus_distance`](crate::surface::implicit::Implicit::locus_distance)), in closed
+/// form, with no solve that could fail or find a farther foot. The foot lies on that surface, in
+/// any domain, so the drop's distance is no less. This holds while the NURBS form the surface may
+/// evaluate on is the shape its definition says, which is proved before the answer is `true`
+/// ([`AnalyticSupport::label_stands`]). Any other surface has no such distance. A plane is left
+/// out because its drop is a projection of the curve, not a walk.
+///
+/// # Errors
+///
+/// Only a cancellation or an unported dependency: any other failure proves nothing.
+pub(crate) fn beyond_reach(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    interval: &Extent1d,
+    reach: f64,
+) -> Result<bool> {
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    let Some(support) = AnalyticSupport::of(surface) else {
+        return Ok(false);
+    };
+    let equation = support.implicit();
+    let Some(cache) = ignored(make_curve_cache::<()>(k, curve, None))? else {
+        return Ok(false);
+    };
+    for span in cache.spans() {
+        let t = span.interval().max();
+        if t <= interval.min() || t >= interval.max() {
+            continue;
+        }
+        let Some(point) = ignored(curve.evaluate_point(k, t))? else {
+            continue;
+        };
+        // (a NaN is not beyond)
+        if equation.locus_distance(point) > reach {
+            return Ok(ignored(AnalyticSupport::label_stands(k, surface))? == Some(true));
+        }
+    }
+    Ok(false)
 }
 
 impl<'s> SurfaceDropCurve<'s> {
@@ -663,6 +723,7 @@ impl<'s> SurfaceDropCurve<'s> {
             curve_is_on_surface: false,
             curve_knot_vector: None,
             curve_breaks: None,
+            whole_curve_reach: None,
         })
     }
 
@@ -693,6 +754,15 @@ impl<'s> SurfaceDropCurve<'s> {
     /// `SetCurveIsOnSurface`.
     pub fn set_curve_is_on_surface(&mut self, on_surface: bool) {
         self.curve_is_on_surface = on_surface;
+    }
+
+    /// Not upstream (#31837): spares the drop of the whole curve
+    /// ([`SurfaceDropCurve::interior_curves`]) where the curve is proved farther than `reach`
+    /// from the surface somewhere (`beyond_reach`): the trace then finds no UV curve. For a
+    /// caller that throws a drop away once its largest distance passes half of `reach`. The
+    /// pieces found from the curve's breaks are not affected.
+    pub fn set_whole_curve_reach(&mut self, reach: Option<f64>) {
+        self.whole_curve_reach = reach;
     }
 
     /// `SmSurfaceDropCurve::ComputePointValues`: fills `pnt` (whose curve parameter is
@@ -947,7 +1017,9 @@ impl<'s> SurfaceDropCurve<'s> {
 
     /// `SmSurfaceDropCurve::FindInteriorCurves`: when no UV curve was found yet,
     /// drops the whole curve interval onto the domain (`DropCurve`, keeping all
-    /// drops) and adds each UV curve with the drop's distance and deviation.
+    /// drops) and adds each UV curve with the drop's distance and deviation. A curve proved
+    /// beyond the caller's reach is not dropped
+    /// ([`SurfaceDropCurve::set_whole_curve_reach`]).
     ///
     /// # Errors
     ///
@@ -970,6 +1042,13 @@ impl<'s> SurfaceDropCurve<'s> {
 
         out.max_drop_dists.clear();
         out.deviations.clear();
+
+        // not upstream (#31837): the caller would throw this drop away
+        if let Some(reach) = self.whole_curve_reach {
+            if beyond_reach(k, self.base.surface, self.curve, &self.interval, reach)? {
+                return Ok(());
+            }
+        }
 
         let dropped = self.base.surface.drop_curve_splitting_seams(
             k,

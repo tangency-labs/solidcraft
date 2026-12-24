@@ -5783,6 +5783,130 @@ mod tests {
         assert!(error.root_cause().is_drop_work_limit(), "{error}");
     }
 
+    /// The same fold on the smaller torus of #31837, as the boolean asks for it: the seam circle
+    /// of a torus of radii 300 and 80, between the circles in which it crosses the sphere of
+    /// radius 379.999988 about its centre, onto the sphere's cap above that crossing. The circle
+    /// is on the sphere at its two ends only. The sphere's distance from its point
+    /// `(300 + 80 cos a, 0, 80 sin a)` is `379.999988 - sqrt(96400 + 48000 cos a)`: 69.5165 at
+    /// `(300, 0, 80)`, and the most, 159.999988, at `(220, 0, 0)`. For a caller that skips an edge
+    /// that far away the whole circle is not dropped, so the walk that spends the work limit is
+    /// not begun. (At a drop tolerance of 5e-6 the circle is on the sphere up to 0.06 from the
+    /// equator's plane, 1.9e-5 of its turn past an end: a piece there may be found.)
+    #[test]
+    fn a_curve_beyond_the_callers_reach_is_not_dropped() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::intersect::surface_drop_curve::beyond_reach;
+        use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+        use crate::surface::sphere::Sphere;
+        let k = Kernel::default();
+        let radius = 379.999_988_f64;
+        let sphere = Surface::from(
+            Sphere::create_canonical(&k, &Axis2Placement::default(), radius).unwrap(),
+        );
+        let natural = sphere.natural_uv_domain_with_nurb(&k).unwrap();
+        let cap = Extent2d::from_bounds(
+            natural.u_min(),
+            natural.v_min() + 0.500_045_88 * natural.y_length(),
+            natural.u_max(),
+            natural.v_max(),
+        );
+        let circle = |centre: Point3, y_axis: Vec3, r: f64| {
+            Curve::from(
+                Ellipse::new_circle(
+                    &k,
+                    centre,
+                    Vec3::new(1.0, 0.0, 0.0),
+                    y_axis,
+                    Extent1d::from_min_max(0.0, 360.0),
+                    r,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
+            )
+        };
+        let (tol, reach) = (5e-6, 4e-4);
+
+        let mut seam = circle(Point3::new(300.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 80.0);
+        let whole = seam.natural_interval();
+        let mut between =
+            Extent1d::from_min_max(whole.evaluate(0.000_108_959), whole.evaluate(0.999_891_041));
+        seam.trim(&k, &mut between, TrimMode::Notify).unwrap();
+        let ivl = seam.natural_interval();
+        assert!(beyond_reach(&k, &sphere, &seam, &ivl, reach).unwrap());
+        assert!(beyond_reach(&k, &sphere, &seam, &ivl, 69.0).unwrap());
+        assert!(!beyond_reach(&k, &sphere, &seam, &ivl, 160.0).unwrap());
+        let dropped = sphere
+            .drop_and_trim_curve_within::<NoObject>(&k, None, &cap, &seam, &ivl, tol, reach)
+            .unwrap();
+        for uv in &dropped.uv_curves {
+            let piece = uv.natural_interval().length() / ivl.length();
+            assert!(piece < 1e-3, "{piece} of the circle: {dropped:?}");
+        }
+
+        // the circle of latitude at z = 100, on the sphere all round
+        let on = circle(
+            Point3::new(0.0, 0.0, 100.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            (radius * radius - 1e4).sqrt(),
+        );
+        let ivl = on.natural_interval();
+        assert!(!beyond_reach(&k, &sphere, &on, &ivl, 1e-9).unwrap());
+        let dropped = sphere
+            .drop_and_trim_curve_within::<NoObject>(&k, None, &cap, &on, &ivl, tol, reach)
+            .unwrap();
+        assert!(!dropped.uv_curves.is_empty());
+        assert!(dropped.max_drop_to_surf <= tol, "{dropped:?}");
+    }
+
+    /// An edge that lies on the surface up to a corner and leaves it there keeps its near piece,
+    /// however far the rest goes: only the drop of a whole curve is spared (#31837). On the
+    /// cylinder of radius 10 about z the polyline runs up the generator at `(6, 8)` from z 5 to
+    /// 15, then out to `(18, 24, 17)`, 30 from the axis, and up to z 25: 20 off the cylinder at
+    /// its last corner, over the drop domain all the way.
+    #[test]
+    fn a_curve_partly_on_the_surface_keeps_its_near_piece_within_a_reach() {
+        use crate::intersect::surface_drop_curve::beyond_reach;
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let mut cylinder = Cone::new_cylinder_bounded(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            10.0,
+            0.0,
+            360.0,
+            40.0,
+            false,
+            false,
+            false,
+        );
+        cylinder.make_nurb(&k).unwrap();
+        let cylinder = Surface::from(cylinder);
+        let domain = cylinder.natural_uv_domain_with_nurb(&k).unwrap();
+        let points = [
+            (6.0, 8.0, 5.0),
+            (6.0, 8.0, 15.0),
+            (18.0, 24.0, 17.0),
+            (18.0, 24.0, 25.0),
+        ]
+        .map(|(x, y, z)| Point3::new(x, y, z));
+        let edge = bezier_pieces(1, &points, &[0.0, 1.0, 2.0, 3.0]);
+        let ivl = edge.natural_interval();
+        let (tol, reach) = (5e-6, 4e-4);
+        assert!(beyond_reach(&k, &cylinder, &edge, &ivl, reach).unwrap());
+        let dropped = cylinder
+            .drop_and_trim_curve_within::<NoObject>(&k, None, &domain, &edge, &ivl, tol, reach)
+            .unwrap();
+        assert_eq!(dropped.uv_curves.len(), 1, "{dropped:?}");
+        assert!(dropped.max_drop_to_surf <= tol, "{dropped:?}");
+        let near = dropped.uv_curves[0].natural_interval();
+        assert!(
+            near.min().abs() < 1e-9 && (near.max() - 1.0).abs() < 1e-9,
+            "{near:?}"
+        );
+    }
+
     /// Guards the start's boundary state, which stays the walk's: a full re-drop of the start
     /// loses the trim. A curve along the side `v = 0` of
     /// [`bilinear_plane`]: the straight quadratic `(0, 0)` to `(1, 0)` over `t` in `[0, 1]`,
