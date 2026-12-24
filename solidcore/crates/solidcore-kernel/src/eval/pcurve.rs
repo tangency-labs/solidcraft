@@ -417,10 +417,11 @@ pub struct BoundaryIso {
     pub side: usize,
 }
 
-/// The pcurve of an edge that is a whole boundary curve of the polynomial patch `surface`, with
-/// a proved bound on its gap, or `None` where that cannot be proved within `cap` mm (another
-/// surface, a rational or periodic patch, an edge that is not a whole line or B-spline curve,
-/// one that lies on no boundary or runs on it at another pace than a straight (u, v) line).
+/// The pcurve of an edge that is a whole boundary curve of the patch `surface`, with a proved
+/// bound on its gap, or `None` where that cannot be proved within `cap` mm (another surface, a
+/// periodic patch, an edge that is not a whole line or B-spline curve, one that lies on no
+/// boundary). An edge on a boundary at a pace of its own, polynomial or rational, gets the
+/// boundary's line at its pace (`boundary_reparam`).
 ///
 /// The four boundary curves of the patch are its end iso-curves, which are copies of control
 /// rows. Each is put on the edge's interval by an affine map of its knots (a B-spline's own
@@ -879,9 +880,6 @@ fn boundary_of(
                 )
             });
             let found = line.or_else(|| {
-                if edge.is_rational() || iso.is_rational() {
-                    return None;
-                }
                 // Asked at the policy's own cap whatever the caller's, so one answer serves every
                 // ask of the edge; the caller's cap is applied to it below.
                 let r = reparametrised(&edge, &iso, reversed, [t0, t1], BOUNDARY_GAP_CAP)?;

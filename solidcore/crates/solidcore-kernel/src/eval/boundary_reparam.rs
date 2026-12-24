@@ -37,7 +37,20 @@
 //! by at most `2 e` and so the spline by at most `2 e` (every point of `R` is a convex
 //! combination of its control points). The bound is `(certified + 2 e + δ p D) (1 + γ₈)`.
 //!
-//! Non-rational 3D curves of degree 1 to [`MAX_DEGREE`], the boundary clamped, only.
+//! A rational edge or boundary (a circle's quarter along a loft's rational end row) is mapped
+//! the same way, and its bound is the kernel's proved same-parameter bound of the edge against
+//! the pcurve on the boundary held as a patch of two equal rows, `S(u, v) = B(v)`
+//! ([`trim_same_parameter_gap_bound_near`], every rounding included there): `S(0, g(t))` is
+//! `B(g(t))`, the lift on the face, whose boundary row the pcurve runs on is that same copy of a
+//! row of its net. The restriction of a rational `B` at an affine pace is a rational Bézier of
+//! the same degree, so the bound encloses it as it encloses any trim of a rational net; the
+//! certificate of the steps above, which compares two polynomial curves at equal parameter,
+//! does not apply to two rational curves of other weights.
+//!
+//! [`trim_same_parameter_gap_bound_near`]: crate::query::curve_surface_gap::trim_same_parameter_gap_bound_near
+//!
+//! 3D curves of degree 1 to [`MAX_DEGREE`], with positive weights where they are rational, the
+//! boundary clamped, only.
 
 use super::vec::VecExt;
 use crate::geom::tol::scaled_zero2;
@@ -45,7 +58,7 @@ use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::crv_deviation::{certified_distance, norm_up};
 use crate::nurbs::knots::{Side, MAX_DEGREE};
-use crate::nurbs::math::{gamma, CPoint, NOW};
+use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 
 /// The most points of the pcurve: a spline of the portable B-rep record has at most 4096
 /// (`solidcore_record::brep`), the breakpoints at the boundary's knots included.
@@ -157,7 +170,15 @@ fn compute(
     if !(cap.is_finite() && cap > 0.0 && t0.is_finite() && t1.is_finite() && t0 < t1) {
         return None;
     }
-    if edge.cpts().iter().chain(iso.cpts()).any(|p| p.w != NOW) {
+    // A rational curve's weights are positive and finite (a polynomial one has none).
+    let rational = edge.is_rational() || iso.is_rational();
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+    if edge
+        .cpts()
+        .iter()
+        .chain(iso.cpts())
+        .any(|p| p.w != NOW && !(p.w.is_finite() && p.w > 0.0))
+    {
         return None;
     }
     let p = iso.degree();
@@ -185,7 +206,15 @@ fn compute(
         let (mut ps, mut vs) = (params.clone(), values.clone());
         let found = cross_knots(iso, reversed, &mut ps, &mut vs)
             .filter(|()| ps.len() <= MOST_POINTS)
-            .and_then(|()| certify(edge, iso, &spans, &ps, &vs, [t0, t1]));
+            .and_then(|()| {
+                if rational {
+                    // Within a tenth of the bound at which the map is settled: what is finer
+                    // changes none of the choices below.
+                    certify_rational(edge, iso, &ps, &vs, [t0, t1], cap / SETTLED / 10.0)
+                } else {
+                    certify(edge, iso, &spans, &ps, &vs, [t0, t1])
+                }
+            });
         let Some(gap) = found else {
             return best.filter(|b| b.gap <= cap);
         };
@@ -622,6 +651,63 @@ fn certify(
     let e = spans.decomposition + sub;
     let shift = delta * (p as f64) * spans.largest_step;
     let bound = (certified + 2.0 * e + shift) * (1.0 + gamma(8));
+    bound.is_finite().then_some(bound)
+}
+
+/// The bound of the pcurve `(0, g(t))` (`g` the map through `params`, `values`) for a rational
+/// edge or boundary (module docs): the kernel's proved same-parameter bound of `edge` against the
+/// pcurve on the patch of two equal rows `iso`, within `floor` of the gap
+/// (`trim_same_parameter_gap_bound_near`: its pieces are rational Bézier segments on a net of
+/// rational Bézier patches, which it bounds by their products before it bisects). `None` where
+/// the kernel does not make the curves or does not enclose the gap.
+fn certify_rational(
+    edge: &NlCurve,
+    iso: &NlCurve,
+    params: &[f64],
+    values: &[f64],
+    [t0, t1]: [f64; 2],
+    floor: f64,
+) -> Option<f64> {
+    use crate::curve::curve::Curve;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::srf_basic::Surface as NlSurface;
+    use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_near;
+    use crate::surface::surface::Surface;
+
+    let row = iso.cpts().to_vec();
+    let net = NlSurface::new(
+        vec![row.clone(), row],
+        1,
+        iso.degree(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        iso.knots().to_vec(),
+    )
+    .ok()?;
+    // The pcurve as the record keeps it: degree 1, a knot at each of the map's inner points.
+    let mut knots = vec![t0];
+    knots.extend(params.iter().copied());
+    knots.push(t1);
+    let points = values
+        .iter()
+        .map(|g| CPoint::new(0.0, *g, NOZ, NOW))
+        .collect();
+    let line = NlCurve::new(points, 1, knots).ok()?;
+    // Borrowed: the numbers as they are, without the knots' fix-up.
+    let surface = Surface::from(BSplineSurface::from_nurb(net, true));
+    let curve = Curve::from(BSplineCurve::from_nurb(edge.clone(), 3, true));
+    let uv = Curve::from(BSplineCurve::from_nurb(line, 2, true));
+    let k = crate::Kernel::default();
+    let bound = trim_same_parameter_gap_bound_near(
+        &k,
+        &surface,
+        &curve,
+        &uv,
+        [t0, t1],
+        floor,
+        [0.0, f64::INFINITY],
+    )
+    .ok()??;
     bound.is_finite().then_some(bound)
 }
 

@@ -8772,9 +8772,9 @@ fn a_boundary_gap_is_covered_only_where_the_face_is_the_whole_patch() {
 /// boundary (past what a tolerance may be raised to) takes its pcurves from the kernel, exactly as
 /// the kernel makes them, and its edges' tolerance is the one the measured gap of those pcurves
 /// gives (1.5 times it: three times would pass [`MAX_TOLERANCE`](crate::assembly::MAX_TOLERANCE)),
-/// with no raise for a proof that did not hold. A rational patch (weights 2, the same surface) is
-/// no polynomial net: its pcurves are the kernel's too, with the tolerance their measured gap
-/// gives; and with no kernel neither is read.
+/// with no raise for a proof that did not hold, and with no kernel it is not read. A rational
+/// patch (weights 2, the same surface) 20 micrometres under the edges qualifies as the polynomial
+/// one does: each edge is its side at the side's own pace, proved, with no kernel.
 #[test]
 fn a_patch_that_does_not_qualify_is_read_as_before() {
     let far = block_with_a_twisted_patch(0.5);
@@ -8791,25 +8791,24 @@ fn a_patch_that_does_not_qualify_is_read_as_before() {
     assert!(!read_solids(&far).failures.is_empty(), "no kernel, no pcurves");
 
     // A rational patch, as a polynomial one (the same surface) 20 micrometres off the edges: no
-    // closed form takes the line at the file's tolerance, so the kernel makes the pcurves, and
-    // the raise proves their gap (#17740).
+    // straight line takes the edge at the file's tolerance, and each edge is its side, proved by
+    // the kernel's same-parameter bound of the side's line at the edge's pace (`boundary_reparam`),
+    // so the kernel is not asked, as for the polynomial patch below.
     let rational = block_under_a_patch([2e-5; 4], [false; 4], true);
     let kernel = OnPatch(Default::default());
     let r = read_solids_with(&rational, &kernel);
     assert!(r.failures.is_empty(), "{:?}", r.failures);
-    assert_eq!(kernel.0.load(std::sync::atomic::Ordering::Relaxed), 4, "a rational patch goes to the kernel");
+    assert_eq!(kernel.0.load(std::sync::atomic::Ordering::Relaxed), 0, "a rational patch's sides are proved");
     let s = &r.solids[0];
     assert_eq!(patch_lines(&s.brep).0.len(), 4);
     let top: Vec<f64> = s.brep.edges.iter().filter(|e| e.tolerance > 2e-5).map(|e| e.tolerance).collect();
     assert_eq!(top.len(), 4);
-    // solidcore#3388: the kernel's 20 micrometre gap is past half the file's 10, so it is covered,
-    // and the record check, which takes half, passes. #17740: the gap is proved at every
-    // parameter, so the tolerance is twice the bound: at least twice the gap, and at most twice
-    // the gap with the bisection's closing allowance (a thousandth of it, plus its floor, a
-    // hundredth of the file's 1e-5 mm, `GAP_PROOF_FLOOR`).
-    let most = 2.0 * (2e-5 * (1.0 + 1e-3) + 1e-2 * 1e-5);
-    assert!(top.iter().all(|t| (4e-5..=most).contains(t)), "{top:?}: twice the 20 micrometres the pcurves are proved off");
-    assert!(!read_solids(&rational).failures.is_empty(), "no kernel, no pcurves");
+    // The patch is 20 micrometres off each edge all along it (its corners are, and its sides are
+    // straight), so each bound is at least that, and at most that with the bound's floor (a tenth
+    // of a tenth of the 1e-3 mm cap, 1e-5 mm); the tolerance covers it 3 times
+    // (`SURFACE_GAP_MARGIN`).
+    let most = 3.0 * (2e-5 + 1e-5) * (1.0 + 1e-9);
+    assert!(top.iter().all(|t| (6e-5 * (1.0 - 1e-9)..=most).contains(t)), "{top:?}: three times the 20 micrometres the sides are proved off");
     // The same gap on a polynomial patch is proved: no kernel, and 3 times the gap.
     let proved = block_under_a_patch([2e-5; 4], [false; 4], false);
     let kernel = OnPatch(Default::default());
@@ -8882,25 +8881,29 @@ fn an_edge_refitted_at_its_own_pace_along_a_patch_boundary_is_read_without_the_p
 
 /// A bracket bent through a loft, as SolidCraft 0.71.0 writes it: the loft's face is a rational
 /// patch whose end rows are quarter circles, quartics of two spans, and its edge at z = 57 is the
-/// extrusion's circle, the same arc at another pace (the rational quadratic of the circle's form
-/// is 0.0414 mm from the row at equal parameter a third of the way along, and on it at both ends
-/// and in the middle). Every edge lies on its faces to rounding: the circle on the row (the row's
-/// points are all 5 mm from the axis, to 4.4e-15), the lines and the far row on their faces' own
-/// boundaries. So the read raises no tolerance past the file's 2e-5 mm and names no edge off its
-/// faces. The kernel's trim of the circle had been the row's straight line in (u, v), which the
-/// iso drop took from its two stations, and the read raised the circle's tolerance to 0.122 mm
-/// to cover that line's gap, which the check refused.
+/// extrusion's circle, the same arc as the row (every point of the row is 5 mm from the axis, to
+/// 4.4e-15) at another pace: the circle's rational quadratic is 0.0414 mm from the row at equal
+/// parameter a third of the way along, and on it at both ends and in the middle. No straight line
+/// in (u, v) is its pcurve. The read gives it the row's line at the circle's own pace, its map
+/// proved within the boundary proof's cap (`BOUNDARY_GAP_CAP`, 1e-3 mm) and covered
+/// `SURFACE_GAP_MARGIN` (3) times, as an edge refitted at its own pace along a polynomial patch is
+/// (above): no tolerance past 3e-3 mm, a note of at most 1e-3 mm, and a body the check takes.
+/// Before, the kernel's trim was the row's straight line, which the iso drop took from its two
+/// stations, and the read raised the circle's tolerance to 0.122 mm to cover it: the check
+/// refused that.
 #[test]
-fn a_circle_along_a_loft_row_at_another_pace_reads_on_its_face() {
+fn a_circle_along_a_loft_row_at_another_pace_reads_on_its_map_onto_the_row() {
     let ex = p21::parse(include_str!("../tests/fixtures/lofted-bend-arc-on-a-loft-row.step")).unwrap();
     let read = read_solids_with(&ex, &solidcore_ops::pcurve::KernelTrims);
     assert!(read.failures.is_empty(), "{:?}", read.failures);
     assert_eq!(read.solids.len(), 1);
     let s = &read.solids[0];
-    assert!(!s.notes.iter().any(|n| n.contains("lie off their faces")), "{:?}", s.notes);
-    let stated = 2.0000000019860275e-5;
+    for note in s.notes.iter().filter(|n| n.contains("lie off their faces")) {
+        let gap: f64 = note.split("(up to ").nth(1).and_then(|t| t.split(" mm").next()).unwrap().parse().unwrap();
+        assert!(gap <= 1e-3, "{note}");
+    }
     let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
-    assert!(widest <= stated * (1.0 + 1e-9), "an edge tolerance of {widest} mm");
+    assert!(widest <= 3e-3, "an edge tolerance of {widest} mm");
     let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
     let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");

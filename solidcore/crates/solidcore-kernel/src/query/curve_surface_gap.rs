@@ -8793,59 +8793,6 @@ pub fn trim_same_parameter_gap_bound_within(
     )
 }
 
-/// Not upstream: whether [`trim_same_parameter_gap_bound_within`]'s bisection shows the
-/// same-parameter gap of `curve` and its UV trim `uv` on `surface` over `range` past `over`
-/// ([`TrimBoundOutcome::ExceedsOver`], with `over` as its `enough` too and no floor): it stops at
-/// the first piece that does, where the bound alone would go on to bound every other piece.
-/// `false` where the gap is bounded within `over`, and where the pair has no exact data or the
-/// bisection does not enclose its gap: nothing shows it past then.
-///
-/// # Errors
-///
-/// The kernel's unported and cancelled statuses.
-pub(crate) fn same_parameter_gap_shown_past(
-    k: &Kernel,
-    surface: &Surface,
-    curve: &Curve,
-    uv: &Curve,
-    range: [f64; 2],
-    over: f64,
-) -> Result<bool> {
-    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
-    if !(over.is_finite() && over >= 0.0) {
-        return Ok(false);
-    }
-    // The closed form of a trim on a cone's ruling or a plane, as the bound takes it first.
-    if matches!(uv.kind(), crate::curve::curve::CurveKind::BSpline(_))
-        && analytic_affine_trim_gap_bound(surface, curve, uv, range, over)
-            .is_some_and(|bound| bound <= over)
-    {
-        k.check_cancelled(OP)?;
-        return Ok(false);
-    }
-    let Some(pair) = TrimPair::of(k, surface, curve, uv, range)? else {
-        return Ok(false);
-    };
-    let outcome = bound_trim_pair(
-        k,
-        surface,
-        curve,
-        uv,
-        range,
-        0.0,
-        [over, over],
-        None,
-        Correspondence::SameParameter,
-        false,
-        false,
-        false,
-        false,
-        false,
-        &pair,
-    )?;
-    Ok(matches!(outcome, TrimBoundOutcome::ExceedsOver))
-}
-
 /// Not upstream (#17740): the most parts [`refined_ratio_bound`] cuts one piece of
 /// [`trim_same_parameter_gap_bound_near`]'s composition into.
 const NEAR_RATIO_PIECES: usize = 64;
