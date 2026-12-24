@@ -843,6 +843,18 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
     /// tells of.
     trimmed: TrimmedRounds,
+    /// (not in the fork, #38221) Whether this try joined a round's halves
+    /// ([`Self::move_joined_rounds`]).
+    halves: RoundHalves,
+}
+
+/// Not in the fork (#38221): whether a try of the move joined the halves a cylinder's seam splits a
+/// round into.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RoundHalves {
+    #[default]
+    AsTheyAre,
+    Joined,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
@@ -5774,6 +5786,9 @@ impl OffsetFacesExecutive {
     /// a bore cuts it), or would take the tip past a hole in it, which would be gone, the moved side
     /// cuts it instead. That failing too, the first try stands, unless it was made without a hole of
     /// the part ([`Holes::lost_in`]): that is no answer, and the second's refusal is given (#39074).
+    /// A try that joined a round's halves ([`Self::move_joined_rounds`]) is asked for lost holes
+    /// too, and the second is refused for one: joined, a tip is an ordinary round, and follows in
+    /// both (#38221).
     ///
     /// # Errors
     ///
@@ -5787,6 +5802,7 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         self.inward = distance < 0.0;
         self.trimmed = TrimmedRounds::Follow;
+        self.halves = RoundHalves::AsTheyAre;
         let outlines = inner_outlines(b)?;
         let holes = Holes::of(k, b, faces)?;
         // Whether it was made with every hole of the part though it has fewer outlines: a hole that
@@ -5799,7 +5815,8 @@ impl OffsetFacesExecutive {
                 self.offset_faces_editing(k, b, faces, distance)?;
                 let can_stay = self.trimmed == TrimmedRounds::Met && self.inward;
                 if !can_stay {
-                    return Ok(false);
+                    let joined = self.halves == RoundHalves::Joined;
+                    return Ok(joined && self.inward && holes.lost_in(k, b)?);
                 }
                 let lost = holes.lost_in(k, b)?;
                 sound = !lost && holes.others_in(k, b)?;
@@ -5819,8 +5836,20 @@ impl OffsetFacesExecutive {
         self.reason.clear();
         self.followed = 0;
         self.trimmed = TrimmedRounds::Stay;
+        self.halves = RoundHalves::AsTheyAre;
         let second = b.with_rollback(
-            |b| self.offset_faces_editing(k, b, faces, distance),
+            |b| {
+                self.offset_faces_editing(k, b, faces, distance)?;
+                let joined = self.halves == RoundHalves::Joined;
+                if joined && self.inward && holes.lost_in(k, b)? {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::NotPutBack,
+                        "a round that follows the moved face would take a hole off the part: move the face less, or make the hole after moving it",
+                        None,
+                    ));
+                }
+                Ok(())
+            },
             Result::is_ok,
         );
         self.trimmed = TrimmedRounds::Follow;
@@ -5848,6 +5877,7 @@ impl OffsetFacesExecutive {
         // (not in the fork, #38221) a round that its cylinder's holed seam splits into two halves
         // is one round, and follows (`joined_rounds`)
         if Self::join_split_rounds(k, b, faces, tol)? {
+            self.halves = RoundHalves::Joined;
             return self.move_joined_rounds(k, b, faces, distance, tol);
         }
         self.offset_whole_rounds(k, b, faces, distance, tol)
