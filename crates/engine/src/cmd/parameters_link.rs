@@ -92,20 +92,17 @@ fn read_design(file: &Path, own: Option<&str>) -> std::result::Result<Document, 
     solidcraft_io::read_design(&bytes).map_err(|e| LinkProblem { state: LinkState::Unreadable, reason: format!("{}: {e}", file.display()) })
 }
 
-/// A value as a number in `unit` with the unit written in (`8.2 mm`), rounded to 10 decimals so
-/// a round trip through another unit doesn't show as a change.
+/// A value as a number in `unit` with the unit written in (`8.2 mm`), rounded to 12 significant
+/// digits so a round trip through another unit doesn't show as a change, and a small value
+/// (`0.000000000008854 mm`) keeps its digits. A number is never written with an exponent.
 fn literal(v: expr::Value, unit: &str) -> Option<String> {
     let x = expr::value_in_unit(v, unit);
     if !x.is_finite() {
         return None;
     }
-    let mut n = format!("{x:.10}");
-    if n.contains('.') {
-        n = n.trim_end_matches('0').trim_end_matches('.').to_string();
-    }
-    if n == "-0" {
-        n = "0".into();
-    }
+    // Rounded in the text; read back and written, it has no zeros after its last digit.
+    let x: f64 = format!("{x:.11e}").parse().ok()?;
+    let n = if x == 0.0 { "0".to_string() } else { x.to_string() };
     let unit = unit.trim();
     Some(if unit.is_empty() { n } else { format!("{n} {unit}") })
 }

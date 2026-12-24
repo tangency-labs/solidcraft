@@ -137,6 +137,35 @@ fn a_design_uses_the_standards_parameters_and_follows_them_on_update() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A linked value keeps 12 digits however small it is, written without an exponent, and a value
+/// that went through millimetres (0.1 in, listed as its 2.54 mm) comes back as it was typed.
+#[test]
+fn small_values_arrive_in_a_linked_design_with_their_digits() {
+    let dir = folder("small");
+    let std_file = dir.join("std").join("small.sc");
+    let mut std = Session::default();
+    let rows = "name,unit,expression,comment\nEps,mm,8.854e-12 mm,\nGap,mm,1.234567e-6 mm,\nHole,mm,8.2 mm,\nPitch,in,0.1 in,\nNone,mm,0 mm,\nThird,mm,-1 mm / 3,\n";
+    run(&mut std, "parameters.import", json!({"text": rows}));
+    run(&mut std, "file.save", json!({"path": std_file}));
+    let mut part = Session::default();
+    run(&mut part, "parameters.link_design", json!({"path": std_file}));
+    for (name, text, value) in [
+        ("Eps", "0.000000000008854 mm", 8.854e-12),
+        ("Gap", "0.000001234567 mm", 1.234567e-6),
+        ("Hole", "8.2 mm", 8.2),
+        ("Pitch", "0.1 in", 2.54),
+        ("None", "0 mm", 0.0),
+        ("Third", "-0.333333333333 mm", -0.333333333333),
+    ] {
+        let r = row(&mut part, name);
+        assert_eq!(r["expression"], text, "{r}");
+        let got = r["value"].as_f64().unwrap_or(f64::NAN);
+        assert!((got - value).abs() <= 1e-14 * value.abs(), "{name}: {got} against {value}");
+    }
+    assert_eq!(state(&mut part)["state"], "up_to_date");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every command that edits a parameter refuses a linked one: refused, the linked design's file
 /// named, the design unchanged and no undo step.
 #[test]
