@@ -530,7 +530,7 @@ fn exterior_from_planar_face(
 ///
 /// # Errors
 ///
-/// A cancellation, and those of the rays with no upstream status.
+/// A cancellation; any other failure leaves the original search in charge.
 fn exterior_of_a_tiny_body(
     k: &Kernel,
     b: &mut Brep,
@@ -538,17 +538,21 @@ fn exterior_of_a_tiny_body(
     bounds: &crate::geom::extent3d::Extent3d,
 ) -> Result<Option<RegionId>> {
     use crate::intersect::point_class::PointClassType;
+    use crate::query::face::p1::probe;
+    use crate::topology::face::p2::interior_line_samples;
     let tolerance = b.tolerance();
     let beside = (bounds.max() - bounds.min()) * 0.5;
     let starts = [bounds.max() + beside, bounds.min() - beside];
+    // (the points come from a copy: finding them can make UV trim curves)
+    let mut copy = b.clone_sharing_surface_caches();
     for face in b.face_list().to_vec() {
-        let inside = crate::topology::face::p2::interior_line_samples(k, b, face, 0.45);
-        let inside = crate::query::face::p1::probe(inside)?.unwrap_or_default();
-        for point in inside {
-            k.check_cancelled(OP)?;
+        k.check_cancelled(OP)?;
+        let inside = interior_line_samples(k, &mut copy, face, 0.45);
+        for point in probe(inside)?.unwrap_or_default() {
             for start in starts {
-                let fired = query.ray_fire_live(k, b, start, point - start, tolerance, None);
-                let hit = crate::error::native_failure(fired)?
+                let direction = ray_direction(point - start)?;
+                let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
+                let hit = probe(fired)?
                     .filter(|hit| hit.intersection.point_class() == PointClassType::Face);
                 if let Some(region) = hit.and_then(|hit| hit.region) {
                     return Ok(Some(region));
@@ -3962,7 +3966,11 @@ mod tests {
     #[test]
     fn a_body_a_few_tolerances_wide_has_its_exterior() {
         let mut k = Kernel::default();
-        for at in [Point3::ZERO, Point3::new(30.0, 20.0, 20.0)] {
+        for at in [
+            Point3::ZERO,
+            Point3::new(30.0, 20.0, 20.0),
+            Point3::new(-3000.0, 2000.0, 500.0),
+        ] {
             let mut b = crate::primitive::api_primitives::create_cylinder(&mut k, at, 1.5e-5, 2e-5)
                 .unwrap();
             let outside = b.infinite_region();
