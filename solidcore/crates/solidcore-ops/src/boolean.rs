@@ -798,32 +798,13 @@ impl Witnesses {
             };
             // a face without a box may reach anywhere
             let bounded = !check.material && boxes.len() == check.against.face_list().len();
-            let near = |p: [f64; 3], tol: f64| {
-                !bounded
-                    || boxes.iter().any(|b| {
-                        let (min, max) = (b.min, b.max);
-                        p[0] >= min.x - tol
-                            && p[0] <= max.x + tol
-                            && p[1] >= min.y - tol
-                            && p[1] <= max.y + tol
-                            && p[2] >= min.z - tol
-                            && p[2] <= max.z + tol
-                    })
-            };
-            let kept: Vec<([f64; 3], f64)> = check
-                .points
-                .iter()
-                .filter(|&&(p, tol)| {
-                    let from = has.partition_point(|q| q[0] < p[0] - tol);
-                    near(p, 2.0 * tol)
-                        && has
-                            .iter()
-                            .skip(from)
-                            .take_while(|q| q[0] <= p[0] + tol)
-                            .any(|q| (q[1] - p[1]).abs() <= tol && (q[2] - p[2]).abs() <= tol)
-                })
-                .map(|&(p, tol)| (p, 2.0 * tol))
-                .collect();
+            let mut kept = points_among(&check.points, &has);
+            if bounded {
+                kept.retain(|&([x, y, z], tol)| {
+                    let p = solidcore::geom::vector3d::Point3::new(x, y, z);
+                    boxes.iter().any(|b| b.contains_point(p, tol))
+                });
+            }
             if kept.is_empty() {
                 continue;
             }
@@ -928,6 +909,28 @@ impl Held {
             None => Done::Body(result, outward),
         }
     }
+}
+
+/// Those of `points` that have one of `among`, sorted by the first coordinate, within their
+/// tolerance in each coordinate; each with twice its tolerance.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "a search window and a doubled tolerance, no geometry"
+)]
+fn points_among(points: &[([f64; 3], f64)], among: &[[f64; 3]]) -> Vec<([f64; 3], f64)> {
+    let met = |&&([x, y, z], tol): &&([f64; 3], f64)| {
+        let from = among.partition_point(|q| q[0] < x - tol);
+        among
+            .iter()
+            .skip(from)
+            .take_while(|q| q[0] <= x + tol)
+            .any(|q| (q[1] - y).abs() <= tol && (q[2] - z).abs() <= tol)
+    };
+    points
+        .iter()
+        .filter(met)
+        .map(|&(p, tol)| (p, 2.0 * tol))
+        .collect()
 }
 
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {

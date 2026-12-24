@@ -8155,27 +8155,25 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
 /// V = R³ (8/3 asin(sqrt b) - 8/9 sqrt(b(1-b)) (3 + 2b - 8b²)).
 #[test]
 fn a_ball_met_by_a_cylinder_touching_it_from_inside_is_never_left_uncut() {
-    let share = |b: f64| 8.0 / 3.0 * b.sqrt().asin() - 8.0 / 9.0 * (b * (1.0 - b)).sqrt() * (3.0 + 2.0 * b - 8.0 * b * b);
-    let far = [50000.0, 0.0, 50000.0];
+    let (fifth, tenth) = ((0.2, 0.14128251289103844), (0.1, 0.026001478391045607));
     let mut built = 0;
-    for (center, b, angle) in [
-        (far, 0.2, 0.5724569048110962),
-        (far, 0.2, 0.6204569048110963),
-        (far, 0.2, 0.2902373758939299),
-        ([0.0, -1000.0, 0.0], 0.1, 0.001585326167291549),
-        ([0.0; 3], 0.2, 0.62),
+    for (center, (b, share), base) in [
+        ([50000.0, 0.0, 50000.0], fifth, [50000.672458088724, 0.43335911079818284, 49998.5]),
+        ([50000.0, 0.0, 50000.0], fifth, [50000.65089031517, 0.46512557188626513, 49998.5]),
+        ([50000.0, 0.0, 50000.0], fifth, [50000.76654077628, 0.22894374483434562, 49998.5]),
+        ([0.0, -1000.0, 0.0], tenth, [0.8999988690336613, -999.9985732070471, -1.5]),
+        ([0.0, 0.0, 0.0], fifth, [0.6511027653300272, 0.4648281284298441, -1.5]),
     ] {
         let mut s = crate::session();
         s.execute("solid.sphere", &json!({"center": center, "radius": 1.0, "operation": "new", "body_name": "A"})).unwrap();
-        let base = [center[0] + (1.0 - b) * f64::cos(angle), center[1] + (1.0 - b) * f64::sin(angle), center[2] - 1.5];
         let cylinder = json!({"radius": b, "height": 3.0, "base": base, "axis": [0, 0, 1], "operation": "intersect", "targets": ["A"]});
         if s.execute("solid.cylinder", &cylinder).is_err() {
             continue;
         }
         let state = s.model.state();
-        assert_eq!(state.bodies.len(), 1, "{center:?} at {angle}");
+        assert_eq!(state.bodies.len(), 1, "{center:?}, {base:?}");
         let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
-        assert!((volume - share(b)).abs() < 1e-6, "{center:?} at {angle}: {volume}, not {}", share(b));
+        assert!((volume - share).abs() < 1e-6, "{center:?}, {base:?}: {volume}, not {share}");
         built += 1;
     }
     assert!(built > 0, "the one at the origin builds");
