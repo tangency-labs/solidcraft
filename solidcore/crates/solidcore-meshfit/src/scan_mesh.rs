@@ -4,7 +4,7 @@
 //! Deviations: no upstream counterpart. No recursion.
 
 use solidcore_kernel::kernel::Kernel;
-use solidcore_kernel::math::Vec3;
+use solidcore_kernel::math::{Vec2, Vec3};
 use solidcore_kernel::{Result, SolidError};
 use spade::handles::DirectedEdgeHandle;
 use spade::{DelaunayTriangulation, HasPosition, Point2, Triangulation};
@@ -73,6 +73,9 @@ fn invalid(reason: &'static str) -> SolidError {
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     xy: Point2<f64>,
+    /// The largest sum of absolute products a coordinate of `xy` was added up from. The coordinate
+    /// is right to a few units in the last place of this, not of itself.
+    reach: f64,
     row: u32,
 }
 
@@ -140,8 +143,12 @@ pub fn mesh_heights(
         // Canonical zeros keep the total order consistent with equality.
         let local = p - origin;
         let xy = Point2::new(local.dot(u) + 0.0, local.dot(v) + 0.0);
+        let terms = |axis: Vec3| {
+            (local.x * axis.x).abs() + (local.y * axis.y).abs() + (local.z * axis.z).abs()
+        };
         samples.push(Sample {
             xy,
+            reach: terms(u).max(terms(v)),
             row: row as u32,
         });
     }
@@ -188,7 +195,7 @@ pub fn mesh_heights(
             return Err(ScanMeshError::ConflictingHeights { rows });
         }
     }
-    let mesh = collect_patches(k, &planar, points, origin, normal, max_edge, duplicates)?;
+    let mesh = collect_patches(k, &planar, points, max_edge, duplicates)?;
     k.check_cancelled(OP)?;
     Ok(mesh)
 }
@@ -204,8 +211,6 @@ fn collect_patches(
     k: &Kernel,
     planar: &Planar,
     points: &[Vec3],
-    origin: Vec3,
-    normal: Vec3,
     limit: f64,
     duplicates: Vec<u32>,
 ) -> Result<ScanMesh> {
@@ -215,23 +220,27 @@ fn collect_patches(
     };
     // A straight outer row can round to a line that isn't quite straight in an oblique projection.
     // The triangles between that line and the hull cover nothing but rounding, and there is no
-    // surface there: they are left out before any patch or outline is followed. The projection and
-    // the products round by a few units of the distance from the projection's origin times an edge,
-    // wherever in the world the scan is.
+    // surface there: they are left out before any patch or outline is followed. What counts is the
+    // rounding of the projected coordinates, so neither the scan's place in the world nor a height
+    // that the projection leaves out makes a real triangle look like one of these.
     // The outer face and the triangles left out are outside the mesh.
     let mut kept = vec![false; planar.num_all_faces()];
     for face in planar.inner_faces() {
         k.check_cancelled(OP)?;
-        let [a, b, c] = face.vertices().map(|v| v.data().row);
-        let (p, q, r) = (point(points, a)?, point(points, b)?, point(points, c)?);
-        let longest = p.distance(q).max(q.distance(r)).max(r.distance(p));
-        let covered = (q - p).cross(r - p).dot(normal);
-        let size = [p, q, r]
+        let samples = face.vertices().map(|v| *v.data());
+        let [a, b, c] = samples.map(|sample| Vec2::new(sample.xy.x, sample.xy.y));
+        let (ab, ac) = (b - a, c - a);
+        let covered = (ab.x * ac.y) - (ab.y * ac.x);
+        let across = ab.length().max(ac.length()).max(b.distance(c));
+        let reach = samples
             .iter()
-            .fold(0.0_f64, |size, &at| size.max((at - origin).max_dimension()));
-        if covered <= 16.0 * f64::EPSILON * size * longest {
+            .fold(0.0_f64, |reach, sample| reach.max(sample.reach));
+        if covered <= 16.0 * f64::EPSILON * reach * across {
             continue;
         }
+        let [a, b, c] = samples.map(|sample| sample.row);
+        let (p, q, r) = (point(points, a)?, point(points, b)?, point(points, c)?);
+        let longest = p.distance(q).max(q.distance(r)).max(r.distance(p));
         if longest <= limit {
             *kept
                 .get_mut(face.index())
@@ -479,6 +488,25 @@ mod tests {
                 assert_eq!(mesh.patches[0].area, 0.5, "{offset:?}");
                 assert!(mesh.unused.is_empty(), "{offset:?}");
             }
+        }
+    }
+
+    /// Two samples far above the third make a steep face that covers as much as a flat one, seen
+    /// along the direction.
+    #[test]
+    fn a_steep_face_is_kept_however_high_it_reaches() {
+        for (direction, height) in [
+            (Vec3::Z, 33_554_432.),
+            (Vec3::Z, 1e14),
+            (Vec3::new(1., 2., 3.), 1e6),
+        ] {
+            let up = direction * height;
+            let points = [Vec3::ZERO, Vec3::X + up, Vec3::Y + up];
+            let limit = 2. * up.length();
+            let mesh = mesh_heights(&Kernel::default(), &points, direction, limit).unwrap();
+            assert_eq!((mesh.patches.len(), mesh.discarded), (1, 0), "{up:?}");
+            assert_eq!(mesh.patches[0].triangles.len(), 1, "{up:?}");
+            assert!(mesh.unused.is_empty(), "{up:?}");
         }
     }
 
