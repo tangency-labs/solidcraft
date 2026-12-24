@@ -1970,16 +1970,34 @@ mod imp {
     /// only, when `translate`), so the swept body follows the whole path and passes through the
     /// profile where it lies. SMLib sweeps from the path's start only. A profile whose plane misses
     /// the path altogether is carried back the same way from the point of the path nearest it: it
-    /// travels beside the whole path, square to it, keeping its distance and side.
+    /// travels beside the whole path, square to it, keeping its distance and side. A profile on a
+    /// corner of a closed path is carried back from that corner, across the side it is drawn
+    /// across ([`cad_geom::path::profile_corner`]), whichever segment the path starts with.
     fn at_path_start(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(*plane) };
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
-        if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
+        if !(total > 0.0 && total.is_finite()) {
             return Ok(*plane);
         }
         let mids: Vec<Vec3> = pieces.iter().map(|x| plane.to_world(x.seg.point_at(0.5))).collect();
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
+        // At a corner of a closed path the crossings below cannot tell the two sides apart, and a
+        // start on the profile's plane may be another corner than the profile's (#38472). A profile
+        // that reaches over two corners may stand on either, and is carried as it always was (each
+        // corner looked at a millionth of the way to its middle, so one on its outline counts).
+        let near = (total * 1e-9).max(1e-6);
+        let reached = |q: &Vec3| plane.height(*q).abs() <= near && path_starts_in(plane, pieces, q.lerp(centre, 1e-6));
+        if !translate
+            && let Some(corner) = cad_geom::path::profile_corner(path, plane, centre, CROSSING_SAMPLES, near)
+            && path.iter().map(crate::PathSeg::start).filter(reached).count() < 2
+            && let Some(forward) = carried_to_corner(path, corner)
+        {
+            return Ok(placed(plane, &affine_inverse(&forward)));
+        }
+        if plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
+            return Ok(*plane);
+        }
         // Each crossing as (its point, the length along the path to it).
         let mut crossings: Vec<(Vec3, f64)> = Vec::new();
         let mut before = 0.0;
@@ -2017,6 +2035,20 @@ mod imp {
             carried_through(path, along).ok_or_else(|| KernelError::Invalid("a path segment has no direction".into()))?
         };
         Ok(placed(plane, &affine_inverse(&forward)))
+    }
+
+    /// The rigid motion carrying a section from the start of `path` to `corner`: to the end of the
+    /// segment that arrives there, or turned through the corner onto the one that leaves.
+    fn carried_to_corner(path: &[crate::PathSeg], corner: cad_geom::path::ProfileCorner) -> Option<Affine> {
+        use cad_geom::path::ProfileCorner;
+        let (ProfileCorner::Arriving(k) | ProfileCorner::Leaving(k)) = corner;
+        let before = path.get(..k)?;
+        let there = carried_through(before, f64::INFINITY)?;
+        if let ProfileCorner::Arriving(_) = corner {
+            return Some(there);
+        }
+        let ((_, arriving), next) = (before.last()?.tangents()?, path.get(k)?);
+        Some(affine_after(&turn_between(next.start(), arriving, next.tangents()?.0), &there))
     }
 
     /// The point of `path` (its segments `lens` long) nearest `q`, and the length along the path

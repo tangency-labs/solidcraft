@@ -1,0 +1,1 @@
+make: a profile on a corner of a closed path with sharp corners is swept across the side it is drawn across, whichever curve the path is given from (#38472)

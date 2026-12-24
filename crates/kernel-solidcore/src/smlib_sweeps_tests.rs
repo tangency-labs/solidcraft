@@ -282,6 +282,51 @@ fn a_sweep_round_a_closed_path_has_no_caps() {
     assert!(o.iter().all(|x| x.contains("Profile")), "no caps round a closed path: {o:?}");
 }
 
+/// #38472: a profile on a corner of a closed path gives one body, whichever side the path is given
+/// from. A regular octagon of side 40, its first corner at 0 degrees: the outline `d` outside it
+/// holds `320 d + S d^2` more than the octagon and the one `d` inside it `320 d - S d^2` less, with
+/// `S = 8 tan(45/2) = 8 (sqrt 2 - 1)`, as each corner turns 45 degrees. A 4 wide, 3 high profile
+/// - in the plane of the side it stands at an end of, outside, is `d = 4 sin 45 = 2 sqrt 2` from
+///   the side it is drawn across: `V = 3 (640 sqrt 2 + 8 S) = 2112 sqrt 2 - 192`. Given from the
+///   side's far end, that side last, it came out as 1045.18;
+/// - square to the side that leaves its corner, inside, is `d = 4`: `V = 3 (1280 - 16 S) =
+///   4224 - 384 sqrt 2`. It could come out as if drawn across the side that arrives.
+///
+/// One square to the side that arrives, the path given from its corner, is carried as before, as if
+/// across the side that leaves, `d = 2 sqrt 2`: `V = 3 (640 sqrt 2 - 8 S) = 1728 sqrt 2 + 192`. So
+/// is one 44 wide in the plane of a side of 40, over both its corners, from the one it is drawn
+/// at, `d = 44 sin 45 = 22 sqrt 2` inside: `V = 3 (7040 sqrt 2 - 968 S) = 23232 - 2112 sqrt 2`.
+#[test]
+fn a_profile_on_a_corner_of_a_closed_path_sweeps_one_body_from_any_first_side() {
+    let r = 20.0 / (PI / 8.0).det_sin();
+    let corner = |i: usize| {
+        let a = PI / 4.0 * (i % 8) as f64;
+        Vec3::new(r * a.det_cos(), r * a.det_sin(), 0.0)
+    };
+    let from = |k: usize| -> Vec<crate::PathSeg> { (k..k + 8).map(|i| crate::PathSeg::Line { a: corner(i), b: corner(i + 1) }).collect() };
+    let back = |k: usize| -> Vec<crate::PathSeg> { from(k).iter().rev().map(crate::PathSeg::reversed).collect() };
+    let wide = |a: f64, b: f64| pieces_of(&region(Loop2::polygon(&[Vec2::new(a, 0.0), Vec2::new(b, 0.0), Vec2::new(b, 3.0), Vec2::new(a, 3.0)])));
+    let side = |i: usize| (corner(i + 1) - corner(i)).normalized().unwrap();
+    let at = |i: usize, x: Vec3| Plane { origin: corner(i), x, y: Vec3::Z };
+    let swept = |plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], want: f64, what: &str| {
+        let b = smlib_sweeps::sweep(plane, pieces, path, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(b.validity(), Vec::<String>::new(), "{what}");
+        close(volume(&b), want, 1e-6, what);
+    };
+    let root = 2f64.sqrt();
+    let outside = 2112.0 * root - 192.0;
+    let inside = 4224.0 - 384.0 * root;
+    for k in 0..8 {
+        swept(&at(0, side(0)), &wide(-4.0, 0.0), &from(k), outside, &format!("beside the start of the first side, from {k}"));
+        swept(&at(1, side(0)), &wide(0.0, 4.0), &from(k), outside, &format!("beside the end of the first side, from {k}"));
+        swept(&at(0, side(0)), &wide(-4.0, 0.0), &back(k), outside, &format!("beside the first side, the other way round, from {k}"));
+        swept(&at(0, Vec3::Z.cross(side(0))), &wide(0.0, 4.0), &from(k), inside, &format!("square to the first side, from {k}"));
+    }
+    let narrower = 1728.0 * root + 192.0;
+    swept(&at(0, Vec3::Z.cross(side(7))), &wide(0.0, 4.0), &from(0), narrower, "square to the last side");
+    swept(&at(1, side(0)), &wide(-44.0, 0.0), &from(1), 23232.0 - 2112.0 * root, "over the whole of the last side");
+}
+
 /// #19621: a closed path of tangent arcs that turn both ways, a six-lobed flower round (60, 60)
 /// in z = 0. Six lobes of radius 12 about the points 30 from the centre at 0°, 60°, ..., and six
 /// valleys of radius d - 12 about the points 40 from it at 30°, 90°, ..., where d, the distance
