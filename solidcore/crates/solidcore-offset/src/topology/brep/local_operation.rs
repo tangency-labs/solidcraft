@@ -1661,22 +1661,23 @@ pub(crate) fn local_operation_for_thread(
     // every other way, it is read as the torus it is.
     // (#37284) a revolved arc carried on round its arc can meet the moved face in a body the final
     // gate refuses where the same wall run on straight does not: so it is tried last.
-    let otherwise = if reach_uncertified(&refused) {
-        Some(Attempt::NetsReadAsTori)
-    } else if matches!(
-        refused.failure().map(|f| &f.reason),
-        Some(crate::error::Reason::Offset(OffsetFailure::Unsound { .. }))
-    ) {
-        Some(Attempt::ArcsRunStraight)
-    } else {
-        None
+    // (#38709) such a net's reach is certified on a long part turn, but to where the moved face
+    // meets the wall across the axis: extended that far, the other faces cut the wall there too.
+    // So the wall is read as its torus after any other refusal as well.
+    let otherwise: &[Attempt<'_>] = match refused.failure().map(|f| &f.reason) {
+        _ if reach_uncertified(&refused) => &[Attempt::NetsReadAsTori],
+        Some(crate::error::Reason::Offset(OffsetFailure::Unsound { .. })) => {
+            &[Attempt::ArcsRunStraight, Attempt::ToriBesideMoved]
+        }
+        Some(crate::error::Reason::Offset(_)) => &[Attempt::ToriBesideMoved],
+        _ => &[],
     };
-    if let Some(attempt) = otherwise {
+    for &attempt in otherwise {
         match attempted(
             k,
             b,
             faces,
-            last,
+            last.clone(),
             notifications,
             attempt,
             rounded_seam_joined,
@@ -1710,6 +1711,8 @@ enum Attempt<'a> {
     /// ([`lengthens_a_net`]), and its result kept only where the moved edges are where they must be
     /// on their tori ([`moved_edge_points`]).
     NetsReadAsTori,
+    /// [`Attempt::NetsReadAsTori`], not tried where no torus is beside a moved face.
+    ToriBesideMoved,
     /// As given, the walls that are revolved arcs but not proved tori run on straight, not round
     /// their arcs ([`OffsetExecutive::run_arcs_straight`]); its result kept only as
     /// [`Attempt::NetsReadAsTori`]'s is, and not tried where no such wall is beside a moved face.
@@ -2054,27 +2057,28 @@ fn local_operation_on(
     }
     // (another wall may still run on straight, which the refusals before kept out)
     let mut meets = Vec::new();
-    if matches!(attempt, Attempt::NetsReadAsTori | Attempt::ArcsRunStraight) {
+    let read_tori = matches!(attempt, Attempt::NetsReadAsTori | Attempt::ToriBesideMoved);
+    if read_tori || attempt == Attempt::ArcsRunStraight {
         let moves: Vec<(FaceId, &Surface)> = all_faces
             .iter()
             .copied()
             .zip(&new_list)
             .filter(|(face, _)| moved.contains(face))
             .collect();
-        if attempt == Attempt::NetsReadAsTori && lengthens_a_net(k, b, &moves)? {
+        if read_tori && lengthens_a_net(k, b, &moves)? {
             return Ok(None);
         }
         let Some(points) = moved_edge_points(k, b, &moves)? else {
             return Ok(None);
         };
-        if attempt == Attempt::ArcsRunStraight && points.is_empty() {
+        if attempt != Attempt::NetsReadAsTori && points.is_empty() {
             return Ok(None);
         }
         meets = points;
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
-    if attempt == Attempt::NetsReadAsTori {
+    if read_tori {
         executive.read_tori();
     }
     if attempt == Attempt::ArcsRunStraight {
