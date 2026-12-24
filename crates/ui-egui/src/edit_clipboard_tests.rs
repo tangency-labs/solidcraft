@@ -241,6 +241,36 @@ fn an_edit_menu_item_does_what_its_key_does() {
     assert!(raw.events.len() == 2 && raw.events.iter().all(undo_key), "the text field's own Undo: {:?}", raw.events);
 }
 
+/// Edit > Undo and Select All chosen behind a card asking a question leave the design alone,
+/// as their keys do there.
+#[test]
+fn an_edit_menu_item_does_not_reach_the_design_behind_a_question_card() {
+    use super::MenuEdit;
+    let (mut h, _) = rectangle();
+    h.app.run("select.clear", json!({})).unwrap();
+    assert_eq!(h.call("ui.documents", json!({"action": "close"}))["ok"], true);
+    h.frames(2);
+    assert!(h.app.docs.closing.is_some(), "the Save changes? card is up");
+    // A click beside the card takes the keyboard focus off its buttons.
+    let beside = egui::pos2(5.0, 400.0);
+    for pressed in [true, false] {
+        h.frame_with(vec![
+            egui::Event::PointerMoved(beside),
+            egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]);
+    }
+    h.frames(2);
+    assert!(h.app.docs.closing.is_some(), "the card stays up");
+    assert!(!h.ctx.egui_wants_keyboard_input(), "no button of the card holds the keyboard");
+    let done = h.app.session.undo.len();
+    let ctx = h.ctx.clone();
+    let mut raw = egui::RawInput::default();
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
+    assert_eq!(h.app.session.undo.len(), done, "nothing is undone");
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::SelectAll);
+    assert!(h.app.session.selection.is_empty(), "nothing is selected");
+}
+
 #[test]
 fn ctrl_c_ctrl_v_pastes_the_sketch_selection_at_the_cursor_selected_in_one_undo_step() {
     let (mut h, rect) = rectangle();
