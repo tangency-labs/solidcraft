@@ -17,6 +17,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
+#[cfg(test)]
+use solidcraft_kernel::WHOLE_BODY_PROBE_FACES;
 use solidcraft_kernel::profile::KernelTimes;
 use solidcraft_kernel::{Body, KernelFormMask, overlap_out_of_bounds, whole_body_overlap_contradicted};
 

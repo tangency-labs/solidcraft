@@ -2116,6 +2116,9 @@ pub fn overlap_out_of_bounds(_volume: f64, _bbox: &cad_geom::Aabb3, _a: (f64, &c
     Some(NO_KERNEL.into())
 }
 
+/// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
+pub const WHOLE_BODY_PROBE_FACES: usize = 64;
+
 /// Why a shared part as big as the smaller of two bodies can't be theirs: always given in the
 /// stub build, which classifies no point.
 pub fn whole_body_overlap_contradicted(_volume: f64, _centroid: Vec3, _volumes: (f64, f64), _a: &Body, _b: &Body) -> Option<String> {

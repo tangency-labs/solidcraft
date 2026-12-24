@@ -442,6 +442,7 @@ pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown, knowing_e
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;
+pub use distance::WHOLE_BODY_PROBE_FACES;
 pub use distance::body_distance;
 pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;

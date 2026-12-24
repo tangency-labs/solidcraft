@@ -932,7 +932,7 @@ pub fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3),
 }
 
 /// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
-const WHOLE_BODY_PROBE_FACES: usize = 64;
+pub const WHOLE_BODY_PROBE_FACES: usize = 64;
 
 /// Verifies a claimed whole-body overlap (`volume >= 0.999 * min(va, vb)`) via exact point
 /// classification: if the boolean claims that essentially all of the smaller body sits inside the
