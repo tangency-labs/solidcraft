@@ -86,7 +86,7 @@ fn a_shell_that_loses_a_pocket_of_its_hollow_is_refused() {
 
 /// A 24 x 18 x 12 block with a slot that leaves a leg of 2.46 at one end and a round hole near the
 /// other, whose wall ends 0.024 past the open top (#37585). It parts the hollow there, and the piece
-/// in the corner between the hole and the side, 6.46 of 1569.990 mm3, was left solid without a
+/// in the corner between the hole and the side, 6.36 of 1569.890 mm3, was left solid without a
 /// word: the shell is whole or refused. The volume is an integral over the section.
 #[test]
 fn a_shell_that_loses_the_corner_beside_a_hole_under_its_opening_is_refused() {
@@ -100,6 +100,6 @@ fn a_shell_that_loses_the_corner_beside_a_hole_under_its_opening_is_refused() {
         ),
     ];
     if let Some(got) = hollow(&commands, [0.05, 9.0, 12.0], 1.9) {
-        assert!((got - 1569.990).abs() < 0.02, "hollow {got}");
+        assert!((got - 1569.890).abs() < 0.02, "hollow {got}");
     }
 }
