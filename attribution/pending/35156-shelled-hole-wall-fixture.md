@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/shelled-hole-wall-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a rounded block with two crossing holes, shelled, with an offset and a chamfer on the inner wall, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |
