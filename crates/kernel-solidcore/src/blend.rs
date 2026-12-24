@@ -16,9 +16,15 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
+use solidcraft_kernel_api::picks::{EdgeBeside, EdgeSought};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
+
+/// The most edges one fillet or chamfer blends in one step: kernel-api's value, the most points
+/// SMLib's blend takes (#35335).
+pub use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
+const _: () = assert!(MAX_BLEND_EDGES == solidcraft_smlib::MAX_POINTS);
 
 pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
 pub use solidcraft_kernel_api::fit::{
@@ -652,13 +658,21 @@ fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -
 /// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
 /// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
 /// last failure, so `e` would lose its code). A failed construction keeps a named size
-/// refusal: it explains what to change, whereas the fallback built no replacement body.
+/// refusal: it explains what to change, whereas the fallback built no replacement body. That
+/// refusal is final only from a run with the proofs, which can build the fallback.
 pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
     let code = crate::failure::code_for(&e);
     match instead() {
         Ok(Some(built)) => Ok(built),
         _ if cancelled() => Err(crate::watch::cancelled_error("blend")),
-        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => Err(crate::failure::remember(e, code)),
+        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => {
+            // The size is not the last word where the fallback failed without the proofs: with
+            // them it can build, so the evaluation must still run the blend again (#39163).
+            if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                crate::rigor::worded_by_rigor();
+            }
+            Err(crate::failure::remember(e, code))
+        }
         Err(failed) => Err(failed),
         Ok(None) => Err(crate::failure::remember(e, code)),
     }
@@ -1582,8 +1596,8 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     if !crate::checks::blend_size_ok(distance) {
         return Err(crate::checks::blend_size_refusal(distance, "chamfer size", "chamfer size must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     crate::blend_smlib::chamfer(body, edges, distance)
 }
@@ -1625,8 +1639,8 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fi
         }
         _ => {}
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     match (first_directions(body, edges, first, first.along.is_some()), first.along) {
         (Some(firsts), _) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
@@ -2045,6 +2059,103 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     crate::blend_smlib::picked_edges(body, picks).map(|(edges, _)| edges)
 }
 
+/// The least cosine between the direction an edge runs in and the one sought for the two to run
+/// the same way ([`blend_edges_along`]): 30 degrees. An edge that crosses the one sought, as the
+/// arc at the end of a round crosses the corner it rounded, is far past it. A rim moved off its
+/// own hole's axis turns by less while it is moved by no more than half its radius.
+const SAME_WAY: f64 = 0.866_025_403_784_438_6;
+
+/// How many times as far across as the nearest edge the next one has to be for the nearest to be
+/// the one sought ([`blend_edges_along`]).
+const CLEARLY_FURTHER: f64 = 2.0;
+
+/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at. That is
+/// the edge [`blend_edges`] takes at the point sought, blended there, where it runs through that
+/// point and the same way. Otherwise it is the edge nearest across it, its line or circle
+/// continued past its ends, of the edges that:
+/// - run the same way there ([`SAME_WAY`]) and are no seam and no smooth join;
+/// - are within a blend's reach of a pick;
+/// - lie beside some of the copied edge, not wholly past its end, where the next edge along one
+///   line begins.
+///
+/// An edge that lies past its end from the point and runs on smoothly into one that lies beside it is
+/// left out: the round end of a short slot, near its straight side, is not another edge to choose.
+///
+/// Of edges along one line it is the nearer, and it is blended at its middle. `None` where there
+/// is no such edge, and where another is less than [`CLEARLY_FURTHER`] times as far across: a
+/// corner that is chamfered already leaves two, one on each side of where it was. Picks near no
+/// edge at all are refused, as [`blend_edges`] refuses them.
+pub fn blend_edges_along(body: &Body, sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
+    let at: Vec<Vec3> = sought.iter().map(|s| s.at).collect();
+    let mut found = Vec::with_capacity(sought.len());
+    for (s, e) in sought.iter().zip(blend_edges(body, &at)?) {
+        found.push(if edge_runs_through(body, e, s)? { Some((e, s.at)) } else { None });
+    }
+    let missing: Vec<Vec3> = sought.iter().zip(&found).filter(|(_, f)| f.is_none()).map(|(s, _)| s.at).collect();
+    if missing.is_empty() {
+        return Ok(found);
+    }
+    let mut near = crate::blend_smlib::sharp_edges_near(body, &missing)?.into_iter();
+    for (s, slot) in sought.iter().zip(&mut found) {
+        if slot.is_none() {
+            *slot = nearest_across(body, &near.next().unwrap_or_default(), s)?;
+        }
+    }
+    Ok(found)
+}
+
+/// Whether edge `e` runs through the point sought, within the body's and that edge's tolerance and
+/// the rounding of moving it there, and the way sought.
+fn edge_runs_through(body: &Body, e: usize, s: &EdgeSought) -> Result<bool> {
+    let allowed = body.tolerance() + body.edge_tolerance(e).unwrap_or(0.0) + 1e-12 * (1.0 + s.at.len());
+    if crate::curvature_comb::edge_distance(body, e, s.at)?.is_none_or(|d| d > allowed) {
+        return Ok(false);
+    }
+    Ok(crate::curvature_comb::edge_beside(body, e, s.at)?.is_none_or(|b| same_way(&b, s)))
+}
+
+fn same_way(b: &EdgeBeside, s: &EdgeSought) -> bool {
+    s.along.is_none_or(|a| solidcore_ops::measure::directions_aligned(a.direction.into(), b.direction.into(), SAME_WAY, true))
+}
+
+/// Of the edges `among`, the one [`blend_edges_along`] takes for `s`, with its middle.
+fn nearest_across(body: &Body, among: &[usize], s: &EdgeSought) -> Result<Option<(usize, Vec3)>> {
+    let tie = (body.size() * 1e-6).max(1e-6);
+    let mut fit: Vec<(usize, EdgeBeside)> = Vec::new();
+    for &e in among {
+        let Some(b) = crate::curvature_comb::edge_beside(body, e, s.at)? else { continue };
+        let beside = b.past <= tie || s.along.and_then(|a| a.to_end).is_none_or(|end| b.past + tie < end);
+        if beside && same_way(&b, s) {
+            fit.push((e, b));
+        }
+    }
+    // An edge past its end that runs on smoothly from one beside the point is that one's next piece.
+    if fit.len() > 1 {
+        let mut next: Vec<usize> = Vec::new();
+        for &(e, _) in fit.iter().filter(|(_, b)| b.past <= tie) {
+            next.extend(chain_of(body, &[e], &[])?);
+        }
+        fit.retain(|(e, b)| b.past <= tie || !next.contains(e));
+    }
+    let Some(&(nearest, near)) = fit.iter().min_by(|a, b| a.1.across.total_cmp(&b.1.across)) else { return Ok(None) };
+    let (mut taken, mut past) = (nearest, near.past);
+    for &(e, b) in fit.iter().filter(|(e, _)| *e != nearest) {
+        // another piece of the nearest edge's own line or circle, else an edge of its own
+        let on_its_line = match crate::curvature_comb::edge_middle(body, e)? {
+            Some(middle) => crate::curvature_comb::edge_beside(body, nearest, middle)?.is_some_and(|m| m.across <= tie),
+            None => false,
+        };
+        if on_its_line {
+            if b.past < past {
+                (taken, past) = (e, b.past);
+            }
+        } else if b.across < CLEARLY_FURTHER * near.across {
+            return Ok(None);
+        }
+    }
+    Ok(crate::curvature_comb::edge_middle(body, taken)?.map(|middle| (taken, middle)))
+}
+
 /// Whether each pick takes a smooth edge, as a blend takes it ([`blend_edges`]): its faces meet
 /// tangentially all along it, so a blend of it is refused (there is nothing to round). An edge
 /// solidcore's exact test leaves undecided is smooth where the blend would refuse it as smooth
@@ -2190,8 +2301,8 @@ pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize)
 /// The picked edges' tangent chain as the body's edge indices (the picked edges first, each
 /// once), and how many of those the picks took.
 fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
-    if picks.is_empty() || picks.len() > 1000 || picks.iter().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid("select 1…1000 edges by finite points".into()));
+    if picks.is_empty() || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
     }
     let (seeds, hidden) = crate::blend_smlib::picked_edges(body, picks)?;
     let mut picked: Vec<usize> = Vec::new();
@@ -2394,23 +2505,59 @@ fn cylinders_touch(rec: &Brep, e: usize) -> Option<bool> {
     solidcore_ops::measure::cylinders_touch(surface(a.face)?, surface(b.face)?)
 }
 
+/// Outcome of [`crease_closings_read`]: distinguishes a settled answer (which
+/// [`crate::topo::RunningOn`] may keep) from a transient interruption (`Reentered`, `Cancelled`,
+/// `OutOfFuel`) that a later ask should retry.
+pub(crate) enum CreaseClosings {
+    /// Sorted record vertex indices where a crease closes (empty for a mesh or a body whose
+    /// conversion is refused for good).
+    Known(Vec<usize>),
+    /// The kernel deterministically refused the crease query for this body's record: keep pieces
+    /// apart at candidate vertices, and allow the table to be kept so later hovers do not repeat
+    /// the same rebuild and refusal.
+    Refused,
+    /// The conversion or crease query was interrupted (`Reentered`, `Cancelled`, `OutOfFuel`):
+    /// keep pieces apart for this ask and leave the table incomplete so a later ask retries.
+    Interrupted,
+}
+
 /// The record vertices of `body` where a crease closes, sorted: two edges that are not seams
 /// meet there, between faces that touch there but cross along the edges (the kernel's
 /// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
 /// cannot read, or where it cannot answer.
 pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
-    crease_closings_read(body).unwrap_or_default()
+    match crease_closings_read(body) {
+        CreaseClosings::Known(closings) => closings,
+        CreaseClosings::Refused | CreaseClosings::Interrupted => Vec::new(),
+    }
 }
 
-/// [`crease_closings`], with `None` where the query failed (the form's conversion failed now,
-/// the query was cancelled, or the kernel refused it) rather than an empty list: a caller that
-/// keeps what it reads must not keep a failure as "no crease closes". A body with no form for
-/// good (a mesh, a refused conversion) has no closings, every time.
-pub(crate) fn crease_closings_read(body: &Body) -> Option<Vec<usize>> {
+/// [`crease_closings`], distinguishing a settled result ([`CreaseClosings::Known`] or a
+/// deterministic kernel refusal [`CreaseClosings::Refused`]) from a transient interruption
+/// ([`CreaseClosings::Interrupted`]) that a caller caching the table must not keep. A body with
+/// no form for good (a mesh, a refused conversion) has no closings, every time.
+pub(crate) fn crease_closings_read(body: &Body) -> CreaseClosings {
+    if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+        return CreaseClosings::Interrupted;
+    }
     // the form only for this look: the body keeps its record alone (#19629)
-    let Some(form) = body.ops_body_unkept_read().ok()? else { return Some(Vec::new()) };
+    let form = match body.ops_body_unkept_read() {
+        Ok(Some(form)) => form,
+        Ok(None) => return CreaseClosings::Known(Vec::new()),
+        Err(()) => return CreaseClosings::Interrupted,
+    };
     let (ops, order) = &*form;
-    ops.crease_closings(order, TANGENT).map_err(|e| log::debug!("no crease closings: {e}")).ok()
+    match crate::watch::under_stop(|| ops.crease_closings(order, TANGENT)) {
+        Ok(closings) => CreaseClosings::Known(closings),
+        Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
+            log::debug!("no crease closings (interrupted): {e}");
+            CreaseClosings::Interrupted
+        }
+        Err(e) => {
+            log::debug!("no crease closings: {e}");
+            CreaseClosings::Refused
+        }
+    }
 }
 
 /// `body` with each edge cut where its crease turns over ([`solidcore_ops::Body::crease_turns`]):
@@ -2762,7 +2909,12 @@ mod tests {
         assert_eq!((code_for(&e), e), (Some(fallback.clone()), KernelError::Failed("the carried round failed".into())));
         let named =
             KernelError::TooLarge(format!("the fillet is larger than the faces beside its edges allow; {}", largest_fit_note("radius", 0.625)));
-        assert_eq!(or_refused(named.clone(), own), Err(named.clone()));
+        // #39163: a named size over a fallback that failed without the proofs is not final
+        for rigor in [crate::rigor::Rigor::Fast, crate::rigor::Rigor::Certified] {
+            let retry = crate::rigor::CertifiedRetry::follows(true);
+            assert_eq!(crate::rigor::with_rigor(rigor, || or_refused(named.clone(), own)), Err(named.clone()));
+            assert_eq!(retry.worded_by_rigor(), rigor == crate::rigor::Rigor::Fast);
+        }
         assert_eq!(or_refused(named, || Ok(Some(3_u8))), Ok(3));
         clear();
     }
@@ -4271,16 +4423,16 @@ mod tests {
     }
 
     /// A failed call of the solidcore wrapper keeps the wrapper's error whole, next to the call,
-    /// also with a tangent chain said after it, and the status it stands for is read from that
-    /// error's fields: exactly the errors whose words name status 1001 stand for 1001, so the
-    /// chamfer's scale search starts where its match on the words started. Words alone stand for
-    /// no status, also the wrapper's free text: a call that is not a blend words a solidcore-ops
+    /// also with a tangent chain said after it, and whether the operation failed is read from that
+    /// error's cause: true of exactly the errors whose words name status 1001, so the chamfer's
+    /// scale search starts where its match on the words started. Words alone say nothing of the
+    /// cause, also the wrapper's free text: a call that is not a blend words a solidcore-ops
     /// status in it where the kernel gives no statement (#25053).
     #[test]
-    fn a_failed_wrapper_call_keeps_its_error_and_its_status_by_type() {
+    fn a_failed_wrapper_call_keeps_its_error_and_its_cause_by_type() {
         const CALL: &str = "SMLib chamfer: operation";
         let text = crate::smlib_error(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
-        assert_eq!(text.wrapper_status(), None);
+        assert!(!text.wrapper_operation_failed());
         for e in wrapper_errors() {
             let made = crate::smlib_error(CALL, e.clone());
             if let solidcraft_smlib::Error::Internal(_) = e {
@@ -4304,11 +4456,11 @@ mod tests {
                 "{continued:?}"
             );
             for err in [&made, &continued] {
-                assert_eq!(err.wrapper_status() == Some(1001), err.to_string().contains("(status 1001)"), "{err:?}");
+                assert_eq!(err.wrapper_operation_failed(), err.to_string().contains("(status 1001)"), "{err:?}");
                 assert_eq!(err.failed_words().map(|w| format!("the operation failed: {w}")), Some(err.to_string()));
             }
         }
-        assert_eq!(KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_status(), None);
+        assert!(!KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_operation_failed());
     }
 
     /// The integral of `f` over `[0, b]` (Simpson).
@@ -4431,7 +4583,7 @@ mod tests {
     }
 
     /// A blend carried on past its flat face that fails at a step with a failed call of the
-    /// solidcore wrapper keeps that call's error, and its status, after the step: the same words
+    /// solidcore wrapper keeps that call's error, and its cause, after the step: the same words
     /// as before it was kept. A step whose words lost their fit note, or that failed otherwise,
     /// fails in words (#25053).
     #[test]
@@ -4446,11 +4598,11 @@ mod tests {
         let why = step.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
         assert_eq!(failed.to_string(), said(&why));
-        assert_eq!(failed.wrapper_status(), Some(1001));
+        assert!(failed.wrapper_operation_failed());
         let noted = with_continuation(crate::smlib_error("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
         let why = noted.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
-        assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
+        assert_eq!((failed.to_string(), failed.wrapper_operation_failed()), (said(&why), true));
         let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
         let step = crate::smlib_error("SMLib fillet: operation", fit);
         let why = without_fit_note(&step.failed_words().unwrap());
