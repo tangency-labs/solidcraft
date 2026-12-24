@@ -7471,7 +7471,7 @@ pub(super) fn shown_as_placed<'a>(s: &Session, picked: impl IntoIterator<Item = 
         if path.iter().any(|id| uncaptured.contains_key(id)) {
             return Err(bad(cmd, format!("`{what}` has a position that is not captured yet: Capture Position (component.capture_position) first")));
         }
-        if path.iter().any(|id| s.pending_moves.contains_key(id)) {
+        if moved_by_shown_view(s, path) {
             return Err(bad(cmd, format!("`{what}` is shown in an exploded view: show it assembled (explode.show with no view) first")));
         }
         if s.doc.path_is_posed(path) {
@@ -7484,6 +7484,22 @@ pub(super) fn shown_as_placed<'a>(s: &Session, picked: impl IntoIterator<Item = 
         }
     }
     Ok(())
+}
+
+/// Whether an exploded view shown now places an occurrence on `path` away from where the design
+/// has it. A view that moves it nothing (an explode amount of 0, a zero move) leaves it as placed.
+/// The shown placement is the view's arithmetic on the design's (its move, scaled, added), so it
+/// is compared as placements are after a joint solve: within that rounding, not bit for bit.
+fn moved_by_shown_view(s: &Session, path: &[u64]) -> bool {
+    path.iter().enumerate().any(|(at, id)| {
+        let Some(shown) = s.pending_moves.get(id) else {
+            return false;
+        };
+        match s.doc.occurrences.iter().find(|o| o.id == *id) {
+            Some(o) => solidcraft_doc::joints::placement_moved(&s.doc.posed_local(&path[..=at], o), shown),
+            None => true,
+        }
+    })
 }
 
 /// The other name of an origin plane (`Top` for `XY`, `XY` for `Top`...), if `name` is one.
