@@ -6978,6 +6978,26 @@ fn a_row_views_edges_are_its_own_and_read_on_one_copy() {
     assert!(s.drawing_scenes.view_copies.lock().unwrap().is_none(), "the copy goes with the edit");
 }
 
+/// A sketch on a detail view: an edge comes in whole, 30 mm high, though the detail's outline shows only
+/// its middle, in the design's own coordinates at the detail's own scale, and follows the part.
+#[test]
+fn a_detail_views_sketch_takes_a_whole_edge_and_follows_it() {
+    let (mut s, _, view, _) = view_sketch_of_a_box();
+    run(&mut s, "sketch.finish", json!({}));
+    // The view is 40 x 15 on paper about (200, 150), so the box's right edge is at x 220.
+    let region = json!({"parent": ids::encode(view), "boundary_mm": {"rectangle": {"min": [215, 146], "max": [230, 154]}}, "scale": "2:1"});
+    let detail = run(&mut s, "drawing.view.detail", region)["view"].clone();
+    let sketch = run(&mut s, "drawing.sketch.create", json!({"owner": detail}))["sketch"].clone();
+    let sketch = ids::decode(sketch.as_str().unwrap()).unwrap();
+    let made = run(&mut s, "sketch.project", json!({"refs": [{"edge": [80, 0, 15]}]}));
+    let link = made["links"][0]["link"].as_str().unwrap().to_string();
+    assert_eq!(linked_line(&s, sketch, &link), ([[80.0, 0.0], [80.0, 30.0]], false));
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"}));
+    });
+    assert_eq!(linked_line(&s, sketch, &link), ([[90.0, 0.0], [90.0, 30.0]], false));
+}
+
 /// Break Link in a view's sketch: the line stays where it was and is the sketch's own, so it no longer
 /// follows the part, in one undo step that brings the link back. The other link follows on.
 #[test]
