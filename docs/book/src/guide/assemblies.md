@@ -70,6 +70,15 @@ components. Any number of parts may be grounded, or none; opening a design never
 anything. A grounded part refuses Move until it is ungrounded, and `component.create` takes
 `grounded: true` or `false` to choose for itself.
 
+**Move/Copy, Align or a joint.** **Move/Copy** sets a placement to a position or angle from
+where it is, and can add more placements of the same component; nothing else follows it later.
+**Align** is for putting one part exactly against another by picked points, edges, faces or
+planes, such as a face flush on a face; it moves the part, then the placement stands on its own.
+Use **Move/Copy** or **Align** to arrange parts loosely, and add a **joint** when their
+relationship must last: a joint keeps them together when either part is moved or the design
+changes, and limits a moving part to its joint's motion. For parts that slide or hinge, make a
+slider or revolute joint rather than moving them into place each time.
+
 **Assemble mode: drag and spin parts into place.** Parts move loosely only in Assemble mode, so an
 assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**: the
 ribbon opens an **Assemble Mode** tab, as a sketch opens the Sketch tab, with Joint, Rigid Group,
