@@ -216,6 +216,41 @@ fn a_clockwise_centre_arc_runs_from_its_start_to_its_end_the_other_way_round() {
     assert!(!sketch(&s).curves[sketch(&s).curve_index("a1").unwrap()].reversed);
 }
 
+/// #38824: `end` only sets the direction of a centre arc's end. The reply says where the arc ends,
+/// and warns when that is not the point given; a next curve from the arc's own end closes the outline.
+#[test]
+fn a_centre_arc_says_where_it_ends_when_that_is_not_the_end_given() {
+    let ends_at = |r: &Value, x: f64, y: f64| {
+        close(r["end"][0].as_f64().unwrap(), x);
+        close(r["end"][1].as_f64().unwrap(), y);
+    };
+    let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    for clockwise in [false, true] {
+        let mut s = session();
+        let r = run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[7.07,7.07],"clockwise":clockwise,"id":"a1"}));
+        ends_at(&r, half, half);
+        let warning = r["warnings"][0].as_str().unwrap();
+        assert!(warning.contains("[7.071068, 7.071068]") && warning.contains("[7.07, 7.07]") && warning.contains("\"a1.end\""), "{warning}");
+        run(&mut s, "sketch.line", json!({"points":["a1.end",[0,0],[10,0]]}));
+        assert_eq!(solidcraft_sketch::find_profiles(&sketch(&s)).len(), 1, "clockwise {clockwise}");
+    }
+    let mut s = session();
+    // An end on the arc's radius, one given to six decimals, and a sweep have nothing to warn of.
+    for (extra, x, y) in [(json!({"end":[0,10]}), 0.0, 10.0), (json!({"end":[7.071068,7.071068]}), half, half), (json!({"sweep":90}), 0.0, 10.0)] {
+        let mut p = json!({"center":[0,0],"start":[10,0],"connect":false});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let r = run(&mut s, "sketch.arc.center_point", p);
+        ends_at(&r, x, y);
+        assert!(r.get("warnings").is_none(), "{r}");
+    }
+    // A point of the sketch given as the end is the arc's own end.
+    let point = run(&mut s, "sketch.point", json!({"point":[0,12]}))["point"].clone();
+    let r = run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[12,0],"end":point}));
+    assert!(r.get("end").is_none() && r.get("warnings").is_none(), "{r}");
+}
+
 #[test]
 fn slots_and_polygon_keep_permanent_typed_dimensions() {
     for command in ["sketch.slot.center_to_center", "sketch.slot.overall", "sketch.slot.center_point"] {
