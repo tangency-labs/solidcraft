@@ -1743,8 +1743,8 @@ mod tests {
     }
 
     /// A block 12 high whose left side starts with a handle turned back on it: its radius there is
-    /// 3/2 |h0|^3 / |h0 x h1| = 1.5 0.03905^3 / 0.299 = 0.0003, a quarter of its limit (the box
-    /// diagonal, 12, over 10000). The contour ends 4e-7 from where it began, as a font's rounded
+    /// 3/2 |h0|^3 / |h0 x h1| = 1.5 0.03905^3 / 0.206 = 0.00043, about a third of its limit (the box
+    /// diagonal, 12.2, over 10000). The contour ends 4e-7 from where it began, as a font's rounded
     /// steps leave it, so a line that long closes it there. The curve before that line meets the
     /// side all the same, so it is none that the corner has to stay clear of.
     #[test]
@@ -1759,13 +1759,14 @@ mod tests {
                 noise: 12.0 / 500.0,
                 map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
             };
-            ob.cubic(v(-0.025, 0.03), v(-0.2, -11.7), v(-0.2, -12.0));
+            ob.cubic(v(-0.025, 0.03), v(-0.2, -8.0), v(-2.0, -12.0));
             ob.line(v(3.0, -12.0));
             ob.line(v(3.0, -1.0));
             ob.cubic(v(2.0, 0.3), v(1.0, 0.2), v(0.0, gap));
             ob.line(Vec2::ZERO);
             ob.finish();
             assert_eq!(ob.loops[0].len(), if gap > 0.0 { 5 } else { 4 });
+            assert!(matches!(ob.loops[0][0], Seg2::Cubic { .. }), "the side bends too far to be a line");
             let how = text_corners::corner_for(&ob.loops, ob.noise, 12.0).unwrap();
             assert!(how.is_some(), "no corner with a gap of {gap}");
         }
