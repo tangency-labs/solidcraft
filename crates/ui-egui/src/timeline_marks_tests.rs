@@ -350,6 +350,8 @@ fn a_failed_features_tooltip_shows_its_whole_error_in_the_error_colour_wherever_
     let fillet = h.app.session.doc.find_feature("Fillet1").unwrap().id;
     let tip = crate::timeline::feature_tip(&h.app, fillet).unwrap();
     let error = tip.error.clone().unwrap();
+    // The mark's tooltip names the type as the History's does, not `FilletFeature` (#9076).
+    assert_eq!(tip.head, "Fillet1  (Fillet)");
     // Copy Error Message still copies it as plain text.
     assert_eq!(crate::timeline::feature_message(&h.app, fillet).unwrap(), format!("{}\n{error}", tip.head));
     let red = solidcraft_theme::Tokens::get().error;
