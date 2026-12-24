@@ -1404,11 +1404,17 @@ fn copies_chamfer_reopened(s: &Session, edit: impl Fn(&mut Value, &mut Value)) -
     crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
 }
 
+/// Whether the chamfer "Ch" warns that its edge, stored as `name`, was found where it lies and not by
+/// its name.
+fn ch_found_by_geometry(s: &Session, name: &str) -> bool {
+    warning(s, "Ch").is_some_and(|w| w.contains(&format!("edge `{name}` was found by geometry, not exact history; check it")))
+}
+
 /// #38673: up to 0.63.0 the round of a patterned copy could be stored by its number among the
 /// faces of the pattern's result (`F11:face:40|F2:top`), and history names it now. A chamfer saved
-/// so on the round's top edge is on that edge again: its pick lies on that edge alone, between a
-/// face of the pattern and the face the name still gives. The part is the issue's with one rib to a
-/// slot and two slots.
+/// so on the round's top edge is on that edge again, and says to check it: its pick lies on that
+/// edge alone, between a face of the pattern and the face the name still gives. The part is the
+/// issue's with one rib to a slot and two slots.
 #[test]
 fn a_chamfer_saved_on_a_copied_rounds_numbered_face_finds_its_edge_at_its_pick() {
     let mut s = crate::session();
@@ -1451,10 +1457,15 @@ fn a_chamfer_saved_on_a_copied_rounds_numbered_face_finds_its_edge_at_its_pick()
     let (top, copies) = (format!("F{}:top", id(&s, "Plate")), id(&s, "Copies"));
     let now = s.doc.find_feature("Ch").unwrap().edge_names.first().cloned().unwrap_or_default();
     assert!(now.contains(&format!("F{copies}:blend(")) && now.contains(&top), "{now}");
+    // Opened by the name it has today, the chamfer has no such note.
+    let today = copies_chamfer_reopened(&s, |_, _| ());
+    assert_eq!(error(&today, "Ch"), None);
+    assert!(!warning(&today, "Ch").unwrap_or_default().contains("found by geometry"), "{:?}", warning(&today, "Ch"));
 
     let saved = format!("F{copies}:face:40|{top}");
     let reopened = copies_chamfer_reopened(&s, |chamfer, _| chamfer["edge_names"] = json!([saved]));
     assert_eq!(error(&reopened, "Ch"), None);
+    assert!(ch_found_by_geometry(&reopened, &saved), "{:?}", warning(&reopened, "Ch"));
     assert_eq!(solid(&reopened), [false, true, true]);
     assert!(has_volume(&reopened, "Body1", volume_of(&s, "Body1")), "{} {}", volume_of(&reopened, "Body1"), volume_of(&s, "Body1"));
 
@@ -1467,8 +1478,8 @@ fn a_chamfer_saved_on_a_copied_rounds_numbered_face_finds_its_edge_at_its_pick()
 }
 
 /// A 100 x 40 x 10 plate with a 10 x 10 boss, `height` high, at x 10, y 15 and two copies of it at
-/// x 40 and 70 ("Copies"), and a chamfer of `size` on the top edge at y 15 of the boss that `x` is on.
-fn boss_copies_chamfered(height: f64, size: f64, x: f64) -> Session {
+/// x 40 and 70 ("Copies"), and a chamfer of `size` on the edge at `pick`.
+fn boss_copies_chamfered(height: f64, size: f64, pick: [f64; 3]) -> Session {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Body1", "name": "Plate"}));
     run(
@@ -1477,8 +1488,7 @@ fn boss_copies_chamfered(height: f64, size: f64, x: f64) -> Session {
         json!({"corner": [10, 15, 10], "length": 10, "width": 10, "height": height, "operation": "join", "targets": ["Body1"], "name": "Boss"}),
     );
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30, "name": "Copies"}));
-    let edges = json!([[x, 15.0, 10.0 + height]]);
-    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": edges, "distance": size, "tangent_chain": false, "name": "Ch"}));
+    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": [pick], "distance": size, "tangent_chain": false, "name": "Ch"}));
     assert_eq!(error(&s, "Ch"), None);
     s
 }
@@ -1487,7 +1497,7 @@ fn boss_copies_chamfered(height: f64, size: f64, x: f64) -> Session {
 /// behind it. Otherwise, and where the edge is gone, the chamfer still asks for its edge.
 #[test]
 fn a_chamfer_saved_on_a_copys_numbered_face_never_takes_an_edge_its_reference_does_not_fit() {
-    let s = boss_copies_chamfered(5.0, 1.0, 46.0);
+    let s = boss_copies_chamfered(5.0, 1.0, [46.0, 15.0, 15.0]);
     let (boss, copies) = (id(&s, "Boss"), id(&s, "Copies"));
     let top = |copy: u32| format!("F{boss}:+z@F{copies}.{copy}");
     let numbered = |k: u32| format!("F{copies}:face:{k}");
@@ -1501,6 +1511,7 @@ fn a_chamfer_saved_on_a_copys_numbered_face_never_takes_an_edge_its_reference_do
     for name in [format!("{}|{}", numbered(12), top(1)), format!("{}|{}", numbered(12), numbered(13))] {
         let t = copies_chamfer_reopened(&s, |chamfer, _| chamfer["edge_names"] = json!([name]));
         assert_eq!(error(&t, "Ch"), None, "{name}");
+        assert!(ch_found_by_geometry(&t, &name), "{name}: {:?}", warning(&t, "Ch"));
         assert!(has_volume(&t, "Body1", want) && cut(&t) == [false, true, false], "{name}: {}", volume_of(&t, "Body1"));
     }
 
@@ -1528,7 +1539,7 @@ fn a_chamfer_saved_on_a_copys_numbered_face_never_takes_an_edge_its_reference_do
     }
 
     // The second copy is gone with its edge, and the body's box is as it was.
-    let s = boss_copies_chamfered(5.0, 1.0, 76.0);
+    let s = boss_copies_chamfered(5.0, 1.0, [76.0, 15.0, 15.0]);
     let gone = format!("{}|{}", numbered(17), top(2));
     let t = copies_chamfer_reopened(&s, |chamfer, copies| {
         chamfer["edge_names"] = json!([gone]);
@@ -1538,10 +1549,42 @@ fn a_chamfer_saved_on_a_copys_numbered_face_never_takes_an_edge_its_reference_do
 
     // Bosses 0.1 high: the edge at a boss's foot is within a pick's reach too (0.2 % of the
     // body's size, over 100 long), so the point does not tell which edge was picked.
-    let s = boss_copies_chamfered(0.1, 0.05, 46.0);
+    let s = boss_copies_chamfered(0.1, 0.05, [46.0, 15.0, 10.1]);
     let either = format!("{}|{}", numbered(12), numbered(13));
     let t = copies_chamfer_reopened(&s, |chamfer, _| chamfer["edge_names"] = json!([either]));
     assert_eq!(reselect(&t, "Ch").as_deref(), Some(either.as_str()), "{:?}", error(&t, "Ch"));
+}
+
+/// #38673: a chamfer on the edge where the first copy of a boss stands on the plate, saved with the
+/// copy's face by its number, and the pattern respaced from 3 at 30 to 5 at 15. The first copy moves
+/// from x 40 to x 25 and the second one comes to stand at x 40, in the same box, with its edge at the
+/// pick. The plate's top is every copy's, so nothing saved tells the two edges apart: the chamfer
+/// takes the edge at the pick and says to check it. By today's name it goes with the first copy,
+/// without a note.
+#[test]
+fn a_chamfer_saved_on_a_copys_numbered_face_says_to_check_its_edge_when_the_pattern_is_respaced() {
+    let s = boss_copies_chamfered(5.0, 1.0, [46.0, 15.0, 10.0]);
+    let saved = format!("F{}:face:40|F{}:+z", id(&s, "Copies"), id(&s, "Plate"));
+    // The chamfer fills the corner in front of a boss: its first copy's (x 25 to 35), its second's
+    // (x 40 to 50).
+    let filled = |s: &Session| [31.0, 46.0].map(|x| solid_at(s, [x, 14.8, 10.2]));
+    assert_eq!(filled(&s), [false, true]);
+    // The plate, five bosses 10 x 10 x 5, and the 1 x 1 / 2 corner along 10.
+    let want = 40000.0 + 5.0 * 500.0 + 5.0;
+    for (name, at) in [(None, [true, false]), (Some(saved.as_str()), [false, true])] {
+        let t = copies_chamfer_reopened(&s, |chamfer, copies| {
+            if let Some(name) = name {
+                chamfer["edge_names"] = json!([name]);
+            }
+            copies["pattern"]["count1"] = json!("5");
+            copies["pattern"]["spacing1"] = json!("15 mm");
+        });
+        assert_eq!(error(&t, "Ch"), None, "{name:?}");
+        assert!(has_volume(&t, "Body1", want), "{name:?}: {}", volume_of(&t, "Body1"));
+        assert_eq!(filled(&t), at, "{name:?}");
+        let note = warning(&t, "Ch").unwrap_or_default();
+        assert_eq!(note.contains("found by geometry"), name.is_some(), "{name:?}: {note}");
+    }
 }
 
 /// The volumes of the design's bodies, by name.

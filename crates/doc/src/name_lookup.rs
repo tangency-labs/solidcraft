@@ -408,7 +408,7 @@ fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
 
 /// The edge a blend's stored edge name `name` meant when it gives a face by its number among the
 /// faces a feature made (`F11:face:40|F2:top`), no face has that number now, and the name finds no
-/// edge at all (`found` is `None`). Builds up to 0.63.0 numbered the faces of some pattern copies
+/// edge at all. Builds up to 0.63.0 numbered the faces of some pattern copies
 /// that history names now (`F11:blend(…)`, #38673). The number was the face's place in the order of
 /// the build that saved it and says nothing about today's order, so only the pick `near` tells which
 /// edge it was, and the rest of the reference has to agree: the pick lies on one edge alone, clear of
@@ -416,9 +416,14 @@ fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
 /// made or copied, and the other answers exactly to the other saved name; and the edge runs along
 /// `dir`, or is curved when `dir` is zero, as a curved edge's is saved. As for
 /// [`renumbered_positional_edge`], the caller checks that the body has not moved.
-pub(crate) fn renumbered_feature_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usize>, near: Vec3, dir: Vec3) -> Option<usize> {
+///
+/// This can still be another copy's edge: a pattern respaced in the same box can put one exactly at
+/// the pick, and the reference holds nothing that tells the copies apart when its other face is
+/// shared by them all (`F2:top`). So the caller says the edge was found so
+/// ([`edge_found_by_geometry`]).
+pub(crate) fn renumbered_feature_edge(b: &ModelBody, m: &Mesh, name: &str, near: Vec3, dir: Vec3) -> Option<usize> {
     use crate::persistent_name::{FaceName, FeatureId};
-    if b.body.is_mesh() || !near.is_finite() || found.is_some() {
+    if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
     let parts = split_top_level_bars(strip_edge_number(name));
@@ -2228,14 +2233,15 @@ pub(crate) fn quoted(name: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// What a feature says of the edge stored as `name` when only where it lies decided which it is.
+pub(crate) fn edge_found_by_geometry(name: &str) -> String {
+    format!("edge `{}` was found by geometry, not exact history; check it", quoted(name))
+}
+
 impl EdgeHit {
     /// What a feature says about how it found an edge by its stored name `name` (`None`: exactly).
     pub fn note(&self, name: &str) -> Option<String> {
-        if !self.verified && !self.on_point {
-            Some(format!("edge `{}` was found by geometry, not exact history; check it", quoted(name)))
-        } else {
-            None
-        }
+        if !self.verified && !self.on_point { Some(edge_found_by_geometry(name)) } else { None }
     }
 }
 
