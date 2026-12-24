@@ -132,7 +132,8 @@ pub(super) fn pick_source(
     }
 }
 /// Opens the generated cage as the editable Form. A Form that already follows a source keeps
-/// its placement. `size` is the nominal dimension its primitive parameters record.
+/// its placement and what Finish makes; any other starts with no choice of that. `size` is the
+/// nominal dimension its primitive parameters record.
 pub(super) fn install(
     s: &mut Session,
     frame: &crate::doc::Mat,
@@ -141,11 +142,10 @@ pub(super) fn install(
     size: f64,
 ) -> Result<Value> {
     pipe.source.transform_picks(frame);
-    let current = s.forms_prototype.as_ref();
-    let placement = if current.is_some_and(|f| f.pipe.is_some()) {
-        current.map(|f| f.placement.clone()).ok_or_else(|| error("the pipe edit session ended"))?
-    } else {
-        Placement::from_matrix(frame)?
+    let following = s.forms_prototype.as_ref().filter(|f| f.pipe.is_some());
+    let (placement, result) = match following {
+        Some(form) => (form.placement.clone(), form.result),
+        None => (Placement::from_matrix(frame)?, None),
     };
     let definition = Definition {
         imported: None,
@@ -158,7 +158,7 @@ pub(super) fn install(
         hierarchy: None,
         symmetry: None,
         frozen: Default::default(),
-        result: None,
+        result,
     };
     if let Some(current) = &mut s.forms_prototype {
         current.adopt_pipe(definition)?;
@@ -350,7 +350,7 @@ mod tests {
     // drawn one radius r past the end, has its limit between 16 r / 36 past the end (smooth) and
     // r (sharp) whatever its sharpness.
     #[test]
-    fn form_pipe_pointed_ends_finish_at_the_default_tolerance_at_any_size() {
+    fn form_pipe_pointed_ends_finish_at_the_default_tolerance_at_diameters_20_and_40() {
         for diameter in [20.0, 40.0] {
             let radius = diameter / 2.0;
             let mut s = Session::default();
@@ -422,5 +422,30 @@ mod tests {
         assert_eq!(m["bodies"][0]["closed"], false, "{m}");
         let area = m["bodies"][0]["area_mm2"].as_f64().unwrap();
         assert!((1132.6 - 2.6..1133.9 + 2.6).contains(&area), "{area}");
+    }
+
+    /// An end changed on a pipe keeps what Finish makes: with Result set to Solid, an end made
+    /// Open leaves an opening that Finish refuses, as it would any solid Form's, instead of
+    /// turning the pipe into a surface. Setting Result to Surface finishes it as one.
+    #[test]
+    fn form_pipe_end_changes_keep_the_chosen_result() {
+        use crate::doc::forms::FormResult;
+        let mut s = Session::default();
+        let sketch = rod(&mut s);
+        s.execute("form.pipe", &json!({"sketch":sketch,"diameter":10,"start":"flat","end":"flat"})).unwrap();
+        s.execute("form.prototype.finish_options", &json!({"result":"solid"})).unwrap();
+        let reply = s.execute("form.pipe", &json!({"end":"point"})).unwrap();
+        assert_eq!(reply["result"], "solid", "a closed end keeps the choice");
+        let reply = s.execute("form.pipe", &json!({"end":"open"})).unwrap();
+        assert_eq!(reply["result"], "solid", "an open end keeps it too");
+        assert_eq!(s.forms_prototype.as_ref().unwrap().result, Some(FormResult::Solid));
+        let error = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap_err().to_string();
+        assert!(error.contains("closed cage") && error.contains("Surface"), "{error}");
+        assert!(s.forms_prototype.is_some(), "the Form stays open to be fixed");
+        s.execute("form.prototype.finish_options", &json!({"result":"surface"})).unwrap();
+        let feature = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        assert_eq!(measured(&mut s)["bodies"][0]["closed"], false);
+        let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(feature).unwrap().kind else { panic!("a Form") };
+        assert_eq!(definition.result, Some(FormResult::Surface));
     }
 }

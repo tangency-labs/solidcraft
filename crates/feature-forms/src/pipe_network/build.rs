@@ -88,6 +88,10 @@ pub struct SegmentGeometry {
     pub samples: usize,
     pub path: Vec<Vec3>,
     pub faces: Vec<usize>,
+    /// The segment is a closed loop of the source, so it has no start and no end. Written only
+    /// when true, so a record without it reads as it always did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 pub struct BuiltPipe {
     pub cage: Cage,

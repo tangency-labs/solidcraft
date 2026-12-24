@@ -1828,6 +1828,32 @@ mod tests {
         app.forms_prototype.tool_panel = Some(state);
         cancel(&mut app);
     }
+    /// The start dot follows the network's word on closure: a line's segment starts at the
+    /// line's first point, a circle's closed loop has no start.
+    #[test]
+    fn pipe_start_dot_marks_an_open_segment_and_not_a_closed_loop() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let line = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Rod"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        let circle = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Ring"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.circle.center", &json!({"center":[0,50],"radius":10})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+
+        app.session.execute("form.pipe", &json!({"sketch":line,"diameter":4})).unwrap();
+        let segments = &app.session.forms_prototype.as_ref().unwrap().pipe_segments;
+        assert_eq!(segments.len(), 1);
+        assert!(!segments[0].closed);
+        let start = pipe_panel::start_dot_for_test(&app, 0).expect("an open segment has a start");
+        assert!(start.dist(Vec3::ZERO) < 1e-9, "{start:?}");
+        app.session.execute("form.prototype.close", &json!({})).unwrap();
+
+        app.session.execute("form.pipe", &json!({"sketch":circle,"diameter":4})).unwrap();
+        let segments = &app.session.forms_prototype.as_ref().unwrap().pipe_segments;
+        assert_eq!(segments.len(), 1);
+        assert!(segments[0].closed);
+        assert_eq!(pipe_panel::start_dot_for_test(&app, 0), None);
+    }
     #[test]
     fn extrude_ribbon_previews_a_sketch_profile_with_expression_fields_and_cancels_to_its_source() {
         let mut app = SolveApp::new(Default::default(), Default::default());

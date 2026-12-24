@@ -535,10 +535,12 @@ end before, closes an end with one grid of quads that the surface rounds off.
 **Flat** puts the same grid behind a sharp rim, so the end is a flat face.
 **Round** bends the grid onto a half sphere of the pipe's diameter, and
 **Point** draws it into a cone one radius long, to a tip that stays sharp for
-three subdivision levels and is then rounded off a little, so Finish fits it at
-any size. Each grid is 2 by 2 quads at one section segment, 4 by 4 at two, and
-its middle point has four edges whatever the number. Round and Point reach one
-radius beyond the end of the path with their controls; Soft and Flat end at it.
+three subdivision levels and is then rounded off a little, so Finish can fit it:
+at the default 0.05 mm it did on pipes of 10, 20, 40 and 80 mm diameter, and
+of 160 mm at subdivision level 5, the sizes measured. Each grid is 2 by 2
+quads at one section segment, 4 by 4 at two, and its middle point has four
+edges whatever the number. Round and Point reach one radius beyond the end of
+the path with their controls; Soft and Flat end at it.
 The surface goes less far than the controls: at one section segment a Point
 reaches about 0.85 of a radius and a Round 0.44, more with more section
 segments. **Open** leaves the end open, and the pipe finishes

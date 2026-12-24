@@ -1298,6 +1298,29 @@ mod tests {
             assert_eq!(looped(shape), plain, "{shape:?}");
         }
     }
+    /// Each segment record says whether its chain is a closed loop, as the network traced it: a
+    /// circle is one, a line and the arms of a junction are not.
+    #[test]
+    fn network_pipe_segments_say_which_are_closed_loops() {
+        use super::pipe_network::Network;
+        use crate::kernel::api::Vec3;
+        use solidcraft_feature_forms::pipe_network::{PathEdge, PipeSettings};
+        let edge = |key: &str, points: Vec<Vec3>| PathEdge { key: key.into(), points };
+        let closed = |edges: Vec<PathEdge>| -> Vec<bool> {
+            let settings = PipeSettings { diameter: 2.0, ..Default::default() };
+            Network::new(edges).unwrap().build(&settings).unwrap().segments.iter().map(|s| s.closed).collect()
+        };
+        assert_eq!(closed(vec![edge("line", vec![Vec3::ZERO, Vec3::X * 40.0])]), [false]);
+        let arms = [Vec3::X, Vec3::Y, Vec3::Z].iter().enumerate().map(|(i, &d)| edge(&format!("arm{i}"), vec![Vec3::ZERO, d * 20.0])).collect();
+        assert_eq!(closed(arms), [false; 3]);
+        let circle = (0..=16)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / 16.0;
+                Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), 0.0)
+            })
+            .collect();
+        assert_eq!(closed(vec![edge("circle", circle)]), [true]);
+    }
     #[test]
     fn network_pipe_end_shapes_finish_to_valid_cad_and_an_open_end_to_a_surface() {
         use super::pipe_network::Network;

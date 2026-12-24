@@ -98,6 +98,7 @@ impl Network {
                 samples: parameters.samples,
                 path: segment.path,
                 faces: segment.faces.collect(),
+                closed: chain.closed,
             })
             .collect();
         Ok(BuiltPipe { cage: built.cage, segments })

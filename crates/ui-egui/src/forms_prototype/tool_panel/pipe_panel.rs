@@ -2,7 +2,7 @@
 use super::*;
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::forms::{Generator, PipeSource};
-use solidcraft_feature_forms::pipe_network::{EndShape, PipeSettings};
+use solidcraft_feature_forms::pipe_network::{EndShape, PipeSettings, SegmentGeometry};
 use solidcraft_feature_forms::profile_extrusion::ExtrudeSettings;
 
 // An out-of-range selection leaves the kit dropdown blank until the user chooses a source.
@@ -508,15 +508,20 @@ pub(super) fn overlay(app: &SolveApp, ui: &egui::Ui, proj: &Proj, state: &State)
             ui.painter().line_segment([a, b], Stroke::new(2.5, Tokens::get().accent));
         }
     }
-    // A dot where the segment starts, the end the Start row shapes. A closed loop, whose path
-    // returns to its first point, has no start.
-    let closed = matches!((segment.path.first(), segment.path.last()), (Some(a), Some(b)) if segment.path.len() > 2 && {
-        let d = *a - *b;
-        d.x * d.x + d.y * d.y + d.z * d.z < 1e-12
-    });
-    if !closed && let Some(start) = segment.path.first().and_then(|p| proj.to_screen(form.world_point(*p))) {
+    // A dot where the segment starts, the end the Start row shapes.
+    if let Some(start) = start_dot(segment).and_then(|p| proj.to_screen(form.world_point(p))) {
         ui.painter().circle_filled(start, 5.0, Tokens::get().accent);
     }
+}
+/// Where the dot on a segment's start goes: the first point of its path. A closed loop, as the
+/// network found it, has no start.
+fn start_dot(segment: &SegmentGeometry) -> Option<Vec3> {
+    if segment.closed { None } else { segment.path.first().copied() }
+}
+/// [`start_dot`] of segment `index` of the open Form.
+#[cfg(test)]
+pub(super) fn start_dot_for_test(app: &SolveApp, index: usize) -> Option<Vec3> {
+    start_dot(&app.session.forms_prototype.as_ref()?.pipe_segments[index])
 }
 /// Outlines the loop chosen of a sketch's several, as the viewport outlines a profile: the
 /// outline of the profile of the sketch whose whole curves are the chosen ones. A loop of a 3D
