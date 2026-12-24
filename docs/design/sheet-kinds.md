@@ -179,7 +179,7 @@ Convert reads exact faces instead of a mesh. That is a better flat-first model. 
 
 ### What keeps it from happening again
 
-Eight things.
+Nine things.
 
 1. **The goal is parts, not words.** Eight checks, written before any of the work, each with its expected
    number worked out by hand. All eight fail on main. They go into the test suite failing, on the list CI
@@ -210,6 +210,13 @@ Eight things.
 8. **Someone who didn't write it checks.** Every sheet metal change, whoever made it, gets a review that asks one
    thing: flat first or surface first (see "Flat first or surface first"). The reviewer has the code, not the
    author's word for it.
+9. **The code gets smaller.** One set of master functions takes far less code than fifteen routes, so a count
+   that doesn't drop means new code is going in beside the old instead of replacing it. Sheet metal was 12,055
+   lines the day before #9245 merged and is 34,857 on main (1ec9d702dd), leaving out tests, comments and blank
+   lines. About 18,600 of those are in files written around outlines and folding. Every step gives its count
+   before and after. A tool that moves deletes its old route in the same change. Step 59 can't land without a
+   big drop, and the number it has to get down to goes here once three tools have moved, going by what those
+   three saved.
 
 The checks' expected numbers change only in a change that does nothing else and that h0witzer has agreed to.
 
@@ -956,6 +963,7 @@ an outline doesn't count: the outline is still what's kept, and it has no place 
   space before it reaches the sheet.
 - A new panel is trimmed, set back or joined by working on faces and edges in space, the same way for a plane, a
   cone and a free-form wall.
+- Its old route is deleted in the same change, with every helper nothing else calls any more.
 - `cargo xtask layers` keeps the list of tools that have moved. In their code it refuses the older records and
   the flat by name (`Panel`, `Anchor`, `Region2` as a panel's outline, `add_panel`, `develop`). A tool joins
   the list in the change that moves it, and step 59 can't land until every tool is on it.
@@ -1006,6 +1014,8 @@ outside these steps stops, except as the next section says.
 - **No flags and no aliases.** A format change upgrades saved designs on open, in the same change.
 - **A plain description.** Start with what the user sees and a number before and after, then name
   the step below.
+- **Lines before and after.** The description gives how many lines of sheet metal code there were before the
+  change and after it, leaving out tests, comments and blank lines.
 - **No stacks.** Land one change before opening the next that touches the same files.
 - **The rules above.** Nothing is kept for an export. No index or order decides what something is.
   No sheet-only copy of a routine the app already has.
@@ -1073,7 +1083,8 @@ the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 4
     deleted in the same change, with the outlines and the code that made masters from them: no flag, no
     fallback. Every part in the test suite is compared with what main built, and each difference is listed
     with its reason. A saved design with a hole on a sheet's face, a sketch on a flange, an assembly joint
-    on a flange's edge and a tag finds all four. Check 8. **Stop and look.**
+    on a flange's edge and a tag finds all four. The line count is down to the number set under "What keeps it
+    from happening again". Check 8. **Stop and look.**
 60. The flat from the masters, with the link both ways. The warning, and the note where a flat overlaps itself.
     Planes, bends, rolls and cones unroll exactly. The same masters give the same flat every time.
     A panel curved two ways is flattened as well as it can be, with its stretch stated (#29493). Check 6.
