@@ -614,8 +614,10 @@ load servers you configured for them:
   from keeps the notes saved in it; notes added since its last save are then in neither file. If the
   copy replaces a file that was there, that file stays beside it as `.bak`, with any notes it had. A
   save that fails or is cancelled changes nothing. Save notes stays on or off as it was. **Download
-  design** in the browser asks too; there, as with a package, the open design keeps its notes. A
-  script gives `file.save_as` `design_notes: false`.
+  design** in the browser, **Export › JSON** and **Send to App** with the design file ask too; there,
+  as with a package, the open design keeps its notes. A script gives `design_notes: false` to
+  `file.save_as`, `file.export` (JSON) or `file.send_to_app`. A design attached to a bug report never
+  holds them. Copying or downloading a stored file in the browser copies it as it is, notes included.
 
 ## Custom instructions
 

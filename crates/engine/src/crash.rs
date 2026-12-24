@@ -989,7 +989,11 @@ pub(crate) fn command_done(
             p.recovered = true;
         }
         let kind = if p.recovered { "kernel_panic_recovered" } else { "command_panic" };
-        let (openable, left_out) = drawing::openable(before);
+        let (mut openable, left_out) = drawing::openable(before);
+        // The saved notes repeat what the person asked the Assistant: no fault needs them.
+        if !openable.design_notes.entries.is_empty() {
+            openable.to_mut().design_notes.clear();
+        }
         // A container, as the design's own file is: it carries binary data a JSON design can't.
         // Kept even when it would not open again: that may be the fault.
         let design = solidcraft_io::write_design_container_as_is(&openable).ok();

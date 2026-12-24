@@ -724,6 +724,10 @@ pub struct ExportParams {
     #[serde(default)]
     #[schemars(schema_with = "model_threads_schema")]
     pub model_threads: Option<ModelThreads>,
+    /// Design JSON only: keep the design's saved notes, which hold the requests typed to the
+    /// Assistant. false leaves them out of the file; the open design keeps them. Default: true.
+    #[serde(default)]
+    pub design_notes: Option<bool>,
 }
 
 /// Which cosmetic threads `file.export` writes modelled ([`ExportParams::model_threads`]).
@@ -935,6 +939,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             tendons: None,
             stamp: None,
             model_threads: None,
+            design_notes: None,
         };
         // The handler reads `path` first and refuses anything but a name it can write to; the
         // other keys are read only once it has one, and the format is known.
@@ -968,6 +973,9 @@ impl<'de> Deserialize<'de> for ExportParams {
         // first; only it can tell that from a design JSON, so the restriction is left to it
         let dotted = out.format.as_deref().is_some_and(|f| f.contains('.'));
         out.model_threads = model_threads(m.get("model_threads"), (!dotted).then_some(format)).map_err(refuse::<D::Error>)?;
+        if format == Format::DESIGN && !dotted {
+            out.design_notes = flag::<D::Error>(&m, "design_notes")?;
+        }
         // `solids` is checked for every format, so URDF and SDF refuse `face` as binary STL does.
         out.solids = match m.get("solids") {
             None | Some(Value::Null) => None,

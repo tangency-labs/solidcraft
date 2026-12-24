@@ -54,6 +54,7 @@ fn schemas_and_the_key_check_agree() {
             "bodies",
             "chord",
             "curved_faces",
+            "design_notes",
             "effort",
             "exact_brep",
             "expand_linked",

@@ -1,10 +1,12 @@
 //! A design with saved notes written to another file (#33142): the notes hold what the person asked
 //! the Assistant, in their own words, so before Save As, Save a Copy, the first save of a duplicate
-//! or Download design writes them to a second file, the window asks whether they go along.
+//! or a file made to pass on (Download design, Export JSON, a copy sent to an app) writes them to a
+//! second file, the window asks whether they go along.
 //!
 //! A saved copy becomes the open design, so leaving them out takes them out of it as well, once the
-//! copy is written (`file.save_as` with `design_notes: false`); a save that fails leaves them. A
-//! download and a package are files to pass on: the open design keeps its notes.
+//! copy is written (`file.save_as` with `design_notes: false`); a save that fails leaves them. With
+//! a file to pass on the open design keeps its notes. A bug report never holds them, so it asks
+//! nothing.
 //!
 //! Only the window's own commands ask. A script or agent gives the command its answer.
 
@@ -29,6 +31,10 @@ enum Waiting {
     SaveAs(Value),
     /// `file.package` with these.
     Package(Value),
+    /// `file.export` of the design as JSON with these.
+    Export(Value),
+    /// `file.send_to_app` of the design file with these.
+    Send(Value),
     Download,
 }
 
@@ -81,17 +87,33 @@ pub(crate) fn package(app: &mut SolveApp, params: Value) {
     if has_notes(app) { ask(app, Waiting::Package(params)) } else { crate::dialogs_package::send(app, params) }
 }
 
+/// File › Export › JSON.
+pub(crate) fn export(app: &mut SolveApp, params: Value) {
+    if has_notes(app) { ask(app, Waiting::Export(params)) } else { crate::toolbar::send_export(app, params) }
+}
+
+/// Send to App with `params`, which sends the design file when it names no bodies.
+pub(crate) fn send_to_app(app: &mut SolveApp, params: Value) {
+    if params.get("bodies").is_none() && has_notes(app) {
+        ask(app, Waiting::Send(params));
+    } else {
+        crate::dialogs_save_mesh::send_to_app(app, params);
+    }
+}
+
 /// What the question says for the open design, and whether leaving out deletes notes the original's
 /// file does not have.
 fn detail(app: &SolveApp, waiting: &Waiting) -> (String, bool) {
     let params = match waiting {
-        Waiting::Download => return (tr!("document.copy_notes_sent", copy = &crate::toolbar::download_name(app)), false),
-        Waiting::SaveAs(params) | Waiting::Package(params) => params,
+        // The copy an app is sent gets its version number when it is written.
+        Waiting::Download | Waiting::Send(_) => return (tr!("document.copy_notes_sent", copy = &crate::toolbar::download_name(app)), false),
+        Waiting::Package(params) | Waiting::Export(params) => {
+            let copy = file_name(params["path"].as_str().unwrap_or_default());
+            return (tr!("document.copy_notes_sent", copy = &copy), false);
+        }
+        Waiting::SaveAs(params) => params,
     };
     let copy = file_name(params["path"].as_str().unwrap_or_default());
-    if matches!(waiting, Waiting::Package(_)) {
-        return (tr!("document.copy_notes_sent", copy = &copy), false);
-    }
     let Some(own) = app.session.path.as_deref() else {
         let original = app.session.duplicate_of.clone().unwrap_or_default();
         return (tr!("document.copy_notes_duplicate", copy = &copy, original = &original), false);
@@ -157,6 +179,8 @@ pub fn answer(app: &mut SolveApp, answer: Answer) {
             }
         }
         Waiting::Package(params) => crate::dialogs_package::send(app, with_answer(params)),
+        Waiting::Export(params) => crate::toolbar::send_export(app, with_answer(params)),
+        Waiting::Send(params) => crate::dialogs_save_mesh::send_to_app(app, with_answer(params)),
         Waiting::Download => crate::toolbar::send_download(app, notes),
     }
 }

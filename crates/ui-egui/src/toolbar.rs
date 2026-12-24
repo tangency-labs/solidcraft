@@ -1266,12 +1266,7 @@ pub(crate) fn download_name(app: &SolveApp) -> String {
 /// Download the design, with its saved notes or without; the open design keeps them.
 pub(crate) fn send_download(app: &mut SolveApp, notes: bool) {
     let name = download_name(app);
-    let without = (!notes).then(|| {
-        let mut copy = app.session.scratch();
-        copy.path.clone_from(&app.session.path);
-        copy.doc_mut().design_notes.clear();
-        copy
-    });
+    let without = (!notes).then(|| app.session.without_notes());
     let result = without
         .as_ref()
         .unwrap_or(&app.session)
@@ -1405,10 +1400,19 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         if app.preferences.export_visible_only && takes_visible_only(format.as_deref().unwrap_or(&path)) {
             params["visible_only"] = json!(true);
         }
-        // Written on the file worker. A refused export says why on the status line (`run`
-        // reports nothing by itself).
-        crate::file_load::export(app, &path, params, true);
+        // Design JSON holds the design's saved notes: whether they go along is asked.
+        if solidcraft_engine::io::Format::from_name(format.as_deref().unwrap_or(&path)).is_ok_and(|f| f == solidcraft_engine::io::Format::DESIGN) {
+            return crate::copy_notes::export(app, params);
+        }
+        send_export(app, params);
     });
+}
+
+/// Write the export `params` ask for on the file worker. A refused export says why on the status
+/// line (`run` reports nothing by itself).
+pub(crate) fn send_export(app: &mut SolveApp, params: Value) {
+    let path = params["path"].as_str().unwrap_or_default().to_owned();
+    crate::file_load::export(app, &path, params, true);
 }
 
 /// Whether File › Export's Visible bodies only applies to a file `name` (a path or a format): every
@@ -5550,6 +5554,29 @@ mod header_report_tests {
             assert!(h.app.copy_notes.is_some() && got.borrow().len() == before, "{given:?}: asked first");
             answer(&mut h.app, given);
             assert_eq!(*got.borrow(), sent, "{given:?}");
+            assert_eq!(h.app.session.doc.design_notes.entries.len(), 1, "{given:?}");
+        }
+    }
+
+    /// #33142: File › Export › JSON writes the whole design, so it asks as a download does.
+    #[test]
+    fn exporting_json_asks_whether_the_saved_notes_go_along() {
+        use crate::copy_notes::{Answer, answer};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.session.doc_mut().design_notes.push(Default::default());
+        for (given, sent) in [(Answer::Include, Some(1)), (Answer::LeaveOut, Some(0)), (Answer::Cancel, None)] {
+            let path = h.dir.join(format!("{given:?}.json"));
+            let chosen = path.to_string_lossy().into_owned();
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+            export(&mut h.app, "json");
+            h.frames(2);
+            assert!(h.app.copy_notes.is_some() && !path.exists(), "{given:?}: asked first");
+            answer(&mut h.app, given);
+            h.settle();
+            let notes = path.exists().then(|| solidcraft_engine::io::read_design(&std::fs::read(&path).unwrap()).unwrap().design_notes.entries.len());
+            assert_eq!(notes, sent, "{given:?}: {:?}", h.app.status);
             assert_eq!(h.app.session.doc.design_notes.entries.len(), 1, "{given:?}");
         }
     }

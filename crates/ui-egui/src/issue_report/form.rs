@@ -200,11 +200,12 @@ fn design(app: &mut SolveApp, draft: &mut Draft, ui: &mut Ui) {
         tr_label("Reports are public: attach the design only if it can be shared. Drag the saved file into the GitHub draft."),
         ui_kit::Text::Note("design"),
     );
+    ui_kit::text(ui, tr!("report.design_no_notes"), ui_kit::Text::Note("design_no_notes"));
     if ui_kit::button(ui, tr_label("Save design…"), ui_kit::Button::Enabled(app.services.pick_save.is_some())).clicked() {
         draft.design_note.clear();
         app.pick_save(&format!("{}.json", design_file_stem(&app.session.doc.name)), &["json"], |app, path| {
             let Some(path) = path else { return };
-            let result = app.run("file.export", serde_json::json!({"path": path, "format": "json"}));
+            let result = app.run("file.export", serde_json::json!({"path": path, "format": "json", "design_notes": false}));
             if let Some(draft) = app.issue_report.draft.as_mut() {
                 draft.design_note = match result {
                     Ok(_) => "Design saved. Drag the .json file into the GitHub draft to attach it.".into(),

@@ -8,7 +8,9 @@
     "document.copy_notes_sent": "{copy} is a file to pass on. Its notes hold what you asked the Assistant, in your own words, and what it changed. Leave out keeps them out of that file only: the open design keeps them.",
     "document.copy_notes_unsaved": "Some notes are newer than its last save: if you leave them out, they are deleted.",
     "package.design_notes": "Include saved notes",
-    "package.design_notes_help": "The notes hold what you asked the Assistant, in your own words, and what it changed."
+    "package.design_notes_help": "The notes hold what you asked the Assistant, in your own words, and what it changed.",
+    "report.design_no_notes": "The design's saved notes are not included.",
+    "report.design_unreadable": "No design is attached: the crashed session's design can't be read, so its saved notes can't be taken out."
   },
   "ar": {
     "document.copy_notes": "هل تريد تضمين الملاحظات المحفوظة؟",
@@ -19,7 +21,9 @@
     "document.copy_notes_sent": "{copy} ملف لإرساله إلى غيرك. تحتوي ملاحظاته على ما طلبته من المساعد بكلماتك وعلى ما غيّره. الاستبعاد يبقيها خارج ذلك الملف فقط: يحتفظ بها التصميم المفتوح.",
     "document.copy_notes_unsaved": "بعض الملاحظات أحدث من آخر حفظ له: إذا استبعدتها فستُحذف.",
     "package.design_notes": "تضمين الملاحظات المحفوظة",
-    "package.design_notes_help": "تحتوي الملاحظات على ما طلبته من المساعد بكلماتك وعلى ما غيّره."
+    "package.design_notes_help": "تحتوي الملاحظات على ما طلبته من المساعد بكلماتك وعلى ما غيّره.",
+    "report.design_no_notes": "لا تُضمَّن الملاحظات المحفوظة في التصميم.",
+    "report.design_unreadable": "لا يوجد تصميم مرفق: تعذّرت قراءة تصميم الجلسة المتعطلة، لذا لا يمكن إزالة ملاحظاته المحفوظة."
   },
   "de": {
     "document.copy_notes": "Gespeicherte Notizen einschließen?",
@@ -30,7 +34,9 @@
     "document.copy_notes_sent": "{copy} ist eine Datei zum Weitergeben. Die Notizen enthalten Ihre Anfragen an den Assistenten im Wortlaut und seine Änderungen. „Weglassen“ lässt sie nur in dieser Datei weg: Der geöffnete Entwurf behält sie.",
     "document.copy_notes_unsaved": "Einige Notizen sind neuer als der letzte Speicherstand: Wenn Sie sie weglassen, werden sie gelöscht.",
     "package.design_notes": "Gespeicherte Notizen einschließen",
-    "package.design_notes_help": "Die Notizen enthalten Ihre Anfragen an den Assistenten im Wortlaut und seine Änderungen."
+    "package.design_notes_help": "Die Notizen enthalten Ihre Anfragen an den Assistenten im Wortlaut und seine Änderungen.",
+    "report.design_no_notes": "Die gespeicherten Notizen des Entwurfs sind nicht enthalten.",
+    "report.design_unreadable": "Kein Entwurf angehängt: Der Entwurf der abgestürzten Sitzung lässt sich nicht lesen, daher können seine gespeicherten Notizen nicht entfernt werden."
   },
   "he": {
     "document.copy_notes": "לכלול את ההערות השמורות?",
@@ -41,7 +47,9 @@
     "document.copy_notes_sent": "{copy} הוא קובץ להעברה לאחרים. ההערות מכילות את מה שביקשת מהעוזר, במילים שלך, ואת מה שהוא שינה. השמטה משאירה אותן מחוץ לקובץ הזה בלבד: התכן הפתוח שומר אותן.",
     "document.copy_notes_unsaved": "חלק מההערות חדשות יותר מהשמירה האחרונה שלו: אם הן יושמטו, הן יימחקו.",
     "package.design_notes": "לכלול את ההערות השמורות",
-    "package.design_notes_help": "ההערות מכילות את מה שביקשת מהעוזר, במילים שלך, ואת מה שהוא שינה."
+    "package.design_notes_help": "ההערות מכילות את מה שביקשת מהעוזר, במילים שלך, ואת מה שהוא שינה.",
+    "report.design_no_notes": "ההערות השמורות של התכן אינן נכללות.",
+    "report.design_unreadable": "לא צורף תכן: לא ניתן לקרוא את התכן של ההפעלה שקרסה, ולכן אי אפשר להסיר ממנו את ההערות השמורות."
   },
   "ja": {
     "document.copy_notes": "保存したメモを含めますか？",
@@ -52,7 +60,9 @@
     "document.copy_notes_sent": "{copy} は人に渡すためのファイルです。メモには、アシスタントへの依頼の原文と、その変更内容が含まれます。「含めない」を選んでも、メモが除かれるのはそのファイルだけで、開いているデザインには残ります。",
     "document.copy_notes_unsaved": "最後の保存より新しいメモがあります。含めない場合、それらは削除されます。",
     "package.design_notes": "保存したメモを含める",
-    "package.design_notes_help": "メモには、アシスタントへの依頼の原文と、その変更内容が含まれます。"
+    "package.design_notes_help": "メモには、アシスタントへの依頼の原文と、その変更内容が含まれます。",
+    "report.design_no_notes": "デザインに保存したメモは含まれません。",
+    "report.design_unreadable": "デザインは添付されていません。クラッシュしたセッションのデザインを読み取れないため、保存したメモを取り除けません。"
   },
   "ko": {
     "document.copy_notes": "저장된 메모를 포함할까요?",
@@ -63,7 +73,9 @@
     "document.copy_notes_sent": "{copy}은(는) 다른 사람에게 전달할 파일입니다. 메모에는 어시스턴트에게 요청한 내용이 입력한 그대로, 그리고 변경된 내용이 들어 있습니다. 제외하면 그 파일에서만 빠지고 열린 디자인에는 그대로 남습니다.",
     "document.copy_notes_unsaved": "일부 메모는 마지막 저장 이후에 추가되었습니다. 제외하면 해당 메모는 삭제됩니다.",
     "package.design_notes": "저장된 메모 포함",
-    "package.design_notes_help": "메모에는 어시스턴트에게 요청한 내용이 입력한 그대로, 그리고 변경된 내용이 들어 있습니다."
+    "package.design_notes_help": "메모에는 어시스턴트에게 요청한 내용이 입력한 그대로, 그리고 변경된 내용이 들어 있습니다.",
+    "report.design_no_notes": "디자인에 저장된 메모는 포함되지 않습니다.",
+    "report.design_unreadable": "첨부된 디자인이 없습니다. 비정상 종료된 세션의 디자인을 읽을 수 없어 저장된 메모를 제거할 수 없습니다."
   },
   "vi": {
     "document.copy_notes": "Bao gồm ghi chú đã lưu?",
@@ -74,7 +86,9 @@
     "document.copy_notes_sent": "{copy} là tệp để gửi cho người khác. Ghi chú chứa nguyên văn những gì bạn đã yêu cầu Trợ lý và những gì nó đã thay đổi. Bỏ ra chỉ loại chúng khỏi tệp đó: bản thiết kế đang mở vẫn giữ chúng.",
     "document.copy_notes_unsaved": "Một số ghi chú mới hơn lần lưu cuối của tệp: nếu bỏ ra, chúng sẽ bị xóa.",
     "package.design_notes": "Bao gồm ghi chú đã lưu",
-    "package.design_notes_help": "Ghi chú chứa nguyên văn những gì bạn đã yêu cầu Trợ lý và những gì nó đã thay đổi."
+    "package.design_notes_help": "Ghi chú chứa nguyên văn những gì bạn đã yêu cầu Trợ lý và những gì nó đã thay đổi.",
+    "report.design_no_notes": "Không bao gồm các ghi chú đã lưu của bản thiết kế.",
+    "report.design_unreadable": "Không đính kèm bản thiết kế: không đọc được bản thiết kế của phiên bị sự cố nên không thể gỡ các ghi chú đã lưu của nó."
   },
   "zh": {
     "document.copy_notes": "包含已保存的笔记？",
@@ -85,6 +99,8 @@
     "document.copy_notes_sent": "{copy} 是要发送给他人的文件。笔记包含您向助手提出的请求原文及其所做的更改。选择“不包含”只会使该文件不含笔记：打开的设计仍保留它们。",
     "document.copy_notes_unsaved": "部分笔记晚于其上次保存：如果不包含，它们将被删除。",
     "package.design_notes": "包含已保存的笔记",
-    "package.design_notes_help": "笔记包含您向助手提出的请求原文及其所做的更改。"
+    "package.design_notes_help": "笔记包含您向助手提出的请求原文及其所做的更改。",
+    "report.design_no_notes": "不包含设计中已保存的笔记。",
+    "report.design_unreadable": "未附加设计：无法读取崩溃会话的设计，因此无法移除其中已保存的笔记。"
   }
 }

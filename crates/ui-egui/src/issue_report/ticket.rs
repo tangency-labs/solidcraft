@@ -469,7 +469,33 @@ fn read_bounded(path: &std::path::Path, max: usize) -> Option<Vec<u8>> {
 /// and how the report says so (`repro.design`).
 type DesignChoice = (Option<(String, Vec<u8>)>, Option<&'static str>, Option<&'static str>);
 
-/// The design a report attaches.
+/// `doc` as a report attaches it: a container, as the design's own file is, as it carries binary
+/// data a JSON design can't, even when it would not open again, which may be the fault. Without the
+/// saved notes: they repeat what the person asked the Assistant, and no fault needs them (#33142).
+fn attached(doc: &solidcraft_engine::doc::Document) -> Option<Vec<u8>> {
+    let mut doc = std::borrow::Cow::Borrowed(doc);
+    if !doc.design_notes.entries.is_empty() {
+        doc.to_mut().design_notes.clear();
+    }
+    solidcraft_engine::io::write_design_container_as_is(&doc).ok()
+}
+
+/// The design file `bytes` without its saved notes: as it is when it has none. `None` when it can't
+/// be read and may hold some.
+fn file_without_notes(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    // The design may be what the app crashed on.
+    match std::panic::catch_unwind(|| solidcraft_engine::io::read_design(&bytes)) {
+        Ok(Ok(doc)) if doc.design_notes.entries.is_empty() => Some(bytes),
+        Ok(Ok(doc)) => attached(&doc),
+        // The text of a damaged file still shows whether the design's own part is there and has notes.
+        _ => {
+            let text = solidcraft_engine::io::design_text(&bytes);
+            (text.contains("\"features\"") && !text.contains("\"design_notes\"")).then_some(bytes)
+        }
+    }
+}
+
+/// The design a report attaches, always without its saved notes.
 /// - About a crash: the crash report's copy of the crashed session's design (its last autosave,
 ///   or its file), never the one open now; none when the crash left no copy.
 /// - Otherwise the open design, unless it is new and empty while a design left by a run that
@@ -479,6 +505,9 @@ fn design_for(app: &SolveApp, crash: Option<&Value>) -> DesignChoice {
         let path = report.get("design_path").and_then(Value::as_str).map(std::path::PathBuf::from);
         let Some(bytes) = path.and_then(|p| read_bounded(&p, solidcraft_engine::crash::MAX_DESIGN_BYTES)) else {
             return (None, Some("report.design_none_crash"), Some("none: the crashed session left no saved copy of its design"));
+        };
+        let Some(bytes) = file_without_notes(bytes) else {
+            return (None, Some("report.design_unreadable"), Some("none: the crashed session's design can't be read, and may hold saved notes"));
         };
         let base = report.get("base").and_then(|b| b.get("file")).and_then(Value::as_str);
         let name = base
@@ -498,8 +527,7 @@ fn design_for(app: &SolveApp, crash: Option<&Value>) -> DesignChoice {
         {
             let name: String = entry.name.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).take(80).collect();
             let name = format!("{}.sc", if name.trim().is_empty() { "recovered" } else { name.trim() });
-            // A container, as the design's own file is: it carries binary data a JSON design can't.
-            if let Ok(bytes) = solidcraft_engine::io::write_design_container_as_is(&doc) {
+            if let Some(bytes) = attached(&doc) {
                 return (
                     Some((name, bytes)),
                     Some("report.design_from_recovery"),
@@ -508,9 +536,7 @@ fn design_for(app: &SolveApp, crash: Option<&Value>) -> DesignChoice {
             }
         }
     }
-    // A container, as the design's own file is: it carries binary data a JSON design can't. Kept
-    // even when it would not open again: that may be the fault being reported.
-    (solidcraft_engine::io::write_design_container_as_is(&app.session.doc).ok().map(|bytes| (design_name(app), bytes)), None, None)
+    (attached(&app.session.doc).map(|bytes| (design_name(app), bytes)), None, None)
 }
 
 /// A failed importer reads a separate file; its error does not require the open design.
@@ -801,6 +827,7 @@ fn model_box(ticket: &mut TicketDraft, ui: &mut Ui) {
     };
     check(ui, "report.design", &mut ticket.ticks.design);
     note(ui, "report.design_note", tr!("report.design_note"));
+    note(ui, "report.design_no_notes", tr!("report.design_no_notes"));
     note(ui, "report.design_file", &tr!("report.design_file", name = &name, size = &payload::size_text(bytes.len())));
     if let Some(id) = ticket.evidence.design_from {
         note(ui, "report.design_from", tr_by_id(id));
