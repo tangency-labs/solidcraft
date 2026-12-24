@@ -356,6 +356,30 @@ impl Motion {
                 <= SMALL * (pitch * angle).abs()
     }
 
+    /// The first half of the motion; done twice, one after the other, it is the whole.
+    #[must_use]
+    pub fn half(&self) -> Motion {
+        match *self {
+            Motion::Slide { by } => Motion::Slide { by: mul(by, 0.5) },
+            Motion::Turn { point, axis, angle } => Motion::Turn {
+                point,
+                axis,
+                angle: 0.5 * angle,
+            },
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => Motion::Screw {
+                point,
+                axis,
+                angle: 0.5 * angle,
+                rise: 0.5 * rise,
+            },
+        }
+    }
+
     /// The motion taken back: from where this one ends to where it starts, along the same paths.
     #[must_use]
     pub fn back(&self) -> Motion {

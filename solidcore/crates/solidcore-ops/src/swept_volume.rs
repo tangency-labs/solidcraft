@@ -452,8 +452,44 @@ fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
     let back = motion.back();
     let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
     match swept_from_cut(&ended, &ended_cut, &back, false) {
-        Err(e) if !stops(&e) => in_halves(&ended, &ended_cut, &back),
-        swept => swept,
+        Err(e) if !stops(&e) => {}
+        swept => return swept,
+    }
+    if matches!(motion, Motion::Slide { .. }) {
+        in_halves(&ended, &ended_cut, &back)
+    } else {
+        in_two(body, cut, motion)
+    }
+}
+
+/// The swept volume of `body` under a turn or a screw as the union of what each half of the
+/// motion sweeps ([`Motion::half`]), the first of them made there or taken back.
+///
+/// `cut` is `body` cut at its characteristics: where the boundary moves along itself does not
+/// depend on how far the motion goes.
+///
+/// # Errors
+/// Those of [`swept_from_cut`] and [`whole_union`], and [`Error::Unsupported`] ([`NOT_JOINED`])
+/// for a union that [`bounds_the_sweep`] does not pass.
+fn in_two(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
+    let half = motion.half();
+    let first = match swept_from_cut(body, cut, &half, false) {
+        Err(e) if !stops(&e) => {
+            let ended = body.copy()?;
+            carry(&ended, &half)?;
+            let back = half.back();
+            let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
+            swept_from_cut(&ended, &ended_cut, &back, false)?
+        }
+        first => first?,
+    };
+    let second = first.copy()?;
+    carry(&second, &half)?;
+    let swept = whole_union(vec![first, second])?;
+    if bounds_the_sweep(&swept, cut, motion)? {
+        Ok(swept)
+    } else {
+        Err(Error::Unsupported(NOT_JOINED))
     }
 }
 
