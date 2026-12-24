@@ -100,7 +100,7 @@ pub(crate) fn settle_grazes<O: ClassObject>(
     if core::ptr::eq(target, source) || source.dim() != 3 || target.dim() != 3 {
         return Ok(());
     }
-    let mut kept: Vec<Solution<O>> = Vec::with_capacity(solutions.len());
+    let mut kept: Vec<Solution<O>> = Vec::new();
     // where the grazes kept so far are: the solve may give one of them twice
     let mut placed: Vec<Point3> = Vec::new();
     for solution in solutions.drain(..) {
