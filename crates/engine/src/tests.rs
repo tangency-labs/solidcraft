@@ -2281,6 +2281,7 @@ mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
+mod fillet_tapered_chain_saved;
 mod flush_join_loft;
 mod g2_setback_corner_saved;
 mod gltf_import;
