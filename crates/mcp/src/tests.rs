@@ -7931,6 +7931,112 @@ fn prompts_list_and_get_cover_cad_workflows_and_validate_arguments() {
     assert_eq!(bad_arg["error"]["code"], -32602, "{bad_arg}");
 }
 
+/// The names in the `code` spans of a prompt that an agent cannot use: a word with a dot that is no
+/// command, and any other word that is neither a listed tool nor a field or value the prompts write
+/// in backticks. What a call example runs (`tool {…}`, `"id":"…"`, `"command":"…"`) is read as
+/// written, and is never taken for a field.
+fn unusable_prompt_names(text: &str, listed: &[String]) -> Vec<String> {
+    const FIELDS: &[&str] = &["conflicts", "delta", "dof", "error", "fixed", "floating", "set", "warning"];
+    let command = |n: &str| solidcraft_engine_app::find_command(n).is_some();
+    let runs = |n: &str| if n.contains('.') { command(n) } else { listed.iter().any(|t| t == n) };
+    // The string value of each `key` in a call example, with any space around the colon.
+    let values = |span: &str, key: &str| -> Vec<String> {
+        let value = |rest: &str| Some(rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?.split('"').next()?.to_owned());
+        span.split(key).skip(1).filter_map(value).collect()
+    };
+    let mut unusable: Vec<String> = Vec::new();
+    for span in text.split('`').skip(1).step_by(2) {
+        let head = span.split([' ', '{']).next().unwrap_or_default();
+        let is_name = !head.is_empty() && head.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.');
+        let is_field = !span.contains('{') && FIELDS.contains(&head);
+        if is_name && !is_field && !runs(head) {
+            unusable.push(head.to_owned());
+        }
+        unusable.extend(values(span, "\"id\"").into_iter().filter(|n| !command(n)));
+        unusable.extend(values(span, "\"command\"").into_iter().filter(|n| !runs(n)));
+    }
+    unusable
+}
+
+/// An agent sees only the tools a server lists, and a client such as Claude Code calls only those.
+/// So every tool a workflow prompt names is listed next to it, and every command id it names is real.
+#[test]
+fn workflow_prompts_name_only_listed_tools_and_real_commands() {
+    let core = server().with_options(crate::Options { core_tools: true, ..Default::default() });
+    for mut s in [core, conjure_server(false)] {
+        let tools = call(&mut s, 1, "tools/list", json!({}));
+        let listed: Vec<String> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).map(str::to_owned).collect();
+        let prompts = call(&mut s, 2, "prompts/list", json!({}))["result"]["prompts"].as_array().unwrap().clone();
+        let mut requests: Vec<(&str, Value)> = prompts.iter().map(|p| (p["name"].as_str().unwrap(), json!({}))).collect();
+        // Sheet metal adds text of its own.
+        requests.push(("model-part", json!({"material": "sheet metal"})));
+        for (name, args) in requests {
+            let got = call(&mut s, 3, "prompts/get", json!({"name": name, "arguments": args}));
+            let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+            assert_eq!(unusable_prompt_names(text, &listed), Vec::<String>::new(), "the `{name}` prompt names these; listed: {listed:?}");
+        }
+
+        // What the check is for: a hidden tool, a misspelled tool, and a misspelled id, bare or in a call.
+        for (bad, name) in [
+            ("`execute parameters.list {}`", "execute"),
+            ("`inspect_desgin`", "inspect_desgin"),
+            ("`parameters.lsit`", "parameters.lsit"),
+            (r#"`call_command {"id":"parameters.lsit","params":{}}`"#, "parameters.lsit"),
+            (r#"`batch {"commands": [{"command": "mesure"}]}`"#, "mesure"),
+            // Read as written: the server refuses an id with a space in it.
+            (r#"`call_command {"id":"parameters. change","params":{}}`"#, "parameters. change"),
+            // A field word is no tool or command to call.
+            (r#"`call_command {"id":"error","params":{}}`"#, "error"),
+            (r#"`batch {"commands":[{"command":"error"}]}`"#, "error"),
+            ("`error {}`", "error"),
+        ] {
+            assert_eq!(unusable_prompt_names(bad, &listed), [name], "{bad}");
+        }
+    }
+}
+
+/// Every command call `check-parameters` shows runs as written. The sweep names the feature a value breaks
+/// and gives the volume at one that works. The open design is never touched: not with a sketch
+/// open, and not with every checkpoint slot in use.
+#[test]
+fn check_parameters_prompt_calls_find_a_broken_value_and_leave_the_design_alone() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "width", "value": "80 mm"}));
+    let steps = json!([
+        {"command": "solid.box", "params": {"length": "width", "width": 60, "height": 20, "corner": [0, 0, 0]}},
+        {"command": "solid.fillet", "params": {"edges": [[0, 0, 10], [80, 0, 10]], "radius": 25, "name": "Corners"}},
+    ]);
+    tool(&mut s, "batch", json!({"commands": steps}));
+    let oldest = tool(&mut s, "call_command", json!({"id": "edit.checkpoint", "params": {}}))["checkpoint"].clone();
+    for _ in 1..16 {
+        tool(&mut s, "call_command", json!({"id": "edit.checkpoint", "params": {}}));
+    }
+    tool(&mut s, "call_command", json!({"id": "sketch.create", "params": {"plane": "XY"}}));
+    let state = |s: &mut Server| (tool(s, "inspect_design", json!({})), tool(s, "measure", json!({})));
+    let before = state(&mut s);
+
+    let got = call(&mut s, 1, "prompts/get", json!({"name": "check-parameters", "arguments": {}}));
+    let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    let mut sweep = Value::Null;
+    let calls = text.split('`').skip(1).step_by(2).filter_map(|span| span.split_once(" {"));
+    for (name, args) in calls.filter(|(name, _)| ["call_command", "batch", "run_script"].contains(name)) {
+        let args = serde_json::from_str(&format!("{{{args}")).unwrap_or_else(|e| panic!("`{name}`: {e}: {args}"));
+        let r = tool(&mut s, name, args);
+        if name == "call_command" {
+            sweep = r;
+        }
+    }
+    let (low, high) = (&sweep["results"][0], &sweep["results"][1]);
+    assert_eq!((&low["name"], &low["ok"], &low["diagnostics"]["failed"][0]["name"]), (&json!("low"), &json!(false), &json!("Corners")), "{sweep}");
+    assert_eq!((&high["name"], &high["ok"], &high["diagnostics"]["failed"]), (&json!("high"), &json!(true), &json!([])), "{sweep}");
+    // 40 mm wider, on a 60 x 20 mm section.
+    let volume = |of: &Value| of["volume_mm3"].as_f64().unwrap();
+    assert!((volume(&high["metrics"]) - volume(&sweep["baseline"]) - 48_000.0).abs() < 0.1, "{sweep}");
+
+    assert_eq!(state(&mut s), before);
+    tool(&mut s, "call_command", json!({"id": "edit.restore_checkpoint", "params": {"checkpoint": oldest}}));
+}
+
 #[test]
 fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args() {
     let mut s = server();

@@ -8125,6 +8125,37 @@ fn a_ball_inside_or_on_another_piece_joins() {
     }
 }
 
+/// #38504: a ball of radius R intersected with a cylinder of radius bR, along z, that touches it from
+/// inside. Where the curve the two meet along was lost at one end or both, the cylinder came back
+/// with that end uncut, or whole: closed, and up to 3.6 times its volume. The answer is right or
+/// refused. Over the cylinder's disc, r <= 2 sqrt(b(1-b)) R at half-height sqrt(R² - r²):
+/// V = R³ (8/3 asin(sqrt b) - 8/9 sqrt(b(1-b)) (3 + 2b - 8b²)).
+#[test]
+fn a_ball_met_by_a_cylinder_touching_it_from_inside_is_never_left_uncut() {
+    let (fifth, tenth) = ((0.2, 0.14128251289103844), (0.1, 0.026001478391045607));
+    let mut built = 0;
+    for (center, (b, share), base) in [
+        ([50000.0, 0.0, 50000.0], fifth, [50000.672458088724, 0.43335911079818284, 49998.5]),
+        ([50000.0, 0.0, 50000.0], fifth, [50000.65089031517, 0.46512557188626513, 49998.5]),
+        ([50000.0, 0.0, 50000.0], fifth, [50000.76654077628, 0.22894374483434562, 49998.5]),
+        ([0.0, -1000.0, 0.0], tenth, [0.8999988690336613, -999.9985732070471, -1.5]),
+        ([0.0, 0.0, 0.0], fifth, [0.48, 0.64, -1.5]),
+    ] {
+        let mut s = crate::session();
+        s.execute("solid.sphere", &json!({"center": center, "radius": 1.0, "operation": "new", "body_name": "A"})).unwrap();
+        let cylinder = json!({"radius": b, "height": 3.0, "base": base, "axis": [0, 0, 1], "operation": "intersect", "targets": ["A"]});
+        if s.execute("solid.cylinder", &cylinder).is_err() {
+            continue;
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{center:?}, {base:?}");
+        let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((volume - share).abs() < 1e-6, "{center:?}, {base:?}: {volume}, not {share}");
+        built += 1;
+    }
+    assert!(built > 0, "the one at the origin builds");
+}
+
 /// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
 /// the volume of the one body left, and whether it is valid.
 fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {
@@ -8207,33 +8238,39 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
 
-/// #38504: a ball of radius R intersected with a cylinder of radius bR, along z, that touches it from
-/// inside. Where the curve the two meet along was lost at one end or both, the cylinder came back
-/// with that end uncut, or whole: closed, and up to 3.6 times its volume. The answer is right or
-/// refused. Over the cylinder's disc, r <= 2 sqrt(b(1-b)) R at half-height sqrt(R² - r²):
-/// V = R³ (8/3 asin(sqrt b) - 8/9 sqrt(b(1-b)) (3 + 2b - 8b²)).
+/// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
+/// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
+/// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it
+/// opens with the shape it was saved with, rebuilds to it, and the same Combine builds in a new
+/// design with nothing measured.
 #[test]
-fn a_ball_met_by_a_cylinder_touching_it_from_inside_is_never_left_uncut() {
-    let (fifth, tenth) = ((0.2, 0.14128251289103844), (0.1, 0.026001478391045607));
-    let mut built = 0;
-    for (center, (b, share), base) in [
-        ([50000.0, 0.0, 50000.0], fifth, [50000.672458088724, 0.43335911079818284, 49998.5]),
-        ([50000.0, 0.0, 50000.0], fifth, [50000.65089031517, 0.46512557188626513, 49998.5]),
-        ([50000.0, 0.0, 50000.0], fifth, [50000.76654077628, 0.22894374483434562, 49998.5]),
-        ([0.0, -1000.0, 0.0], tenth, [0.8999988690336613, -999.9985732070471, -1.5]),
-        ([0.0, 0.0, 0.0], fifth, [0.48, 0.64, -1.5]),
-    ] {
-        let mut s = crate::session();
-        s.execute("solid.sphere", &json!({"center": center, "radius": 1.0, "operation": "new", "body_name": "A"})).unwrap();
-        let cylinder = json!({"radius": b, "height": 3.0, "base": base, "axis": [0, 0, 1], "operation": "intersect", "targets": ["A"]});
-        if s.execute("solid.cylinder", &cylinder).is_err() {
-            continue;
-        }
-        let state = s.model.state();
-        assert_eq!(state.bodies.len(), 1, "{center:?}, {base:?}");
-        let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
-        assert!((volume - share).abs() < 1e-6, "{center:?}, {base:?}: {volume}, not {share}");
-        built += 1;
+fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The prism's base (a parallelogram, given by two sides) by the 9.187 mm the box reaches up it.
+    let expected = (4.177784_f64 * 1.69846 + 19.558786 * 7.951541) * 9.187;
+    let path = crates.join("src/tests/fixtures/combine-imported-part-0.69.0.sc");
+    let (_, saved) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the bodies 0.69.0 made");
+    let volumes: Vec<f64> = saved.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+    assert!(volumes.iter().any(|v| (v - expected).abs() < 1e-5 * expected), "the saved Combine: {volumes:?}");
+    let mut opened = crate::session();
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.rechecking(), "the saved bodies are compared with a rebuild: {reply}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!opened.rechecking() && !said.contains("differently"), "{said}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let mut new = crate::session();
+    let part = crates.join("../kernel-solidcore/tests/fixtures/edges-off-their-faces.step");
+    new.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    new.execute(
+        "solid.box",
+        &json!({"corner": [-13.952, -6.0, -8.0], "length": 24.129, "width": 33.257, "height": 17.187, "operation": "new", "body_name": "Tool"}),
+    )
+    .unwrap();
+    new.execute("solid.combine", &json!({"target": "Tool", "tools": ["Part"], "operation": "intersect"})).unwrap();
+    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+        let made = volume(s, "Tool");
+        assert!((made - expected).abs() < 1e-5 * expected, "{what}: {made} for {expected}");
     }
-    assert!(built > 0, "the one at the origin builds");
 }
