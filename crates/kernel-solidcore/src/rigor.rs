@@ -90,6 +90,21 @@ pub fn with_fast_blend_faces(body: crate::Body) -> crate::Body {
     if faces.is_empty() { body } else { body.with_unchecked_faces(faces) }
 }
 
+/// The faces of a result that are its operands' unchecked faces, or pieces of them, by the result's
+/// history over `operands`: what an operation that copies faces, proving nothing, hands to
+/// [`crate::Body::with_unchecked_faces`]. A face's stated bound is copied with it, so a result that
+/// forgot the face was unchecked would have a certifying read refuse it.
+pub(crate) fn unchecked_from(history: &crate::history::History, operands: &[&crate::Body]) -> Vec<usize> {
+    use crate::history::FaceOrigin;
+    let fast: Vec<Vec<usize>> = operands.iter().map(|b| b.unchecked_faces()).collect();
+    if fast.iter().all(Vec::is_empty) {
+        return Vec::new();
+    }
+    let unchecked =
+        |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand, face } if fast.get(*operand).is_some_and(|f| f.binary_search(face).is_ok()));
+    history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(unchecked)).map(|(i, _)| i).collect()
+}
+
 impl crate::Body {
     /// The faces (indices in the record's face order, sorted) the kernel built with
     /// [`Rigor::Fast`] and has not proved ([`Certainty::Unchecked`]); empty for a body proved
@@ -293,6 +308,38 @@ mod tests {
         let joined = with_rigor(Rigor::Fast, || boolean(&fast, &far, BoolOp::Union)).unwrap().expect("a disjoint union keeps both solids");
         assert!(!joined.unchecked_faces().is_empty(), "the join keeps unchecked faces on the result");
         assert!(joined.smlib().is_ok(), "a certifying thread takes the joined body: {:?}", joined.smlib_refusal());
+    }
+
+    /// #38045: a body of two pieces, one with a round built fast, joined side by side and cut into
+    /// its pieces again. Both copy the round's faces with the bounds they state, so both still name
+    /// them unchecked, by their own numbering (the plain box comes first and shifts it), and a
+    /// certified thread takes the piece.
+    #[test]
+    fn a_body_joined_of_pieces_and_cut_into_them_keeps_its_unchecked_faces() {
+        use crate::{BoolOp, boolean, box_solid, cylinder, fillet};
+        use solidcore_record::Vec3;
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+        let arm = cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::X, 3.0, 15.0).unwrap();
+        let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+        let foot = Vec3::new((25.0f64 - 9.0).sqrt(), 0.0, 13.0);
+        let fast = with_rigor(Rigor::Fast, || fillet(&tee, &[foot], 1.0)).unwrap();
+        let rounds = fast.unchecked_faces().len();
+        assert!(rounds > 0, "the round's faces come back unchecked");
+        let far = box_solid(Vec3::new(100.0, 100.0, 100.0), Vec3::new(110.0, 110.0, 110.0)).unwrap();
+
+        let joined = crate::ops::join_pieces(vec![far, fast]).unwrap().unwrap();
+        assert_eq!(joined.unchecked_faces().len(), rounds, "the join keeps them");
+        assert_eq!(joined.unchecked_faces(), blend_face_indices(joined.record()), "by the joined body's numbering");
+
+        let pieces = joined.lumps().unwrap();
+        assert_eq!(pieces.len(), 2);
+        for piece in &pieces {
+            assert_eq!(piece.unchecked_faces(), blend_face_indices(piece.record()), "by the piece's numbering");
+            assert!(piece.smlib().is_ok(), "a certified thread takes the piece: {:?}", piece.smlib_refusal());
+        }
+        let mut counts: Vec<usize> = pieces.iter().map(|p| p.unchecked_faces().len()).collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [0, rounds], "the box has none, the tee all");
     }
 
     /// A shell of a square-to-circle loft (its twisted sides B-splines, so each wall is a net
