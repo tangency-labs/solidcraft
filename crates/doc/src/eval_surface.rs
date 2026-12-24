@@ -528,6 +528,26 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
+        FeatureKind::SurfaceInset { body, distance, keep } => {
+            let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            if !mb.body.is_surface() {
+                return Err(DocError::Invalid(format!("Inset Surface: `{body}` is not a surface body")));
+            }
+            let d = val(vals, distance, Kind::Length)?;
+            if !(d.is_finite() && d > 0.0) {
+                return Err(DocError::Invalid("Inset Surface: the distance must be more than 0".into()));
+            }
+            // The offsets fit as Offset Curve's do by default (0.01 mm), closer on a small sheet
+            // (1/2000 of its size) and for a small distance (a hundredth of it), at least 10 nm.
+            let tolerance = 0.01f64.min(mb.body.size() * 5e-4).min(d * 1e-2).max(1e-5);
+            let made = kernel::inset_face(&mb.body, 0, d, &crate::plain(keep), tolerance)?;
+            let made = Traced::step(made, &[&mb.traced()]);
+            if let Some(slot) = st.bodies.get_mut(i) {
+                *slot = mb.remade(made);
+            }
+            Ok(())
+        }
         FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -1521,13 +1541,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             let analysis = mid::analyze(&mb.body, &opts)?;
             let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
-            let sheets = mid::sheets_with(&mb.body, &chosen, &mid::Build { carry_holes: *carry_holes, suppress_holes_below: below })?;
+            let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
+            let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch)?;
             let notes = mid::report_chosen(&analysis, &chosen, &sheets);
             mid::something_built(&sheets, &notes)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
-            for (k, made) in mid::surface_bodies(&sheets, *stitch)?.into_iter().enumerate() {
+            for (k, made) in bodies?.into_iter().enumerate() {
                 let name = new_name(st, f, k);
                 let made = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
                     Some(offset) => kernel::transform_matrix(&made, offset)?,
@@ -2872,7 +2893,8 @@ pub(super) fn shown_from(doc: &Document, first: &ModelBody, body: &ModelBody, co
 fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String]) -> Result<Vec<Vec<Seg2>>> {
     let mut chains: Vec<Vec<Seg2>> = Vec::new();
     if let Some(sel) = profiles {
-        for r in solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?) {
+        let regions = select_profiles(ss, sel).map_err(|e| if curves.is_empty() { or_open_curves(ss, e) } else { e })?;
+        for r in solidcraft_sketch::merge_regions(&regions) {
             chains.extend(std::iter::once(r.outer).chain(r.holes).map(|lp| lp.segs));
         }
     }
@@ -2881,6 +2903,18 @@ fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[Stri
         return Err(DocError::Invalid("pick the profiles or curves".into()));
     }
     Ok(chains)
+}
+
+/// The refusal `e` of a sketch whose profiles a surface builder was to take. Where the sketch has
+/// open curves and no profile, it goes on to say that a surface can be built from those curves:
+/// they are taken only when they are picked.
+fn or_open_curves(ss: &SolvedSketch, e: DocError) -> DocError {
+    match e {
+        DocError::Invalid(why) if ss.profiles.is_empty() && !ss.ends.open.is_empty() => {
+            DocError::Invalid(format!("{why}; to build the surface from the sketch's open curves, list their ids in `curves`"))
+        }
+        e => e,
+    }
 }
 
 /// What a tapered surface extrude sweeps: the picked profiles, then each chain of the picked
@@ -3043,7 +3077,7 @@ fn space_connected_failure(e: kernel::KernelError) -> DocError {
     DocError::Kernel(if refused || matches!(e, kernel::KernelError::Stopped(_)) {
         e
     } else {
-        e.failed_and("; the loft through the sections' own curves failed, and connectors need it: remove them, or redraw the sections so that their curves meet exactly")
+        e.failed_and("; the loft through the sections' own curves failed, and connectors need it: move or remove a connector, or redraw the sections so that their curves meet exactly")
     })
 }
 
@@ -3358,7 +3392,7 @@ fn space_connector_points(
             } else {
                 let (ss, segs) = planar_loft_section(doc, raw, f, sec)?;
                 let at = on_plane(&ss)?;
-                let place = super::loft_shape::resolved(c, s, point, &super::loft_shape::ShapeSection { ss: &ss, segs: &segs })?;
+                let place = super::loft_shape::resolved(c, s, point, &super::loft_shape::ShapeSection { ss: &ss, segs: &segs }, connector.nearest)?;
                 kernel::SpaceLoftPoint { at, piece: place.piece, fraction: place.fraction }
             };
             points.push(placed);
@@ -3582,7 +3616,7 @@ mod tests {
         // A failed call of the kernel's wrapper (the blend failed in SMLib) is a blend that does
         // not build too, and naming its seam keeps the wrapper's words.
         let wrapper = || {
-            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None, face: None };
+            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), operation_failed: true, offset: None, face: None };
             DocError::Kernel(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() })
         };
         assert!(does_not_fit(&wrapper()));
@@ -3613,7 +3647,7 @@ mod tests {
         // Refused as too large, or failed in the kernel's wrapper (reworded as a failure).
         let refused = || coded(kernel::KernelError::TooLarge("the radius is too large; the largest radius that fits is 1.2 mm".into()), all.clone());
         let wrapper = || {
-            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None, face: None };
+            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), operation_failed: true, offset: None, face: None };
             coded(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() }, all.clone())
         };
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
