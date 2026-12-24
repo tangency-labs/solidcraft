@@ -766,23 +766,35 @@ fn routed_curve_sweeps_are_solidcore_ops() {
     assert!(swept >= 24, "{swept} sweeps compared");
 }
 
+/// The sides of a tab `long` along +X from `foot`, the middle of its base, `radius` wide either way
+/// with a half-round end. A draft that uses that end up is refused: a smaller round goes on as a
+/// sharp corner (#38114).
+fn half_round_tab([x, y]: [f64; 2], long: f64, radius: f64) -> [Curve; 3] {
+    let (end, low, high) = (x + long, y - radius, y + radius);
+    [
+        line([x, low, 0.0], [end, low, 0.0]),
+        Curve::Arc { center: [end, y, 0.0], axis: Z, reference: [1.0, 0.0, 0.0], radius, start: -FRAC_PI_2, end: FRAC_PI_2 },
+        line([end, high, 0.0], [x, high, 0.0]),
+    ]
+}
+
 /// solidcraft#36572: a wall that closes before the far end is refused with the size of what
 /// closes, how far from the start, and a distance and a draft that build. Leaning in 45° over 5
-/// each part closes as far on as its half width or its radius: a square's corner round of radius
-/// 1 at 1. With a strip 0.2 wide on that square too, the strip closes first, at 0.1, and is the
-/// one named, though the kernel refuses the round before it looks at the strip.
+/// each part closes as far on as its half width or its radius: the half-round end, of radius 1, of a
+/// tab on a square at 1. With a strip 0.2 wide on that square too, the strip closes first, at 0.1,
+/// and is the one named, though the kernel refuses the round before it looks at the strip.
 #[test]
 fn a_wall_that_closes_says_the_lowest_closing_and_what_builds() {
     use crate::sweeps::{ClosingPart, WallClosing};
-    let round = Curve::Arc { center: [19.0, 19.0, 0.0], axis: Z, reference: [1.0, 0.0, 0.0], radius: 1.0, start: 0.0, end: FRAC_PI_2 };
     let sides = |rest: &[[f64; 3]]| {
-        let mut c = vec![line([0.0; 3], [20.0, 0.0, 0.0]), line([20.0, 0.0, 0.0], [20.0, 19.0, 0.0]), round.clone()];
-        let ends = std::iter::once([19.0, 20.0, 0.0]).chain(rest.iter().copied()).collect::<Vec<_>>();
+        let mut c = vec![line([0.0; 3], [20.0, 0.0, 0.0]), line([20.0, 0.0, 0.0], [20.0, 9.0, 0.0])];
+        c.extend(half_round_tab([20.0, 10.0], 5.0, 1.0));
+        let ends = std::iter::once([20.0, 11.0, 0.0]).chain(rest.iter().copied()).collect::<Vec<_>>();
         c.extend(ends.windows(2).map(|w| line(w[0], w[1])));
         c
     };
-    let square = sides(&[[0.0, 20.0, 0.0], [0.0; 3]]);
-    let with_strip = sides(&[[0.2, 20.0, 0.0], [0.2, 40.0, 0.0], [0.0, 40.0, 0.0], [0.0; 3]]);
+    let square = sides(&[[20.0, 20.0, 0.0], [0.0, 20.0, 0.0], [0.0; 3]]);
+    let with_strip = sides(&[[20.0, 20.0, 0.0], [0.2, 20.0, 0.0], [0.2, 40.0, 0.0], [0.0, 40.0, 0.0], [0.0; 3]]);
     let slope = 0.25 * PI;
     for (profile, part, size, depth) in [(square, ClosingPart::Arc, 1.0, 1.0), (with_strip, ClosingPart::Strip, 0.2, 0.1)] {
         let build = |distance: f64, draft: f64| extrude(&profile, Z, distance, draft, DraftCorner::Curvature, true);
@@ -819,22 +831,21 @@ fn a_strip_is_named_wherever_its_outline_starts() {
     }
 }
 
-/// solidcraft#36572: of a stair's eight corner rounds, of radii 8 to 1 in the profile's order, the
-/// one of radius 1 closes first, though the kernel looks at it last: leaning in 45°, at 1.
+/// solidcraft#36572: of the half-round ends of eight tabs, of radii 8 to 1 in the profile's order,
+/// the one of radius 1 closes first, though the kernel looks at it last: leaning in 45°, at 1.
 #[test]
 fn a_draft_that_closes_many_rounds_names_the_smallest() {
-    let mut stair = vec![line([0.0; 3], [160.0, 0.0, 0.0])];
-    let mut foot = [160.0, 0.0, 0.0];
-    for (step, radius) in (1..=8).zip((1..=8).rev()) {
-        let (radius, top) = (f64::from(radius), 20.0 * f64::from(step));
-        let center = [foot[0] - radius, top - radius, 0.0];
-        stair.push(line(foot, [foot[0], center[1], 0.0]));
-        stair.push(Curve::Arc { center, axis: Z, reference: [1.0, 0.0, 0.0], radius, start: 0.0, end: FRAC_PI_2 });
-        foot = [foot[0] - 20.0, top, 0.0];
-        stair.push(line([center[0], top, 0.0], foot));
+    let mut comb = vec![line([0.0; 3], [40.0, 0.0, 0.0])];
+    let mut foot = [40.0, 0.0, 0.0];
+    for (tab, radius) in (0..8).zip((1..=8).rev()) {
+        let (radius, middle) = (f64::from(radius), 10.0 + 20.0 * f64::from(tab));
+        comb.push(line(foot, [40.0, middle - radius, 0.0]));
+        comb.extend(half_round_tab([40.0, middle], 10.0, radius));
+        foot = [40.0, middle + radius, 0.0];
     }
-    stair.push(line(foot, [0.0; 3]));
-    let build = |distance: f64| extrude(&stair, Z, distance, 0.25 * PI, DraftCorner::Curvature, true);
+    let top = [40.0, 160.0, 0.0];
+    comb.extend([line(foot, top), line(top, [0.0, 160.0, 0.0]), line([0.0, 160.0, 0.0], [0.0; 3])]);
+    let build = |distance: f64| extrude(&comb, Z, distance, 0.25 * PI, DraftCorner::Curvature, true);
     let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = build(20.0) else { panic!("built") };
     assert_eq!(c.part, crate::sweeps::ClosingPart::Arc);
     assert!((c.depth - 1.0).abs() < 1e-6 && c.size.is_some_and(|r| (r - 1.0).abs() < 1e-6), "{c:?}");
