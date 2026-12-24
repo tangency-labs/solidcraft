@@ -19,7 +19,7 @@ def ask(name):
     """Asks a test program for its tests, as nextest does; it hangs as often as the plan says."""
     hangs = open("log").read().count("asked " + name + " ") < plan.get("stuck", {}).get(name, 0)
     if name in plan.get("stuck", {}): log("asked " + name + " " + ("hangs" if hangs else "answers"))
-    code = subprocess.run([sys.executable, "-c", "import sys, time; time.sleep(float(sys.argv[-1]))", "--list", "--format", "terse", "30" if hangs else "0"]).returncode
+    code = subprocess.run([sys.executable, "-c", "import sys, time; time.sleep(float(sys.argv[-1]))", "--list", "--format", "terse", "30" if hangs else str(plan.get("slow", {}).get(name, 0))]).returncode
     if code: sys.exit(104)
 if a[0] == "metadata":
     print("{}")
@@ -77,6 +77,11 @@ class EarlyTests(unittest.TestCase):
             with open(f"{d}/bin/cargo", "w", encoding="utf-8") as f:
                 f.write(CARGO)
             os.chmod(f"{d}/bin/cargo", stat.S_IRWXU)
+            if "slow" in plan:  # writing the threads down takes longer than the slow program
+                for name, text in (("gdb", "sleep 3"), ("sudo", 'shift; exec "$@"')):
+                    with open(f"{d}/bin/{name}", "w", encoding="utf-8") as f:
+                        f.write(f"#!/bin/sh\n{text}\n")
+                    os.chmod(f"{d}/bin/{name}", stat.S_IRWXU)
             open(f"{d}/.config/nextest.toml", "w", encoding="utf-8").close()
             with open(f"{d}/plan.json", "w", encoding="utf-8") as f:
                 json.dump({"built": BUILT, "real": listing(*ALL), **plan}, f)
@@ -225,6 +230,13 @@ class EarlyTests(unittest.TestCase):
         for name in ("early", "late", "all"):
             code, log, _ = self.go(listing(*ALL), self.HANGS, wait=True, stuck={name: 9})
             self.assertEqual((code, [x for x in log if x.startswith("asked")]), (104, [f"asked {name} hangs"] * 2), self.out)
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_program_that_answers_while_it_is_shown_keeps_its_first_result(self):
+        for name in ("early", "late"):
+            code, log, reports = self.go(listing(*ALL), self.HANGS, wait=True, slow={name: 2.5}, **{name: 100})
+            self.assertEqual((code, reports, [x.split()[1] for x in log if x.startswith("run ")]), (100, sorted(ALL), ["early", "late"]), self.out)
+            self.assertEqual((self.out.count("did not list its tests in 1 seconds"), self.out.count("starting it once more")), (1, 0), name)
 
     def test_save_keeps_the_real_list(self):
         self.assertEqual(self.go(what=("save",))[0], 0)

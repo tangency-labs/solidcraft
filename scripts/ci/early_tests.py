@@ -46,6 +46,8 @@ LIST = "target/.test-binaries.json"
 PARTS = "target/nextest/parts"
 KINDS = ["--workspace", "--lib", "--bins", "--tests"]
 TESTS_FAILED = 100
+# nextest's code when a test program did not give its list. No test has run then.
+LIST_FAILED = 104
 # How nextest asks a test program for its tests.
 ASK = ["--list", "--format", "terse"]
 
@@ -211,15 +213,16 @@ class Nextest:
         for again in (True, False):
             if not self.hangs():
                 return
-            self.process.wait()
+            code = self.process.wait()
             with self.lock:
-                if self.stopped or not again:
+                # With any other code tests may have run: that result stands.
+                if self.stopped or not again or code != LIST_FAILED:
                     return
                 say("starting it once more")
                 self.process = subprocess.Popen(self.command, **self.how)
 
     def hangs(self):
-        """Waits for the end. True when a test program hung; it is stopped then, which ends nextest."""
+        """Waits for the end. True when a test program hung and was stopped, which ends nextest."""
         since = {}
         while True:
             try:
@@ -233,12 +236,15 @@ class Nextest:
             for pid in stuck:
                 print(f"::warning title=A test program hung::{programs[pid]} did not list its tests in {self.limit:g} seconds", flush=True)
                 show_threads(pid)
-            for pid in stuck:
+            # One that answered while its threads were written down only was slow: it goes on.
+            killed = False
+            for pid in set(stuck) & asked(self.process.pid).keys():
                 try:
                     os.kill(pid, signal.SIGKILL)
+                    killed = True
                 except ProcessLookupError:
                     pass
-            if stuck:
+            if killed:
                 return True
 
     def wait(self):
