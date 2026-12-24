@@ -468,6 +468,12 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// For a numbered edge link: a digest of the sketch planes that placed its source when the
+    /// link was last read, set only when nothing in the history turns a body. While the design
+    /// still gives the same digest, the direction the link holds tells which edge its number
+    /// meant (#37144). None: the edge is taken by its number alone, as in an older design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_planes: Option<String>,
 }
 
 /// Most members one link may leave out.
@@ -534,6 +540,7 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            read_planes: None,
         }
     }
 }
