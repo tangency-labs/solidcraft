@@ -2370,11 +2370,13 @@ mod tests {
         .is_none());
     }
 
-    /// Two triple knots 2e-9 apart leave four control points within 1e-7 of each other: the
-    /// isocurve would hold a piece too short to be a curve, so the general intersector traces the
-    /// section. One triple knot, a true corner of the profile, keeps the exact isocurve.
+    /// Two triple knots 2e-9 apart leave four control points within 1e-7 of each other, a piece too
+    /// short to be a curve. The section is the isocurve without it: the same points as before away
+    /// from the two breaks. One triple knot, a true corner of the profile, and two that turn a corner
+    /// together keep the isocurve as it is. Two double knots are no full breaks, so the general
+    /// intersector traces that section.
     #[test]
-    fn a_profile_with_two_breaks_a_hair_apart_defers_and_one_break_does_not() {
+    fn a_profile_with_two_breaks_a_hair_apart_loses_the_piece_between_them() {
         use crate::nurbs::math::CPoint;
         use crate::surface::plane::spline_section;
 
@@ -2450,7 +2452,49 @@ mod tests {
             1.,
             1.,
         ];
-        assert!(section(&hair, &knots).is_none());
+        let holds_a_piece = |s: &SurfaceIntersection| {
+            let CurveKind::BSpline(c) = s.curves_3d[0].kind() else {
+                panic!("the section is a spline");
+            };
+            c.has_internal_pole(&k, 1e-7).unwrap()
+        };
+        let cut = section(&hair, &knots).unwrap();
+        assert_eq!(cut.curves_3d.len(), 1);
+        assert!(!holds_a_piece(&cut));
+        assert!(cut.deviations[0] < 1.5e-7, "{}", cut.deviations[0]);
+        // each half is a cubic Bezier piece, here at its middle
+        for (t, x, y) in [(0.25, -1.5, 0.375), (0.75, 1.5, -0.375)] {
+            let at = cut.curves_3d[0].evaluate_point(&k, t).unwrap();
+            assert!(at.distance(Vec3::new(x, y, 0.0)) < 2e-7, "{t}: {at:?}");
+        }
+        let mut turned = hair;
+        turned[7] = (1e-7, 1.0);
+        assert!(holds_a_piece(&section(&turned, &knots).unwrap()));
+        let double = [
+            (-3.0, 0.0),
+            (-2.0, 1.0),
+            (0.0, 0.0),
+            (3e-8, 0.0),
+            (6e-8, 0.0),
+            (9e-8, 0.0),
+            (2.0, -1.0),
+            (3.0, 0.0),
+        ];
+        let double_knots = [
+            0.,
+            0.,
+            0.,
+            0.,
+            0.5,
+            0.5,
+            0.500_000_002,
+            0.500_000_002,
+            1.,
+            1.,
+            1.,
+            1.,
+        ];
+        assert!(section(&double, &double_knots).is_none());
     }
 
     #[test]
