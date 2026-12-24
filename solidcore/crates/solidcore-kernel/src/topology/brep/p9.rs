@@ -4030,6 +4030,47 @@ mod tests {
         );
     }
 
+    /// A ray that meets a cylinder's wall 8 degrees from its tangent does not meet it clearly; one
+    /// straight at the wall does, and so does one that runs almost along the flat end
+    /// (tangency-labs/solidcraft#38764). The clear rays find the outside of the cylinder from a
+    /// point beside it.
+    #[test]
+    fn a_ray_almost_along_a_curved_wall_is_not_a_clear_one() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0)
+                .unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let along = 10.0 * det::cos(8.0 * std::f64::consts::PI / 180.0);
+        for (start, direction, clear) in [
+            ([-30.0, along, 9.0], [1.0, 0.0, 0.0], false),
+            ([-30.0, 1.0, 9.0], [1.0, 0.0, 0.0], true),
+            ([-30.0, 1.0, 22.0], [1.0, 0.0, -2.0 / 31.0], true),
+        ] {
+            let ([x, y, z], [dx, dy, dz]) = (start, direction);
+            let (start, ray) = (Point3::new(x, y, z), Vec3::new(dx, dy, dz));
+            let ray = ray.unitize().unwrap();
+            let tolerance = b.tolerance();
+            let hit = query
+                .ray_fire_live(&k, &mut b, start, ray, tolerance, None)
+                .unwrap();
+            assert_eq!(hit.region, outside, "{start:?}");
+            assert_eq!(
+                meets_clearly(&k, &b, &hit, ray).unwrap(),
+                Some(clear),
+                "{start:?}"
+            );
+        }
+        let edges = brep_edges(&b).unwrap();
+        let start = Point3::new(30.0, 30.0, 40.0);
+        assert_eq!(
+            region_by_a_clear_ray(&k, &query, &mut b, &edges, &[0.12345, 0.56789], start).unwrap(),
+            outside
+        );
+    }
+
     /// A UV trim curve that cannot be split does not leave the edge split half done
     /// (review of #16956): the split of a box edge whose uses carry trim curves on a
     /// face without surface (the trim split's `NER` on the surface) completes, with the new

@@ -2493,6 +2493,7 @@ mod leaning_common_saved;
 mod leaning_loft_shell_saved;
 mod leg_foot_cut_saved;
 mod loft_ring;
+mod loft_shell_inside_out_saved;
 mod loft_spacing;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
