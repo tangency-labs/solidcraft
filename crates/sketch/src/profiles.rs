@@ -5145,19 +5145,47 @@ mod tests {
     /// there, 6.1 × 11.4 = 69.54 mm².
     #[test]
     fn a_block_cut_across_by_two_nearly_equal_splines_keeps_its_whole_area() {
+        block_cut_by_splines_is_whole(
+            (6.1, 11.4),
+            0.0,
+            |mid| vec![(0.0, 2.4278404855498823), mid, (6.1, 7.559524041385483)],
+            [(5.713849575639537, 8.000973872429345), (5.713604877947306, 8.001531955696132)],
+        );
+    }
+
+    /// Two splines a millionth of a millimetre apart that bulge past a side of the block: the area
+    /// between the side and the bulge (the natural spline through the points, integrated) is there
+    /// beside the block's own.
+    #[test]
+    fn a_block_cut_by_two_splines_on_each_other_keeps_the_bulge_past_its_side() {
+        block_cut_by_splines_is_whole(
+            (73.0, 115.387),
+            19.6071,
+            |mid| vec![(0.0, 18.468261547693896), mid, (73.0, 65.33709742711237)],
+            [(68.44795499792092, 20.229609503643328), (68.44795424288034, 20.229608581300834)],
+        );
+        block_cut_by_splines_is_whole(
+            (2.057, 11.841),
+            1.0987,
+            |mid| vec![(0.0, 4.272685130181992), mid, (2.057, 8.287086265432842)],
+            [(0.3817019714084605, 9.569262598292115), (0.38170267054068285, 9.569262536827695)],
+        );
+    }
+
+    fn block_cut_by_splines_is_whole((w, h): (f64, f64), bulge: f64, through: impl Fn((f64, f64)) -> Vec<(f64, f64)>, mids: [(f64, f64); 2]) {
         let mut sk = Sketch::new();
         let at = |sk: &mut Sketch, x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
-        let corners = [(0.0, 0.0), (6.1, 0.0), (6.1, 11.4), (0.0, 11.4)].map(|(x, y)| at(&mut sk, x, y));
+        let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| at(&mut sk, x, y));
         for k in 0..4 {
             sk.add_line_pts(corners[k], corners[(k + 1) % 4], None).unwrap();
         }
-        for mid in [(5.713849575639537, 8.000973872429345), (5.713604877947306, 8.001531955696132)] {
-            let pts = [(0.0, 2.4278404855498823), mid, (6.1, 7.559524041385483)].map(|(x, y)| at(&mut sk, x, y)).to_vec();
+        for mid in mids {
+            let pts = through(mid).into_iter().map(|(x, y)| at(&mut sk, x, y)).collect();
             sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
         }
         let found = find_profiles(&sk);
         let area: f64 = found.iter().map(|p| p.area).sum();
-        assert!((area - 6.1 * 11.4).abs() < 1e-3, "{area} in {} areas", found.len());
+        assert!((area - w * h - bulge).abs() < 1e-3, "{area} for {} in {} areas", w * h + bulge, found.len());
     }
 
     /// #38165: a side drawn twice, a few hundredths of a millimetre apart and split at other
