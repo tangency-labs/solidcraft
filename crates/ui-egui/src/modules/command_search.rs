@@ -48,6 +48,8 @@ pub fn score(q: &str, s: &str) -> u32 {
 /// Words people look for a command by that its name doesn't hold (file formats, what it is for).
 fn keywords(id: &str) -> &'static str {
     match id {
+        "annotation.frame.add" => "pmi product and manufacturing information iso gps gd&t gdt geometric tolerance feature control frame",
+        "annotation.datum.add" => "pmi product and manufacturing information iso gps gd&t gdt datum feature",
         "file.save_mesh" => "export stl 3mf mesh 3d print printing slicer",
         "file.export" => "export stl 3mf obj step urdf sdf gazebo mjcf mujoco mesh 3d print",
         "file.export_step" => "stp cad",

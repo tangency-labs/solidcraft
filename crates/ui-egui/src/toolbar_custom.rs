@@ -223,6 +223,12 @@ impl ToolbarCustom {
         if version < 3 {
             self.migrate_render_tabs();
         }
+        // The model panel changed its name. Preserve explicit removals, pins and menu order.
+        for orders in [&mut self.panels, &mut self.menus] {
+            if let Some(ids) = orders.remove(&key("ANNOTATE", "GD&T")) {
+                orders.entry(key("ANNOTATE", "PMI")).or_insert(ids);
+            }
+        }
         let defaults = ui_kit::app_bar_items::Layout::default_for(self.quick_access.iter().map(String::as_str));
         self.app_bar = v.get("app_bar").map_or_else(|| defaults.clone(), |v| ui_kit::app_bar_items::Layout::from_value(v, &defaults));
     }
@@ -1108,6 +1114,22 @@ mod migration_tests {
             assert_eq!(ids(&panel_lists(tab)), ids(&fresh), "{tab}");
             assert_eq!(ids(&panel_lists(tab)), ids(&fresh), "{tab}, kept");
         }
+    }
+
+    #[test]
+    fn pmi_keeps_model_pins_and_menu_order_without_changing_drawings() {
+        let mut custom = ToolbarCustom::default();
+        custom.load(&json!({
+            "version": 4,
+            "panels": {"DESIGN/ANNOTATE/GD&T": [], "DESIGN/DRAWING ANNOTATE/GD&T": ["drawing.gdt"]},
+            "menus": {"DESIGN/ANNOTATE/GD&T": ["annotation.datum.add", "annotation.frame.add"]}
+        }));
+        assert!(custom.panels["DESIGN/ANNOTATE/PMI"].is_empty());
+        assert_eq!(custom.panels["DESIGN/DRAWING ANNOTATE/GD&T"], ["drawing.gdt"]);
+        assert_eq!(custom.menus["DESIGN/ANNOTATE/PMI"], ["annotation.datum.add", "annotation.frame.add"]);
+        let mut reloaded = ToolbarCustom::default();
+        reloaded.load(&custom.prefs());
+        assert_eq!(custom, reloaded);
     }
 
     #[test]

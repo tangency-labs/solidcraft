@@ -329,7 +329,7 @@ pub const SECTIONS: &[Section] = &[
     // The sheet is a drawing's one plane; the model's are made and chosen first, as a sketch's is.
     Section { tab: "ANNOTATE", panel: "PLANE", promoted: 1, ids: &["annotation.plane.add"] },
     Section { tab: "ANNOTATE", panel: "MEASURE", promoted: 1, ids: &["sketch.dimension"] },
-    Section { tab: "ANNOTATE", panel: "GD&T", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
+    Section { tab: "ANNOTATE", panel: "PMI", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
     Section { tab: "ANNOTATE", panel: "NOTES", promoted: 1, ids: &["note.add"] },
     // Freehand marks on the model (owner 2026-12-07: the 3D Brush moves here from the sketch tabs).
     Section { tab: "ANNOTATE", panel: "MARKUP", promoted: 1, ids: &["sketch.brush_3d"] },
@@ -564,7 +564,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("annotation.cancel", "Cancel"),
     ("annotation.datum.add", "Datum"),
     ("annotation.finish", "Finish"),
-    ("annotation.frame.add", "GD&T"),
+    ("annotation.frame.add", "Tolerance"),
     ("annotation.plane.add", "Plane"),
     ("appearance.assign", "Appearance"),
     ("assemble.begin", "Start"),
@@ -844,7 +844,7 @@ pub fn placements(id: &str) -> Vec<Placement> {
                             "DRAWING REVIEW" => "Review",
                             tab => tab,
                         }),
-                        group: word_cased(section.panel),
+                        group: if section.panel == "PMI" { "PMI".into() } else { word_cased(section.panel) },
                         label: if in_menu { command.label } else { ribbon_button_label(command) }.into(),
                         in_menu,
                     });

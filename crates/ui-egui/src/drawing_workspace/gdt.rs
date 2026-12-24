@@ -945,11 +945,16 @@ fn datum_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
 fn standard_field(ui: &mut egui::Ui, standard: Standard) -> Option<&'static str> {
     ui.separator();
     let rows = [
-        ui_kit::SearchChoice { value: "asme", label: tr!("ui.drawing_gdt.standard_asme"), aliases: &["ansi", "y14.5", "us"], ..Default::default() },
+        ui_kit::SearchChoice {
+            value: "asme",
+            label: tr!("ui.drawing_gdt.standard_asme"),
+            aliases: &["ansi", "y14.5", "us", "gd&t", "gdt"],
+            ..Default::default()
+        },
         ui_kit::SearchChoice {
             value: "iso",
             label: tr!("ui.drawing_gdt.standard_iso"),
-            aliases: &["1101", "5459", "en", "din"],
+            aliases: &["1101", "5459", "en", "din", "gps", "iso gps"],
             ..Default::default()
         },
     ];

@@ -1756,22 +1756,23 @@ mod tests {
         );
     }
 
-    /// The model's Annotate tab mirrors the drawing's (its GD&T group, then Notes) and ends with
+    /// The model's Annotate tab mirrors the drawing's (its PMI group, then Notes) and ends with
     /// Finish and Cancel; Inspect has no Annotate group. A tool on the tab enters Annotate mode on
     /// the plane the view faces, and Finish leaves it with what it did as one undo step.
     #[test]
     fn the_annotate_tab_mirrors_the_drawings_and_its_tools_enter_annotate_mode() {
-        assert_eq!(panels("ANNOTATE"), ["PLANE", "MEASURE", "GD&T", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
+        assert_eq!(panels("ANNOTATE"), ["PLANE", "MEASURE", "PMI", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
         // The 3D Brush is on the Annotate tab only, out of the sketch tabs.
         let brush: Vec<_> = SECTIONS.iter().filter(|s| s.ids.contains(&"sketch.brush_3d")).map(|s| (s.tab, s.panel)).collect();
         assert_eq!(brush, [("ANNOTATE", "MARKUP")]);
         assert!(!panels("INSPECT").contains(&"ANNOTATE"), "Inspect › Annotate is gone");
         let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
-        let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
+        let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "PMI").map(|s| s.ids.len());
         assert_eq!(drawing, model, "the same GD&T tools, in the same order");
         let labels: Vec<_> =
             ["annotation.frame.add", "annotation.datum.add"].iter().map(|id| RIBBON_LABELS.iter().find(|(c, _)| c == id).map(|(_, l)| *l)).collect();
-        assert_eq!(labels, [Some("GD&T"), Some("Datum")], "the drawing's names");
+        assert_eq!(labels, [Some("Tolerance"), Some("Datum")]);
+        assert_eq!(tab_name("PMI"), "PMI");
         let note = |id: &str| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l);
         assert_eq!(note("note.add"), note("drawing.note"), "Note, as the drawing says it");
         let mut h = crate::scenario::Harness::new();

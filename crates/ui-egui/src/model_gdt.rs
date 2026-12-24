@@ -1,5 +1,5 @@
 //! The model's GD&T tools (RFC 0025, S1c): Feature Control Frame and Datum Feature, on the Annotate
-//! tab's GD&T group, place frames and datums on the model as the drawing's tools place them on a
+//! tab's PMI group, place frames and datums on the model as the drawing's tools place them on a
 //! sheet, with the model's own controls.
 //!
 //! - Any tool on the Annotate tab enters Annotate mode (`annotation.begin`) on the plane the view
