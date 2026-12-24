@@ -147,3 +147,24 @@ fn a_half_wall_never_leaves_a_pocket_solid() {
         }
     }
 }
+
+/// A 22 x 24 x 11 block, shelled 2 with the top open, with a closed hollow of 10 x 6 x 3 that a
+/// slot of 2 x 11 x 2 from the back touches along one edge only (x = 14, z = 6). The hollow made
+/// through the moved faces lost the walls round the closed one: 2896 for 3592 by hand. The shell is
+/// right or refused, and a wall a hundredth thinner or thicker is as it was.
+#[test]
+fn a_closed_hollow_touching_a_slot_along_an_edge_keeps_its_walls() {
+    let part = cut(
+        ([0.0; 3], [22.0, 24.0, 11.0]),
+        &[
+            ([4.0, 11.0, 6.0], [10.0, 6.0, 3.0]),
+            ([14.0, 13.0, 4.0], [2.0, 11.0, 2.0]),
+        ],
+    );
+    for (wall, right) in [(1.99, 3574.359), (2.0, 3592.0), (2.01, 3605.505)] {
+        match shelled(&part, [11.4, 12.4, 11.0], wall) {
+            Ok(got) => assert!((got - right).abs() < 1e-3, "{wall}: {got}, right {right}"),
+            Err(e) => assert!(wall == 2.0, "{wall}: refused: {e:?}"),
+        }
+    }
+}
