@@ -273,25 +273,27 @@ fn a_sloped_step_s_foot_is_rounded_onto_the_round_above_it() {
     assert!((built - 10_323.685).abs() < 0.15, "{built}");
 }
 
-/// A hole of radius 0.294 down through a low step 0.361 behind its wall, both long edges of the wall
-/// rounded by 6.252. The round at the foot can't be built with the floor carried on, and with the
-/// wall carried on it was kept only beside the wall's flat part, 25.4 mm³ too much with no message.
-/// It is refused, and the part stays as it was.
+/// A block's front edge and the foot of a wall 4.209 behind it, both rounded by 2.315: the floor
+/// left between them is flat for 1.894, less than the foot's round is wide. That round is kept as
+/// far as the flat floor goes, with a step of 0.04 there, as in every version so far. It is neither
+/// refused nor swapped for one built with the wall carried on, which is further off.
 #[test]
-fn a_hole_beside_a_step_s_top_round_does_not_cut_the_foot_s_round_off() {
+fn a_foot_s_round_on_a_strip_beside_a_rounded_edge_ends_with_the_strip() {
+    let (w, h, r) = (4.209_f64, 5.578_f64, 2.315_f64);
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
-    run(
-        &mut s,
-        "solid.box",
-        json!({"corner": [0, 7.451, 10], "length": 30, "width": 12.549, "height": 8.243, "operation": "join", "targets": ["A"]}),
-    );
-    run(
-        &mut s,
-        "solid.cylinder",
-        json!({"radius": 0.294, "height": 60, "base": [17, 8.106, -20], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}),
-    );
-    let before = volume(&mut s);
-    assert!(s.execute("solid.fillet", &json!({"edges": [[5, 7.451, 10], [5, 7.451, 18.243]], "radius": 6.252})).is_err());
-    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+    run(&mut s, "solid.box", json!({"corner": [0, w, 10], "length": 30, "width": 20.0 - w, "height": h, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 10], [5, w, 10]], "radius": r}));
+    // the foot's round in strips from the flat floor's end at `r` to the wall
+    let strips = 200_000_u32;
+    let width = (w - r) / f64::from(strips);
+    let foot: f64 = (0..strips)
+        .map(|i| {
+            let y = r + (f64::from(i) + 0.5) * width - (w - r);
+            (r - (r * r - y * y).sqrt()) * width
+        })
+        .sum();
+    let expected = 30.0 * (200.0 + (20.0 - w) * h - r * r * (1.0 - PI / 4.0) + foot);
+    let built = volume(&mut s);
+    assert!((built - expected).abs() < 1e-3, "{built} against {expected}");
 }

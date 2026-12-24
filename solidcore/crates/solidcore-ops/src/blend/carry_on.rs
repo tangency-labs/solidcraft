@@ -9,6 +9,8 @@
 //! itself; this module holds the order of the steps and what each keeps. It computes no
 //! geometry of its own.
 
+use std::cell::Cell;
+
 use cad_geom::Aabb3;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
@@ -125,6 +127,8 @@ pub trait CarryOnOps {
         joined: &Self::Body,
         history: bool,
     ) -> Result<bool, Self::Error>;
+    /// Whether `refused`, a blend's error, says that the blend would lose a hole or a boss.
+    fn loses_a_feature(&self, refused: &Self::Error) -> bool;
 }
 
 /// Why a step of [`carry_on`] or [`fill_past_rim`] failed.
@@ -246,6 +250,12 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
 /// ([`fills_behind_other`]), gives way to the next. `Ok(None)` where no face builds and none
 /// failed at a later step.
 ///
+/// A face that turns away before the blend's contact line ([`CarriedFace::cut_short`], the last of
+/// `found`) keeps a blend that stops in a step there. A blend that rolled off the other face's edge
+/// is no better, so it gives way to such a face too. After one that would lose a hole or a boss
+/// ([`CarryOnOps::loses_a_feature`]) or fill one behind the other face, no such face is tried: its
+/// blend would leave the hole and be wrong beside it (solidcraft#38441, #38511).
+///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
 pub fn carry_on<O: CarryOnOps>(
@@ -255,6 +265,8 @@ pub fn carry_on<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
+    let last_resort = found.iter().any(|c| c.cut_short);
+    let loses = Cell::new(false);
     // `Err(None)`: the face does not apply.
     let carry = |c: &CarriedFace| -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
         let plane = Plane {
@@ -280,10 +292,16 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
+        let rounded = blend(&carried).map_err(|refused| {
+            loses.set(loses.get() || ops.loses_a_feature(&refused));
+            None
+        })?;
         let rolled_onto_other = ops
             .rolled_off_other_face(c, &carried, &rounded)
             .map_err(failed("checking the rolled face"))?;
+        if rolled_onto_other && last_resort && !c.cut_short {
+            return Err(None);
+        }
         let what = "cutting the carried-on body from the blended one";
         let fill = ops
             .boolean(&rounded, &carried, CarryOnBool::Cut)
@@ -357,6 +375,7 @@ pub fn carry_on<O: CarryOnOps>(
             }
         };
         if added.is_some_and(|added| fills_behind_other(ops, c, &added, room.room)) {
+            loses.set(true);
             return Err(None);
         }
         let joined = ops
@@ -384,6 +403,9 @@ pub fn carry_on<O: CarryOnOps>(
     };
     let mut first = None;
     for c in found {
+        if c.cut_short && loses.get() {
+            break;
+        }
         match carry(c) {
             Ok(b) => return Ok(Some(b)),
             Err(None) => {}

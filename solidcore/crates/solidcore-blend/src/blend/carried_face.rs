@@ -95,6 +95,10 @@ pub struct CarriedFace {
     /// Where the other face, a plane, runs on smoothly into a face that turns back behind its
     /// plane (a round of the wall's top edge).
     pub other_turns: Option<TurnsBack>,
+    /// Whether the face itself turns back behind its plane before the round's contact line: the
+    /// round then rolls on over what it turns into, and what is kept over this face's outline ends
+    /// short of that, in a step. Such a face is the last resort.
+    pub cut_short: bool,
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -512,7 +516,8 @@ fn turns_back(
 }
 
 /// The flat faces of the straight concave edge `e` that a round of radius `radius` can be
-/// carried on past, each with its slab: the face of the edge's blend edge use first. None
+/// carried on past, each with its slab: the face of the edge's blend edge use first, but one
+/// that turns away before the contact line ([`CarriedFace::cut_short`]) last. None
 /// where the construction does not apply: an edge that is not a straight line between two
 /// vertices, not between two faces, or not concave; a face of it that is not planar; an end
 /// of the edge without a planar face that ends the round for that face ([`end_trace`]); ends
@@ -593,15 +598,10 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         let cos = normal.dot(other).clamp(-1.0, 1.0);
         let half_tan = ((1.0 - cos) / (1.0 + cos).max(f64::MIN_POSITIVE)).sqrt();
         let need = radius * half_tan.max(1.0);
-        // a face that turns back before the contact line: the round rolls on over what it turns
-        // into, and carried on it would be kept only as far as the flat part (solidcraft#38511)
         let off = normal.cross(along);
         let off = if off.dot(other) < 0.0 { -off } else { off };
-        if turns_back(k, b, (face, e), origin, [normal, off], tol)?
-            .is_some_and(|t| t.from < radius * half_tan)
-        {
-            continue;
-        }
+        let cut_short = turns_back(k, b, (face, e), origin, [normal, off], tol)?
+            .is_some_and(|t| t.from < radius * half_tan);
         let Some(outline) = slab_outline(length, at_start, at_end, need, reach)? else {
             continue;
         };
@@ -628,8 +628,10 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
+            cut_short,
         });
     }
+    out.sort_by_key(|c| c.cut_short);
     Ok(out)
 }
 
