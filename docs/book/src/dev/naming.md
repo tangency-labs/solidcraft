@@ -120,7 +120,7 @@ sketch is next edited.
 
 A Sweep, Surface Sweep or Pipe along the edges of a body (`path_body`, `path_edges`) keeps the name
 of each edge in the feature's `edge_names`, as a blend does, and finds the edge by it
-(`naming::locate_projected_edge`) before it reads the point: an edge an earlier feature moved by
+(`name_lookup::locate_projected_edge`) before it reads the point: an edge an earlier feature moved by
 more than a pick reaches is still the edge the path follows (#35212). A name that finds no edge
 leaves the point to find it, and a path saved without names reads its points as it always did.
 
