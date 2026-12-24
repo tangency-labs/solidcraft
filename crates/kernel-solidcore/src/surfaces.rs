@@ -4129,7 +4129,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
 /// sketch curve of its path.
 fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) -> Result<(Vec<crate::PathSeg>, Vec<bool>)> {
     match sec {
-        SpaceLoftSection::Edges { .. } => return Err(invalid("a body edge section takes no connectors")),
+        SpaceLoftSection::Edges { .. } => Err(invalid("a body edge section takes no connectors")),
         SpaceLoftSection::Planar { plane, segs } => {
             checked_planar_space_section(plane, segs)?;
             let joined = (0..segs.len()).map(|i| i > 0 && joins.get(k).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();

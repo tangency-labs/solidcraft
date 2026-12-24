@@ -3051,7 +3051,8 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
 }
 
 /// A guided blend is a curve network, with the original guide curves crossing the
-/// sections. Its Hermite conditions enforce continuity where the guides meet the supports.
+/// sections. The network fitter samples the G1/G2 derivative residuals within each span.
+/// The whole-edge position bound does not certify tangent or curvature error between samples.
 fn guided_continuity_loft(
     doc: &Document,
     st: &ModelState,
