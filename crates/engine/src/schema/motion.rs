@@ -33,16 +33,16 @@ pub struct FindLimitsParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub occurrences: Option<Vec<PartRef>>,
-    /// The parts that stay: each of `occurrences` is checked only against these.
+    /// Check the selected occurrences against these parts, or "*" for the rest of the design.
     #[serde(default)]
-    pub against: Option<Vec<PartRef>>,
+    pub against: Option<Against>,
     /// Check the pairs of the design's contact sets instead (not with `occurrences`).
     #[serde(default)]
     pub contact_sets: Option<bool>,
-    /// Pairs left out: `[a, b]`, each an occurrence's id or name; a pair of bodies is left out
-    /// when one is under `a` and the other under `b`. Default: none.
+    /// Pairs left out: `[a, b]`, each an occurrence id or name (all bodies under it)
+    /// or a placed body name. Occurrence names take precedence. Default: none.
     #[serde(default)]
-    pub exclude_pairs: Option<Vec<[PartRef; 2]>>,
+    pub exclude_pairs: Option<Vec<[ExcludeRef; 2]>>,
 }
 
 /// A joint by its id (a number) or its name.
@@ -86,6 +86,42 @@ impl JsonSchema for PartRef {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"description": "An occurrence's id (a number) or its name.", "type": ["number", "string"]})
+    }
+}
+
+/// A checked part list or the rest of the assembly.
+#[derive(Debug)]
+pub struct Against;
+
+impl<'de> Deserialize<'de> for Against {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if value != "*" {
+            occurrence_list::<D::Error>(value)?;
+        }
+        Ok(Against)
+    }
+}
+
+impl JsonSchema for Against {
+    fn schema_name() -> Cow<'static, str> {
+        "Against".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({"anyOf": [generator.subschema_for::<PartList>(), {"type": "string", "enum": ["*"]}]})
+    }
+}
+
+/// One side of a motion check's excluded pair.
+#[derive(Debug, Deserialize)]
+pub struct ExcludeRef(PartRef);
+
+impl JsonSchema for ExcludeRef {
+    fn schema_name() -> Cow<'static, str> {
+        "ExcludeRef".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "An occurrence id or name, or a placed body name.", "type": ["number", "string"]})
     }
 }
 
@@ -183,6 +219,11 @@ pub struct FindLimitsResult {
     pub touching_at_start: Vec<[String; 2]>,
     /// Pairs of those already passing into each other, deeper than a touch.
     pub overlapping_at_start: Vec<Overlap>,
+    /// Pairs of bodies declared intended, for the session (`inspect.interference`'s
+    /// `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`):
+    /// not checked, so they never stop the search. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<super::motion_analysis::DeclaredPair>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -309,7 +350,7 @@ impl JsonSchema for PartList {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Occurrences, each by id (a number) or name; not the root.",
+            "description": "Occurrences by id or name, or 0 or root for the top-level bodies.",
             "type": "array",
             "items": {"type": ["number", "string"]},
             "maxItems": MAX_OCCURRENCES
@@ -628,7 +669,7 @@ fn study_key_problem(key: &Value) -> Option<String> {
     if !matches!(key.get("joint"), Some(Value::Number(_) | Value::String(_))) {
         return Some("`joint` must be an id or a name".into());
     }
-    // The handler reads an index that isn't a whole number as 0; the contract refuses it.
+    // The handler refuses an index that isn't a whole number of 0 or more, as the contract does.
     if key.get("index").is_some_and(|i| i.as_u64().is_none()) {
         return Some("a key's `index` must be a whole number of 0 or more".into());
     }
