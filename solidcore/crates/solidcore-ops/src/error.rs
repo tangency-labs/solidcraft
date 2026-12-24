@@ -1016,6 +1016,10 @@ impl Error {
             Error::OffsetRefused { why, .. } => match why {
                 OffsetRefusal::Phrase { defect: true, .. } => Some(Remedy::Report),
                 OffsetRefusal::Phrase { class, .. } => class.remedy(None),
+                // the kernel's kind `Failed`
+                OffsetRefusal::HollowNotKept { .. } => {
+                    solidcore::error::ErrorKind::Failed.remedy(None)
+                }
                 // a joined offset stopped on the kernel's own fault (its cause's kind a
                 // defect, as the kernel's error is through its cause chain): report it
                 OffsetRefusal::SheetNotJoined {
@@ -1310,6 +1314,12 @@ pub enum OffsetRefusal {
         /// Where the feature's underside, the open face and the tangent face meet.
         at: [f64; 3],
     },
+    /// An inward shell beside a side that closes to nothing and is left out: the hollow is
+    /// lost behind an open face, or is not proved to keep the wall asked for everywhere.
+    HollowNotKept {
+        /// The offset distance asked for (signed, as the shell takes it).
+        distance: f64,
+    },
     /// A closed inset shell at a wall of exactly half a dome's radius (a sphere's cap standing
     /// on a plane): the dome's inset ball, kept as a void of its own above that wall
     /// (solidcraft#22788), touches the main cavity at one point, `at`, so the two voids would
@@ -1541,6 +1551,11 @@ impl std::fmt::Display for OffsetRefusal {
                 down_to_4_places(*x),
                 down_to_4_places(*y),
                 down_to_4_places(*z)
+            ),
+            OffsetRefusal::HollowNotKept { .. } => write!(
+                f,
+                "beside a short side that is left out, the hollow is lost behind an open face, or \
+                 is not proved to keep the wall asked for everywhere"
             ),
             OffsetRefusal::VoidsTouch { face, at: [x, y, z] } => {
                 match face {

@@ -9412,6 +9412,12 @@ fn every_other_offset_refusal_says_why_and_where() {
                 what: Unsoundness::VolumeUndecided,
             },
         ),
+        // no shape is known that reaches this one
+        (
+            O::ShellHollowNotKept { distance: -2.0 },
+            None,
+            R::HollowNotKept { distance: -2.0 },
+        ),
         // a routine's own failure, so far only a phrase: its class, whether it is the kernel's
         // fault, and the kernel's words, as it said them when it arrived as text
         (
