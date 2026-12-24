@@ -189,6 +189,8 @@ mod shell_rib_at_width;
 mod shell_slots_meet;
 #[path = "../shell_touching_corners.rs"]
 mod shell_touching_corners;
+#[path = "../small_arc_walls.rs"]
+mod small_arc_walls;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]

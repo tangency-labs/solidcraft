@@ -1,0 +1,1 @@
+exchange: a circular arc of under about 15 degrees has its middle control point on its circle to rounding, so the wall over it is its cylinder (tangency-labs/solidcore#3800)
