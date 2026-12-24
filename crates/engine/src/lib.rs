@@ -2569,6 +2569,10 @@ pub struct CombBodyPick {
     /// Empty for a root body.
     path: Vec<u64>,
     name: Option<String>,
+    /// How many edges had `name` but for the piece's number.
+    pieces: usize,
+    /// Where it was picked, in the world, and the point of the edge or face there in the
+    /// body's own frame.
     at: Vec3,
     local_at: Option<Vec3>,
 }

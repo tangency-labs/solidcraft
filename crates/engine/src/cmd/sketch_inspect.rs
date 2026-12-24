@@ -136,14 +136,19 @@ type Tooth = (Vec3, f64, Vec3);
 type PickCombs = Vec<(String, Vec<Tooth>)>;
 
 impl CombBodyPick {
-    fn new(body: &ModelBody, path: Vec<u64>, name: Option<&String>, at: Vec3) -> Self {
-        let local_at = solidcraft_doc::mat_inverse(&body.source_transform).map(|m| solidcraft_doc::apply_point(&m, at));
-        Self { body: body.definition_name().into(), path, name: name.filter(|n| !n.is_empty()).cloned(), at, local_at }
+    /// What is picked at `at`; `on` is the point of the picked edge or face itself nearest to it.
+    fn new(body: &ModelBody, path: Vec<u64>, name: Option<&String>, at: Vec3, on: Vec3) -> Self {
+        let local_at = solidcraft_doc::mat_inverse(&body.source_transform).map(|m| solidcraft_doc::apply_point(&m, on));
+        Self { body: body.definition_name().into(), path, name: name.filter(|n| !n.is_empty()).cloned(), pieces: 1, at, local_at }
     }
 
     fn placed_body<'a>(&self, world: &'a ModelState, names: Option<&PlacedNames>) -> Option<&'a ModelBody> {
         let name = match names {
-            Some(names) => names.get(&(self.body.clone(), self.path.clone()))?,
+            Some(names) => names.get(&(self.body.clone(), self.path.clone())).or_else(|| {
+                // A placement moved into another component has a new path that ends in it.
+                let mut moved = names.iter().filter(|((body, path), _)| *body == self.body && path.last() == self.path.last());
+                moved.next().filter(|_| moved.next().is_none()).map(|(_, name)| name)
+            })?,
             None if self.path.is_empty() => &self.body,
             None => return None,
         };
@@ -180,9 +185,20 @@ impl CombPick {
 }
 
 impl CombIssue {
-    /// The target and reason to show in the status line or to a command caller.
+    /// The target and reason to show in the status line.
     pub fn message(&self, locale: solidcraft_ui_text::Locale) -> String {
         locale.format(self.message, &[("pick", &self.pick), ("reason", &self.reason)])
+    }
+
+    /// The same for a command's reply, which is English and needs no catalogue of the window's.
+    fn english(&self) -> String {
+        let pick = &self.pick;
+        match self.message {
+            "inspect.comb_curve_missing" => format!("Sketch curve {pick} can no longer be found."),
+            "inspect.comb_edge_missing" => format!("Edge {pick} can no longer be found."),
+            "inspect.comb_face_missing" => format!("Face {pick} can no longer be found."),
+            _ => format!("The comb for {pick} could not be calculated. {}", self.reason),
+        }
     }
 }
 
@@ -213,7 +229,7 @@ fn pick_teeth(world: &ModelState, pick: &CombPick, body: Option<&ModelBody>, den
             let Some(body) = body.filter(|b| !b.body.is_mesh()) else { return Ok(None) };
             let at = target.point_on_placement(body);
             let edge = if let Some(name) = &target.name {
-                naming::locate_edge(body, name, at).ok().filter(|hit| hit.verified || hit.on_point).map(|hit| hit.edge)
+                named_comb_edge(body, name, target.pieces, at)
             } else {
                 crate::kernel::comb_edge_near(&body.body, at)?.filter(|(d, _)| *d <= unnamed_pick_reach(body)).map(|(_, edge)| edge)
             };
@@ -241,6 +257,34 @@ fn pick_teeth(world: &ModelState, pick: &CombPick, body: Option<&ModelBody>, den
 
 fn unnamed_pick_reach(body: &ModelBody) -> f64 {
     solidcraft_doc::appearance::pick_tolerance(body).min(PICK_REACH)
+}
+
+/// An edge's name without the number that tells apart the pieces of one that is cut in several.
+fn whole_edge_name(name: &str) -> &str {
+    name.rsplit_once('~').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(name, |(whole, _)| whole)
+}
+
+/// How many edges of `body` have `name` but for the piece's number.
+fn edge_pieces(names: &[String], name: &str) -> usize {
+    names.iter().filter(|n| whole_edge_name(n) == whole_edge_name(name)).count()
+}
+
+/// The edge of `body` named `name`, one of `pieces` when it was picked. The pieces of a cut edge
+/// are numbered again when one of them goes, so the piece `at` still lies on comes first, and
+/// the number is read only while there are as many as before.
+fn named_comb_edge(body: &ModelBody, name: &str, pieces: usize, at: Vec3) -> Option<usize> {
+    /// The saved point is on the edge's exact curve, so only rounding takes it off.
+    const ON_EDGE: f64 = 1e-6;
+    let names = naming::edge_names(body);
+    let same = edge_pieces(&names, name);
+    if same == 0 {
+        // Saved by a name its faces had before.
+        return naming::locate_edge(body, name, at).ok().filter(|hit| hit.verified).map(|hit| hit.edge);
+    }
+    let through = crate::kernel::comb_edge_near(&body.body, at).ok().flatten().filter(|(d, _)| *d <= ON_EDGE).map(|(_, edge)| edge);
+    through
+        .filter(|&edge| names.get(edge).is_some_and(|n| whole_edge_name(n) == whole_edge_name(name)))
+        .or_else(|| names.iter().position(|n| n == name).filter(|_| same == pieces))
 }
 
 fn named_comb_face(body: &ModelBody, name: &str) -> Option<usize> {
@@ -326,7 +370,10 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
             let at = vec3(e).ok_or_else(|| bad(cmd, "`edges` must be points [x,y,z]"))?;
             let (body, edge) = nearest_edge(world, at)?.ok_or_else(|| bad(cmd, "no edge there"))?;
             let names = naming::edge_names(body);
-            picks.push(CombPick::Edge { target: CombBodyPick::new(body, path_of(body)?, names.get(edge), at) });
+            let on = crate::kernel::edge_closest_point(&body.body, edge, at)?.unwrap_or(at);
+            let mut target = CombBodyPick::new(body, path_of(body)?, names.get(edge), at, on);
+            target.pieces = target.name.as_ref().map_or(1, |name| edge_pieces(&names, name));
+            picks.push(CombPick::Edge { target });
         }
         if !faces.is_empty() {
             let count = match p.get("count") {
@@ -342,7 +389,7 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
                 if body.body.is_mesh() {
                     return Err(bad(cmd, "no face there"));
                 }
-                picks.push(CombPick::Face { target: CombBodyPick::new(body, path_of(body)?, naming::face_names(body).get(face), at), count });
+                picks.push(CombPick::Face { target: CombBodyPick::new(body, path_of(body)?, naming::face_names(body).get(face), at, at), count });
             }
         }
     }
@@ -377,7 +424,9 @@ fn sample_combs(s: &Session, view: &CombView, world: &Option<Result<Arc<ModelSta
                     && let Some(body) = body
                 {
                     let visible = s.body_visible(&body.name);
-                    face_visibility.push((body.name.clone(), visible));
+                    if !face_visibility.iter().any(|(name, _)| *name == body.name) {
+                        face_visibility.push((body.name.clone(), visible));
+                    }
                     if !visible {
                         continue;
                     }
@@ -393,7 +442,7 @@ fn sample_combs(s: &Session, view: &CombView, world: &Option<Result<Arc<ModelSta
             result => {
                 let issue = pick.issue(result.as_ref().err());
                 if i >= existing {
-                    return Err(bad("inspect.curvature_comb", issue.message(solidcraft_ui_text::Locale::for_language("en"))));
+                    return Err(bad("inspect.curvature_comb", issue.english()));
                 }
                 issues.push(issue);
             }
@@ -436,8 +485,7 @@ fn comb_reply(reading: &CombReading) -> Result<Value> {
             }
         })
         .collect();
-    let english = solidcraft_ui_text::Locale::for_language("en");
-    let missing = reading.issues.iter().map(|issue| issue.message(english)).collect();
+    let missing = reading.issues.iter().map(CombIssue::english).collect();
     reply("inspect.curvature_comb", CurvatureCombReply::Combs(CurvatureCombs { combs, scale: reading.scale, missing, param_warnings: Vec::new() }))
 }
 
@@ -1071,30 +1119,45 @@ mod tests {
         assert_comb_radius(&s.comb().unwrap(), 100.0, 5.0, false);
     }
 
+    /// The 60 mm front top edge of a block, cut into 0 to 12, 12.05 to 32 and 38 to 60 mm by two
+    /// notches, loses its first piece: a comb on that one is gone, though the next piece starts
+    /// 0.06 mm from where it was picked and takes its number, and one on the second piece stays
+    /// there under its new number.
     #[test]
-    fn cutting_away_a_numbered_edge_reports_it_missing_until_undo() {
-        let mut s = Session::default();
-        s.execute("solid.box", &json!({"length": 60, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
-        // Two notches leave three edges between the same top and front faces. A third cut
-        // takes away the first piece, leaving two pieces that are numbered again along X.
-        for x in [12, 32] {
-            s.execute("solid.box", &json!({"corner": [x, -2, 7], "length": 6, "width": 5, "height": 5, "operation": "cut"})).unwrap();
+    fn a_comb_on_a_piece_of_a_cut_edge_stays_on_that_piece() {
+        for (picked, stays) in [(11.99, false), (25.0, true)] {
+            let mut s = Session::default();
+            let notch = |s: &mut Session, from: f64, to: f64| {
+                let params = json!({"corner": [from, -2, 7], "length": to - from, "width": 5, "height": 5, "operation": "cut"});
+                s.execute("solid.box", &params).unwrap();
+            };
+            s.execute("solid.box", &json!({"length": 60, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+            notch(&mut s, 12.0, 12.05);
+            notch(&mut s, 32.0, 38.0);
+            s.execute("inspect.curvature_comb", &json!({"edges": [[picked, 0, 10]], "density": 8})).unwrap();
+            let before = s.comb().unwrap();
+            let name = s.comb.as_ref().unwrap().picks[0].body_target().unwrap().name.clone().unwrap();
+            assert_eq!(super::whole_edge_name(&name).len() + 2, name.len(), "one of several pieces: {name}");
+            notch(&mut s, -2.0, 12.025);
+            let after = s.comb().unwrap();
+            assert_eq!(after.issues.len(), usize::from(!stays), "{picked}: {:?}", after.issues);
+            assert_eq!(after.teeth.is_empty(), !stays, "{picked}");
+            for [foot, _] in after.teeth.iter().flatten() {
+                assert!(foot.x > 12.05 - 1e-9 && foot.x < 32.0 + 1e-9, "{picked}: {foot:?} is off the second piece");
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.comb().unwrap().teeth, before.teeth, "{picked}");
         }
-        s.execute("inspect.curvature_comb", &json!({"edges": [[6, 0, 10]], "density": 8})).unwrap();
-        let before = s.comb().unwrap();
-        let name = s.comb.as_ref().unwrap().picks[0].body_target().unwrap().name.clone().unwrap();
-        assert!(name.ends_with("~1"), "{name}");
-        s.execute("solid.box", &json!({"corner": [-2, -2, 6], "length": 17, "width": 6, "height": 6, "operation": "cut"})).unwrap();
-        let world = s.world_state().unwrap();
-        let body = world.body("Block").unwrap();
-        let hit = super::naming::locate_edge(body, &name, cad_values::Vec3::new(6.0, 0.0, 10.0)).unwrap();
-        assert!(!hit.verified && !hit.on_point, "the saved number now names a different piece");
-        let missing = s.comb().unwrap();
-        assert!(missing.teeth.is_empty());
-        assert_eq!(missing.issues.len(), 1);
-        assert_eq!(missing.issues[0].message, "inspect.comb_edge_missing");
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.comb().unwrap().teeth, before.teeth);
+    }
+
+    /// A placement moved into another component keeps its comb where it stands.
+    #[test]
+    fn edge_comb_follows_its_placement_into_another_component() {
+        let mut s = two_cylinder_placements();
+        s.execute("inspect.curvature_comb", &json!({"edges": [[35, 0, 20]], "density": 8})).unwrap();
+        s.execute("component.create", &json!({"name": "Group", "activate": false})).unwrap();
+        s.execute("occurrence.reparent", &json!({"occurrence": "Part:2", "parent": "Group"})).unwrap();
+        assert_comb_radius(&s.comb().unwrap(), 30.0, 5.0, false);
     }
 
     #[test]
@@ -1142,8 +1205,7 @@ mod tests {
         assert!(missing.teeth.is_empty(), "the nearby cylinder is a different body");
         let issues = missing.take_notice().unwrap();
         assert_eq!(issues.iter().map(|i| i.message).collect::<Vec<_>>(), ["inspect.comb_edge_missing", "inspect.comb_face_missing"]);
-        let english = solidcraft_ui_text::Locale::for_language("en");
-        assert!(issues.iter().all(|i| i.message(english).contains("Tube") && i.message(english).contains("can no longer be found")));
+        assert!(issues.iter().all(|i| i.english().contains("Tube") && i.english().contains("can no longer be found")));
         assert!(s.comb().unwrap().take_notice().is_none());
         assert_eq!(s.execute("inspect.curvature_comb", &json!({"add": true})).unwrap()["combs"], json!([]));
         s.execute("inspect.curvature_comb", &json!({"add": true, "density": 12})).unwrap();
