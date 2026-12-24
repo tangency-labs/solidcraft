@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/shell-bottom-round-past-corners-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a rounded block shelled with the top open, with a hole in the floor and a round on the rim, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |
