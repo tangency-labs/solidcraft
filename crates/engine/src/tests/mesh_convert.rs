@@ -445,14 +445,14 @@ fn a_box_with_a_strip_of_zero_area_facets_converts_with_and_without_repair() {
     }
 }
 
-/// A mesh body "Mesh" of `facets`, each given by its corners: a corner is numbered where it first
-/// comes, as reading the facets from an STL file numbers them.
+/// A mesh body "Mesh" of `facets`, each given by its corners, as an STL file of them reads: the
+/// coordinates to single precision, and the corners numbered where they first come.
 fn mesh_of_facets(facets: &[[[f64; 3]; 3]]) -> Session {
     let mut corners: Vec<[f64; 3]> = Vec::new();
     let mut triangles = Vec::new();
-    for corner in facets.iter().flatten() {
-        let at = corners.iter().position(|c| c == corner).unwrap_or_else(|| {
-            corners.push(*corner);
+    for corner in facets.iter().flatten().map(|corner| corner.map(|c| f64::from(c as f32))) {
+        let at = corners.iter().position(|c| *c == corner).unwrap_or_else(|| {
+            corners.push(corner);
             corners.len() - 1
         });
         triangles.push(u32::try_from(at).unwrap());
