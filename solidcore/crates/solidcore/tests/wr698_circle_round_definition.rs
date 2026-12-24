@@ -36,8 +36,8 @@
 //! 1.49e-5, still under its target and above the net's distance at every point checked. Since
 //! #35734 a face's partials are formed from differences of its control points, which round in
 //! another order: that bound moved by 2.7e-12 of itself, and at (0.37, 0.5) the net's
-//! y is the fork's 4.639_192_921_248_099_57 plus, and the definition's the fork's
-//! 4.639_193_025_796_938_49 less, one unit in the last place. The spans and the other points
+//! y is the fork's `4.639_192_921_248_099_57` plus, and the definition's the fork's
+//! `4.639_193_025_796_938_49` less, one unit in the last place. The spans and the other points
 //! are the fork's, bit for bit.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
