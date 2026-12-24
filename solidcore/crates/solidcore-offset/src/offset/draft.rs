@@ -543,7 +543,7 @@ fn drops_what_it_carries(
     b: &Brep,
     f: FaceId,
     faces: &[FaceId],
-    cone: &Cone,
+    cone: &crate::surface::cone::Cone,
     outward: bool,
     draft: &Draft,
 ) -> Result<bool> {
