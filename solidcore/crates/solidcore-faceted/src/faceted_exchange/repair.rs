@@ -13,7 +13,9 @@
 //!    and makes edges of three or four facets. A crack is closed by step 4 instead, with facets
 //!    over the corners it has. An open edge with an open corner of another face on it (to a
 //!    micrometre, between its ends) is split there, so faces that meet part way along an edge
-//!    share whole edges (a T-junction, common in exports from CAD).
+//!    share whole edges (a T-junction, common in exports from CAD). Before that, where the
+//!    mesh is not closed, a strip of facets of no area along an edge goes, and the facets beside
+//!    it are split at each other's corners there ([`take_out_strips`]).
 //! 2. Each sheet is turned one way ([`difference::orient`]), so a hole's rim runs one way.
 //! 3. An edge that more than two facets share (a fin, a flap, a wall inside the part) keeps the
 //!    two that best continue each other: one each way along it, held to the rest by the most
@@ -116,7 +118,8 @@ pub struct RepairReport {
     /// Facets given more than once taken out in step 1: of copies that look the same way one
     /// stays, and a copy looking each way (a fin of no thickness) both go.
     pub facets_doubled: usize,
-    /// Open edges split in step 1 at a corner of another face that lies on them.
+    /// Edges split in step 1 at a corner of another face that lies on them: open ones, and those
+    /// of facets beside a strip of no area.
     pub edges_split: usize,
     /// Facets taken off edges of more than two facets in step 3.
     pub facets_unhooked: usize,
@@ -130,7 +133,7 @@ pub struct RepairReport {
     /// collapse, a merge or a fold laid flat leaves without area or room. Triangles split in two
     /// are not counted, nor fills undone before they were kept.
     pub triangles_removed: usize,
-    /// Slivers (facets thinner than [`SLIVER`]) taken out in step 6.
+    /// Slivers taken out: strips of no area in step 1, facets thinner than [`SLIVER`] in step 6.
     pub slivers_removed: usize,
     /// Places where the surface folded back on itself in one plane, laid flat in step 6.
     pub folds_laid_flat: usize,
@@ -628,6 +631,12 @@ fn one_pass(
     if tris.is_empty() {
         return Err(RepairError::Invalid);
     }
+    // Strips of no area out before anything looks for open or crowded edges.
+    stop()?;
+    let (flat, split) = take_out_strips(points, tris, pieces, stop)?;
+    report.slivers_removed += flat;
+    report.triangles_removed += flat;
+    report.edges_split += split;
     // A face that meets its neighbour part way along an edge: the edge is split at that corner,
     // so the two share whole edges.
     stop()?;
@@ -1009,6 +1018,232 @@ fn untangle(
         keep
     });
     Ok(gone.len())
+}
+
+/// Largest height (mm) of a facet of no area over corners about `size` (mm) from the origin:
+/// [`SLIVER`], or, farther out, what single-precision rounding (what STL holds) gives three
+/// corners on one line. Rounding moves a corner by at most half a unit in the last place along
+/// each axis, √3 · 2⁻²⁴ · `size` in all, and the height by at most twice that, which is under
+/// 2 · 2⁻²³ · `size`. Never over [`SAME_CORNER`], the reach of a corner on an edge.
+fn no_height(size: f64) -> f64 {
+    let rounding = 2.0 * f64::from(f32::EPSILON) * size;
+    if rounding > SAME_CORNER {
+        SAME_CORNER
+    } else {
+        rounding.max(SLIVER)
+    }
+}
+
+/// Whether facet `t` has no area: its corners lie on one line, to within [`no_height`].
+fn no_area(points: &[V3], t: Tri) -> bool {
+    let [Some(&a), Some(&b), Some(&c)] = t.map(|i| points.get(i as usize)) else {
+        return false;
+    };
+    let longest = [sub(b, a), sub(c, b), sub(a, c)]
+        .iter()
+        .map(|d| dot(*d, *d).sqrt())
+        .fold(0.0, f64::max);
+    let normal = cross(sub(b, a), sub(c, a));
+    let size = [a, b, c].iter().flatten().fold(0.0, |m, x| x.abs().max(m));
+    longest > 0.0 && dot(normal, normal).sqrt() / longest < no_height(size)
+}
+
+/// Facets of no area joined by shared sides: a strip some exports lay along an edge that the two
+/// faces beside it split at different corners.
+#[derive(Default)]
+struct Strip {
+    /// The strip's facets, by index.
+    facets: Vec<usize>,
+    /// The sides of the strip's facets that other facets run too, and how many of those do.
+    beside: BTreeMap<(u32, u32), usize>,
+}
+
+/// The corners where the facets beside `strip` end, in order along the line the strip lies on.
+/// `None` where the strip cannot be taken out: no other facet runs along it, it does not lie on
+/// one line (within [`SAME_CORNER`]), two of those corners are too close along the line to order,
+/// or more than four facets on average run each stretch (two solids that touch along the strip
+/// have four), which also keeps what the splits add within the size of the mesh.
+fn ends_along(points: &[V3], tris: &[Tri], strip: &Strip) -> Option<Vec<u32>> {
+    let at = |c: u32| points.get(c as usize).copied();
+    let corners: BTreeSet<u32> = strip
+        .facets
+        .iter()
+        .filter_map(|f| tris.get(*f))
+        .flatten()
+        .copied()
+        .collect();
+    let farthest = |from: V3| -> Option<V3> {
+        corners
+            .iter()
+            .filter_map(|c| at(*c))
+            .map(|p| (dot(sub(p, from), sub(p, from)), p))
+            .max_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, p)| p)
+    };
+    let start = farthest(at(*corners.first()?)?)?;
+    let along = unit(sub(farthest(start)?, start))?;
+    let straight = corners.iter().filter_map(|c| at(*c)).all(|p| {
+        let off = cross(sub(p, start), along);
+        dot(off, off) <= SAME_CORNER * SAME_CORNER
+    });
+    if !straight {
+        return None;
+    }
+    let ends: BTreeSet<u32> = strip.beside.keys().flat_map(|(a, b)| [*a, *b]).collect();
+    let mut ends: Vec<(f64, u32)> = ends
+        .into_iter()
+        .filter_map(|c| Some((dot(sub(at(c)?, start), along), c)))
+        .collect();
+    ends.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    let apart = ends
+        .iter()
+        .zip(ends.iter().skip(1))
+        .all(|(x, y)| y.0 - x.0 >= SAME_CORNER / 2.0);
+    let place: HashMap<u32, usize> = ends.iter().enumerate().map(|(i, e)| (e.1, i)).collect();
+    let stretches = strip.beside.iter().fold(0usize, |sum, ((a, b), n)| {
+        let (i, j) = (place.get(a).copied(), place.get(b).copied());
+        let run = i.unwrap_or(0).abs_diff(j.unwrap_or(0));
+        sum.saturating_add(run.saturating_mul(*n))
+    });
+    let most = ends.len().saturating_sub(1).saturating_mul(4);
+    (apart && !ends.is_empty() && stretches <= most)
+        .then(|| ends.into_iter().map(|(_, c)| c).collect())
+}
+
+/// Strips of facets of no area ([`Strip`]) taken out of a mesh that is not closed, before its
+/// holes are looked for. Such a strip has no surface, but where both sides of it share a corner
+/// its facets make an edge of four, and [`untangle`] could keep two of them there and take off
+/// the two facets with area: a notch, which the fill then closed as part of the solid (#38834).
+/// The strip did join the two faces, so each facet beside it is split at every corner on its side
+/// where another facet beside the strip ends, and the faces meet edge for edge without it.
+/// Nothing moves. A strip [`ends_along`] cannot order stays, and so does every strip of a mesh
+/// whose every edge has two facets, which [`remove_slivers`] takes out. Each split is recorded in
+/// `splits` as [`split_at_corners`] records its own. Returns how many facets of no area went, and
+/// how many sides were split.
+fn take_out_strips(
+    points: &[V3],
+    tris: &mut Vec<Tri>,
+    splits: &mut Splits,
+    stop: &dyn Fn() -> Result<(), RepairError>,
+) -> Result<(usize, usize), RepairError> {
+    let (thin, thin_tris): (Vec<usize>, Vec<Tri>) = tris
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| no_area(points, **t))
+        .map(|(i, t)| (i, *t))
+        .unzip();
+    if thin.is_empty() || edge_uses(tris).values().all(|n| *n == 2) {
+        return Ok((0, 0));
+    }
+    let mut strips: BTreeMap<usize, Strip> = BTreeMap::new();
+    let mut strip_on: HashMap<(u32, u32), usize> = HashMap::new();
+    for ((i, t), of) in thin.iter().zip(&thin_tris).zip(pieces(&thin_tris)) {
+        strips.entry(of).or_default().facets.push(*i);
+        for (a, b) in sides(*t) {
+            strip_on.insert(key(a, b), of);
+        }
+    }
+    let mut gone = vec![false; tris.len()];
+    for i in &thin {
+        if let Some(slot) = gone.get_mut(*i) {
+            *slot = true;
+        }
+    }
+    for (t, flat) in tris.iter().zip(&gone) {
+        if *flat {
+            continue;
+        }
+        for (a, b) in sides(*t) {
+            let side = key(a, b);
+            if let Some(strip) = strip_on.get(&side).and_then(|of| strips.get_mut(of)) {
+                *strip.beside.entry(side).or_default() += 1;
+            }
+        }
+    }
+    // The corners to split each side at, in order from its lower corner to its higher.
+    let mut cuts: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut taken = 0usize;
+    for strip in strips.values() {
+        stop()?;
+        let Some(ends) = ends_along(points, tris, strip) else {
+            for i in &strip.facets {
+                if let Some(slot) = gone.get_mut(*i) {
+                    *slot = false;
+                }
+            }
+            continue;
+        };
+        taken += strip.facets.len();
+        let place: HashMap<u32, usize> = ends.iter().enumerate().map(|(i, c)| (*c, i)).collect();
+        for &(a, b) in strip.beside.keys() {
+            let (Some(&i), Some(&j)) = (place.get(&a), place.get(&b)) else {
+                continue;
+            };
+            let between = ends.get(i.min(j) + 1..i.max(j)).unwrap_or(&[]);
+            if !between.is_empty() {
+                let mut on = between.to_vec();
+                if i > j {
+                    on.reverse();
+                }
+                cuts.insert((a, b), on);
+            }
+        }
+    }
+    if taken == 0 {
+        return Ok((0, 0));
+    }
+    let mut split = 0;
+    let mut next = Vec::new();
+    // The pieces of one facet still to look at, each with whether its sides may still have to be
+    // split: a side the split made, or a part of the side split, never does, so a facet is split
+    // along each of its sides once at most.
+    let mut todo: Vec<(Tri, [bool; 3])> = Vec::new();
+    for (&t, gone) in tris.iter().zip(&gone) {
+        if *gone {
+            continue;
+        }
+        todo.push((t, [true; 3]));
+        while let Some((t, open)) = todo.pop() {
+            let cut = sides(t)
+                .into_iter()
+                .zip(open)
+                .enumerate()
+                .find_map(|(k, ((a, b), open))| {
+                    let on = cuts.get(&key(a, b)).filter(|_| open)?;
+                    Some((k, a, b, on))
+                });
+            let Some((k, a, b, on)) = cut else {
+                next.push(t);
+                continue;
+            };
+            let (Some(&apex), Some(&onward), Some(&back)) = (
+                t.get((k + 2) % 3),
+                open.get((k + 1) % 3),
+                open.get((k + 2) % 3),
+            ) else {
+                next.push(t);
+                continue;
+            };
+            // A facet's own corner never splits it.
+            let mut on: Vec<u32> = on.iter().copied().filter(|c| *c != apex).collect();
+            if a > b {
+                on.reverse();
+            }
+            let whole = on.is_empty();
+            split += usize::from(!whole);
+            let mut from = a;
+            for c in on.into_iter().chain(std::iter::once(b)) {
+                let piece = [from, c, apex];
+                if !whole {
+                    splits.push((t, piece));
+                }
+                todo.push((piece, [false, onward && c == b, back && from == a]));
+                from = c;
+            }
+        }
+    }
+    *tris = next;
+    Ok((taken, split))
 }
 
 /// Containment checks [`by_ears`] makes between two checks for Cancel (a power of two).

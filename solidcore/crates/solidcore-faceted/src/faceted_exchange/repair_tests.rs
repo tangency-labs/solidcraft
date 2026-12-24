@@ -1043,6 +1043,170 @@ fn a_facet_of_no_area_on_an_edge_goes_and_the_edge_is_split_at_its_corner() {
     );
 }
 
+/// A closed 30 x 20 x 10 mm box (6000 mm³) whose edge from corner 4 to corner 5 the top splits at
+/// corners 8 and 10 (6 and 18 mm along) and the front at 8 and 9 (6 and 12 mm), with a strip of
+/// four facets of no area between them, given first. Both sides share corner 8, so the edge from
+/// 4 to 8 has four facets, two of them of no area (#38834).
+fn box_with_a_strip() -> (Vec<V3>, Vec<Tri>) {
+    let (mut points, sides_of_box) = cuboid([0.0; 3], [30.0, 20.0, 10.0]);
+    points.extend([[6.0, 0.0, 10.0], [12.0, 0.0, 10.0], [18.0, 0.0, 10.0]]);
+    let mut triangles = vec![[4, 8, 9], [10, 8, 4], [10, 4, 9], [10, 9, 5]];
+    // The top's [4, 5, 6] and the front's [0, 5, 4] split at their corners on the edge.
+    triangles.extend(
+        sides_of_box
+            .into_iter()
+            .filter(|t| *t != [4, 5, 6] && *t != [0, 5, 4]),
+    );
+    triangles.extend([[4, 8, 6], [8, 10, 6], [10, 5, 6]]);
+    triangles.extend([[0, 8, 4], [0, 9, 8], [0, 5, 9]]);
+    (points, triangles)
+}
+
+#[test]
+fn a_strip_of_no_area_whose_sides_share_a_corner_goes_and_the_box_stays_whole() {
+    // The repair kept the strip's two facets on 4-8 and took off [4, 8, 6] and [0, 8, 4]; the
+    // fill then closed the tetrahedron 4-8-6-0 out of the box, 6 x 20 x 10 / 6 = 200 mm³.
+    let (points, triangles) = box_with_a_strip();
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 6000.0, 1e-9);
+    assert_no_slivers(&r.mesh);
+    // The strip goes, the top's [8, 10, 6] is split at corner 9 and the front's [0, 5, 9] at
+    // corner 10: 20 facets less 4, and 2 more.
+    assert_eq!(
+        r.report,
+        RepairReport {
+            triangles_before: 20,
+            triangles_after: 18,
+            edges_split: 2,
+            triangles_removed: 4,
+            slivers_removed: 4,
+            ..RepairReport::default()
+        }
+    );
+    // Whatever order the facets come in.
+    for turn in 1..triangles.len() {
+        let mut turned = triangles.clone();
+        turned.rotate_left(turn);
+        assert_solid(&repaired(&points, &turned), 6000.0, 1e-9);
+        turned.reverse();
+        assert_solid(&repaired(&points, &turned), 6000.0, 1e-9);
+    }
+}
+
+#[test]
+fn a_strip_of_no_area_goes_from_a_box_that_is_damaged_too() {
+    let (points, triangles) = box_with_a_strip();
+    let gone = |t: Tri| triangles.iter().copied().filter(|u| *u != t).collect();
+    let flipped = |t: Tri| -> Vec<Tri> {
+        let turned = |u: Tri| if u == t { [u[0], u[2], u[1]] } else { u };
+        triangles.iter().copied().map(turned).collect()
+    };
+    let twice = |t: Tri| triangles.iter().copied().chain([t]).collect();
+    // A facet missing from a flat face beside the strip or away from it, one of the strip's own,
+    // one turned over, one given twice: each fill is flat, so the box stays whole.
+    let cases: [(&str, Vec<Tri>); 6] = [
+        ("top facet gone", gone([8, 10, 6])),
+        ("side facet gone", gone([3, 4, 7])),
+        ("strip facet gone", gone([10, 4, 9])),
+        ("top facet turned over", flipped([4, 8, 6])),
+        ("strip facet turned over", flipped([10, 8, 4])),
+        ("front facet twice", twice([0, 9, 8])),
+    ];
+    for (name, mesh) in cases {
+        let r = repaired(&points, &mesh);
+        assert!(r.report.closed(), "{name}: {:?}", r.report);
+        assert_solid(&r, 6000.0, 1e-9);
+    }
+}
+
+#[test]
+fn a_strip_far_from_the_origin_is_told_by_the_rounding_of_its_corners() {
+    // The box tilted and 3 m out, its corners to single precision (half a unit in the last place
+    // there is 0.12 µm): rounded, the strip's facets are more than `SLIVER` high. A corner moves
+    // by up to √3 x 0.12 µm, so the volume by no more than that times the box's 2200 mm².
+    let (points, triangles) = box_with_a_strip();
+    let tilted: Vec<V3> = points
+        .iter()
+        .map(|[x, y, z]| {
+            let (x, y) = (0.6 * x - 0.8 * y, 0.8 * x + 0.6 * y);
+            let (y, z) = (0.6 * y - 0.8 * z, 0.8 * y + 0.6 * z);
+            [x + 3000.0, y - 3000.0, z + 3000.0].map(|c| f64::from(c as f32))
+        })
+        .collect();
+    let strip = triangles.get(..4).unwrap();
+    assert!(strip.iter().any(|t| sliver(&tilted, *t).is_none()));
+    assert!(strip.iter().all(|t| no_area(&tilted, *t)));
+    let r = repaired(&tilted, &triangles);
+    assert_solid(&r, 6000.0, 2200.0 * 0.000_22);
+}
+
+#[test]
+fn a_long_strip_is_taken_out_in_one_go_and_one_that_cannot_be_ordered_stays() {
+    let go = &|| Ok(());
+    // Two fans over one straight edge of 40,000 stretches, one split at every even corner and
+    // the other at every odd one, with a strip between them. Each side of a fan but the first
+    // and last covers two stretches, so each fan ends with a facet a stretch.
+    let n = 40_000u32;
+    let mut points: Vec<V3> = (0..=n).map(|i| [f64::from(i), 0.0, 0.0]).collect();
+    points.extend([[0.0, 9000.0, 0.0], [0.0, 0.0, 9000.0]]);
+    let (up, out) = (n + 1, n + 2);
+    let mut tris: Vec<Tri> = (0..n).step_by(2).map(|i| [i, i + 2, up]).collect();
+    let odd: Vec<u32> = std::iter::once(0)
+        .chain((1..n).step_by(2))
+        .chain([n])
+        .collect();
+    tris.extend(odd.windows(2).map(|w| [w[1], w[0], out]));
+    let fans = tris.len();
+    tris.extend((0..n - 1).map(|i| [i, i + 1, i + 2]));
+    let mut splits = Vec::new();
+    let taken = take_out_strips(&points, &mut tris, &mut splits, go).unwrap();
+    // Every even side is split, and every odd one but the two of one stretch at the ends.
+    assert_eq!(taken, (n as usize - 1, fans - 2));
+    assert_eq!(tris.len(), 2 * n as usize);
+    assert_eq!(splits.len(), 2 * (fans - 2));
+    let uses = edge_uses(&tris);
+    assert!((0..n).all(|i| uses.get(&key(i, i + 1)) == Some(&2)));
+
+    // Left as they are: a facet of no area no other facet runs along, a strip that turns a
+    // corner, and one with more facets along it than two solids have.
+    let points = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [3.0, 0.0, 0.0],
+        [2.0, 1.0, 0.0],
+        [2.0, 0.0, 1.0],
+        [2.0, -1.0, 0.0],
+        [2.0, 0.0, -1.0],
+        [2.0, 1.0, 1.0],
+    ];
+    let lone = vec![[0, 1, 2]];
+    let crowded: Vec<Tri> = [[0, 1, 3]]
+        .into_iter()
+        .chain((4..9).map(|c| [0, 3, c]))
+        .collect();
+    // 0.045 µm high each, over sides 2 µm long: 40 of them turn well off one line.
+    let bent_points: Vec<V3> = (0..42)
+        .map(|i| {
+            let a = 0.045 * f64::from(i);
+            [0.044 * det::cos(a), 0.044 * det::sin(a), 0.0]
+        })
+        .chain([[0.0, 0.0, 1.0]])
+        .collect();
+    let bent: Vec<Tri> = (0..40)
+        .map(|i| [i, i + 1, i + 2])
+        .chain([[0, 1, 42]])
+        .collect();
+    assert!(bent[..40].iter().all(|t| no_area(&bent_points, *t)));
+    for (points, mesh) in [(&points, lone), (&points, crowded), (&bent_points, bent)] {
+        let mut tris = mesh.clone();
+        let mut splits = Vec::new();
+        let taken = take_out_strips(points, &mut tris, &mut splits, go).unwrap();
+        assert_eq!((taken, tris), ((0, 0), mesh));
+        assert!(splits.is_empty());
+    }
+}
+
 #[test]
 fn a_needle_of_two_corners_microns_apart_is_collapsed() {
     // The extra corner lies 5 µm from corner 4.
