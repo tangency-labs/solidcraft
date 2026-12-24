@@ -381,9 +381,9 @@ pub struct SaveMeshResult {
     /// With `side_by_side` only: how the parts were laid out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_by_side: Option<Box<super::print_face::SideBySide>>,
-    /// With `slicer` or `lay_on_print_faces` only: a warning for each body that has a print face but
-    /// was saved as it lies, and for each face the mesh path left short of its smallest angle or
-    /// chord tolerance (led by its body's name).
+    /// With `slicer`, `lay_on_print_faces` or `side_by_side` only: a warning for each body that has a
+    /// print face but was saved as it lies, for each part that was not laid out, and for each face
+    /// the mesh path left short of its smallest angle or chord tolerance (led by its body's name).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// The bodies left out because they could not be meshed (each also has a line in `warnings`).

@@ -1253,8 +1253,8 @@ pub struct ExportResult {
     pub skipped: Vec<String>,
     /// STL, OBJ and 3MF: a warning for each face the mesh path left short of its smallest angle
     /// or chord tolerance (and each edge whose sampling stopped off it), led by its body's name.
-    /// With `lay_on_print_faces`, also one for each body that has a print face but was written
-    /// as it lies.
+    /// With `lay_on_print_faces` or `side_by_side`, also one for each body that has a print face but
+    /// was written as it lies, and for each part that was not laid out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// STEP with `stamp: true`: the provenance stamp its header carries.

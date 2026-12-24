@@ -426,6 +426,7 @@ mod tests {
             format: Format::THREE_MF,
             quality: Default::default(),
             dest: Dest::Folder,
+            side_by_side: false,
             name: None,
             copy,
             single_instance: false,

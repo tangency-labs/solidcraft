@@ -1049,8 +1049,13 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
                 say(app, one_window(line, s));
             }
             None => {
-                let saved = tr!("ui.saved_to", path = path);
-                let line = if skipped_suffix.is_empty() { saved } else { format!("{saved}{skipped_suffix}") };
+                let mut line = tr!("ui.saved_to", path = path);
+                // How much of the printer's bed the parts laid out side by side take.
+                if let Some(laid) = result.get("side_by_side") {
+                    let size = |key: &str| crate::prefs::show_mm(app, laid.get(key).and_then(Value::as_f64).unwrap_or_default(), 1);
+                    line = format!("{line}. {}", tr!("ui.save_mesh_laid_out", width = &size("width"), depth = &size("depth")));
+                }
+                line.push_str(&skipped_suffix);
                 say(app, line);
             }
         },
@@ -1351,8 +1356,9 @@ mod tests {
         assert_eq!(bytes, std::fs::read(direct).unwrap());
     }
 
-    /// #36380: Lay out side by side in the Save As Mesh window reaches the file (two laid parts that lay over
-    /// each other lie apart), is on again the next time, and is no row of the Send to Slicer window.
+    /// #36380: a click on Lay out side by side in the Save As Mesh window reaches the file (two parts that lie over
+    /// each other in the design lie apart in it), the status line says how much of the bed they take, and the
+    /// choice is on again the next time. The Send to Slicer window has no such row.
     #[test]
     fn lay_out_side_by_side_is_ticked_saved_with_and_remembered() {
         let mut h = crate::scenario::Harness::new();
@@ -1360,22 +1366,24 @@ mod tests {
         for (name, height) in [("Base", 10), ("Lid", 3)] {
             h.app.run("solid.box", json!({"length": 40, "width": 30, "height": height, "operation": "new", "body_name": name})).unwrap();
         }
-        let row = |h: &mut crate::scenario::Harness| {
-            let rows = h.call("ui.handles", json!({"prefix": "dialog:"}));
-            rows.to_string().contains("side_by_side")
-        };
+        let row = format!("dialog:{}", tr!("ui.save_mesh_side_by_side"));
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         h.app.start("file.send_to_slicer");
-        h.frames(3);
-        assert!(!row(&mut h), "a slicer arranges what it is sent");
-        h.app.dialog = None;
+        h.settle();
+        assert!(h.app.dialog.is_some(), "Send to Slicer is open");
+        assert!(crate::scenario::handle_at(&row).is_none(), "a slicer arranges what it is sent");
         for (ticked, name) in [(false, "first.stl"), (true, "second.stl")] {
+            h.app.dialog = None;
             h.app.start("file.save_mesh");
-            h.frames(3);
-            assert!(row(&mut h), "Save As Mesh has the row");
-            let Some(dialog) = h.app.dialog.as_mut() else { panic!("no window") };
-            let Kind::SaveMesh(k) = &mut dialog.kind else { panic!("not the mesh dialog") };
-            assert!(!k.side_by_side, "off until it is ticked");
-            k.side_by_side = ticked;
+            h.settle();
+            assert!(crate::scenario::handle_at(&row).is_some(), "Save As Mesh has the row");
+            if ticked {
+                h.step(&json!({"click": {"handle": row}})).unwrap();
+                h.settle();
+            }
+            let Some(dialog) = h.app.dialog.as_ref() else { panic!("no window") };
+            let Kind::SaveMesh(k) = &dialog.kind else { panic!("not the mesh dialog") };
+            assert_eq!(k.side_by_side, ticked, "off until it is ticked");
             let k = k.clone();
             let mut inputs = dialog.inputs.clone();
             inputs[0].items = body_picks(&h.app, false);
@@ -1393,6 +1401,10 @@ mod tests {
             // Two parts of 40 x 30 mm and 5 mm between them, one above the other from above.
             let want = if ticked { (40.0, 65.0) } else { (40.0, 30.0) };
             assert_eq!((x.1 - x.0, y.1 - y.0), want, "{name}");
+            let size = |mm: f64| crate::prefs::show_mm(&h.app, mm, 1);
+            let together = tr!("ui.save_mesh_laid_out", width = &size(40.0), depth = &size(65.0));
+            let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+            assert!(said.contains(name) && said.contains(&together) == ticked, "{said}");
         }
         h.app.start("file.save_mesh");
         let Some(Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no window") };
