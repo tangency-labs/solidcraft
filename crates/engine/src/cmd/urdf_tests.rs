@@ -846,7 +846,18 @@ pub(super) fn fan(kinds: &[&str]) -> Session {
 pub(super) fn link(s: &mut Session, a: &str, b: &str, ratio: f64, offset: f64) {
     let id = |s: &Session, n: &str| s.doc.assembly.joints.iter().find(|j| j.name == n).map_or(0, |j| j.id);
     let (a, b) = (id(s, a), id(s, b));
-    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false });
+    s.doc_mut().assembly.links.push(joints::MotionLink {
+        a,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio,
+        offset,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+        offset_expr: None,
+    });
 }
 
 fn mimic_package(s: &Session) -> UrdfPackage {
@@ -976,6 +987,7 @@ fn a_driver_that_closes_a_loop_leaves_the_follower_free_and_warns() {
         coupling: None,
         lift: Vec::new(),
         carried_cam: false,
+        offset_expr: None,
     });
     let p = mimic_package(&s);
     assert!(!p.xml.contains("<mimic"), "{}", p.xml);
@@ -1388,6 +1400,21 @@ fn auto_removes_the_entry() {
     run(&mut s, "body.collision", json!({"body": "Block", "shape": "sphere"}));
     run(&mut s, "body.collision", json!({"body": "Block", "shape": "auto"}));
     assert!(s.doc.collision_shapes.is_empty());
+}
+
+/// A link whose only body is left out of the mass (`body.mass`: a cable drawn along its route)
+/// still draws it and collides with it, but carries the export's token mass, as a link with no
+/// closed body does, and no warning; the other link weighs what it did.
+#[test]
+fn a_link_holding_only_a_body_left_out_of_the_mass_gets_the_token_mass() {
+    let mut s = two_cubes();
+    let a = inertial_of(&package(&s), "A").mass;
+    run(&mut s, "body.mass", json!({"component": "B", "include": false}));
+    let p = package(&s);
+    assert_eq!(inertial_of(&p, "B").mass, 1e-6, "{}", p.xml);
+    assert_eq!(inertial_of(&p, "A").mass, a);
+    assert!(matches!(collisions_of(&p, "B"), [CollisionGeom::Mesh { file, .. }] if file == "t-B.stl"), "{}", p.xml);
+    assert!(!p.warnings.iter().any(|w| w.contains("mass")), "{:?}", p.warnings);
 }
 
 #[test]

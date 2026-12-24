@@ -213,6 +213,9 @@ fn a_sweep_refuses_what_it_cannot_do() {
         json!({"joint": "Hinge", "from": "nan", "to": 90}),
         json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"]}),
         json!({"joint": "Hinge", "from": 0, "to": 90, "against": ["Block"]}),
+        json!({"joint": "Hinge", "from": 0, "to": 90, "against": "*"}),
+        json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": [], "against": "*"}),
+        json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"], "against": ["*", "Block"]}),
     ] {
         assert!(s.execute("joint.sweep", &p).is_err(), "{p}");
     }
@@ -279,6 +282,120 @@ fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
             assert_eq!(part["path_ids"].as_array().map(Vec::len), Some(1), "{by}");
         }
     }
+}
+
+/// Checking the door and block against the rest skips their mutual collision. Only the
+/// root post and the other placed part are on the far side of the check (#32653).
+#[test]
+fn sweep_against_the_rest_checks_only_cross_pairs() {
+    let mut s = door();
+    block(&mut s, "Far", [200.0, 0.0, 0.0], [1.0; 3]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "corner": [20, 60, 0], "body_name": "Post"}));
+    let sweep = |against: Value| json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Block"], "against": against});
+    let listed = run(&mut s, "joint.sweep", sweep(json!(["Far", "root"])));
+    assert_eq!(num(&listed["pairs"]), 4.0, "{listed}");
+    for against in [json!("*"), json!(["*"])] {
+        let rest = run(&mut s, "joint.sweep", sweep(against));
+        assert_eq!(rest["pairs"], listed["pairs"]);
+        assert_eq!(rest["stopped_by"], listed["stopped_by"]);
+        assert_eq!(rest["stopped_at"], listed["stopped_at"]);
+    }
+    let find = |against: Value| json!({"joint": "Hinge", "occurrences": ["Door", "Block"], "against": against});
+    let manual = run(&mut s, "joint.find_limits", find(json!(["Far", "root"])));
+    let automatic = run(&mut s, "joint.find_limits", find(json!("*")));
+    assert_eq!(limits(&manual), limits(&automatic));
+}
+
+/// Two stops in one component: excluding the first by body must still stop the door at
+/// the second. Excluding the entire occurrence would miss that collision (#32653).
+#[test]
+fn sweep_excludes_just_the_named_bodies() {
+    let mut s = door();
+    let names: Vec<_> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "corner": [20, 60, 0], "body_name": "Post", "operation": "new"}));
+    let sweep = |excluded: Value| json!({"joint": "Hinge", "from": 0, "to": 90, "exclude_pairs": [excluded]});
+    for pair in [json!([names[0], names[1]]), json!([names[1], "Door:1"])] {
+        let r = run(&mut s, "joint.sweep", sweep(pair));
+        assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+        let expected = (60.0_f64.det_atan2(30.0) - (4.0 / 60.0_f64.det_hypot(30.0)).det_asin()).to_degrees();
+        assert!((num(&r["stopped_at"]) - expected).abs() < 0.01, "{r}");
+    }
+}
+
+/// A placed body name leaves out only that copy. The door meets the original stop
+/// first, then its copy further along the swing.
+#[test]
+fn sweep_excludes_one_placement_of_a_body() {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Block", "translate": [-40, 30, 0]}))["occurrence"].as_u64().unwrap();
+    let state = s.model.state();
+    let block = &state.bodies[1];
+    let placed = s.doc.world_body_name(&state, &block.name, s.doc.model_body_component(block), &[copy]);
+    for (name, hit) in [(&block.name, "Block:2"), (&placed, "Block:1")] {
+        let args = json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"], "against": "*", "exclude_pairs": [["Door", name]]});
+        let r = run(&mut s, "joint.sweep", args);
+        assert_eq!(num(&r["pairs"]), 1.0, "{r}");
+        assert!(by_parts(&r["stopped_by"], "Door:1", hit), "{r}");
+    }
+}
+
+/// The door, and a second body in the block's component, a stub met first: its corner (45, 8)
+/// at about 5°, the block's own body at about 18°.
+fn door_with_stub() -> Session {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 4, "height": 50, "corner": [40, 8, 0], "body_name": "Stub"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// A pair of bodies declared intended, for the session (`inspect.interference`'s `exclude_pairs`
+/// with a reason) or saved in the design (`assembly.intended_contact.add`), never stops a sweep
+/// or a limit search and is listed under `intended` with its reason. Only those two bodies are
+/// left out: the block's other body, in the same occurrence, still stops the door (#32248).
+#[test]
+fn a_pair_declared_intended_does_not_stop_a_sweep() {
+    let mut s = door_with_stub();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
+    let block_at =
+        [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
+    let sweep = json!({"joint": "Hinge", "from": 0, "to": 90});
+    // A sweep names the parts (occurrences) that meet: the stub is the block's.
+    let all = run(&mut s, "joint.sweep", sweep.clone());
+    assert!(by_parts(&all["stopped_by"], "Door:1", "Block:1") && num(&all["stopped_at"]) < 10.0, "the stub is met first: {all}");
+    assert!(all.get("intended").is_none(), "nothing declared: {all}");
+    let stopped_by_the_block = |r: &Value, reason: &str| {
+        let at = num(&r["stopped_at"]);
+        assert!((at - block_at).abs() < 0.01 && at <= block_at + 1e-9, "stopped at {at}°, the block is met at {block_at}°: {r}");
+        assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+        assert_eq!(r["intended"].as_array().map(Vec::len), Some(1), "{r}");
+        let declared = &r["intended"][0];
+        assert!([&declared["a"], &declared["b"]].contains(&&json!("Stub")) && declared["reason"] == reason, "{r}");
+        // The two parts are still checked against each other: only the two bodies are left out.
+        assert_eq!(num(&r["pairs"]), num(&all["pairs"]), "{r}");
+    };
+    let limits_by_the_block = |s: &mut Session, reason: &str| {
+        let r = run(s, "joint.find_limits", json!({"joint": "Hinge"}));
+        let (_, hi, _, hi_by) = limits(&r);
+        assert!((hi - block_at).abs() < 0.01 && by_parts(&hi_by, "Door:1", "Block:1"), "max {hi}°, the block is met at {block_at}°: {r}");
+        assert_eq!(r["intended"][0]["reason"], reason, "{r}");
+    };
+
+    // Declared for the session by body, as a check of the overlap would.
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Stub", "Door:1", "a latch that springs back"]]}));
+    stopped_by_the_block(&run(&mut s, "joint.sweep", sweep.clone()), "a latch that springs back");
+    limits_by_the_block(&mut s, "a latch that springs back");
+
+    // Saved in the design: another session reads it too.
+    let mut saved = door_with_stub();
+    run(&mut saved, "assembly.intended_contact.add", json!({"a": "Door:1", "b": "Stub", "reason": "a latch"}));
+    stopped_by_the_block(&run(&mut saved, "joint.sweep", sweep.clone()), "a latch");
+    limits_by_the_block(&mut saved, "a latch");
+    run(&mut saved, "assembly.intended_contact.remove", json!({"a": "Door:1", "b": "Stub"}));
+    let r = run(&mut saved, "joint.sweep", sweep);
+    assert!(num(&r["stopped_at"]) < 10.0 && r.get("intended").is_none(), "removed, the stub stops it again: {r}");
 }
 
 /// Places a 1 mm cube 65 × 65 times, well clear of the parts under test: 4225 placements, more
@@ -379,9 +496,11 @@ fn id_of(s: &Session, name: &str) -> u64 {
 
 /// A contact drive past its sample budget fails, as it always has, unless the call asks it to
 /// stop: then it stops at the last placement checked clear (#5963). The door turns 5000° with a
-/// block well out of its reach in its contact set: far more than 4096 samples.
+/// block well out of its reach in its contact set: far more than 4096 evenly spaced samples, but
+/// the drive checks a position each 10° it turns, about 500, so the test allows it 100.
 #[test]
 fn a_contact_drive_stops_at_its_budget_only_when_asked() {
+    use crate::cmd::motion::contact_sweep::counts;
     let mut s = Session::default();
     block(&mut s, "Door", [0.0, 0.0, 0.0], [100.0, 4.0, 50.0]);
     block(&mut s, "Far", [300.0, 0.0, 0.0], [20.0, 20.0, 50.0]);
@@ -393,10 +512,12 @@ fn a_contact_drive_stops_at_its_budget_only_when_asked() {
     run(&mut s, "contact.create", json!({"occurrences": ["Door", "Far"]}));
     run(&mut s, "contact.enable_sets", json!({}));
     let before = s.doc.clone();
+    counts::checks(Some(100));
     let e = s.execute("joint.drive", &json!({"joint": "Hinge", "value": 5000})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("sampling budget"), "fails by default: {e}");
     assert_eq!(*s.doc, *before);
     let r = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 5000, "stop_at_budget": true}));
+    counts::checks(None);
     let b = &r["stopped_by_budget"];
     let fraction = num(&b["fraction"]);
     assert!(b["budget"] == "samples" && fraction > 0.0 && fraction < 1.0, "{r}");
@@ -481,6 +602,66 @@ fn a_half_hub_turning_in_its_bore_is_still_measured() {
     assert_eq!(r["turning_in_place"], json!([]), "{r}");
     assert!(by_parts(&r["stopped_by"], "Hub:1", "Base:1"), "{r}");
     assert!((60.0..68.0).contains(&num(&r["stopped_at"])), "{r}");
+}
+
+/// Where the joints have the occurrences, and their values, bit for bit.
+fn pose(s: &Session) -> (Vec<(u64, [[f64; 4]; 4])>, Vec<(u64, Vec<f64>)>) {
+    let placed = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    (placed, s.doc.assembly.joints.iter().map(|j| (j.id, j.values.clone())).collect())
+}
+
+/// The four-bar with a stop well clear of its rocker in a contact set with it, contact sets on
+/// or off.
+fn four_bar_with_a_far_stop(contact: bool) -> Session {
+    let (mut s, _, _) = four_bar();
+    stop_at(&mut s, Vec3::new(150.0, 150.0, 0.0));
+    run(&mut s, "contact.create", json!({"occurrences": ["Rocker", "Stop"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+    s
+}
+
+/// A contact drive finds the joints' frames and lays the solve out once for all the positions
+/// it tries, and each position is placed as a solve of its own places it (the test build checks
+/// every one); the drive ends where a drive with contact sets off does, to the last bit.
+#[test]
+fn a_contact_drive_lays_its_solve_out_once_for_every_position() {
+    let mut s = four_bar_with_a_far_stop(true);
+    let mut off = four_bar_with_a_far_stop(false);
+    for v in [40.0, -25.0] {
+        super::super::solve_counts::take_laid();
+        let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": v, "quiet": true}));
+        assert!(r["stopped_by_contact"].is_null() && r["stopped_by_loop"].is_null(), "{r}");
+        let (layouts, positions) = super::super::solve_counts::take_laid();
+        assert_eq!(layouts, 1, "{v}°");
+        assert!(positions > 4, "{v}°: the positions between are solved on that layout, {positions}");
+        run(&mut off, "joint.drive", json!({"joint": "Crank", "value": v, "quiet": true}));
+        assert_eq!(pose(&s), pose(&off), "{v}°");
+    }
+}
+
+/// A drive lays its solve out on the design as it is: one whose joints changed since the last
+/// drive is not solved on the layout of the one before. With the rocker pin deleted the loop is
+/// open, so the crank turns without the rocker; a layout kept from before would close the loop
+/// and swing it.
+#[test]
+fn a_contact_drive_after_its_joints_change_lays_its_solve_out_again() {
+    let mut s = four_bar_with_a_far_stop(true);
+    let mut off = four_bar_with_a_far_stop(false);
+    for s in [&mut s, &mut off] {
+        run(s, "joint.drive", json!({"joint": "Crank", "value": 20, "quiet": true}));
+        run(s, "joint.delete", json!({"joint": "Rocker pin"}));
+    }
+    let id = occ(&s, "Rocker");
+    let rocker = |s: &Session| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform);
+    let before = rocker(&s);
+    super::super::solve_counts::take_laid();
+    run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60, "quiet": true}));
+    let (layouts, positions) = super::super::solve_counts::take_laid();
+    assert_eq!(layouts, 1);
+    assert!(positions > 4, "{positions}");
+    assert_eq!(rocker(&s), before, "the rocker stays where the deleted pin left it");
+    run(&mut off, "joint.drive", json!({"joint": "Crank", "value": 60, "quiet": true}));
+    assert_eq!(pose(&s), pose(&off));
 }
 
 /// A point turned about `c` by `a` radians in the XY plane.
@@ -700,6 +881,14 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
     assert!(v[open].is_null() && v[format!("{open}_by")] == "range", "{r}");
     assert_eq!(v["unit"], "mm");
     assert!(num(&v["range"]) > 60.0, "the parts reach past the wall: {r}");
+    // The slide and the wall declared intended: the wall stops neither side, and both are still
+    // searched over the parts' reach (where a loop or another limit could stop them).
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Slide", "Wall", "a buffer it may press into"]]}));
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+    assert!(num(&v["range"]) > 60.0, "searched over the parts' reach: {r}");
+    assert_eq!(r["intended"][0]["reason"], "a buffer it may press into", "{r}");
 }
 
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.

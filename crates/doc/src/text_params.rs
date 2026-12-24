@@ -315,7 +315,14 @@ pub fn show_number(v: Value, units: &str, show: Show) -> Result<String> {
         return Err(DocError::Expr("the number is out of range for a text".into()));
     }
     let digits = match show {
-        Show::Number(Some(d)) => format!("{value:.*}", usize::from(d)),
+        Show::Number(Some(d)) => {
+            let t = format!("{value:.*}", usize::from(d));
+            // A small negative rounds to zero: no minus sign, as the other readings show it.
+            match t.strip_prefix('-') {
+                Some(rest) if rest.chars().all(|c| c == '0' || c == '.') => rest.to_string(),
+                _ => t,
+            }
+        }
         Show::Named | Show::Number(None) => {
             let t = format!("{value:.3}");
             let t = t.trim_end_matches('0').trim_end_matches('.');
@@ -605,6 +612,20 @@ mod tests {
         assert_eq!(rename_reference("number(Width, 1) + Width + 'Width'", "Width", "W"), "number(W, 1) + W + 'Width'");
         assert_eq!(show_number(Value::length(-0.0001), "mm", Show::Named).unwrap(), "0 mm");
         assert!(show_number(Value::num(f64::NAN), "mm", Show::Named).is_err());
+    }
+
+    /// A value that rounds to nothing shows as `0`, never `-0`, whether the words give the decimals or not.
+    #[test]
+    fn a_number_that_rounds_to_zero_shows_no_minus_sign() {
+        let small = Value::length(-0.0004);
+        assert_eq!(show_number(small, "mm", Show::Named).unwrap(), "0 mm");
+        assert_eq!(show_number(small, "mm", Show::Number(None)).unwrap(), "0");
+        assert_eq!(show_number(small, "mm", Show::Number(Some(0))).unwrap(), "0");
+        assert_eq!(show_number(small, "mm", Show::Number(Some(2))).unwrap(), "0.00");
+        assert_eq!(show_number(Value::angle(-0.001f64.to_radians()), "mm", Show::Number(Some(1))).unwrap(), "0.0");
+        // A negative that does not round to zero keeps its sign.
+        assert_eq!(show_number(Value::length(-0.006), "mm", Show::Number(Some(2))).unwrap(), "-0.01");
+        assert_eq!(show_number(Value::length(-0.4), "mm", Show::Number(Some(1))).unwrap(), "-0.4");
     }
 
     /// #26038: `parameters.change` with several names reads each changed built text with that batch's
