@@ -629,8 +629,8 @@ fn widened(outline: &Loop2, per: usize) -> Loop2 {
     };
     #[allow(clippy::cast_precision_loss)]
     let share = |i: usize| i as f64 / per as f64;
-    let mut segs = Vec::with_capacity(outline.segs.len() * per);
-    let mut sides = Vec::with_capacity(2 * outline.segs.len() * per);
+    let mut segs = Vec::new();
+    let mut sides = Vec::new();
     for seg in &outline.segs {
         for i in 0..per {
             let (from, to) = (seg.point_at(share(i)), seg.point_at(share(i + 1)));
