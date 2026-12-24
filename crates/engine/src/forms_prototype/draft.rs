@@ -8,7 +8,8 @@ use std::sync::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{Form, Part, Snapshot, checked_finish_options, error};
+use super::driven::MAX_EXPRESSION;
+use super::{DrivenShift, EditFaceSource, Form, Part, Snapshot, checked_finish_options, error};
 use crate::doc::{Feature, FeatureKind, Operation, forms::Definition};
 use crate::{Result, Session};
 use solidcraft_feature_forms::{MAX_LEVELS, pipe_network::SegmentGeometry};
@@ -42,6 +43,9 @@ pub(crate) struct Draft {
     base_dirty: bool,
     #[serde(default)]
     finish_options: crate::schema::forms_prototype::FinishOptions,
+    /// The face an Edit Face in Form mode edits: Finish then edits it instead of making a Form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edit_face: Option<Box<EditFaceSource>>,
     source: State,
     undo: Vec<State>,
     redo: Vec<State>,
@@ -58,6 +62,17 @@ struct State {
     consumed: BTreeMap<u64, Arc<Feature>>,
     next_part: u64,
     pipe_segments: Vec<SegmentGeometry>,
+    /// The staged Finish operation this history state brings back, `null` for none staged.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    finish_operation: Option<Option<String>>,
+    /// The moves of an Edit Face given as expressions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    driven: Vec<DrivenShift>,
+}
+
+/// A field that is there keeps its value, `null` included.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 impl Draft {
@@ -79,6 +94,7 @@ impl Draft {
             authoring_path: form.authoring_path.clone(),
             base_dirty,
             finish_options: form.finish_options.clone(),
+            edit_face: form.edit_face.clone(),
             source: State {
                 repair: form.repair.clone(),
                 definition: form.definition(),
@@ -87,6 +103,8 @@ impl Draft {
                 consumed: form.consumed.clone(),
                 next_part: form.next_part,
                 pipe_segments: form.pipe_segments.clone(),
+                finish_operation: None,
+                driven: form.driven.clone(),
             },
             undo: Vec::new(),
             redo: Vec::new(),
@@ -131,10 +149,19 @@ impl Draft {
             return Err(error("the recovered Form's saved feature no longer exists"));
         }
 
+        let points = draft.source.definition.cage.points.len();
+        let states = || std::iter::once(&draft.source).chain(&draft.undo).chain(&draft.redo);
+        if draft.edit_face.as_ref().is_some_and(|source| !face_source_holds(source, points))
+            || (draft.edit_face.is_none() && states().any(|state| !state.driven.is_empty()))
+        {
+            return Err(error("invalid edited face in Form recovery source"));
+        }
+
         let mut form = draft.source.into_form(draft.editing_feature, true)?;
         form.authoring_component = draft.authoring_component;
         form.authoring_path = draft.authoring_path;
         form.finish_options = checked_finish_options(draft.finish_options)?;
+        form.edit_face = draft.edit_face;
         form.undo = Self::restore_history(draft.undo, draft.editing_feature)?;
         form.redo = Self::restore_history(draft.redo, draft.editing_feature)?;
         Ok((form, draft.base_dirty))
@@ -143,14 +170,31 @@ impl Draft {
     fn restore_history(states: Vec<State>, editing: Option<u64>) -> Result<Vec<Arc<Snapshot>>> {
         states
             .into_iter()
-            .map(|state| {
+            .map(|mut state| {
                 let levels = state.levels;
+                let finish_operation = state.finish_operation.take();
                 let mut form = state.into_form(editing, false)?;
                 form.levels = levels;
-                Ok(form.snapshot())
+                let mut snapshot = form.snapshot();
+                if let Some(operation) = finish_operation {
+                    let checked = checked_finish_options(crate::schema::forms_prototype::FinishOptions { operation, tolerance: None, result: None })?;
+                    Arc::make_mut(&mut snapshot).finish_operation = Some(checked.operation);
+                }
+                Ok(snapshot)
             })
             .collect()
     }
+}
+
+/// Whether `source` names a net that a cage of `points` points stands for.
+fn face_source_holds(source: &EditFaceSource, points: usize) -> bool {
+    let [rows, cols] = source.count;
+    rows.checked_mul(cols).is_some_and(|n| n > 0 && n == source.point_of.len())
+        && source.start.len() == points
+        && source.point_of.iter().all(|&id| id < points)
+        && source.start.iter().all(|p| p.is_finite())
+        && source.face.iter().all(|c| c.is_finite())
+        && source.frame.validate().is_ok()
 }
 
 impl State {
@@ -168,12 +212,15 @@ impl State {
                 symmetry: s.symmetry.clone(),
                 hierarchy: s.hierarchy.clone(),
                 frozen: s.frozen.clone(),
+                result: None,
             },
             levels: s.levels,
             parts: s.parts.clone(),
             consumed: s.consumed.clone(),
             next_part: s.next_part,
             pipe_segments: s.pipe_segments.clone(),
+            finish_operation: s.finish_operation.clone(),
+            driven: s.driven.clone(),
         }
     }
 
@@ -204,6 +251,14 @@ impl State {
         {
             return Err(error("invalid pipe segments in Form recovery source"));
         }
+        let points = self.definition.cage.points.len();
+        if self.driven.iter().any(|shift| {
+            !shift.value.is_finite()
+                || shift.by.iter().any(|by| by.len() > MAX_EXPRESSION)
+                || shift.shares.iter().any(|&(id, share)| id >= points || !share.is_finite())
+        }) {
+            return Err(error("invalid moves of an edited face in Form recovery source"));
+        }
         for part in self.parts.values() {
             part.definition.placement.validate()?;
             part.definition.parameters.validate().map_err(error)?;
@@ -220,6 +275,7 @@ impl State {
         form.consumed = self.consumed;
         form.next_part = self.next_part;
         form.pipe_segments = self.pipe_segments;
+        form.driven = self.driven;
         Ok(form)
     }
 }

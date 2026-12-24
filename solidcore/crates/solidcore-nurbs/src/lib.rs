@@ -29,6 +29,7 @@
 // Moved from the plan evaluator unchanged; rustfmt skips them there (`eval::plan`) and here.
 #[rustfmt::skip]
 pub mod basis;
+pub mod carry;
 #[rustfmt::skip]
 mod span;
 
@@ -41,6 +42,9 @@ pub mod clamped;
 pub mod form_fill;
 pub mod interpolation;
 pub mod knot_cut;
+pub mod layout;
+pub mod loop_dome;
+pub mod net;
 pub mod ordered_solve;
 pub mod parameter_line;
 // solidcore's plan evaluator (`solidcore::eval::plan` re-exports it), on the plain value vector;
@@ -48,9 +52,20 @@ pub mod parameter_line;
 #[rustfmt::skip]
 pub mod plan;
 pub mod rim_coincidence;
+// solidcraft-geom's spline types and value grid, moved here unchanged (geom re-exports them);
+// rustfmt skips them, as their app-workspace width and style came with them.
+#[rustfmt::skip]
+pub mod grid;
+pub use grid::Grid;
+#[rustfmt::skip]
+pub mod spline;
+// solidcraft-geom's one-surface fill of a closed loop, on those spline types, moved the same way.
+#[rustfmt::skip]
+pub mod fill;
 pub mod spline_space;
 pub mod tensor;
 pub mod tspline;
+pub mod variational_fit;
 
 /// The highest spline degree the evaluator takes.
 pub const MAX_SPLINE_DEGREE: usize = 16;

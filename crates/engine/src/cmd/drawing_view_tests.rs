@@ -6060,6 +6060,123 @@ fn a_flat_view_is_the_same_after_saving_and_opening() {
     assert_eq!((lines, status.name()), (was, before.name()));
 }
 
+/// A flat sheet of `size`, 1.5 mm thick, with a hole 16 mm across in its middle when `hole`, perforated
+/// as `field` says, and an open drawing of it.
+fn perforated_sheet(size: [f64; 2], hole: bool, field: Option<Value>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": 1.5, "bend_radius": 2, "k_factor": 0.44, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": size}));
+    if hole {
+        run(&mut s, "sketch.circle.center", json!({"center": [size[0] / 2.0, size[1] / 2.0], "radius": 8}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "P", "profiles": [0], "body_name": "Plate"}));
+    if let Some(field) = field {
+        run(&mut s, "sheet.perforate", field);
+    }
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// A perforation's holes are on the flat view (#38911), cut into the solid or not: each a circle of its
+/// diameter where the flat has it, after all that the view draws without them. The field is the issue's:
+/// holes of 5 mm, 10 mm apart in rows 5 √3 mm apart, every other row half a pitch along, the first
+/// 7.5 mm (the radius and the 5 mm margin) from the lower left corner and none nearer the edges, or
+/// nearer the middle than 8 + 7.5 mm: 6 rows of 7, less the 1 + 3 + 3 + 2 round the hole, are 33.
+#[test]
+fn a_perforations_holes_are_circles_on_a_flat_view() {
+    let row = 5.0 * 3f64.sqrt();
+    let grid =
+        (0..6i32).flat_map(|k| (0..7i32).map(move |i| Vec2::new(7.5 + 5.0 * f64::from(k % 2) + 10.0 * f64::from(i), 7.5 + row * f64::from(k))));
+    let holes: Vec<Vec2> = grid.filter(|c| c.dist(Vec2::new(40.0, 30.0)) > 15.5).collect();
+    assert_eq!(holes.len(), 33);
+    let mut plain = perforated_sheet([80.0, 60.0], true, None);
+    for cut in ["model", "annotate"] {
+        let mut s = perforated_sheet([80.0, 60.0], true, Some(json!({"diameter": 5, "pitch": 10, "cut": cut})));
+        for (scale, times, turn) in [("1:2", 0.5, 0), ("1:2", 0.5, 90), ("2:1", 2.0, 0)] {
+            let view = json!({"sheet": "Sheet 1", "scale": scale, "position_mm": [200, 150], "turn": turn});
+            let (id, _) = flat_view(&mut plain, view.clone());
+            let without = flat_strokes(&plain, id).0;
+            let (id, reply) = flat_view(&mut s, view);
+            assert!(reply.get("warnings").is_none(), "{reply}");
+            let (strokes, status) = flat_strokes(&s, id);
+            assert_eq!(status.name(), "drawn", "{status:?}");
+            assert_eq!(strokes.len(), without.len() + 33, "{cut}, {scale}, {turn} degrees");
+            let (first, last) = strokes.split_at(without.len());
+            assert_eq!(first, without, "{cut}, {scale}, {turn} degrees");
+            let circles: Vec<Vec2> = last
+                .iter()
+                .map(|(path, dashes)| match path.as_slice() {
+                    [cad_values::Seg2::Arc { center, radius, sweep, .. }, cad_values::Seg2::Arc { center: other, radius: too, sweep: rest, .. }]
+                        if dashes.is_none() && (radius - 2.5 * times).abs() < 1e-9 && radius == too && center == other =>
+                    {
+                        assert!((sweep + rest - std::f64::consts::TAU).abs() < 1e-9);
+                        *center
+                    }
+                    other => panic!("not a circle: {other:?}"),
+                })
+                .collect();
+            for hole in &holes {
+                // From the flat's middle, at the view's scale, a quarter turn anticlockwise at 90 degrees.
+                let from = (*hole - Vec2::new(40.0, 30.0)) * times;
+                let at = Vec2::new(200.0, 150.0) + if turn == 90 { Vec2::new(-from.y, from.x) } else { from };
+                assert_eq!(circles.iter().filter(|c| c.dist(at) < 1e-6).count(), 1, "{cut}, {scale}, {turn} degrees: {hole:?}");
+            }
+        }
+    }
+}
+
+/// A field with more holes than any sheet draws leaves them all out, and the view is drawn without them:
+/// the reply that makes it, the exported sheet and Check Drawing say how many. 0.5 mm holes 1 mm apart on
+/// a square grid, 0.75 mm from the edges of a 201.5 mm square, are 201 rows of 201 (0.75 to 200.75 mm).
+#[test]
+fn a_perforation_too_large_for_a_sheet_is_left_out_and_said() {
+    let field = json!({"diameter": 0.5, "pitch": 1, "margin": 0.5, "pattern": "square"});
+    let mut s = perforated_sheet([201.5, 201.5], false, Some(field));
+    let (id, reply) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let said = |why: &Value| why.as_str().is_some_and(|why| why.starts_with("40401 perforation holes are left out"));
+    assert!(said(&reply["warnings"][0]), "{reply}");
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!((strokes.len(), status.name()), (1, "drawn"), "the outline alone");
+    let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1", "format": "dxf"}));
+    let state = exported["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(id))).unwrap();
+    assert!(state["status"] == "drawn" && said(&state["reason"]), "{state}");
+    let checked = run(&mut s, "drawing.check", json!({}));
+    // The view is larger than the paper too, which is a finding of its own.
+    let failed = |f: &&Value| f["object"]["id"] == json!(ids::encode(id)) && f["kind"] == "failed";
+    let finding = checked["findings"].as_array().unwrap().iter().find(failed).unwrap();
+    assert!(said(&finding["why"]), "{finding}");
+}
+
+/// The holes join the sheet after everything else on it (#38911): a sheet sketch that fits without them is
+/// drawn and the sheet still exports, with the holes left out and said. 178 rows of 178 holes (0.75 to
+/// 177.75 mm) are 95,052 of the sheet's 100,000 records; the sketch's 4,000 lines are at least 4,000, and
+/// the border and title block more than the 948 left.
+#[test]
+fn a_sheet_sketch_goes_before_a_perforations_holes() {
+    let field = json!({"diameter": 0.5, "pitch": 1, "margin": 0.5, "pattern": "square"});
+    let mut s = perforated_sheet([178.5, 178.5], false, Some(field));
+    let (id, reply) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    let exported = |s: &mut Session| run(s, "drawing.export", json!({"sheet": "Sheet 1", "format": "dxf"}));
+    let before = exported(&mut s);
+    assert!(before["views"][0]["status"] == "drawn" && before["views"][0].get("reason").is_none(), "{}", before["views"]);
+    assert_eq!(flat_strokes(&s, id).0.len(), 1 + 178 * 178);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.sketch.create", json!({"owner": sheet}));
+    for row in 0..4i32 {
+        let points: Vec<[f64; 2]> = (0..=1000i32).map(|i| [20.0 + 0.3 * f64::from(i), 262.0 + 2.0 * f64::from(row) + f64::from(i % 2)]).collect();
+        run(&mut s, "sketch.line", json!({"points": points}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let after = exported(&mut s);
+    assert_eq!(after["sketches"][0]["status"], "drawn", "{}", after["sketches"]);
+    let reason = after["views"][0]["reason"].as_str().unwrap_or_default();
+    assert!(after["views"][0]["status"] == "drawn" && reason.starts_with("31684 perforation holes are left out"), "{}", after["views"]);
+    assert_eq!(flat_strokes(&s, id).0.len(), 1, "the outline alone");
+}
+
 /// A drawn full section keeps a centre line on its drawn parent.
 #[test]
 fn a_drawn_section_keeps_a_parent_views_centre_line() {
@@ -7042,6 +7159,44 @@ fn a_full_section_through_a_stepped_bore_hatches_both_walls() {
     assert_eq!(sides, BTreeSet::from([false, true]), "both walls carry strokes: {bore:?}");
 }
 
+/// A tube 60 outside, 30 inside and 40 long, with a 5 x 45 degree chamfer on its bore, cut through
+/// its axis from a top view at 1:1 (#33116). One hatch line runs along the chamfer of one wall,
+/// within the rounding of its corners. Both walls are hatched whichever way the arrows point.
+///
+/// By hand, with the part's middle at the origin and `d = 1.5 sqrt(2) k` for the line x + y = d (or
+/// its mirror image): the wall whose chamfer lies across the lines holds k = -2 to 23, from the bore,
+/// the chamfer (where x = y) or the end to the outside or the other end. The other wall holds
+/// k = 1 to 23, as k = 0 runs along its chamfer. That line may show along the chamfer itself.
+#[test]
+fn a_full_section_through_a_chamfered_bore_is_hatched_whichever_way_its_arrows_point() {
+    let d = |k: i32| 1.5 * 2.0_f64.sqrt() * f64::from(k);
+    let across = (-2..=23).map(d).map(|d| (20.0 + d).min(30.0) - 15.0_f64.max(d / 2.0).max(d - 20.0));
+    let along = (1..=23).map(d).map(|d| (20.0 + d).min(30.0) - (d.max(35.0) - 20.0));
+    let wanted = 2.0_f64.sqrt() * across.chain(along).sum::<f64>();
+    // The chamfered end is at the top of the view with the arrows to the left, else at the bottom.
+    for (arrows, up) in [("left", 1.0), ("right", -1.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"diameter": 60, "height": 40}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 40, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[-15, 0, 40]], "distance": 5}));
+        run(&mut s, "drawing.create", json!({}));
+        let base = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [100, 120]}));
+        let line = json!({"kind": "full", "points": [[-40, 0], [40, 0]], "arrows": arrows});
+        let made = run(&mut s, "drawing.view.section", json!({"parent": base["view"], "line": line}));
+        let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let (set, hatches) = drawn_hatches(&s, cut);
+        let tube = hatch_of(&set, &hatches, "Body1");
+        assert_eq!((tube.angle, tube.spacing_mm), (3.0 * std::f64::consts::FRAC_PI_4, 1.5), "the hatch worked out by hand");
+        assert_eq!(tube.regions.len(), 2, "{arrows}: two walls");
+        assert_hatching_inside(tube);
+        let on_chamfer = |p: Vec2| (p.x.abs() - p.y * up).abs() < EPS && p.x.abs() > 15.0 - EPS && p.x.abs() < 20.0 + EPS;
+        let strokes: Vec<_> = tube.strokes.iter().map(stroke_ends).filter(|(p, q)| !(on_chamfer(*p) && on_chamfer(*q))).collect();
+        assert_eq!(strokes.len(), 26 + 23, "{arrows}");
+        let length: f64 = strokes.iter().map(|(p, q)| p.dist(*q)).sum();
+        assert!((length - wanted).abs() < EPS * 100.0, "{arrows}: {length} of {wanted} mm");
+    }
+}
+
 /// A 100 x 60 x 10 plate cut through a centred 10 mm bore and a 30 x 20 x 5 pocket.
 /// The bore removes -30 < x < -20 throughout the centred section; the pocket removes
 /// 5 < x < 35 above y = 0. Every complete stroke must stay out of both open rectangles.
@@ -7183,7 +7338,7 @@ fn a_cut_along_a_mating_face_hatches_no_uncut_face() {
 /// `s`'s bodies written to STEP and read back as the one feature of a new design, as an imported
 /// part arrives: no modelling history of its own.
 fn imported(s: &Session) -> Session {
-    let step = solidcraft_io::export(&s.model.state(), &[], solidcraft_io::Format::Step, "Parts").unwrap();
+    let step = solidcraft_io::export(&s.model.state(), &[], solidcraft_io::Format::STEP, "Parts").unwrap();
     let imported = solidcraft_io::step_import_feature(&step, "parts.step").unwrap();
     let mut doc = solidcraft_doc::Document::new("Imported parts");
     let import = doc.add_feature(imported.kind, None).unwrap();
@@ -7455,6 +7610,22 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     let why = edit_refused(&mut s, detail, json!({"rotation": 30}));
     assert!(why.contains("not supported yet: a turned detail view"), "{why}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// #33774: a detail view with no scale is twice its parent's, as an exact pair: 4:3 of a 2:3 view
+/// and 3:2 of a 3:4 one, not 1.3333333333333333:1 and 1.5:1; 2:1 of a 1:1 view as before. The
+/// text is the view's saved scale too.
+#[test]
+fn a_detail_view_doubles_its_parents_scale_as_a_pair() {
+    let (mut s, [_, _, top]) = three_views();
+    for (parent, expected) in [("2:3", "4:3"), ("3:4", "3:2"), ("1:1", "2:1")] {
+        run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"scale": parent}}));
+        let p = json!({"parent": ids::encode(top), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
+        let made = run(&mut s, "drawing.view.detail", p);
+        assert_eq!(made["scale"]["text"].as_str(), Some(expected), "{parent}: {made}");
+        let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        assert_eq!(saved(&s, detail).settings.scale.map(|v| v.to_string()).as_deref(), Some(expected), "{parent}");
+    }
 }
 
 /// #20733: a section the mesh projection draws (a modelled thread) shows its cut body: the bore's
@@ -7840,4 +8011,133 @@ fn a_projected_view_placed_on_the_wrong_side_of_its_parent_warns() {
     }
     let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": "above"}));
     assert!(made.get("warnings").is_none() && made["boundary_mm"]["min"][1].as_f64().unwrap() > 148.5, "{made}");
+}
+
+#[test]
+fn drawing_view_labels_resolve_and_ids_keep_priority() {
+    let (mut s, [front, right, _]) = three_views();
+    let by_label = run(&mut s, INSPECT, json!({"view": "Front"}));
+    let by_id = inspect_view(&mut s, front);
+    assert_eq!(by_label, by_id);
+    // Duplicated labels require ids, which still identify the original view.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let kind = d.view(front).unwrap().kind.clone();
+    let other = Arc::make_mut(d.views.iter_mut().find(|v| v.id == right).unwrap());
+    other.kind = kind;
+    other.place = ViewPlace::At([300.0, 150.0]);
+    s.doc_mut().put_drawing(Arc::new(d));
+    assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
+    let why = s.execute(INSPECT, &json!({"view": "Front"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains("Front"), "{why}");
+    assert!(why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
+}
+
+#[test]
+fn unknown_drawing_view_label_lists_at_most_eight_candidates() {
+    let (mut s, [front, _, _]) = three_views();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let original = d.view(front).unwrap().clone();
+    let mut ids_source = solidcraft_doc::ids::IdSource::seeded(35864);
+    for _ in 0..10 {
+        let mut copy = original.clone();
+        copy.id = d.allocate_id(&mut ids_source).unwrap();
+        d.add_views([Arc::new(copy)]);
+    }
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "Missing"})).unwrap_err().to_string();
+    assert!(why.contains("the drawing has no view Missing") && why.contains("Front"), "{why}");
+    assert_eq!(why.matches("Front (").count(), 8, "{why}");
+}
+
+#[test]
+fn drawing_command_families_accept_view_labels() {
+    let (mut s, [front, _, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": "Front",
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    assert_eq!(run(&mut s, INSPECT, json!({"view": section["view"]}))["parent"], json!(ids::encode(front)));
+    let detail = run(
+        &mut s,
+        DETAIL,
+        json!({
+            "parent": "Front", "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}},
+            "place": {"at": [60.0, 60.0]}
+        }),
+    );
+    assert_eq!(run(&mut s, INSPECT, json!({"view": detail["view"]}))["parent"], json!(ids::encode(front)));
+    let dimension = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({
+            "view": "Front", "kind": {"overall": {"body": "Block", "direction": "horizontal"}}
+        }),
+    );
+    assert_eq!(dimension["view"], json!(ids::encode(front)));
+    let mut same = s.scratch();
+    let by_label = run(&mut s, "drawing.dimension.from_model", json!({"view": "Front"}));
+    let by_id = run(&mut same, "drawing.dimension.from_model", json!({"view": ids::encode(front)}));
+    assert_eq!(by_label, by_id);
+}
+
+#[test]
+fn drawing_view_printed_and_saved_names_resolve_with_structural_labels() {
+    let (mut s, [front, _, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": ids::encode(front),
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = Arc::make_mut(d.views.iter_mut().find(|v| v.id == id).unwrap());
+    view.label.as_mut().unwrap().letter = "B".into();
+    view.name = "Cut through block".into();
+    assert_eq!(view.called().as_deref(), Some("B-B"));
+    s.doc_mut().put_drawing(Arc::new(d));
+    for text in ["B-B", " Cut through block ", "Section of Front"] {
+        assert_eq!(run(&mut s, INSPECT, json!({"view": text}))["view"], section["view"]);
+    }
+    assert!(s.execute(INSPECT, &json!({"view": "b-b"})).is_err());
+}
+
+#[test]
+fn drawing_view_duplicate_printed_labels_and_cross_form_names_are_ambiguous() {
+    let (mut s, [front, right, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": ids::encode(front),
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = Arc::make_mut(d.views.iter_mut().find(|v| v.id == id).unwrap());
+    view.label.as_mut().unwrap().letter = "B".into();
+    let mut copy = view.clone();
+    copy.id = right;
+    copy.name = "Second cut".into();
+    *d.views.iter_mut().find(|v| v.id == right).unwrap() = Arc::new(copy);
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "B-B"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains(&ids::encode(id)) && why.contains(&ids::encode(right)), "{why}");
+    // A saved name must not shadow a different view's structural label.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(d.views.iter_mut().find(|v| v.id == right).unwrap()).name = "Front".into();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "Front"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
+    assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
 }

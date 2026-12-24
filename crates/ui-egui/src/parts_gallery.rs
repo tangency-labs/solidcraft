@@ -430,7 +430,9 @@ fn hand_over(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(dialog) = &app.dialog else { return };
     let crate::dialogs::Kind::Part(k) = &dialog.kind else { return };
     let Some(family) = app.parts_gallery.lib.as_ref().and_then(|lib| lib.get(k.family)) else { return };
-    if dialogs_parts::preview_resource_of(family, k) != dialogs_parts::family_picture_resource(family) {
+    if dialogs_parts::preview_resource_of(family, k, crate::prefs::unit_scale(&app.session.doc.units).0)
+        != dialogs_parts::family_picture_resource(family)
+    {
         return;
     }
     let Some(Some(picture)) = app.parts_gallery.pictures.get(&family.id) else { return };
@@ -547,5 +549,39 @@ mod tests {
         assert_eq!(ids(0).len(), lib.len(), "All shows every family");
         assert!(ids(1).iter().all(|id| id != "hex_nut_inch") && ids(1).len() == lib.len() - 1);
         assert_eq!(ids(2), ["hex_nut_inch"]);
+    }
+
+    /// ISO 4035 thin hex nuts and ISO 2338 unhardened parallel pins appear in the gallery from
+    /// `parts.library` with their name, pin/nut materials, search matching, and preview recipe
+    /// (#32135).
+    #[test]
+    fn iso_thin_nuts_and_unhardened_parallel_pins_appear_in_gallery() {
+        let mut s = solidcraft_engine_app::session();
+        let lib = dialogs_parts::families(&s.execute("parts.library", &json!({})).unwrap());
+
+        let thin = lib.iter().find(|f| f.id == "hex_nut_thin").expect("hex_nut_thin in gallery");
+        assert!(in_system(thin, 0) && in_system(thin, 1) && !in_system(thin, 2));
+        assert_eq!(dialogs_parts::family_name(thin), "Thin hex nut");
+        assert_eq!(pill_standard(&thin.standard), "ISO 4035");
+        assert_eq!(size_range(thin), "M3 – M36");
+        assert_eq!(thin.materials, vec!["8.8", "10.9", "12.9", "A2", "A4", "Aluminium"]);
+        assert_eq!(match_family(thin, "M6 iso4035"), Some(Some("M6".into())));
+        assert_eq!(match_family(thin, "thin hex nut"), Some(None));
+        assert_eq!(match_family(thin, "M6 iso4035 a2"), Some(Some("M6".into())));
+        assert_eq!(match_material(thin, "M6 iso4035 a2"), Some("A2".into()));
+        let thin_recipe = dialogs_parts::picture_recipe(thin).expect("hex_nut_thin picture recipe");
+        assert!(s.scratch().execute("parts.insert", &thin_recipe).is_ok());
+
+        let pin = lib.iter().find(|f| f.id == "parallel_pin_unhardened").expect("parallel_pin_unhardened in gallery");
+        assert!(in_system(pin, 0) && in_system(pin, 1) && !in_system(pin, 2));
+        assert_eq!(dialogs_parts::family_name(pin), "Parallel pin, unhardened");
+        assert_eq!(pill_standard(&pin.standard), "ISO 2338");
+        assert_eq!(size_range(pin), "0.6 – 50");
+        assert_eq!(pin.materials, vec!["Steel", "A1", "A4"]);
+        assert_eq!(match_family(pin, "2 iso2338 a1"), Some(Some("2".into())));
+        assert_eq!(match_material(pin, "2 iso2338 a1"), Some("A1".into()));
+        assert_eq!(match_family(pin, "unhardened pin"), Some(None));
+        let pin_recipe = dialogs_parts::picture_recipe(pin).expect("parallel_pin_unhardened picture recipe");
+        assert!(s.scratch().execute("parts.insert", &pin_recipe).is_ok());
     }
 }

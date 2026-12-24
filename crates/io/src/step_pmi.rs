@@ -116,7 +116,7 @@ fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) 
     let sketch = &plane.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint).ok_or_else(|| format!("its dimension `{constraint}` is gone"))?;
     let (ConstraintKind::Diameter { c: curve, .. } | ConstraintKind::Radius { c: curve, .. }) = c.kind else {
-        return Err("its dimension is not a Ø or R; other sizes are not written yet".into());
+        return Err("its dimension is not a ⌀ or R; other sizes are not written yet".into());
     };
     circle_faces(bodies, sketch, curve)
 }
@@ -236,7 +236,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     }
     let count = c.count.filter(|n| *n > 1);
     if count.is_some() && !matches!(c.kind, ConstraintKind::Diameter { .. } | ConstraintKind::Radius { .. }) {
-        return Err("a count of like features is written on a Ø or R only".into());
+        return Err("a count of like features is written on a ⌀ or R only".into());
     }
     let sketch = &plane.sketch;
     // The circle or arc whose centre point `p` is (an ellipse's centre is not written).
@@ -290,7 +290,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
             (PmiMeasured::Angle { from: vec![curve_end(a)?], to: vec![curve_end(b)?] }, value)
         }
         ConstraintKind::LineAngle { .. } => return Err("it is an angle from the sketch's own axis, which is not on the model".into()),
-        _ => return Err("only Ø, R, linear distances and angles between two edges are written yet".into()),
+        _ => return Err("only ⌀, R, linear distances and angles between two edges are written yet".into()),
     };
     if let PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } = &measured
         && from == to
