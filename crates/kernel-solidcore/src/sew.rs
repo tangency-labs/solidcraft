@@ -27,35 +27,19 @@ use solidcraft_geom::Ring;
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
 
-/// Most control points of one Bézier chain edge.
-pub const MAX_CHAIN_POINTS: usize = 3 * 1024 + 1;
-/// Highest degree of a Bézier chain's pieces.
-pub const MAX_CHAIN_DEGREE: usize = 9;
+/// A boundary edge, a face's surface and a face to sew, and the limits of a Bézier chain edge:
+/// the interface's.
+pub use solidcraft_kernel_api::op_values::{EdgeSpec, FaceSpec, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, SurfSpec};
 
-/// A boundary edge.
-#[derive(Clone, Debug, PartialEq)]
-pub enum EdgeSpec {
-    Line {
-        a: Vec3,
-        b: Vec3,
-    },
-    /// A circular arc from `a` to `b` through `mid`.
-    Arc {
-        a: Vec3,
-        b: Vec3,
-        mid: Vec3,
-    },
-    /// A chain of Bézier pieces of degree `degree` (1…[`MAX_CHAIN_DEGREE`]): `degree`·n + 1
-    /// control points (n ≥ 1); the curve passes through `ctrl[0]`, `ctrl[degree]`, …
-    /// `ctrl[degree·n]`. For curves with no exact line, arc or conic form, such as a font's
-    /// outline (cubic) or a cut-out edge traced across a sheet metal bend.
-    Chain {
-        degree: usize,
-        ctrl: Arc<[Vec3]>,
-    },
+/// What sewing reads of an edge, beside kernel-api's value.
+trait EdgeReads {
+    fn ends(&self) -> (Vec3, Vec3);
+    fn start_dir(&self) -> Option<Vec3>;
+    fn mid_key(&self) -> Option<Key>;
+    fn valid(&self) -> bool;
 }
 
-impl EdgeSpec {
+impl EdgeReads for EdgeSpec {
     fn ends(&self) -> (Vec3, Vec3) {
         match self {
             EdgeSpec::Line { a, b } | EdgeSpec::Arc { a, b, .. } => (*a, *b),
@@ -79,15 +63,6 @@ impl EdgeSpec {
             }
         };
         d.normalized()
-    }
-
-    /// The same edge, run the other way.
-    pub fn reversed(&self) -> EdgeSpec {
-        match self {
-            EdgeSpec::Line { a, b } => EdgeSpec::Line { a: *b, b: *a },
-            EdgeSpec::Arc { a, b, mid } => EdgeSpec::Arc { a: *b, b: *a, mid: *mid },
-            EdgeSpec::Chain { degree, ctrl } => EdgeSpec::Chain { degree: *degree, ctrl: ctrl.iter().rev().copied().collect() },
-        }
     }
 
     /// A point telling apart edges with the same ends, whichever way they run.
@@ -124,29 +99,6 @@ impl EdgeSpec {
             }
         }
     }
-}
-
-/// A face's surface.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SurfSpec {
-    /// The plane of the boundary.
-    Plane,
-    /// The surface the line `a`→`b` sweeps turning `angle` about the axis.
-    Revolved { a: Vec3, b: Vec3, axis_origin: Vec3, axis: Vec3, angle: f64 },
-    /// The surface an arc sweeps moving along `dir`.
-    Extruded { a: Vec3, b: Vec3, mid: Vec3, dir: Vec3 },
-    /// The straight lines joining equal parameters of two Bézier chains of one degree with the
-    /// same number of pieces, `a` and `b` running the same way; both chains lie on it as
-    /// boundary edges.
-    Ruled { a: EdgeSpec, b: EdgeSpec },
-}
-
-/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces).
-#[derive(Clone, Debug, PartialEq)]
-pub struct FaceSpec {
-    pub loops: Vec<Vec<EdgeSpec>>,
-    pub surface: SurfSpec,
-    pub probe: Option<(Vec3, Vec3)>,
 }
 
 type Key = (i64, i64, i64);
@@ -1580,6 +1532,35 @@ fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
     }
 }
 
+/// The fewest faces worked out beside each other rather than one after another: on a smaller body
+/// starting the threads costs as much as it saves.
+const FACES_BESIDE: usize = 256;
+
+/// The most threads a body's faces are shared over, as the other kernel jobs' are.
+const FACE_THREADS: usize = 16;
+
+/// A face put on its NURBS form: its loops' pcurves there, its parameter box and the form (`None`
+/// where the surface is its own).
+struct OnForm {
+    pcurves: Vec<Vec<Curve2>>,
+    domain: [[f64; 2]; 2],
+    form: Option<b::Surface>,
+}
+
+/// `f` of every item, in the items' order, or the error of the first that fails: what working
+/// them out one after another gives. From [`FACES_BESIDE`] items on they are worked out on
+/// threads, as each stands on its own (a perforated sheet has two walls for every round hole).
+fn each_in_order<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    if items.len() < FACES_BESIDE {
+        return items.iter().map(f).collect();
+    }
+    crate::par::map_on_threads(items, FACE_THREADS, f)
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| r.unwrap_or_else(|| Err(KernelError::Internal(format!("sew: face {i} was not worked out")))))
+        .collect()
+}
+
 /// The schema 4 record of `parts`: each face its pcurves (the caller's exact ones where given,
 /// else `pcurve::pcurves`) and parameter box; the faces grouped into shells through shared edges;
 /// closed shells (every edge used twice in them) enclosing material, or a cavity where the
@@ -1661,10 +1642,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
     // pcurves give, then every pcurve again on the forms, exactly.
     drop(edge_forms);
     let face_pcurves = solidcraft_profile::span("kernel", "sew.face_pcurves");
-    let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(nf);
-    let mut domains = Vec::with_capacity(nf);
-    let mut face_forms: Vec<Option<b::Surface>> = Vec::with_capacity(nf);
-    for (fi, (f, ls)) in faces.iter().zip(&loops).enumerate() {
+    let on_form = |fi: usize, f: &PartFace, ls: &[Vec<(u32, bool, Option<&Curve2>)>]| -> Result<OnForm> {
         let failed = |e: pcurve::Error| KernelError::Failed(format!("sew: face {fi}: {e}"));
         // Edges folded across a bend: B-spline edges with no given pcurve on a cylinder or cone.
         let folded_on = |form: Option<&b::Surface>| -> Vec<(u32, Curve2)> {
@@ -1703,9 +1681,17 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
         let on = form.as_ref().unwrap_or(&f.surface);
         let folded_form = if form.is_some() { folded_on(form.as_ref()) } else { Vec::new() };
         let pc = pcurve::pcurves_within(on, &uses_of(&edges, &forms, ls, &folded_form, tol)?, tol, form_box).map_err(failed)?;
-        domains.push(domain_of(on, &pc).ok_or_else(|| fail(format!("face {fi} has no area in its parameters")))?);
-        pcs.push(pc);
-        face_forms.push(form);
+        let domain = domain_of(on, &pc).ok_or_else(|| fail(format!("face {fi} has no area in its parameters")))?;
+        Ok(OnForm { pcurves: pc, domain, form })
+    };
+    let items: Vec<_> = faces.iter().zip(&loops).enumerate().collect();
+    let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(nf);
+    let mut domains = Vec::with_capacity(nf);
+    let mut face_forms: Vec<Option<b::Surface>> = Vec::with_capacity(nf);
+    for made in each_in_order(&items, |&(fi, (f, ls))| on_form(fi, f, ls))? {
+        pcs.push(made.pcurves);
+        domains.push(made.domain);
+        face_forms.push(made.form);
     }
     drop(face_pcurves);
     let users = edge_users(edges.len(), &faces)?;
@@ -2139,6 +2125,90 @@ mod tests {
         assert_eq!(record.vertices.len(), 8 * (1 + n * n), "no vertex shared between loops");
         let v = crate::validity(&body);
         assert!(v.ok(), "{v:?}");
+    }
+
+    /// A 1 mm plate with an `n` x `n` grid of 2 mm round holes at a 4 mm pitch, and its volume.
+    fn perforated(n: usize) -> (Vec<FaceSpec>, f64) {
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let side = 4.0 * n as f64;
+        let outline = [(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)];
+        let down = |l: &[EdgeSpec]| -> Vec<EdgeSpec> { l.iter().rev().map(EdgeSpec::reversed).collect() };
+        let ring = |z: f64| -> Vec<EdgeSpec> {
+            (0..4).map(|i| (outline[i], outline[(i + 1) % 4])).map(|(p, q)| EdgeSpec::Line { a: at(p.0, p.1, z), b: at(q.0, q.1, z) }).collect()
+        };
+        let mut faces: Vec<FaceSpec> = (0..4)
+            .map(|i| (outline[i], outline[(i + 1) % 4]))
+            .map(|(p, q)| quad(at(p.0, p.1, 0.0), at(q.0, q.1, 0.0), at(q.0, q.1, 1.0), at(p.0, p.1, 1.0)))
+            .collect();
+        let (mut top, mut bottom) = (vec![ring(1.0)], vec![down(&ring(0.0))]);
+        for c in (0..n * n).map(|k| at(4.0 * (k % n) as f64 + 2.0, 4.0 * (k / n) as f64 + 2.0, 0.0)) {
+            // Clockwise: a hole, as two half turns.
+            let halves = [(-Vec3::X, Vec3::Y, Vec3::X), (Vec3::X, -Vec3::Y, -Vec3::X)];
+            let arcs = |up: Vec3| halves.map(|(a, mid, b)| EdgeSpec::Arc { a: c + a + up, b: c + b + up, mid: c + mid + up });
+            top.push(arcs(Vec3::Z).to_vec());
+            bottom.push(down(&arcs(Vec3::ZERO)));
+            for (low, (a, mid, b)) in arcs(Vec3::ZERO).into_iter().zip(halves) {
+                let high = EdgeSpec::Arc { a: c + b + Vec3::Z, b: c + a + Vec3::Z, mid: c + mid + Vec3::Z };
+                let (rise, fall) = (EdgeSpec::Line { a: c + b, b: c + b + Vec3::Z }, EdgeSpec::Line { a: c + a + Vec3::Z, b: c + a });
+                faces.push(FaceSpec {
+                    loops: vec![vec![low, rise, high, fall]],
+                    surface: SurfSpec::Extruded { a: c + a, b: c + b, mid: c + mid, dir: Vec3::Z },
+                    probe: Some((c + mid + Vec3::Z * 0.5, -mid)),
+                });
+            }
+        }
+        faces.extend([top, bottom].map(|loops| FaceSpec { loops, surface: SurfSpec::Plane, probe: None }));
+        (faces, side * side - (n * n) as f64 * std::f64::consts::PI)
+    }
+
+    /// A perforated plate past [`FACES_BESIDE`], its faces worked out on threads: the same body
+    /// every time, every hole two walls and a loop of each cap, with the exact volume.
+    #[test]
+    fn a_perforated_plate_sewn_on_threads_is_the_same_body_every_time() {
+        let n = 12;
+        let (faces, volume) = perforated(n);
+        assert!(faces.len() >= FACES_BESIDE);
+        let body = sew_touching(&faces).unwrap();
+        let record = crate::brep_record(&body).unwrap();
+        assert_eq!(record.faces.len(), 6 + 2 * n * n);
+        assert_eq!(record.faces.iter().filter(|f| f.loops.len() == 1 + n * n).count(), 2, "each cap: the outline and every hole");
+        let got = crate::measure(&body).unwrap().volume;
+        assert!((got - volume).abs() < 1e-9 * volume, "{got} vs {volume}");
+        assert!(crate::validity(&body).ok());
+        for _ in 0..3 {
+            assert_eq!(crate::brep_record(&sew_touching(&faces).unwrap()).unwrap(), record);
+        }
+    }
+
+    /// The items' order and the first error in it are kept on threads too, and an item that
+    /// panics is an error rather than a face left out.
+    #[test]
+    fn items_worked_out_beside_each_other_answer_in_order() {
+        for count in [3, FACES_BESIDE, 4 * FACES_BESIDE] {
+            let items: Vec<usize> = (0..count).collect();
+            assert_eq!(each_in_order(&items, |i| Ok(2 * i)).unwrap(), items.iter().map(|i| 2 * i).collect::<Vec<_>>());
+            let fails = |i: &usize| if *i == 1 || *i == count - 1 { Err(KernelError::Failed(format!("item {i}"))) } else { Ok(()) };
+            assert!(each_in_order(&items, fails).unwrap_err().to_string().contains("item 1"));
+        }
+        let items: Vec<usize> = (0..FACES_BESIDE).collect();
+        let lost = each_in_order(&items, |i| {
+            assert!(*i != 7, "a panic on a thread");
+            Ok(())
+        });
+        assert!(matches!(lost, Err(KernelError::Internal(m)) if m.contains("face 7")));
+    }
+
+    #[test]
+    #[ignore = "benchmark: prints how long a plate of 22,500 round holes takes to sew; run with --release -- --ignored --nocapture"]
+    fn a_plate_of_tens_of_thousands_of_holes() {
+        for n in [50, 100, 150] {
+            let (faces, volume) = perforated(n);
+            let t = web_time::Instant::now();
+            let body = sew_touching(&faces).unwrap();
+            println!("{} holes sewn in {:.2} s", n * n, t.elapsed().as_secs_f64());
+            assert_eq!(body.face_count(), 6 + 2 * n * n);
+            assert!((crate::measure(&body).unwrap().volume - volume).abs() < 1e-9 * volume);
+        }
     }
 
     #[test]

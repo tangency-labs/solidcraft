@@ -127,6 +127,43 @@ fn a_spline_wall_of_several_spans_meets_a_crossing_wall() {
     assert!(lo < 0.5 && hi > 51.5, "x {lo}..{hi}");
 }
 
+/// A cylindrical sheet cut by a radial plane gives one straight line bounded by the shorter
+/// sheet. The curved faces' display facets subdivide the line, but the line itself needs only its
+/// ends at either chord tolerance and orientation.
+#[test]
+fn crossing_sheets_give_the_trimmed_line_at_its_two_ends() {
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    use solidcraft_geom::prelude::*;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    let mut point_counts = Vec::new();
+    for x in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.6, 0.0, 0.8)] {
+        let frame = Plane { origin: Vec3::new(4.0, 6.0, 8.0), x, y: Vec3::new(0.0, 1.0, 0.0) };
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: -FRAC_PI_4, sweep: FRAC_PI_2 };
+        let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+        let a = crate::extrude_sheet(&frame, &[vec![arc]], -10.0, 10.0).unwrap();
+        let b = crate::extrude_sheet(&frame, &[vec![line]], -25.0, 25.0).unwrap();
+        let axis = frame.normal();
+        let middle = frame.origin + x * 10.0;
+        let low = middle - axis * 10.0;
+        let high = middle + axis * 10.0;
+        for chord in [0.01, 0.0001] {
+            let edges = crate::intersection::meeting_edges(&a, Some(&[0]), &b, None, chord).unwrap();
+            assert_eq!(edges.len(), 1, "{x:?}, chord {chord}");
+            let edge = &edges[0];
+            assert!(matches!(edge.curve, Curve::Line { .. }), "{:?}", edge.curve);
+            let [p, q] = [*edge.points.first().unwrap(), *edge.points.last().unwrap()];
+            let curve = solidcore_ops::eval_curve::ExactCurve::read(&edge.curve).unwrap();
+            for (t, point) in edge.interval.into_iter().zip([p, q]) {
+                assert!(curve.point(t).unwrap().dist(point) < 1e-10, "{t}: {point:?}");
+            }
+            assert!(p.dist(low).max(q.dist(high)).min(p.dist(high).max(q.dist(low))) < 1e-8, "{p:?} to {q:?}");
+            point_counts.push(edge.points.len());
+        }
+    }
+    assert_eq!(point_counts, [2, 2, 2, 2], "only curve ends, for each chord and orientation");
+}
+
 /// #29324: an edge solved off a sparse leader can bow far out of the leader's box. A plane
 /// z = 0.5 cut by a cylinder about (0.5, 0.25) of radius sqrt(0.3125) through the first two
 /// corners, its leader the straight line between them: the edge sags to y = 0.25 - sqrt(0.3125)
@@ -150,4 +187,53 @@ fn a_pick_on_an_edge_bowed_off_its_sparse_leader_is_kept() {
     let (_, d) = body.nearest_edge(sag, tol).unwrap().unwrap();
     assert!(d <= reach, "{d}");
     assert!(body.edges_may_reach(sag, reach));
+}
+
+/// The two imprints made beside each other are the ones made alone: the same bodies with the same
+/// new edges, the first operand's first.
+#[test]
+fn imprints_beside_each_other_are_the_ones_made_alone() {
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    let upright = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let line = Seg2::Line { a: Vec2::new(-20.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let wall = crate::extrude_sheet(&Plane::XY, &[c1_pieces(&[[-15.0, -4.0], [-5.0, 6.0], [5.0, -6.0], [15.0, 4.0]])], -10.0, 10.0).unwrap();
+    let flat = crate::extrude_sheet(&upright, &[vec![line]], -12.0, 12.0).unwrap();
+    let alone = [
+        crate::intersection::imprinted_edges(&wall, None, &flat, Some(&[0])).unwrap().unwrap(),
+        crate::intersection::imprinted_edges(&flat, Some(&[0]), &wall, None).unwrap().unwrap(),
+    ];
+    let beside = crate::intersection::imprinted_both_ways(&wall, &flat, 0);
+    for (alone, beside) in alone.into_iter().zip(beside) {
+        let beside = beside.unwrap().unwrap();
+        assert!(!alone.1.is_empty());
+        assert_eq!(alone.1, beside.1);
+        assert_eq!(format!("{:?}", alone.0.record()), format!("{:?}", beside.0.record()));
+    }
+}
+
+/// A refusal of work made beside other work keeps its code on the caller's thread, as if made
+/// there; where both refuse, the first's.
+#[test]
+fn a_refusal_beside_other_work_keeps_its_code() {
+    // A 2 mm thick wall whose top edges are rounded past 1 mm: the two rounds overlap.
+    let refused = |radius: f64| -> crate::Result<()> {
+        let wall = solidcraft_smlib::Brep::make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
+        let round = wall.fillet(&[[15.0, 0.0, 10.0], [15.0, 2.0, 10.0]], 1e-3, radius);
+        round.map(|_| ()).map_err(|e| crate::smlib_error(format!("round {radius}"), e))
+    };
+    let expected = refused(1.5).unwrap_err();
+    let code = crate::failure::code_for(&expected);
+    assert!(code.is_some());
+    for second_refuses in [false, true] {
+        crate::failure::clear();
+        let [first, second] = crate::intersection::beside(|first| if first || second_refuses { refused(1.5) } else { Ok(()) });
+        assert_eq!(second.is_err(), second_refuses);
+        let first = first.unwrap_err();
+        assert_eq!(first, expected);
+        assert_eq!(crate::failure::code_for(&first), code);
+    }
+    crate::failure::clear();
+    let [first, second] = crate::intersection::beside(|first| if first { Ok(()) } else { refused(1.5) });
+    first.unwrap();
+    assert_eq!(crate::failure::code_for(&second.unwrap_err()), code);
 }

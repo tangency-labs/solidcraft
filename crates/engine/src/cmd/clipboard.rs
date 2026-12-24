@@ -230,6 +230,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         kind.remap_refs(&sketches, &names);
         let m = solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY));
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
+        // A Scale's point and directions go with the bodies it scales: with their copies, or
+        // nowhere when it is pasted without them.
+        let scaled = match &f.kind {
+            FeatureKind::Scale { bodies, body_features, .. } => s.model.state_before(f.id).scaled_body_maker(bodies, body_features),
+            _ => None,
+        };
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
         if let FeatureKind::Coil { axis_ref: Some(AxisRef::Model { geo: GeoRef::PlacedEdge { body, .. } }), .. } = &f.kind
@@ -247,7 +253,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut kind {
             // Same-design pasted sketch links keep referring to their original definitions.
-            solidcraft_doc::project::reframe_link_sketch_placements(sketch, &m, |_| solidcraft_doc::IDENTITY)?;
+            // A copy in the root reads them live, like any root sketch. Only the border of a face
+            // that was copied too is read from the copy (below).
+            if comp == 0 {
+                solidcraft_doc::project::release_link_sketch_placements(sketch, &m, |link| {
+                    link.auto_face && matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if bodies.contains_key(body))
+                });
+            } else {
+                solidcraft_doc::project::reframe_link_sketch_placements(sketch, &m, |_| solidcraft_doc::IDENTITY)?;
+            }
             // Construction planes copied earlier in the selection have already been remapped.
             // Their definitions move too, unlike the external sources of sketch links.
             solidcraft_doc::reframe_plane_placements(plane, &m, |id| {
@@ -277,6 +291,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     && let Some(anchor) = super::sketch::face::anchor_mut(plane)
                 {
                     anchors.apply(anchor, "trim", &mut notices)?;
+                }
+            }
+        }
+        // So are a joint plate's faces, one per joint: the copy sits on the pasted members.
+        if let FeatureKind::FrameJointPlate { joints, .. } = &mut kind {
+            for joint in joints {
+                if let Some(anchor) = super::sketch::face::anchor_mut(&mut joint.plane) {
+                    anchors.apply(anchor, "joint plate", &mut notices)?;
                 }
             }
         }
@@ -333,9 +355,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         // copies are found by the shown names; the stored ones only name the copies.
         let shown = if built.len() == outputs.len() { built } else { outputs.clone() };
         // Each copy is named after the body as shown, numbered: `Aa` → `Aa (2)`, `Aa (2)` → `Aa (2)(2)`.
+        // A slot left empty (a joint plate's far plate, not built) names no body: it stays empty.
         let copied_names: Vec<_> = shown
             .iter()
             .map(|shown| {
+                if shown.trim().is_empty() {
+                    return String::new();
+                }
                 let name = solidcraft_doc::copy_name(shown, |n| used.contains(n));
                 used.insert(name.clone());
                 bodies.insert(shown.clone(), name.clone());
@@ -377,10 +403,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift)?;
         }
-        if moved {
-            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
-                explicit_planes(plane);
-            }
+        if moved && let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
+            explicit_planes(plane);
+        }
+        if let Some(made) = scaled {
+            kind.transform_geometry_on_bodies(&m, copied_frames.get(&made).unwrap_or(&solidcraft_doc::IDENTITY));
+        } else if moved {
             kind.transform_geometry(&m);
         }
         // A cylinder Emboss finds its face only by the persistent name recorded when it was made
@@ -398,8 +426,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.body_names = copied_names;
             nf.face_names = face_names;
             nf.plain_face_names = false;
+            nf.piece_face_names = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied Import keeps its original's closed-surface-model reading (#35269).
+            nf.closed_surface_models = f.closed_surface_models;
+            // A copied Frame Member names its faces as its original does (by line), so a face
+            // picked on the original's is found on the copy's.
+            nf.section_face_order = f.section_face_order;
+            // A pasted cut or join chooses anew which piece keeps a body's name (#29302): the
+            // original's record names faces after the original.
+            nf.name_kept_by = solidcraft_doc::records_kept_piece(nf).then(Vec::new);
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
@@ -450,7 +487,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // A pasted Endplate Connector is a type of its own: a mark another has goes to the next free one.
     solidcraft_doc::end_plate::fresh_marks(s.doc_mut(), &made.iter().map(|m| m.id).collect::<Vec<_>>());
     for pasted in &made {
-        let frame = s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind));
+        let frame =
+            s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind, &s.model.state()));
         if let Some(f) = s.doc_mut().feature_mut(pasted.id) {
             f.profile_frame = frame;
         }

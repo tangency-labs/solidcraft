@@ -167,8 +167,8 @@ pub struct EditJointParams {
     /// Shift b relative to a by this vector `[dx, dy, dz]`, in mm in WORLD coordinates (#24112),
     /// including off the joint's offset axis: the joint's `offset` and `offset_x` / `offset_y`
     /// change by the vector's parts along a's frame. A plain rigid joint only; not with `a`, `b`,
-    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that followed an expression becomes
-    /// the number.
+    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that follows an expression keeps it,
+    /// with the shift added to it (`(expression) + 5 mm`).
     #[serde(default, deserialize_with = "present")]
     pub translate_world: Option<Point3>,
     /// Keep both occurrences at their current world placements when changing `a`, `b`,
@@ -184,7 +184,8 @@ pub struct EditJointParams {
     #[serde(default, deserialize_with = "present")]
     pub suppressed: Option<bool>,
     /// The joint's new name, at most 128 characters once surrounding spaces are cut (the joint's
-    /// own name is taken whatever its length). Blank text changes nothing.
+    /// own name is taken whatever its length). Left out or blank, the joint keeps its name, but an
+    /// automatic one (`Rigid Joint1`) follows a changed `type`.
     #[serde(default, deserialize_with = "present")]
     pub name: Option<String>,
     /// Leave out the degrees of freedom and the fixed occurrences in the reply.
@@ -300,12 +301,20 @@ pub struct OccurrenceDof {
 pub struct EditJointResult {
     /// The edited joint, by id.
     pub joint: u64,
+    /// The joint's new name, when its automatic name followed its new type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub conflicts: Vec<JointProblem>,
     pub errors: Vec<JointProblem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dof: Option<Vec<OccurrenceDof>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<Vec<u64>>,
+    /// Both sides moved to other faces with `flip` left out while the joint has `flip: true`: that
+    /// flip was set for the old faces and may turn b over on the new ones. Left out when there is
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -788,8 +797,9 @@ pub struct CreateJointParams {
     #[schemars(with = "JointValue")]
     pub offset_y: Option<JointValue>,
     /// The turn about that distance, in degrees or an expression; for an angle relation, its tilt
-    /// from mated. Default: none, or a half turn where that turns b less, so faces that already
-    /// meet stay as they are.
+    /// from mated. It is fixed: the joint's values start from there and don't include it.
+    /// Default: none, or a half turn where that turns b less, so faces that already meet stay as
+    /// they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub angle: Option<JointValue>,
@@ -974,6 +984,11 @@ pub struct CreateConstraintParams {
     /// is against, a flush along, the others as the parts face now.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together, so b moves
+    /// sideways as well as across the gap. Default: false, b keeps its place in the plane. Any
+    /// other rule or reference is refused.
+    #[serde(default)]
+    pub center_faces: Option<bool>,
     /// The constraint's name. Default: the rule and the first free number (Mate1).
     #[serde(default)]
     pub name: Option<String>,
@@ -992,6 +1007,7 @@ impl<'de> Deserialize<'de> for CreateConstraintParams {
             offset: given(&m, "offset", JointValue::read)?,
             angle: given(&m, "angle", JointValue::read)?,
             flip: flag(&m, "flip")?,
+            center_faces: flag(&m, "center_faces")?,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
         })
@@ -1018,6 +1034,11 @@ pub struct EditConstraintParams {
     /// True turns b over: from the new rule's way after a type change, else from how it faces now.
     #[serde(default, deserialize_with = "present")]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together (b moves
+    /// sideways as well as across the gap), false leaves b where it is in the plane. Default: as
+    /// it is. Any other rule or reference is refused.
+    #[serde(default, deserialize_with = "present")]
+    pub center_faces: Option<bool>,
     /// The constraint's new name, at most 128 characters once surrounding spaces are cut (the
     /// constraint's own name is taken whatever its length). Blank text changes nothing.
     #[serde(default, deserialize_with = "present")]
@@ -1323,7 +1344,8 @@ pub struct JointAddedResult {
     pub marker: Option<u64>,
     /// A value that starts inside its limits, not where it was given: the part moved there as it
     /// was joined; or a joint between two grounded parts that don't meet where it puts them, which
-    /// moves neither (#12867). Left out when there is none.
+    /// moves neither (#12867); or a `face` point on the border between faces: which one was taken,
+    /// and the others there. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1487,13 +1509,17 @@ pub struct LinkInfo {
     pub ratio: Option<f64>,
     /// In b's units (`unit`).
     pub offset: f64,
+    /// The expression the offset follows, as typed (over the design's parameters, in b's units),
+    /// when it was given as one: a parameter change moves the offset to what it gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_expr: Option<String>,
     /// b's unit.
     pub unit: ValueUnit,
     /// What the ratio is worked out from, for a gear, a rack and pinion, a screw or a cam.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CouplingShape")]
     pub coupling: Option<Coupling>,
-    /// Why the coupling can't be worked out now.
+    /// Why the coupling, or the offset's expression, can't be worked out now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// A cam's follower travel: `null` when its table is not whole (a hand-edited file). Only for
@@ -1547,6 +1573,9 @@ pub struct ListedJoint {
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.
     pub offset_xy: [f64; 2],
+    /// The fixed turn from a's frame to b's about z, in degrees, before the joint's motion: the
+    /// values turn b on from there. An angle relation's tilt from mated.
+    pub angle: f64,
     /// Whether the joint is suppressed (it places nothing).
     pub suppressed: bool,
     /// Whether the joint is shown in the viewport.
@@ -2081,7 +2110,7 @@ pub struct LoopStop {
 /// Where a contact check's budget stopped a drive (`stop_at_budget`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BudgetStop {
-    /// Which budget ran out: `samples`, `work` or `intersections`.
+    /// Which budget ran out: `samples`, `work` or `intersections`; or `frame`, a reach's `frame_checks`.
     pub budget: String,
     /// How far from the start to the asked-for values the drive got (0 to 1).
     pub fraction: f64,
@@ -3006,6 +3035,10 @@ impl<'de> Deserialize<'de> for MakeJointOriginParams {
 pub struct MakeJointOriginResult {
     /// The new joint origin's name, as joints take it for a side.
     pub origin: String,
+    /// A `face` point on the border between faces: which one was taken, and the others there. Left
+    /// out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -3114,6 +3147,14 @@ pub struct ReachParams {
     /// Default: false.
     #[serde(default)]
     pub continuous: Option<bool>,
+    /// With contact sets on, a frame of a drag: the most positions the step's contact drives sample
+    /// along the way, all of them together; the check where each drive starts and closing in on a
+    /// contact found come on top. Where they would sample more, it stops at the last position checked
+    /// clear, once a drive has one past where it started (`stopped_by_budget` {budget: `frame`}), and
+    /// the next frame goes on from there. Default: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub frame_checks: Option<u64>,
 }
 
 fn reach_required(schema: &mut Schema) {
@@ -3144,7 +3185,26 @@ impl<'de> Deserialize<'de> for ReachParams {
             Some(v) => Some(ReachScopeName::deserialize(v).map_err(|_| D::Error::custom(whole("`scope` must be chain, subassembly or joint")))?),
         };
         let from = given(&m, "from", ReachStarts::read)?;
-        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, scope, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
+        let frame_checks = match m.get("frame_checks").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                Some(v.as_u64().filter(|n| *n >= 1).ok_or_else(|| D::Error::custom(whole("`frame_checks` must be a whole number, at least 1")))?)
+            }
+        };
+        Ok(ReachParams {
+            occurrence,
+            path,
+            point,
+            at,
+            z,
+            axis,
+            joints,
+            scope,
+            from,
+            quiet: flag(&m, "quiet")?,
+            continuous: flag(&m, "continuous")?,
+            frame_checks,
+        })
     }
 }
 
@@ -3223,6 +3283,11 @@ pub struct ReachResult {
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
     /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,
+    /// With contact sets on: the contact check's budget that stopped this step short (a far point
+    /// in one step needs more checks than one drive may make); it goes as far as the checks allow
+    /// and the next reach goes on from there. Left out when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by_budget: Option<BudgetStop>,
     /// Why nothing can move. Left out when the reach worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -3255,8 +3320,8 @@ pub struct MotionLinkParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FiniteNumber")]
     pub ratio: Option<f64>,
-    /// The offset in b's units (degrees for an angle, mm for a distance), or an expression.
-    /// Default: 0.
+    /// The offset in b's units (degrees for an angle, mm for a distance), or an expression the
+    /// offset then follows when the parameters it names change. Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub offset: Option<JointValue>,

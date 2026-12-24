@@ -831,6 +831,41 @@ impl JsonSchema for StringList {
     }
 }
 
+/// One upstream feature reference (id or name) or a list of them, at most 10 000.
+/// `MIN_ONE` requires at least one entry when the key is given.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeatureRefList<const MIN_ONE: bool = false>(pub Vec<Value>);
+
+impl<'de, const MIN_ONE: bool> Deserialize<'de> for FeatureRefList<MIN_ONE> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let is_ref = |v: &Value| v.as_u64().is_some() || v.is_string();
+        let fail = || D::Error::custom("must be a feature id/name or a list of feature ids or names");
+        match Value::deserialize(d)? {
+            v if is_ref(&v) => Ok(FeatureRefList(vec![v])),
+            Value::Array(a) if a.len() > 10_000 => Err(D::Error::custom("must have at most 10000 items")),
+            Value::Array(a) if MIN_ONE && a.is_empty() => Err(D::Error::custom("must list at least one feature")),
+            Value::Array(a) if a.iter().all(is_ref) => Ok(FeatureRefList(a)),
+            _ => Err(fail()),
+        }
+    }
+}
+
+impl<const MIN_ONE: bool> JsonSchema for FeatureRefList<MIN_ONE> {
+    fn schema_name() -> Cow<'static, str> {
+        if MIN_ONE { "FeatureRefListNonEmpty" } else { "FeatureRefList" }.into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let item = json!({"description": "A feature by id (a whole number) or by name.", "type": ["integer", "string"], "minimum": 0});
+        json_schema!({
+            "description": "Upstream feature(s), by id or name, whose live created bodies are dynamically selected.",
+            "anyOf": [
+                item,
+                {"type": "array", "items": item, "minItems": usize::from(MIN_ONE), "maxItems": 10000}
+            ]
+        })
+    }
+}
+
 /// A sweep's path (#16168): curve ids of the path's sketch, or `{"sketch", "curve"}` entries for
 /// curves of other sketches. Accepted exactly when the handler reads it; kept as the raw values.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -960,6 +995,14 @@ keyword_param!(
     "Which way the wall grows from the curves: in_plane (the default; plane is an alias), across the sketch plane, or normal, along the sketch plane's normal. Matching ignores case."
 );
 keyword_param!(
+    /// Operation for a rib or web.
+    RibOperationParam,
+    "operation",
+    &["join", "new"],
+    "join or new",
+    "Join the walls to the part (join, the default) or keep the fitted walls separate (new)."
+);
+keyword_param!(
     /// `solid.coil`'s `section`.
     CoilSectionParam,
     "section",
@@ -1027,9 +1070,9 @@ keyword_param!(
     /// `solid.fillet`'s `type`.
     FilletTypeParam,
     "fillet type",
-    &["constant", "rolling_ball", "chord", "chord_length", "curvature", "g2", "variable", "spline", "two_distance"],
-    "constant, chord, two_distance, variable, spline or curvature",
-    "The round's section: constant (the default; rolling_ball is an alias), chord (`radius` is the width across; alias chord_length), curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, `radius` sets the equivalent circular setback), variable (`radius` at the end nearest `start`, `radius2` at the other) two_distance (a tangent conic between `distance` and `distance2`), or spline (the radius a clamped B-spline from `start`: `radius`, then `radii`, over `knots`). Matching ignores case."
+    &["constant", "rolling_ball", "chord", "chord_length", "curvature", "g2", "variable", "spline", "two_distance", "full_round"],
+    "constant, chord, two_distance, full_round, variable, spline or curvature",
+    "The round's section: constant (the default; rolling_ball is an alias), chord (`radius` is the width across; alias chord_length), curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, `radius` sets the equivalent circular setback), full_round (three planes, automatic radius), variable (`radius` at the end nearest `start`, `radius2` at the other), two_distance (a tangent conic between `distance` and `distance2`), or spline (the radius a clamped B-spline from `start`: `radius`, then `radii`, over `knots`). Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `fit`.
@@ -1046,6 +1089,22 @@ keyword_param!(
     &["rolling", "g2"],
     "rolling or g2",
     "What fills a corner where three rounded edges meet: rolling (the default), the rolling ball's sphere, or g2, a set-back patch meeting the rounds to the second order (type: constant, fit: exact only). Matching ignores case."
+);
+keyword_param!(
+    /// `solid.chamfer`'s `corner`.
+    ChamferCornerParam,
+    "corner",
+    &["mitre", "miter", "chamfer"],
+    "mitre or chamfer",
+    "How the chamfers close a corner where every edge meeting it is chamfered, such as a box corner with its three edges picked: mitre (the default; miter is an alias) runs the chamfer faces on until they meet in a point; chamfer cuts the corner itself off with a flat face through the points where the chamfers' edges cross (a triangle where three chamfers meet). Equal-distance chamfers only: not with `distance2` or `angle`. Matching ignores case."
+);
+keyword_param!(
+    /// `solid.chamfer`'s `overflow`.
+    ChamferOverflowParam,
+    "overflow",
+    &["keep_edges", "roll_past"],
+    "keep_edges or roll_past",
+    "What a chamfer bigger than a face beside its edge does at that face's far edge: roll_past (the default) cuts on past the edge at the same angle, also into the floor beside a low step; keep_edges runs the chamfer from its distance on the wider face to that far edge, so the edge and the face beyond it stay where they are and the chamfer is flatter or steeper than an equal one. Applies to one straight edge chamfered by equal distances; other chamfers cut past. The edge is kept only at the foot of a step: where the narrow face ends at an outside edge, such as the bottom of a plate, or where both faces beside the edge are narrower than the chamfer, it cuts past without a message. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `overflow`.
@@ -1478,7 +1537,7 @@ impl JsonSchema for ProfilesParam {
             "not": {"items": {"type": "object", "required": ["point"]}}
         });
         json_schema!({
-            "description": "Which sketch profiles to use: \"all\" (the default, any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile.",
+            "description": "Which sketch profiles to use: \"all\" (every drawn profile, drawn holes filled, letters keeping their counters; any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile. Left out, a solid feature takes every drawn profile, a loop inside another its hole, projected edges neither adding nor cutting; where the sketch has such a loop that is usually saved as {\"type\": \"drawn_material_filled\"}, worked out again on every rebuild (a sketch past the size the nesting is worked out within saves \"all\", and whole faces a projection outlines keep their face pick).",
             "anyOf": [
                 {"type": "string", "pattern": "^[Aa][Ll][Ll]$"},
                 index.clone(),
@@ -1490,13 +1549,15 @@ impl JsonSchema for ProfilesParam {
                     "description": "Internal selections written by the app.",
                     "anyOf": [
                         {"type": "object", "properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]},
+                        {"type": "object", "properties": {"type": {"enum": ["drawn_material", "drawn_material_filled"]}}, "required": ["type"], "additionalProperties": false},
                         {"type": "object", "properties": {"type": {"enum": ["text_regions"]}, "links": associations}, "required": ["type", "links"]},
                         {"type": "object", "properties": {"type": {"enum": ["linked_faces"]}, "links": associations}, "required": ["type", "links"]},
                         {
                             "type": "object",
                             "properties": {
                                 "type": {"enum": ["sided_curves"]},
-                                "loops": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
+                                "loops": {"description": "At most 65,536 curve entries across all loops.",
+                                    "type": "array", "minItems": 1, "maxItems": solidcraft_doc::MAX_SIDED_PROFILES, "items": {
                                     "type": "array", "minItems": 1, "maxItems": 512, "items": {
                                         "type": "object",
                                         "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right", "both"]}},
@@ -1508,7 +1569,7 @@ impl JsonSchema for ProfilesParam {
                         },
                         {
                             "type": "object", "properties": {"offset_boundaries": associations}, "required": ["offset_boundaries"],
-                            "not": {"properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]}
+                            "not": {"properties": {"type": {"enum": ["whole_boundaries", "drawn_material", "drawn_material_filled"]}}, "required": ["type"]}
                         },
                         {
                             "type": "object", "properties": {"type": {"enum": ["offset_boundaries"]}, "associations": associations},
@@ -1614,13 +1675,22 @@ pub fn face_count_message(sent: usize) -> String {
     format!("select 1…{MAX_FACE_PICKS} faces, not {sent}")
 }
 
-/// The refusal for an `edges` list that is empty or longer than [`MAX_EDGE_PICKS`].
-fn edge_count_message(_sent: usize) -> String {
-    "select 1…1000 edges".into()
+/// The refusal for an `edges` list of `sent` items, when it is empty or longer than
+/// [`MAX_EDGE_PICKS`]. The handler (`features::edge_points`) and [`EdgeRefs`] both give it, and
+/// the Fillet and Chamfer windows show it before OK: a face pick stands for every edge of the
+/// face, so a list that is too long names its length, the limit and the way out (#35866).
+pub fn edge_count_message(sent: usize) -> String {
+    if sent == 0 {
+        format!("select 1…{MAX_EDGE_PICKS} edges")
+    } else {
+        format!("the selection has {sent} edges and one feature takes at most {MAX_EDGE_PICKS}: select fewer edges, or one face at a time")
+    }
 }
 
-/// The most edges one command takes in an `edges` list.
-const MAX_EDGE_PICKS: usize = 1000;
+/// The most edges one command takes in an `edges` list (Fillet, Chamfer, Dogbone). solidcore's
+/// blends refuse more too (`crates/kernel-solidcore/src/blend.rs`), and the rebuild blends a
+/// pattern's copies together only up to as many (`KERNEL_MAX_PICKS` in `crates/doc/src/eval.rs`).
+pub const MAX_EDGE_PICKS: usize = 1000;
 
 /// A list of 1 to `$max` picks, with the handler's messages for the list itself: `$count` gives
 /// the message for a list of the wrong length from the number of items sent. Like the handler,
@@ -1707,7 +1777,7 @@ impl JsonSchema for ToolFace {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "A face of a body, its surface extended: the body's name and a point in mm on the face.",
+            "description": "A face of a body, its surface extended (a plane, a cylinder or a cone runs on by itself; a bounded surface, such as a spline's, is continued straight past the edges where its cut would end inside what it cuts): the body's name and a point in mm on the face.",
             "type": "object",
             "properties": {"body": {"type": "string"}, "point": point},
             "required": ["body", "point"]
@@ -2225,15 +2295,54 @@ impl JsonSchema for AxisLine {
     }
 }
 
-/// Circular Pattern's `axis`, as `features::axis_line_exprs` reads it: an [`AxisLine`], under its
-/// own name so the commands that build an axis from a pick do not take it for one. Kept as given,
-/// for the handler.
+fn deserialize_axis_or_sketch_line<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    use crate::cmd::{GeoForm, SketchPart};
+    let v = Value::deserialize(d)?;
+    if !crate::cmd::is_sketch_curve_ref(&v) {
+        return AxisLine::deserialize(v).map(|axis| axis.0).map_err(D::Error::custom);
+    }
+    let problem = geo_problem(&v).or_else(|| match crate::cmd::geo_form(&v) {
+        Ok(GeoForm::Sketch { part: Some(SketchPart::Curve(_)), .. } | GeoForm::Saved(solidcraft_doc::construct::GeoRef::SketchCurve { .. })) => None,
+        _ => Some("a sketch line needs `curve`".to_string()),
+    });
+    match problem {
+        Some(why) => Err(D::Error::custom(why)),
+        None => Ok(v),
+    }
+}
+
+fn axis_or_sketch_line_schema(generator: &mut SchemaGenerator, description: &str) -> Schema {
+    let axis = generator.subschema_for::<AxisLine>();
+    let sketch = generator.subschema_for::<SketchRef>();
+    let vertex = generator.subschema_for::<Point3>();
+    // The forms `geo_form` reads before a sketch's curve.
+    let earlier = json!({"anyOf": [
+        {"required": ["type"]},
+        {"required": ["edge"]},
+        {"required": ["face"]},
+        {"properties": {"vertex": vertex}, "required": ["vertex"]},
+        {"properties": {"point": {"type": "string"}}, "required": ["point"]}
+    ]});
+    json_schema!({
+        "description": description,
+        "anyOf": [
+            axis,
+            {"type": "object", "properties": {"sketch": sketch, "curve": {"type": "string"}}, "required": ["sketch", "curve"], "not": earlier},
+            {"type": "object", "properties": {"type": {"enum": ["sketch_curve"]}}, "required": ["type"]}
+        ]
+    })
+}
+
+/// Circular Pattern's `axis`, as `features::axis_line_exprs` reads it: an [`AxisLine`], or a
+/// sketch line `{sketch, curve}` (or as saved, `{type: "sketch_curve", …}`) that the pattern
+/// follows as the sketch changes (#33822). Under its own name so the commands that build an axis
+/// from a pick do not take it for one. Kept as given, for the handler.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternAxis(pub Value);
 
 impl<'de> Deserialize<'de> for PatternAxis {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        AxisLine::deserialize(d).map(|axis| PatternAxis(axis.0))
+        deserialize_axis_or_sketch_line(d).map(PatternAxis)
     }
 }
 
@@ -2242,7 +2351,10 @@ impl JsonSchema for PatternAxis {
         "PatternAxis".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        AxisLine::json_schema(generator)
+        axis_or_sketch_line_schema(
+            generator,
+            "An axis as AxisLine reads it, or a line of a sketch ({\"sketch\": id or name, \"curve\": its id}, or as saved: {\"type\": \"sketch_curve\", \"sketch\", \"curve\"}), which the pattern follows as the sketch changes.",
+        )
     }
 }
 
@@ -2255,21 +2367,7 @@ pub struct PlaneAxis(pub Value);
 
 impl<'de> Deserialize<'de> for PlaneAxis {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use crate::cmd::{GeoForm, SketchPart};
-        let v = Value::deserialize(d)?;
-        if !crate::cmd::is_sketch_curve_ref(&v) {
-            return AxisLine::deserialize(v).map(|axis| PlaneAxis(axis.0)).map_err(D::Error::custom);
-        }
-        let problem = geo_problem(&v).or_else(|| match crate::cmd::geo_form(&v) {
-            Ok(GeoForm::Sketch { part: Some(SketchPart::Curve(_)), .. } | GeoForm::Saved(solidcraft_doc::construct::GeoRef::SketchCurve { .. })) => {
-                None
-            }
-            _ => Some("a sketch line needs `curve`".to_string()),
-        });
-        match problem {
-            Some(why) => Err(D::Error::custom(why)),
-            None => Ok(PlaneAxis(v)),
-        }
+        deserialize_axis_or_sketch_line(d).map(PlaneAxis)
     }
 }
 
@@ -2278,25 +2376,10 @@ impl JsonSchema for PlaneAxis {
         "PlaneAxis".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let axis = generator.subschema_for::<AxisLine>();
-        let sketch = generator.subschema_for::<SketchRef>();
-        let vertex = generator.subschema_for::<Point3>();
-        // The forms `geo_form` reads before a sketch's curve.
-        let earlier = json!({"anyOf": [
-            {"required": ["type"]},
-            {"required": ["edge"]},
-            {"required": ["face"]},
-            {"properties": {"vertex": vertex}, "required": ["vertex"]},
-            {"properties": {"point": {"type": "string"}}, "required": ["point"]}
-        ]});
-        json_schema!({
-            "description": "An axis as AxisLine reads it, or a line of a sketch ({\"sketch\": id or name, \"curve\": its id}, or as saved: {\"type\": \"sketch_curve\", \"sketch\", \"curve\"}), which the plane goes through when no `base` is given.",
-            "anyOf": [
-                axis,
-                {"type": "object", "properties": {"sketch": sketch, "curve": {"type": "string"}}, "required": ["sketch", "curve"], "not": earlier},
-                {"type": "object", "properties": {"type": {"enum": ["sketch_curve"]}}, "required": ["type"]}
-            ]
-        })
+        axis_or_sketch_line_schema(
+            generator,
+            "An axis as AxisLine reads it, or a line of a sketch ({\"sketch\": id or name, \"curve\": its id}, or as saved: {\"type\": \"sketch_curve\", \"sketch\", \"curve\"}), which the plane goes through when no `base` is given.",
+        )
     }
 }
 
@@ -2401,16 +2484,16 @@ impl JsonSchema for RevolveAxis {
     }
 }
 
-/// Revolve's `direction`: only `symmetric` (any case, not trimmed) does anything; the handler
-/// ignores every other value.
+/// Revolve's `direction`: `symmetric` or `positive` (any case, not trimmed); the command reads
+/// which from the text, and refuses every other value, `null` aside, whatever the parameter check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RevolveDirection;
 
 impl<'de> Deserialize<'de> for RevolveDirection {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(s) if s.eq_ignore_ascii_case("symmetric") => Ok(RevolveDirection),
-            _ => Err(D::Error::custom("must be symmetric")),
+            Value::String(s) if s.eq_ignore_ascii_case("symmetric") || s.eq_ignore_ascii_case("positive") => Ok(RevolveDirection),
+            _ => Err(D::Error::custom("must be symmetric or positive")),
         }
     }
 }
@@ -2421,8 +2504,8 @@ impl JsonSchema for RevolveDirection {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         enum_schema(
-            &["symmetric"],
-            "symmetric: the angle is split either side of the sketch plane, whichever way the axis points. The same as `symmetric: true`. Matching ignores case.",
+            &["symmetric", "positive"],
+            "symmetric: the angle is split either side of the sketch plane, whichever way the axis points. The same as `symmetric: true`. positive: the angle turns one way, the same as no direction. Matching ignores case.",
         )
     }
 }
@@ -2507,6 +2590,28 @@ pub struct PlaneCommon {
     /// construction feature changes no body, whatever this lists.
     #[serde(default)]
     pub participants: Option<StringList>,
+    /// Reverse normal (#30164): the plane, in the same place, faces the other way (its normal and
+    /// y axis reversed), so a sketch on it turns over and an offset plane from it goes to the
+    /// other side. Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
+}
+
+/// [`ConstructionCommon`] for a construction axis, which can be reversed.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+pub struct AxisCommon {
+    /// The feature's name in the timeline.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The bodies taking part, which every feature records; each an existing body or `*`. A
+    /// construction feature changes no body, whatever this lists.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+    /// Reverse direction (#30164): the axis points the other way, so a circular pattern or a
+    /// plane at an angle about it turns the other way; a revolve keeps its own direction option.
+    /// Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
 }
 
 /// The keys `features::add_feature` reads for every feature command, whatever else it takes:

@@ -7,7 +7,6 @@
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
-use std::collections::BTreeMap;
 
 use cad_values::{Loop2, Plane, Vec2, Vec3};
 use solidcraft_geom::Ring;
@@ -17,9 +16,6 @@ use super::{FacePick, Snap, XRef, component_bodies};
 use crate::history_names::Match;
 use crate::{DocError, Document, IDENTITY, Mat, ModelBody, ModelState, Result, apply_point, apply_vector, mat_inverse};
 
-/// Rim points sampled to find the face across a cylinder's rim.
-const RIM_SAMPLES: usize = 16;
-
 /// A face found by its persistent name: its body, its index there, the point of it nearest the
 /// pick (the component's coordinates) and the body's offset (a body moved in from another
 /// component keeps its geometry where it was made; the offset places it).
@@ -28,6 +24,9 @@ pub(super) struct NamedFace<'a> {
     pub face: usize,
     pub point: Vec3,
     pub offset: Mat,
+    /// The faces of the pieces the named face is split into, `face` among them, when it was found
+    /// as one of them; empty for a whole face.
+    pub pieces: Vec<usize>,
 }
 
 fn gone(name: &str) -> DocError {
@@ -38,14 +37,26 @@ fn gone(name: &str) -> DocError {
 /// a joint must not quietly attach elsewhere). Each body is looked at in its own coordinates, and
 /// the nearest of the faces the name finds is taken. Only the component's own bodies: the parts of one STEP import share their face names, and another
 /// part's face of that name can lie nearer the pick than this part's own.
+///
+/// When a change split the face into pieces that keep its name (a slot cut across a linked part's
+/// face), the piece the pick lies on stands for it, else the nearest piece when all of them lie on
+/// one plane ([`crate::name_lookup::split_face_piece_on`], #32313).
 pub(super) fn named_face<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Vec3, name: &str) -> Result<NamedFace<'a>> {
-    let own = component_bodies(doc, st, component).into_iter().filter_map(|body| {
-        let offset = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
-        let (face, at) = crate::naming::face_on_body(body, name, apply_point(&mat_inverse(&offset)?, pick))?;
-        let point = apply_point(&offset, at);
-        Some((point.dist(pick), NamedFace { body, face, point, offset }))
-    });
-    if let Some((_, nf)) = own.min_by(|(a, _), (b, _)| a.total_cmp(b)) {
+    let bodies = component_bodies(doc, st, component);
+    let nearest = |find: &dyn Fn(&ModelBody, Vec3) -> Option<(usize, Vec3)>, split: bool| {
+        bodies
+            .iter()
+            .filter_map(|&body| {
+                let offset = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
+                let (face, at) = find(body, apply_point(&mat_inverse(&offset)?, pick))?;
+                let point = apply_point(&offset, at);
+                let pieces = if split { crate::name_lookup::split_pieces_on(body, name) } else { Vec::new() };
+                Some((point.dist(pick), NamedFace { body, face, point, offset, pieces }))
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+    };
+    let whole = nearest(&|body, at| crate::naming::face_on_body(body, name, at), false);
+    if let Some((_, nf)) = whole.or_else(|| nearest(&|body, at| crate::name_lookup::split_face_piece_on(body, name, at), true)) {
         return Ok(nf);
     }
     // On none of them (the face's body has gone to another component since): wherever the name
@@ -60,11 +71,11 @@ pub(super) fn named_face<'a>(doc: &Document, st: &'a ModelState, component: u64,
         return Err(gone(name));
     }
     let Some(offset) = doc.model_body_offset(body).copied() else {
-        return Ok(NamedFace { body, face: hit.face, point: hit.point, offset: IDENTITY });
+        return Ok(NamedFace { body, face: hit.face, point: hit.point, offset: IDENTITY, pieces: Vec::new() });
     };
     let inv = mat_inverse(&offset).ok_or_else(|| gone(name))?;
     let (face, at) = crate::naming::face_on_body(body, name, apply_point(&inv, pick)).ok_or_else(|| gone(name))?;
-    Ok(NamedFace { body, face, point: apply_point(&offset, at), offset })
+    Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new() })
 }
 
 /// Capture a between-faces pick on the exact trimmed geometry of this component's bodies.
@@ -92,8 +103,9 @@ pub fn between_face_pick(doc: &Document, st: &ModelState, component: u64, pick: 
 pub(super) fn between_face<'a>(doc: &Document, st: &'a ModelState, component: u64, p: &FacePick) -> Result<NamedFace<'a>> {
     let mut found = component_bodies(doc, st, component).into_iter().filter(|b| !b.body.is_mesh()).flat_map(|body| {
         let offset = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
-        (0..body.body.face_count())
-            .filter_map(move |face| crate::naming::face_has_name(body, face, &p.face).then_some(NamedFace { body, face, point: p.pick, offset }))
+        (0..body.body.face_count()).filter_map(move |face| {
+            crate::naming::face_has_name(body, face, &p.face).then_some(NamedFace { body, face, point: p.pick, offset, pieces: Vec::new() })
+        })
     });
     let first = found.next().ok_or_else(|| gone(&p.face))?;
     let Some(second) = found.next() else { return Ok(first) };
@@ -129,7 +141,7 @@ impl NamedFace<'_> {
 
     /// The face as a cylinder, in the body's own coordinates (`None`: not a cylinder).
     fn own_cylinder(&self) -> Option<CylinderFace> {
-        solidcraft_kernel::cylinder_face(&self.body.body, &self.body.mesh(), self.face)
+        solidcraft_kernel::cylinder_between_rims(&self.body.body, self.face)
     }
 
     /// The face as a cylindrical or conical round face, in the body's own coordinates.
@@ -140,9 +152,22 @@ impl NamedFace<'_> {
         cone_round_in(&self.body.body, self.face)
     }
 
-    /// The face as a cylinder, in the component's coordinates.
-    pub fn cylinder(&self) -> Option<CylinderFace> {
-        self.own_cylinder().map(|c| placed(&self.offset, c))
+    /// The exact cylinder with its boundary extent, even when a rim is oblique.
+    /// Used only to resolve a saved end; unnamed end selection still requires circular rims.
+    fn bounded_cylinder(&self) -> Option<RoundFace> {
+        let body = &self.body.body;
+        let solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } = solidcraft_kernel::face_surface(body, self.face)? else {
+            return None;
+        };
+        let extent = solidcraft_kernel::query::Query::of(body).cylinder_axial_extent(self.face, (body.size() * 1e-9).max(1e-9))?;
+        if !extent.within_tolerance {
+            return None;
+        }
+        let point = body.closest_to_point(&[self.face], &[], self.local(self.point).into()).ok()??.to.into();
+        let normal = body.face_normal_at(self.face, point).ok()??;
+        let internal = cad_geom::cylinder::inward_normal(point.into(), origin.into(), axis.vec().into(), normal.into());
+        let [start, end] = extent.range;
+        Some(RoundFace { cyl: CylinderFace { axis_point: origin, axis, radius, start, end, internal }, cone_half_angle: None })
     }
 
     /// The face as a round end, in the component's coordinates (`None`: not a cylinder or cone).
@@ -154,13 +179,34 @@ impl NamedFace<'_> {
 
     /// The face's centre (the middle of its outline, `outline_centre`) and outward normal (the
     /// component's coordinates), when it is planar.
+    ///
+    /// A face split into pieces ([`named_face`]) is centred on the pieces on the plane of the one
+    /// it was found on, each piece's centre weighed by its area: a slot cut across the face leaves
+    /// the joint where the face's middle is now, not at the middle of the one piece it was found on
+    /// (#32313). A piece a later change moved off that plane is left out, so the joint stays on the
+    /// face it stands on.
     pub fn plane(&self) -> Result<Option<(Vec3, Vec3)>> {
         let faces = self.body.joint_faces()?;
-        Ok(faces.get(self.face).and_then(|f| {
+        let centre = |face: usize| {
+            let f = faces.get(face)?;
             let n = f.plane_normal?;
-            let c = outline_centre(&self.body.body, self.face, f.centroid, n).unwrap_or(f.centroid);
-            Some((apply_point(&self.offset, c), apply_vector(&self.offset, n)))
-        }))
+            Some((outline_centre(&self.body.body, face, f.centroid, n).unwrap_or(f.centroid), n, f.area))
+        };
+        let Some((mut c, n, _)) = centre(self.face) else { return Ok(None) };
+        if self.pieces.len() > 1
+            && let Some(found) = self.body.body.planar_face(self.face)
+        {
+            let on_its_plane =
+                |&f: &usize| f == self.face || self.body.body.planar_face(f).is_some_and(|p| solidcraft_kernel::planar::same_plane(&found, &p));
+            let mut sum = (Vec3::ZERO, 0.0);
+            for (pc, _, area) in self.pieces.iter().filter(|f| on_its_plane(f)).filter_map(|&f| centre(f)) {
+                sum = (sum.0 + pc * area, sum.1 + area);
+            }
+            if sum.1 > 0.0 && sum.1.is_finite() {
+                c = sum.0 * (1.0 / sum.1);
+            }
+        }
+        Ok(Some((apply_point(&self.offset, c), apply_vector(&self.offset, n))))
     }
 }
 
@@ -267,46 +313,14 @@ fn cone_round_in(body: &solidcraft_kernel::Body, face: usize) -> Option<RoundFac
 }
 
 /// The face across the rim at the `at` end (along the axis) of round face `c`, face `face` of `b`
-/// (the body's own coordinates): of the body's other faces, the one nearest the rim's points.
+/// (the body's own coordinates), found through its shared exact circular edge.
 fn rim_neighbour(b: &ModelBody, face: usize, c: &CylinderFace, at: f64) -> Option<usize> {
-    let mesh = b.mesh();
-    let span = (c.end - c.start).abs();
-    let slack = if span > 1e-9 { span * 1e-3 + 1e-9 } else { c.radius * 1e-3 + 1e-9 };
-    let mut rim: Vec<Vec3> = Vec::new();
-    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        if *f as usize != face {
-            continue;
-        }
-        for k in t {
-            if let Some(q) = mesh.positions.get(*k as usize)
-                && ((*q - c.axis_point).dot(c.axis) - at).abs() <= slack
-                && !rim.iter().any(|r| r.dist(*q) <= slack)
-            {
-                rim.push(*q);
-            }
-        }
-    }
-    // Evenly through the rim's points, at most RIM_SAMPLES of them.
-    let step = rim.len().div_ceil(RIM_SAMPLES).max(1);
-    let rim: Vec<Vec3> = rim.into_iter().step_by(step).collect();
-    if rim.is_empty() {
-        return None;
-    }
-    let mut near: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        let f = *f as usize;
-        if f == face {
-            continue;
-        }
-        let Some([p, q, r]) = mesh.tri(t) else { continue };
-        let slot = near.entry(f).or_insert_with(|| vec![f64::INFINITY; rim.len()]);
-        for (d, x) in slot.iter_mut().zip(&rim) {
-            *d = d.min(crate::naming::closest(*x, p, q, r).dist(*x));
-        }
-    }
-    // The face that meets the whole rim (the other half of a cylinder split in two meets only
-    // the rim's points at its seams).
-    near.into_iter().map(|(f, d)| (d.iter().sum::<f64>(), f)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, f)| f)
+    let tolerance = (b.body.size() * 1e-9).max(1e-9);
+    adjacent_faces(b, face).into_iter().find_map(|(other, edge)| {
+        let rim = solidcraft_kernel::edge_circle(&b.body, edge)?;
+        let along = solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), rim.center.into());
+        ((along - at).abs() <= tolerance).then_some(other)
+    })
 }
 
 /// The ends of a cylinder: (place along the axis, which way out of the face).
@@ -318,7 +332,7 @@ fn ends(c: &CylinderFace) -> [(f64, f64); 2] {
 /// of the axis as the kernel turns it (toward +x, else +y, else +z), whichever way the face's
 /// own surface runs.
 fn nearer_end(c: &CylinderFace, pick: Vec3) -> (f64, f64) {
-    let s = (pick - c.axis_point).dot(c.axis);
+    let s = solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), pick.into());
     let [start, end] = ends(c);
     let (to_start, to_end) = ((s - c.start).abs(), (c.end - s).abs());
     let reversed = c.axis.x + c.axis.y * 1e-3 + c.axis.z * 1e-6 < 0.0;
@@ -326,10 +340,10 @@ fn nearer_end(c: &CylinderFace, pick: Vec3) -> (f64, f64) {
 }
 
 /// The end a named round face takes without an `end` (a design saved before origins named
-/// it): the one nearer the pick along the axis, decided as those builds decided it for cylinders
-/// (by the kernel's reading of the cylinder at the pick, so a pick midway along the wall takes
-/// the same end as it did then). For a cone, uses `raw_pick` directly so a centre pick on a
-/// chamfer's wide rim isn't pulled axially toward its narrower rim.
+/// it): the one nearer the pick along the exact axis, with the canonical start on a tie.
+/// Uses `raw_pick` directly: the named-face lookup point lies on display triangles,
+/// whose projection can shift a midpoint pick along a cylinder or pull a pick on a
+/// chamfer's wide rim toward its narrower rim.
 fn end_by_pick(nf: &NamedFace, own: &RoundFace, raw_pick: Vec3) -> (f64, f64) {
     if own.is_cone() {
         let candidates = own.valid_ends(nf.body.body.size());
@@ -338,17 +352,7 @@ fn end_by_pick(nf: &NamedFace, own: &RoundFace, raw_pick: Vec3) -> (f64, f64) {
             _ => nearer_end(&own.cyl, nf.local(raw_pick)),
         };
     }
-    let own = &own.cyl;
-    let pick = nf.local(nf.point);
-    let [start, end] = ends(own);
-    match solidcraft_kernel::cylinder_face_at(&nf.body.body, pick).filter(|k| k.axis.dot(own.axis).abs() > 0.5) {
-        Some(k) => {
-            let s = (pick - k.axis_point).dot(k.axis);
-            let out = if (s - k.start).abs() <= (k.end - s).abs() { -k.axis } else { k.axis };
-            if out.dot(own.axis) < 0.0 { start } else { end }
-        }
-        None => nearer_end(own, pick),
-    }
+    nearer_end(&own.cyl, nf.local(raw_pick))
 }
 
 /// A round joint origin worked out: its cylinder, and the centre and outward axis of the end
@@ -397,7 +401,8 @@ fn is_coaxial_bevel(b: &ModelBody, face: usize, own: &CylinderFace) -> bool {
     let tol = (b.body.size() * 1e-5).max(1e-3);
     let (pt, axis) = match solidcraft_kernel::face_surface(&b.body, face) {
         Some(solidcraft_kernel::FaceSurface::Cone { apex, axis, .. }) => (apex, axis),
-        Some(solidcraft_kernel::FaceSurface::Torus { center, axis, .. }) => (center, axis),
+        // A lemon (a turned barrel's side, #34092) is no fillet, as before it was read as a torus.
+        Some(s @ solidcraft_kernel::FaceSurface::Torus { center, axis, .. }) if !s.is_lemon() => (center, axis),
         _ => return false,
     };
     if (*axis - *own.axis).len() > 1e-3 && (*axis + *own.axis).len() > 1e-3 {
@@ -551,7 +556,15 @@ fn end_across_bevel(b: &ModelBody, face: usize, own: &CylinderFace, name: &str) 
 /// fillet), else the one nearer `pick`.
 pub(super) fn named_round(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str, end: Option<&str>) -> Result<Option<Round>> {
     let nf = named_face(doc, st, component, pick, face)?;
-    let Some(own) = nf.own_round() else { return Ok(None) };
+    let own = nf.own_round();
+    if own.is_none()
+        && let Some(name) = end
+        && let Some(bounded) = nf.bounded_cylinder()
+        && let Some(chosen) = end_by_name(&nf, &bounded, name)
+    {
+        return Ok(Some(bounded.at_end(chosen, &nf.offset)));
+    }
+    let Some(own) = own else { return Ok(None) };
     let chosen = end.and_then(|name| end_by_name(&nf, &own, name)).unwrap_or_else(|| end_by_pick(&nf, &own, pick));
     Ok(Some(own.at_end(chosen, &nf.offset)))
 }
@@ -567,8 +580,33 @@ fn end_by_name(nf: &NamedFace, own: &RoundFace, name: &str) -> Option<(f64, f64)
 /// the face is gone or not round.
 pub(super) fn named_end_meets(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str, end: &str) -> Option<bool> {
     let nf = named_face(doc, st, component, pick, face).ok()?;
-    let own = nf.own_round()?;
+    let own = nf.own_round().or_else(|| nf.bounded_cylinder())?;
     Some(end_by_name(&nf, &own, end).is_some())
+}
+
+/// A circle-centre snap that names the end of round face `face` whose rim is an exact circle, for
+/// a face whose other end is not (a hole that opens into a cross bore: [`NamedFace::own_cylinder`]
+/// finds no two circular rims there, so an unnamed end could not be resolved, #34468). `None` when
+/// both ends are circles (the unnamed snap works) or no end has a named neighbour across a circle.
+pub fn single_rim_end(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str) -> Option<Snap> {
+    let nf = named_face(doc, st, component, pick, face).ok()?;
+    if nf.own_cylinder().is_some() {
+        return None;
+    }
+    let bounded = nf.bounded_cylinder()?;
+    let names = crate::naming::face_names(nf.body);
+    let s = solidcraft_kernel::affine::distance_along(bounded.cyl.axis_point.into(), bounded.cyl.axis.vec().into(), nf.local(pick).into());
+    let mut best: Option<(f64, String)> = None;
+    for (at, _) in ends(&bounded.cyl) {
+        let Some(name) = rim_neighbour(nf.body, nf.face, &bounded.cyl, at).and_then(|n| names.get(n)).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let off = (s - at).abs();
+        if best.as_ref().is_none_or(|(b, _)| off < *b) {
+            best = Some((off, name.clone()));
+        }
+    }
+    best.map(|(_, end)| Snap::CircleCenter { pick, face: Some(face.to_string()), end: Some(end), x: None })
 }
 
 /// A conical round face at `pick` (component coordinates) and its circular rim end nearer `pick`,
@@ -812,9 +850,12 @@ pub(super) fn x_axis(doc: &Document, st: &ModelState, component: u64, x: Option<
             let nf = named_face(doc, st, component, pick.unwrap_or(o), face)?;
             if let Some((_, n)) = nf.plane()? {
                 Some(n)
-            } else if let Some(c) = nf.cylinder() {
-                let v = c.axis_point - o;
-                Some(v - c.axis * v.dot(c.axis))
+            } else if let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, .. }) =
+                solidcraft_kernel::face_surface(&nf.body.body, nf.face)
+            {
+                let origin = apply_point(&nf.offset, origin);
+                let axis = apply_vector(&nf.offset, *axis);
+                Some(cad_geom::cylinder::towards_axis(o.into(), origin.into(), axis.into()).into())
             } else {
                 Some(nf.point - o)
             }
@@ -822,11 +863,8 @@ pub(super) fn x_axis(doc: &Document, st: &ModelState, component: u64, x: Option<
     })
 }
 
-/// The persistent name of the face of a component's bodies at `pick` (the component's
-/// coordinates), measured to each face's triangles and, among the faces as near as the mesh
-/// lets them be told apart, to the face's own surface (a point on a thin plate's hole wall lies
-/// as near the facets of the plate's face round the rim). `round` prefers a cylinder on a tie
-/// (a pick on a hole's rim names its wall). `None`: no named face there.
+/// The persistent name of the exact trimmed face at `pick`, in component coordinates.
+/// `round` prefers a cylinder or cone when faces meet at a rim.
 pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3, round: bool) -> Option<String> {
     let mut best: Option<(f64, &ModelBody, usize)> = None;
     for b in component_bodies(doc, st, component) {
@@ -835,51 +873,15 @@ pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3,
         }
         let offset = doc.model_body_offset(b).copied().unwrap_or(IDENTITY);
         let p = apply_point(&mat_inverse(&offset)?, pick);
-        let mesh = b.mesh();
-        let tol = (b.body.size() * 1e-3).max(1e-3).max(b.display_tol());
-        let mut near: BTreeMap<usize, f64> = BTreeMap::new();
-        for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-            let Some([x, y, z]) = mesh.tri(t) else { continue };
-            let d = crate::naming::closest(p, x, y, z).dist(p);
-            near.entry(*f as usize).and_modify(|n| *n = n.min(d)).or_insert(d);
-        }
-        let nearest = near.values().copied().fold(f64::INFINITY, f64::min);
-        if nearest > tol * 5.0 {
-            continue;
-        }
+        let tol = (b.body.size() * 1e-3).max(1e-3);
+        let near = b.body.faces_within(p, tol * 5.0).ok()?;
+        let nearest = near.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
         for (f, d) in near.into_iter().filter(|(_, d)| *d <= nearest + tol) {
-            let (off, round_bonus) = match solidcraft_kernel::face_surface(&b.body, f) {
-                Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) => (d.min((p - point).dot(normal).abs()), 0.0),
-                Some(solidcraft_kernel::FaceSurface::Cylinder { .. }) => {
-                    let off = solidcraft_kernel::cylinder_face(&b.body, &mesh, f).map_or(d, |c| d.min(c.off(p)));
-                    (off, if round { tol + 1e-6 * tol } else { 0.0 })
-                }
-                Some(surf @ solidcraft_kernel::FaceSurface::Cone { .. }) => match solidcraft_kernel::cone_face(&b.body, f) {
-                    Some((c, half_angle)) => {
-                        let v = p - c.axis_point;
-                        let along = v.dot(c.axis);
-                        let radial = (v - c.axis * along).len();
-                        let exact = match surf.nearest(p) {
-                            Some(q) => {
-                                let sq = (q - c.axis_point).dot(c.axis);
-                                if sq >= c.start && sq <= c.end {
-                                    q.dist(p)
-                                } else {
-                                    let clamped = sq.clamp(c.start, c.end);
-                                    let dr = radial - clamped * half_angle.det_tan();
-                                    let ds = along - clamped;
-                                    (dr * dr + ds * ds).sqrt()
-                                }
-                            }
-                            None => d,
-                        };
-                        (d.min(exact), if round { tol } else { 0.0 })
-                    }
-                    None => (d, 0.0),
-                },
-                _ => (d, 0.0),
-            };
-            let score = off - round_bonus;
+            let is_round = matches!(
+                solidcraft_kernel::face_surface(&b.body, f),
+                Some(solidcraft_kernel::FaceSurface::Cylinder { .. } | solidcraft_kernel::FaceSurface::Cone { .. })
+            );
+            let score = d - if round && is_round { tol } else { 0.0 };
             if best.as_ref().is_none_or(|(s, ..)| score < *s) {
                 best = Some((score, b, f));
             }
@@ -887,6 +889,25 @@ pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3,
     }
     let (_, b, f) = best?;
     crate::naming::face_names(b).get(f).filter(|n| !n.is_empty()).cloned()
+}
+
+/// The names of the faces of `component` that hold `pick` (the component's coordinates), each to its
+/// body's tolerance: one inside a face, several on an edge or a corner. A face without a name is
+/// left out.
+pub fn face_names_holding(doc: &Document, st: &ModelState, component: u64, pick: Vec3) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for b in component_bodies(doc, st, component).into_iter().filter(|b| !b.body.is_mesh()) {
+        let offset = doc.model_body_offset(b).copied().unwrap_or(IDENTITY);
+        let Some(p) = mat_inverse(&offset).map(|inv| apply_point(&inv, pick)) else { continue };
+        let Ok(held) = b.body.faces_within(p, b.body.tolerance()) else { continue };
+        let all = crate::naming::face_names(b);
+        for name in held.into_iter().filter_map(|(f, _)| all.get(f)).filter(|n| !n.is_empty()) {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
 }
 
 /// Whether the face called `name` nearest `pick` (the component's coordinates) on the bodies of
@@ -941,6 +962,10 @@ pub fn between_round_axis(doc: &Document, st: &ModelState, component: u64, a: &F
     Some(Snap::CircleCenter { pick: a.pick, face: Some(face), end: Some(a.face.clone()), x: None })
 }
 
+/// How far, in degrees, the two ends of a prism may lean apart and still be its ends
+/// ([`between_prism_ends`]): the kernel's angular tolerance, the window this test has always had.
+const PRISM_ENDS_DEGREES: f64 = 0.5;
+
 /// The centre of the first wall (in the order the frame is built from) when between-faces walls
 /// `a` and `b` of `component` are the two flat ends of one prism, an extruded profile of lines
 /// and arcs (#32214): a face-centre snap there, so the origin between them sits at the ends'
@@ -972,7 +997,16 @@ pub fn between_prism_ends(doc: &Document, st: &ModelState, component: u64, a: &F
         let out = body.body.face_normal_at(f.face, at.into()).ok()??;
         Some(solidcraft_kernel::midsurface::OutwardPlane { point: at, outward: [out.x, out.y, out.z] })
     };
-    solidcraft_kernel::midsurface::facing_planes(&outward(&fa)?, &outward(&fb)?).ok()??;
+    // Recognising the ends moves no geometry, so it keeps the angular window it always had
+    // (`PRISM_ENDS_DEGREES`): an imported prism whose ends sit a little off parallel still offers
+    // their centre. Parallel by length over the body (`facing_planes`), or drafted within it.
+    let (pa, pb) = (outward(&fa)?, outward(&fb)?);
+    let size = body.body.size();
+    let parallel = solidcraft_kernel::midsurface::facing_planes(&pa, &pb, [size, size]).ok()?.is_some();
+    if !parallel {
+        let drafted = solidcraft_kernel::midsurface::drafted_planes(&pa, &pb, [size, size]).ok()??;
+        (drafted.draft_degrees <= PRISM_ENDS_DEGREES).then_some(())?;
+    }
     Some(Snap::FaceCenter { pick: a.pick, face: Some(a.face.clone()), x: None })
 }
 
@@ -1145,7 +1179,8 @@ pub fn pin_end(doc: &Document, st: &ModelState, component: u64, snap: &mut Snap)
 pub fn end_faces(doc: &Document, st: &ModelState, component: u64, snap: &Snap) -> Vec<String> {
     let Snap::CircleCenter { pick, face: Some(face), .. } = snap else { return Vec::new() };
     let Ok(nf) = named_face(doc, st, component, *pick, face) else { return Vec::new() };
-    let Some(own) = nf.own_round() else { return Vec::new() };
+    // A round face with one circular rim only (a hole into a cross bore) still has that end to name (#34468).
+    let Some(own) = nf.own_round().or_else(|| nf.bounded_cylinder()) else { return Vec::new() };
     let names = crate::naming::face_names(nf.body);
     let mut out = Vec::new();
     let mut push = |f: usize| {

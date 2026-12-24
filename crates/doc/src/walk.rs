@@ -129,6 +129,7 @@ impl Walk for crate::document::Operation {}
 impl Walk for crate::hardware_catalog::HardwareKind {}
 impl Walk for solidcraft_kernel::Continuity {}
 impl Walk for solidcraft_kernel::DraftCorner {}
+impl Walk for solidcraft_kernel::OffsetCorners {}
 impl Walk for crate::MorphMapMode {}
 impl Walk for crate::document::Direction {}
 impl Walk for crate::document::HoleMeasure {}
@@ -136,6 +137,7 @@ impl Walk for crate::document::PatternDistance {}
 // A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
 impl Walk for crate::document::SheetPick {}
 impl Walk for crate::document::CellGridMode {}
+impl Walk for crate::document::SolidSweepMotion {}
 impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
 impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
 impl Walk for solidcraft_feature_cell_grid::data::Clip {}
@@ -144,6 +146,9 @@ impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::document::FilletOverflow {}
+impl Walk for crate::SavedRadii {}
+impl Walk for crate::document::ChamferCorner {}
+impl Walk for crate::document::ChamferMeasure {}
 impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
 impl Walk for crate::document::TabSlotRelief {}
@@ -156,6 +161,7 @@ impl Walk for crate::document::LoftConnector {}
 impl Walk for crate::document::LoftEndLeave {}
 impl Walk for crate::document::RailFit {}
 impl Walk for crate::document::DomeShape {}
+impl Walk for crate::document::PartingMethod {}
 impl Walk for crate::document::CoilSection {}
 impl Walk for crate::document::CoilEndCut {}
 impl Walk for crate::document::ThinSide {}
@@ -163,10 +169,19 @@ impl Walk for crate::document::PickedPlacement {}
 impl Walk for crate::document::ExtendMode {}
 impl Walk for crate::document::NetCounts {}
 impl Walk for crate::document::NetContinuity {}
+// A given net is data, not expressions, references or picks; a frame change maps its points
+// (`FeatureKind::transform_geometry`).
+impl Walk for crate::document::SharedNet {}
+// Its displacement vectors are [f64; 3], not walked: `FeatureKind::transform_geometry` turns them.
+impl Walk for crate::document::EditField {}
+impl Walk for crate::document::EditFaceBase {}
+// A point's index in the net and its weight: a frame change leaves both.
+impl Walk for crate::document::DrivenPoint {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
 impl Walk for crate::document::FilletTrim {}
+impl Walk for crate::document::SurfaceFilletType {}
 impl Walk for crate::document::ExtrudeConvention {}
 impl Walk for crate::document::FoldSide {}
 impl Walk for crate::document::OffsetEdges {}
@@ -594,9 +609,9 @@ impl PlaneRef {
                 b.walk_feature_refs(f, depth + 1);
                 c.walk_feature_refs(f, depth + 1);
             }
-            Self::Tangent { face, reference, .. } => {
+            Self::Tangent { face, reference, point, .. } => {
                 face.walk_feature_refs(f, depth + 1);
-                if let Some(r) = reference {
+                for r in [reference, point].into_iter().flatten() {
                     r.walk_feature_refs(f, depth + 1);
                 }
             }
@@ -639,9 +654,9 @@ impl PlaneRef {
                 b.walk_feature_refs_mut(f, depth + 1);
                 c.walk_feature_refs_mut(f, depth + 1);
             }
-            Self::Tangent { face, reference, .. } => {
+            Self::Tangent { face, reference, point, .. } => {
                 face.walk_feature_refs_mut(f, depth + 1);
-                if let Some(r) = reference {
+                for r in [reference, point].into_iter().flatten() {
                     r.walk_feature_refs_mut(f, depth + 1);
                 }
             }
@@ -695,6 +710,65 @@ impl GeoRef {
             | Self::SketchPoint { .. }
             | Self::SketchCurve { .. }
             | Self::SketchPlane { .. } => {}
+        }
+    }
+}
+
+/// Whether a pick stands on a point or curve of sketch `sketch`, which it holds by that point's or
+/// curve's id, or on a face, edge or vertex whose persistent name contains `face`. The feature's
+/// references ([`Ref`]) list neither. A pick nested too deep to read counts as one, so a caller
+/// that refuses on a pick refuses what it cannot check.
+impl PlaneRef {
+    pub(crate) fn picks_named(&self, sketch: u64, face: &str, depth: usize) -> bool {
+        if depth >= 64 {
+            return true;
+        }
+        let geo = |g: &GeoRef| g.picks_named(sketch, face, depth + 1);
+        match self {
+            Self::Offset { base, .. } | Self::Flipped { base, .. } => base.picks_named(sketch, face, depth + 1),
+            Self::ThroughPoint { base, point } => base.picks_named(sketch, face, depth + 1) || geo(point),
+            Self::AtAngle { base, line, pivot, .. } => {
+                base.picks_named(sketch, face, depth + 1) || line.as_deref().into_iter().chain(pivot.as_deref()).any(geo)
+            }
+            Self::Midplane { a, b, .. }
+            | Self::TwoEdges { a, b }
+            | Self::AxisPoint { axis: a, point: b }
+            | Self::Perpendicular { plane: a, line: b }
+            | Self::SquareToLine { line: a, point: b } => geo(a) || geo(b),
+            Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
+            Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
+            Self::AlongPath { path, .. } => geo(path),
+            Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| n.contains(face)),
+            Self::Origin { .. }
+            | Self::Custom { .. }
+            | Self::Datum { .. }
+            | Self::Placed { .. }
+            | Self::Construction { .. }
+            | Self::Sketch { .. } => false,
+        }
+    }
+}
+
+impl GeoRef {
+    /// See [`PlaneRef::picks_named`]. The plane a sketch lies on is no point or curve of it.
+    pub(crate) fn picks_named(&self, sketch: u64, face: &str, depth: usize) -> bool {
+        if depth >= 64 {
+            return true;
+        }
+        match self {
+            Self::SketchPoint { sketch: of, .. } | Self::SketchCurve { sketch: of, .. } => *of == sketch,
+            Self::Edge { name, .. } | Self::Face { name, .. } => name.as_deref().is_some_and(|n| n.contains(face)),
+            Self::PlacedEdge { name, .. } => name.contains(face),
+            Self::Vertex { edges, .. } => edges.iter().flatten().any(|n| n.contains(face)),
+            Self::Plane { plane } => plane.picks_named(sketch, face, depth + 1),
+            Self::Snap { of, .. } => of.picks_named(sketch, face, depth + 1),
+            Self::Point { .. }
+            | Self::Datum { .. }
+            | Self::Origin
+            | Self::World { .. }
+            | Self::Axis { .. }
+            | Self::ConstructPoint { .. }
+            | Self::SketchPlane { .. } => false,
         }
     }
 }

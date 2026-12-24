@@ -3024,7 +3024,7 @@ mod tests {
                 let (within, used) = crate::surface::implicit::spine_offsets_rounding(
                     &quadratic_curve(segment),
                     &offsets,
-                    [0.0; 2],
+                    [[0.0; 2]; 2],
                 )
                 .unwrap();
                 (all && within, most.max(used))
