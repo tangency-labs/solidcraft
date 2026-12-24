@@ -42,7 +42,10 @@ fn no_corner(why: constraint::NoCorner) -> &'static str {
 /// follow their curves).
 fn own_points(kind: &mut WireConstraintKind) -> Vec<&mut WirePoint> {
     match kind {
-        WireConstraintKind::Coincident { a, b } | WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => {
+        WireConstraintKind::Coincident { a, b }
+        | WireConstraintKind::Symmetric { a, b, .. }
+        | WireConstraintKind::Distance { a, b, .. }
+        | WireConstraintKind::AxisDistance { a, b, .. } => {
             vec![a, b]
         }
         WireConstraintKind::Midpoint { p, .. }

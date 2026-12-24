@@ -472,6 +472,15 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
                 None => false,
             }
         }
+        solidcraft_sketch::WireConstraintKind::Symmetric { a, plane, .. } => {
+            match plane.origin_plane().and_then(|o| onto_plane(matrix(&a.wire), o)) {
+                Some((to, _, shift)) if shift.abs() <= 1e-9 => {
+                    *plane = to.into();
+                    true
+                }
+                _ => false,
+            }
+        }
         solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => {
             match plane.origin_plane().and_then(|o| onto_plane(matrix(curve), o)) {
                 Some((to, _, shift)) if shift.abs() <= 1e-9 => {
