@@ -881,19 +881,18 @@ const VOLUME_ACCURACY: f64 = 1e-8;
 ///
 /// `None` compares nothing: operands that are not all solids, none of them with a spherical face
 /// (only there has a union been seen to turn a face over), or none that can be measured.
-struct Largest(Option<f64>);
+///
+/// Where such a face is there (`ball`), a list's pair must be valid as well ([`Self::lost_in_list`]).
+#[derive(Default)]
+struct Largest {
+    volume: Option<f64>,
+    ball: bool,
+}
 
 impl Largest {
     fn of(k: &mut Kernel, operands: &[&Brep], solid: bool) -> KernelResult<Self> {
-        let ball = |b: &Brep| {
-            b.faces().iter().any(|(_, f)| {
-                f.surface
-                    .as_ref()
-                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_)))
-            })
-        };
-        if !solid || !operands.iter().copied().any(ball) {
-            return Ok(Self(None));
+        if !solid || !operands.iter().copied().any(has_ball_face) {
+            return Ok(Self::default());
         }
         let mut largest: Option<f64> = None;
         for b in operands {
@@ -901,18 +900,46 @@ impl Largest {
                 largest = Some(largest.map_or(v, |l| l.max(v)));
             }
         }
-        Ok(Self(largest))
+        Ok(Self {
+            volume: largest,
+            ball: true,
+        })
     }
 
     /// The refusal of `union` where it holds less than the largest operand. One that cannot be
     /// measured is left to the result contract.
     fn refusal(&self, k: &mut Kernel, union: &Brep) -> KernelResult<Option<Error>> {
-        let Some(largest) = self.0 else {
+        let Some(largest) = self.volume else {
             return Ok(None);
         };
         Ok(measured_volume(k, union)?
             .filter(|holds| falls_short(*holds, largest, LOST_IN_UNION))
-            .map(|holds| Error::UnionHoldsLess { holds, largest }))
+            .map(|holds| Error::UnionHoldsLess {
+                holds: Some(holds),
+                largest,
+            }))
+    }
+
+    /// [`Self::refusal`] of `union` as a pair on the way to a list's union, which no result
+    /// contract looks at before the next body is joined to it: refused too where the validity
+    /// check fails it (after the cusp heal the list's result gets) or the kernel is unsure what
+    /// is inside it, since nothing then shows that it holds both operands.
+    fn lost_in_list(&self, k: &mut Kernel, union: &Brep) -> KernelResult<Option<Error>> {
+        if !self.ball {
+            return Ok(None);
+        }
+        if let Some(short) = self.refusal(k, union)? {
+            return Ok(Some(short));
+        }
+        // (the check edits the body it is given)
+        let mut copy = brep_copy(k, union)?;
+        let sound = no_unsure_region(&copy).is_ok()
+            && (validity_failure(k, &mut copy)?.is_none()
+                || (cusps_healed(k, &mut copy)? && validity_failure(k, &mut copy)?.is_none()));
+        Ok((!sound).then_some(Error::UnionHoldsLess {
+            holds: None,
+            largest: self.volume.unwrap_or(0.0),
+        }))
     }
 
     /// `done` as it is, or refused where its body holds less than the largest operand.
@@ -923,6 +950,15 @@ impl Largest {
         };
         Ok(refusal.map_or(done, Done::Refused))
     }
+}
+
+/// Whether a face of `b` lies on a sphere.
+fn has_ball_face(b: &Brep) -> bool {
+    b.faces().iter().any(|(_, f)| {
+        f.surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_)))
+    })
 }
 
 /// The volume of `b`, `None` where it cannot be measured. A copy is measured: a measure makes
@@ -1048,12 +1084,24 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
+        let mut again = Vec::new();
+        if expect.solid() && breps.len() <= REORDERED_BODIES && breps.iter().any(has_ball_face) {
+            for b in &breps {
+                again.push(brep_copy(k, b)?);
+            }
+        }
+        let list = List {
+            kept: &kept,
+            expect,
+            contract,
+            booleans: &booleans,
+        };
         let mut refused = None;
         let united = sm::union_all_breps_with(k, breps, |kernel, pairs| {
             let level = crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
                 union_step(wk, a, b, expect.solid(), &booleans)
             })?;
-            // (the list is refused with `why`: the kernel's error only ends it)
+            // (`why` ends this order: the kernel's error only carries that out)
             level
                 .into_iter()
                 .collect::<Result<Vec<_>>>()
@@ -1065,32 +1113,18 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                     )
                 })
         });
-        if let Some(why) = refused {
-            return Ok(Done::Refused(why));
-        }
-        let done = match united? {
-            Some(mut r) => {
-                // a pairwise boolean can build geometry the check refuses (#26689), which the
-                // topology tests of `Contract::Closed` let through
-                if contract == Contract::Closed
-                    && expect.solid()
-                    && booleans.load(Ordering::Relaxed)
-                {
-                    if let Some(test) = validity_failure(k, &mut r)? {
-                        // a pairwise union's intersection curve can leave a tangent contact
-                        // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
-                        // the certified cusp heal refits such a curve within half its edge's
-                        // tolerance, raising none, and the result is kept only if it then passes
-                        if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
-                            return Ok(Done::Refused(Error::NotSolidBecause(test)));
-                        }
-                    }
-                }
-                let done = finished(k, r, expect, contract)?;
-                Ok(kept.refute(k, done))
+        let done = if let Some(why) = refused {
+            // the union of solids is the same set in whichever order it is made
+            let mut unions = REORDERED_UNIONS;
+            let bodies: Vec<&Brep> = again.iter().collect();
+            list.in_another_order(k, None, &bodies, &mut unions)?
+                .unwrap_or(Done::Refused(why))
+        } else {
+            match united? {
+                Some(r) => list.finished(k, r)?,
+                None => Done::Empty,
             }
-            None => Ok(Done::Empty),
-        }?;
+        };
         if from_axis {
             return latitudes_put_back(done);
         }
@@ -1099,14 +1133,133 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
     result(d, Err(Error::Empty))?.ok_or(Error::Empty)
 }
 
+/// The most bodies a list may have for [`List::in_another_order`] to look for another order.
+const REORDERED_BODIES: usize = 8;
+
+/// The most unions of two that [`List::in_another_order`] makes: enough for each order of three
+/// bodies, and for any one order of [`REORDERED_BODIES`] after a few pairs that failed.
+const REORDERED_UNIONS: usize = 24;
+
+/// What every union of one list is held to.
+struct List<'a> {
+    kept: &'a Held,
+    expect: Expect,
+    contract: Contract,
+    booleans: &'a AtomicBool,
+}
+
+impl List<'_> {
+    /// `r`, the union of the whole list, under its contract.
+    fn finished(&self, k: &mut Kernel, mut r: Brep) -> KernelResult<Done> {
+        // a pairwise boolean can build geometry the check refuses (#26689), which the
+        // topology tests of `Contract::Closed` let through
+        if self.contract == Contract::Closed
+            && self.expect.solid()
+            && self.booleans.load(Ordering::Relaxed)
+        {
+            if let Some(test) = validity_failure(k, &mut r)? {
+                // a pairwise union's intersection curve can leave a tangent contact
+                // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
+                // the certified cusp heal refits such a curve within half its edge's
+                // tolerance, raising none, and the result is kept only if it then passes
+                if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
+                    return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                }
+            }
+        }
+        let done = finished(k, r, self.expect, self.contract)?;
+        Ok(self.kept.refute(k, done))
+    }
+
+    /// The union of `made` and the bodies `left`, one at a time, in the first order in which no
+    /// union of two loses material ([`Largest`]) and the result stands. A pair that fails is
+    /// given up with every order that begins with it. `None` when no order gives a result, or
+    /// `unions` more unions of two did not find one.
+    fn in_another_order(
+        &self,
+        k: &mut Kernel,
+        made: Option<&Brep>,
+        left: &[&Brep],
+        unions: &mut usize,
+    ) -> KernelResult<Option<Done>> {
+        for (i, next) in left.iter().enumerate() {
+            let next = brep_copy(k, next)?;
+            let united = if let Some(made) = made {
+                let Some(fewer) = unions.checked_sub(1) else {
+                    return Ok(None);
+                };
+                *unions = fewer;
+                let made = brep_copy(k, made)?;
+                match union_step(k, made, next, self.expect.solid(), self.booleans) {
+                    Ok(Ok(united)) => united,
+                    Err(e) if stopped(&e) => return Err(e),
+                    Ok(Err(_)) | Err(_) => continue,
+                }
+            } else {
+                next
+            };
+            let rest: Vec<&Brep> = left
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, b)| *b)
+                .collect();
+            if rest.is_empty() {
+                match self.finished(k, united) {
+                    Ok(done @ Done::Body(..)) => return Ok(Some(done)),
+                    Err(e) if stopped(&e) => return Err(e),
+                    _ => {}
+                }
+            } else if let Some(done) = self.in_another_order(k, Some(&united), &rest, unions)? {
+                return Ok(Some(done));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Whether `e` ends the work, rather than answering for the bodies.
+fn stopped(e: &SolidError) -> bool {
+    matches!(
+        e,
+        SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }
+    )
+}
+
+/// [`union_copies`] of two bodies on the way to a list's union, refused too where the result
+/// cannot be shown to hold both ([`Error::UnionHoldsLess`], [`Largest::lost_in_list`]): the next
+/// body of the list would be joined to it, and what comes of that can pass every test.
+///
+/// # Errors
+/// As [`union_copies`], and [`Error::UnionHoldsLess`].
+pub fn union_copies_in_list(a: &Body, b: &Body) -> Result<Option<Body>> {
+    let Some(united) = union_copies(a, b)? else {
+        return Ok(None);
+    };
+    let d = run_on("SmApiBoolean", &[("a", a), ("b", b)], |k| {
+        let ca = read_locked(a, |a| brep_copy(k, a))?;
+        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let mut held = [(ca, Proof::default()), (cb, Proof::default())];
+        let solid = expect_of(k, &mut held, Contract::Closed)?.solid();
+        let [(ca, _), (cb, _)] = &held;
+        let largest = Largest::of(k, &[ca, cb], solid)?;
+        let copy = read_locked(&united, |u| brep_copy(k, u))?;
+        Ok(largest
+            .lost_in_list(k, &copy)?
+            .map_or(Done::Empty, Done::Refused))
+    });
+    result(d?, Ok(None))?;
+    Ok(Some(united))
+}
+
 /// One pairwise union step for [`union_all_with`]: bodies proved apart unite side by side, while
 /// any other pair is the union [`boolean`] takes (`boolean_union_constrained`: a face copied from
 /// `b` prefers a region of `a` that all its mated edges border), so a list unites a pair as
 /// [`boolean`] does, and `booleans` is set. Either result gets [`after_boolean`]'s update, so
 /// both routes leave the same tolerances for the next level.
 ///
-/// The inner error refuses the list: a union of `solid` operands that holds less than one of them
-/// ([`Largest`]). The next level would take it for an operand, and what comes of that can pass
+/// The inner error refuses the pair: a union of `solid` operands that holds less than one of them,
+/// or cannot be shown to hold them ([`Largest::lost_in_list`]). The next level would take it for an operand, and what comes of that can pass
 /// every test of the list's result.
 fn union_step(
     k: &mut Kernel,
@@ -1119,7 +1272,7 @@ fn union_step(
     matched_tolerances(k, &mut a, &mut b)?;
     let carried = CarriedTolerance::of([&a, &b])?;
     let (mut r, largest) = match union_if_apart(k, a, b)? {
-        Apart::United(r) => (*r, Largest(None)),
+        Apart::United(r) => (*r, Largest::default()),
         Apart::NotProved(a, b) => {
             booleans.store(true, Ordering::Relaxed);
             let largest = Largest::of(k, &[&a, &b], solid)?;
@@ -1127,7 +1280,7 @@ fn union_step(
         }
     };
     after_boolean(k, &mut r, carried)?;
-    Ok(largest.refusal(k, &r)?.map_or(Ok(r), Err))
+    Ok(largest.lost_in_list(k, &r)?.map_or(Ok(r), Err))
 }
 
 /// `a` op `b` for sheets of planar faces on one plane (`SmApiBoolean2d`): `None` when either has

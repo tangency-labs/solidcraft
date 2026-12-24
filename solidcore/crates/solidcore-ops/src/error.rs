@@ -87,8 +87,9 @@ pub enum Error {
     /// A union of solids that holds less than its largest operand alone, though a union holds all
     /// of both: faces were lost or turned over (tangency-labs/solidcraft#38366).
     UnionHoldsLess {
-        /// The union's volume, mm³.
-        holds: f64,
+        /// The union's volume, mm³. `None` where it is no valid body, so that nothing shows
+        /// what it holds.
+        holds: Option<f64>,
         /// The largest operand's volume, mm³.
         largest: f64,
     },
@@ -1967,9 +1968,16 @@ impl std::fmt::Display for Error {
                 f,
                 "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
             ),
-            Error::UnionHoldsLess { holds, largest } => write!(
+            Error::UnionHoldsLess {
+                holds: Some(holds),
+                largest,
+            } => write!(
                 f,
                 "the union lost material: it holds {holds:.6} mm³, less than its largest operand alone ({largest:.6} mm³)"
+            ),
+            Error::UnionHoldsLess { holds: None, .. } => write!(
+                f,
+                "the union of two of the bodies is not valid, so nothing shows that it holds both"
             ),
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
@@ -3462,7 +3470,7 @@ mod remedy_tests {
             // faces were lost or turned over: the kernel's fault
             (
                 Error::UnionHoldsLess {
-                    holds: 0.0,
+                    holds: Some(0.0),
                     largest: 1.0,
                 },
                 REPORT,

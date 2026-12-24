@@ -8099,6 +8099,22 @@ fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
     }
 }
 
+/// #38366: four quarters of a ball of radius 3, two of them cut from a ball turned about x, all
+/// turned about y. They fill the ball, 36 pi, and the join has always built it. Two of them
+/// joined on the way can come back holding less than one, and the list is then to be joined in
+/// another order, not refused.
+#[test]
+fn four_quarters_of_a_ball_join_to_the_whole_ball() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_quarters_join.json")).unwrap();
+    let mut s = crate::session();
+    for c in script["commands"].as_array().unwrap() {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{c}: {e}"));
+    }
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let (got, want) = (volume(&s, "B2"), 36.0 * std::f64::consts::PI);
+    assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
+}
+
 /// Joins that hold exactly their largest piece, or all of them, stay joins: a ball inside a
 /// block (the block, 40^3) and inside a larger ball (4/3 pi 10^3), and a half ball standing on a
 /// block's top (40^3 + 2/3 pi 10^3).

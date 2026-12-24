@@ -68,8 +68,10 @@ intersected (`boolean/apart.rs`): every shell's certified box lies farther than 
 tolerance from every shell box of the other, so a boolean would pair none of their faces, and
 the second operand's topology is copied into the first (`MergeBrep`) with the boolean's operand
 preparation and union tail. A union of two solids of the list, one with a ball's face, that holds
-less volume than the larger of them lost material: the list is refused there, before the next level
-takes it for an operand (`Largest`, ops `Error::UnionHoldsLess`).
+less volume than the larger of them lost material, and one the validity check fails does not show
+what it holds. Neither goes on to the next level (`Largest`, ops `Error::UnionHoldsLess`): a list of
+up to eight bodies is united one at a time in other orders, leaving out each pair that failed
+(`List::in_another_order`, at most 24 unions of two), and is refused where no order holds.
 
 **Out**, each with its own page:
 - Surface/surface intersection, its curves and their certification: [ssi.md](ssi.md).

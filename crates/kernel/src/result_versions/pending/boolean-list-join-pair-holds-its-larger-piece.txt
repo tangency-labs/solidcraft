@@ -1,1 +1,1 @@
-boolean: a join of three or more parts, one with a ball's face, in which two joined on the way hold less than the larger of them is made the other way, and refused where that fails too, instead of going on without them (#38366)
+boolean: a join of three or more parts, one with a ball's face, in which two joined on the way hold less than the larger of them, or make no valid body, is made in another order, and refused where no order holds them, instead of going on without them (#38366)

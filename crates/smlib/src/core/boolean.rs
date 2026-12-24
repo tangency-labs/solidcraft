@@ -189,7 +189,8 @@ pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
 
 /// Not upstream: the same bodies united one at a time, each into the result so far. A pair that
 /// fails the classification's typed refusal ([`Error::NotOneFoot`]) is put aside until the
-/// others are in (a later union may classify the pair that failed now); one that still fails
+/// others are in (a later union may classify the pair that failed now), and so is one whose union
+/// lost material (SolidCraft issue #38366); one that still fails
 /// then fails the retry. Any other failure — a deliberate refusal, an unported step — fails the
 /// retry with its own error at once, so it is neither deferred nor masked by the level scheme's
 /// refusal. Each union works on a copy of the result so far and a copy of the body, so a failed
@@ -202,7 +203,7 @@ fn union_one_by_one(bodies: Vec<Body>) -> Result<Body> {
         match boolean_pair(&acc, &b) {
             Ok(Some(u)) => acc = u,
             Ok(None) => return Err(Error::Empty),
-            Err(Error::NotOneFoot { .. }) => deferred.push(b),
+            Err(Error::NotOneFoot { .. } | Error::Refused(solidcore_ops::Error::UnionHoldsLess { .. })) => deferred.push(b),
             Err(e) => return Err(e),
         }
     }
@@ -212,12 +213,12 @@ fn union_one_by_one(bodies: Vec<Body>) -> Result<Body> {
     Ok(acc)
 }
 
-/// A union of two bodies on copies, using [`ops::union_copies`] so pairwise retries keep
-/// radial-sector recovery (the result is `None` only where a union of nonempty solids never
+/// A union of two bodies on copies, using [`ops::union_copies_in_list`] so pairwise retries keep
+/// radial-sector recovery, refused where it lost material (the result is `None` only where a union of nonempty solids never
 /// lands: an empty body).
 fn boolean_pair(a: &Body, b: &Body) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
-    call::ops_on("smlib_boolean_union_all", &inputs, || ops::union_copies(a, b))
+    call::ops_on("smlib_boolean_union_all", &inputs, || ops::union_copies_in_list(a, b))
 }
 
 /// [`union_all`] of `bodies` tagged each as its own operand, in order

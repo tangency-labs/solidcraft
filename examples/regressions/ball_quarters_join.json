@@ -1,0 +1,21 @@
+{"commands": [
+{"command": "solid.sphere", "params": {"center": [0, 0, 0], "radius": 3, "operation": "new", "body_name": "B0"}},
+{"command": "solid.box", "params": {"corner": [0, 0, -4.5], "length": 4.5, "width": 4.5, "height": 9.0, "operation": "new", "body_name": "Z"}},
+{"command": "solid.combine", "params": {"target": "B0", "tools": ["Z"], "operation": "intersect"}},
+{"command": "solid.sphere", "params": {"center": [0, 0, 0], "radius": 3, "operation": "new", "body_name": "B1"}},
+{"command": "solid.box", "params": {"corner": [-4.5, 0, -4.5], "length": 4.5, "width": 4.5, "height": 9.0, "operation": "new", "body_name": "Z"}},
+{"command": "solid.combine", "params": {"target": "B1", "tools": ["Z"], "operation": "intersect"}},
+{"command": "solid.sphere", "params": {"center": [0, 0, 0], "radius": 3, "operation": "new", "body_name": "B2"}},
+{"command": "solid.move", "params": {"bodies": ["B2"], "axis": [1, 0, 0], "origin": [0, 0, 0], "angle": "30 deg"}},
+{"command": "solid.box", "params": {"corner": [-4.5, -4.5, -4.5], "length": 4.5, "width": 4.5, "height": 9.0, "operation": "new", "body_name": "Z"}},
+{"command": "solid.combine", "params": {"target": "B2", "tools": ["Z"], "operation": "intersect"}},
+{"command": "solid.sphere", "params": {"center": [0, 0, 0], "radius": 3, "operation": "new", "body_name": "B3"}},
+{"command": "solid.move", "params": {"bodies": ["B3"], "axis": [1, 0, 0], "origin": [0, 0, 0], "angle": "90 deg"}},
+{"command": "solid.box", "params": {"corner": [0, -4.5, -4.5], "length": 4.5, "width": 4.5, "height": 9.0, "operation": "new", "body_name": "Z"}},
+{"command": "solid.combine", "params": {"target": "B3", "tools": ["Z"], "operation": "intersect"}},
+{"command": "solid.move", "params": {"bodies": ["B0"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "90 deg"}},
+{"command": "solid.move", "params": {"bodies": ["B1"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "90 deg"}},
+{"command": "solid.move", "params": {"bodies": ["B2"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "90 deg"}},
+{"command": "solid.move", "params": {"bodies": ["B3"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "90 deg"}},
+{"command": "solid.combine", "params": {"target": "B2", "tools": ["B1", "B3", "B0"], "operation": "join"}}
+]}
