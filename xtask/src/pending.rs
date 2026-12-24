@@ -238,7 +238,7 @@ pub fn check_attribution(root: &Path) -> Result<(), String> {
 pub fn fold_attribution(root: &Path) -> Result<usize, String> {
     let Some(text) = merged_attribution(root)? else { return Ok(0) };
     let count = attribution_rows(root)?.len();
-    std::fs::write(root.join("ATTRIBUTION.md"), text).map_err(|e| format!("ATTRIBUTION.md: {e}"))?;
+    std::fs::write(root.join("ATTRIBUTION.md"), &text).map_err(|e| format!("ATTRIBUTION.md: {e}"))?;
     for file in files_with(&root.join(ATTRIBUTION_PENDING), "md")? {
         std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", show(root, &file)))?;
     }

@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use super::MODEL_LIST_CAP;
 use super::acp::ModelInfo;
 use super::agents::{Protocol, ServiceTier};
-use super::backend::{ChatBackend, Event, HttpFn, HttpRequest, PromptPart, StartContext, ToolStatus};
+use super::backend::{ChatBackend, Event, HttpFn, HttpRequest, HttpStreamFn, PromptPart, StartContext, ToolStatus, Usage};
 use super::process::{AgentProcess, FromAgent, ProcessHandle};
 
 /// Longest tool result handed back to the model.
@@ -87,6 +87,41 @@ static GO_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Counter for synthesized Gemini call ids; unique across rounds so a later
 /// answer maps back to the right function name (see `go_call_names`).
 static GO_GEMINI_CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// The host portion of an `http(s)://...` URL, without scheme, userinfo, port, or path.
+fn url_host(url: &str) -> Option<&str> {
+    let after_scheme = url.trim().split_once("://").map(|(_, rest)| rest)?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some(inner) = host_port.strip_prefix('[') {
+        inner.split_once(']').map(|(ip, _)| ip)
+    } else {
+        Some(host_port.split(':').next().unwrap_or(""))
+    }
+}
+
+/// Whether `base_url` points at OpenRouter (`openrouter.ai` or a subdomain).
+fn is_openrouter(base_url: &str) -> bool {
+    url_host(base_url).is_some_and(|host| {
+        let h = host.to_ascii_lowercase();
+        h == "openrouter.ai" || h.ends_with(".openrouter.ai")
+    })
+}
+
+/// Whether `model` names an Anthropic / Claude model (e.g. `anthropic/claude-haiku-5.5` or
+/// `claude-opus-4-6`).
+fn is_anthropic_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("anthropic/") || m.starts_with("claude") || m.contains("/claude")
+}
+
+fn ephemeral_cache_control() -> Value {
+    json!({"type": "ephemeral"})
+}
+
+fn rejected_cache_control(status: u16, body: &Value) -> bool {
+    status == 400 && http_error(status, body).to_ascii_lowercase().contains("cache_control")
+}
 
 /// A stable session ID for OpenCode Go's routing and prompt cache; one per chat,
 /// not per request. Unique per chat on this machine; the gateway only needs an
@@ -169,10 +204,27 @@ fn should_try_next_go(status: u16, body: &Value) -> bool {
     false
 }
 
+/// Normalize a tool's top-level JSON schema so strict OpenAI-compatible,
+/// Anthropic/Messages, and Responses endpoints always see an object schema
+/// with a `"properties"` object (for example, when a parameterless plugin or
+/// app tool has `{"type": "object"}` without `"properties"`).
+fn normalize_tool_schema(schema: Option<&Value>) -> Value {
+    let Some(mut obj) = schema.and_then(Value::as_object).cloned() else {
+        return json!({"type": "object", "properties": {}});
+    };
+    if obj.get("type").is_none() {
+        obj.insert("type".to_string(), Value::String("object".to_string()));
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("object") && !obj.get("properties").is_some_and(Value::is_object) {
+        obj.insert("properties".to_string(), Value::Object(Map::new()));
+    }
+    Value::Object(obj)
+}
+
 /// The shared `(name, description, params)` of one OpenAI function tool, if it has one.
 fn go_fn_parts(t: &Value) -> Option<(&Value, &str, Value)> {
     let f = t.get("function")?;
-    let params = f.get("parameters").cloned().unwrap_or(json!({"type": "object"}));
+    let params = normalize_tool_schema(f.get("parameters"));
     Some((f.get("name")?, f.get("description").and_then(Value::as_str).unwrap_or(""), params))
 }
 
@@ -669,13 +721,13 @@ fn openai_chat_messages(system: &str, history: &[Value]) -> Vec<Value> {
 
 /// The tool loop's Reply from shown text and tool calls; the kept assistant
 /// message stays OpenAI-shaped so the loop stores one history shape for Go.
-fn go_reply_from_parts(text: Vec<(bool, String)>, calls: Vec<Call>, kept_calls: Vec<Value>) -> Reply {
+fn go_reply_from_parts(text: Vec<(bool, String)>, calls: Vec<Call>, kept_calls: Vec<Value>, usage: Option<Usage>) -> Reply {
     let joined: String = text.iter().map(|(_, t)| t.as_str()).collect();
     let mut assistant = json!({"role": "assistant", "content": if joined.is_empty() { Value::Null } else { Value::String(joined) }});
     if !kept_calls.is_empty() {
         assistant["tool_calls"] = Value::Array(kept_calls);
     }
-    Reply { text, calls, assistant, stop: "" }
+    Reply { text, calls, assistant, stop: "", streamed: false, usage }
 }
 
 /// Shared text + capped tool-call accumulator for the three Go reply parsers.
@@ -701,8 +753,8 @@ impl GoCallAccum {
         self.kept_calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": raw_args}}));
     }
 
-    fn into_reply(self) -> Reply {
-        go_reply_from_parts(self.text, self.calls, self.kept_calls)
+    fn into_reply(self, usage: Option<Usage>) -> Reply {
+        go_reply_from_parts(self.text, self.calls, self.kept_calls, usage)
     }
 }
 
@@ -738,7 +790,7 @@ fn go_responses_reply(body: &Value) -> Reply {
             }
         }
     }
-    acc.into_reply()
+    acc.into_reply(body_usage(body))
 }
 
 fn responses_url(base: &str) -> String {
@@ -814,7 +866,7 @@ fn responses_reply(body: &Value) -> Result<Reply, String> {
         calls.clear();
         kept.retain(|item| item["type"] != "function_call");
     }
-    Ok(Reply { text, calls, assistant: json!({"role": "assistant", "responses_output": kept}), stop })
+    Ok(Reply { text, calls, assistant: json!({"role": "assistant", "responses_output": kept}), stop, streamed: false, usage: body_usage(body) })
 }
 
 /// An Anthropic messages answer as the tool loop's Reply (history stays OpenAI-shaped).
@@ -839,7 +891,7 @@ fn go_messages_reply(body: &Value) -> Reply {
             }
         }
     }
-    acc.into_reply()
+    acc.into_reply(body_usage(body))
 }
 
 /// A Gemini answer as the tool loop's Reply (history stays OpenAI-shaped).
@@ -863,7 +915,7 @@ fn go_gemini_reply(body: &Value) -> Reply {
             }
         }
     }
-    acc.into_reply()
+    acc.into_reply(body_usage(body))
 }
 
 /// A Gemini answer's thought signatures, in function-call part order, to replay
@@ -889,6 +941,8 @@ pub struct ApiConfig {
     pub key: Option<String>,
     pub allow_insecure_http: bool,
     pub http: HttpFn,
+    /// Optional streaming HTTP transport (SSE); when `None`, falls back to non-streaming `http`.
+    pub http_stream: Option<HttpStreamFn>,
     /// How long one model request may take, in seconds (the endpoint's setting).
     pub request_timeout_s: u64,
     /// The reasoning effort to send as `reasoning_effort`; empty sends nothing and the
@@ -912,6 +966,7 @@ pub struct ApiBackend {
     cmds: Option<Sender<Cmd>>,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    live_note: Arc<std::sync::Mutex<Option<String>>>,
     mcp: Option<ProcessHandle>,
 }
 
@@ -925,7 +980,7 @@ impl ApiBackend {
         // The same MCP server an ACP agent would get.
         let mcp = match &ctx.bridge {
             Some(b) => {
-                let argv = vec![b.cli.to_string_lossy().into_owned(), "mcp".into(), "--connect".into(), format!("127.0.0.1:{}", b.port)];
+                let argv: Vec<String> = std::iter::once(b.cli.to_string_lossy().into_owned()).chain(b.mcp_args()).collect();
                 Some(AgentProcess::spawn(&argv, &ctx.cwd, &["SOLIDCRAFT_CONTROL_TOKEN"], || {})?)
             }
             None => None,
@@ -935,8 +990,10 @@ impl ApiBackend {
         let (ev_tx, events) = channel::<Event>();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        let live_note = Arc::new(std::sync::Mutex::new(None));
+        let worker_live_note = live_note.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
-        std::thread::spawn(move || {
+        let conversation = crate::worker::spawn("agent conversation", move || {
             let mut w = Worker {
                 cfg,
                 mcp,
@@ -945,17 +1002,23 @@ impl ApiBackend {
                 tool_names: Vec::new(),
                 history: Vec::new(),
                 note: super::acp::SYSTEM_NOTE.to_string(),
+                live_note: worker_live_note,
                 session_id,
                 gemini_sigs: Default::default(),
                 events: ev_tx,
                 wake,
                 cancel: stop,
                 no_reasoning: Default::default(),
+                no_stream_options: Default::default(),
+                no_cache_control: Default::default(),
                 service_tier: ServiceTier::Default,
             };
             w.run(cmd_rx);
         });
-        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, mcp: handle })
+        // No thread for the conversation (#26214): the start fails with the system's reason. The
+        // refused work is dropped with the MCP server it was given, which ends that server.
+        conversation.map_err(|e| e.to_string())?;
+        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, live_note, mcp: handle })
     }
 }
 
@@ -993,6 +1056,9 @@ impl ChatBackend for ApiBackend {
         }
     }
     fn set_instructions(&mut self, text: &str) {
+        if let Ok(mut slot) = self.live_note.lock() {
+            *slot = Some(super::acp::system_note(text));
+        }
         if let Some(c) = &self.cmds {
             let _ = c.send(Cmd::SetInstructions(text.to_string()));
         }
@@ -1016,6 +1082,12 @@ impl ChatBackend for ApiBackend {
             h.shutdown(wait);
         }
     }
+
+    fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cmds = None;
+        self.mcp.take().and_then(|h| h.shutdown_async())
+    }
 }
 
 impl Drop for ApiBackend {
@@ -1036,6 +1108,8 @@ struct Worker {
     history: Vec<Value>,
     /// The system note every request carries ([`super::acp::system_note`]).
     note: String,
+    /// Pending system-note edit applied immediately between turns and between tool rounds (#30782).
+    live_note: Arc<std::sync::Mutex<Option<String>>>,
     /// OpenCode Go's stable session ID for this chat (one per chat, not per request).
     session_id: String,
     /// Thought signatures of Gemini function-call parts, by kept call id, for the
@@ -1046,6 +1120,10 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     /// Set once the endpoint refused tools together with a reasoning effort: later requests ask for none.
     no_reasoning: std::cell::Cell<bool>,
+    /// Set once an OpenAI-compatible endpoint refused `stream_options`: later requests omit it.
+    no_stream_options: std::cell::Cell<bool>,
+    /// Set once an endpoint refused `cache_control`: later requests omit it.
+    no_cache_control: std::cell::Cell<bool>,
     service_tier: ServiceTier,
 }
 
@@ -1085,7 +1163,10 @@ impl Worker {
         for cmd in cmds {
             match cmd {
                 Cmd::Prompt(parts) => self.turn(parts),
-                Cmd::SetModel(m) => self.cfg.model = m,
+                Cmd::SetModel(m) => {
+                    self.cfg.model = m;
+                    self.no_cache_control.set(false);
+                }
                 Cmd::SetRequestTimeout(secs) => self.cfg.request_timeout_s = secs,
                 Cmd::SetReasoningEffort(effort) => {
                     self.cfg.reasoning_effort = super::agents::reasoning_effort(&effort);
@@ -1099,7 +1180,12 @@ impl Worker {
                         self.service_tier = tier;
                     }
                 }
-                Cmd::SetInstructions(text) => self.note = super::acp::system_note(&text),
+                Cmd::SetInstructions(text) => {
+                    self.note = super::acp::system_note(&text);
+                    if let Ok(mut slot) = self.live_note.lock() {
+                        *slot = None;
+                    }
+                }
                 Cmd::NewChat => {
                     self.history.clear();
                     // A new conversation gets a fresh Go session ID for routing and caching.
@@ -1221,6 +1307,11 @@ impl Worker {
                 self.emit(Event::TurnEnded { reason: "cancelled".into() });
                 return;
             }
+            if let Ok(mut slot) = self.live_note.lock()
+                && let Some(note) = slot.take()
+            {
+                self.note = note;
+            }
             let reply = match self.request() {
                 Ok(_) if self.cancel.load(Ordering::Relaxed) => {
                     self.history.truncate(sound);
@@ -1264,8 +1355,13 @@ impl Worker {
                 }
             };
             first = false;
-            for (thought, text) in reply.text {
-                self.emit(Event::Text { thought, text });
+            if !reply.streamed {
+                for (thought, text) in reply.text {
+                    self.emit(Event::Text { thought, text });
+                }
+            }
+            if let Some(usage) = reply.usage {
+                self.emit(Event::Usage(usage));
             }
             self.history.push(reply.assistant);
             if reply.calls.is_empty() {
@@ -1349,14 +1445,22 @@ impl Worker {
         if self.cfg.protocol == Protocol::OpenAi && super::agents::is_opencode_go(&self.cfg.base_url) {
             return self.go_request();
         }
+        if let Some(stream) = &self.cfg.http_stream {
+            return self.request_stream(stream);
+        }
         let responses = self.uses_responses();
         let mut body = if responses { self.responses_body() } else { self.body() };
-        if self.service_tier != ServiceTier::Default {
-            body["service_tier"] = json!(self.service_tier.id());
-        }
-        let (status, v) = self.post(&body)?;
+        self.add_service_tier(&mut body);
+        let (mut status, mut v) = self.post(&body)?;
         if responses {
             return if status == 200 { responses_reply(&v) } else { Err(http_error(status, &v)) };
+        }
+        if !self.no_cache_control.get() && body.get("cache_control").is_some() && rejected_cache_control(status, &v) {
+            self.no_cache_control.set(true);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("cache_control");
+            }
+            (status, v) = self.post(&body)?;
         }
         // Some OpenAI models refuse function tools on this endpoint unless the reasoning effort is
         // "none" (HTTP 400 naming `reasoning_effort`): ask again once with it, and keep it for the
@@ -1373,6 +1477,85 @@ impl Worker {
             body["reasoning_effort"] = json!("none");
             let (status, v) = self.post(&body)?;
             return if status == 200 { Ok(reply(self.cfg.protocol, &v)) } else { Err(http_error(status, &v)) };
+        }
+        if status != 200 {
+            return Err(http_error(status, &v));
+        }
+        Ok(reply(self.cfg.protocol, &v))
+    }
+
+    /// The service tier the user picked, when it is not the endpoint's default.
+    fn add_service_tier(&self, body: &mut Value) {
+        if self.service_tier != ServiceTier::Default {
+            body["service_tier"] = json!(self.service_tier.id());
+        }
+    }
+
+    fn request_stream(&self, stream: &HttpStreamFn) -> Result<Reply, String> {
+        if self.uses_responses() {
+            let mut body = self.responses_body();
+            self.add_service_tier(&mut body);
+            body["stream"] = json!(true);
+            return match self.post_stream(stream, StreamKind::Responses, &body)? {
+                StreamOutcome::Streamed(r) => r,
+                StreamOutcome::Json(200, v) => responses_reply(&v),
+                StreamOutcome::Json(status, v) => Err(http_error(status, &v)),
+            };
+        }
+        let kind = match self.cfg.protocol {
+            Protocol::OpenAi => StreamKind::OpenAiChat,
+            Protocol::Anthropic => StreamKind::Anthropic,
+        };
+        let mut body = self.body();
+        self.add_service_tier(&mut body);
+        body["stream"] = json!(true);
+        if kind == StreamKind::OpenAiChat && !self.no_stream_options.get() {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        let (mut status, mut v) = match self.post_stream(stream, kind, &body)? {
+            StreamOutcome::Streamed(r) => return r,
+            StreamOutcome::Json(status, v) => (status, v),
+        };
+        if !self.no_cache_control.get() && body.get("cache_control").is_some() && rejected_cache_control(status, &v) {
+            self.no_cache_control.set(true);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("cache_control");
+            }
+            match self.post_stream(stream, kind, &body)? {
+                StreamOutcome::Streamed(r) => return r,
+                StreamOutcome::Json(s, val) => {
+                    status = s;
+                    v = val;
+                }
+            }
+        }
+        if kind == StreamKind::OpenAiChat && status == 400 && !self.no_stream_options.get() && http_error(status, &v).contains("stream_options") {
+            self.no_stream_options.set(true);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("stream_options");
+            }
+            match self.post_stream(stream, kind, &body)? {
+                StreamOutcome::Streamed(r) => return r,
+                StreamOutcome::Json(s, val) => {
+                    status = s;
+                    v = val;
+                }
+            }
+        }
+        let refused = self.cfg.protocol == Protocol::OpenAi
+            && status == 400
+            && !self.tools.is_empty()
+            && !self.no_reasoning.get()
+            && self.reasoning_effort().is_none()
+            && http_error(status, &v).contains("reasoning_effort");
+        if refused {
+            self.no_reasoning.set(true);
+            body["reasoning_effort"] = json!("none");
+            return match self.post_stream(stream, kind, &body)? {
+                StreamOutcome::Streamed(r) => r,
+                StreamOutcome::Json(200, v) => Ok(reply(self.cfg.protocol, &v)),
+                StreamOutcome::Json(status, v) => Err(http_error(status, &v)),
+            };
         }
         if status != 200 {
             return Err(http_error(status, &v));
@@ -1539,10 +1722,23 @@ impl Worker {
         body
     }
 
+    /// Whether outgoing Chat Completions / Messages requests should include top-level
+    /// `cache_control` for Anthropic prompt caching (native Anthropic-compatible endpoints, or
+    /// OpenRouter requests targeting Anthropic/Claude models).
+    fn should_send_cache_control(&self) -> bool {
+        if self.no_cache_control.get() {
+            return false;
+        }
+        match self.cfg.protocol {
+            Protocol::Anthropic => true,
+            Protocol::OpenAi => is_openrouter(&self.cfg.base_url) && is_anthropic_model(&self.cfg.model),
+        }
+    }
+
     /// The request body in the endpoint's shape: the system note is a message for OpenAI and a
     /// top-level field for Anthropic.
     fn body(&self) -> Value {
-        match self.cfg.protocol {
+        let mut body = match self.cfg.protocol {
             Protocol::OpenAi => {
                 let messages = openai_chat_messages(&self.note, &self.history);
                 let mut body = json!({"model": self.cfg.model, "messages": messages});
@@ -1571,7 +1767,11 @@ impl Worker {
                 }
                 body
             }
+        };
+        if self.should_send_cache_control() {
+            body["cache_control"] = ephemeral_cache_control();
         }
+        body
     }
 
     fn post_to(&self, url: String, headers: Vec<(String, String)>, body: &Value) -> Result<(u16, Value), String> {
@@ -1583,8 +1783,11 @@ impl Worker {
         self.cfg.protocol == Protocol::OpenAi && self.cfg.openai_responses
     }
 
-    fn post(&self, body: &Value) -> Result<(u16, Value), String> {
+    fn post_headers_and_url(&self, accept_sse: bool) -> (String, Vec<(String, String)>) {
         let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if accept_sse {
+            headers.push(("Accept".to_string(), "text/event-stream, application/json".to_string()));
+        }
         let url = match self.cfg.protocol {
             Protocol::OpenAi if self.uses_responses() => responses_url(&self.cfg.base_url),
             Protocol::OpenAi => format!("{}/chat/completions", self.cfg.base_url),
@@ -1599,7 +1802,18 @@ impl Worker {
                 Protocol::Anthropic => headers.push(("x-api-key".into(), k.clone())),
             }
         }
+        (url, headers)
+    }
+
+    fn post(&self, body: &Value) -> Result<(u16, Value), String> {
+        let (url, headers) = self.post_headers_and_url(false);
         self.post_to(url, headers, body)
+    }
+
+    fn post_stream(&self, stream: &HttpStreamFn, kind: StreamKind, body: &Value) -> Result<StreamOutcome, String> {
+        let (url, headers) = self.post_headers_and_url(true);
+        let req = HttpRequest { method: "POST", url, headers, body: Some(body.to_string().into_bytes()), timeout_s: self.limit_s() };
+        self.send_stream(stream, kind, req)
     }
 
     /// POST for one Go protocol attempt: its own URL, always the session header,
@@ -1622,9 +1836,11 @@ impl Worker {
         let (tx, rx) = channel();
         let http = self.cfg.http.clone();
         let started = std::time::Instant::now();
-        std::thread::spawn(move || {
+        // No thread for the request: it fails with the operating system's reason.
+        crate::worker::spawn("agent request", move || {
             let _ = tx.send(http(&req));
-        });
+        })
+        .map_err(|e| e.to_string())?;
         // The host ends the request at the limit; a few seconds more is the backstop for one
         // that does not.
         let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
@@ -1640,6 +1856,77 @@ impl Worker {
             }
         };
         Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+    }
+
+    /// Runs a streaming SSE request on its own thread, emitting live chunks as lines arrive and
+    /// checking cancellation between every line so Stop is instant.
+    fn send_stream(&self, stream: &HttpStreamFn, kind: StreamKind, req: HttpRequest) -> Result<StreamOutcome, String> {
+        let (tx, rx) = channel();
+        let stream = stream.clone();
+        let events = self.events.clone();
+        let wake = self.wake.clone();
+        let turn_cancel = self.cancel.clone();
+        let req_cancel = Arc::new(AtomicBool::new(false));
+        let stop = req_cancel.clone();
+        let started = std::time::Instant::now();
+        // No thread for the stream: as in `send`, it fails with the operating system's reason.
+        crate::worker::spawn("agent stream", move || {
+            let cancelled = || stop.load(Ordering::Relaxed) || turn_cancel.load(Ordering::Relaxed);
+            let mut framer = SseFramer::default();
+            let mut parser = SseParser::new(kind);
+            let mut emit_chunk = |thought: bool, text: &str| {
+                if !text.is_empty() && !cancelled() {
+                    let _ = events.send(Event::Text { thought, text: text.to_string() });
+                    wake();
+                }
+            };
+            let result = stream(&req, &mut |line: &str| {
+                if cancelled() {
+                    return false;
+                }
+                if let Some((ev, data)) = framer.push_line(line) {
+                    parser.on_event(&ev, &data, &mut emit_chunk);
+                }
+                !cancelled()
+            });
+            let outcome = result.map(|resp| {
+                if resp.streamed {
+                    if !cancelled()
+                        && let Some((ev, data)) = framer.flush()
+                    {
+                        parser.on_event(&ev, &data, &mut emit_chunk);
+                    }
+                    if cancelled() {
+                        StreamOutcome::Streamed(Err("cancelled by the user".into()))
+                    } else {
+                        StreamOutcome::Streamed(parser.into_reply(&mut emit_chunk))
+                    }
+                } else {
+                    StreamOutcome::Json(resp.status, serde_json::from_slice(&resp.body).unwrap_or(Value::Null))
+                }
+            });
+            let _ = tx.send(outcome);
+        })
+        .map_err(|e| e.to_string())?;
+        let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                req_cancel.store(true, Ordering::Relaxed);
+                return Err("cancelled by the user".into());
+            }
+            match rx.recv_timeout(CANCEL_POLL) {
+                Ok(r) => return r.map_err(|e| request_error(e, started.elapsed(), self.limit_s())),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if started.elapsed() < backstop => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    req_cancel.store(true, Ordering::Relaxed);
+                    return Err(timed_out(self.limit_s()));
+                }
+                Err(_) => {
+                    req_cancel.store(true, Ordering::Relaxed);
+                    return Err("the request ended without an answer".into());
+                }
+            }
+        }
     }
 }
 
@@ -1736,7 +2023,8 @@ fn starts_a_turn(message: &Value) -> bool {
 }
 
 /// Whether a request's error (from [`http_error`]) says the conversation is too long for the
-/// model: a request too large (413), or a 400 that names the context window or a prompt too long.
+/// model: a request too large (413), or a 400 that names the context window, a prompt too long,
+/// or `max_tokens` needing to be at least 1.
 fn context_full(error: &str) -> bool {
     if error.starts_with("HTTP 413") {
         return true;
@@ -1752,6 +2040,8 @@ fn context_full(error: &str) -> bool {
             "prompt is too long",
             "too many tokens",
             "input is too long",
+            "max_tokens must be at least 1",
+            "max_completion_tokens must be at least 1",
         ]
         .iter()
         .any(|p| e.contains(p))
@@ -1786,6 +2076,592 @@ struct Reply {
     /// Why the answer stopped, as the turn-end reason the chat knows: empty for a normal end,
     /// `max_tokens` for an answer cut off at its length limit, `refusal` when the model declined.
     stop: &'static str,
+    /// Whether text/thought chunks were already emitted live during SSE streaming.
+    streamed: bool,
+    /// Token / context-window usage reported with this answer, if any.
+    usage: Option<Usage>,
+}
+
+fn parse_usage_obj(u: &Value) -> Option<Usage> {
+    let base_input = u.get("input_tokens").or_else(|| u.get("prompt_tokens")).or_else(|| u.get("promptTokenCount")).and_then(Value::as_u64);
+    let cache_create = u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let input_tokens = match base_input {
+        Some(n) => Some(n.saturating_add(cache_create).saturating_add(cache_read)),
+        None if cache_create > 0 || cache_read > 0 => Some(cache_create.saturating_add(cache_read)),
+        None => None,
+    };
+    let output_tokens =
+        u.get("output_tokens").or_else(|| u.get("completion_tokens")).or_else(|| u.get("candidatesTokenCount")).and_then(Value::as_u64);
+    let context_window = u.get("context_window").or_else(|| u.get("contextWindow")).or_else(|| u.get("max_tokens")).and_then(Value::as_u64);
+    let usage = Usage { input_tokens, output_tokens, context_window, compact_window: None };
+    (!usage.is_empty()).then_some(usage)
+}
+
+fn body_usage(body: &Value) -> Option<Usage> {
+    body.get("usage").or_else(|| body.get("usageMetadata")).and_then(parse_usage_obj)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    OpenAiChat,
+    Anthropic,
+    Responses,
+}
+
+enum StreamOutcome {
+    Streamed(Result<Reply, String>),
+    Json(u16, Value),
+}
+
+fn push_merged_text(out: &mut Vec<(bool, String)>, thought: bool, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if let Some((last_thought, last_text)) = out.last_mut()
+        && *last_thought == thought
+    {
+        last_text.push_str(chunk);
+    } else {
+        out.push((thought, chunk.to_string()));
+    }
+}
+
+/// Frames `text/event-stream` lines into `(event, data)` messages.
+#[derive(Default)]
+struct SseFramer {
+    event: String,
+    data: String,
+}
+
+impl SseFramer {
+    fn push_line(&mut self, line: &str) -> Option<(String, String)> {
+        if line.is_empty() {
+            return self.flush();
+        }
+        if line.starts_with(':') {
+            return None;
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            self.event = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            if !self.data.is_empty() {
+                self.data.push('\n');
+            }
+            self.data.push_str(payload);
+        }
+        None
+    }
+
+    fn flush(&mut self) -> Option<(String, String)> {
+        if self.data.is_empty() {
+            self.event.clear();
+            return None;
+        }
+        let event = std::mem::take(&mut self.event);
+        let data = std::mem::take(&mut self.data);
+        Some((event, data))
+    }
+}
+
+#[derive(Default)]
+struct OpenAiStreamCall {
+    id: String,
+    name: String,
+    arguments: String,
+    /// Gemini requires this opaque signature on the same call in the next request.
+    thought_signature: Option<String>,
+}
+
+/// Incremental SSE parser for OpenAI Chat Completions (`stream: true`).
+#[derive(Default)]
+struct OpenAiSse {
+    text: Vec<(bool, String)>,
+    content: String,
+    reasoning_content: String,
+    reasoning: String,
+    /// `delta.reasoning_details` entries by their `index`, their fragments put back together.
+    reasoning_details: std::collections::BTreeMap<usize, serde_json::Map<String, Value>>,
+    refusal: String,
+    finish_reason: Option<String>,
+    calls: std::collections::BTreeMap<usize, OpenAiStreamCall>,
+    usage: Usage,
+    error: Option<String>,
+}
+
+impl OpenAiSse {
+    fn on_event(&mut self, _event: &str, data: &str, emit: &mut dyn FnMut(bool, &str)) {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else { return };
+        if v.get("error").is_some() && v.get("choices").is_none() {
+            self.error = Some(http_error(200, &v));
+            return;
+        }
+        if let Some(u) = body_usage(&v) {
+            self.usage.merge(u);
+        }
+        let Some(choice) = v.pointer("/choices/0") else { return };
+        if let Some(r) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(r.to_string());
+        }
+        let Some(delta) = choice.get("delta") else { return };
+        if let Some(s) = delta.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.reasoning_content.push_str(s);
+            push_merged_text(&mut self.text, true, s);
+            emit(true, s);
+        }
+        if let Some(s) = delta.get("reasoning").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.reasoning.push_str(s);
+            push_merged_text(&mut self.text, true, s);
+            emit(true, s);
+        }
+        if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+            self.add_reasoning_details(details);
+        }
+        if let Some(s) = delta.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.content.push_str(s);
+            push_merged_text(&mut self.text, false, s);
+            emit(false, s);
+        }
+        if let Some(s) = delta.get("refusal").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.refusal.push_str(s);
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for tc in calls {
+                let idx = tc.get("index").and_then(Value::as_u64).map_or_else(
+                    || {
+                        if tc.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                            self.calls.len()
+                        } else {
+                            self.calls.len().saturating_sub(1)
+                        }
+                    },
+                    |n| n as usize,
+                );
+                if idx >= 64 {
+                    continue;
+                }
+                let entry = self.calls.entry(idx).or_default();
+                if let Some(signature) = tc.pointer("/extra_content/google/thought_signature").and_then(Value::as_str) {
+                    entry.thought_signature = Some(signature.to_owned());
+                }
+                if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    entry.id = id.to_string();
+                }
+                if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    entry.name.push_str(name);
+                }
+                if let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) {
+                    entry.arguments.push_str(args);
+                }
+            }
+        }
+    }
+
+    /// Streamed `reasoning_details` come in fragments: the entries of one `index` across chunks
+    /// are one entry whose text, summary, encrypted data and signature arrive in pieces, and
+    /// whose other members (type, id, format) arrive once. Put each back together so the next
+    /// request replays it as the non-streaming reply would carry it ([`openai_reply`]).
+    fn add_reasoning_details(&mut self, details: &[Value]) {
+        for d in details {
+            let Some(part) = d.as_object() else { continue };
+            let idx = part.get("index").and_then(Value::as_u64).map_or_else(
+                // No index: a new entry when its type changes, else more of the last one.
+                || match self.reasoning_details.last_key_value() {
+                    Some((k, last)) if part.get("type").is_none() || last.get("type") == part.get("type") => *k,
+                    Some((k, _)) => k + 1,
+                    None => 0,
+                },
+                |n| usize::try_from(n).unwrap_or(usize::MAX),
+            );
+            if idx >= 64 {
+                continue;
+            }
+            let entry = self.reasoning_details.entry(idx).or_default();
+            for (key, value) in part {
+                if key == "index" {
+                    continue;
+                }
+                let pieced = matches!(key.as_str(), "text" | "summary" | "data" | "signature");
+                if let Some(so_far) = entry.get_mut(key) {
+                    if let (true, Value::String(more), Value::String(text)) = (pieced, value, &mut *so_far) {
+                        // A signature or encrypted data sent again whole is not doubled.
+                        let resent = matches!(key.as_str(), "signature" | "data") && text.as_str() == more.as_str();
+                        if !resent {
+                            text.push_str(more);
+                        }
+                    } else if so_far.is_null() || so_far.as_str() == Some("") {
+                        *so_far = value.clone();
+                    }
+                } else {
+                    entry.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    fn into_reply(self) -> Result<Reply, String> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let refused = !self.refusal.trim().is_empty();
+        let stop = if refused { "refusal" } else { stop_reason(self.finish_reason.as_deref()) };
+        let mut calls = Vec::new();
+        let mut raw = Vec::new();
+        if stop != "max_tokens" {
+            for (i, (_, tc)) in self.calls.into_iter().take(32).enumerate() {
+                let id = if tc.id.is_empty() { format!("call-{i}") } else { tc.id };
+                let args_str = tc.arguments;
+                let arguments = tool_arguments(Some(&Value::String(args_str.clone())));
+                let mut call = json!({"id": id, "type": "function", "function": {"name": tc.name, "arguments": args_str}});
+                if let Some(signature) = tc.thought_signature {
+                    call["extra_content"] = json!({"google": {"thought_signature": signature}});
+                }
+                raw.push(call);
+                calls.push(Call { id, name: tc.name, arguments });
+            }
+        }
+        let mut assistant = json!({"role": "assistant", "content": if self.content.is_empty() { Value::Null } else { Value::String(self.content) }});
+        if !self.reasoning_content.is_empty() {
+            assistant["reasoning_content"] = Value::String(self.reasoning_content);
+        }
+        if !self.reasoning.is_empty() {
+            assistant["reasoning"] = Value::String(self.reasoning);
+        }
+        if !self.reasoning_details.is_empty() {
+            assistant["reasoning_details"] = Value::Array(self.reasoning_details.into_values().map(Value::Object).collect());
+        }
+        if !self.refusal.is_empty() {
+            assistant["refusal"] = Value::String(self.refusal);
+        }
+        if !raw.is_empty() {
+            assistant["tool_calls"] = Value::Array(raw);
+        }
+        let usage = (!self.usage.is_empty()).then_some(self.usage);
+        Ok(Reply { text: self.text, calls, assistant, stop, streamed: true, usage })
+    }
+}
+
+enum AnthropicStreamBlock {
+    Text(String),
+    Thinking { thinking: String, signature: String },
+    ToolUse { id: String, name: String, input_json: String, initial_input: Option<Value> },
+    Raw(Value),
+}
+
+/// Incremental SSE parser for the Anthropic Messages API (`stream: true`).
+#[derive(Default)]
+struct AnthropicSse {
+    text: Vec<(bool, String)>,
+    blocks: std::collections::BTreeMap<usize, AnthropicStreamBlock>,
+    stop_reason: Option<String>,
+    usage: Usage,
+    error: Option<String>,
+}
+
+impl AnthropicSse {
+    fn on_event(&mut self, event: &str, data: &str, emit: &mut dyn FnMut(bool, &str)) {
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else { return };
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or(event);
+        match kind {
+            "message_start" => {
+                if let Some(u) = v.pointer("/message/usage").and_then(parse_usage_obj) {
+                    self.usage.merge(u);
+                }
+            }
+            "content_block_start" => {
+                let idx = v.get("index").and_then(Value::as_u64).map_or(self.blocks.len(), |n| n as usize);
+                if idx >= 128 {
+                    return;
+                }
+                let Some(cb) = v.get("content_block") else { return };
+                let block = match cb.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        let initial = cb.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                        if !initial.is_empty() {
+                            push_merged_text(&mut self.text, false, &initial);
+                            emit(false, &initial);
+                        }
+                        AnthropicStreamBlock::Text(initial)
+                    }
+                    Some("thinking") => {
+                        let initial = cb.get("thinking").and_then(Value::as_str).unwrap_or("").to_string();
+                        let signature = cb.get("signature").and_then(Value::as_str).unwrap_or("").to_string();
+                        if !initial.is_empty() {
+                            push_merged_text(&mut self.text, true, &initial);
+                            emit(true, &initial);
+                        }
+                        AnthropicStreamBlock::Thinking { thinking: initial, signature }
+                    }
+                    Some("tool_use") => {
+                        let id = cb.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let name = cb.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let initial_input = cb.get("input").filter(|inp| inp.as_object().is_some_and(|o| !o.is_empty())).cloned();
+                        AnthropicStreamBlock::ToolUse { id, name, input_json: String::new(), initial_input }
+                    }
+                    _ => AnthropicStreamBlock::Raw(cb.clone()),
+                };
+                self.blocks.insert(idx, block);
+            }
+            "content_block_delta" => {
+                let idx = v.get("index").and_then(Value::as_u64).map_or(0, |n| n as usize);
+                if idx >= 128 {
+                    return;
+                }
+                let Some(delta) = v.get("delta") else { return };
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(s) = delta.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            if let Some(AnthropicStreamBlock::Text(buf)) = self.blocks.get_mut(&idx) {
+                                buf.push_str(s);
+                            } else {
+                                self.blocks.insert(idx, AnthropicStreamBlock::Text(s.to_string()));
+                            }
+                            push_merged_text(&mut self.text, false, s);
+                            emit(false, s);
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(s) = delta.get("thinking").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            if let Some(AnthropicStreamBlock::Thinking { thinking, .. }) = self.blocks.get_mut(&idx) {
+                                thinking.push_str(s);
+                            } else {
+                                self.blocks.insert(idx, AnthropicStreamBlock::Thinking { thinking: s.to_string(), signature: String::new() });
+                            }
+                            push_merged_text(&mut self.text, true, s);
+                            emit(true, s);
+                        }
+                    }
+                    Some("signature_delta") => {
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                            && let Some(AnthropicStreamBlock::Thinking { signature, .. }) = self.blocks.get_mut(&idx)
+                        {
+                            signature.push_str(sig);
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(part) = delta.get("partial_json").and_then(Value::as_str)
+                            && let Some(AnthropicStreamBlock::ToolUse { input_json, .. }) = self.blocks.get_mut(&idx)
+                        {
+                            input_json.push_str(part);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(r) = v.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.stop_reason = Some(r.to_string());
+                }
+                if let Some(u) = v.get("usage").and_then(parse_usage_obj) {
+                    self.usage.merge(u);
+                }
+            }
+            "error" => {
+                self.error = Some(http_error(200, &v));
+            }
+            _ => {}
+        }
+    }
+
+    fn into_reply(self) -> Result<Reply, String> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let stop = stop_reason(self.stop_reason.as_deref());
+        let mut calls = Vec::new();
+        let mut kept = Vec::new();
+        for (idx, block) in self.blocks.into_iter().take(128) {
+            match block {
+                AnthropicStreamBlock::Text(text) => {
+                    kept.push(json!({"type": "text", "text": text}));
+                }
+                AnthropicStreamBlock::Thinking { thinking, signature } => {
+                    let mut obj = json!({"type": "thinking", "thinking": thinking});
+                    if !signature.is_empty() {
+                        obj["signature"] = Value::String(signature);
+                    }
+                    kept.push(obj);
+                }
+                AnthropicStreamBlock::ToolUse { id, name, input_json, initial_input } => {
+                    if stop == "max_tokens" || calls.len() >= 32 {
+                        continue;
+                    }
+                    let call_id = if id.is_empty() { format!("toolu-{idx}") } else { id };
+                    let arguments = if !input_json.trim().is_empty() {
+                        tool_arguments(Some(&Value::String(input_json)))
+                    } else if let Some(v) = initial_input {
+                        tool_arguments(Some(&v))
+                    } else {
+                        Ok(json!({}))
+                    };
+                    let kept_input = arguments.clone().unwrap_or_else(|_| json!({}));
+                    kept.push(json!({"type": "tool_use", "id": call_id, "name": name, "input": kept_input}));
+                    calls.push(Call { id: call_id, name, arguments });
+                }
+                AnthropicStreamBlock::Raw(raw) => kept.push(raw),
+            }
+        }
+        let usage = (!self.usage.is_empty()).then_some(self.usage);
+        Ok(Reply { text: self.text, calls, assistant: json!({"role": "assistant", "content": kept}), stop, streamed: true, usage })
+    }
+}
+
+/// Incremental SSE parser for the OpenAI Responses API (`stream: true`).
+#[derive(Default)]
+struct ResponsesSse {
+    text: Vec<(bool, String)>,
+    emitted_output_text: bool,
+    final_response: Option<Value>,
+    done_items: Vec<Value>,
+    usage: Usage,
+    error: Option<String>,
+}
+
+impl ResponsesSse {
+    fn on_event(&mut self, event: &str, data: &str, emit: &mut dyn FnMut(bool, &str)) {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else { return };
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or(event);
+        match kind {
+            "response.output_text.delta" => {
+                if let Some(s) = v.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.emitted_output_text = true;
+                    push_merged_text(&mut self.text, false, s);
+                    emit(false, s);
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(s) = v.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    push_merged_text(&mut self.text, true, s);
+                    emit(true, s);
+                }
+            }
+            "response.output_item.done" => {
+                if let Some(item) = v.get("item")
+                    && self.done_items.len() < 128
+                {
+                    self.done_items.push(item.clone());
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                if let Some(resp) = v.get("response") {
+                    if let Some(u) = body_usage(resp) {
+                        self.usage.merge(u);
+                    }
+                    self.final_response = Some(resp.clone());
+                }
+            }
+            "response.failed" | "error" => {
+                let err = v.get("response").unwrap_or(&v);
+                self.error = Some(http_error(200, err));
+            }
+            _ => {}
+        }
+    }
+
+    fn into_reply(self, emit: &mut dyn FnMut(bool, &str)) -> Result<Reply, String> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        if let Some(resp) = self.final_response {
+            let mut reply = responses_reply(&resp)?;
+            if !self.emitted_output_text {
+                for (thought, text) in &reply.text {
+                    emit(*thought, text);
+                }
+            }
+            let mut combined = self.text;
+            if !self.emitted_output_text {
+                for (thought, text) in reply.text {
+                    push_merged_text(&mut combined, thought, &text);
+                }
+            }
+            reply.text = combined;
+            reply.streamed = true;
+            if !self.usage.is_empty() {
+                let mut merged = reply.usage.unwrap_or_default();
+                merged.merge(self.usage);
+                reply.usage = Some(merged);
+            }
+            return Ok(reply);
+        }
+        if !self.done_items.is_empty() {
+            let synthetic = json!({"status": "completed", "output": self.done_items});
+            let mut reply = responses_reply(&synthetic)?;
+            if !self.emitted_output_text {
+                for (thought, text) in &reply.text {
+                    emit(*thought, text);
+                }
+            }
+            reply.streamed = true;
+            if !self.usage.is_empty() {
+                reply.usage = Some(self.usage);
+            }
+            return Ok(reply);
+        }
+        if !self.text.is_empty() {
+            let joined: String = self.text.iter().filter(|(thought, _)| !*thought).map(|(_, t)| t.as_str()).collect();
+            let kept = if joined.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": joined}]})]
+            };
+            let usage = (!self.usage.is_empty()).then_some(self.usage);
+            return Ok(Reply {
+                text: self.text,
+                calls: Vec::new(),
+                assistant: json!({"role": "assistant", "responses_output": kept}),
+                stop: "",
+                streamed: true,
+                usage,
+            });
+        }
+        Err(tr!("ui.ai_invalid_responses_reply").to_string())
+    }
+}
+
+enum SseParser {
+    OpenAiChat(OpenAiSse),
+    Anthropic(AnthropicSse),
+    Responses(ResponsesSse),
+}
+
+impl SseParser {
+    fn new(kind: StreamKind) -> Self {
+        match kind {
+            StreamKind::OpenAiChat => Self::OpenAiChat(OpenAiSse::default()),
+            StreamKind::Anthropic => Self::Anthropic(AnthropicSse::default()),
+            StreamKind::Responses => Self::Responses(ResponsesSse::default()),
+        }
+    }
+
+    fn on_event(&mut self, event: &str, data: &str, emit: &mut dyn FnMut(bool, &str)) {
+        match self {
+            Self::OpenAiChat(p) => p.on_event(event, data, emit),
+            Self::Anthropic(p) => p.on_event(event, data, emit),
+            Self::Responses(p) => p.on_event(event, data, emit),
+        }
+    }
+
+    fn into_reply(self, emit: &mut dyn FnMut(bool, &str)) -> Result<Reply, String> {
+        match self {
+            Self::OpenAiChat(p) => p.into_reply(),
+            Self::Anthropic(p) => p.into_reply(),
+            Self::Responses(p) => p.into_reply(emit),
+        }
+    }
 }
 
 /// The turn-end reason for an Anthropic `stop_reason` or an OpenAI `finish_reason`. Anything
@@ -1862,7 +2738,7 @@ fn openai_reply(body: &Value) -> Reply {
     if !raw.is_empty() {
         assistant["tool_calls"] = Value::Array(raw);
     }
-    Reply { text, calls, assistant, stop }
+    Reply { text, calls, assistant, stop, streamed: false, usage: body_usage(body) }
 }
 
 fn anthropic_reply(body: &Value) -> Reply {
@@ -1919,7 +2795,7 @@ fn anthropic_reply(body: &Value) -> Reply {
         }
         _ => json!({"role": "assistant", "content": content.clone()}),
     };
-    Reply { text, calls, assistant, stop }
+    Reply { text, calls, assistant, stop, streamed: false, usage: body_usage(body) }
 }
 
 /// Keeps every picture and PDF the newest message carries (the one being sent, which may carry
@@ -2030,7 +2906,7 @@ pub fn openai_tools(list: &Value) -> Vec<Value> {
                     if HIDDEN_TOOLS.contains(&name.as_str()) {
                         return None;
                     }
-                    let params = t.get("inputSchema").cloned().filter(Value::is_object).unwrap_or(json!({"type": "object", "properties": {}}));
+                    let params = normalize_tool_schema(t.get("inputSchema"));
                     Some(json!({"type": "function", "function": {
                         "name": name,
                         "description": t.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -2054,7 +2930,7 @@ pub fn anthropic_tools(list: &Value) -> Vec<Value> {
                     if HIDDEN_TOOLS.contains(&name.as_str()) {
                         return None;
                     }
-                    let schema = t.get("inputSchema").cloned().filter(Value::is_object).unwrap_or(json!({"type": "object", "properties": {}}));
+                    let schema = normalize_tool_schema(t.get("inputSchema"));
                     Some(json!({
                         "name": name,
                         "description": t.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -2672,6 +3548,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -2725,6 +3602,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -2765,6 +3643,9 @@ mod tests {
     /// says to start a new chat instead of failing the same way on every later message.
     #[test]
     fn a_conversation_past_the_context_window_drops_its_oldest_turn() {
+        // Before the chat's thread starts: it writes the trimmed-context note, and another test
+        // installing the catalogs between that and the `tr!` below made the two differ (#33223).
+        crate::i18n::install();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let log = seen.clone();
         let http: HttpFn = Arc::new(move |r: &HttpRequest| {
@@ -2789,6 +3670,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -2804,6 +3686,7 @@ mod tests {
         let events = wait_for_turn(&mut b);
         assert!(!events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
         let note = tr!("ui.agent_chat_context_trimmed");
+        assert_ne!(note, "ui.agent_chat_context_trimmed", "The English catalog is installed");
         assert!(events.iter().any(|e| matches!(e, Event::Text { thought: true, text } if text == note)), "{events:?}");
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason.is_empty()), "{events:?}");
         let asked: Vec<String> = seen.lock().unwrap().last().unwrap()["messages"]
@@ -2823,6 +3706,11 @@ mod tests {
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason == "error"), "{events:?}");
         assert!(context_full("HTTP 413: too large") && !context_full("HTTP 400 (unknown model)") && !context_full("HTTP 500 (context window)"));
         assert!(context_full("HTTP 400: input length and `max_tokens` exceed context limit: 198000 + 8192 > 200000"));
+        assert!(context_full("HTTP 400 (max_tokens must be at least 1)"));
+        assert!(context_full("HTTP 400 (max_tokens must be at least 1, got -42)"));
+        assert!(context_full("HTTP 400 (max_completion_tokens must be at least 1)"));
+        assert!(!context_full("HTTP 500 (max_tokens must be at least 1)"));
+        assert!(!context_full("HTTP 400 (max_tokens must be an integer)"));
         // A retry in the middle of a turn keeps that turn's reasoning: only finished turns lose it.
         let thinking = json!({"type": "thinking", "thinking": "plan", "signature": "s"});
         let mut history = vec![
@@ -2860,6 +3748,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -2913,6 +3802,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -2966,6 +3856,7 @@ mod tests {
                 key: None,
                 allow_insecure_http: false,
                 http,
+                http_stream: None,
                 request_timeout_s: 300,
                 reasoning_effort: String::new(),
                 openai_responses,
@@ -3083,6 +3974,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -3159,6 +4051,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -3480,6 +4373,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -3535,6 +4429,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -3680,6 +4575,7 @@ mod tests {
             allow_insecure_http: false,
             key: None,
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -3723,6 +4619,7 @@ mod tests {
             allow_insecure_http,
             key: Some("k".into()),
             http: http.clone(),
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -3768,6 +4665,7 @@ mod tests {
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: effort.to_string(),
             openai_responses: false,
@@ -3781,15 +4679,43 @@ mod tests {
             tool_names: vec!["measure".into()],
             history: vec![json!({"role": "user", "content": "hi"})],
             note: super::super::acp::SYSTEM_NOTE.to_string(),
+            live_note: Default::default(),
             session_id: "test-session".to_string(),
             gemini_sigs: Default::default(),
             events,
             wake: Arc::new(|| {}),
             cancel: Arc::new(AtomicBool::new(false)),
             no_reasoning: Default::default(),
+            no_stream_options: Default::default(),
+            no_cache_control: Default::default(),
             service_tier: ServiceTier::Default,
         };
         (w, seen)
+    }
+
+    /// #26214: a model request the operating system has no thread for fails with that reason, plain
+    /// and streamed, and reaches no endpoint. Started with `std::thread::spawn`, it ended the app.
+    #[test]
+    fn a_request_without_a_thread_fails_with_why() {
+        let (worker, seen) = scripted_worker(vec![(200, json!({}))]);
+        let request = || HttpRequest { method: "POST", url: "http://localhost:1/v1".into(), headers: Vec::new(), body: None, timeout_s: 30 };
+        let plain = crate::worker::refused(|| worker.send(request()));
+        assert!(plain.is_err_and(|e| e.contains("failed to spawn thread")));
+        let stream = super::super::backend::http_stream_fallback(worker.cfg.http.clone());
+        let streamed = crate::worker::refused(|| worker.send_stream(&stream, StreamKind::OpenAiChat, request()));
+        assert!(streamed.is_err_and(|e| e.contains("failed to spawn thread")));
+        assert!(seen.lock().unwrap().is_empty(), "no request was sent");
+    }
+
+    /// #26214: an endpoint's conversation runs on a thread of its own. When the operating system
+    /// has none, connecting fails with that reason. Started with `std::thread::spawn`, it ended
+    /// the app.
+    #[test]
+    fn a_conversation_without_a_thread_does_not_start_and_says_why() {
+        let cfg = scripted_worker(Vec::new()).0.cfg;
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let started = crate::worker::refused(|| ApiBackend::start(cfg, ctx));
+        assert!(started.is_err_and(|e| e.contains("failed to spawn thread")));
     }
 
     #[test]
@@ -3999,6 +4925,54 @@ mod tests {
     }
 
     #[test]
+    fn parameterless_object_tool_schemas_always_include_properties_in_all_shapes() {
+        let list = json!({"tools": [
+            {"name": "gridfinity.info", "description": "Parameterless plugin tool", "inputSchema": {"type": "object"}},
+            {"name": "strict.empty", "inputSchema": {"type": "object", "additionalProperties": false}},
+            {"name": "null.props", "inputSchema": {"type": "object", "properties": null}},
+            {"name": "missing.schema"},
+            {"name": "with.props", "inputSchema": {"type": "object", "properties": {"teeth": {"type": "integer"}}}},
+        ]});
+
+        let oai = openai_tools(&list);
+        assert_eq!(oai.len(), 5);
+        assert_eq!(oai[0]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(oai[1]["function"]["parameters"], json!({"type": "object", "additionalProperties": false, "properties": {}}));
+        assert_eq!(oai[2]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(oai[3]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(oai[4]["function"]["parameters"]["properties"]["teeth"]["type"], "integer");
+
+        let ant = anthropic_tools(&list);
+        assert_eq!(ant.len(), 5);
+        assert_eq!(ant[0]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(ant[1]["input_schema"], json!({"type": "object", "additionalProperties": false, "properties": {}}));
+        assert_eq!(ant[2]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(ant[3]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(ant[4]["input_schema"]["properties"]["teeth"]["type"], "integer");
+
+        // Go/Responses/Messages/Gemini converters must also fill `"properties": {}` when given
+        // OpenAI function tools whose `parameters` is `{"type": "object"}` or omitted.
+        let raw_fn_tools = vec![
+            json!({"type": "function", "function": {"name": "gridfinity__info", "description": "d", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "no__params"}}),
+        ];
+        let msg_tools = go_anthropic_tools(&raw_fn_tools);
+        assert_eq!(msg_tools.len(), 2);
+        assert_eq!(msg_tools[0]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(msg_tools[1]["input_schema"], json!({"type": "object", "properties": {}}));
+
+        let resp_tools = responses_tools(&raw_fn_tools);
+        assert_eq!(resp_tools.len(), 2);
+        assert_eq!(resp_tools[0]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(resp_tools[1]["parameters"], json!({"type": "object", "properties": {}}));
+
+        let gem_tools = go_gemini_tools(&raw_fn_tools);
+        assert_eq!(gem_tools.len(), 2);
+        assert_eq!(gem_tools[0]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(gem_tools[1]["parameters"], json!({"type": "object", "properties": {}}));
+    }
+
+    #[test]
     fn anthropic_answers_read_text_thought_and_tool_calls() {
         let r = anthropic_reply(&json!({"content": [
             {"type": "thinking", "thinking": "checking", "signature": "s"},
@@ -4065,6 +5039,7 @@ mod tests {
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -4117,6 +5092,7 @@ mod tests {
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -4170,6 +5146,7 @@ mod tests {
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -4235,6 +5212,7 @@ mod tests {
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
             http,
+            http_stream: None,
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
@@ -4320,6 +5298,300 @@ mod tests {
         drop(sent);
         assert!(test_anthropic_endpoint(&http, "http://10.0.0.2/anthropic", Some("k"), "m").is_err());
         assert!(test_anthropic_endpoint(&http, "https://api.anthropic.com", None, "").is_err());
+    }
+
+    fn feed_sse(kind: StreamKind, raw: &str) -> (Result<Reply, String>, Vec<(bool, String)>) {
+        let mut framer = SseFramer::default();
+        let mut parser = SseParser::new(kind);
+        let mut emitted = Vec::new();
+        let mut emit = |thought: bool, text: &str| emitted.push((thought, text.to_string()));
+        for line in raw.lines() {
+            if let Some((ev, data)) = framer.push_line(line) {
+                parser.on_event(&ev, &data, &mut emit);
+            }
+        }
+        if let Some((ev, data)) = framer.flush() {
+            parser.on_event(&ev, &data, &mut emit);
+        }
+        let reply = parser.into_reply(&mut emit);
+        (reply, emitted)
+    }
+
+    #[test]
+    fn streamed_gemini_tool_signature_reaches_the_next_chat_request() {
+        let signed = json!({"id":"c1","type":"function","function":{"name":"inspect_design","arguments":"{}"},
+            "extra_content":{"google":{"thought_signature":"test-signature"}}});
+        let unsigned = json!({"id":"c2","type":"function","function":{"name":"measure","arguments":"{}"}});
+        let mut first = signed.clone();
+        first["function"]["arguments"] = json!("{");
+        let chunk = |calls: Value| json!({"choices":[{"delta":{"tool_calls":calls}}]});
+        let sse = format!("data: {}\n\ndata: {}\n\n", chunk(json!([first, unsigned])), chunk(json!([{"index":0,"function":{"arguments":"}"}}])));
+        let reply = feed_sse(StreamKind::OpenAiChat, &sse).0.unwrap();
+        assert_eq!(reply.calls.len(), 2);
+        let messages = openai_chat_messages(
+            "",
+            &[
+                reply.assistant,
+                json!({"role":"tool","tool_call_id":"c1","content":"Untitled"}),
+                json!({"role":"tool","tool_call_id":"c2","content":"12 mm"}),
+            ],
+        );
+        let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(assistant["tool_calls"], json!([signed, unsigned]));
+    }
+
+    #[test]
+    fn openai_sse_streams_thinking_text_tool_calls_and_usage() {
+        let sse = concat!(
+            ": keep-alive\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Plan \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"measure\",\"arguments\":\"{\\\"bo\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"dy\\\":\\\"b1\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":85}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (reply, emitted) = feed_sse(StreamKind::OpenAiChat, sse);
+        let reply = reply.unwrap();
+        assert!(reply.streamed);
+        assert_eq!(
+            emitted,
+            vec![(true, "Plan ".to_string()), (true, "first.".to_string()), (false, "Hello ".to_string()), (false, "world".to_string()),]
+        );
+        assert_eq!(reply.text, vec![(true, "Plan first.".to_string()), (false, "Hello world".to_string())]);
+        assert_eq!(reply.calls.len(), 1);
+        assert_eq!(reply.calls[0].id, "call_1");
+        assert_eq!(reply.calls[0].name, "measure");
+        assert_eq!(reply.calls[0].arguments, Ok(json!({"body": "b1"})));
+        assert_eq!(reply.assistant["content"], "Hello world");
+        assert_eq!(reply.assistant["reasoning_content"], "Plan first.");
+        assert_eq!(reply.assistant["tool_calls"][0]["id"], "call_1");
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(1200), output_tokens: Some(85), context_window: None, compact_window: None }));
+    }
+
+    /// `delta.reasoning_details` split over two chunks comes back as the one entry the
+    /// non-streaming reply carries (its text and signature joined, its `index` dropped), so the
+    /// next tool request replays it; it shows no thinking text of its own.
+    #[test]
+    fn openai_sse_joins_reasoning_details_sent_in_two_fragments() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"pick \",\"format\":\"anthropic-claude-v1\",\"index\":0}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"the tool\",\"signature\":\"sig-1\",\"index\":0}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"measure\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (reply, emitted) = feed_sse(StreamKind::OpenAiChat, sse);
+        let reply = reply.unwrap();
+        assert!(emitted.is_empty(), "{emitted:?}");
+        assert_eq!(
+            reply.assistant["reasoning_details"],
+            json!([{"type": "reasoning.text", "text": "pick the tool", "format": "anthropic-claude-v1", "signature": "sig-1"}])
+        );
+        assert_eq!(reply.assistant["tool_calls"][0]["id"], "call_1");
+        // Exactly what the same reply would carry unstreamed.
+        let whole = openai_reply(&json!({"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": null,
+            "reasoning_details": [{"type": "reasoning.text", "text": "pick the tool", "format": "anthropic-claude-v1", "signature": "sig-1", "index": 0}],
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "measure", "arguments": "{}"}}]}}]}));
+        assert_eq!(reply.assistant["reasoning_details"], whole.assistant["reasoning_details"]);
+    }
+
+    #[test]
+    fn anthropic_sse_streams_thinking_text_tool_calls_and_usage() {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":500,\"cache_read_input_tokens\":1500,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Check size.\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Meas\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"uring.\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"measure\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"unit\\\":\\\"mm\\\"}\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":64}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (reply, emitted) = feed_sse(StreamKind::Anthropic, sse);
+        let reply = reply.unwrap();
+        assert!(reply.streamed);
+        assert_eq!(emitted, vec![(true, "Check size.".to_string()), (false, "Meas".to_string()), (false, "uring.".to_string())]);
+        assert_eq!(reply.calls.len(), 1);
+        assert_eq!(reply.calls[0].id, "toolu_1");
+        assert_eq!(reply.calls[0].name, "measure");
+        assert_eq!(reply.calls[0].arguments, Ok(json!({"unit": "mm"})));
+        assert_eq!(reply.assistant["content"][0]["signature"], "sig_abc");
+        assert_eq!(reply.assistant["content"][1]["text"], "Measuring.");
+        assert_eq!(reply.assistant["content"][2]["input"], json!({"unit": "mm"}));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(2000), output_tokens: Some(64), context_window: None, compact_window: None }));
+    }
+
+    #[test]
+    fn responses_sse_streams_reasoning_text_and_completed_usage() {
+        let sse = concat!(
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Thinking...\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"All \"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done.\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"All done.\"}]}],\"usage\":{\"input_tokens\":310,\"output_tokens\":42}}}\n\n",
+        );
+        let (reply, emitted) = feed_sse(StreamKind::Responses, sse);
+        let reply = reply.unwrap();
+        assert!(reply.streamed);
+        assert_eq!(emitted, vec![(true, "Thinking...".to_string()), (false, "All ".to_string()), (false, "done.".to_string())]);
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(310), output_tokens: Some(42), context_window: None, compact_window: None }));
+        assert_eq!(reply.assistant["responses_output"][0]["content"][0]["text"], "All done.");
+    }
+
+    #[test]
+    fn api_backend_streams_live_chunks_and_falls_back_to_plain_json() {
+        use super::super::backend::HttpStreamResponse;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let log = seen.clone();
+        let http: HttpFn = Arc::new(|_| Ok((200, b"{\"data\":[]}".to_vec())));
+        let turn_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = turn_num.clone();
+        let http_stream: HttpStreamFn = Arc::new(move |r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool| {
+            log.lock().unwrap().push(serde_json::from_slice(r.body.as_deref().unwrap_or(b"null")).unwrap());
+            let n = count.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                let lines = [
+                    r#"data: {"choices":[{"delta":{"reasoning_content":"Think"}}]}"#,
+                    "",
+                    r#"data: {"choices":[{"delta":{"content":"Hi "}}]}"#,
+                    "",
+                    r#"data: {"choices":[{"delta":{"content":"there"}}]}"#,
+                    "",
+                    r#"data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#,
+                    "",
+                    "data: [DONE]",
+                    "",
+                ];
+                for line in lines {
+                    if !on_line(line) {
+                        break;
+                    }
+                }
+                Ok(HttpStreamResponse { status: 200, content_type: "text/event-stream".into(), streamed: true, body: Vec::new() })
+            } else {
+                // Plain JSON fallback when server replies with application/json.
+                let body = json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Fallback ok."}}],
+                    "usage": {"prompt_tokens": 250, "completion_tokens": 12}
+                })
+                .to_string()
+                .into_bytes();
+                Ok(HttpStreamResponse { status: 200, content_type: "application/json".into(), streamed: false, body })
+            }
+        });
+        let cfg = ApiConfig {
+            name: "StreamTest".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "http://localhost:1/v1".into(),
+            model: "m".into(),
+            allow_insecure_http: false,
+            key: None,
+            http,
+            http_stream: Some(http_stream),
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+        };
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+
+        b.prompt(&[PromptPart::Text("first".into())]);
+        let events = wait_for_turn(&mut b);
+        let texts: Vec<(bool, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text { thought, text } => Some((*thought, text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec![(true, "Think".to_string()), (false, "Hi ".to_string()), (false, "there".to_string())]);
+        assert!(
+            events.contains(&Event::Usage(Usage { input_tokens: Some(100), output_tokens: Some(20), context_window: None, compact_window: None })),
+            "{events:?}"
+        );
+
+        b.prompt(&[PromptPart::Text("second".into())]);
+        let events = wait_for_turn(&mut b);
+        assert!(events.iter().any(|e| matches!(e, Event::Text { thought: false, text } if text == "Fallback ok.")), "{events:?}");
+        assert!(
+            events.contains(&Event::Usage(Usage { input_tokens: Some(250), output_tokens: Some(12), context_window: None, compact_window: None })),
+            "{events:?}"
+        );
+
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent[0]["stream"], true);
+        assert_eq!(sent[0]["stream_options"]["include_usage"], true);
+        b.shutdown(true);
+    }
+
+    #[test]
+    fn api_backend_stream_cancels_between_sse_lines() {
+        use super::super::backend::HttpStreamResponse;
+        let (first_chunk_tx, first_chunk_rx) = channel::<()>();
+        let first_chunk_tx = std::sync::Mutex::new(first_chunk_tx);
+        let (resume_tx, resume_rx) = channel::<()>();
+        let resume_rx = std::sync::Mutex::new(resume_rx);
+        let stopped_early = Arc::new(AtomicBool::new(false));
+        let stopped_flag = stopped_early.clone();
+        let http: HttpFn = Arc::new(|_| Ok((200, b"{\"data\":[]}".to_vec())));
+        let http_stream: HttpStreamFn = Arc::new(move |_r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool| {
+            let _ = on_line(r#"data: {"choices":[{"delta":{"content":"First"}}]}"#);
+            let _ = on_line("");
+            let _ = first_chunk_tx.lock().unwrap().send(());
+            let _ = resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            if !on_line(r#"data: {"choices":[{"delta":{"content":"Second"}}]}"#) {
+                stopped_flag.store(true, Ordering::Relaxed);
+            }
+            Ok(HttpStreamResponse { status: 200, content_type: "text/event-stream".into(), streamed: true, body: Vec::new() })
+        });
+        let cfg = ApiConfig {
+            name: "CancelStream".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "http://localhost:1/v1".into(),
+            model: "m".into(),
+            allow_insecure_http: false,
+            key: None,
+            http,
+            http_stream: Some(http_stream),
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+        };
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        b.prompt(&[PromptPart::Text("stream it".into())]);
+        assert!(first_chunk_rx.recv_timeout(Duration::from_secs(10)).is_ok());
+        b.cancel();
+        let _ = resume_tx.send(());
+        let events = wait_for_turn(&mut b);
+        assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason == "cancelled"), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, Event::Text { text, .. } if text == "Second")), "{events:?}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !stopped_early.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(stopped_early.load(Ordering::Relaxed), "on_line must return false after cancel");
+        b.shutdown(true);
     }
 
     fn test_png_base64(tag: u8) -> String {
@@ -4576,5 +5848,189 @@ mod tests {
         );
         assert_eq!(anth_history[4]["content"][0]["content"][1]["source"]["data"], test_png_base64(2));
         assert_eq!(anth_history[6]["content"][0]["content"][1]["source"]["data"], test_png_base64(3));
+    }
+
+    #[test]
+    fn openrouter_and_anthropic_model_detection_matches_only_expected_targets() {
+        assert!(is_openrouter("https://openrouter.ai/api/v1"));
+        assert!(is_openrouter("https://OPENROUTER.AI/api/v1/"));
+        assert!(is_openrouter("https://api.openrouter.ai/v1"));
+        assert!(!is_openrouter("https://api.openai.com/v1"));
+        assert!(!is_openrouter("http://localhost:11434/v1"));
+        assert!(!is_openrouter("https://notopenrouter.ai/v1"));
+        assert!(!is_openrouter("https://example.com/openrouter.ai/v1"));
+
+        assert!(is_anthropic_model("anthropic/claude-haiku-5.5"));
+        assert!(is_anthropic_model("anthropic/claude-sonnet-4.5:thinking"));
+        assert!(is_anthropic_model("claude-opus-4-6"));
+        assert!(is_anthropic_model("provider/claude-3.5-sonnet"));
+        assert!(!is_anthropic_model("openai/gpt-4o"));
+        assert!(!is_anthropic_model("google/gemini-2.5-pro"));
+        assert!(!is_anthropic_model("deepseek/deepseek-chat"));
+        assert!(!is_anthropic_model(""));
+    }
+
+    #[test]
+    fn prompt_cache_control_sent_only_for_anthropic_and_openrouter_claude() {
+        let run_turn = |protocol: Protocol, base_url: &str, model: &str| -> Value {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let log = seen.clone();
+            let http: HttpFn = Arc::new(move |r: &HttpRequest| {
+                if r.method == "GET" {
+                    return Ok((200, b"{\"data\":[]}".to_vec()));
+                }
+                log.lock().unwrap().push(serde_json::from_slice(r.body.as_deref().unwrap_or(b"null")).unwrap());
+                let resp = match protocol {
+                    Protocol::OpenAi => json!({"choices": [{"message": {"role": "assistant", "content": "Ok."}}]}),
+                    Protocol::Anthropic => json!({"content": [{"type": "text", "text": "Ok."}]}),
+                };
+                Ok((200, resp.to_string().into_bytes()))
+            });
+            let cfg = ApiConfig {
+                name: "CacheTest".into(),
+                protocol,
+                base_url: base_url.into(),
+                model: model.into(),
+                allow_insecure_http: false,
+                key: Some("sk-k".into()),
+                http,
+                http_stream: None,
+                request_timeout_s: 300,
+                reasoning_effort: String::new(),
+                openai_responses: false,
+            };
+            let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+            let mut b = ApiBackend::start(cfg, ctx).unwrap();
+            b.prompt(&[PromptPart::Text("hi".into())]);
+            wait_for_turn(&mut b);
+            b.shutdown(true);
+            seen.lock().unwrap().remove(0)
+        };
+
+        let expected = json!({"type": "ephemeral"});
+        let anth = run_turn(Protocol::Anthropic, "https://api.anthropic.com/v1", "claude-sonnet-4-6");
+        assert_eq!(anth["cache_control"], expected);
+
+        let or_claude = run_turn(Protocol::OpenAi, "https://openrouter.ai/api/v1", "anthropic/claude-haiku-5.5");
+        assert_eq!(or_claude["cache_control"], expected);
+
+        let or_openai = run_turn(Protocol::OpenAi, "https://openrouter.ai/api/v1", "openai/gpt-4o");
+        assert!(or_openai.get("cache_control").is_none(), "{or_openai}");
+
+        let ollama = run_turn(Protocol::OpenAi, "http://localhost:11434/v1", "claude-local");
+        assert!(ollama.get("cache_control").is_none(), "{ollama}");
+
+        let direct_openai = run_turn(Protocol::OpenAi, "https://api.openai.com/v1", "gpt-4o");
+        assert!(direct_openai.get("cache_control").is_none(), "{direct_openai}");
+    }
+
+    #[test]
+    fn prompt_cache_control_falls_back_when_endpoint_rejects_field() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let log = seen.clone();
+        let http: HttpFn = Arc::new(move |r: &HttpRequest| {
+            if r.method == "GET" {
+                return Ok((200, b"{\"data\":[]}".to_vec()));
+            }
+            let body: Value = serde_json::from_slice(r.body.as_deref().unwrap_or(b"null")).unwrap();
+            let has_cc = body.get("cache_control").is_some();
+            log.lock().unwrap().push(body);
+            if has_cc {
+                return Ok((400, json!({"error": {"message": "Unknown field: cache_control"}}).to_string().into_bytes()));
+            }
+            Ok((200, json!({"choices": [{"message": {"role": "assistant", "content": "Ok."}}]}).to_string().into_bytes()))
+        });
+        let cfg = ApiConfig {
+            name: "FallbackTest".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model: "anthropic/claude-haiku-5.5".into(),
+            allow_insecure_http: false,
+            key: Some("sk-k".into()),
+            http,
+            http_stream: None,
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+        };
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        b.prompt(&[PromptPart::Text("first".into())]);
+        let events = wait_for_turn(&mut b);
+        assert!(events.iter().any(|e| matches!(e, Event::Text { text, .. } if text == "Ok.")), "{events:?}");
+        b.prompt(&[PromptPart::Text("second".into())]);
+        wait_for_turn(&mut b);
+        // Switching models re-enables cache_control probing for the newly chosen model.
+        b.set_model("anthropic/claude-sonnet-4-6");
+        b.prompt(&[PromptPart::Text("third".into())]);
+        wait_for_turn(&mut b);
+        b.shutdown(true);
+
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 5);
+        assert!(sent[0].get("cache_control").is_some(), "initial attempt includes cache_control");
+        assert!(sent[1].get("cache_control").is_none(), "retry strips cache_control");
+        assert!(sent[2].get("cache_control").is_none(), "subsequent turn remembers refusal");
+        assert!(sent[3].get("cache_control").is_some(), "model switch retries cache_control");
+        assert!(sent[4].get("cache_control").is_none(), "second refusal strips again");
+    }
+
+    #[test]
+    fn prompt_cache_control_sent_and_falls_back_when_streaming() {
+        use super::super::backend::HttpStreamResponse;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let log = seen.clone();
+        let http: HttpFn = Arc::new(|_| Ok((200, b"{\"data\":[]}".to_vec())));
+        let http_stream: HttpStreamFn = Arc::new(move |r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool| {
+            let body: Value = serde_json::from_slice(r.body.as_deref().unwrap_or(b"null")).unwrap();
+            let has_cc = body.get("cache_control").is_some();
+            log.lock().unwrap().push(body);
+            if has_cc {
+                let err = json!({"error": {"message": "Extra inputs are not permitted: cache_control"}}).to_string().into_bytes();
+                return Ok(HttpStreamResponse { status: 400, content_type: "application/json".into(), streamed: false, body: err });
+            }
+            for line in [
+                r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+                "",
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                "",
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Stream ok"}}"#,
+                "",
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+                "",
+            ] {
+                if !on_line(line) {
+                    break;
+                }
+            }
+            Ok(HttpStreamResponse { status: 200, content_type: "text/event-stream".into(), streamed: true, body: Vec::new() })
+        });
+        let cfg = ApiConfig {
+            name: "StreamCacheTest".into(),
+            protocol: Protocol::Anthropic,
+            base_url: "https://api.anthropic.com/v1".into(),
+            model: "claude-sonnet-4-6".into(),
+            allow_insecure_http: false,
+            key: Some("sk-k".into()),
+            http,
+            http_stream: Some(http_stream),
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+        };
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        b.prompt(&[PromptPart::Text("hi".into())]);
+        let events = wait_for_turn(&mut b);
+        assert!(events.iter().any(|e| matches!(e, Event::Text { text, .. } if text == "Stream ok")), "{events:?}");
+        b.prompt(&[PromptPart::Text("again".into())]);
+        wait_for_turn(&mut b);
+        b.shutdown(true);
+
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert!(sent[1].get("cache_control").is_none());
+        assert!(sent[2].get("cache_control").is_none());
     }
 }

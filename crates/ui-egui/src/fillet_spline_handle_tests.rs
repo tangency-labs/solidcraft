@@ -1,4 +1,5 @@
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{FeatureKind, FilletStyle, kernel};
 use solidcraft_engine::geom::prelude::*;
@@ -53,11 +54,11 @@ fn dragging_a_taper_handle_makes_the_fillet_a_spline() {
     let tapered = volume(&h);
     open(&mut h);
     let (_, taper) = h.app.preview.tapered.first().cloned().expect("the preview's taper");
-    let law = if taper.start.dist(solidcore_record::Vec3::new(0.0, 0.0, 15.0)) < 1e-9 { taper.spline.clone() } else { taper.spline.reversed() };
+    let law = if taper.start.dist(cad_values::Vec3::new(0.0, 0.0, 15.0)) < 1e-9 { taper.spline.clone() } else { taper.spline.reversed() };
     // A handle per control radius, each that radius into the body from the edge.
-    let into = solidcore_record::Vec3::new(0.0, 1.0, -1.0) * std::f64::consts::FRAC_1_SQRT_2;
+    let into = cad_values::Vec3::new(0.0, 1.0, -1.0) * std::f64::consts::FRAC_1_SQRT_2;
     let at = |u: f64, r: f64| {
-        let p = solidcore_record::Vec3::new(40.0 * u, 0.0, 15.0) + into * r;
+        let p = cad_values::Vec3::new(40.0 * u, 0.0, 15.0) + into * r;
         json!([p.x, p.y, p.z])
     };
     let g = law.greville();
@@ -66,7 +67,7 @@ fn dragging_a_taper_handle_makes_the_fillet_a_spline() {
         let k = if taper.spline == law { k } else { g.len() - 1 - k };
         let shown = h.at(&json!({"handle": format!("fillet_r{k}")})).unwrap();
         let want = h.at(&json!({"world": at(*u, *r)})).unwrap();
-        assert!((shown[0] - want[0]).hypot(shown[1] - want[1]) < 1.0, "handle {k}: {shown:?} vs {want:?}");
+        assert!((shown[0] - want[0]).det_hypot(shown[1] - want[1]) < 1.0, "handle {k}: {shown:?} vs {want:?}");
     }
     // The middle control radius pulled out to 4 mm (free drag): the fillet keeps the taper's
     // spline as its own with that radius changed.
@@ -131,7 +132,7 @@ fn dialog_spline(h: &Harness) -> kernel::RadiusSpline {
 /// A point `r` into the box from the top edge at y (0 or 30), x = 40 u.
 fn into_box(u: f64, y: f64, r: f64) -> Value {
     let side = if y == 0.0 { 1.0 } else { -1.0 };
-    let p = solidcore_record::Vec3::new(40.0 * u, y + side * r * std::f64::consts::FRAC_1_SQRT_2, 20.0 - r * std::f64::consts::FRAC_1_SQRT_2);
+    let p = cad_values::Vec3::new(40.0 * u, y + side * r * std::f64::consts::FRAC_1_SQRT_2, 20.0 - r * std::f64::consts::FRAC_1_SQRT_2);
     json!({"world": [p.x, p.y, p.z]})
 }
 
@@ -144,7 +145,7 @@ fn every_edge_of_a_spline_fillet_has_handles_for_its_one_spline() {
         for (name, y) in [(format!("fillet_r{k}"), 0.0), (format!("fillet_e1_r{k}"), 30.0)] {
             let shown = h.at(&json!({"handle": name})).unwrap();
             let want = h.at(&into_box(*u, y, *r)).unwrap();
-            assert!((shown[0] - want[0]).hypot(shown[1] - want[1]) < 1.0, "{name}: {shown:?} vs {want:?}");
+            assert!((shown[0] - want[0]).det_hypot(shown[1] - want[1]) < 1.0, "{name}: {shown:?} vs {want:?}");
         }
     }
     // The back edge's middle handle pulled to 5 mm: the shared spline's middle radius.
@@ -206,12 +207,12 @@ fn undo_takes_back_a_radius_handle_drag() {
     let mut h = fixture();
     open(&mut h);
     let (_, taper) = h.app.preview.tapered.first().cloned().expect("the preview's taper");
-    let law = if taper.start.dist(solidcore_record::Vec3::new(0.0, 0.0, 15.0)) < 1e-9 { taper.spline.clone() } else { taper.spline.reversed() };
-    let into = solidcore_record::Vec3::new(0.0, 1.0, -1.0) * std::f64::consts::FRAC_1_SQRT_2;
+    let law = if taper.start.dist(cad_values::Vec3::new(0.0, 0.0, 15.0)) < 1e-9 { taper.spline.clone() } else { taper.spline.reversed() };
+    let into = cad_values::Vec3::new(0.0, 1.0, -1.0) * std::f64::consts::FRAC_1_SQRT_2;
     let g = law.greville();
     let mid = g.len() / 2;
     let k = if taper.spline == law { mid } else { g.len() - 1 - mid };
-    let p = solidcore_record::Vec3::new(40.0 * g[mid], 0.0, 15.0) + into * 4.0;
+    let p = cad_values::Vec3::new(40.0 * g[mid], 0.0, 15.0) + into * 4.0;
     let before = h.app.dialog.as_ref().map(|d| d.extra.clone()).unwrap();
     h.step(&json!({"drag": [{"handle": format!("fillet_r{k}")}, {"world": [p.x, p.y, p.z]}], "ctrl": true})).unwrap();
     h.frames(2);
@@ -225,4 +226,66 @@ fn undo_takes_back_a_radius_handle_drag() {
     h.step(&json!({"key": "Y", "cmd": true})).unwrap();
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().map(|d| d.extra.clone()), Some(dragged), "Redo drags them again");
+}
+
+/// #13449: variable and spline fillets keep their radius controls in the dialog
+/// instead of offering a misleading single-radius editor on the canvas.
+#[test]
+fn multiple_radii_have_no_single_canvas_radius_editor() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    assert_eq!(d.primary().map(|(label, _, _)| label), Some("Radius"));
+    for style in ["variable", "spline"] {
+        d.extra.insert("type".into(), json!(style));
+        assert!(d.primary().is_none(), "{style}");
+    }
+    d.extra.insert("type".into(), json!("curvature"));
+    assert_eq!(d.primary().map(|(label, _, _)| label), Some("Radius"));
+    let mut chamfer = crate::dialogs::Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+    assert!(chamfer.primary().is_some(), "chamfer distances are unaffected");
+}
+
+#[test]
+fn a_spline_fillet_keeps_its_individual_handles_without_a_radius_arrow() {
+    let mut h = spline_fixture();
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_none());
+    assert!(h.at(&json!({"handle":"arrow"})).is_err());
+    assert!(h.at(&json!({"handle":"fillet_r0"})).is_ok());
+    assert!(h.at(&json!({"handle":"fillet_r2"})).is_ok());
+}
+
+/// #34073: a spline fillet on a picked face (no edge picked) shows its radius curve and
+/// handles from the start the dialog sends, as an edge pick does, and Swap Ends moves the
+/// start's handle to the other end of that edge.
+#[test]
+fn a_spline_fillet_on_a_face_shows_its_start_and_swap_ends_moves_it() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 20, "body_name": "Box"})).unwrap();
+    h.app
+        .run(
+            "solid.fillet",
+            json!({"faces": [[20, 15, 20]], "radius": 1, "type": "spline", "start": [0, 0, 20],
+                "knots": [0.0, 0.0, 1.0, 1.0], "radii": [2], "name": "Round"}),
+        )
+        .unwrap();
+    h.frames(4);
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Round"}})).unwrap();
+    let began = std::time::Instant::now();
+    while h.app.preview.busy && began.elapsed() < std::time::Duration::from_secs(60) {
+        h.frame();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.frames(4);
+    let before = h.at(&json!({"handle": "fillet_r0"})).expect("the start's handle shows for a face pick");
+    let d = h.app.dialog.as_mut().expect("the Fillet window is open");
+    let swapped = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
+    d.extra.insert("swap_ends".into(), json!(!swapped));
+    h.frames(4);
+    let after = h.at(&json!({"handle": "fillet_r0"})).expect("the start's handle shows after Swap Ends");
+    assert!((before[0] - after[0]).det_hypot(before[1] - after[1]) > 20.0, "Swap Ends moves the start's handle: {before:?} vs {after:?}");
 }

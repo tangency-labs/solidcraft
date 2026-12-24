@@ -28,71 +28,224 @@ pub fn delays(frames: usize, fps: f64) -> Vec<u16> {
 /// `None` without frames, for a frame of the wrong size, without a delay for each frame, or a
 /// side GIF can't store (above 65535).
 pub fn gif(width: usize, height: usize, frames: &[Vec<u8>], delays: &[u16]) -> Option<Vec<u8>> {
-    let (w, h) = (u16::try_from(width).ok().filter(|w| *w > 0)?, u16::try_from(height).ok().filter(|h| *h > 0)?);
+    if width == 0 || height == 0 || u16::try_from(width).is_err() || u16::try_from(height).is_err() {
+        return None;
+    }
     let bytes = width.checked_mul(height)?.checked_mul(4)?;
     if frames.is_empty() || frames.len() != delays.len() || frames.iter().any(|f| f.len() != bytes) {
         return None;
     }
-    let (palette, index) = palette(frames);
-    let mut out = Vec::with_capacity(1024);
-    out.extend_from_slice(b"GIF89a");
-    out.extend_from_slice(&w.to_le_bytes());
-    out.extend_from_slice(&h.to_le_bytes());
-    // A global table of 256 colours (8 bits each), background colour 0, square pixels.
-    out.extend_from_slice(&[0xF7, 0, 0]);
-    for k in 0..PALETTE {
-        out.extend_from_slice(palette.get(k).unwrap_or(&[0, 0, 0]));
+    let mut builder = GifPaletteBuilder::new();
+    for frame in frames {
+        builder.add_rgba(frame);
     }
-    // Loop forever (the NETSCAPE2.0 extension every viewer reads).
-    out.extend_from_slice(&[0x21, 0xFF, 0x0B]);
-    out.extend_from_slice(b"NETSCAPE2.0");
-    out.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
-    let mut previous: Option<Vec<u8>> = None;
-    for (frame, delay) in frames.iter().zip(delays) {
-        let now = indices(frame, &index);
-        let (x0, y0, x1, y1) = previous.as_deref().map_or(Some((0, 0, width - 1, height - 1)), |p| changed(p, &now, width)).unwrap_or((0, 0, 0, 0));
+    let palette = builder.build();
+    let mut encoder = GifEncoder::new(width, height, palette)?;
+    for (frame, &delay) in frames.iter().zip(delays) {
+        encoder.push_frame(frame, delay)?;
+    }
+    encoder.finish()
+}
+
+/// Accumulates colour frequencies from RGBA frames to build a shared [`GifPalette`].
+#[derive(Default)]
+pub struct GifPaletteBuilder {
+    counts: HashMap<u32, u64>,
+}
+
+impl GifPaletteBuilder {
+    /// Start an empty palette builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Count the RGB colours in one straight-RGBA frame.
+    pub fn add_rgba(&mut self, frame: &[u8]) {
+        // Runs of one colour (the background) are counted once per run.
+        let mut run = (u32::MAX, 0u64);
+        for k in colours(frame) {
+            if k != run.0 {
+                if run.1 > 0 {
+                    *self.counts.entry(run.0).or_default() += run.1;
+                }
+                run = (k, 0);
+            }
+            run.1 += 1;
+        }
+        if run.1 > 0 {
+            *self.counts.entry(run.0).or_default() += run.1;
+        }
+    }
+
+    /// Count RGB colours in one straight-RGBA frame, sampling every `pixel_stride` pixels.
+    pub fn add_rgba_strided(&mut self, frame: &[u8], pixel_stride: usize) {
+        if pixel_stride <= 1 {
+            self.add_rgba(frame);
+            return;
+        }
+        for px in frame.as_chunks::<4>().0.iter().step_by(pixel_stride) {
+            let rgb = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+            *self.counts.entry(rgb).or_default() += 1;
+        }
+    }
+
+    /// Build a variance-splitting 256-colour palette and its BSP lookup tree.
+    pub fn build(self) -> GifPalette {
+        let mut nodes = vec![SplitNode::Leaf(0)];
+        let mut groups = vec![(0usize, Group::new(self.counts.into_iter().map(|(k, n)| (k, Sums::of(k, n))).collect()))];
+        while groups.len() < PALETTE {
+            let Some(i) =
+                groups.iter().enumerate().filter_map(|(i, (_, g))| g.split.map(|s| (i, s.0))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+            else {
+                break;
+            };
+            let (node_idx, g) = groups.swap_remove(i);
+            let Some((_, channel, at)) = g.split else { break };
+            let left = nodes.len();
+            nodes.push(SplitNode::Leaf(0));
+            let right = nodes.len();
+            nodes.push(SplitNode::Leaf(0));
+            if let Some(slot) = nodes.get_mut(node_idx) {
+                *slot = SplitNode::Split { channel: channel as u8, at, left, right };
+            }
+            let (low, high) = g.colours.into_iter().partition(|(k, _)| (k >> channel) as u8 <= at);
+            groups.push((left, Group::new(low)));
+            groups.push((right, Group::new(high)));
+        }
+        let mut index = HashMap::new();
+        for (i, (node_idx, g)) in groups.iter().enumerate() {
+            let idx = i as u8;
+            if let Some(slot) = nodes.get_mut(*node_idx) {
+                *slot = SplitNode::Leaf(idx);
+            }
+            for (k, _) in &g.colours {
+                index.insert(*k, idx);
+            }
+        }
+        let colors = groups.iter().map(|(_, g)| g.sums.mean()).collect();
+        GifPalette { colors, index, nodes }
+    }
+}
+
+enum SplitNode {
+    Leaf(u8),
+    Split { channel: u8, at: u8, left: usize, right: usize },
+}
+
+/// Global 256-colour palette together with a BSP tree for mapping seen and unseen colours.
+pub struct GifPalette {
+    colors: Vec<[u8; 3]>,
+    index: HashMap<u32, u8>,
+    nodes: Vec<SplitNode>,
+}
+
+impl GifPalette {
+    /// Map one `0xRRGGBB` colour to its palette entry.
+    pub fn lookup(&self, rgb: u32) -> u8 {
+        if let Some(&idx) = self.index.get(&rgb) {
+            return idx;
+        }
+        let mut cur = 0usize;
+        for _ in 0..self.nodes.len() {
+            match self.nodes.get(cur) {
+                Some(SplitNode::Leaf(idx)) => return *idx,
+                Some(SplitNode::Split { channel, at, left, right }) => {
+                    cur = if ((rgb >> channel) as u8) <= *at { *left } else { *right };
+                }
+                None => return 0,
+            }
+        }
+        0
+    }
+
+    fn map_rgba(&self, frame: &[u8]) -> Vec<u8> {
+        let mut last = (u32::MAX, 0);
+        colours(frame)
+            .map(|k| {
+                if k != last.0 {
+                    last = (k, self.lookup(k));
+                }
+                last.1
+            })
+            .collect()
+    }
+}
+
+/// Streaming animated GIF (GIF89a) encoder that retains only the previous indexed frame for dirty
+/// rectangle encoding.
+pub struct GifEncoder {
+    width: usize,
+    height: usize,
+    bytes: usize,
+    palette: GifPalette,
+    out: Vec<u8>,
+    previous: Option<Vec<u8>>,
+}
+
+impl GifEncoder {
+    /// Create a streaming encoder for `width × height` frames using `palette`.
+    pub fn new(width: usize, height: usize, palette: GifPalette) -> Option<Self> {
+        let (w, h) = (u16::try_from(width).ok().filter(|w| *w > 0)?, u16::try_from(height).ok().filter(|h| *h > 0)?);
+        let bytes = width.checked_mul(height)?.checked_mul(4)?;
+        let mut out = Vec::with_capacity(1024);
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        // A global table of 256 colours (8 bits each), background colour 0, square pixels.
+        out.extend_from_slice(&[0xF7, 0, 0]);
+        for k in 0..PALETTE {
+            out.extend_from_slice(palette.colors.get(k).unwrap_or(&[0, 0, 0]));
+        }
+        // Loop forever (the NETSCAPE2.0 extension every viewer reads).
+        out.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+        out.extend_from_slice(b"NETSCAPE2.0");
+        out.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+        Some(Self { width, height, bytes, palette, out, previous: None })
+    }
+
+    /// Encode one straight-RGBA frame shown for `delay` hundredths of a second.
+    pub fn push_frame(&mut self, frame: &[u8], delay: u16) -> Option<()> {
+        if frame.len() != self.bytes {
+            return None;
+        }
+        let now = self.palette.map_rgba(frame);
+        let (x0, y0, x1, y1) =
+            self.previous.as_deref().map_or(Some((0, 0, self.width - 1, self.height - 1)), |p| changed(p, &now, self.width)).unwrap_or((0, 0, 0, 0));
         let mut rect = Vec::with_capacity((x1 - x0 + 1) * (y1 - y0 + 1));
         for y in y0..=y1 {
-            rect.extend_from_slice(now.get(y * width + x0..=y * width + x1)?);
+            rect.extend_from_slice(now.get(y * self.width + x0..=y * self.width + x1)?);
         }
         // Graphic control: kept on screen under the next frame (disposal 1), shown `delay`.
-        out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]);
-        out.extend_from_slice(&delay.to_le_bytes());
-        out.extend_from_slice(&[0, 0]);
-        out.push(0x2C);
+        self.out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]);
+        self.out.extend_from_slice(&delay.to_le_bytes());
+        self.out.extend_from_slice(&[0, 0]);
+        self.out.push(0x2C);
         for v in [x0, y0, x1 - x0 + 1, y1 - y0 + 1] {
-            out.extend_from_slice(&u16::try_from(v).ok()?.to_le_bytes());
+            self.out.extend_from_slice(&u16::try_from(v).ok()?.to_le_bytes());
         }
-        out.push(0);
-        out.push(8);
+        self.out.push(0);
+        self.out.push(8);
         let data = weezl::encode::Encoder::new(weezl::BitOrder::Lsb, 8).encode(&rect).ok()?;
         for block in data.chunks(255) {
-            out.push(block.len() as u8);
-            out.extend_from_slice(block);
+            self.out.push(block.len() as u8);
+            self.out.extend_from_slice(block);
         }
-        out.push(0);
-        previous = Some(now);
+        self.out.push(0);
+        self.previous = Some(now);
+        Some(())
     }
-    out.push(0x3B);
-    Some(out)
+
+    /// Finalize and return the complete GIF byte stream (`None` if no frames were pushed).
+    pub fn finish(mut self) -> Option<Vec<u8>> {
+        self.previous?;
+        self.out.push(0x3B);
+        Some(self.out)
+    }
 }
 
 /// The pixels' colours, `0xRRGGBB`.
 fn colours(frame: &[u8]) -> impl Iterator<Item = u32> + '_ {
     frame.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
-}
-
-/// A frame's palette indices.
-fn indices(frame: &[u8], index: &HashMap<u32, u8>) -> Vec<u8> {
-    let mut last = (u32::MAX, 0);
-    colours(frame)
-        .map(|k| {
-            if k != last.0 {
-                last = (k, index.get(&k).copied().unwrap_or(0));
-            }
-            last.1
-        })
-        .collect()
 }
 
 /// The smallest rectangle (x0, y0, x1, y1, inclusive) holding every pixel that differs, or `None`
@@ -175,47 +328,6 @@ impl Group {
         }
         Group { colours, sums, split: best.filter(|(g, _, _)| *g > 0.0) }
     }
-}
-
-/// One palette for all frames (up to 256 colours) and each colour's index in it. Every colour
-/// gets its own entry while there are 256 or fewer.
-fn palette(frames: &[Vec<u8>]) -> (Vec<[u8; 3]>, HashMap<u32, u8>) {
-    let mut counts: HashMap<u32, u64> = HashMap::new();
-    for frame in frames {
-        // Runs of one colour (the background) are counted once per run.
-        let mut run = (u32::MAX, 0u64);
-        for k in colours(frame) {
-            if k != run.0 {
-                if run.1 > 0 {
-                    *counts.entry(run.0).or_default() += run.1;
-                }
-                run = (k, 0);
-            }
-            run.1 += 1;
-        }
-        if run.1 > 0 {
-            *counts.entry(run.0).or_default() += run.1;
-        }
-    }
-    let mut groups = vec![Group::new(counts.into_iter().map(|(k, n)| (k, Sums::of(k, n))).collect())];
-    while groups.len() < PALETTE {
-        let Some(i) = groups.iter().enumerate().filter_map(|(i, g)| g.split.map(|s| (i, s.0))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
-        else {
-            break;
-        };
-        let g = groups.swap_remove(i);
-        let Some((_, channel, at)) = g.split else { break };
-        let (low, high) = g.colours.into_iter().partition(|(k, _)| (k >> channel) as u8 <= at);
-        groups.push(Group::new(low));
-        groups.push(Group::new(high));
-    }
-    let mut index = HashMap::new();
-    for (i, g) in groups.iter().enumerate() {
-        for (k, _) in &g.colours {
-            index.insert(*k, i as u8);
-        }
-    }
-    (groups.iter().map(|g| g.sums.mean()).collect(), index)
 }
 
 #[cfg(test)]
@@ -355,5 +467,52 @@ mod tests {
         let f = vec![0u8; 4 * 4 * 4];
         let (_, _, _, written) = decode(&gif(4, 4, &[f.clone(), f.clone(), f], &[3, 4, 3]).unwrap());
         assert_eq!(written, vec![3, 4, 3]);
+    }
+
+    #[test]
+    fn streaming_encoder_matches_gif_and_maps_unseen_colours_via_bsp() {
+        let (w, h) = (32, 24);
+        let f0 = frame(w, h, |x, y| [((x * 7) % 255) as u8, ((y * 10) % 255) as u8, ((x + y) * 3 % 255) as u8]);
+        let f1 = frame(w, h, |x, y| [(((x + 4) * 7) % 255) as u8, ((y * 10) % 255) as u8, 200]);
+        let expected = gif(w, h, &[f0.clone(), f1.clone()], &[4, 5]).unwrap();
+
+        let mut builder = GifPaletteBuilder::new();
+        builder.add_rgba(&f0);
+        builder.add_rgba(&f1);
+        let palette = builder.build();
+        let mut enc = GifEncoder::new(w, h, palette).unwrap();
+        enc.push_frame(&f0, 4).unwrap();
+        enc.push_frame(&f1, 5).unwrap();
+        assert_eq!(enc.finish().unwrap(), expected);
+
+        // Palette trained only on frame 0 still quantizes frame 1's unseen blue shade accurately via BSP.
+        let mut sample_builder = GifPaletteBuilder::new();
+        sample_builder.add_rgba(&f0);
+        let pal = sample_builder.build();
+        let mut enc2 = GifEncoder::new(w, h, pal).unwrap();
+        enc2.push_frame(&f0, 4).unwrap();
+        enc2.push_frame(&f1, 5).unwrap();
+        let (_, _, decoded_frames, delays) = decode(&enc2.finish().unwrap());
+        assert_eq!(delays, vec![4, 5]);
+        assert_eq!(decoded_frames.len(), 2);
+        // Unseen warm pixel [250, 30, 30] maps closer to red than cyan when red & cyan were sampled.
+        let mut b = GifPaletteBuilder::new();
+        for _ in 0..300 {
+            b.add_rgba(&[220, 20, 20, 255, 20, 220, 220, 255]);
+        }
+        let p = b.build();
+        let warm = p.colors[usize::from(p.lookup((250 << 16) | (30 << 8) | 30))];
+        assert!(warm[0] > 150 && warm[2] < 100, "BSP routed unseen warm shade to red bucket: {warm:?}");
+
+        // Strided sampling captures distinct hues without scanning every pixel.
+        let mut sb = GifPaletteBuilder::new();
+        let red_frame = [220u8, 20, 20, 255].repeat(16);
+        let blue_frame = [20u8, 20, 220, 255].repeat(16);
+        sb.add_rgba_strided(&red_frame, 4);
+        sb.add_rgba_strided(&blue_frame, 4);
+        let pal = sb.build();
+        let blue = pal.colors[usize::from(pal.lookup((20 << 16) | (20 << 8) | 220))];
+        assert!(blue[2] > 180 && blue[0] < 60, "expected blue in strided palette: {blue:?}");
+        assert!(gif(65_536, 1, &[vec![0; 65_536 * 4]], &[5]).is_none());
     }
 }

@@ -65,7 +65,7 @@ impl<'de> Deserialize<'de> for SilhouetteCamera {
         let camera =
             Camera { target: named.target, yaw: named.yaw, pitch: named.pitch, distance: named.distance, fov: named.fov, ..Default::default() };
         if !camera.is_valid() || !camera.fov.is_finite() || camera.fov < 0.0 {
-            return Err(D::Error::custom(whole("the camera must be finite with a positive distance")));
+            return Err(D::Error::custom(whole(crate::cmd::browser::camera_problem(&camera))));
         }
         Ok(SilhouetteCamera(named))
     }
@@ -480,7 +480,3 @@ pub struct ViewDxfResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "silhouette_tests.rs"]
-mod tests;

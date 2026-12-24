@@ -1,19 +1,14 @@
 use super::*;
+use crate::weld_panel::{WeldPanelState, WeldType};
 use egui::{Context, RawInput, Rect};
 
-fn paint(ctx: &Context, tokens: &Tokens, figure: SizeFigure, advanced: bool, width: f32) -> (Rect, Vec<egui::epaint::ClippedShape>) {
+fn paint(ctx: &Context, tokens: &Tokens, figure: SizeFigure, state: &FigureState, width: f32) -> (Rect, Vec<egui::epaint::ClippedShape>) {
     crate::i18n::install();
     let mut allocated = Rect::NOTHING;
     let mut output = ctx.run_ui(RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 500.))), ..Default::default() }, |ui| {
         // Leave room around the allocation so a label cannot pass by being screen-clipped.
         ui.add_space(20.);
-        let response = paint_size_figure(
-            ui,
-            tokens,
-            figure,
-            &FigureState::from_panel(&crate::weld_panel::WeldPanelState { advanced_open: advanced, partial_penetration: true, ..Default::default() }),
-            width,
-        );
+        let response = paint_size_figure(ui, tokens, figure, state, width);
         assert_eq!(response.response.sense, Sense::hover());
         allocated = response.response.rect;
     });
@@ -31,361 +26,277 @@ fn labels(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
         .collect()
 }
 
-fn check_figure(figure: SizeFigure, basic_labels: &[&str]) {
-    for tokens in [Tokens::light(), Tokens::dark()] {
-        for advanced in [false, true] {
-            for width in [164., 352.] {
-                for pixels_per_point in [1., 2.] {
-                    let ctx = Context::default();
-                    ctx.set_pixels_per_point(pixels_per_point);
-                    let (rect, first) = paint(&ctx, &tokens, figure, advanced, width);
-                    let (second_rect, second) = paint(&ctx, &tokens, figure, advanced, width);
-                    assert_eq!(rect, second_rect);
-                    assert!((rect.size() - vec2(width, width * 120. / 176.)).length() < 0.51);
-                    assert!(!first.is_empty(), "{figure:?}");
-                    assert_eq!(first.len(), second.len(), "deterministic {figure:?}, advanced={advanced}");
-                    let bounds = rect.expand(4. * width / 176.);
-                    for shape in &first {
-                        let drawn = shape.shape.visual_bounding_rect();
-                        if drawn.is_positive() {
-                            assert!(bounds.contains_rect(drawn), "{figure:?}, advanced={advanced}, width={width}: {drawn:?} outside {bounds:?}");
-                            assert!(shape.clip_rect.contains_rect(drawn), "the test must observe the whole figure");
-                        }
-                        if let Shape::Text(text) = &shape.shape {
-                            assert!(text.galley.job.sections.iter().all(|section| section.format.italics));
-                            assert!(text.galley.job.sections.iter().all(|section| section.format.font_id.family == egui::FontFamily::Monospace));
-                        }
-                    }
-                    let mut expected: Vec<_> = basic_labels.iter().map(|s| (*s).to_owned()).collect();
-                    if figure == SizeFigure::Overlay && advanced {
-                        expected.push("w".into());
-                    }
-                    if figure == SizeFigure::Seam && advanced {
-                        expected.push("l".into());
-                    }
+/// Every corner of the parts and the welds drawn (their fills and outlines, not the dimension
+/// lines), to a tenth of a point: two sketches with the same corners show the same weld.
+fn corners(shapes: &[egui::epaint::ClippedShape]) -> Vec<(i32, i32)> {
+    let mut all: Vec<Pos2> = Vec::new();
+    for shape in shapes {
+        match &shape.shape {
+            Shape::Mesh(mesh) => all.extend(mesh.vertices.iter().map(|v| v.pos)),
+            Shape::Path(path) => all.extend(path.points.iter().copied()),
+            _ => {}
+        }
+    }
+    all.into_iter().map(|p| ((p.x * 10.).round() as i32, (p.y * 10.).round() as i32)).collect()
+}
 
-                    assert_eq!(labels(&first), expected);
-                    // Bounds above inspect shapes; also exercise the actual tessellator.
-                    let primitives = ctx.tessellate(first, pixels_per_point);
-                    assert!(!primitives.is_empty());
-                    for primitive in primitives {
-                        if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
-                            assert!(mesh.is_valid());
-                            assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
-                        }
-                    }
+fn figure_of(weld_type: WeldType) -> SizeFigure {
+    match weld_type {
+        WeldType::Fillet => SizeFigure::Fillet,
+        WeldType::Butt => SizeFigure::Groove,
+        WeldType::Edge => SizeFigure::Edge,
+        WeldType::Plug => SizeFigure::Plug,
+        WeldType::Spot => SizeFigure::Spot,
+        WeldType::Seam => SizeFigure::Seam,
+        WeldType::Stud => SizeFigure::Stud,
+        WeldType::Surfacing => SizeFigure::Overlay,
+        WeldType::Tack => SizeFigure::Tack,
+    }
+}
+
+/// The panel as it opens for a type.
+fn panel(weld_type: WeldType) -> WeldPanelState {
+    let mut panel = WeldPanelState::default();
+    panel.pick_type(weld_type);
+    panel
+}
+
+/// The sketch of the panel's weld: it stays inside its place, paints the same twice, and
+/// dimensions exactly the sizes the panel has a box for, each with an italic letter.
+fn check(panel: &WeldPanelState) -> Vec<(i32, i32)> {
+    let figure = figure_of(panel.weld_type);
+    let state = from_panel(panel);
+    let mut shown: Vec<String> = state.shown.iter().map(|letter| (*letter).to_owned()).collect();
+    // a floating groove's width and gap have their boxes under its own sizes, not in the list
+    if panel.floating && panel.weld_type == WeldType::Butt {
+        shown.extend(["W".to_owned(), "b".to_owned()]);
+    }
+    shown.sort();
+    let mut drawn_corners = Vec::new();
+    for tokens in [Tokens::light(), Tokens::dark()] {
+        for width in [164., 352.] {
+            let ctx = Context::default();
+            let (rect, first) = paint(&ctx, &tokens, figure, &state, width);
+            let (second_rect, second) = paint(&ctx, &tokens, figure, &state, width);
+            assert_eq!(rect, second_rect);
+            assert!((rect.size() - vec2(width, width * 120. / 176.)).length() < 0.51);
+            assert!(!first.is_empty(), "{figure:?}");
+            assert_eq!(first.len(), second.len(), "deterministic {figure:?}");
+            let bounds = rect.expand(4. * width / 176.);
+            for shape in &first {
+                let drawn = shape.shape.visual_bounding_rect();
+                if drawn.is_positive() {
+                    assert!(bounds.contains_rect(drawn), "{figure:?}, width={width}: {drawn:?} outside {bounds:?}");
+                    assert!(shape.clip_rect.contains_rect(drawn), "the test must observe the whole figure");
+                }
+                if let Shape::Text(text) = &shape.shape {
+                    assert!(text.galley.job.sections.iter().all(|section| section.format.italics));
+                    assert!(text.galley.job.sections.iter().all(|section| section.format.font_id.family == egui::FontFamily::Monospace));
+                }
+            }
+            let mut letters = labels(&first);
+            letters.sort();
+            assert_eq!(letters, shown, "{figure:?}: the sizes with a box, and no others, are dimensioned");
+            drawn_corners = corners(&first);
+            // Bounds above inspect shapes; also exercise the actual tessellator.
+            let primitives = ctx.tessellate(first, 1.);
+            assert!(!primitives.is_empty());
+            for primitive in primitives {
+                if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                    assert!(mesh.is_valid());
+                    assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
                 }
             }
         }
     }
+    drawn_corners
 }
 
 #[test]
-fn fillet_paints_leg_and_throat_dimensions() {
-    check_figure(SizeFigure::Fillet, &["z", "a"]);
-}
-
-#[test]
-fn groove_paints_cap_and_two_dimensions() {
-    check_figure(SizeFigure::Groove, &["h", "s"]);
-}
-
-#[test]
-fn spot_paints_sheets_nugget_and_diameter() {
-    check_figure(SizeFigure::Spot, &["d"]);
-}
-
-#[test]
-fn plug_paints_filled_hole_and_fill_dimension() {
-    check_figure(SizeFigure::Plug, &["h"]);
-}
-
-#[test]
-fn stud_paints_diameter_and_two_welds() {
-    check_figure(SizeFigure::Stud, &["d"]);
-}
-
-#[test]
-fn overlay_paints_bead_profile_and_thickness() {
-    check_figure(SizeFigure::Overlay, &["t"]);
-}
-
-#[test]
-fn hatch_segments_stay_inside_concave_plate() {
-    // U-shaped plate: the open notch is 10<x<30, y>10. These analytic bounds
-    // are independent of the clipping implementation, including its edge-crossing rules.
-    let polygon = [pos2(0., 0.), pos2(40., 0.), pos2(40., 40.), pos2(30., 40.), pos2(30., 10.), pos2(10., 10.), pos2(10., 40.), pos2(0., 40.)];
-    let segments = hatch_segments(&polygon);
-    assert!(!segments.is_empty());
-    assert_eq!(segments, hatch_segments(&polygon));
-    let mut reversed = polygon;
-    reversed.reverse();
-    let reverse_segments = hatch_segments(&reversed);
-    assert_eq!(segments.len(), reverse_segments.len());
-    let mut split_scanline = false;
-    for (index, [a, b]) in segments.iter().enumerate() {
-        assert!(((b.x - a.x) + (b.y - a.y)).abs() < 1e-4, "45 degree hatch");
-        if let Some([next, _]) = segments.get(index + 1) {
-            split_scanline |= ((a.x + a.y) - (next.x + next.y)).abs() < 1e-4;
-        }
-        for step in 0..=64 {
-            let p = a.lerp(*b, step as f32 / 64.);
-            let eps = 1e-4;
-            assert!(p.x >= -eps && p.x <= 40. + eps && p.y >= -eps && p.y <= 40. + eps);
-            assert!(!(p.x > 10. + eps && p.x < 30. - eps && p.y > 10. + eps), "hatch crosses notch at {p:?}");
-        }
+fn every_type_opens_with_a_sketch_of_its_sizes() {
+    for info in crate::weld_panel::TYPES {
+        check(&panel(info.weld_type));
     }
-    assert!(split_scanline, "a concave plate must yield disjoint hatch spans");
-    assert!(hatch_segments(&[]).is_empty());
 }
 
 #[test]
-fn dimensions_have_exact_tips_and_outside_tails() {
-    for outside in [false, true] {
-        let ctx = Context::default();
-        let tokens = Tokens::light();
-        let mut output = ctx.run_ui(RawInput::default(), |ui| {
-            let drawing = Drawing {
-                painter: ui.painter(),
-                origin: pos2(40., 40.),
-                scale: 1.,
-                tokens: &tokens,
-                figure: SizeFigure::Fillet,
-                letters: Default::default(),
-                state: &FigureState::from_panel(&crate::weld_panel::WeldPanelState::default()),
-            };
-            drawing.dimension(pos2(0., 0.), pos2(10., 0.), outside);
-        });
-        output.textures_delta.clear();
-        let triangles: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Path(path) => Some(path),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(triangles.len(), 2);
-        assert_eq!(triangles[0].points[0], pos2(40., 40.));
-        assert_eq!(triangles[1].points[0], pos2(50., 40.));
-        let base_x = triangles[0].points[1].x;
-        // A 6.5-long, 4.4-wide head: base is 40 +/- 6.5 and half-width is 2.2.
-        assert!((base_x - if outside { 33.5 } else { 46.5 }).abs() < 1e-4);
-        assert!(((triangles[0].points[1].y - 40.).abs() - 2.2).abs() < 1e-4);
-        assert!(triangles.iter().all(|p| p.fill == tokens.text));
-        let lines: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::LineSegment { points, stroke } => {
-                    assert_eq!(stroke.color, tokens.text_dim);
-                    Some(*points)
-                }
-                _ => None,
-            })
-            .collect();
-        if outside {
-            assert_eq!(lines, [[pos2(28., 40.), pos2(40., 40.)], [pos2(50., 40.), pos2(62., 40.)]]);
-        } else {
-            assert_eq!(lines, [[pos2(40., 40.), pos2(50., 40.)]]);
+fn fillet_sketch_follows_how_it_is_sized() {
+    let throat = panel(WeldType::Fillet);
+    assert_eq!(from_panel(&throat).shown.into_iter().collect::<Vec<_>>(), ["a"]);
+    let by_leg = WeldPanelState { size_by_leg: true, ..panel(WeldType::Fillet) };
+    assert_eq!(from_panel(&by_leg).shown.into_iter().collect::<Vec<_>>(), ["z"]);
+    let mut legs = WeldPanelState { unequal_legs: true, ..panel(WeldType::Fillet) };
+    legs.size.z1 = "3".into();
+    legs.size.z2 = "6".into();
+    assert_eq!(from_panel(&legs).shown.into_iter().collect::<Vec<_>>(), ["z1", "z2"]);
+    let equal = check(&throat);
+    assert_eq!(equal, check(&by_leg), "an equal fillet is one shape, sized by a or by z");
+    assert_ne!(equal, check(&legs), "unequal legs are drawn in their proportion");
+    // a leg left empty is drawn as the equal leg
+    let one_leg = WeldPanelState { unequal_legs: true, ..panel(WeldType::Fillet) };
+    let state = from_panel(&one_leg);
+    assert_eq!(state.values.get("z1"), state.values.get("z2"));
+    assert!(state.values.contains_key("z1"));
+    check(&one_leg);
+}
+
+#[test]
+fn fillet_sketch_shows_its_face_side_and_depth() {
+    let plain = check(&panel(WeldType::Fillet));
+    for face in [Face::Convex, Face::Concave] {
+        let curved = WeldPanelState { face, ..panel(WeldType::Fillet) };
+        assert!(from_panel(&curved).shown.contains("h"));
+        assert_ne!(plain, check(&curved), "{face:?}");
+    }
+    assert!(!from_panel(&panel(WeldType::Fillet)).shown.contains("h"), "a straight face has no height to give");
+    let other = WeldPanelState { side: 1, ..panel(WeldType::Fillet) };
+    assert_ne!(plain, check(&other), "the other side is the standing part's other corner");
+    let both = WeldPanelState { both_sides: true, ..panel(WeldType::Fillet) };
+    assert!(check(&both).len() > plain.len(), "both sides: a second bead");
+    // the penetration depth has its box under Advanced: dimensioned while that is open
+    let deep = WeldPanelState { advanced_open: true, ..panel(WeldType::Fillet) };
+    assert!(from_panel(&deep).shown.contains("s"));
+    assert_ne!(plain, check(&deep));
+}
+
+#[test]
+fn every_groove_shape_has_its_own_sketch() {
+    let grooves = solidcraft_engine::doc::weld::ALL_GROOVES;
+    let drawn: Vec<_> = (0..grooves.len()).map(|groove| check(&WeldPanelState { groove, ..panel(WeldType::Butt) })).collect();
+    // on a sketch (T79) with its thickness dimensioned
+    for (groove, name) in grooves.iter().enumerate() {
+        let floating = WeldPanelState { groove, floating: true, ..panel(WeldType::Butt) };
+        assert!(from_panel(&floating).shown.contains("t"), "{name}");
+        check(&floating);
+    }
+    for (first, a) in drawn.iter().enumerate() {
+        for (second, b) in drawn.iter().enumerate().skip(first + 1) {
+            assert_ne!(a, b, "{} and {} are drawn alike", grooves[first], grooves[second]);
         }
     }
 }
 
 #[test]
-fn colors_are_read_from_the_supplied_tokens_each_paint() {
+fn groove_sketch_shows_depth_cap_root_and_sides() {
+    let plain = check(&panel(WeldType::Butt));
+    let partial = WeldPanelState { partial_penetration: true, ..panel(WeldType::Butt) };
+    assert!(from_panel(&partial).shown.contains("s"));
+    assert_ne!(plain, check(&partial));
+    let blended = WeldPanelState { face: Face::Convex, blend_toes: true, ..panel(WeldType::Butt) };
+    let shown = from_panel(&blended).shown;
+    assert!(shown.contains("h") && shown.contains("o"), "{shown:?}");
+    let convex = WeldPanelState { face: Face::Convex, ..panel(WeldType::Butt) };
+    assert!(!from_panel(&convex).shown.contains("o"));
+    assert_ne!(check(&convex), check(&blended), "blended toes run out over the plates");
+    assert_ne!(plain, check(&WeldPanelState { face: Face::Concave, ..panel(WeldType::Butt) }));
+    assert_ne!(plain, check(&WeldPanelState { side: 1, ..panel(WeldType::Butt) }), "the other side is the plates' other face");
+    assert_ne!(plain, check(&WeldPanelState { both_sides: true, ..panel(WeldType::Butt) }), "both sides: a run from each face");
+    // melt-through and backing run (no backing strip is offered: 8a)
+    for root in 1..3 {
+        assert_ne!(plain, check(&WeldPanelState { root, ..panel(WeldType::Butt) }), "root {root}");
+    }
+}
+
+#[test]
+fn surfacing_sketch_is_one_layer_or_rows() {
+    // separate rows by default (pg2 group 5); one smooth layer when turned off
+    assert!(panel(WeldType::Surfacing).surfacing_rows);
+    let layer = WeldPanelState { surfacing_rows: false, ..panel(WeldType::Surfacing) };
+    // the thickness and the number of layers
+    assert_eq!(from_panel(&layer).shown.into_iter().collect::<Vec<_>>(), ["n", "t"]);
+    let mut rows = panel(WeldType::Surfacing);
+    rows.size.w = "6".into();
+    assert_eq!(from_panel(&rows).shown.into_iter().collect::<Vec<_>>(), ["n", "o", "t", "w"]);
+    assert_ne!(check(&layer), check(&rows));
+    // rows that lap further over each other lie closer together
+    let lapped = WeldPanelState { overlap: "4".into(), ..rows.clone() };
+    assert_ne!(check(&rows), check(&lapped));
+}
+
+#[test]
+fn tack_sketch_dimensions_its_mode() {
+    for (tack_mode, letters) in [(0, vec!["e", "l"]), (1, vec!["l", "n"]), (2, vec!["l"])] {
+        let tack = WeldPanelState { tack_mode, ..panel(WeldType::Tack) };
+        assert_eq!(from_panel(&tack).shown.into_iter().collect::<Vec<_>>(), letters, "mode {tack_mode}");
+        check(&tack);
+    }
+}
+
+/// pg2 task 6: a seam read as a stake weld (a skin over a web) has its own sketch, with the depth
+/// into the web.
+#[test]
+fn a_stake_weld_has_its_own_sketch_and_its_depth() {
+    let seam = panel(WeldType::Seam);
+    let mut stake = panel(WeldType::Seam);
+    stake.stake = true;
+    assert_eq!(stake.size_letters(), ["w", "s"]);
+    assert_ne!(check(&seam), check(&stake), "a stake is drawn across the skin and the web");
+}
+
+/// B18: a butt weld on a touching mitre asks for its toes' width and draws the corner, not two
+/// plates; Standard and Flat have no size to give.
+#[test]
+fn a_touching_mitre_has_its_own_sketch_and_its_toe_width() {
+    let groove = WeldPanelState { face: Face::Convex, ..panel(WeldType::Butt) };
+    let convex = WeldPanelState { mitre_joint: true, ..groove.clone() };
+    assert_eq!(convex.size_letters(), ["h", "w"]);
+    let blended = WeldPanelState { blend_toes: true, ..convex.clone() };
+    assert_eq!(blended.size_letters(), ["h", "w", "o"]);
+    let mark = WeldPanelState { face: Face::Flat, ..convex.clone() };
+    assert!(mark.size_letters().is_empty(), "a flush mark has no size");
+    assert_ne!(check(&groove), check(&convex), "the corner, not two plates");
+    check(&blended);
+    check(&mark);
+}
+
+#[test]
+fn plug_and_stud_sketches_follow_what_has_a_box() {
+    assert!(from_panel(&panel(WeldType::Plug)).shown.is_empty(), "a plug's size comes from its hole");
+    for face in [Face::Convex, Face::Concave] {
+        let curved = WeldPanelState { face, ..panel(WeldType::Plug) };
+        assert_eq!(from_panel(&curved).shown.into_iter().collect::<Vec<_>>(), ["h"]);
+        check(&curved);
+    }
+    let picked = WeldPanelState { stud_picked: true, ..panel(WeldType::Stud) };
+    assert!(from_panel(&picked).shown.is_empty(), "a picked stud has its own size");
+    check(&picked);
+}
+
+#[test]
+fn the_size_being_typed_is_drawn_stronger() {
+    let state = from_panel(&panel(WeldType::Fillet));
+    let strong = FigureState { highlight: Some("a"), ..state.clone() };
     let ctx = Context::default();
-    for tokens in [Tokens::light(), Tokens::dark(), Tokens::light()] {
-        let (_, shapes) = paint(&ctx, &tokens, SizeFigure::Fillet, false, 176.);
-        let fills: Vec<_> = shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Path(path) => Some(path.fill),
-                _ => None,
-            })
-            .collect();
-        // Four filled arrowheads; the curved weld face is a separate mesh fan.
-        assert_eq!(fills, [tokens.text, tokens.text, tokens.text, tokens.text]);
-        assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(mesh) if mesh.vertices.iter().all(|v| v.color == tokens.accent))));
-        assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == tokens.icon)));
-        assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == tokens.text_dim.gamma_multiply(0.75))));
-    }
+    let tokens = Tokens::light();
+    let (_, plain) = paint(&ctx, &tokens, SizeFigure::Fillet, &state, 176.);
+    let (_, lit) = paint(&ctx, &tokens, SizeFigure::Fillet, &strong, 176.);
+    // the letter's chip is one shape more, and the letters are the same
+    assert_eq!(lit.len(), plain.len() + 1);
+    assert_eq!(labels(&lit), labels(&plain));
 }
 
 #[test]
-fn edge_seam_and_tack_have_distinct_drawings_and_dimension_letters() {
-    let ctx = Context::default();
-    let t = Tokens::light();
-    let mut signatures = Vec::new();
-    for (figure, basic) in [(SizeFigure::Edge, vec!["w"]), (SizeFigure::Seam, vec!["w"]), (SizeFigure::Tack, vec!["l", "e"])] {
-        check_figure(figure, &basic);
-        let (_, shapes) = paint(&ctx, &t, figure, false, 176.);
-        assert_eq!(labels(&shapes), basic);
-        signatures.push(format!("{shapes:?}"));
-    }
-    assert!(signatures.iter().enumerate().all(|(i, s)| signatures.iter().skip(i + 1).all(|other| other != s)));
-}
-
-#[test]
-fn figure_state_redraws_contour_blend_side_sizes_penetration_and_tack_mode() {
-    use crate::weld_panel::{Face, WeldPanelState};
+fn a_click_on_a_letter_asks_for_its_box() {
     crate::i18n::install();
     let ctx = Context::default();
     let tokens = Tokens::light();
-    let draw = |figure, panel: &WeldPanelState| {
-        let mut output = ctx.run_ui(RawInput::default(), |ui| {
-            paint_size_figure(ui, &tokens, figure, &FigureState::from_panel(panel), 176.);
-        });
-        output.textures_delta.clear();
-        for shape in &output.shapes {
-            assert!(shape.shape.visual_bounding_rect().is_finite());
-        }
-        format!("{:?}", output.shapes)
-    };
-    let baseline = WeldPanelState::default();
-    let first = draw(SizeFigure::Fillet, &baseline);
-    let mut variants = Vec::new();
-    let mut p = baseline.clone();
-    p.face = Face::Flat;
-    variants.push(p);
-    let mut p = baseline.clone();
-    p.blend_toes = true;
-    variants.push(p);
-    let mut p = baseline.clone();
-    p.side = 1;
-    variants.push(p);
-    let mut p = baseline.clone();
-    p.both_sides = true;
-    variants.push(p);
-    let mut p = baseline.clone();
-    p.size.a = "7".into();
-    variants.push(p);
-    let mut p = baseline.clone();
-    p.size.s = "5".into();
-    variants.push(p);
-    let mut p = baseline.clone();
-    p.advanced_open = true;
-    p.size.z1 = "4".into();
-    p.size.z2 = "6".into();
-    variants.push(p);
-    for p in variants {
-        assert_ne!(first, draw(SizeFigure::Fillet, &p));
-    }
-    let mut p = baseline.clone();
-    let full = draw(SizeFigure::Groove, &p);
-    p.size.h = "5".into();
-    assert_ne!(full, draw(SizeFigure::Groove, &p));
-    p.partial_penetration = true;
-    p.size.s = "3".into();
-    assert_ne!(full, draw(SizeFigure::Groove, &p));
-    for root in [1, 2] {
-        p.root = root;
-        assert_ne!(full, draw(SizeFigure::Groove, &p));
-    }
-    let mut grooves = Vec::new();
-    for groove in 0..9 {
-        p.groove = groove;
-        grooves.push(draw(SizeFigure::Groove, &p));
-    }
-    assert!(grooves.iter().enumerate().all(|(i, s)| grooves.iter().skip(i + 1).all(|other| other != s)));
-    let mut modes = Vec::new();
-    for mode in 0..3 {
-        p.tack_mode = mode;
-        modes.push(draw(SizeFigure::Tack, &p));
-    }
-    assert!(modes.iter().enumerate().all(|(i, s)| modes.iter().skip(i + 1).all(|other| other != s)));
-}
-
-#[test]
-fn advanced_dimensions_change_their_drawn_geometry() {
-    use crate::weld_panel::WeldPanelState;
-    crate::i18n::install();
-    let geometry = |figure, panel: &WeldPanelState| {
-        let ctx = Context::default();
-        let mut output = ctx.run_ui(RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 500.))), ..Default::default() }, |ui| {
-            paint_size_figure(ui, &Tokens::light(), figure, &FigureState::from_panel(panel), 176.);
-        });
-        output.textures_delta.clear();
-        let shapes: Vec<_> = output.shapes.into_iter().filter(|s| !matches!(&s.shape, Shape::Text(_))).collect();
-        assert!(shapes.iter().all(|s| s.shape.visual_bounding_rect().is_finite()));
-        for shape in &shapes {
-            if let Shape::Mesh(mesh) = &shape.shape {
-                assert!(mesh.is_valid());
-                assert!(mesh.vertices.iter().all(|vertex| vertex.pos.is_finite()));
+    let state = from_panel(&panel(WeldType::Fillet));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 500.));
+    let mut focus = None;
+    let run = |events: Vec<egui::Event>, focus: &mut Option<&'static str>| {
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            ui.add_space(20.);
+            if let Some(letter) = paint_size_figure(ui, &tokens, SizeFigure::Fillet, &state, 176.).focus {
+                *focus = Some(letter);
             }
-        }
-        format!("{shapes:?}")
+        });
+        output.textures_delta.clear();
     };
-    let mut panel = WeldPanelState { advanced_open: true, ..Default::default() };
-    panel.size.e = "20".into();
-    panel.size.l = "5".into();
-    panel.overlap = "1".into();
-    for figure in [SizeFigure::Plug, SizeFigure::Stud, SizeFigure::Tack] {
-        let before = geometry(figure, &panel);
-        let mut changed = panel.clone();
-        changed.size.e = "80".into();
-        assert_ne!(before, geometry(figure, &changed), "{figure:?} spacing must change geometry, not only a label");
-    }
-    let before = geometry(SizeFigure::Tack, &panel);
-    let mut changed = panel.clone();
-    changed.both_sides = true;
-    assert_ne!(before, geometry(SizeFigure::Tack, &changed));
-    let mut counted = panel.clone();
-    counted.tack_mode = 1;
-    let before = geometry(SizeFigure::Tack, &counted);
-    counted.size.n = "5".into();
-    assert_ne!(before, geometry(SizeFigure::Tack, &counted));
-    let before = geometry(SizeFigure::Seam, &panel);
-    let mut changed = panel.clone();
-    changed.size.l = "25".into();
-    assert_ne!(before, geometry(SizeFigure::Seam, &changed));
-    let before = geometry(SizeFigure::Overlay, &panel);
-    let mut changed = panel.clone();
-    changed.size.w = "12".into();
-    assert_ne!(before, geometry(SizeFigure::Overlay, &changed));
-    let mut changed = panel.clone();
-    changed.overlap = "4".into();
-    assert_ne!(before, geometry(SizeFigure::Overlay, &changed));
-    panel.spans = true;
-    let before = geometry(SizeFigure::Fillet, &panel);
-    let mut changed = panel.clone();
-    changed.span_pitch = "80".into();
-    assert_ne!(before, geometry(SizeFigure::Fillet, &changed));
-    let mut changed = panel.clone();
-    changed.span_length = "20".into();
-    assert_ne!(before, geometry(SizeFigure::Fillet, &changed));
-    let mut changed = panel.clone();
-    changed.staggered = true;
-    assert_ne!(before, geometry(SizeFigure::Fillet, &changed));
-    panel.spans = false;
-    for figure in [SizeFigure::Fillet, SizeFigure::Groove] {
-        let mut changed = panel.clone();
-        changed.root_gap = "0".into();
-        let closed = geometry(figure, &changed);
-        changed.root_gap = "3".into();
-        assert_ne!(closed, geometry(figure, &changed));
-    }
-    panel.face = crate::weld_panel::Face::Concave;
-    panel.root_gap = "0".into();
-    for groove in 0..9 {
-        panel.groove = groove;
-        let _ = geometry(SizeFigure::Groove, &panel);
-    }
-}
-
-#[test]
-fn span_fields_do_not_replace_tack_size_fields_in_the_sketch() {
-    let mut panel =
-        crate::weld_panel::WeldPanelState { weld_type: crate::weld_panel::WeldType::Tack, tack_mode: 1, spans: true, ..Default::default() };
-    panel.size.n = "7".into();
-    panel.size.l = "5".into();
-    panel.size.e = "20".into();
-    panel.span_count = "3".into();
-    panel.span_length = "10".into();
-    panel.span_pitch = "40".into();
-    let figure = FigureState::from_panel(&panel);
-    assert_eq!(figure.values.get("n"), Some(&7.));
-    assert_eq!(figure.values.get("l"), Some(&5.));
-    assert_eq!(figure.values.get("e"), Some(&20.));
-    assert_eq!(figure.span_values, [3., 10., 40.]);
+    run(Vec::new(), &mut focus);
+    let at = solidcraft_ui_registry::rect_of("weld:dimension:a").expect("the throat's letter is a click target").center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    run(vec![egui::Event::PointerMoved(at)], &mut focus);
+    run(vec![button(true)], &mut focus);
+    run(vec![button(false)], &mut focus);
+    assert_eq!(focus, Some("a"));
 }

@@ -7,7 +7,10 @@
 //! tolerances and passes on its refusals.
 
 pub use solidcore::nurbs::network::sources::SourceRefusal;
-pub use solidcore::nurbs::network::{Continuity, CurveId, Family, Fitted, NetworkSurfaceRefusal};
+pub use solidcore::nurbs::network::{
+    Continuity, CurveId, Family, Fitted, NetworkSides, NetworkSurfaceRefusal, MAX_STRENGTH,
+    MIN_STRENGTH,
+};
 
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
@@ -133,6 +136,10 @@ pub enum BoundaryCurve {
         pieces: Vec<EdgePiece>,
         /// The continuity with the faces beside them.
         continuity: Continuity,
+        /// The tangent strength with G1 or G2: a factor on the length of the surface's tangent
+        /// across the chain, 1 for the kernel's own, from [`MIN_STRENGTH`] to [`MAX_STRENGTH`]
+        /// (`solidcore::nurbs::network::Condition::strength`).
+        strength: f64,
     },
     /// A side collapsed to a point (a three-sided patch).
     Point([f64; 3]),
@@ -190,7 +197,11 @@ fn net_curve<'k>(
             let pts: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
             Box::new(sourced!(sources::Polyline::new(&pts)?, at))
         }
-        BoundaryCurve::Edges { pieces, continuity } => {
+        BoundaryCurve::Edges {
+            pieces,
+            continuity,
+            strength,
+        } => {
             let mut chain = Vec::new();
             let mut sides = Vec::new();
             for e in pieces {
@@ -214,7 +225,11 @@ fn net_curve<'k>(
             }
             if *continuity != Continuity::G0 {
                 let faces = sourced!(sources::EdgeFaces::new(k, sides)?, at);
-                condition = Some((*continuity, Box::new(faces) as Box<dyn net::CrossFace + 'k>));
+                condition = Some(net::Condition {
+                    continuity: *continuity,
+                    face: Box::new(faces) as Box<dyn net::CrossFace + 'k>,
+                    strength: *strength,
+                });
             }
             Box::new(sourced!(
                 sources::CurveChain::new(k, chain, sources::Measure::Sampled, false)?,
@@ -242,6 +257,21 @@ pub fn boundary_surface(
     cross: f64,
     fit: f64,
 ) -> Result<Surface> {
+    boundary_surface_with_sides(u, v, cross, fit).map(|(s, _)| s)
+}
+
+/// [`boundary_surface`] with the curves the kernel placed at the surface's sides, and whether it
+/// is closed round ([`NetworkSides`]): the curves a caller proves the sides on, as the kernel
+/// ordered them, so that caller and kernel agree on which curves are rings.
+///
+/// # Errors
+/// As [`boundary_surface`].
+pub fn boundary_surface_with_sides(
+    u: &[BoundaryCurve],
+    v: &[BoundaryCurve],
+    cross: f64,
+    fit: f64,
+) -> Result<(Surface, NetworkSides)> {
     run("network::boundary_surface", |k| {
         let k: &Kernel = k;
         let mut nets = [Vec::new(), Vec::new()];
@@ -251,10 +281,10 @@ pub fn boundary_surface(
             }
         }
         let [nu, nv] = nets;
-        match net::network_surface(nu, nv, net::Tolerances { cross, fit })? {
-            Ok(s) => {
-                Ok(record_surface(spline_record(&s)?).map_err(|e| Error::Record(e.0.to_owned())))
-            }
+        match net::network_surface_with_sides(k, nu, nv, net::Tolerances { cross, fit })? {
+            Ok((s, sides)) => Ok(record_surface(spline_record(&s)?)
+                .map(|record| (record, sides))
+                .map_err(|e| Error::Record(e.0.to_owned()))),
             Err(r) => Ok(Err(Error::Boundary(r))),
         }
     })?
@@ -397,7 +427,11 @@ mod tests {
     }
 
     fn edges(pieces: Vec<EdgePiece>, continuity: Continuity) -> BoundaryCurve {
-        BoundaryCurve::Edges { pieces, continuity }
+        BoundaryCurve::Edges {
+            pieces,
+            continuity,
+            strength: 1.0,
+        }
     }
 
     fn edge(curve: Curve, interval: [f64; 2], beside: Option<Beside>) -> EdgePiece {
@@ -432,6 +466,57 @@ mod tests {
         }
     }
 
+    /// The kernel's sides pass through: a loft of two lines is open, its sides the two lines and
+    /// no curve across; a loft of rings of points round the z-axis at z = 0, 10 and 20 (each 64
+    /// points of the circle of radius 10, its last point its first again) closes round, the
+    /// tube's ends the first and last ring.
+    #[test]
+    fn the_sides_the_kernel_placed_pass_through() {
+        let (_, open) = boundary_surface_with_sides(
+            &[
+                points([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+                points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]),
+            ],
+            &[],
+            0.01,
+            1e-4,
+        )
+        .unwrap();
+        let u = |index: usize| CurveId {
+            family: Family::U,
+            index,
+        };
+        assert_eq!(
+            open,
+            NetworkSides {
+                closed: false,
+                u_ends: [u(0), u(1)],
+                v_ends: None
+            }
+        );
+        let ring = |z: f64| {
+            BoundaryCurve::Points(
+                (0..=64)
+                    .map(|k| {
+                        let a = std::f64::consts::TAU * f64::from(k) / 64.0;
+                        [10.0 * a.cos(), 10.0 * a.sin(), z]
+                    })
+                    .collect(),
+            )
+        };
+        let (_, tube) =
+            boundary_surface_with_sides(&[ring(0.0), ring(10.0), ring(20.0)], &[], 0.01, 1e-4)
+                .unwrap();
+        assert_eq!(
+            tube,
+            NetworkSides {
+                closed: true,
+                u_ends: [u(0), u(2)],
+                v_ends: None
+            }
+        );
+    }
+
     /// A network whose last cross curve passes 2 mm above the last curve is refused as the
     /// kernel names it; a G1 chain of edges with no face beside it is an argument error.
     #[test]
@@ -463,6 +548,53 @@ mod tests {
         assert_eq!(
             boundary_surface(&[bare, far], &[], 0.01, 1e-4),
             Err(Error::Argument)
+        );
+    }
+
+    /// A G1 edge's tangent strength reaches the kernel (#24168): the edge along x on the plane
+    /// z = 0 (the face on y < 0, its loop running the edge against the chain), the far line at
+    /// (y, z) = (10, 5). Across two curves the section is the quadratic with the edge's value
+    /// and tangent and the far line's value; the tangent is `σ` times the step's length along
+    /// +y, `σ √125`, so at mid-section `y = σ √125 / 4 + 10 / 4` (and `z = 5 / 4`). Lines and a
+    /// constant tangent lie in the fitting space: exact to rounding. A strength out of range is
+    /// the kernel's refusal, passed on.
+    #[test]
+    fn a_tangent_strength_reaches_the_kernel() {
+        let plane = Beside {
+            surface: Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            domain: [[0.0, 10.0], [-10.0, 0.0]],
+            along: false,
+        };
+        let edge = |strength: f64| BoundaryCurve::Edges {
+            pieces: vec![edge(
+                line([0.0; 3], [10.0, 0.0, 0.0]),
+                [0.0, 1.0],
+                Some(plane.clone()),
+            )],
+            continuity: Continuity::G1,
+            strength,
+        };
+        let far = || points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]);
+        for sigma in [0.5, 1.0, 2.0] {
+            let s = boundary_surface(&[edge(sigma), far()], &[], 0.01, 1e-4).unwrap();
+            let mid = grid(&s, 2)[4];
+            let want = sigma * 125.0_f64.sqrt() / 4.0 + 2.5;
+            assert!(
+                (mid.y - want).abs() < 1e-9 && (mid.z - 1.25).abs() < 1e-9,
+                "σ = {sigma}: {mid:?}, want y = {want}"
+            );
+        }
+        let r = boundary_surface(&[edge(5.0), far()], &[], 0.01, 1e-4);
+        assert_eq!(
+            r,
+            Err(Error::Boundary(NetworkSurfaceRefusal::StrengthOutOfRange {
+                curve: U0,
+                strength: 5.0
+            }))
         );
     }
 
@@ -548,7 +680,8 @@ mod tests {
             ),
             "{r:?}"
         );
-        // a plane whose axes are not square: the kernel's plane cannot hold it
+        // a plane whose axes are not square: read as its bilinear spline (the same plane), the
+        // edge's face no longer refused, so the surface builds
         let skew = Beside {
             surface: Surface::Plane {
                 origin: [0.0; 3],
@@ -574,16 +707,7 @@ mod tests {
             0.01,
             1e-4,
         );
-        assert!(
-            matches!(
-                r,
-                Err(Error::BoundarySource {
-                    curve: U0,
-                    problem: SourceRefusal::FaceRefused(_)
-                })
-            ),
-            "{r:?}"
-        );
+        assert!(r.is_ok(), "{r:?}");
         let n = sources::MAX_CHAIN_CURVES + 1;
         let step = 10.0 / n as f64;
         let many = (0..n)

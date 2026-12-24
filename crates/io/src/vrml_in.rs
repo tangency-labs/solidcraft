@@ -9,9 +9,11 @@
 //! Coordinates are read as they are stored in millimetres (KiCad models are authored in its
 //! 3D frame); the footprint transform is applied by the caller.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::{Mat, mat_mul, rigid};
 use solidcraft_geom::prelude::*;
 
@@ -22,6 +24,13 @@ pub const MAX_VRML_BYTES: usize = 64 << 20;
 const MAX_TOKENS: usize = 2_000_000;
 const MAX_DEPTH: usize = 64;
 const MAX_NODES: usize = 500_000;
+/// Most tokens the uses of definitions may repeat. A use shares its definition's node, but every
+/// walk reads the node's point and index lists whole, so a use costs what its definition's
+/// tokens cost: without this bound a few megabytes of `USE` of one long list take minutes.
+/// The bound leaves room for a model that fills the vertex and triangle limits through uses of
+/// plain point and index lists: about 60 million tokens (four a point and eight a triangle,
+/// commas included).
+const MAX_USE_TOKENS: usize = 32 * MAX_TOKENS;
 const MAX_VERTICES: usize = 5_000_000;
 const MAX_TRIANGLES: usize = 5_000_000;
 const MAX_NUMBER: f64 = 1.0e9;
@@ -54,7 +63,7 @@ pub fn read_vrml(bytes: &[u8], file: &str) -> Result<VrmlMesh> {
         return Err(IoError::Invalid("VRML 1.0 models are not supported; convert the model to VRML 2.0".into()));
     }
     let tokens = tokenize(source)?;
-    let mut parser = Parser { tokens, next: 0, nodes: 0, defs: HashMap::new() };
+    let mut parser = Parser { tokens, next: 0, nodes: 0, used: 0, defs: HashMap::new() };
     let mut roots = Vec::new();
     while parser.next < parser.tokens.len() {
         if let Some(node) = parser.node(0)? {
@@ -176,17 +185,17 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
     Ok(tokens)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Value {
     Number(f64),
     Text(String),
     Word(String),
     List(Vec<Value>),
-    Node(Box<Node>),
+    Node(Rc<Node>),
     Flag,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Node {
     kind: String,
     fields: Vec<(String, Value)>,
@@ -230,8 +239,12 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     next: usize,
     nodes: usize,
-    /// Each `DEF`'s node and how many nodes its subtree holds, so a `USE` costs what it reuses.
-    defs: HashMap<String, (Node, usize)>,
+    /// Tokens repeated so far by the uses that were read.
+    used: usize,
+    /// Each definition shares an immutable node with its uses. The expanded
+    /// node count and the tokens of the definition (with those its own uses
+    /// repeat) still charge the work of traversing each referenced subtree.
+    defs: HashMap<String, (Rc<Node>, usize, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -255,7 +268,7 @@ impl<'a> Parser<'a> {
     }
 
     /// A node, `DEF`/`USE`, or `None` for a stray token that is skipped.
-    fn node(&mut self, depth: usize) -> Result<Option<Node>> {
+    fn node(&mut self, depth: usize) -> Result<Option<Rc<Node>>> {
         if depth > MAX_DEPTH {
             return Err(IoError::Invalid(format!("VRML model nesting exceeds {MAX_DEPTH}")));
         }
@@ -269,19 +282,24 @@ impl<'a> Parser<'a> {
         };
         if first.eq_ignore_ascii_case("DEF") {
             let Some(name) = self.word() else { return Ok(None) };
-            let before = self.nodes;
+            let (before, start, used) = (self.nodes, self.next, self.used);
             let node = self.node(depth + 1)?.ok_or_else(|| IoError::Invalid("DEF without a node in VRML model".into()))?;
-            self.defs.insert(name, (node.clone(), self.nodes.saturating_sub(before)));
+            let tokens = self.next.saturating_sub(start).saturating_add(self.used.saturating_sub(used));
+            self.defs.insert(name, (Rc::clone(&node), self.nodes.saturating_sub(before), tokens));
             return Ok(Some(node));
         }
         if first.eq_ignore_ascii_case("USE") {
             let Some(name) = self.word() else { return Ok(None) };
-            // A `USE` materializes the whole referenced subtree again, so it costs as many
-            // nodes as the definition held: a file cannot repeat one subtree to blow the limit.
-            let Some((node, size)) = self.defs.get(&name).cloned() else { return Ok(None) };
+            // Sharing avoids copying potentially large point and index lists.
+            // Still charge the expanded subtree to bound the later traversal.
+            let Some((node, size, tokens)) = self.defs.get(&name).cloned() else { return Ok(None) };
             self.nodes = self.nodes.saturating_add(size);
             if self.nodes > MAX_NODES {
                 return Err(IoError::Invalid(format!("VRML model has more than {MAX_NODES} nodes")));
+            }
+            self.used = self.used.saturating_add(tokens);
+            if self.used > MAX_USE_TOKENS {
+                return Err(IoError::Invalid(format!("VRML model repeats more than {MAX_USE_TOKENS} tokens through USE")));
             }
             return Ok(Some(node));
         }
@@ -315,7 +333,7 @@ impl<'a> Parser<'a> {
             }
             // Some primitives may appear bare (`Box { }` always has braces, but a definition
             // may end here); treat a missing body as empty.
-            _ => return Ok(Some(node)),
+            _ => return Ok(Some(Rc::new(node))),
         }
         loop {
             match self.peek() {
@@ -344,7 +362,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Some(node))
+        Ok(Some(Rc::new(node)))
     }
 
     fn value(&mut self, depth: usize) -> Result<Value> {
@@ -382,7 +400,7 @@ impl<'a> Parser<'a> {
                     || matches!(self.tokens.get(self.next), Some(Token::Word(w)) if w.eq_ignore_ascii_case("DEF") || w.eq_ignore_ascii_case("USE"));
                 if starts_node {
                     match self.node(depth + 1)? {
-                        Some(n) => Ok(Value::Node(Box::new(n))),
+                        Some(n) => Ok(Value::Node(n)),
                         None => Ok(Value::Flag),
                     }
                 } else {
@@ -419,7 +437,29 @@ impl Reader {
         }
         match node.kind.to_ascii_lowercase().as_str() {
             "transform" => {
+                // VRML 97 (6.52): a point is scaled in the frame the scale orientation turns, turned by the
+                // rotation, and moved by the translation, all about the centre: T · C · R · SR · S · SR⁻¹ · C⁻¹.
+                // Built from the right.
+                let vec3 = |name: &str| {
+                    let v = node.numbers(name)?;
+                    let v = Vec3::new(v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0), v.get(2).copied().unwrap_or(0.0));
+                    v.is_finite().then_some(v)
+                };
+                // An axis and an angle, when the axis has a direction and the angle is a number.
+                let rotation = |name: &str| {
+                    let r = node.numbers(name)?;
+                    let axis = Vec3::new(r.first().copied().unwrap_or(0.0), r.get(1).copied().unwrap_or(0.0), r.get(2).copied().unwrap_or(0.0));
+                    let angle = r.get(3).copied().unwrap_or(0.0);
+                    (axis.len2() > 1e-12 && angle.is_finite()).then_some((axis, angle))
+                };
+                let (center, orientation) = (vec3("center"), rotation("scaleOrientation"));
                 let mut local = solidcraft_doc::IDENTITY;
+                if let Some(c) = center {
+                    local = mat_mul(&rigid(Vec3::ZERO - c, Vec3::ZERO, Vec3::Z, 0.0), &local);
+                }
+                if let Some((axis, angle)) = orientation {
+                    local = mat_mul(&rigid(Vec3::ZERO, Vec3::ZERO, axis, -angle), &local);
+                }
                 if let Some(scale) = node.numbers("scale") {
                     let s = [scale.first().copied().unwrap_or(1.0), scale.get(1).copied().unwrap_or(1.0), scale.get(2).copied().unwrap_or(1.0)];
                     if s.iter().all(|v| v.is_finite() && *v > 0.0) {
@@ -428,22 +468,17 @@ impl Reader {
                         self.warn("VRML model has an invalid scale");
                     }
                 }
-                if let Some(rotation) = node.numbers("rotation") {
-                    let axis = Vec3::new(
-                        rotation.first().copied().unwrap_or(0.0),
-                        rotation.get(1).copied().unwrap_or(0.0),
-                        rotation.get(2).copied().unwrap_or(0.0),
-                    );
-                    let angle = rotation.get(3).copied().unwrap_or(0.0);
-                    if axis.len2() > 1e-12 && angle.is_finite() {
-                        local = mat_mul(&rigid(Vec3::ZERO, Vec3::ZERO, axis, angle), &local);
-                    }
+                if let Some((axis, angle)) = orientation {
+                    local = mat_mul(&rigid(Vec3::ZERO, Vec3::ZERO, axis, angle), &local);
                 }
-                if let Some(t) = node.numbers("translation") {
-                    let v = Vec3::new(t.first().copied().unwrap_or(0.0), t.get(1).copied().unwrap_or(0.0), t.get(2).copied().unwrap_or(0.0));
-                    if v.is_finite() {
-                        local = mat_mul(&rigid(v, Vec3::ZERO, Vec3::Z, 0.0), &local);
-                    }
+                if let Some((axis, angle)) = rotation("rotation") {
+                    local = mat_mul(&rigid(Vec3::ZERO, Vec3::ZERO, axis, angle), &local);
+                }
+                if let Some(c) = center {
+                    local = mat_mul(&rigid(c, Vec3::ZERO, Vec3::Z, 0.0), &local);
+                }
+                if let Some(v) = vec3("translation") {
+                    local = mat_mul(&rigid(v, Vec3::ZERO, Vec3::Z, 0.0), &local);
                 }
                 let m = mat_mul(transform, &local);
                 for child in node.nodes("children") {
@@ -456,7 +491,13 @@ impl Reader {
                 }
             }
             "switch" => {
-                if let Some(child) = node.nodes("choice").into_iter().next() {
+                // `whichChoice` names the one child that is drawn, counting from 0 (VRML 97, 6.46). Without
+                // it, or with a negative one, the first is taken, as it was before the field was read.
+                let choice = match node.numbers("whichChoice").and_then(|n| n.first().copied()) {
+                    Some(n) if n >= 0.0 && n.fract() == 0.0 => n as usize,
+                    _ => 0,
+                };
+                if let Some(child) = node.nodes("choice").into_iter().nth(choice) {
                     self.walk(child, transform, depth + 1);
                 }
             }
@@ -660,7 +701,7 @@ impl Reader {
             for lon in 0..n {
                 let p0 = std::f64::consts::TAU * lon as f64 / n as f64;
                 let p1 = std::f64::consts::TAU * (lon + 1) as f64 / n as f64;
-                let at = |t: f64, p: f64| Vec3::new(r * t.sin() * p.cos(), r * t.cos(), r * t.sin() * p.sin());
+                let at = |t: f64, p: f64| Vec3::new(r * t.det_sin() * p.det_cos(), r * t.det_cos(), r * t.det_sin() * p.det_sin());
                 self.quad(at(t0, p0), at(t1, p0), at(t1, p1), at(t0, p1), transform);
             }
         }
@@ -675,7 +716,7 @@ impl Reader {
         let z1 = h * 0.5;
         let ring = |z: f64, radius: f64, i: usize| {
             let a = std::f64::consts::TAU * i as f64 / n as f64;
-            Vec3::new(radius * a.cos(), z, radius * a.sin())
+            Vec3::new(radius * a.det_cos(), z, radius * a.det_sin())
         };
         for i in 0..n {
             let (a0, a1) = (ring(z0, r, i), ring(z0, r, i + 1));

@@ -10,8 +10,12 @@
 //!   decoded as it opens, and a plain JSON file can't hold them.
 //! - **The caps** are checked from the file's bytes and header, before anything decodes its pixels:
 //!   a small file can claim to hold more pixels than memory has. The header can lie in the record
-//!   too, so reading a drawing compares the two ([`Drawing::check_image_files`]); an edit, which only
+//!   too, so reading a drawing compares the two ([`Drawing::read_image_files`]); an edit, which only
 //!   ever adds a checked file, doesn't decode them again.
+//! - **The size** saved is the file's, as it stores its pixels. A photo can store them turned and say
+//!   so in its EXIF orientation, which every viewer, and the drawing's decoder, applies: the size it
+//!   shows at is [`ImageFile::shown_pixels`] (#19106). The orientation is read with the file, never
+//!   saved, so older drawings read as they were saved.
 //!
 //! The rules, beside the record's: a file is used; a placement names a file the drawing has, and is
 //! on one of its sheets, in a rectangle on paper with a size; at most [`MAX_IMAGES`] files of at most
@@ -25,11 +29,12 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::{MAX_IMAGE_PIXELS, MAX_SIDE_MM};
 use solidcraft_geom::title_block::{Cell, CellKind};
+use solidcraft_image_orientation::{Header, header, shown};
 
 use super::by_id::Record;
 use super::{Drawing, require};
 use crate::blob::Blob;
-use crate::canvas::{base64_decode, image_info};
+use crate::canvas::base64_decode;
 use crate::{DocError, Result, ids};
 
 /// The most image files a drawing may have.
@@ -49,10 +54,13 @@ pub struct ImageFile {
     pub id: u64,
     /// `png` or `jpeg`, as the file's header says.
     pub format: String,
-    /// Its width and height in pixels, as the file's header says.
+    /// Its width and height in pixels, as the file's header says: as stored, before its orientation.
     pub pixels: [u32; 2],
     /// The file's bytes.
     pub data: Blob,
+    /// The file's EXIF orientation, 1 to 8, as its header says: read with the file, never saved.
+    /// 0 until then, which shows the pixels as stored.
+    pub(crate) orientation: u8,
 }
 
 /// An image file's record: its file is the container's part it names (`part`), or, in an older
@@ -81,7 +89,7 @@ impl TryFrom<ImageRecord> for ImageFile {
                 .map(Blob::from)
                 .ok_or_else(|| DocError::Invalid(format!("image {}: its file isn't base64", ids::encode(record.id))))?,
         };
-        Ok(ImageFile { id: record.id, format: record.format, pixels: record.pixels, data })
+        Ok(ImageFile { id: record.id, format: record.format, pixels: record.pixels, data, orientation: 0 })
     }
 }
 
@@ -110,19 +118,24 @@ pub struct SheetImage {
 }
 
 /// What a file's bytes and header say it is, when its caps allow it. Nothing is decoded.
-fn file_info(bytes: &[u8]) -> Result<(&'static str, [u32; 2])> {
+fn file_info(bytes: &[u8]) -> Result<Header> {
     require(bytes.len() <= MAX_IMAGE_BYTES, || format!("the file is over {} MiB", MAX_IMAGE_BYTES >> 20))?;
-    let (format, pixels) = image_info(bytes).ok_or_else(|| DocError::Invalid("the file isn't a PNG or JPEG".into()))?;
-    let [w, h] = pixels;
+    let file = header(bytes).ok_or_else(|| DocError::Invalid("the file isn't a PNG or JPEG".into()))?;
+    let [w, h] = file.stored;
     require(u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS, || format!("the file has {w} by {h} pixels, over {MAX_IMAGE_PIXELS}"))?;
-    Ok((format, pixels))
+    Ok(file)
 }
 
 impl ImageFile {
     /// The image file of a file's `bytes`, when its caps allow it: nothing is decoded.
     pub fn from_file(id: u64, bytes: &[u8]) -> Result<ImageFile> {
-        let (format, pixels) = file_info(bytes)?;
-        Ok(ImageFile { id, format: format.into(), pixels, data: bytes.into() })
+        let file = file_info(bytes)?;
+        Ok(ImageFile { id, format: file.format.into(), pixels: file.stored, data: bytes.into(), orientation: file.orientation })
+    }
+
+    /// Its width and height in pixels as it shows, its EXIF orientation applied: what it is sized by.
+    pub fn shown_pixels(&self) -> [u32; 2] {
+        shown(self.pixels, self.orientation)
     }
 }
 
@@ -232,13 +245,15 @@ impl Drawing {
         require(on_paper && x0 < x1 && y0 < y1, || format!("its rectangle has a size and is at most {MAX_SIDE_MM} mm on paper"))
     }
 
-    /// Each image's bytes are the file its record says: what reading a drawing checks once, so that
-    /// nothing later trusts a size the file doesn't have.
-    pub(super) fn check_image_files(&self) -> Result<()> {
-        self.images.iter().try_for_each(|i| {
-            let (format, pixels) = file_info(&i.data).map_err(|e| DocError::Invalid(format!("image {}: {e}", ids::encode(i.id))))?;
-            require(format == i.format && pixels == i.pixels, || format!("image {}: its record and its file disagree", ids::encode(i.id)))
-        })
+    /// Each image's bytes are the file its record says, and each record learns its file's orientation:
+    /// what reading a drawing checks once, so that nothing later trusts a size the file doesn't have.
+    pub(super) fn read_image_files(&mut self) -> Result<()> {
+        for i in self.images.iter_mut() {
+            let file = file_info(&i.data).map_err(|e| DocError::Invalid(format!("image {}: {e}", ids::encode(i.id))))?;
+            require(file.format == i.format && file.stored == i.pixels, || format!("image {}: its record and its file disagree", ids::encode(i.id)))?;
+            Arc::make_mut(i).orientation = file.orientation;
+        }
+        Ok(())
     }
 }
 
@@ -352,6 +367,124 @@ pub(super) fn take_back(v: &mut serde_json::Value) {
     if !placed.is_empty() {
         top.insert("sheet_images".into(), Value::Array(placed));
     }
+}
+
+/// Typed equivalent of [`take_back`] for direct streaming deserialization (no whole-document
+/// `serde_json::Value` tree). Restores set-aside image fields before falling back to any legacy
+/// `images` / `sheet_images` lists so superseded legacy entries are never decoded first.
+pub(super) fn take_back_typed(
+    drawing: &mut Drawing,
+    legacy_images: Option<&serde_json::value::RawValue>,
+    legacy_sheet_images: Option<&serde_json::value::RawValue>,
+    image_files: Option<&serde_json::value::RawValue>,
+    placed_images: Option<&serde_json::value::RawValue>,
+    logo_cells: Option<&serde_json::value::RawValue>,
+) -> Result<()> {
+    let Some(files_raw) = image_files else {
+        if placed_images.is_some() {
+            return Err(DocError::Invalid(format!("unknown field `{PLACED}`")));
+        }
+        if logo_cells.is_some() {
+            return Err(DocError::Invalid(format!("unknown field `{LOGOS}`")));
+        }
+        if let Some(raw) = legacy_images {
+            drawing.images = serde_json::from_str(raw.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+        }
+        if let Some(raw) = legacy_sheet_images {
+            drawing.sheet_images = serde_json::from_str(raw.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+        }
+        return Ok(());
+    };
+    let sheet_ids: BTreeSet<u64> = drawing.sheets.iter().map(|s| s.id).collect();
+    let mut used: BTreeSet<u64> = BTreeSet::new();
+    let mut placed_out: Vec<Arc<SheetImage>> = Vec::new();
+    if let Some(raw) = placed_images
+        && let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
+    {
+        #[derive(Deserialize)]
+        struct SheetPeek {
+            #[serde(default)]
+            sheet: Option<String>,
+        }
+        for item in items {
+            let on_sheet = serde_json::from_str::<SheetPeek>(item.get())
+                .ok()
+                .and_then(|p| p.sheet)
+                .and_then(|s| ids::decode(&s))
+                .is_some_and(|id| sheet_ids.contains(&id));
+            if !on_sheet {
+                continue;
+            }
+            let placed: SheetImage = serde_json::from_str(item.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+            used.insert(placed.image);
+            placed_out.push(Arc::new(placed));
+        }
+    }
+    if let Some(raw) = logo_cells
+        && let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
+    {
+        #[derive(Deserialize)]
+        struct LogoPeek {
+            #[serde(default)]
+            sheet: Option<String>,
+            #[serde(default)]
+            cell: Option<String>,
+            #[serde(default)]
+            image: Option<String>,
+        }
+        for item in items {
+            let Ok(LogoPeek { sheet: Some(sheet_s), cell: Some(cell_name), image: Some(image_s) }) = serde_json::from_str(item.get()) else {
+                continue;
+            };
+            let Some(sheet_id) = ids::decode(&sheet_s) else { continue };
+            let Some(sheet) = drawing.sheets.iter_mut().find(|s| s.id == sheet_id) else { continue };
+            let has_text_cell = sheet
+                .title_block
+                .as_ref()
+                .and_then(|block| block.cells.iter().find(|c| c.name == cell_name))
+                .is_some_and(|c| matches!(c.kind, CellKind::Text(_)));
+            if !has_text_cell {
+                continue;
+            }
+            let image_id = ids::decode(&image_s).ok_or_else(|| DocError::Invalid(format!("invalid logo image id `{image_s}`")))?;
+            if let Some(CellKind::Text(text)) =
+                Arc::make_mut(sheet).title_block.as_mut().and_then(|block| block.cells.iter_mut().find(|c| c.name == cell_name)).map(|c| &mut c.kind)
+            {
+                text.image = Some(image_id);
+                used.insert(image_id);
+            }
+        }
+    }
+    let mut files_out: Vec<Arc<ImageFile>> = Vec::new();
+    if let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(files_raw.get()) {
+        #[derive(Deserialize)]
+        struct IdPeek {
+            #[serde(default)]
+            id: Option<String>,
+        }
+        for item in items {
+            let needed =
+                serde_json::from_str::<IdPeek>(item.get()).ok().and_then(|p| p.id).and_then(|s| ids::decode(&s)).is_some_and(|id| used.contains(&id));
+            if !needed {
+                continue;
+            }
+            let file: ImageFile = serde_json::from_str(item.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+            files_out.push(Arc::new(file));
+        }
+    }
+    if !files_out.is_empty() {
+        drawing.images = super::by_id::ById::default();
+        drawing.images.extend(files_out);
+    } else if let Some(raw) = legacy_images {
+        drawing.images = serde_json::from_str(raw.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+    }
+    if !placed_out.is_empty() {
+        drawing.sheet_images = super::by_id::ById::default();
+        drawing.sheet_images.extend(placed_out);
+    } else if let Some(raw) = legacy_sheet_images {
+        drawing.sheet_images = serde_json::from_str(raw.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// A file's own rules, from its record alone: what every edit keeps, without decoding it.

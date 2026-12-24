@@ -48,7 +48,7 @@ available. The Style guide link shows the bases and finished references.
 
 ## Change colours in one location
 
-Edit **`design/palette.toml`**: `accents` contains the light/dark ramps, `variants`
+Edit **`../../color/inputs/palette.toml`**: `accents` contains the light/dark ramps, `variants`
 the colour-vision overrides, and `icon-accents` the semantic defaults. `active-3`
 is the primary stroke. `source` hexes are stable artwork role identifiers; never
 change them to recolour an icon. Linked roles follow their referenced ramp entry.
@@ -70,6 +70,9 @@ and approvals. A stale page cannot overwrite a palette edited elsewhere.
 Explicit accents in `aliases.toml` take precedence. Use aliases when an accepted
 shape has two meanings: Sketch Scale is green, Solid Scale stays blue; Save As Mesh
 is yellow, general Export stays blue. Keep matching command and timeline ids.
+The lint refuses a master that draws the same picture as another one (the same
+elements and attributes, `<title>` and the names of ids aside, so a copy with its masks
+renamed counts too): make it an alias instead.
 Palette changes preserve accepted artwork and never update review hashes.
 
 ## Resource map
@@ -79,7 +82,7 @@ Palette changes preserve accepted artwork and never update review hashes.
 | `design/svg/model/` | Modelling, construction, Sketch, analysis and utility masters |
 | `design/svg/flat/`, `workspace/` | Monochrome controls and workspace masters |
 | `design/svg/small/` | Optical variants of the same ids, used at 24 px and below |
-| `design/palette.toml`, `aliases.toml` | Shared theme roles, weights and semantic aliases |
+| `../../color/inputs/palette.toml`, `aliases.toml` | Shared theme roles, weights and semantic aliases |
 | `design/review.json` | Owner acceptance hashes and current notes |
 | `design/references.toml` | Curated style references; does not control discovery |
 | `design/requested_icons.txt` | Sorted runtime requests and placeholder flags, checked by the Harness audit |
@@ -92,7 +95,7 @@ Palette changes preserve accepted artwork and never update review hashes.
 The look crate's `build.rs` (`crates/look/build.rs`) embeds the SVGs, palette and aliases as
 `solidcraft_look::icons::SET`; the kit's renderer parses and rasterises them for
 `icons::paint_icon`. The code-drawn glyphs are `crates/look/src/glyphs.rs`, `compass.rs` and
-`pointer.rs`; the app's marker and navigation cube artwork is `crates/ui-egui/src/icons/`. Neither
+`pointer.rs`; the app's marker and navigator artwork is `crates/ui-egui/src/icons/`. Neither
 is a command icon. Adding an icon still requires its registry or UI assignment and an application
 rebuild. Review status never controls rendering.
 

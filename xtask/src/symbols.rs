@@ -71,6 +71,7 @@ fn arch_name(arch: Architecture) -> Result<&'static str, String> {
         Architecture::X86_64 => Ok("x86_64"),
         Architecture::I386 => Ok("x86"),
         Architecture::Arm => Ok("arm"),
+        Architecture::Riscv64 => Ok("riscv64"),
         other => Err(format!("unsupported architecture {other:?}")),
     }
 }
@@ -170,18 +171,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn riscv64_matches_the_crash_reporters_target_arch() {
+        assert_eq!(arch_name(Architecture::Riscv64), Ok("riscv64"));
+    }
+
+    #[test]
     fn reads_this_test_executable() {
         let exe = std::env::current_exe().expect("the test executable");
         let bytes = std::fs::read(exe).expect("reads");
-        let index = index_from_object(&bytes, false).expect("parses");
+        let index = match index_from_object(&bytes, false) {
+            // An MSVC binary has no COFF symbol table (its names are in the .pdb), so it has no text
+            // symbols to index. Windows packages carry no index yet (docs/crash-reports.md), so an
+            // MSVC build checks only that this refusal is the one it gets.
+            Err(why) if cfg!(target_env = "msvc") && why == "the binary has no text symbols to index" => return,
+            parsed => parsed.expect("parses"),
+        };
         assert!(index.text_end > 0);
         assert!(index.symbols.iter().all(|symbol| symbol.address < index.text_end));
         assert!(index.symbols.windows(2).all(|pair| pair[0].address <= pair[1].address));
-        if cfg!(windows) && index.symbols.is_empty() {
-            // A Windows test binary with no COFF symbol table: the release job's index has one
-            // (packaging/windows/package.ps1 fails without it), so only the check is skipped here.
-            return;
-        }
         assert!(index.symbols.len() > 100, "{} text symbols", index.symbols.len());
     }
 

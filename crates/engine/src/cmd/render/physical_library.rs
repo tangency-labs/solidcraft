@@ -10,27 +10,40 @@ use solidcraft_doc::{
     render_resources::HdrId,
 };
 use std::{collections::BTreeSet, sync::OnceLock};
-const PROFILES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/render/physical/profiles.json"));
-const BINDINGS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/render/physical/bindings.json"));
-const CARDS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/render/physical/exports/native-cards.json"));
-const QUANTITIES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/render/physical/quantities.json"));
-const SOURCES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/render/physical/sources.json"));
+// Packed by the build script; `data` unpacks them once.
+const PROFILES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/profiles.json.z"));
+const BINDINGS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/bindings.json.z"));
+const CARDS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/exports/native-cards.json.z"));
+const QUANTITIES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/quantities.json.z"));
+const SOURCES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/sources.json.z"));
 struct Data {
     profiles: Value,
     bindings: Value,
     cards: Value,
     sources: Value,
+    profiles_sha256: HdrId,
+    cards_sha256: HdrId,
 }
 static DATA: OnceLock<std::result::Result<Data, String>> = OnceLock::new();
 fn data(command: &str) -> Result<&'static Data> {
     let parsed = DATA.get_or_init(|| {
+        let unpack = crate::packed_text::unpack;
+        let (profiles, bindings, cards) = (unpack(PROFILES)?, unpack(BINDINGS)?, unpack(CARDS)?);
+        let (quantities, sources) = (unpack(QUANTITIES)?, unpack(SOURCES)?);
         let parse = |source: &str| -> std::result::Result<Value, String> {
             if source.len() > 4 * 1024 * 1024 {
                 return Err("built-in physical source exceeds admission".into());
             }
             serde_json::from_str(source).map_err(|e| e.to_string())
         };
-        let data = Data { profiles: parse(PROFILES)?, bindings: parse(BINDINGS)?, cards: parse(CARDS)?, sources: parse(SOURCES)? };
+        let data = Data {
+            profiles: parse(&profiles)?,
+            bindings: parse(&bindings)?,
+            cards: parse(&cards)?,
+            sources: parse(&sources)?,
+            profiles_sha256: HdrId::of(profiles.as_bytes()),
+            cards_sha256: HdrId::of(cards.as_bytes()),
+        };
         for (value, key, maximum) in [
             (&data.profiles, "profiles", 256),
             (&data.bindings, "catalog", 1024),
@@ -44,7 +57,9 @@ fn data(command: &str) -> Result<&'static Data> {
                 return Err(format!("empty built-in physical collection {key}"));
             }
         }
-        for (name, source) in [("profiles.json", PROFILES), ("sources.json", SOURCES), ("bindings.json", BINDINGS), ("quantities.json", QUANTITIES)] {
+        for (name, source) in
+            [("profiles.json", &profiles), ("sources.json", &sources), ("bindings.json", &bindings), ("quantities.json", &quantities)]
+        {
             if data.cards["source_sha256"][name].as_str() != Some(HdrId::of(source.as_bytes()).to_string().as_str()) {
                 return Err(format!("physical native projection source hash mismatch: {name}"));
             }
@@ -134,7 +149,7 @@ pub(super) fn describe(id: &str) -> Result<Value> {
         items(&data.sources, "sources", command)?.iter().filter(|s| s["id"].as_str().is_some_and(|id| ids.contains(id))).collect::<Vec<_>>();
     Ok(json!({"kind":"physical_profiles","resource":profile,"projection":summary(profile,projection)["projection"],
         "native_projection":projection,"native_validation":validation,"sources":sources,
-        "receipts":{"profiles_sha256":HdrId::of(PROFILES.as_bytes()),"native_cards_sha256":HdrId::of(CARDS.as_bytes())},
+        "receipts":{"profiles_sha256":data.profiles_sha256,"native_cards_sha256":data.cards_sha256},
         "document_changed":false,"physical_assignment":false,"source_manifest_unchanged":true}))
 }
 /// Return the exact role/relation associations; never pick the first candidate.
@@ -222,6 +237,19 @@ pub(super) fn prepare(_s: &mut Session, params: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_packed_physical_references_unpack_to_their_source_files() {
+        for (name, packed, source) in [
+            ("profiles", PROFILES, include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/profiles.json"))),
+            ("bindings", BINDINGS, include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/bindings.json"))),
+            ("cards", CARDS, include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/exports/native-cards.json"))),
+            ("quantities", QUANTITIES, include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/quantities.json"))),
+            ("sources", SOURCES, include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/physical/sources.json"))),
+        ] {
+            assert!(crate::packed_text::unpack(packed).unwrap() == source, "{name} differs from its source");
+            assert!(crate::packed_text::unpack(&packed[..packed.len() / 2]).is_err(), "{name} cut in half");
+        }
+    }
     #[test]
     fn all_profiles_and_bindings_are_accessible_without_changing_a_design() {
         let mut s = Session::default();

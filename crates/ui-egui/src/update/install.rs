@@ -15,9 +15,12 @@
 //!   install adds `ALLUSERS=2 MSIINSTALLPERUSER=1`, so the update stays in the user's own context.
 //! - Windows portable `.zip` / standalone `.exe`: the running `solidcraft.exe` is renamed to
 //!   `solidcraft.exe.old` (Windows allows renaming a running executable), the new one takes its
-//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start.
-//! - macOS: the `.dmg` is verified and opened; the user drags the app to Applications. The
-//!   bundle is never replaced in place from the background.
+//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start. A
+//!   standalone `.exe` takes the new `solidcraft.exe` out of the portable zip (a smaller
+//!   download), or the release's raw `.exe` when it has no zip; its CLI is not added beside it.
+//! - macOS: the `.dmg` is verified and held until the user chooses Quit and update. The
+//!   disk image opens after SolidCraft exits, then the user drags the app to Applications.
+//!   The bundle is never replaced in place from the background (#18844).
 //! - Flatpak, Snap, `.deb`, `.rpm`, `.tar.gz`: never replaced; the window shows the command.
 
 use std::io::{Read, Write};
@@ -55,7 +58,8 @@ pub enum Method {
     Msi { per_user: bool },
     /// Swap the running executable (at this path) for the portable zip's one.
     PortableZip(PathBuf),
-    /// Swap the running executable (at this path) for the downloaded `.exe`.
+    /// Swap the running executable (at this path) for the downloaded `.exe`, or for the
+    /// `solidcraft.exe` in the downloaded portable zip.
     Exe(PathBuf),
     /// Open the downloaded disk image.
     Dmg,
@@ -81,8 +85,8 @@ pub enum Outcome {
     Restart(PathBuf),
     /// Start this installer (program, arguments) after SolidCraft exits.
     Installer(PathBuf, Vec<String>),
-    /// The disk image was opened for the user.
-    Opened(PathBuf),
+    /// A verified disk image, waiting until the user quits to open in Finder (#18844).
+    DmgReady(PathBuf),
 }
 
 /// `SHA256SUMS.txt` lines (`<hex>  <name>` or `<hex> *<name>`): the lowercase hex for `name`.
@@ -111,21 +115,53 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 
 /// The command that runs an installer, waits for it to finish and then starts `exe` (the
 /// installed program), so the app comes back after an update. Windows has no `wait && start` in
-/// a plain process spawn, so PowerShell does the waiting; the installer's exit code is ignored on
-/// purpose: when the user cancels it, the old version is still there to start.
-pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path) -> (PathBuf, Vec<String>) {
+/// a plain process spawn, so PowerShell does the waiting. The program starts whatever the
+/// installer returned (when it fails or is cancelled, the old version is still there to start),
+/// but the exit code is written to `result` first, so the next start can say why the version did
+/// not change (#33082: a failed update used to restart the old version without a word). Beside
+/// the code it writes the program file's time of last change after the installer, which ties the
+/// result to the program that attempt left: a later install of another version (the MSI run by
+/// hand) changes the file, and the old result is then dropped unread ([`take_install_result`]).
+pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path, result: &Path) -> (PathBuf, Vec<String>) {
     // PowerShell single-quoted string: only `'` needs doubling.
     let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
     // msiexec splits its command line itself, so an argument with spaces needs its own quotes.
     let list = args.iter().map(|a| if a.contains(' ') { q(&format!("\"{a}\"")) } else { q(a) }).collect::<Vec<_>>().join(",");
     let script = format!(
-        "Start-Process -FilePath {} -ArgumentList {list} -Wait; Start-Process -FilePath {}",
+        "$p = Start-Process -FilePath {} -ArgumentList {list} -Wait -PassThru; \
+         Set-Content -LiteralPath {} -Value ('{{0}} {{1}}' -f $p.ExitCode, (Get-Item -LiteralPath {}).LastWriteTimeUtc.Ticks); \
+         Start-Process -FilePath {}",
         q(&installer.to_string_lossy()),
+        q(&result.to_string_lossy()),
+        q(&exe.to_string_lossy()),
         q(&exe.to_string_lossy())
     );
     (
         PathBuf::from("powershell"),
         vec!["-NoProfile".into(), "-NonInteractive".into(), "-WindowStyle".into(), "Hidden".into(), "-Command".into(), script],
+    )
+}
+
+/// The quarantine mark a browser puts on a download (`com.apple.quarantine`), set on the disk
+/// image before Finder opens it. macOS carries it to the app dragged out of the image, so
+/// Gatekeeper checks that app's signature and notarization on its first launch, as it does for the
+/// same image downloaded from the website. `$2` is the image.
+const DMG_QUARANTINE: &str = "/usr/bin/xattr -w com.apple.quarantine \"0081;$(printf %x \"$(date +%s)\");SolidCraft;\" \"$2\" || exit 1";
+
+/// Start Finder only after the running process has fully exited. The native host spawns
+/// this detached helper during App::drop, while its own process may still hold the old app
+/// bundle open. Passing the path as an argument avoids interpreting it as shell source. The
+/// image is marked as downloaded ([`DMG_QUARANTINE`]) first; if it can't be, it is not opened.
+pub fn open_dmg_after_exit(dmg: &Path, parent_pid: u32) -> (PathBuf, Vec<String>) {
+    (
+        PathBuf::from("/bin/sh"),
+        vec![
+            "-c".into(),
+            format!("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; {DMG_QUARANTINE}; exec /usr/bin/open \"$2\""),
+            "solidcraft-dmg-update".into(),
+            parent_pid.to_string(),
+            dmg.to_string_lossy().to_string(),
+        ],
     )
 }
 
@@ -174,6 +210,9 @@ pub struct Net {
     pub get: super::HttpGet,
     pub download: HttpDownload,
     pub feed: Option<PathBuf>,
+    /// The organization's update feed (policy `UpdateFeedUrl`), the only place asked (GitHub is never asked while it is set).
+    pub feed_url: Option<String>,
+    pub cap: Option<semver::Version>,
 }
 
 /// GET `url` unless Cancel was pressed; check again after the response so a cancel during the
@@ -208,11 +247,28 @@ pub fn run(
     }
     // The release shown may be stale by now: install the newest one the feed names, or the one
     // shown when the feed can't be read.
-    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get)) {
-        Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
+    // The organization's feed is authoritative when it answers: its release is installed when it
+    // is newer than this build (even if older than the one shown: the administrator may have
+    // rolled back). A release the feed offered is never swapped for one from GitHub, which the
+    // organization has not approved and the user has not seen. When a feed is set and fails, the
+    // install fails with a plain message and GitHub is never asked. Only a release GitHub offered
+    // is refreshed from GitHub.
+    let (release, fallback) = match super::fetch_approved(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref(), net.cap.as_ref()) {
+        Ok(latest) if latest.from_feed => {
+            if !super::is_newer(&latest.tag, super::current_version()) {
+                return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag));
+            }
+            (latest, false)
+        }
+        Ok(_) if release.from_feed => (release.clone(), true),
+        Ok(latest) if super::approved(&latest, net.cap.as_ref()) && super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
+        Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed")),
         Err(_) => (release.clone(), true),
     };
+    if !super::approved(&release, net.cap.as_ref()) {
+        return Err(tr!("update.exceeds_approval").to_string());
+    }
     *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));
     if progress.cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
@@ -299,6 +355,17 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
             std::fs::rename(package, target).map_err(|e| format!("replacing {}: {e}", target.display()))?;
             Ok(Outcome::Restart(target.clone()))
         }
+        Method::Exe(exe) if is_zip(package) => {
+            let new = sibling(exe, ".new")?;
+            if !unzip_one(package, "solidcraft.exe", &new)? {
+                return Err("the portable zip has no solidcraft.exe".into());
+            }
+            let _ = std::fs::remove_file(package);
+            swap(exe, &new).inspect_err(|_| {
+                let _ = std::fs::remove_file(&new);
+            })?;
+            Ok(Outcome::Restart(exe.clone()))
+        }
         Method::Exe(exe) => {
             swap(exe, package)?;
             Ok(Outcome::Restart(exe.clone()))
@@ -339,7 +406,7 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
             }
             Ok(Outcome::Installer(PathBuf::from("msiexec"), args))
         }
-        Method::Dmg => Ok(Outcome::Opened(package.to_path_buf())),
+        Method::Dmg => Ok(Outcome::DmgReady(package.to_path_buf())),
     }
 }
 
@@ -367,6 +434,12 @@ pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
     // Not running: no need to keep the old one (the running exe's `.old` goes at next start).
     let _ = std::fs::remove_file(&old);
     Ok(())
+}
+
+/// Whether `path` starts like a zip archive (an `.exe` starts with `MZ`).
+fn is_zip(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == *b"PK\x03\x04"
 }
 
 /// Copy the zip entry whose file name is `name` (in any folder) to `to`. False: no such entry.
@@ -407,6 +480,63 @@ fn make_executable(path: &Path) -> Result<(), String> {
 #[cfg(not(unix))]
 fn make_executable(_: &Path) -> Result<(), String> {
     Ok(())
+}
+
+/// Where the Windows update of the program at `exe` writes the installer's exit code for that
+/// program's next start ([`relaunch_after`]). The name carries a digest of the program's path
+/// (case folded, as Windows paths are), so two installations side by side (one per user, one for
+/// all users) that share a temporary folder each read only their own result (#34881 review).
+pub fn install_result_file(exe: &Path) -> PathBuf {
+    std::env::temp_dir().join(format!("solidcraft-update-result-{:016x}.txt", path_digest(exe)))
+}
+
+/// FNV-1a over the lower-cased path: the same in the version that writes the result and the one
+/// that reads it, which `std`'s hashers do not promise.
+fn path_digest(path: &Path) -> u64 {
+    path.to_string_lossy().to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Why an update did not install, read from the installer's exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotInstalled {
+    /// Windows Installer was still busy with another installation (1618, `ERROR_INSTALL_ALREADY_RUNNING`),
+    /// as when an earlier attempt left `msiexec` running (#33082).
+    InstallerBusy,
+    /// Any other failure, with the installer's exit code.
+    Failed(i32),
+}
+
+/// The meaning of a Windows Installer exit code for the user: `None` when the update installed
+/// (0; 3010 and 1641 also install, with a restart of Windows pending or started) or when the user
+/// cancelled it (1602), since both need no message.
+pub fn not_installed(code: i32) -> Option<NotInstalled> {
+    match code {
+        0 | 1602 | 1641 | 3010 => None,
+        1618 => Some(NotInstalled::InstallerBusy),
+        other => Some(NotInstalled::Failed(other)),
+    }
+}
+
+/// At start: the exit code a previous Windows update left in `file`, read once (the file is
+/// deleted, so the message is shown at one start only). `None` when there is no readable code,
+/// when the file cannot be deleted (its message would then come back at every start), and when
+/// the program at `exe` is no longer the file that attempt left (its recorded time of last change
+/// differs): the result then speaks of a version that was replaced since (#34881 review).
+pub fn take_install_result(file: &Path, exe: &Path) -> Option<i32> {
+    let text = std::fs::read_to_string(file).ok()?;
+    std::fs::remove_file(file).ok()?;
+    let mut parts = text.split_whitespace();
+    let code = parts.next()?.parse().ok()?;
+    let stamp: u64 = parts.next()?.parse().ok()?;
+    (parts.next().is_none() && file_ticks(exe) == Some(stamp)).then_some(code)
+}
+
+/// A file's time of last change in .NET ticks (100 ns since 0001-01-01 UTC), the unit of
+/// PowerShell's `LastWriteTimeUtc.Ticks`; NTFS keeps the same 100 ns resolution.
+pub(super) fn file_ticks(path: &Path) -> Option<u64> {
+    const UNIX_EPOCH_TICKS: u64 = 621_355_968_000_000_000;
+    let since = std::fs::metadata(path).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_nanos() / 100).ok()?.checked_add(UNIX_EPOCH_TICKS)
 }
 
 /// At start: delete the executable a previous update moved aside (`solidcraft.exe.old`).

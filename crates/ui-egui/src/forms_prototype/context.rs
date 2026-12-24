@@ -31,12 +31,23 @@ pub(super) struct State {
     ready: Option<u64>,
     pending: Option<Pending>,
     pub entries: Vec<Entry>,
+    /// The edited Form's bodies as the features after it leave them (a join, a fillet), drawn
+    /// as edges only: a ghost of the result, never picked and never hiding the cage.
+    pub ghosts: Vec<Arc<Mesh>>,
+    /// The ghosts being built beside the context, for the context key they were asked for.
+    ghost_job: Option<(u64, std::sync::mpsc::Receiver<Vec<Arc<Mesh>>>)>,
     pub error: Option<String>,
     pub version: u64,
+}
+/// Source pickers need the design back: Match, Surface and Pipe for the duration of their tool,
+/// Make Symmetric while its mirror face is picked.
+pub(super) fn isolated(app: &SolveApp) -> bool {
+    !tool_panel::matching(app) && !tool_panel::picking_mirror_face(app) && app.session.forms_prototype.as_ref().is_some_and(|form| form.isolated)
 }
 pub(super) fn key(app: &SolveApp) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     tool_panel::matching(app).hash(&mut hash);
+    isolated(app).hash(&mut hash);
     (Arc::as_ptr(&app.session.doc) as usize).hash(&mut hash);
     app.session.visibility.hidden_bodies.hash(&mut hash);
     app.session.visibility.hidden_occurrences.hash(&mut hash);
@@ -66,7 +77,7 @@ pub(super) fn complete(app: &SolveApp) -> bool {
     app.forms_prototype.context.ready == Some(key(app)) && app.forms_prototype.context.error.is_none()
 }
 pub(super) fn busy(app: &SolveApp) -> bool {
-    app.forms_prototype.context.pending.is_some()
+    !isolated(app) && app.forms_prototype.context.pending.is_some()
 }
 fn source(session: &Session) -> Arc<doc::ModelState> {
     session.forms_prototype.as_ref().and_then(|f| f.editing_feature).map_or_else(|| session.model.state(), |id| session.model.state_before(id))
@@ -77,9 +88,12 @@ const BROWSER_LIMIT: &str = "forms.context.browser_limit";
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_simple_body(body: &doc::kernel::Body) -> bool {
-    use solidcore_record::brep::{Curve, Curve2, Loop, Surface};
+    use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 
-    let record = body.record();
+    // A body whose kernel gives no record (the stub kernel's) is not one the browser can take.
+    let Ok(record) = body.try_record() else {
+        return false;
+    };
     !body.is_mesh()
         && record.faces.len() <= 12
         && record.edges.len() <= 32
@@ -94,6 +108,33 @@ fn browser_simple_body(body: &doc::kernel::Body) -> bool {
                 }))
         })
         && record.edges.iter().all(|edge| edge.nurbs.is_none() && matches!(edge.curve, Curve::Line { .. }))
+}
+
+/// Ghosts: when later features changed what the edited Form made (a join, a fillet), its bodies
+/// as they end up, so the edit can be judged against the finished part.
+/// The browser builds the context on the window's thread and shows no ghosts.
+#[cfg(not(target_arch = "wasm32"))]
+fn ghosts(session: &Session) -> Result<Vec<Arc<Mesh>>, String> {
+    let mut ghosts = Vec::new();
+    if let Some(edited) = session.forms_prototype.as_ref().and_then(|f| f.editing_feature)
+        && let Some(result) = session.model.result(edited)
+        && !Arc::ptr_eq(&result.state, &session.model.state())
+    {
+        let mut document = session.doc.as_ref().clone();
+        for occurrence in &mut document.occurrences {
+            if let Some(transform) = session.pending_moves.get(&occurrence.id) {
+                occurrence.transform = *transform;
+            }
+        }
+        // Every finished body holding a face the Form made, found by where its faces came from
+        // (the trace a face's double-click follows), not by name: a Form joined as a tool into
+        // another body, or split in two, is still ghosted whole.
+        let finished = doc::world_state(&document, &session.model.state()).map_err(|e| e.to_string())?;
+        for body in finished.bodies.iter().filter(|b| super::made_by(b, edited) && session.body_visible(&b.name)) {
+            ghosts.push(context_mesh(body)?);
+        }
+    }
+    Ok(ghosts)
 }
 
 fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -> Result<Vec<Entry>, String> {
@@ -251,6 +292,7 @@ fn browser_mesh_fits(mesh: &Mesh, triangles: usize, edge_points: usize) -> bool 
 
 pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     let matching = tool_panel::matching(app);
+    let hide = isolated(app);
     let requested = key(app);
     let tolerance = controls::tolerance(app).unwrap_or(0.01);
     let other = app.forms_prototype.other_preview;
@@ -260,9 +302,23 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         state._parts = app.session.forms_prototype.iter().flat_map(|f| f.parts.values().map(|p| p.definition.clone())).collect();
         state.desired = Some(requested);
         state.entries.clear();
+        state.ghosts.clear();
         state.error = None;
         state.ready = None;
         state.version = state.version.wrapping_add(1);
+    }
+    if let Some((key, job)) = &state.ghost_job {
+        match job.try_recv() {
+            Ok(ghosts) => {
+                if *key == requested {
+                    state.ghosts = ghosts;
+                    state.version = state.version.wrapping_add(1);
+                }
+                state.ghost_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => state.ghost_job = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
     if let Some(pending) = &state.pending {
         let result = match pending.done.try_recv() {
@@ -287,6 +343,13 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             state.pending = None;
         }
     }
+    // An empty context is immediately valid for exact picks. Keep draining
+    // any older request above, but never install it over the isolated view.
+    if hide {
+        state.ready = Some(requested);
+        state.requested = Some(requested);
+        return;
+    }
     if state.pending.is_some() || state.requested == Some(requested) {
         return;
     }
@@ -304,8 +367,12 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (ghost_tx, ghost_rx) = std::sync::mpsc::channel();
+        state.ghost_job = Some((requested, ghost_rx));
         let wake = ctx.clone();
         match std::thread::Builder::new().name("form-context-preview".into()).spawn(move || {
+            // A ghost that can't be built is left out: the context still shows.
+            let _ = ghost_tx.send(ghosts(&session).unwrap_or_default());
             let _ = tx.send(build(session, other, tolerance, matching));
             wake.request_repaint();
         }) {
@@ -335,6 +402,14 @@ pub(super) fn retained_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
         .iter()
         .filter(move |entry| !entry.name.as_ref().is_some_and(|name| combined.is_some_and(|preview| preview.replaced.contains(name))))
 }
+/// The context the main view does not draw itself, so Form mode draws it with the cage: the
+/// staged parts (pieces split off by Unweld, the other objects of an import as New Body) and the
+/// other Form previewed beside this one. The named entries are the design's bodies, which the
+/// main view draws.
+pub(super) fn drawn_with_form(app: &SolveApp) -> impl Iterator<Item = &Entry> {
+    retained_entries(app).filter(|entry| entry.name.is_none())
+}
+#[cfg(test)]
 pub(super) fn render_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
     retained_entries(app).chain(
         combine_preview::ready(app)
@@ -351,66 +426,38 @@ pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64
         let Some((hit, _)) = entry.index.as_ref().and_then(|index| index.face_hit(&entry.mesh, origin, direction)) else { return false };
         // Only arithmetic roundoff at a coincident hit is allowed, independent of fit
         // tolerance, camera pixel size or a world-space geometry/display lift.
-        solidcraft_kernel::services::forms_view_queries::occludes(origin, depth, hit)
+        solidcraft_kernel::form_maths::occludes(origin, depth, hit)
     })
 }
 
-pub(super) fn append(app: &SolveApp, scene: &mut GpuScene) {
-    let tokens = Tokens::get();
-    let edge = scene.color(tokens.body_edge.to_array());
-    for entry in render_entries(app) {
-        let color = scene.color(entry.display_color(&tokens).to_array());
-        for triangle in entry.mesh.triangle_indices() {
-            for &id in triangle {
-                if let (Some(p), Some(n)) = (entry.mesh.positions.get(id as usize), entry.mesh.normals.get(id as usize)) {
-                    scene.tri(p.to_f32(), n.to_f32(), color);
-                }
-            }
-        }
-        for (i, curve) in entry.mesh.edges.iter().enumerate() {
-            if !entry.mesh.edge_visible(i) {
-                continue;
-            }
-            for pair in curve.windows(2) {
-                scene.line(pair[0].to_f32(), pair[1].to_f32(), edge, 1.0, false);
-            }
-        }
-    }
-}
 pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
-    json!({"bodies":app.forms_prototype.context.entries.len(),"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
+    let mut ghost_bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+    for p in app.forms_prototype.context.ghosts.iter().flat_map(|mesh| mesh.positions.iter()) {
+        ghost_bounds.add(*p);
+    }
+    let ghost_bounds = (!ghost_bounds.is_empty())
+        .then_some([[ghost_bounds.min.x, ghost_bounds.min.y, ghost_bounds.min.z], [ghost_bounds.max.x, ghost_bounds.max.y, ghost_bounds.max.z]]);
+    json!({"bodies":app.forms_prototype.context.entries.len(),"isolated":isolated(app),"ghosts":app.forms_prototype.context.ghosts.len(),"ghost_bounds":ghost_bounds,"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the context and its ghosts to be built (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    let state = &mut app.forms_prototype.context;
+    if let Some((_, ghosts)) = state.ghost_job.as_mut() {
+        super::wait_for_answer(ghosts);
+    }
+    if let Some(pending) = state.pending.as_mut() {
+        super::wait_for_answer(&mut pending.done);
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn in_flight(app: &SolveApp) -> bool {
+    app.forms_prototype.context.pending.is_some() || app.forms_prototype.context.ghost_job.is_some()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn context_draws_protected_sharp_seams_and_hides_unprotected_seams() {
-        let mut app = SolveApp::new(Default::default(), Default::default());
-        let mesh = Mesh {
-            edges: vec![vec![Vec3::ZERO, Vec3::X], vec![Vec3::ZERO, Vec3::Y]],
-            seams: vec![true, true],
-            sharp_edges: vec![true, false],
-            ..Default::default()
-        };
-        app.forms_prototype.context.entries.push(Entry {
-            name: None,
-            index: None,
-            mesh: Arc::new(mesh),
-            color: None,
-            exact: None,
-            detached_companion: false,
-        });
-        let mut protected = GpuScene::default();
-        append(&app, &mut protected);
-        assert!(!protected.lines.is_empty());
-        let entry = &mut app.forms_prototype.context.entries[0];
-        Arc::make_mut(&mut entry.mesh).sharp_edges[0] = false;
-        let mut unprotected = GpuScene::default();
-        append(&app, &mut unprotected);
-        assert!(unprotected.lines.is_empty());
-    }
 
     #[test]
     fn browser_context_admits_small_planar_sources_and_bounds_index_inputs() {
@@ -425,6 +472,104 @@ mod tests {
         assert!(browser_mesh_fits(&mesh, 0, 0));
         assert!(!browser_mesh_fits(&mesh, 16_384, 0));
         assert!(!browser_mesh_fits(&mesh, 0, 32_768));
+    }
+
+    #[test]
+    fn independent_form_ignores_late_context_and_restores_the_original_visibility() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        for name in ["Visible", "Hidden"] {
+            app.session.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":name,"operation":"new"})).unwrap();
+        }
+        app.session.execute("browser.visibility", &json!({"items":["Hidden"],"visible":false})).unwrap();
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","size":4})).unwrap();
+        let ctx = egui::Context::default();
+        let old = key(&app);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let entries = build(app.session.scratch(), None, 0.05, false).unwrap();
+        assert_eq!(entries.len(), 1);
+        app.forms_prototype.context.pending = Some(Pending { key: old, done: rx });
+        app.session.execute("form.prototype.isolate", &json!({"isolated":true})).unwrap();
+        tick(&mut app, &ctx);
+        assert!(complete(&app) && !busy(&app));
+        tx.send(Ok(entries)).unwrap();
+        tick(&mut app, &ctx);
+        assert!(complete(&app) && render_entries(&app).next().is_none());
+        app.session.execute("form.prototype.isolate", &json!({"isolated":false})).unwrap();
+        assert_eq!(key(&app), old);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(build(app.session.scratch(), None, 0.05, false).unwrap())).unwrap();
+        app.forms_prototype.context.pending = Some(Pending { key: old, done: rx });
+        app.forms_prototype.context.requested = Some(old);
+        tick(&mut app, &ctx);
+        assert!(complete(&app));
+        assert_eq!(render_entries(&app).filter_map(|e| e.name.as_deref()).collect::<Vec<_>>(), ["Visible"]);
+        app.session.execute("form.prototype.close", &json!({})).unwrap();
+        assert!(app.session.body_visible("Visible"));
+        assert!(!app.session.body_visible("Hidden"));
+    }
+
+    #[test]
+    fn independent_form_can_be_isolated_and_detached_from_the_panel() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        h.frames(3);
+        let search = egui::Id::unique("sc_ribbon_search");
+        assert!(h.ctx.data(|data| data.get_temp::<egui::Rect>(search)).is_some());
+        let body = h.app.session.model.state().bodies[0].body.clone();
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        h.app.run("form.surface", json!({"body":"Support","face":top})).unwrap();
+        h.frames(5);
+        // Form mode is a contextual environment that keeps the ribbon (#33306, #33352), so its search box stays.
+        assert!(h.ctx.data(|data| data.get_temp::<egui::Rect>(search)).is_some());
+        // The card's rows move when a Form background job (the context, the CAD preview) lands, so
+        // a click waits until the button has stayed put for a few frames with nothing pending.
+        let click = |h: &mut crate::scenario::Harness, handle: &str| {
+            let mut still = 0;
+            for _ in 0..500 {
+                let before = crate::scenario::handle_at(handle);
+                h.frames(1);
+                let quiet = !busy(&h.app) && !live_cad::busy(&h.app) && !combine_preview::busy(&h.app) && !curves::busy(&h.app);
+                if before.is_some() && crate::scenario::handle_at(handle) == before && quiet {
+                    still += 1;
+                    if still == 3 {
+                        break;
+                    }
+                } else {
+                    still = 0;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            let p = crate::scenario::handle_at(handle).unwrap();
+            h.call("ui.click", json!({"x":p.x,"y":p.y}));
+            h.frames(3);
+        };
+        assert!(crate::scenario::handle_at("forms_insert_edge").is_none());
+        click(&mut h, "forms_isolate");
+        assert!(isolated(&h.app) && complete(&h.app));
+        assert_eq!(render_entries(&h.app).count(), 0);
+        assert!(h.app.session.body_visible("Support"));
+        click(&mut h, "forms_surface_settings");
+        assert!(!isolated(&h.app), "a source picker must see the support");
+        tool_panel::cancel(&mut h.app);
+        h.frames(5);
+        assert!(isolated(&h.app));
+        click(&mut h, "forms_detach_surface");
+        assert!(isolated(&h.app));
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().profile.is_none());
+        assert!(crate::scenario::handle_at("forms_insert_edge").is_some());
+        assert!(crate::scenario::handle_at("forms_insert_points").is_some());
+        assert_eq!(controls::commit_params(&h.app).unwrap()["operation"], "new");
+        click(&mut h, "forms_insert_edge");
+        assert!(tools::active(&h.app));
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert!(!tools::active(&h.app));
+        assert!(crate::scenario::handle_at("forms_detach_surface").is_some());
+        assert!(crate::scenario::handle_at("forms_insert_edge").is_none());
+        click(&mut h, "forms_isolate");
+        assert!(!isolated(&h.app));
+        assert!(h.app.session.body_visible("Support"));
     }
 
     #[test]
@@ -512,6 +657,18 @@ mod tests {
                 assert!(surface::visible(&app, &above, point));
                 assert_eq!(surface::nearest_with(&app, &above, above.to_screen(point).unwrap(), Pick::Vertex), Some(Element::Vertex(id)));
             }
+            // The edit-only switch removes the same occluder for drawing and picking
+            // without changing the support's visibility in the document.
+            app.session.execute("form.prototype.isolate", &json!({"isolated":true})).unwrap();
+            tick(&mut app, &ctx);
+            assert!(complete(&app) && app.session.body_visible("Support"));
+            assert_eq!(render_entries(&app).count(), 0);
+            draw(&mut app, &bottom);
+            for (id, point) in [5, 6].into_iter().zip(points) {
+                assert!(app.forms_prototype.projected.iter().any(|&(i, _, _)| i == id));
+                assert_eq!(surface::nearest_with(&app, &bottom, bottom.to_screen(point).unwrap(), Pick::Vertex), Some(Element::Vertex(id)));
+            }
+            app.session.execute("form.prototype.isolate", &json!({"isolated":false})).unwrap();
             // Toggle the actual source body rather than bypassing the visibility predicate.
             app.session.execute("browser.visibility", &json!({"items":["Support"],"visible":false})).unwrap();
             app.forms_prototype.context.entries = build(app.session.scratch(), None, 0.01, false).unwrap();
@@ -581,6 +738,43 @@ mod tests {
         assert!(app.forms_prototype.context.pending.is_some());
         assert!(!complete(&app));
         assert_eq!(build(app.session.scratch(), None, 0.05, false).unwrap().len(), 1);
+    }
+    /// The main view draws the design's bodies; a part Unweld stages (or a multi-object import
+    /// as New Body) is in no body of the design, so Form mode's scene draws it with the cage, all
+    /// of its triangles, and none of the named bodies the main view already draws.
+    #[test]
+    fn staged_parts_are_drawn_with_the_form_in_the_main_view() {
+        let mut app = fixture();
+        preview_split(&mut app);
+        app.forms_prototype.context.entries = build(app.session.scratch(), None, 0.05, false).unwrap();
+        assert!(app.forms_prototype.context.entries.iter().any(|entry| entry.name.is_some()), "the design's box is context too");
+        let staged: usize = drawn_with_form(&app).map(|entry| entry.mesh.triangle_indices().len()).sum();
+        assert!(staged > 0, "Unweld stages a part");
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        let proj = crate::viewport::projection(&app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        // `GpuScene::tri` adds one corner: a triangle is three of them.
+        let corner_bytes = {
+            let mut one = GpuScene::default();
+            let color = one.color(Tokens::get().body.to_array());
+            one.tri([0.0; 3], [0.0, 0.0, 1.0], color);
+            one.tris.len()
+        };
+        let drawn = |app: &mut SolveApp| {
+            super::super::view_scene(app, &proj);
+            app.preview.slot.lock().unwrap().clone().unwrap().tris.len() / corner_bytes / 3
+        };
+        let with_parts = drawn(&mut app);
+        app.forms_prototype.context.entries.clear();
+        app.forms_prototype.context.version += 1;
+        let without = drawn(&mut app);
+        assert_eq!(with_parts - without, staged, "the staged part's triangles are in the Form's scene");
     }
     #[test]
     fn a_late_companion_preview_cannot_return_after_cancel() {

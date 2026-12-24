@@ -5,11 +5,55 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn form_checkbox_hit_target_fits_an_overwide_scroll_body() {
+    frame(&context(), vec![], |ui| {
+        ui.set_width(502.0);
+        let mut visible = ui.available_rect_before_wrap();
+        visible.set_width(305.0);
+        ui.set_clip_rect(visible);
+        let response = form_checkbox_with_help(ui, "Flip vertical", false, None);
+        assert!(visible.contains_rect(response.rect), "{visible:?} excludes {:?}", response.rect);
+        assert!((response.rect.width() - 305.0).abs() < 0.1);
+    });
+}
+
+#[test]
+fn suggestion_popup_uses_the_screen_width_for_long_names() {
+    use crate::choice::suggestion_width;
+
+    assert_eq!(suggestion_width(120.0, 230.0, 810.0, 1200.0, 12.0), 810.0);
+    assert_eq!(suggestion_width(120.0, 230.0, 810.0, 400.0, 12.0), 388.0);
+    assert_eq!(suggestion_width(120.0, 230.0, 80.0, 1200.0, 12.0), 230.0);
+
+    let ctx = context();
+    let name = format!("Mount_{}_Left", "long_parameter_".repeat(7));
+    let t = solidcraft_theme::Tokens::get();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 400.0));
+    let anchor = egui::Rect::from_min_size(egui::pos2(1040.0, 50.0), egui::vec2(120.0, 28.0));
+    let id = egui::Id::unique("long_parameter_popup");
+    for _ in 0..3 {
+        raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            popup_list(
+                ui.ctx(),
+                id,
+                anchor,
+                Some(0),
+                &[PopupOption { text: &name, detail: "10 mm", kind: "Parameter", color: t.form_ink }],
+                "Choose",
+            );
+        });
+    }
+    let rect = registry::rect_of("dialog:suggestions").unwrap();
+    assert!(rect.width() > t.form_card_width * 2.5, "long name should outgrow the old fixed cap: {rect:?}");
+    assert!(rect.left() >= screen.left() && rect.right() <= screen.right() + 1.0, "popup remains on screen: {rect:?}");
+}
+
+#[test]
 fn swatch_picker_filters_titles_and_selects_original_option_indices() {
     let ctx = context();
     let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(137, 61, 23)), Default::default());
     let titles = vec!["Oak".into(), "Walnut".into(), "White oak".into()];
-    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); 3];
+    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.resolution_vec2())); 3];
     let mut chosen = None;
     let mut draw = |ui: &mut Ui| {
         row(ui, "Finish", |ui| {
@@ -47,7 +91,7 @@ fn swatch_picker_preview_keeps_the_tiles_in_place_when_an_option_is_highlighted(
     let ctx = context();
     let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(20, 90, 160)), Default::default());
     let titles = vec!["Elbow".into(), "Tee".into(), "Cap".into()];
-    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); 3];
+    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.resolution_vec2())); 3];
     let mut chosen = None;
     let mut draw = |ui: &mut Ui| {
         row(ui, "Part", |ui| {
@@ -88,7 +132,7 @@ fn swatch_picker_search_shows_results_under_the_search_box_and_label_ends() {
     let titles: Vec<String> = ["Coude 90° à coller d25", "Vanne à bille FIP VEEIV d25", "Vanne à bille FIP VEEIV d32", "Vanne à bille FIP VEEIV d40"]
         .map(String::from)
         .to_vec();
-    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); titles.len()];
+    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.resolution_vec2())); titles.len()];
     let mut chosen = None;
     let mut draw = |ui: &mut Ui| {
         row(ui, "Piece", |ui| {

@@ -31,7 +31,9 @@ pub static COMMANDS: &[CommandSpec] = &[
              log?, screenshot?: bool (default true); design?, crash?: bool (default false). Files a problem report on \
              tickets.solidcraft.io for the person: the app gathers what the report dialog would, sends it as a draft and opens it \
              in their browser to review and file. Ask the person first. design and crash are never sent on an agent's word: \
-             asking for them shows the report dialog for the person to tick them. Returns {report, status, message?, url?, ticket?, \
+             the design goes when the person left the report dialog's model box ticked (their saved choice; design omitted \
+             follows it, design: false leaves it out); otherwise asking for it, or for crash, shows the report dialog for the \
+             person to tick them. Returns {report, status, message?, url?, ticket?, \
              dropped?}; follow it with diagnostics.report_issue_status. Needs the SolidCraft app (not headless)",
         ),
     CommandSpec::new("diagnostics.report_issue_status", "Report Status", crate::checked!("diagnostics.report_issue_status", report_issue_status))
@@ -100,7 +102,10 @@ pub static COMMANDS: &[CommandSpec] = &[
              from now on: after every sweep, boolean and blend (each_step), once on the bodies each feature makes or changes \
              (each_feature, the default; a body it refuses still fails its feature, with the check's reason), or never (off, \
              experimental). Results already there stand until their features are computed again (timeline.compute_all). \
-             The app's preference of the same name sets it. Returns {mode, previous}",
+             The app's preference of the same name sets it. prove?: bool (default false: check the bodies now, proving the faces \
+             built with Certify Geometry off first, and finding bodies two of whose faces cross: an edge that runs through the \
+             inside of a face). Returns {mode, previous, proved?: {bodies, proved, checked, unchecked, not_proved}, crossings?: \
+             [{body, edge, face, at}]}",
         ),
     CommandSpec::new("diagnostics.crash_test", "Crash Test", crate::checked!("diagnostics.crash_test", crash_test))
         .any_part()
@@ -199,8 +204,48 @@ fn validation(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(mode) = mode {
         s.set_validation(mode);
     }
-    let out = crate::schema::diagnostics::ValidationReply { mode: s.validation().into(), previous: previous.into() };
+    let (proved, crossings) = match p.get("prove") {
+        None | Some(Value::Null | Value::Bool(false)) => (None, None),
+        Some(Value::Bool(true)) => (Some(prove_bodies(s, cmd)?), Some(crossing_bodies(s, cmd)?)),
+        Some(_) => return Err(bad(cmd, "`prove` must be true or false")),
+    };
+    let out = crate::schema::diagnostics::ValidationReply { mode: s.validation().into(), previous: previous.into(), proved, crossings };
     serde_json::to_value(out).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
+}
+
+/// Proves the faces every body of the design was built with Certify Geometry off
+/// ([`solidcraft_kernel::Body::prove`]), as a check of the bodies asks first.
+fn prove_bodies(s: &Session, cmd: &str) -> Result<crate::schema::diagnostics::FacesProved> {
+    use solidcraft_kernel::rigor::Certainty;
+    let mut out = crate::schema::diagnostics::FacesProved::default();
+    for b in &s.model.state().bodies {
+        if b.body.unchecked_faces().is_empty() {
+            continue;
+        }
+        let proof = b.body.prove(None).map_err(|e| bad(cmd, format!("{}: {e}", b.name)))?;
+        out.bodies += 1;
+        out.proved += proof.count(Certainty::Proved);
+        out.checked += proof.count(Certainty::Checked);
+        let unchecked = proof.count(Certainty::Unchecked);
+        out.unchecked += unchecked;
+        if unchecked > 0 {
+            out.not_proved.push(b.name.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Each body of the design two of whose faces cross ([`solidcraft_kernel::crossing`]: an edge
+/// runs through the inside of a face), with the first such edge found. Asked for here, not after
+/// every feature: it costs a solve for each edge lying against a face it does not bound.
+fn crossing_bodies(s: &Session, cmd: &str) -> Result<Vec<crate::schema::diagnostics::BodyCrossing>> {
+    let mut out = Vec::new();
+    for b in &s.model.state().bodies {
+        if let Some(c) = solidcraft_kernel::crossing(&b.body).map_err(|e| bad(cmd, format!("{}: {e}", b.name)))? {
+            out.push(crate::schema::diagnostics::BodyCrossing { body: b.name.clone(), edge: c.edge, face: c.face, at: c.at });
+        }
+    }
+    Ok(out)
 }
 
 /// Rows `diagnostics.profile` returns at most.

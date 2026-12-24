@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="920" height="430" viewBox="0 0 920 430">
+  <title>curves-on-each-other</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="920" height="430" fill="#ffffff"/>
+    <text transform="matrix(1 0 0 1 40 34)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">Curves that lie on each other in a view</tspan></text>
+    <text transform="matrix(1 0 0 1 40 78)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">One part placed five times along a line</tspan></text>
+    <line x1="170" y1="100" x2="170" y2="330" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="5 4"/>
+    <ellipse cx="170" cy="300" rx="90" ry="22" fill="#f0f0f0" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <ellipse cx="170" cy="258" rx="90" ry="22" fill="#f0f0f0" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <ellipse cx="170" cy="216" rx="90" ry="22" fill="#f0f0f0" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <ellipse cx="170" cy="174" rx="90" ry="22" fill="#f0f0f0" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <ellipse cx="170" cy="132" rx="90" ry="22" fill="#f0f0f0" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 184 108)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">the direction of view</tspan></text>
+    <line x1="180" y1="104" x2="170" y2="104" fill="none" stroke="#555555" stroke-width="0.75" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 40 368)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Each rim is its own curve.</tspan></text>
+    <text transform="matrix(1 0 0 1 400 78)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">In the view: five curves in one place</tspan></text>
+    <circle cx="520" cy="215" r="100" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <circle cx="620" cy="215" r="2.2" fill="#000000"/>
+    <circle cx="618.481" cy="232.365" r="2.2" fill="#000000"/>
+    <circle cx="613.969" cy="249.202" r="2.2" fill="#000000"/>
+    <circle cx="606.603" cy="265" r="2.2" fill="#000000"/>
+    <circle cx="596.604" cy="279.279" r="2.2" fill="#000000"/>
+    <circle cx="584.279" cy="291.604" r="2.2" fill="#000000"/>
+    <circle cx="570" cy="301.603" r="2.2" fill="#000000"/>
+    <circle cx="554.202" cy="308.969" r="2.2" fill="#000000"/>
+    <circle cx="537.365" cy="313.481" r="2.2" fill="#000000"/>
+    <circle cx="520" cy="315" r="2.2" fill="#000000"/>
+    <circle cx="502.635" cy="313.481" r="2.2" fill="#000000"/>
+    <circle cx="485.798" cy="308.969" r="2.2" fill="#000000"/>
+    <circle cx="470" cy="301.603" r="2.2" fill="#000000"/>
+    <circle cx="455.721" cy="291.604" r="2.2" fill="#000000"/>
+    <circle cx="443.396" cy="279.279" r="2.2" fill="#000000"/>
+    <circle cx="433.397" cy="265" r="2.2" fill="#000000"/>
+    <circle cx="426.031" cy="249.202" r="2.2" fill="#000000"/>
+    <circle cx="421.519" cy="232.365" r="2.2" fill="#000000"/>
+    <circle cx="420" cy="215" r="2.2" fill="#000000"/>
+    <circle cx="421.519" cy="197.635" r="2.2" fill="#000000"/>
+    <circle cx="426.031" cy="180.798" r="2.2" fill="#000000"/>
+    <circle cx="433.397" cy="165" r="2.2" fill="#000000"/>
+    <circle cx="443.396" cy="150.721" r="2.2" fill="#000000"/>
+    <circle cx="455.721" cy="138.396" r="2.2" fill="#000000"/>
+    <circle cx="470" cy="128.397" r="2.2" fill="#000000"/>
+    <circle cx="485.798" cy="121.031" r="2.2" fill="#000000"/>
+    <circle cx="502.635" cy="116.519" r="2.2" fill="#000000"/>
+    <circle cx="520" cy="115" r="2.2" fill="#000000"/>
+    <circle cx="537.365" cy="116.519" r="2.2" fill="#000000"/>
+    <circle cx="554.202" cy="121.031" r="2.2" fill="#000000"/>
+    <circle cx="570" cy="128.397" r="2.2" fill="#000000"/>
+    <circle cx="584.279" cy="138.396" r="2.2" fill="#000000"/>
+    <circle cx="596.604" cy="150.721" r="2.2" fill="#000000"/>
+    <circle cx="606.603" cy="165" r="2.2" fill="#000000"/>
+    <circle cx="613.969" cy="180.798" r="2.2" fill="#000000"/>
+    <circle cx="618.481" cy="197.635" r="2.2" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 660 150)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">every chord of one curve lies</tspan></text>
+    <text transform="matrix(1 0 0 1 660 166)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">on a chord of each other curve</tspan></text>
+    <line x1="656" y1="162" x2="607.758" y2="167.057" fill="none" stroke="#555555" stroke-width="0.75" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 660 214)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Before: each chord is tested</tspan></text>
+    <text transform="matrix(1 0 0 1 660 230)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">against the chords of all K</tspan></text>
+    <text transform="matrix(1 0 0 1 660 246)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">curves there: K x K tests</tspan></text>
+    <text transform="matrix(1 0 0 1 660 286)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">After: curves found to lie on</tspan></text>
+    <text transform="matrix(1 0 0 1 660 302)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">each other are not tested</tspan></text>
+    <text transform="matrix(1 0 0 1 660 318)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">against each other: K tests</tspan></text>
+    <text transform="matrix(1 0 0 1 400 368)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Two such curves cross nowhere: the pieces drawn are the same.</tspan></text>
+  </g>
+</svg>

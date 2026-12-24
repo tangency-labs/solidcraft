@@ -1,0 +1,1 @@
+blend: a round over a hole that reaches only just past its edge is cut at the hole wall by the closed-form curve, so one that was refused builds, and one that built can move in the last digit (#32233)

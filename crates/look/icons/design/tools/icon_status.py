@@ -35,7 +35,7 @@ def art_rev():
     paths += glob.glob(ROOT + '/crates/engine/src/**/*.rs', recursive=True)
     paths += glob.glob(ROOT + '/crates/ui-egui/src/**/*.rs', recursive=True)
     paths += glob.glob(HERE + '/*.py')
-    paths += [D + '/palette.toml', D + '/aliases.toml', __file__]
+    paths += [icon_palette.palette_path(D), D + '/aliases.toml', __file__]
     paths += glob.glob(D + '/requested_icons.txt')
     for path in sorted(paths):
         # Equal-length edits can share an mtime. Only the content identifies what
@@ -84,7 +84,7 @@ def requested_icons():
 
 def scan():
     """Everything derived from the repo: rows, summary."""
-    pal = tomllib.load(open(D + '/palette.toml', 'rb'))
+    pal = tomllib.load(open(icon_palette.palette_path(D), 'rb'))
     alias_raw = tomllib.load(open(D + '/aliases.toml', 'rb')).get('alias', {})
     global unassigned
     unassigned = []
@@ -188,7 +188,7 @@ def themed(svg, theme, accent, pal, vision='off', live=False, namespace=''):
     return icon_palette.themed(svg, pal, theme, accent, vision, live, namespace)
 
 def palette_state():
-    path = D + '/palette.toml'
+    path = icon_palette.palette_path(D)
     return {'revision': icon_palette.revision(path), 'tokens': icon_palette.tokens(tomllib.load(open(path, 'rb')))}
 
 def build_page(serving):
@@ -284,7 +284,7 @@ if '--serve' in args:
                 if n <= 0 or n > 4_000_000: raise ValueError('invalid request size')
                 inc = json.loads(self.rfile.read(n))
                 if self.path == '/api/palette':
-                    icon_palette.save_colours(D + '/palette.toml', inc.get('revision'), inc.get('changes'))
+                    icon_palette.save_colours(icon_palette.palette_path(D), inc.get('revision'), inc.get('changes'))
                     return self._send(200, json.dumps({'ok': True, **palette_state()}), 'application/json')
                 base = inc.get('base')
                 if not isinstance(base, dict): raise ValueError('stale page: reload it')

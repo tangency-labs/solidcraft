@@ -108,7 +108,7 @@ pub(crate) fn written(app: &mut SolveApp, path: &str, reply: &serde_json::Value)
     };
     match opened {
         Ok(()) => app.set_status(opened_status(super::export::outside_count(&reply["outside_sheet"])), false),
-        Err(e) => app.set_status(tr!("ui.drawing_print.not_opened", path = path, reason = &e), true),
+        Err(e) => app.set_localized_status(tr!("ui.drawing_print.not_opened", path = path, reason = &crate::i18n::tr_diagnostic(&e)), true),
     }
 }
 
@@ -211,6 +211,50 @@ mod tests {
         }
     }
 
+    /// Presses Print's key (Ctrl+P) with the drawing open, in Design when `design` (the drawing
+    /// still open) or else in Drawing: the drawing's two-page PDF is handed to the viewer once, the
+    /// status says to print at actual size, and the workspace shown stays shown.
+    fn print_key_prints_the_drawing(design: bool) {
+        let mut h = Harness::new();
+        drawing_open(&mut h);
+        if design {
+            crate::workspace::enter(&mut h.app, "design").unwrap();
+            h.frames(4);
+        }
+        assert_eq!(super::super::active(&h.app), !design, "the workspace shown");
+        assert!(h.app.session.open_drawing.is_some(), "the drawing open");
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = opened.clone();
+        h.app.services.open_path = Some(Box::new(move |path| {
+            seen.lock().unwrap().push(path.to_string());
+            Ok(())
+        }));
+        let pressed = h.call("ui.key", json!({"key": "P", "cmd": true}));
+        assert_eq!(pressed["ok"], true, "{pressed}");
+        wait(&mut h);
+        let paths = opened.lock().unwrap().clone();
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        let bytes = std::fs::read(&paths[0]).unwrap();
+        assert!(bytes.starts_with(b"%PDF-") && String::from_utf8_lossy(&bytes).contains("/Count 2"));
+        assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default(), tr!("ui.drawing_print.opened"));
+        assert_eq!(super::super::active(&h.app), !design, "printing keeps the workspace shown");
+        let _ = std::fs::remove_file(&paths[0]);
+        let _ = std::fs::remove_dir(std::path::Path::new(&paths[0]).parent().unwrap());
+    }
+
+    /// Print's key in Drawing prints the drawing; it did nothing there (#32638).
+    #[test]
+    fn print_key_in_drawing_prints_the_drawing() {
+        print_key_prints_the_drawing(false);
+    }
+
+    /// Print's key in Design, with a drawing still open, prints that drawing; it failed there for
+    /// want of a file (#32638).
+    #[test]
+    fn print_key_in_design_prints_the_open_drawing() {
+        print_key_prints_the_drawing(true);
+    }
+
     /// With no PDF viewer to open it, the status says so and names the file: never silent.
     #[test]
     fn a_pdf_nothing_can_open_says_where_it_is() {
@@ -223,5 +267,26 @@ mod tests {
         wait(&mut h);
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert!(said.contains("no application is set to open PDF files") && said.contains(".pdf"), "{said}");
+    }
+
+    /// A PDF that can't be opened names its file as it is in German: a file named like an engine
+    /// sentence is not translated.
+    #[test]
+    fn german_print_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut h = Harness::new();
+        h.app.preferences.language = "de".into();
+        h.app.services.open_path = Some(Box::new(|_| Err("no application is set to open PDF files".into())));
+        let path = format!("/out/{sentence}pdf");
+        written(&mut h.app, &path, &json!({}));
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        let reason = crate::i18n::tr_diagnostic("no application is set to open PDF files");
+        assert_eq!(said, tr!(language, "ui.drawing_print.not_opened", path = &path, reason = &reason));
+        assert!(!said.contains(&stitch), "{said}");
     }
 }

@@ -129,7 +129,7 @@ const ANALYTIC_EXPORT: &str = "harness:analytic-geometry-export";
 /// The most samples of a `HaveTangentGaps` op.
 const MAX_SAMPLES: u64 = 1000;
 /// The hang guard's label of an `EdgeuseOffset` whose offset distance is beyond the
-/// shim's HANG-27 bound (`plan/upstream-issues.md`): upstream's rail approximation does
+/// shim's HANG-27 bound: upstream's rail approximation does
 /// not return in time there, so neither side runs the op (the case is rejected).
 const HANG_27: &str = "upstream:HANG-27";
 /// The shim's `MAX_EDGEUSE_OFFSET_DISTANCE` (HANG-27): a bound chosen for the fuzz
@@ -1322,6 +1322,7 @@ impl OffsetBrep<H> for Two {
         eu: H,
         curve: Option<H>,
         max_dist: f64,
+        _extended: Option<bool>,
     ) -> solidcore::Result<()> {
         let c = match curve {
             Some(h) => Some(
@@ -4869,6 +4870,27 @@ mod tests {
                     MarkType::Mark,
                 )
                 .expect_err(&format!("{name} op {at}: the off-domain curve was lifted"));
+            // gen0039 and gen0155 hold the half circle of a half disc: its extended curve (-10 to
+            // 11 times its length, about ten turns) is cut at the corners (5, ymin) and
+            // (-5, ymin), where it meets the extended domain's lower side at x = +-5 inside
+            // x = +-5.001, so the kept piece, from -0.000222 to 3.141815 (the arc's own 0 to pi),
+            // lies in the domain at both ends and at its midpoint (0, 3.2465 of 3.2475). Their
+            // old piece began at -3.118788, half a turn back, 9e-16 outside the domain at its
+            // start: the cut at (5, ymin) was lost where the curve's analytic form was only the
+            // arc of its last partial turn. With the cut, nothing of the piece is off the
+            // domain and the op goes on, to refuse at the lamina edge's other side.
+            if matches!(name, "gen0039" | "gen0155") {
+                assert!(
+                    matches!(
+                        e.failure().map(|f| &f.reason),
+                        Some(Reason::Offset(OffsetFailure::LaminaEdgeOtherSide))
+                    ),
+                    "{name} op {at}: not the lamina edge's other side: {e}"
+                );
+                // the refusal comes after the op has moved the edges (as gen0163's does), so
+                // the unchanged-edges checks below are for the early refusals only
+                continue;
+            }
             let Some(Reason::Offset(OffsetFailure::ExtendedCurveOffDomain { outside, .. })) =
                 e.failure().map(|f| &f.reason)
             else {
@@ -4944,9 +4966,15 @@ mod tests {
     /// (`trims_on_edges::certify_edgeuse`, a rounded-interval bound both ways, refined to an
     /// eighth of the tolerance). These are the only trims of the bodies whose certificates
     /// differ from upstream's cleanup (measured when the PR retiring the flag was written).
+    /// Since tangency-labs/solidcraft#33288 fits the offset edge's lifted curve in pieces broken
+    /// at the edge's own ends, `gen0074`'s trim has 4 control points where it had 6 and
+    /// `gen0400`'s 50 where it had 52. The edges' tolerances did not move, and both trims lie
+    /// closer to their edges: the largest sampled gap goes from 1.18e-6 to 2.9e-7 (tolerance
+    /// 2e-5) and from 2.2e-4 to 1.5e-4 (tolerance 4.4e-3), the proved bounds stay 2.5e-6 and
+    /// 5.4e-4. The numbers below are the last control point's index.
     #[test]
     fn bstuv_offset_moved_trims_lie_on_their_edges() {
-        for (name, eu, cps) in [("gen0074", 15, 5), ("gen0400", 23, 51)] {
+        for (name, eu, last) in [("gen0074", 15, 3), ("gen0400", 23, 49)] {
             let case = crate::case::regression_case(&Runner, name);
             crate::certify::watch_written();
             let _ = Runner.run_rust(&case).unwrap();
@@ -4964,8 +4992,8 @@ mod tests {
                     panic!("{name}: the trim is not a B-spline")
                 };
                 let n = bs.gw_nurb().unwrap().n();
-                eprintln!("BSTUV {name}: {n} control points, {cert:?}");
-                assert_eq!(n, cps, "{name}: the row's moved trim");
+                eprintln!("BSTUV {name}: control points 0 to {n}, {cert:?}");
+                assert_eq!(n, last, "{name}: the row's moved trim");
                 assert!(
                     cert.holds(),
                     "{name}: edge use {x:?}'s trim is {:e} off edge {e:?} (tolerance {tol:e})",
