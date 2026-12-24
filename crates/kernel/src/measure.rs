@@ -177,6 +177,21 @@ pub fn pull_side_facts(b: &Body, pull: &Pull) -> Result<Vec<FaceFacts>> {
     }
 }
 
+/// The faces of `b` that meet face `face` along an edge they aren't tangent to it along (a
+/// crease), each once, in face order: [`crate::face_neighbours`] less those met only along
+/// smooth edges, decided as a blend decides them.
+///
+/// # Errors
+/// A cancel or a spent budget deciding the edges; a build without a kernel.
+pub fn crease_neighbours(b: &Body, face: usize) -> Result<Vec<usize>> {
+    match which(OpKind::Measure) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.crease_neighbours(b, face),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("crease_neighbours")),
+    }
+}
+
 /// The faces of `b` in the plane `pull` starts from, by the way each faces.
 ///
 /// # Errors

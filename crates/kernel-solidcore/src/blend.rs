@@ -1643,7 +1643,7 @@ pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
 
 /// Whether a blend of edge `e` is refused as smooth, by solidcore's own test for a blend; an
 /// edge it cannot test is not, so the blend is tried and says why.
-fn blend_finds_smooth(body: &Body, e: usize) -> Result<bool> {
+pub(crate) fn blend_finds_smooth(body: &Body, e: usize) -> Result<bool> {
     let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
     let (ops, order) = &*form;
     match solidcore_ops::tangent::blend_finds_smooth_ordered(ops, order, &[e]) {

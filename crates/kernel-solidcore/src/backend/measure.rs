@@ -48,4 +48,8 @@ impl Measures for Solidcore {
     fn faces_on_pull_plane(&self, body: &Body, pull: &Pull) -> Result<solidcraft_kernel_api::pull_side::PlaneFaces> {
         crate::pull_side::faces_on_pull_plane(body, pull)
     }
+
+    fn crease_neighbours(&self, body: &Body, face: usize) -> Result<Vec<usize>> {
+        crate::pull_side::crease_neighbours(body, face)
+    }
 }

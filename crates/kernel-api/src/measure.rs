@@ -84,6 +84,9 @@ pub trait Measures: Backend {
     /// The faces of `body` in the plane `pull` starts from, by the way each faces; refused for a
     /// pull with no direction, as [`Measures::pull_side_facts`] refuses it.
     fn faces_on_pull_plane(&self, body: &Self::Form, pull: &crate::pull_side::Pull) -> Result<crate::pull_side::PlaneFaces, Self::Error>;
+    /// The faces of `body` that meet face `face` along an edge they aren't tangent to it along (a
+    /// crease), each once, in face order: smooth edges decided as a blend decides them.
+    fn crease_neighbours(&self, body: &Self::Form, face: usize) -> Result<Vec<usize>, Self::Error>;
 }
 
 /// Why a turn about an axis cannot make a side parallel to a line (`turn_to_parallel`).

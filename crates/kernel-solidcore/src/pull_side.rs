@@ -81,6 +81,35 @@ pub fn pull_side_facts(b: &Body, pull: &Pull) -> Result<Vec<FaceFacts>> {
     Ok(side.faces.into_iter().map(facts).collect())
 }
 
+/// The faces of `b` that meet face `face` along an edge where the two aren't tangent all along
+/// it (a crease), each once, in face order (none for a face out of range or of a mesh body, and
+/// never `face` itself): [`crate::surface_kind::face_neighbours`] less those met only along
+/// smooth edges, decided as a blend decides them ([`crate::blend::smooth_picks`]): solidcore's
+/// exact test of faces meeting within SolidCraft's one angle for smooth all along the edge,
+/// and where that leaves an edge undecided (a sphere's edge with a cylinder), the blend's own
+/// test (`IsTangentEdge`) of whether it would refuse the edge as smooth.
+///
+/// # Errors
+/// A cancel or a spent budget deciding the edges, and why solidcore can't take the body's record.
+pub fn crease_neighbours(b: &Body, face: usize) -> Result<Vec<usize>> {
+    if b.is_mesh() {
+        return Ok(Vec::new());
+    }
+    let edges = crate::surface_kind::face_edge_indices(b, face);
+    let proved = crate::blend::edges_within(b, &edges, crate::smooth_edges::ANGLE)?;
+    let mut creases = Vec::new();
+    for (&e, proved) in edges.iter().zip(proved) {
+        if !proved.map_or_else(|| crate::blend::blend_finds_smooth(b, e), Ok)? {
+            creases.push(e);
+        }
+    }
+    let record = b.record();
+    let mut out: Vec<usize> = creases.iter().filter_map(|&e| record.edges.get(e)).flat_map(crate::history::faces_of).filter(|f| *f != face).collect();
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
 /// The faces of `b` in the plane `pull` starts from, over the body's box, by the way each faces.
 ///
 /// # Errors

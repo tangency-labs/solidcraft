@@ -387,29 +387,44 @@ fn torus_rounds_follow_their_drafted_walls() {
     }
 }
 
-/// Rounds that meet other rounds (a top round run round corners rounded first, through tori) the
-/// kernel's draft can't take off and put back yet: still refused as rounds that can't follow,
-/// with the Fillet to move the draft before, and nothing changes.
+/// A top round run round corners rounded first meets them only tangentially (a chain through
+/// tori), so it's left to the kernel's draft. On this kernel the draft can't put the chain back
+/// (the rounds' follow takes off one round at a time), so the chain is listed after it as rounds
+/// that can't follow, with the Fillet to move the draft before, and nothing changes.
+///
+/// Test change (meeting rounds read by tangency): this test was
+/// `rounds_that_meet_other_rounds_are_still_refused`, where the chain was refused before the
+/// draft for meeting other rounds. It's now sent to the kernel's draft and listed after its
+/// refusal. Its old assertions, kept below, still hold after the kernel's refusal:
+/// `assert_eq!(group.move_before, vec!["TopRound".to_string()], ...)`, nothing added, and the
+/// volume unchanged.
 #[test]
-fn rounds_that_meet_other_rounds_are_still_refused() {
+fn a_tangent_chain_of_rounds_goes_to_the_kernel_s_draft() {
     let mut s = block(-10.0, 10.0);
     run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 0], [-20, 15, 0], [20, -15, 0], [-20, -15, 0]], "radius": 5, "name": "Corners"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10]], "radius": 2, "name": "TopRound"}));
     let (before, ..) = measure(&mut s);
     let features = s.doc.features.len();
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg"})).expect_err("refused");
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg"})).expect_err("refused after the draft");
     let group = group_of(&e, solidcraft_doc::RefusedWhy::TooLittle);
     assert_eq!(group.move_before, vec!["TopRound".to_string()], "{group:?}");
     assert_eq!(s.doc.features.len(), features, "nothing was added");
     assert_eq!(measure(&mut s).0, before);
 }
 
-/// A chain of rounds (a top round carried round two corners rounded first) and, on the same
-/// side, a post with a top round of its own: the chain is refused before the draft, read from
-/// the body's edges, so the list names only the chain's Fillet; the post's round, which would
-/// follow on its own, isn't listed (after a failed draft every round sent on the side would be).
+/// The same tangent chain and, on the same side, a post with a top round of its own: both go to
+/// the kernel's draft, so after its refusal every round sent on the side is listed, the post's
+/// round too.
+///
+/// Test change (meeting rounds read by tangency): this test was
+/// `only_the_rounds_that_meet_other_rounds_are_listed`, which asserted the chain was refused
+/// before the draft, so only TopRound was listed:
+/// `assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("TopRound")), ...)`.
+/// The chain now meets its rounds only tangentially and goes to the kernel's draft. A round
+/// refused before the draft for meeting a freeform corner patch is listed alone as before; that
+/// is tested on the facts in solidcraft-doc (`a_round_beside_a_corner_patch_is_refused_as_before_and_twins_sort_alike`).
 #[test]
-fn only_the_rounds_that_meet_other_rounds_are_listed() {
+fn a_tangent_chain_is_listed_after_the_kernel_s_draft_with_the_side_s_other_rounds() {
     let mut s = block(-10.0, 10.0);
     // the post first, so no feature that shapes the body comes after the Fillets
     run(
@@ -420,10 +435,42 @@ fn only_the_rounds_that_meet_other_rounds_are_listed() {
     run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 0], [20, -15, 0]], "radius": 5, "name": "Corners"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10]], "radius": 2, "name": "TopRound"}));
     run(&mut s, "solid.fillet", json!({"edges": [[-4, 0, 15]], "radius": 1, "name": "PostRound"}));
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg"})).expect_err("refused");
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg"})).expect_err("refused after the draft");
     let group = group_of(&e, solidcraft_doc::RefusedWhy::TooLittle);
-    assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("TopRound")), "{group:?}");
-    assert_eq!(group.move_before, vec!["TopRound".to_string()], "{group:?}");
+    let from = |name: &str| group.faces.iter().any(|f| f.feature.as_deref() == Some(name));
+    assert!(from("TopRound") && from("PostRound"), "{group:?}");
+    assert!(group.move_before.contains(&"TopRound".to_string()), "{group:?}");
+}
+
+/// A box's top edges and vertical corners rounded in one Fillet (R2) meet in ball corners
+/// (spheres): the rounds meet each other and the corners only tangentially, so the corners go
+/// to the kernel's draft with their rounds instead of being refused before it as faces whose
+/// draft can't be checked. Where the draft builds, the corners and top rounds are listed as
+/// followed; where it can't put them back, they're listed after it as rounds that can't follow,
+/// the corners among them, and nothing changes.
+#[test]
+fn ball_corners_go_to_the_kernel_s_draft_with_their_rounds() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    for method in ["enlarge", "shrink"] {
+        let mut s = block(-10.0, 10.0);
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 15, 10], [0, -15, 10], [20, 0, 10], [-20, 0, 10], [20, 15, 0], [-20, 15, 0], [20, -15, 0], [-20, -15, 0]], "radius": 2, "name": "All"}),
+        );
+        let (before, ..) = measure(&mut s);
+        match s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg", "method": method})) {
+            Ok(r) => assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(8), "{method}: {r}"),
+            Err(e) => {
+                let refused = e.refused_faces().unwrap_or_else(|| panic!("{method}: no faces listed: {e}"));
+                assert!(refused.groups.iter().all(|g| g.why != RefusedWhy::Unproved), "{method}: {refused:?}");
+                let rounds = group_of(&e, RefusedWhy::TooLittle);
+                assert_eq!(rounds.faces.iter().filter(|f| f.kind == RefusedKind::CornerRound).count(), 4, "{method}: {rounds:?}");
+                assert_eq!(rounds.move_before, vec!["All".to_string()], "{method}: {rounds:?}");
+                assert_eq!(measure(&mut s).0, before, "{method}");
+            }
+        }
+    }
 }
 
 /// The Ell plate of the hole-group test with its wall left to the draft: the inside round drawn

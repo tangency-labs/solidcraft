@@ -20,9 +20,11 @@
 //!   in a profile) tangent to a wall the side drafts, along an edge, is left to the kernel's
 //!   draft, which takes it off and puts it back at its radius against the drafted walls where it
 //!   can ([`follows_drafted_wall`]); where that draft fails, those rounds are listed as rounds
-//!   that can't follow, as before. Rounds that meet other rounds along an edge (a chain through
-//!   tori, vertex spheres: [`meets_another_round`], read from the body's edges) are refused
-//!   before the draft, as before;
+//!   that can't follow, as before. Rounds that meet only tangentially (a chain of rounds through
+//!   tori, a ball corner where three rounds meet, itself left to it: [`ball_corner_goes`]) go to
+//!   it too. Rounds that meet another round along a crease, or a freeform corner patch, are
+//!   refused before the draft, as before ([`meets_by_edges`], read exactly from the body's
+//!   edges);
 //! - refused, grouped by why and by the feature that made them: faces that lean back toward the
 //!   parting plane by more than 0.01° (undercuts; less is taken as a drawing artefact), holes and inside rounds across the pull or at a slant to it, planes and wall cones
 //!   that lean away by less than the angle (drafted before at a smaller angle), and faces with
@@ -187,10 +189,10 @@ fn rides_drafted_planes(facts: &[FaceFacts], i: usize, angle: f64, hi: Option<f6
 /// not already tapered by `angle`). The kernel's draft takes such a round off, drafts the walls
 /// and puts it back at its radius against them, as solidcore's `OffsetFacesExecutive` follow
 /// does for a single round, a concave root round, a boss's top round and a mitred loop with
-/// sharp corners. A round that meets another round it can't take off yet: those are refused
-/// before the draft from the body's edges ([`meets_another_round`]), which the facts'
-/// tangencies (a cylinder and a plane, a torus and its coaxial cylinder or a plane square to its
-/// axis) don't record.
+/// sharp corners. A round that meets another round along a crease, or a freeform corner patch,
+/// it can't take off yet: those are refused before the draft from the body's edges
+/// ([`meets_by_edges`]), which the facts' tangencies (a cylinder and a plane, a torus and its
+/// coaxial cylinder or a plane square to its axis) don't record.
 fn follows_drafted_wall(facts: &[FaceFacts], i: usize, angle: f64, kept: &BTreeSet<usize>) -> bool {
     let Some(f) = facts.get(i).filter(|f| !f.full_round && matches!(f.shape, Shape::Cylinder | Shape::Torus)) else {
         return false;
@@ -206,14 +208,17 @@ fn follows_drafted_wall(facts: &[FaceFacts], i: usize, angle: f64, kept: &BTreeS
 /// edges. A torus round's normals run, in each section through its axis, along the short arc
 /// between those of the two faces it is tangent to, so it leans back nowhere when none of them
 /// does. One with no such faces read, or `trimmed` (it meets a face along an edge it isn't
-/// tangent to, so its section ends there), can't be told, so it may.
-fn leans_back(facts: &[FaceFacts], i: usize, hi: Option<f64>, trimmed: &BTreeSet<usize>) -> bool {
+/// tangent to, so its section ends there, `rounds.trimmed`), can't be told, so it may. A ball
+/// corner with none proved is judged with its edges ([`ball_corner_goes`], `rounds.corners`);
+/// any other face with none may.
+fn leans_back(facts: &[FaceFacts], i: usize, hi: Option<f64>, rounds: &Rounds) -> bool {
     use std::f64::consts::FRAC_PI_2;
     let Some(f) = facts.get(i) else { return true };
     match hi {
         Some(hi) => hi > FRAC_PI_2 + UNDERCUT_SLACK,
         None if f.shape == Shape::Cylinder => false,
-        None if trimmed.contains(&i) => true,
+        None if f.shape == Shape::Sphere => !rounds.corners.contains(&i),
+        None if rounds.trimmed.contains(&i) || f.shape != Shape::Torus => true,
         None => {
             let beside: Vec<&FaceFacts> = f.tangent.iter().filter(|t| t.shares_edge).filter_map(|t| facts.get(t.face)).collect();
             beside.is_empty() || !beside.iter().all(|g| g.normals.is_some_and(|[_, hi]| hi <= FRAC_PI_2 + UNDERCUT_SLACK))
@@ -239,20 +244,79 @@ fn meets_another_round(facts: &[FaceFacts], face: usize, neighbours: &[usize]) -
     })
 }
 
+/// How a round across the pull (`face` of `facts`, a cylinder or a torus) meets the faces it
+/// shares an edge with, read exactly from the body's edges: `neighbours` all of them, `creases`
+/// those it meets along an edge the kernel doesn't prove smooth ([`kernel::crease_neighbours`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Meets {
+    /// It meets another round along a crease ([`meets_another_round`] of the creases: a mitre
+    /// between a cylinder and a torus or a sphere), or a freeform corner patch that isn't a wall
+    /// along any edge (where rounds of unequal radii, or a sloped edge's round, meet): the
+    /// kernel's draft can't take those off and put them back yet. Rounds that meet only
+    /// tangentially (a top round carried round a corner round through a torus, the rounds of a
+    /// ball corner) go to it; cylinders mitred into cylinders go to it as before.
+    another: bool,
+    /// A torus meets some face along a crease (one trimmed, or cut by the parting plane): its
+    /// section doesn't end at two faces it rounds into ([`leans_back`]).
+    trimmed: bool,
+}
+
+fn meets_by_edges(facts: &[FaceFacts], face: usize, neighbours: &[usize], creases: &[usize]) -> Meets {
+    let patch = |g: &FaceFacts| g.shape == Shape::Other && g.lie != Lie::Along;
+    let another = meets_another_round(facts, face, creases) || neighbours.iter().filter(|&&g| g != face).filter_map(|&g| facts.get(g)).any(patch);
+    let trimmed = facts.get(face).is_some_and(|f| f.shape == Shape::Torus) && creases.iter().any(|&g| g != face);
+    Meets { another, trimmed }
+}
+
+/// Whether sphere `face` of `facts` across the pull is a ball corner to leave to the kernel's
+/// draft with the rounds it joins: it meets every face beside it (`neighbours`) tangentially
+/// (`creases`, those it doesn't, is empty), none of them is a freeform corner patch, and one of
+/// them is a wall drafted here (`drafted`), a corner round along the pull. Its rounds across the
+/// pull are judged on their own, and any one refused refuses the side, so it goes only with all
+/// of them. One whose proved normals lean back is refused ([`leans_back`]). With none proved
+/// (the kernel's bound for a sphere is a cone, too wide for a corner a quarter round across),
+/// it's judged by its edges: a sphere's normals turn from the pull furthest at its point with
+/// the normal against the pull, and nowhere else inside it, so where that point isn't on the
+/// face (not [`Catch::FacesBack`]) they turn furthest on its edges, where they are those of the
+/// rounds it meets tangentially. So it goes where every face beside it has proved normals that
+/// don't lean back.
+fn ball_corner_goes(facts: &[FaceFacts], face: usize, neighbours: &[usize], creases: &[usize], drafted: impl Fn(usize) -> bool) -> bool {
+    let beside = || neighbours.iter().copied().filter(move |&g| g != face);
+    facts.get(face).is_some_and(|f| f.shape == Shape::Sphere && matches!(f.lie, Lie::RoundAcross | Lie::Other))
+        && creases.iter().all(|&g| g == face)
+        && !beside().filter_map(|g| facts.get(g)).any(|g| g.shape == Shape::Other)
+        && beside().any(drafted)
+        && facts.get(face).is_some_and(|f| {
+            let edges_upright =
+                || beside().all(|g| facts.get(g).and_then(|g| g.normals).is_some_and(|[_, hi]| hi <= std::f64::consts::FRAC_PI_2 + UNDERCUT_SLACK));
+            f.normals.is_some() || (f.catch != Catch::FacesBack && edges_upright())
+        })
+}
+
 /// What the kernel's draft does with one side's rounds, read before drafting, as faces of that
 /// side: the full rounds that follow the drafted walls (a new round tangent to both, its top
 /// kept), and those a hole through their top holds ([`Why::TipHole`]), from
 /// [`kernel::draft_full_rounds`]; any other full round can't follow. And the rounds that meet
-/// another round along an edge ([`meets_another_round`], read from the body's edges), which its
-/// draft can't take off and put back yet: never left to it ([`follows_drafted_wall`]). And the
-/// tori that meet a face along an edge they aren't tangent to (one trimmed or cut by the
-/// parting plane), whose section then doesn't end at two faces it rounds into ([`leans_back`]).
+/// another round along a crease or a freeform corner patch ([`meets_by_edges`], read from the
+/// body's edges), which its draft can't take off and put back yet: never left to it
+/// ([`follows_drafted_wall`]). And the tori that meet a face along an edge they aren't tangent
+/// to (one trimmed or cut by the parting plane), whose section then doesn't end at two faces it
+/// rounds into ([`leans_back`]). And the ball corners left to it with their rounds
+/// ([`ball_corner_goes`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Rounds {
     following: BTreeSet<usize>,
     held: BTreeSet<usize>,
     meeting: BTreeSet<usize>,
     trimmed: BTreeSet<usize>,
+    corners: BTreeSet<usize>,
+}
+
+/// Whether face `i` of `facts` is a round the kernel's draft of the walls is left to put back
+/// ([`follows_drafted_wall`]), or a ball corner among such rounds (`rounds.corners`), and meets
+/// no other round it can't take off (`rounds.meeting`). Whether it leans back is asked apart.
+fn left_to_the_kernel(facts: &[FaceFacts], i: usize, angle: f64, kept: &BTreeSet<usize>, rounds: &Rounds) -> bool {
+    !rounds.meeting.contains(&i) && (rounds.corners.contains(&i) || follows_drafted_wall(facts, i, angle, kept))
 }
 
 /// How the draft treats each face of one side of the body (`facts`, its faces' facts against
@@ -265,7 +329,8 @@ struct Rounds {
 /// tapered plane, a cone, a dome), is a round riding drafted planes, is a full round the
 /// kernel's draft makes follow the drafted walls (`rounds`, whose held rounds are refused), or is
 /// a round tangent to a drafted wall ([`follows_drafted_wall`], left to the kernel's draft
-/// unless it leans back toward the plane or meets another round, `rounds.meeting`).
+/// unless it leans back toward the plane or meets another round, `rounds.meeting`) or a ball
+/// corner among such rounds (`rounds.corners`, left to it unless it leans back).
 fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, rounds: &Rounds) -> Sorted {
     use std::f64::consts::FRAC_PI_2;
     let lie = |i: usize| facts.get(i).map_or(Lie::Other, |f| f.lie);
@@ -319,11 +384,7 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, rounds: &R
                     Why::DraftedLess
                 } else if f.shape == Shape::Plane && f.normals.is_some_and(|[lo, hi]| (0.5 * (lo + hi) - FRAC_PI_2).abs() < UNDERCUT_SLACK) {
                     Why::NearlySquare
-                } else if f.catch != Catch::FacesBack
-                    && !leans_back(facts, i, hi, &rounds.trimmed)
-                    && !rounds.meeting.contains(&i)
-                    && follows_drafted_wall(facts, i, angle, kept)
-                {
+                } else if f.catch != Catch::FacesBack && !leans_back(facts, i, hi, rounds) && left_to_the_kernel(facts, i, angle, kept, rounds) {
                     // a round the kernel's draft puts back against the drafted walls (a concave
                     // root round too, read as an inside round): left to it
                     continue;
@@ -362,8 +423,7 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, rounds: &R
             Lie::RoundAcross | Lie::Other
                 if !f.normals.is_some_and(|[_, hi]| has_angle(hi, angle))
                     && !rides_drafted_planes(facts, i, angle, f.normals.map(|[_, hi]| hi))
-                    && !rounds.meeting.contains(&i)
-                    && follows_drafted_wall(facts, i, angle, kept) =>
+                    && left_to_the_kernel(facts, i, angle, kept, rounds) =>
             {
                 Done::FollowsWall
             }
@@ -1203,28 +1263,43 @@ pub(crate) fn evaluate(
                     held: held.into_iter().filter(|k| !cut_here.contains(k)).collect(),
                     meeting: BTreeSet::new(),
                     trimmed: BTreeSet::new(),
+                    corners: BTreeSet::new(),
                 },
                 Err(e) if passed_on(&e) => return Err(e.into()),
                 Err(_) => Rounds::default(),
             }
         };
-        // The rounds across the pull that meet another round along an edge (a chain through
-        // tori, a corner of rounded edges), read from the body's edges: the facts' tangencies
-        // (a cylinder and a plane, a torus and its coaxial cylinder or a plane square to its
-        // axis) don't record a round meeting a round. Refused in the same pass as the rest.
-        // And the tori with no proved normals that meet a face along an edge they aren't
-        // tangent to (trimmed, or cut by the parting plane): their section doesn't end at two
-        // faces they round into, so those faces don't bound their normals.
+        // How each round across the pull meets the faces beside it, read exactly from the body's
+        // edges ([`meets_by_edges`]; the facts' tangencies, a cylinder and a plane, a torus and
+        // its coaxial cylinder or a plane square to its axis, don't record a round meeting a
+        // round): those that meet another round along a crease or a freeform corner patch,
+        // refused in the same pass as the rest, and the tori that meet a face along a crease
+        // (trimmed, or cut by the parting plane), whose section doesn't end at two faces they
+        // round into. And the ball corners among rounds ([`ball_corner_goes`]). An edge the
+        // kernel can't tell smooth counts as a crease; a stop is passed on, and any other failure
+        // takes every edge of the face as one.
+        let drafted = |g: usize| walls.contains(&g);
         for (k, f) in facts.iter().enumerate() {
-            if !(matches!(f.lie, Lie::RoundAcross | Lie::Other) && matches!(f.shape, Shape::Cylinder | Shape::Torus)) {
+            if !(matches!(f.lie, Lie::RoundAcross | Lie::Other) && matches!(f.shape, Shape::Cylinder | Shape::Torus | Shape::Sphere)) {
                 continue;
             }
             let neighbours = kernel::face_neighbours(body, k);
-            if meets_another_round(&facts, k, &neighbours) {
+            let creases = match kernel::crease_neighbours(body, k) {
+                Ok(creases) => creases,
+                Err(e) if passed_on(&e) => return Err(e.into()),
+                Err(_) => neighbours.clone(),
+            };
+            if f.shape == Shape::Sphere {
+                if ball_corner_goes(&facts, k, &neighbours, &creases, drafted) {
+                    rounds.corners.insert(k);
+                }
+                continue;
+            }
+            let meets = meets_by_edges(&facts, k, &neighbours, &creases);
+            if meets.another {
                 rounds.meeting.insert(k);
             }
-            let tangent = |g: &usize| f.tangent.iter().any(|t| t.shares_edge && t.face == *g);
-            if f.shape == Shape::Torus && f.normals.is_none() && !neighbours.iter().filter(|&&g| g != k).all(tangent) {
+            if meets.trimmed && f.normals.is_none() {
                 rounds.trimmed.insert(k);
             }
         }
@@ -1617,6 +1692,124 @@ mod tests {
         assert!(meets_another_round(&faces, 2, &[0]), "a torus into a cylinder across");
         assert!(!meets_another_round(&faces, 2, &[4]), "a torus into its wall cylinder");
         assert!(!meets_another_round(&faces, 0, &[0]), "itself");
+    }
+
+    /// A round meets another round it can't be left to the kernel's draft with only along a
+    /// crease, or at a freeform corner patch however it meets it: a tangent chain through a
+    /// torus, a ball corner met tangentially and a mitre between cylinders go. A torus is
+    /// trimmed only where it meets a face along a crease (a plane cutting it), not beside the
+    /// rounds and walls it runs on into tangentially. Twins whose neighbours come in another
+    /// face order read alike.
+    #[test]
+    fn a_round_meets_another_round_only_along_a_crease_or_at_a_corner_patch() {
+        use std::f64::consts::FRAC_PI_2;
+        let q = [0.0, FRAC_PI_2];
+        let across = |shape| facts(Lie::RoundAcross, shape, q, Vec::new(), None);
+        let faces = [
+            across(Shape::Cylinder),
+            across(Shape::Torus),
+            across(Shape::Sphere),
+            facts(Lie::Along, Shape::Cylinder, [FRAC_PI_2, FRAC_PI_2], Vec::new(), None),
+            across(Shape::Other),
+            facts(Lie::Across, Shape::Plane, [0.0, 0.0], Vec::new(), Some(5)),
+            across(Shape::Cylinder),
+        ];
+        let meets = |face, neighbours: &[usize], creases: &[usize]| meets_by_edges(&faces, face, neighbours, creases);
+        let none = Meets { another: false, trimmed: false };
+        assert_eq!(meets(0, &[1, 3, 5], &[]), none, "a tangent chain into a torus");
+        assert_eq!(meets(0, &[1, 3, 5], &[1]), Meets { another: true, trimmed: false }, "a crease into a torus");
+        assert_eq!(meets(0, &[2, 3], &[]), none, "a ball corner met tangentially");
+        assert!(meets(0, &[2, 3], &[2]).another, "a crease into a sphere");
+        assert_eq!(meets(0, &[5, 6], &[5, 6]), none, "a mitre into a cylinder, a sharp end on a plane");
+        assert!(meets(1, &[3, 4], &[]).another, "a corner patch met tangentially");
+        assert!(meets(0, &[4], &[4]).another, "a corner patch along a crease");
+        assert_eq!(meets(1, &[0, 3, 5], &[]), none, "a torus running on into its chain and wall");
+        assert_eq!(meets(1, &[0, 3, 5], &[5]), Meets { another: false, trimmed: true }, "a torus cut by a plane");
+        assert!(!meets(0, &[5], &[5]).trimmed, "only a torus is trimmed");
+        assert_eq!(meets(1, &[0, 3, 5], &[5]), meets(1, &[5, 3, 0], &[5]), "twins in another face order");
+        assert_eq!(meets(1, &[1], &[1]), none, "itself");
+    }
+
+    /// A ball corner (a sphere where three rounds meet) goes to the kernel's draft with its
+    /// rounds when it meets them all tangentially and one is a wall drafted here; along a crease,
+    /// beside a corner patch or with no drafted wall it doesn't. With no proved normals of its
+    /// own it goes where its point facing straight back isn't on it and the faces beside it have
+    /// proved normals that don't lean back. Left to it, it's reported as following; one whose
+    /// normals lean back is an undercut, and one with none proved not read as a ball corner
+    /// can't be checked.
+    #[test]
+    fn a_ball_corner_goes_to_the_kernel_s_draft_with_its_rounds() {
+        use std::f64::consts::FRAC_PI_2;
+        let angle = 3f64.to_radians();
+        let none = BTreeSet::new();
+        let ball = |hi: f64| facts(Lie::RoundAcross, Shape::Sphere, [0.0, hi], Vec::new(), None);
+        let wall = facts(Lie::Along, Shape::Cylinder, [FRAC_PI_2, FRAC_PI_2], Vec::new(), None);
+        let top = facts(Lie::RoundAcross, Shape::Cylinder, [0.0, FRAC_PI_2], Vec::new(), None);
+        let patch = facts(Lie::RoundAcross, Shape::Other, [0.0, FRAC_PI_2], Vec::new(), None);
+        let unproved = FaceFacts { normals: None, ..top.clone() };
+        let faces = [ball(FRAC_PI_2), wall.clone(), top.clone(), top, patch, unproved];
+        let drafted = |g: usize| g == 1;
+        assert!(ball_corner_goes(&faces, 0, &[1, 2, 3], &[], drafted));
+        assert!(!ball_corner_goes(&faces, 0, &[1, 2, 3], &[2], drafted), "a crease");
+        assert!(!ball_corner_goes(&faces, 0, &[1, 2, 4], &[], drafted), "beside a corner patch");
+        assert!(!ball_corner_goes(&faces, 0, &[1, 2, 3], &[], |_| false), "no drafted wall");
+        assert!(!ball_corner_goes(&faces, 2, &[1], &[], drafted), "not a sphere");
+        // with no proved normals of its own: judged by its edges
+        let blind = |catch| {
+            let mut faces = faces.clone();
+            faces[0] = FaceFacts { normals: None, catch, ..ball(FRAC_PI_2) };
+            faces
+        };
+        assert!(ball_corner_goes(&blind(Catch::Free), 0, &[1, 2, 3], &[], drafted));
+        assert!(!ball_corner_goes(&blind(Catch::FacesBack), 0, &[1, 2, 3], &[], drafted), "facing back");
+        assert!(!ball_corner_goes(&blind(Catch::Free), 0, &[1, 2, 5], &[], drafted), "a round beside it not proved");
+        let leaning = FaceFacts { normals: Some([0.0, FRAC_PI_2 + 2.0 * UNDERCUT_SLACK]), ..faces[2].clone() };
+        let mut tilted = blind(Catch::Free);
+        tilted[2] = leaning;
+        assert!(!ball_corner_goes(&tilted, 0, &[1, 2, 3], &[], drafted), "a round beside it leaning back");
+        let corners = Rounds { corners: BTreeSet::from([0]), ..Rounds::default() };
+        let side = |ball: FaceFacts, rounds: &Rounds| sort_side(&[ball, wall.clone()], angle, &none, rounds);
+        assert_eq!(side(ball(FRAC_PI_2), &corners), Sorted { refused: Vec::new(), done: vec![Done::FollowsWall, Done::Drafted] });
+        assert_eq!(side(ball(FRAC_PI_2), &Rounds::default()).refused, vec![(0, Why::TooLittle)], "not read as a ball corner");
+        assert_eq!(side(ball(FRAC_PI_2 + 2.0 * UNDERCUT_SLACK), &corners).refused, vec![(0, Why::Undercut)]);
+        let blind = FaceFacts { normals: None, ..ball(FRAC_PI_2) };
+        assert_eq!(side(blind.clone(), &corners).done.first(), Some(&Done::FollowsWall));
+        assert_eq!(side(blind, &Rounds::default()).refused, vec![(0, Why::Unproved)]);
+        // marked as meeting a round it can't be left with, it stays refused
+        let meeting = Rounds { meeting: BTreeSet::from([0]), ..corners };
+        assert_eq!(side(ball(FRAC_PI_2), &meeting).refused, vec![(0, Why::TooLittle)]);
+    }
+
+    /// A round beside a freeform corner patch is refused before the draft with today's words, a
+    /// round that can't follow, and the patch with them, as one that can't be checked; without
+    /// the patch the same round goes to the kernel's draft. Mirror twins (the same facts in
+    /// another face order) sort alike.
+    #[test]
+    fn a_round_beside_a_corner_patch_is_refused_as_before_and_twins_sort_alike() {
+        use std::f64::consts::FRAC_PI_2;
+        let angle = 3f64.to_radians();
+        let none = BTreeSet::new();
+        let side = |face| Tangent { face, shares_edge: true };
+        let round = |wall| facts(Lie::RoundAcross, Shape::Cylinder, [0.0, FRAC_PI_2], vec![side(wall)], None);
+        let wall = facts(Lie::Along, Shape::Plane, [FRAC_PI_2, FRAC_PI_2], Vec::new(), Some(1));
+        let patch = FaceFacts { normals: None, ..facts(Lie::RoundAcross, Shape::Other, [0.0, FRAC_PI_2], Vec::new(), None) };
+        let faces = vec![round(1), wall.clone(), patch.clone()];
+        let meeting: BTreeSet<usize> = [0].into_iter().filter(|&k| meets_by_edges(&faces, k, &[1, 2], &[]).another).collect();
+        let rounds = Rounds { meeting, ..Rounds::default() };
+        assert_eq!(sort_side(&faces, angle, &none, &rounds).refused, vec![(0, Why::TooLittle), (2, Why::Unproved)]);
+        let alone = sort_side(&[round(1), wall.clone()], angle, &none, &Rounds::default());
+        assert_eq!(alone.done.first(), Some(&Done::FollowsWall), "{alone:?}");
+        // twins: a round each side of one wall, each with a patch, the twin's faces in another
+        // order; both are read and sorted alike
+        let twins = vec![round(2), patch.clone(), wall, patch, round(2)];
+        let meeting: BTreeSet<usize> =
+            [(0, [1, 2]), (4, [3, 2])].into_iter().filter(|(k, beside)| meets_by_edges(&twins, *k, beside, &[]).another).map(|(k, _)| k).collect();
+        assert_eq!(meeting, BTreeSet::from([0, 4]));
+        let rounds = Rounds { meeting, ..Rounds::default() };
+        let refused = sort_side(&twins, angle, &none, &rounds).refused;
+        let why = |k| refused.iter().find(|(i, _)| *i == k).map(|(_, w)| *w);
+        assert_eq!(why(0), why(4), "{refused:?}");
+        assert_eq!(why(1), why(3), "{refused:?}");
     }
 
     /// A round across the pull rides two drafted planes only where it meets them along edges:

@@ -119,7 +119,8 @@ pub enum Shape {
 }
 
 /// What keeps a face from pulling free along the pull, where [`faces_on_side`] looks: a plane
-/// square to the pull, and a cylinder whose axis is square to it or at a slant to it.
+/// square to the pull, a cylinder whose axis is square to it or at a slant to it, and a sphere
+/// its centre isn't on the plane of.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Catch {
     /// Nothing found.
@@ -136,7 +137,9 @@ pub enum Catch {
     Hole,
     /// An outside cylinder whose axis is square to the pull (a boss, a lug) with part of it
     /// facing straight back at the plane: the point of its surface whose normal is against the
-    /// pull, at the station of a point on the face, lies on the face.
+    /// pull, at the station of a point on the face, lies on the face. Or a sphere whose point
+    /// with its normal against the pull lies on the face (a ball's underside, or the top of a
+    /// spherical pocket).
     FacesBack,
 }
 
@@ -707,6 +710,34 @@ fn across_the_pull(
     )
 }
 
+/// For face `f` on the sphere (`centre`, `radius`): [`Catch::FacesBack`] where the point of the
+/// sphere whose outward normal is against the pull `p` lies on the face, as for a cylinder
+/// across the pull ([`across_the_pull`]). That is the sphere's point along `-p` from the centre
+/// for an outside sphere (a ball), along `p` for an inside one (a spherical pocket): both are
+/// looked for, and the face's own normal there says which faces back. A sphere's normals turn
+/// from the pull furthest there and nowhere else inside the face, so a face that doesn't hold
+/// it leans back furthest on its edges.
+fn sphere_faces_back(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    (centre, radius): (Point3, f64),
+    p: Vec3,
+) -> Result<Catch> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Ok(Catch::Free);
+    }
+    for pole in [centre - p * radius, centre + p * radius] {
+        let Some((on, n)) = normal_near(k, b, f, pole)? else {
+            continue;
+        };
+        if (on - pole).length() < 1e-7 * radius.max(1.0) && n.dot(p) < 0.0 {
+            return Ok(Catch::FacesBack);
+        }
+    }
+    Ok(Catch::Free)
+}
+
 /// For face `f` on the cylinder (`origin`, `axis`) whose axis runs at a slant to the pull (neither
 /// along nor square to it): a hole or an inside round ([`Catch::Hole`], the material outside it),
 /// else nothing found.
@@ -786,6 +817,9 @@ pub fn faces_on_side(
             }) if across(axis, p) => across_the_pull(k, b, face.face, (origin, axis, radius), p)?,
             Some(&Analytic::Cylinder { origin, axis, .. }) if !along(axis, p) => {
                 slanted_hole(k, b, face.face, (origin, axis))?
+            }
+            Some(&Analytic::Sphere { centre, radius }) if lie != Lie::CutThroughAxis => {
+                sphere_faces_back(k, b, face.face, (centre, radius), p)?
             }
             _ => Catch::Free,
         };

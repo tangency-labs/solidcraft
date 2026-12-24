@@ -446,6 +446,59 @@ mod tests {
         assert!(crate::pull_side::faces_on_pull_plane(&holed, &none).is_err());
     }
 
+    /// The faces a face meets along a crease: a 10 mm cube with one top edge rounded (R2), and
+    /// with one corner's three edges rounded (a ball corner, R2). The
+    /// round meets the top and the side it rounds tangentially, and the two ends along creases;
+    /// each face it meets tangentially meets it so too, and its three other neighbours along
+    /// creases.
+    #[test]
+    fn crease_neighbours_leave_out_faces_met_tangentially() {
+        use solidcraft_kernel_api::pull_side::{Pull, Shape};
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let rounded = crate::fillet(&block, &[Vec3::new(10.0, 5.0, 10.0)], 2.0).unwrap();
+        let pull = Pull { origin: Vec3::ZERO, direction: Vec3::Z, on_plane: 1e-9 };
+        let facts = crate::pull_side::pull_side_facts(&rounded, &pull).unwrap();
+        let round = facts.iter().position(|f| f.shape == Shape::Cylinder).expect("the round");
+        let beside = crate::surface_kind::face_neighbours(&rounded, round);
+        let creases = crate::pull_side::crease_neighbours(&rounded, round).unwrap();
+        assert_eq!((beside.len(), creases.len()), (4, 2), "{beside:?} {creases:?}");
+        let tangent: Vec<usize> = beside.iter().copied().filter(|g| !creases.contains(g)).collect();
+        assert_eq!(tangent.len(), 2, "{tangent:?}");
+        for &g in &tangent {
+            let back = crate::pull_side::crease_neighbours(&rounded, g).unwrap();
+            assert!(!back.contains(&round) && back.len() == 3, "face {g}: {back:?}");
+        }
+        assert!(creases.iter().all(|&g| crate::pull_side::crease_neighbours(&rounded, g).unwrap().contains(&round)));
+        // a ball corner: a corner's three edges rounded meet in a sphere, whose edges with the
+        // rounds solidcore's exact test leaves undecided on the horizontal ones; decided as a
+        // blend decides them, it meets all three tangentially
+        let picks = [Vec3::new(5.0, 10.0, 10.0), Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 10.0, 5.0)];
+        let ball = crate::fillet(&block, &picks, 2.0).unwrap();
+        let facts = crate::pull_side::pull_side_facts(&ball, &pull).unwrap();
+        let corner = facts.iter().position(|f| f.shape == Shape::Sphere).expect("the ball corner");
+        assert_eq!(crate::surface_kind::face_neighbours(&ball, corner).len(), 3);
+        assert_eq!(crate::pull_side::crease_neighbours(&ball, corner).unwrap(), Vec::<usize>::new());
+    }
+
+    /// A sphere faces back at the plane where its point with the normal against the pull lies on
+    /// the face: a whole ball (R3, centre 10 mm up) pulled up from z = 0 does, its upper half
+    /// (cut at its centre) doesn't, and the same half pulled down does.
+    #[test]
+    fn a_ball_faces_back_only_where_its_underside_is_on_the_face() {
+        use solidcraft_kernel_api::pull_side::{Catch, Pull, Shape};
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 10.0), 3.0).unwrap();
+        let below = crate::box_solid(Vec3::new(-5.0, -5.0, 5.0), Vec3::new(5.0, 5.0, 10.0)).unwrap();
+        let half = boolean(&ball, &below, BoolOp::Cut).unwrap().unwrap();
+        let catch = |body: &Body, direction: Vec3| {
+            let pull = Pull { origin: Vec3::ZERO, direction, on_plane: 1e-9 };
+            let facts = crate::pull_side::pull_side_facts(body, &pull).unwrap();
+            facts.iter().find(|f| f.shape == Shape::Sphere).map(|f| f.catch).expect("the sphere")
+        };
+        assert_eq!(catch(&ball, Vec3::Z), Catch::FacesBack);
+        assert_eq!(catch(&half, Vec3::Z), Catch::Free);
+        assert_eq!(catch(&half, -Vec3::Z), Catch::FacesBack);
+    }
+
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body
     /// and measures its own.
     #[test]
