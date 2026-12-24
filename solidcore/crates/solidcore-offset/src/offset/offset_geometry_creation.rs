@@ -1326,10 +1326,10 @@ pub trait OffsetBrep<O>: ProtoGeometry<O> {
     ) -> Result<bool>;
     /// `SmEdgeuse::IsMarked(eMarkType)` (`topology::topology::Topology::is_marked`).
     fn edgeuse_is_marked(&self, k: &Kernel, eu: O, mark: MarkType) -> Result<bool>;
-    /// Not upstream: `SmEdgeuse::EvaluateBinormal` at the middle of the edge's interval
+    /// Not upstream: `SmEdgeuse::EvaluateBinormal` at `t` in `[0, 1]` along the edge use
     /// (`topology::edgeuse::p3::evaluate_binormal`): the unit vector across the edge,
     /// perpendicular to the face use normal, pointing into the edge use's face.
-    fn edgeuse_middle_binormal(&mut self, k: &Kernel, eu: O) -> Result<Vec3>;
+    fn edgeuse_binormal(&mut self, k: &Kernel, eu: O, t: f64) -> Result<Vec3>;
     /// `SmEdgeuse::NormalizedEvaluate(t, bParameterSpaceEval, rPoint, pOptFirstDeriv,
     /// bOKToMakeUVTrimCurve)` (`topology::edgeuse::p3::normalized_evaluate`): the point
     /// (`want_first_deriv` is `pOptFirstDeriv != NULL`; the derivative is not returned).
@@ -5535,6 +5535,7 @@ impl OffsetGeometryCreation {
                 uv_curve_base,
                 uv_curve_other_base,
                 None,
+                None,
                 mark,
             )?
             .filter(|t| !t.across_seam)
@@ -6427,7 +6428,9 @@ impl OffsetGeometryCreation {
     /// and whether the edge's offset is inverted (see [`TrimmedEdge`]). `own_span` is where
     /// the edge itself runs on `curve_3d`, where that is known: `ExtendTrimEdges` continues
     /// the edge's own UV curve past both ends of this interval, and the lifted curve keeps
-    /// its parameters.
+    /// its parameters. `curved_use` is the edge use whose side of the old edge its offset
+    /// lies on, where the edge was tangent and its new surfaces cross
+    /// ([`Self::mate_edges`]).
     ///
     /// # Errors
     ///
@@ -6445,6 +6448,7 @@ impl OffsetGeometryCreation {
         uv_curve_base: Option<O>,
         uv_curve_other_base: Option<O>,
         own_span: Option<Extent1d>,
+        curved_use: Option<O>,
         mark: MarkType,
     ) -> Result<Option<TrimmedEdge<O>>> {
         // locals
@@ -7191,6 +7195,22 @@ impl OffsetGeometryCreation {
             // The adjacent faces' extended surfaces that cut the curve nowhere,
             // together with any span across a collapsed face to that neighbour.
             let mut uncut: Vec<(O, Extent2d, f64)> = Vec::new();
+            // Not upstream (solidcraft#38166): the edge of a plane and a round whose new
+            // surfaces cross runs on the round's side of the old edge ([`Self::mate_edges`]).
+            // Where one curve holds the cuts on both sides, as the hyperbola a plane cuts a
+            // cone along, a neighbour's surface cuts it once on each side, as far from the old
+            // vertex on the one as on the other: only the round's side tells them apart.
+            let into_curved = match curved_use {
+                Some(curved) => {
+                    let starts = brep.edgeuse_vertex(curved)? == Some(base_vertex);
+                    let at = if starts { 0.0 } else { 1.0 };
+                    Some((
+                        brep.vertex_point(base_vertex)?,
+                        brep.edgeuse_binormal(k, curved, at)?,
+                    ))
+                }
+                None => None,
+            };
             for &off_adj_eu in &off_adj_eus {
                 let f = brep
                     .edgeuse_face(off_adj_eu)?
@@ -7235,7 +7255,19 @@ impl OffsetGeometryCreation {
                 // Note that the adjacent surface intersection overrides tangent intersections
                 // Test the solutions to see if they are not nearly tangent.
                 face_solutions.push((solutions.len(), solutions.len()));
-                for sol in sols2.as_slice() {
+                let mut on_curved_side = Vec::new();
+                if let Some((old, into_curved)) = into_curved {
+                    for sol in sols2.as_slice() {
+                        let cut =
+                            curve_of(brep, curve_3d)?.evaluate_point(k, sol.start.param(0)?)?;
+                        on_curved_side.push((cut - old).dot(into_curved) > 0.0);
+                    }
+                }
+                let one_side = on_curved_side.contains(&true);
+                for (index, sol) in sols2.as_slice().iter().enumerate() {
+                    if one_side && on_curved_side.get(index) == Some(&false) {
+                        continue;
+                    }
                     // Not upstream (WR-495): a curve that lies on the surface all the way
                     // (the exact circle on a neighbour's offset plane, its one coincident
                     // range the whole curve) is not cut by it anywhere: the range's ends are
@@ -9454,6 +9486,7 @@ impl OffsetGeometryCreation {
             Some(uv_curve_extended_h),
             other_uv_h,
             Some(ivl),
+            None,
             mark,
         )?;
 
@@ -9602,7 +9635,7 @@ impl OffsetGeometryCreation {
                 return Ok(None);
             };
             let at = edgeuse_normalized_evaluate(k, brep, first, 0.5, false, false, true)?;
-            let across = brep.edgeuse_middle_binormal(k, kept)?;
+            let across = brep.edgeuse_binormal(k, kept, 0.5)?;
             let tolerance = brep.edge_tolerance(edge)?.max(brep.brep_tolerance(edge)?);
             let apart = super::offset_executive::reach::cylinders_cross_apart(
                 k,
@@ -9733,16 +9766,13 @@ impl OffsetGeometryCreation {
         } else {
             None
         };
-        let curved_side = if let Some(open_use) = open_use {
-            Some((
-                edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?,
-                brep.edgeuse_middle_binormal(k, open_use)?,
-            ))
+        let curved_use = if open_use.is_some() {
+            open_use
         } else if crossing_tangent {
             let plane = |h: O| -> Result<bool> {
                 Ok(matches!(surface_of(brep, h)?.kind(), SurfaceKind::Plane(_)))
             };
-            let curved = match (plane(surf1)?, plane(surf2)?) {
+            match (plane(surf1)?, plane(surf2)?) {
                 (true, false) => Some(other_edgeuse),
                 (false, true) => Some(edgeuse),
                 (false, false)
@@ -9790,16 +9820,16 @@ impl OffsetGeometryCreation {
                     },
                 },
                 (true, true) => None,
-            };
-            match curved {
-                Some(curved) => Some((
-                    edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?,
-                    brep.edgeuse_middle_binormal(k, curved)?,
-                )),
-                None => None,
             }
         } else {
             None
+        };
+        let curved_side = match curved_use {
+            Some(curved) => Some((
+                edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?,
+                brep.edgeuse_binormal(k, curved, 0.5)?,
+            )),
+            None => None,
         };
 
         let (ext_surface1, domain1) = executive.get_create_extended_surface(k, brep, surf1)?;
@@ -10009,6 +10039,7 @@ impl OffsetGeometryCreation {
                 Some(uv1),
                 Some(uv2),
                 None,
+                curved_use,
                 mark,
             ) {
                 Err(e) if is_tangent_end_off_curve(&e) => {
