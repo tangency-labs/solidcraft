@@ -481,6 +481,8 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
             if let Ok(openings) = part.definition.cage.boundary_loops()
                 && !openings.is_empty()
                 && part.definition.hierarchy.is_none()
+                && part.definition.matching.is_none()
+                && part.definition.profile.is_none()
             {
                 other_forms.push(OtherForm {
                     label: part.name.clone(),
@@ -495,6 +497,10 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
             }
             if let solidcraft_engine::doc::FeatureKind::Form { definition, operation: solidcraft_engine::doc::Operation::NewBody, .. } = &feature.kind
                 && definition.hierarchy.is_none()
+                // The commands refuse a Form with a matched opening, whose match would be lost,
+                // and a Form Surface, which has no body of its own to replace on Finish.
+                && definition.matching.is_none()
+                && definition.profile.is_none()
                 && let Ok(openings) = definition.cage.boundary_loops()
                 && !openings.is_empty()
             {

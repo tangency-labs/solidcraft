@@ -41,6 +41,7 @@ mod tests {
     //! Expected point counts, places and messages are worked out by hand from the primitives:
     //! a plane lies in z = 0 around the origin, a box around the origin.
     use crate::Session;
+    use crate::geom::PlaneGeom;
     use serde_json::{Value, json};
     use solidcraft_feature_forms::Cage;
 
@@ -484,5 +485,272 @@ mod tests {
         let reply = s.execute("form.prototype.merge_edge", &json!({"first":first,"other":{"kind":"feature","feature":b}})).unwrap();
         assert_eq!(reply["symmetry"], 0);
         assert_eq!(places(&form(&s).cage), merged_rows(6_000));
+    }
+
+    /// How many points of `cage` have this x.
+    fn on_x(cage: &Cage, x: f64) -> usize {
+        cage.points.iter().filter(|p| (p.x - x).abs() < 1e-9).count()
+    }
+    fn definition(s: &Session, feature: u64) -> &crate::doc::forms::Definition {
+        let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(feature).unwrap().kind else { panic!("expected a Form") };
+        definition
+    }
+    /// Moves the edited Form as a whole. Its cage keeps its own places; the move is in how the
+    /// Form is placed, and another Form joins the cage at where it is shown less this move.
+    fn moved(s: &mut Session, [x, y, z]: [f64; 3]) {
+        s.execute("form.prototype.transform", &json!({"matrix":[[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [x, y, z, 1]]})).unwrap();
+    }
+    /// A saved Form Extrude that follows its sketch: a rectangle `width` by 30 mm from the origin
+    /// of the XY plane, 20 mm high, in three rings of sixteen points at z = 0, 10 and 20, with
+    /// open ends. It is saved at a width of 40 mm, and the parameter `width` is then set to 50 mm:
+    /// it is shown 50 mm wide, with its points every 10 mm along all four sides, while the cage in
+    /// its record is still the one of 40 mm, with points every 8 mm along x.
+    ///
+    /// `sculpted` lowers its first point by 1 mm before it is saved. A sculpted extrusion keeps
+    /// its cage and no longer follows the sketch: it is still shown 40 mm wide.
+    fn widened_extrusion(s: &mut Session, sculpted: bool) -> u64 {
+        s.execute("parameters.change", &json!({"name":"width","expression":"40 mm"})).unwrap();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap()["sketch"].as_u64().unwrap();
+        let r = s.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[38,29]})).unwrap();
+        let lines: Vec<String> = r["curves"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+        let active = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, .. } = active.curves[0].kind else { panic!("expected a line") };
+        let start = active.points[a].id.clone();
+        s.execute("sketch.constraint.coincident", &json!({"a":start,"b":"origin"})).unwrap();
+        s.execute("sketch.dimension", &json!({"entities":[lines[0]],"value":"width"})).unwrap();
+        s.execute("sketch.dimension", &json!({"entities":[lines[1]],"value":30})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("form.extrude", &json!({"sketch":sketch,"distance":20,"caps":false})).unwrap();
+        if sculpted {
+            let p = form(s).control_positions()[0];
+            s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x, p.y, p.z - 1.0]]})).unwrap();
+        }
+        let feature = s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        s.execute("parameters.change", &json!({"name":"width","expression":"50 mm"})).unwrap();
+        assert!(s.model.result(feature).unwrap().error.is_none(), "{:?}", s.model.result(feature).unwrap().error);
+        let saved = &definition(s, feature).cage;
+        assert_eq!((saved.points.len(), saved.faces.len()), (48, 32));
+        // Four points on the side x = 40 in each ring, and none at 50.
+        assert_eq!((on_x(saved, 40.0), on_x(saved, 50.0)), (12, 0), "{:?}", saved.points);
+        feature
+    }
+
+    #[test]
+    fn a_form_that_follows_its_sketch_joins_as_it_is_shown_and_comes_back_as_it_was_saved() {
+        let mut s = Session::default();
+        let extrusion = widened_extrusion(&mut s, false);
+        let record = s.doc.feature(extrusion).unwrap().clone();
+        // A plane of 20 x 10 mm in z = 0, moved by (22, -15) to lie beside the extrusion's side
+        // y = 0: its points are shown at x = 12, 22 and 32 and y = -20 and -10. Its edge from
+        // (12, -10) to (22, -10) is the one from (-10, 5) to (0, 5) in its own cage.
+        plane(&mut s, [20.0, 10.0], [2, 1]);
+        moved(&mut s, [22.0, -15.0, 0.0]);
+        let first = edges(&s, &[[-10.0, 5.0], [0.0, 5.0]]);
+        let request = json!({"first":first,"other":{"kind":"feature","feature":extrusion},"keep":"first"});
+        let reply = s.execute("form.prototype.merge_edge", &request).unwrap();
+        // As shown the ring at z = 0 has its points on y = 0 at x = 0, 10, ... 50. The edge from 10
+        // to 20 is nearest: each end 2 along x and 10 along y away, √104. In the saved cage the
+        // nearest edge runs from 16 to 24, with one end 4 and 10 away: √116.
+        assert_eq!(reply["merge_edge"]["merged"], 2);
+        assert!((reply["merge_edge"]["gap"].as_f64().unwrap() - 104.0_f64.sqrt()).abs() < 1e-6, "{}", reply["merge_edge"]);
+        let cage = form(&s).cage.clone();
+        assert_eq!((cage.points.len(), cage.faces.len()), (6 + 48 - 2, 2 + 32));
+        // The two merged points lie on the plane's edge; the rest of the extrusion is where it is
+        // shown: four points on the side x = 50 in each of three rings, and nothing beyond. In the
+        // plane's cage that is x = 50 - 22.
+        assert_eq!(on_x(&cage, 28.0), 12, "{:?}", cage.points);
+        assert!(cage.points.iter().all(|p| p.x < 28.0 + 1e-9), "{:?}", cage.points);
+        assert!(form(&s).consumes(extrusion));
+        // Finish takes the extrusion out of the design, and undoing Finish brings it back as it
+        // was saved, still following its sketch.
+        s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        assert!(s.doc.feature(extrusion).is_none());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.feature(extrusion), Some(&record));
+    }
+
+    #[test]
+    fn a_sculpted_extrusion_joins_with_the_cage_it_was_saved_with() {
+        let mut s = Session::default();
+        let extrusion = widened_extrusion(&mut s, true);
+        // The same plane and edge as for the extrusion that follows its sketch.
+        plane(&mut s, [20.0, 10.0], [2, 1]);
+        moved(&mut s, [22.0, -15.0, 0.0]);
+        let first = edges(&s, &[[-10.0, 5.0], [0.0, 5.0]]);
+        let request = json!({"first":first,"other":{"kind":"feature","feature":extrusion},"keep":"first"});
+        let reply = s.execute("form.prototype.merge_edge", &request).unwrap();
+        // The sculpted cage is the Form: its points on y = 0 stay every 8 mm, and the nearest
+        // edge runs from 16 to 24, with (12, -10) 4 and 10 away from its end at 16: √116.
+        assert!((reply["merge_edge"]["gap"].as_f64().unwrap() - 116.0_f64.sqrt()).abs() < 1e-6, "{}", reply["merge_edge"]);
+        // The side x = 40 is at 40 - 22 in the plane's cage, and nothing lies at 50 - 22.
+        let cage = &form(&s).cage;
+        assert_eq!((on_x(cage, 18.0), on_x(cage, 28.0)), (12, 0), "{:?}", cage.points);
+    }
+
+    #[test]
+    fn weld_takes_a_form_that_follows_its_sketch_as_it_is_shown() {
+        // `other_form` is the one way both Weld and Merge Edge take another Form.
+        let mut s = Session::default();
+        let extrusion = widened_extrusion(&mut s, false);
+        // An edge of the ring at z = 0 on the side x = 0, where the points lie every 10 mm at
+        // either width.
+        let saved = &definition(&s, extrusion).cage;
+        let second = [at(saved, [0.0, 0.0, 0.0]), at(saved, [0.0, 10.0, 0.0])];
+        // A plane of 20 x 20 mm in four by four faces, moved by (25, 15, -10) to lie 10 mm below
+        // the middle of the extrusion: sixteen edges round, shown from x = 15 to 35. In its own
+        // cage it lies around the origin in z = 0.
+        plane(&mut s, [20.0, 20.0], [4, 4]);
+        moved(&mut s, [25.0, 15.0, -10.0]);
+        let first = edges(&s, &[[-10.0, -10.0], [-5.0, -10.0]])[0];
+        let request = json!({"other":{"kind":"feature","feature":extrusion},"first_edge":first,"second_edge":second});
+        s.execute("form.prototype.weld", &request).unwrap();
+        // The sixteen pairs meet halfway: the plane's 25 points stay, and 32 of the extrusion's.
+        let cage = &form(&s).cage;
+        assert_eq!((cage.points.len(), cage.faces.len()), (25 + 48 - 16, 16 + 32));
+        // The rings at z = 10 and 20 keep their places, four points each on the side x = 50: in
+        // the plane's cage x = 50 - 25. The welded ring lies halfway to the plane, within
+        // (10 + 25) / 2 there.
+        assert_eq!(on_x(cage, 25.0), 8, "{:?}", cage.points);
+        assert!(cage.points.iter().all(|p| p.x < 25.0 + 1e-9), "{:?}", cage.points);
+        assert!(form(&s).consumes(extrusion));
+    }
+
+    /// A box of 8 x 8 x 1 mm with its top face in z = 0 around the origin, and a saved Form
+    /// Surface of two by two faces on that face: nine points, eight edges round. A Form Surface
+    /// reshapes that face of the box and makes no body of its own, so Finish would have no body
+    /// to replace with the joined one.
+    fn form_surface(s: &mut Session) -> u64 {
+        s.execute("solid.box", &json!({"length":8,"width":8,"height":1,"corner":[-4,-4,-1],"body_name":"Support"})).unwrap();
+        let body = s.model.state().body("Support").unwrap().body.clone();
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        s.execute("form.surface", &json!({"body":"Support","face":top,"segments":[2,2],"partition":false})).unwrap();
+        let surface = s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        assert!(definition(s, surface).profile.is_some());
+        surface
+    }
+
+    #[test]
+    fn merge_edge_refuses_a_form_surface_as_the_other_form() {
+        let mut s = Session::default();
+        let surface = form_surface(&mut s);
+        // A plane beside the side y = -4 of the box.
+        plane(&mut s, [20.0, 10.0], [2, 1]);
+        moved(&mut s, [2.0, -12.0, 0.0]);
+        let first = edges(&s, &[[-10.0, 5.0], [0.0, 5.0]]);
+        let source = form(&s).definition();
+        let request = json!({"first":first,"other":{"kind":"feature","feature":surface}});
+        assert_eq!(
+            message(s.execute("form.prototype.merge_edge", &request)),
+            "the other Form is a Form Surface, which reshapes a face of its support and has no body of its own; select a standalone Form to merge \
+             with"
+        );
+        assert_eq!(form(&s).definition(), source);
+        assert!(!form(&s).consumes(surface));
+    }
+
+    #[test]
+    fn weld_refuses_a_form_surface_as_the_other_form() {
+        let mut s = Session::default();
+        let surface = form_surface(&mut s);
+        let rim = definition(&s, surface).cage.boundary_loops().unwrap().remove(0);
+        assert_eq!(rim.len(), 8);
+        // A plane of 8 x 8 mm in two by two faces, moved 4 mm above the box: eight edges round.
+        plane(&mut s, [8.0, 8.0], [2, 2]);
+        moved(&mut s, [0.0, 0.0, 4.0]);
+        let first = edges(&s, &[[-4.0, -4.0], [0.0, -4.0]])[0];
+        let source = form(&s).definition();
+        let request = json!({"other":{"kind":"feature","feature":surface},"first_edge":first,"second_edge":[rim[0], rim[1]]});
+        assert_eq!(
+            message(s.execute("form.prototype.weld", &request)),
+            "the other Form is a Form Surface, which reshapes a face of its support and has no body of its own; select a standalone Form to weld"
+        );
+        assert_eq!(form(&s).definition(), source);
+        assert!(!form(&s).consumes(surface));
+    }
+
+    /// A box of 4 x 6 x 8 mm around the z axis and a saved Form on its top face, whose opening is
+    /// matched to the boundary of that face.
+    fn matched_patch(s: &mut Session) -> u64 {
+        s.execute("solid.box", &json!({"length":4,"width":6,"height":8,"corner":[-2,-3,0],"operation":"new","body_name":"Support"})).unwrap();
+        let body = s.model.state().bodies[0].clone();
+        let top = (0..body.body.face_count()).find(|&i| body.body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[4,6,1],"segments":[2,2,2],"levels":2})).unwrap();
+        let rim = form(s).cage.boundary_loops().unwrap().remove(0);
+        s.execute("form.prototype.match", &json!({"body":body.name,"face":top,"edge":[rim[0], rim[1]],"order":1})).unwrap();
+        let feature = s.execute("form.prototype.commit", &json!({"operation":"new","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        assert!(definition(s, feature).matching.is_some());
+        feature
+    }
+
+    #[test]
+    fn merge_edge_refuses_another_form_with_a_matched_opening() {
+        let mut s = Session::default();
+        let matched = matched_patch(&mut s);
+        // A plane moved to the height of the top face, beyond its side y = 3: its edge at y = -5
+        // in its own cage is shown at y = 5.
+        plane(&mut s, [20.0, 10.0], [2, 1]);
+        moved(&mut s, [0.0, 10.0, 8.0]);
+        let first = edges(&s, &[[-10.0, -5.0], [0.0, -5.0]]);
+        let source = form(&s).definition();
+        let request = json!({"first":first,"other":{"kind":"feature","feature":matched}});
+        assert_eq!(
+            message(s.execute("form.prototype.merge_edge", &request)),
+            "the other Form has an opening matched to a support and would lose that match as part of this Form; select a Form without a match to \
+             merge with"
+        );
+        assert_eq!(form(&s).definition(), source);
+        assert!(!form(&s).consumes(matched));
+    }
+
+    #[test]
+    fn weld_refuses_another_form_with_a_matched_opening() {
+        let mut s = Session::default();
+        let matched = matched_patch(&mut s);
+        let rim = definition(&s, matched).cage.boundary_loops().unwrap().remove(0);
+        // A plane of 4 x 6 mm in two by two faces, moved 4 mm above the top face: eight edges
+        // round, like the matched opening.
+        assert_eq!(rim.len(), 8);
+        plane(&mut s, [4.0, 6.0], [2, 2]);
+        moved(&mut s, [0.0, 0.0, 12.0]);
+        let first = edges(&s, &[[-2.0, -3.0], [0.0, -3.0]])[0];
+        let source = form(&s).definition();
+        let request = json!({"other":{"kind":"feature","feature":matched},"first_edge":first,"second_edge":[rim[0], rim[1]]});
+        assert_eq!(
+            message(s.execute("form.prototype.weld", &request)),
+            "the other Form has an opening matched to a support and would lose that match as part of this Form; select a Form without a match to weld"
+        );
+        assert_eq!(form(&s).definition(), source);
+        assert!(!form(&s).consumes(matched));
+    }
+
+    #[test]
+    fn a_form_whose_component_moves_after_the_merge_stays_where_it_was_merged() {
+        let mut s = Session::default();
+        plane(&mut s, [20.0, 10.0], [2, 1]);
+        let a = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        // The second plane is saved around the origin of a component of its own, which then moves
+        // 12 mm along y: the plane's near edge is shown at y = 7.
+        let created = s.execute("component.create", &json!({"name":"Fin","grounded":false})).unwrap();
+        plane(&mut s, [20.0, 10.0], [2, 1]);
+        let b = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        assert_eq!(s.doc.feature(b).unwrap().component, created["component"].as_u64().unwrap());
+        s.execute("occurrence.move", &json!({"occurrence":created["occurrence"],"translate":[0,12,0],"capture":true})).unwrap();
+        s.execute("component.activate", &json!({"component":0})).unwrap();
+        s.execute("form.edit", &json!({"feature":a})).unwrap();
+        let first = edges(&s, &FAR_EDGE);
+        let reply = s.execute("form.prototype.merge_edge", &json!({"first":first,"other":{"kind":"feature","feature":b}})).unwrap();
+        // The other plane joins where its component shows it: 2 mm away, the pairs meet at y = 6.
+        assert_eq!(reply["merge_edge"]["gap"], 2.0);
+        let cage = form(&s).cage.clone();
+        assert_eq!(places(&cage), merged_rows(6_000));
+        // Its points are part of the edited Form now. The component moving on changes neither
+        // the edited Form nor what Finish saves: the Form as it was shown when Finish was asked.
+        s.execute("occurrence.move", &json!({"occurrence":created["occurrence"],"translate":[5,0,0],"capture":true})).unwrap();
+        assert_eq!(form(&s).cage, cage);
+        s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        assert!(s.doc.feature(a).is_some() && s.doc.feature(b).is_none());
+        assert_eq!(s.model.state().bodies.len(), 1);
+        s.execute("form.edit", &json!({"feature":a})).unwrap();
+        assert_eq!(form(&s).cage, cage);
     }
 }

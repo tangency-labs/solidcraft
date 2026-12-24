@@ -89,10 +89,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("edges: one separating interior seam; separate?: true; name?. Refined Unweld retains both source hierarchies and requires separate Forms. Base cages may stay in one disjoint Form. Finish publishes both pieces; Cancel restores the source."),
     CommandSpec::new("form.prototype.weld","Weld Forms",crate::checked!("form.prototype.weld",weld)).icon("edit")
         .noundo().doc_only().contract(&WELD).output(output_schema_for::<params::Reply>)
-        .params("other: {kind:draft,part} or {kind:feature,feature}; first_edge,second_edge. Identify equal free openings, opposite winding, midpoint controls, maximum sharpness. The second object is consumed only on Finish; Cancel and undo restore it."),
+        .params("other: {kind:draft,part} or {kind:feature,feature}; first_edge,second_edge. Identify equal free openings, opposite winding, midpoint controls, maximum sharpness. A saved Form is taken as it is shown now, with second_edge in the point numbers of its saved cage; one with a matched opening and a Form Surface are refused. The second object is consumed only on Finish; Cancel and undo restore it."),
     CommandSpec::new("form.prototype.merge_edge","Merge Form Edges",crate::checked!("form.prototype.merge_edge",merge_edge::merge_edge)).icon("edit")
         .noundo().doc_only().contract(&MERGE_EDGE).output(output_schema_for::<params::Reply>)
-        .params("first: the open edges [[a,b],...] of one rim, a whole opening or a stretch of one; second?: the open edges of the other rim, as many; other?: {kind:draft,part} or {kind:feature,feature}, another Form whose rim is merged, with second in its point numbers or left out to take the nearest stretch of its openings; keep?: middle|first|second, where the merged points go (middle). The points pair one to one along the rims; each pair becomes one point that takes the place of the first rim's point in the numbering, the points after a dropped one move up, and a pair of creases keeps the larger sharpness. Rims of separate pieces may pair either way round; the piece of the second rim is turned over when its faces look the other way. With other, all of that Form joins this one and is consumed only on Finish; Cancel and undo restore it. On one Form, with symmetry on, the copies of the two rims merge too; with other, the joined cage must keep the symmetry. Base cages only. A refusal names points by their numbers before the merge, a merged pair by its point on the first rim. The reply's merge_edge gives merged (pairs), gap (largest distance between the two points of a pair, mm), flipped, second and copies. One undoable edit."),
+        .params("first: the open edges [[a,b],...] of one rim, a whole opening or a stretch of one; second?: the open edges of the other rim, as many; other?: {kind:draft,part} or {kind:feature,feature}, another Form whose rim is merged, with second in its point numbers or left out to take the nearest stretch of its openings; keep?: middle|first|second, where the merged points go (middle). The points pair one to one along the rims; each pair becomes one point that takes the place of the first rim's point in the numbering, the points after a dropped one move up, and a pair of creases keeps the larger sharpness. Rims of separate pieces may pair either way round; the piece of the second rim is turned over when its faces look the other way. With other, all of that Form joins this one and is consumed only on Finish; Cancel and undo restore it. A saved Form is taken as it is shown now, with second in the point numbers of its saved cage; one with a matched opening and a Form Surface are refused. On one Form, with symmetry on, the copies of the two rims merge too; with other, the joined cage must keep the symmetry. Base cages only. A refusal names points by their numbers before the merge, a merged pair by its point on the first rim. The reply's merge_edge gives merged (pairs), gap (largest distance between the two points of a pair, mm), flipped, second and copies. One undoable edit."),
     CommandSpec::new("form.refined_weld", "Weld Refined Forms", crate::checked!("form.refined_weld",refined_weld::author)).icon("edit")
         .doc_only().contract(&REFINED_WELD).output(output_schema_for::<crate::schema::features::FeatureResult>)
         .params("features: two saved independent Form feature IDs; edges?: one directed free logical edge per Form, omit to align the only two openings; name?. Adds one qualified seam retaining both editable sources."),
@@ -1543,17 +1543,48 @@ fn standalone(s: &Session, refusal: &str) -> Result<()> {
     Ok(())
 }
 /// The other Form of a Weld or a Merge Edge: a staged part, or a saved standalone Form feature
-/// placed as shown, which comes with the feature to restore on Cancel. `purpose` ends the refusal
-/// of a Form that cannot be taken ("to weld").
+/// as it is shown now, which comes with the feature as it is saved, to restore on Cancel.
+/// `purpose` ends the refusal of a Form that cannot be taken ("to weld").
+///
+/// The record of a saved Form keeps the cage of its last Finish. A Form that follows a path or a
+/// profile is shown as its source is now, so its cage is rebuilt here as the timeline rebuilds
+/// it: from the model before the feature, in the frame of its component. The edges of the other
+/// Form are named by the numbers of the saved cage and read against the rebuilt one. The two
+/// agree, because no generated Form with an open rim changes its faces with its source: an
+/// extrusion with open ends has its segments by its layers of faces whatever its profile, and a
+/// pipe is closed at every free end.
+///
+/// Two kinds of Form are refused. One with a matched opening: its cage would join the edited
+/// Form's and the match would be gone without a word. And a Form Surface: it reshapes a face of
+/// its support and makes no body of its own, so Finish would have no body to replace with the
+/// joined one.
 fn other_form(
     s: &Session,
     other: params::FormObject,
     purpose: &str,
 ) -> Result<(crate::doc::forms::Definition, Option<std::sync::Arc<crate::doc::Feature>>)> {
+    fn unbuilt(why: impl std::fmt::Display) -> EngineError {
+        EngineError::Other(format!("the other Form cannot be rebuilt from its source: {why}"))
+    }
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
+    let takeable = |definition: &crate::doc::forms::Definition| {
+        if definition.matching.is_some() {
+            return Err(EngineError::Other(format!(
+                "the other Form has an opening matched to a support and would lose that match as part of this Form; select a Form without a match \
+                 {purpose}"
+            )));
+        }
+        if definition.profile.is_some() {
+            return Err(EngineError::Other(format!(
+                "the other Form is a Form Surface, which reshapes a face of its support and has no body of its own; select a standalone Form {purpose}"
+            )));
+        }
+        Ok(())
+    };
     match other {
         params::FormObject::Draft { part } => {
             let p = current.parts.get(&part).ok_or_else(|| EngineError::Other("no such staged Form".into()))?;
+            takeable(&p.definition)?;
             Ok((p.definition.as_ref().clone(), None))
         }
         params::FormObject::Feature { feature } => {
@@ -1564,7 +1595,13 @@ fn other_form(
             let crate::doc::FeatureKind::Form { definition, operation: crate::doc::Operation::NewBody, .. } = &saved.kind else {
                 return Err(EngineError::Other("select another standalone Form feature".into()));
             };
+            takeable(definition)?;
             let mut definition = definition.as_ref().clone();
+            if let Some(pipe) = definition.pipe.as_ref().filter(|pipe| pipe.follow_path) {
+                let before = s.model.state_before(feature);
+                let state = crate::doc::state_in_frame(&s.doc, &before, saved.component).map_err(unbuilt)?;
+                definition.cage = pipe.recompute(&definition.cage, &state).map_err(unbuilt)?;
+            }
             definition.placement = crate::doc::forms::Placement::from_matrix(&crate::doc::mat_mul(
                 &s.doc.component_transform(saved.component),
                 &definition.placement.matrix(),

@@ -34,6 +34,8 @@ mod tests;
 pub const MAX_RIM: usize = 2048;
 /// The most pairs of controls [`nearest`] measures.
 const NEAREST_WORK: usize = 50_000_000;
+/// A face has no area when it spans at most this part of the square on its longest side.
+pub const NO_AREA: f64 = 1e-9;
 
 /// Where a merged pair of controls goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,6 +139,12 @@ pub enum Unmerged {
     NoLength {
         /// The two controls of the edge, the lower one first.
         edge: [usize; 2],
+    },
+    /// A face with a merged control would have no area and has one now: its corners would lie on
+    /// one line, or so nearly that it spans at most [`NO_AREA`] of the square on its longest side.
+    NoArea {
+        /// The corners of the face, in its order.
+        corners: Vec<usize>,
     },
     /// No opening the search may use has a stretch of the wanted kind.
     NoStretch {
@@ -634,6 +642,15 @@ fn joined(
             }
         }
     }
+    // Merged controls that land in line with the other corners of a face leave it all its sides
+    // and no area. A face that had none before is left as it was found.
+    for (before, face) in cage.faces.iter().zip(&faces) {
+        if no_area(&placed, face) && !no_area(cage.points, before) {
+            return Err(Unmerged::NoArea {
+                corners: face.clone(),
+            });
+        }
+    }
     // The dropped controls go, and the ones after them move up.
     let mut kept = 0;
     let mut map = vec![0; count];
@@ -661,6 +678,34 @@ fn joined(
         gap,
         flipped: false,
     })
+}
+
+/// Whether a face has no area: its corners lie on one line, or so nearly that it spans at most
+/// [`NO_AREA`] of the square on its longest side. The area is that of the triangles from the
+/// first corner to each side beyond it, each counted as it is, so a face folded over itself
+/// still has one.
+fn no_area(points: &[Vec3], face: &[usize]) -> bool {
+    let mut corners = face.iter().filter_map(|&v| points.get(v).copied());
+    let Some(first) = corners.next() else {
+        return true;
+    };
+    let mut twice = 0.0;
+    let mut longest = 0.0_f64;
+    let mut before: Option<Vec3> = None;
+    for corner in corners {
+        let now = corner - first;
+        if let Some(before) = before {
+            twice += before.cross(now).len();
+            longest = longest.max((now - before).len2());
+        } else {
+            longest = longest.max(now.len2());
+        }
+        before = Some(now);
+    }
+    if let Some(last) = before {
+        longest = longest.max(last.len2());
+    }
+    twice <= 2.0 * NO_AREA * longest
 }
 
 /// The lowest control whose faces are not one fan: going from face to face across the edges at

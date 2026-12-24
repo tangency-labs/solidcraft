@@ -309,6 +309,100 @@ fn a_merged_control_that_lands_on_its_neighbour_is_refused() {
     assert_eq!(halfway.gap, 2.0);
 }
 
+/// Two unit squares in the plane z = 0, one above the other in y with a gap of 1: 0 1 2 3 below
+/// and 4 5 6 7 above, both counterclockwise seen from above. The lower one's right edge 1→2 at
+/// x = 1 and the upper one's left edge 7→4 at x = 0 are open. 1 pairs with 4 and 2 with 7: from
+/// (1, 0) to (0, 2) and from (1, 1) to (0, 3), a squared distance of 1 + 4 each. The other way
+/// round, 1 with 7 and 2 with 4, is 1 + 9 and 1 + 1.
+fn two_squares_askew() -> (Vec<Vec3>, Vec<Vec<usize>>) {
+    let points = vec![
+        p(0.0, 0.0, 0.0),
+        p(1.0, 0.0, 0.0),
+        p(1.0, 1.0, 0.0),
+        p(0.0, 1.0, 0.0),
+        p(0.0, 2.0, 0.0),
+        p(1.0, 2.0, 0.0),
+        p(1.0, 3.0, 0.0),
+        p(0.0, 3.0, 0.0),
+    ];
+    (points, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]])
+}
+
+#[test]
+fn a_face_whose_corners_would_lie_on_one_line_is_refused() {
+    let (points, faces) = two_squares_askew();
+    let squares = cage(&points, &faces);
+    // On the second rim the pairs lie at (0, 2) and (0, 3): the lower square would have its
+    // corners at (0, 0), (0, 2), (0, 3) and (0, 1), all on x = 0, with four sides of length.
+    assert_eq!(
+        merged(squares, &[[1, 2]], &[[7, 4]], Keep::Second),
+        Err(Unmerged::NoArea {
+            corners: vec![0, 1, 2, 3]
+        })
+    );
+    // On the first rim they lie at (1, 0) and (1, 1): the upper square would be on x = 1. Its
+    // corners 4 and 7 go by their partners 1 and 2.
+    assert_eq!(
+        merged(squares, &[[1, 2]], &[[7, 4]], Keep::First),
+        Err(Unmerged::NoArea {
+            corners: vec![1, 5, 6, 2]
+        })
+    );
+    // Halfway, at (0.5, 1) and (0.5, 2), both faces are slanted and keep their area.
+    let halfway = merged(squares, &[[1, 2]], &[[7, 4]], Keep::Middle).unwrap();
+    assert_eq!(halfway.pairs, [[1, 4], [2, 7]]);
+    assert_eq!(halfway.gap, 5.0_f64.sqrt());
+    assert_eq!(halfway.points.len(), 6);
+    assert_eq!(halfway.points[1..3], [p(0.5, 1.0, 0.0), p(0.5, 2.0, 0.0)]);
+    // A face that was flat before and has no merged corner is not the merge's business: a third
+    // piece 8 9 10 11 along y = 5 leaves the merge halfway as it was. 4 and 7 go, and the
+    // controls after them move up by one and by two.
+    let (mut points, mut faces) = two_squares_askew();
+    points.extend((0..4).map(|i| p(f64::from(i), 5.0, 0.0)));
+    faces.push(vec![8, 9, 10, 11]);
+    let beside = merged(cage(&points, &faces), &[[1, 2]], &[[7, 4]], Keep::Middle).unwrap();
+    assert_eq!(beside.map, [0, 1, 2, 3, 1, 4, 5, 2, 6, 7, 8, 9]);
+    assert_eq!(beside.faces[2], [6, 7, 8, 9]);
+    // Nor is a face that was flat before and stays so. The lower square already has its corners
+    // at (0, 0), (0, 2), (0, 3) and (0, 1), with 1 and 2 where 4 and 7 of the upper square are:
+    // the pairs close a gap of 0 and nothing moves.
+    let (mut points, faces) = two_squares_askew();
+    points[1] = p(0.0, 2.0, 0.0);
+    points[2] = p(0.0, 3.0, 0.0);
+    points[3] = p(0.0, 1.0, 0.0);
+    let already = merged(cage(&points, &faces), &[[1, 2]], &[[7, 4]], Keep::Middle).unwrap();
+    assert_eq!(already.gap, 0.0);
+    assert_eq!(already.faces, [vec![0, 1, 2, 3], vec![1, 4, 5, 2]]);
+    assert_eq!(already.points[..4], points[..4]);
+}
+
+#[test]
+fn a_face_counts_as_flat_below_a_billionth_of_the_square_on_its_longest_side() {
+    // As above on the second rim, with corner 3 moved off the line x = 0 by `off`. The lower
+    // square becomes (0, 0), (0, 2), (0, 3), (off, 1): the triangle (0, 0), (0, 3), (off, 1) of
+    // area 1.5 off, with a longest side of 2. It has no area up to 1.5 off = 4e-9.
+    let (mut points, faces) = two_squares_askew();
+    points[3] = p(1e-9, 1.0, 0.0);
+    assert_eq!(
+        merged(cage(&points, &faces), &[[1, 2]], &[[7, 4]], Keep::Second),
+        Err(Unmerged::NoArea {
+            corners: vec![0, 1, 2, 3]
+        })
+    );
+    points[3] = p(1e-8, 1.0, 0.0);
+    let thin = merged(cage(&points, &faces), &[[1, 2]], &[[7, 4]], Keep::Second).unwrap();
+    assert_eq!(thin.faces[0], [0, 1, 2, 3]);
+    assert_eq!(
+        thin.points[..4],
+        [
+            p(0.0, 0.0, 0.0),
+            p(0.0, 2.0, 0.0),
+            p(0.0, 3.0, 0.0),
+            p(1e-8, 1.0, 0.0)
+        ]
+    );
+}
+
 #[test]
 fn an_exact_tie_goes_to_the_pairing_that_turns_nothing_over() {
     // Two quads that are mirror images about x = 0, both counterclockwise seen from above. The

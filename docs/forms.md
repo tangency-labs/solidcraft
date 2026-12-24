@@ -168,7 +168,11 @@ with the Edges filter and choose **Merge Edge** in the topology section:
   many edges, so place the other Form where it belongs first. The whole other
   Form joins the edited one, and Finish replaces it with the joined result, as
   for Weld: a fin or a canopy shaped on its own becomes part of the fuselage's
-  cage.
+  cage. It joins as it is shown: a Form Extrude that follows its sketch joins
+  with the shape the sketch gives it now. A Form with a matched
+  opening is not offered, because it would lose the match, and neither is a
+  Form Surface, which reshapes a face of its support and has no body of its
+  own.
 - A run around the tip of a notch or a slit can instead merge with its own
   other half, which zips the notch shut from its tip. **Merge with** offers
   **Its other half** for an even number of edges whose middle point has three
@@ -191,7 +195,10 @@ the same corners or a surface that touches itself in one point is refused and
 says which points are in the way. So is a merge that would put a merged point
 exactly where a neighbouring point lies, which would leave the edge between
 them without length: move one of the points first, or keep the merged points on
-one of the rims. A refusal numbers the points as they are before the merge, and
+one of the rims. A merge that would bring all corners of a face onto one line
+is refused as well, because the face would have no area; that can happen when
+the merged points are kept on one rim and the faces of the other have to follow
+them there. A refusal numbers the points as they are before the merge, and
 a merged pair goes by its point on the first rim. Apply is one Undo step, and
 the panel tells how many points merged and the largest gap it closed.
 
@@ -396,6 +403,11 @@ retain that unresolved state and its history, never an unaccepted replacement.
 Undo/Redo during editing acts on Form actions. A staged tool can be cancelled
 without accepting its preview; finishing publishes the Form to document history.
 Weld/unweld can stage companion Forms, which are published only when finishing.
+Weld and Merge Edge take a saved Form as it is shown, with the shape its path
+or profile gives it now. They refuse one with a matched opening, which would
+lose its match, and a Form Surface, which has no body of its own to replace.
+Once taken, its cage is part of the edited Form and no longer follows its
+source or the position of its component.
 Welding a saved Form transfers whole-body Move, Scale and Remove consumers to
 the joined body. References to the consumed Form's faces, edges or vertices
 need topology provenance that Weld does not yet retain. Finish refuses those

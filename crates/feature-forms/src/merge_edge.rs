@@ -187,6 +187,11 @@ fn refused(why: Unmerged, own: usize, other: bool) -> SubdivisionError {
              somewhere else",
             points(&[a, b])
         ),
+        Unmerged::NoArea { corners } => format!(
+            "the face at {} would have no area, because its corners would lie on one line; put the merged points somewhere else, or move one of \
+             them first",
+            points(&corners)
+        ),
         Unmerged::NoStretch { rims, .. } if rims.is_empty() => "the other Form has no open rim".into(),
         Unmerged::NoStretch { edges: wanted, closed, rims } => {
             let mut sizes: Vec<String> = rims.iter().map(usize::to_string).collect();

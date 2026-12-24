@@ -160,6 +160,32 @@ fn refusals_say_what_to_change() {
 }
 
 #[test]
+fn a_face_left_without_area_is_refused_in_words() {
+    // The unit square at the origin and another one above it in y with a gap of 1: (0, 2),
+    // (1, 2), (1, 3), (0, 3). This one's right edge 1-2 at x = 1 merges with the other's left
+    // edge 3-0 at x = 0; 1 pairs with the other's 0 and 2 with its 3. On the other's rim, at
+    // (0, 2) and (0, 3), this square would have all four corners on x = 0.
+    let lower = square(0.0);
+    let upper = cage(vec![p(0.0, 2.0), p(1.0, 2.0), p(1.0, 3.0), p(0.0, 3.0)], &[&[0, 1, 2, 3]]);
+    assert_eq!(
+        refusal(lower.merge_rims(Some(&upper), &[[1, 2]], Some(&[[3, 0]]), Keep::Second)),
+        "subdivision: the face at points 0, 1, 2 and 3 would have no area, because its corners would lie on one line; put the merged points \
+         somewhere else, or move one of them first"
+    );
+    // On this one's rim, at (1, 0) and (1, 1), the other square would lie on x = 1: its corners
+    // 0 and 3 are this one's 1 and 2 by then.
+    assert_eq!(
+        refusal(lower.merge_rims(Some(&upper), &[[1, 2]], Some(&[[3, 0]]), Keep::First)),
+        "subdivision: the face at points 1 and 2 and points 1 and 2 of the other Form would have no area, because its corners would lie on one \
+         line; put the merged points somewhere else, or move one of them first"
+    );
+    // Halfway both squares are slanted: six points, two faces.
+    let merged = lower.merge_rims(Some(&upper), &[[1, 2]], Some(&[[3, 0]]), Keep::Middle).unwrap();
+    assert_eq!((merged.cage.points.len(), merged.cage.faces.len()), (6, 2));
+    assert_eq!(merged.cage.points[1..3], [p(0.5, 1.0), p(0.5, 2.0)]);
+}
+
+#[test]
 fn a_search_on_the_other_cage_says_what_it_found() {
     let left = square(0.0);
     let whole = [[0, 1], [1, 2], [2, 3], [3, 0]];
