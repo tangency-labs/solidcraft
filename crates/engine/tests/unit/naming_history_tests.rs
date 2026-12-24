@@ -1168,6 +1168,55 @@ fn pieces_numbered_by_0_69_0_are_the_faces_they_were_picked_on() {
     at_corners(&mut opened, 30.0, "with 40 mm sides");
 }
 
+/// The design of [`pieces_numbered_by_0_69_0_are_the_faces_they_were_picked_on`], opened.
+fn tube_with_corner_pieces() -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-tube-rim-pieces-0.69.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    s
+}
+
+/// `T` lies on the round at the tube's inside corner (`d3` - 10, 10) and `U` on the one at (10, `d2` - 10), in the
+/// tube's sketch, for a tube `size` = [`d3`, `d2`, `d5`]. The round turns about its corner with radius 5, so its
+/// piece fills 5 mm outward from the corner along both sides and 5 mm down from the top. `axes` are the world axes
+/// (0 x, 1 y, 2 z) the sketch's x and y and the tube's height run along.
+fn assert_pieces_at_their_corners(s: &mut Session, size: [f64; 3], axes: [usize; 3], when: &str) {
+    let [d3, d2, d5] = size;
+    for (body, low) in [("T", [d3 - 10.0, 5.0, d5 - 5.0]), ("U", [5.0, d2 - 10.0, d5 - 5.0])] {
+        let m = run(s, "inspect.measure", json!({"bodies": [body]}));
+        assert_eq!(m["bodies"][0]["faces"], 1, "{when}: {m}");
+        let bbox = &m["bodies"][0]["bbox"];
+        for (axis, low) in axes.into_iter().zip(low) {
+            let (min, max) = (bbox["min"][axis].as_f64().unwrap(), bbox["max"][axis].as_f64().unwrap());
+            assert!((min - low).abs() < 1e-6 && (max - low - 5.0).abs() < 1e-6, "{when}: {body} is on another corner: {bbox}");
+        }
+    }
+}
+
+/// #38805: the four turns of the tube's top round are told apart only by a number along their spread. Changing the
+/// tube's height, or making its shorter side the longer one, turned the axis they were numbered along, and the
+/// copied faces `T` and `U` traded corners.
+#[test]
+fn numbered_pieces_keep_their_numbers_when_a_dimension_changes() {
+    let upright = [0, 1, 2];
+    for (name, value, size) in [
+        ("d5", 60.0, [100.0, 100.0, 60.0]),
+        ("d5", 40.0, [100.0, 100.0, 40.0]),
+        ("d3", 120.0, [120.0, 100.0, 50.0]),
+        ("d3", 80.0, [80.0, 100.0, 50.0]),
+        ("d2", 120.0, [100.0, 120.0, 50.0]),
+        ("d2", 80.0, [100.0, 80.0, 50.0]),
+    ] {
+        let mut s = tube_with_corner_pieces();
+        assert_pieces_at_their_corners(&mut s, [100.0, 100.0, 50.0], upright, "opened");
+        let when = format!("{name} = {value} mm");
+        change(&mut s, name, &format!("{value} mm"));
+        assert_pieces_at_their_corners(&mut s, size, upright, &when);
+        change(&mut s, name, if name == "d5" { "50 mm" } else { "100 mm" });
+        assert_pieces_at_their_corners(&mut s, [100.0, 100.0, 50.0], upright, &format!("back from {when}"));
+    }
+}
+
 /// The lid of `script` (#22230): its centre of mass's z, and the z of the centres of its four
 /// round cylinders (the rounds along the outline's lines) as `model.faces` gives them, the command
 /// the issue measured with, after checking it is one shell of 8 sides, 2 caps and 8 rounds (18
