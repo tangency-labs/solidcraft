@@ -2347,6 +2347,7 @@ mod shell_blind_beside_through_hole_saved;
 mod shell_lost_pocket_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
+mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
