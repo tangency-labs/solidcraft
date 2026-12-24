@@ -1545,6 +1545,44 @@ mod tests {
         make_box(at, [1.0, 1.0, 1.0]).unwrap()
     }
 
+    /// #36862: two unit cubes, the second moved by half along x. The middle of the first's end face
+    /// lies in the second, that of its start face clear of it. Each right answer passes at both, one
+    /// that lost its part is shown wrong, and a point on neither boundary shows nothing.
+    #[test]
+    fn a_point_on_one_boundary_shows_a_result_that_lost_its_part() {
+        all_fixes();
+        let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
+        let (inside, clear) = ([1.0, 0.5, 0.5], [0.0, 0.5, 0.5]);
+        let refuted = |op, result: Option<&Body>, points: &[[f64; 3]]| {
+            refuting_point(&a, &b, op, result, points).unwrap()
+        };
+        for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
+            let right = boolean(a.copy().unwrap(), b.copy().unwrap(), op).unwrap();
+            assert_eq!(refuted(op, right.as_ref(), &[inside, clear]), None);
+        }
+        // the first cube uncut; an overlap and a union that are empty; the first cube for a union
+        assert_eq!(
+            refuted(BooleanOp::Subtract, Some(&a), &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Union, None, &[clear, inside]),
+            Some(clear)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Union, Some(&a), &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[[0.7, 0.5, 0.5], [3.0; 3]]),
+            None
+        );
+    }
+
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each
     /// peg stands in the plate and meets no other. Hub-and-spoke batching combines all 25 apart
     /// pegs side by side first (24 apart unions) and runs a single boolean against the plate,

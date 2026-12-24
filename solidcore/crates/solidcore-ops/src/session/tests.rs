@@ -1236,3 +1236,37 @@ fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
         (Err(Error::Empty), 1)
     ));
 }
+
+/// #36862: an answer that stands but is wrong at a dip beside an added crossing is made again
+/// without, and refused where that one is wrong at a dip far from thin. A dip within 100 tolerances
+/// is held against neither.
+#[test]
+fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
+    use solidcore::kernel::Dip;
+    let run = |tolerances: f64, wrong: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    if ran == 1 {
+                        c.crossings().note();
+                        c.crossings().note_dips(&[Dip {
+                            at: [0.0; 3],
+                            tolerances,
+                        }]);
+                    }
+                });
+                ran
+            },
+            |_| true,
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(5000.0, &[]), 1);
+    assert_eq!(run(5000.0, &[1]), 2);
+    assert_eq!(run(5000.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1, 2]), 2);
+    assert_eq!(run(50.0, &[1, 2]), 1);
+}

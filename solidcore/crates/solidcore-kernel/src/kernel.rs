@@ -233,7 +233,7 @@ impl AddedCrossings {
     }
 
     /// Notes where the curves a crossing was added to are farthest from the plane.
-    pub(crate) fn note_dips(&self, dips: &[Dip]) {
+    pub fn note_dips(&self, dips: &[Dip]) {
         self.dips
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
