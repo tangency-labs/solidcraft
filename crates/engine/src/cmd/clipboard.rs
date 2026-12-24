@@ -418,14 +418,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.body_names = copied_names;
             nf.face_names = face_names;
             nf.plain_face_names = false;
+            nf.piece_face_names = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied Import keeps its original's closed-surface-model reading (#35269).
+            nf.closed_surface_models = f.closed_surface_models;
             // A copied Frame Member names its faces as its original does (by line), so a face
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
-            // A pasted cut chooses anew which piece keeps a body's name (#29302): the original's
-            // record names faces after the original.
-            nf.name_kept_by = solidcraft_doc::names_pieces_by_size(nf).then(Vec::new);
+            // A pasted cut or join chooses anew which piece keeps a body's name (#29302): the
+            // original's record names faces after the original.
+            nf.name_kept_by = solidcraft_doc::records_kept_piece(nf).then(Vec::new);
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
@@ -476,7 +479,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // A pasted Endplate Connector is a type of its own: a mark another has goes to the next free one.
     solidcraft_doc::end_plate::fresh_marks(s.doc_mut(), &made.iter().map(|m| m.id).collect::<Vec<_>>());
     for pasted in &made {
-        let frame = s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind));
+        let frame =
+            s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind, &s.model.state()));
         if let Some(f) = s.doc_mut().feature_mut(pasted.id) {
             f.profile_frame = frame;
         }
