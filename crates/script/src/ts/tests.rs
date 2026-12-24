@@ -217,7 +217,10 @@ fn a_run_that_is_ended_leaves_what_it_printed() {
     let tick = AtomicU64::new(0);
     let (e, text) = kept("console.log('pair 1'); for (;;) {}", Run::new().clock_ms(move || tick.fetch_add(10, Ordering::Relaxed)));
     assert_eq!((e, text.as_str()), (Some(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 50 } }), "pair 1\n"));
-    let (e, text) = kept("console.log('pair 1'); for (;;) {}", still().stop_when(|| true));
+    // Stop pressed a few checks in, once the script has printed: one there from the start ends it before.
+    let checks = AtomicU64::new(0);
+    let stop = move || checks.fetch_add(1, Ordering::Relaxed) >= 5;
+    let (e, text) = kept("console.log('pair 1'); for (;;) {}", still().stop_when(stop));
     assert_eq!((e, text.as_str()), (Some(ScriptError::Cancelled { reason: CancelReason::Stop }), "pair 1\n"));
     let (e, text) = kept("for (;;) console.log('0123456789')", still());
     assert_eq!((e.map(limit_of), text), (Some(Limit::Output), "0123456789\n".repeat(5)));
