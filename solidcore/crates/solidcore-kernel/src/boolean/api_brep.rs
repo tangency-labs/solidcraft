@@ -1206,6 +1206,16 @@ fn merge_boolean_with_driver(
         crate::boolean::operand_tolerances::size_default_peer(k, &mut brep1, &mut brep2)?;
     }
 
+    // (not upstream, tangency-labs/solidcraft#33616) two whole balls that lie a hair apart, or
+    // meet in a circle beside a pole, are turned about their centres first, so that where their
+    // poles and seams happen to lie decides nothing (`boolean/ball_seats.rs`)
+    if matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) {
+        crate::boolean::ball_seats::seat_balls_on_their_centre_line(k, &mut brep1, &mut brep2)?;
+    }
+
     // Only snapshot operands when one carries a sub-default tolerance strictly finer than the
     // other's: ordinary booleans pay no snapshot cost, and only a `FaceLoopsTouch` refusal
     // retries after tightening the coarser operand to the finer one's tolerance.
