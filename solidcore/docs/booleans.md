@@ -200,8 +200,15 @@ that leave the edge under 10° apart is read from how their steps have parted, e
 own edge and the one square to the other, once that is more than the coincidence tolerance (§5), not
 from their directions (`side_by_points`). The two edges may lie up to the tolerance apart, and that
 offset is no side. A ball of radius 40 dipped 2e-5 into a cone's base was put on the wrong side of
-it at some positions, by rounding, and the cut refused. The sector's region gives the class:
-`region_keep` reads its void flag.
+it at some positions, by rounding, and the cut refused. Where two faces part by less than the
+tolerance before they cross again, the steps run on past that second crossing and read the other
+side. The side at the edge shows it (`side_read`), and such a reading gives way to one at another of
+the edge's points where the two are more than the tolerance apart on the side they leave the edge
+on. Faces that only touch never are, so a coil cut out of the rod it touches keeps the first
+reading. A cylinder's wall that leaves a plane at 0.0061° along the cylinder's axis crosses it in a
+hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's other branch, the
+walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
+class: `region_keep` reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 
@@ -613,7 +620,7 @@ they came with (`rests_past`), and the groove is read as without this step. They
 where one of them is not valid at the finer zone.
 
 The finer zone of a sunk cylinder is the boolean's alone. The result gets the zone its operands came
-with (`CarriedTolerance::give_back`), so that a later shell or fillet is not held to the finer one.
+with (`CoarserTolerance::give_back`), so that a later shell or fillet is not held to the finer one.
 A result that is valid only at the finer zone, such as a sliver no wider than the operands' own,
 keeps it.
 

@@ -1963,15 +1963,15 @@ struct UnionItem {
 
 fn union_two_breps_serial(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Result<Brep> {
     use crate::boolean::apart::{union_if_apart, Apart};
-    use crate::boolean::operand_tolerances::{matched_tolerances, CarriedTolerance};
+    use crate::boolean::operand_tolerances::{matched_tolerances, CoarserTolerance};
     let came = matched_tolerances(k, &mut a, &mut b)?;
-    let carried = CarriedTolerance::of([&a, &b])?.back_to(came);
+    let coarser = CoarserTolerance::of([&a, &b]).back_to(came);
     let mut brep = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
         Apart::NotProved(ba, bb) => boolean(k, *ba, *bb, BooleanOperation::Union)?.result,
     };
     let _ = crate::topology::brep::validation::update_tolerances_after_boolean(k, &mut brep)?;
-    carried.give_back(k, &mut brep)?;
+    coarser.give_back(k, &mut brep)?;
     Ok(brep)
 }
 
