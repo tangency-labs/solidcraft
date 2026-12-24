@@ -649,12 +649,14 @@ fn a_wheel_saved_while_its_checks_ran_keeps_the_name_and_the_move_on_the_rim() {
 
 /// #38829: 0.71.0 could open the wheel without looking at the names of its pieces, and save it again.
 /// `spoked-wheel-9-unasked-0.71.0.sc` is that wheel as 0.71.0 saved it, less the join's and the
-/// pattern's `name_kept_by`: the hub is `Wheel` and moved, though 0.69.0 moved the rim. Its saved bodies
+/// pattern's `name_kept_by` (and the hash of the design in its cache redone): the hub is `Wheel` and moved, though 0.69.0 moved the rim. Its saved bodies
 /// agree with the rebuild, so only the missing records tell. The step to check is said once, in a
 /// window's `doc.open`, in its steps and with no window, and the names are stored.
 #[test]
 fn a_wheel_0_71_0_saved_again_without_asking_names_the_step_to_check() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-9-unasked-0.71.0.sc");
+    let (_, stale) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("its saved bodies are read");
+    assert!(stale.final_state().unwrap().body("Wheel").is_some_and(|hub| hub.body.face_count() == 3), "saved with the hub as Wheel");
     let dir = tempfile::tempdir().unwrap();
     for (window, stepped) in [(true, false), (true, true), (false, false)] {
         let when = format!("window {window}, stepped {stepped}");
