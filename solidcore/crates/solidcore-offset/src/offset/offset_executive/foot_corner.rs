@@ -235,7 +235,8 @@ fn foot_corner(
     };
     let tol = b.tolerance();
     for _ in 0..4 {
-        sides.rotate_left(1);
+        let [first, second, third, fourth] = sides;
+        sides = [second, third, fourth, first];
         let [(_, round), (rail0, foot0), (_, floor), (rail1, foot1)] = sides;
         let (feet, rails) = ([foot0, foot1], [rail0, rail1]);
         let (Some((on_axis, axis, r, true)), Some(ground)) =
