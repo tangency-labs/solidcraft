@@ -22,6 +22,7 @@
 use crate::boolean::api_brep::boolean;
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
+use crate::topology::brep::outer_shells::outer_shells;
 use crate::topology::brep::p1::{faces, regions};
 use crate::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, delete_face, with_kernel_callbacks, DeleteFaceOptions,
@@ -124,6 +125,20 @@ fn without_faces(
     delete_faces(k, &mut c, &gone)?;
     all_material(&mut c)?;
     Ok(c)
+}
+
+/// Puts every region's outer shell first in its list, where the validity check looks for it. A
+/// boolean does so itself, but not for a result that touches itself along an edge.
+fn put_outer_shells_first(b: &mut Brep) -> Result<()> {
+    for (region, outer) in outer_shells(b)? {
+        let shells = &mut b.region_mut(region)?.shells;
+        if let Some(at) = shells.iter().position(|&s| s == outer) {
+            if let Some(ahead) = shells.get_mut(..=at) {
+                ahead.rotate_right(1);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `b` offset by `options.distance` shell by shell ([module](self)); `None` for a body without
@@ -247,5 +262,6 @@ pub fn shell_by_shell(
     for cavity in emptied {
         made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
     }
+    put_outer_shells_first(&mut made)?;
     Ok(Some((made, walls)))
 }

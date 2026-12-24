@@ -136,3 +136,53 @@ fn a_hollow_that_touches_a_pocket_offsets_with_its_solid() {
         }
     }
 }
+
+/// A block with a through pocket, a closed hollow that meets the pocket along an edge 0.79
+/// long, and a second hollow whose corner is a corner of the first. Read back from its record,
+/// as a saved design's is, the hollow and the pocket meet in two edges; the walls joined on
+/// make them one again, with four faces, and the shell was refused as not closed.
+const CHAIN_BLOCK: Block = ([0.0; 3], [25.0, 20.0, 19.0]);
+const CHAIN: [Block; 3] = [
+    ([15.0, 10.0, 9.0], [16.5, 12.0, 10.0]),
+    ([11.0, 4.0, -1.0], [13.0, 7.0, 21.0]),
+    ([13.0, 7.0, 8.21], [15.0, 10.0, 9.0]),
+];
+
+/// That block shelled with the top open, straight from its cuts and read back.
+#[test]
+fn a_hollow_on_a_hollow_that_meets_a_pocket_along_an_edge() {
+    for read in [false, true] {
+        for wall in [0.2, 0.9, 1.98] {
+            let b = cut(CHAIN_BLOCK, &CHAIN);
+            let b = if read { read_back(&b) } else { b };
+            let want = left(CHAIN_BLOCK, &CHAIN, wall);
+            let got = shelled(&b, [22.0, 17.5, 19.0], wall).unwrap();
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{wall}, read back {read}: {got} against {want}"
+            );
+        }
+    }
+}
+
+/// The same block with no face open: 5146.3956 stays, the block less its cuts and less the
+/// room between the walls, which the record keeps as a hollow of its own.
+#[test]
+fn a_closed_shell_of_a_hollow_on_a_hollow_stays() {
+    let wall = 1.98;
+    // `left` counts the wall of 1.98 under the top as hollowed; no cut but the pocket's wall,
+    // 5.96 x 6.96, reaches it
+    let under_the_top = wall * (21.04 * 16.04 - 5.96 * 6.96);
+    let want = left(CHAIN_BLOCK, &CHAIN, wall) + under_the_top;
+    assert!((want - 5146.3956).abs() < 1e-6, "{want}");
+    for read in [false, true] {
+        let b = cut(CHAIN_BLOCK, &CHAIN);
+        let b = if read { read_back(&b) } else { b };
+        let order = b.to_record().unwrap().1;
+        shell(&b, &order, &[], -wall).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "read back {read}: {}", report.text);
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-6, "read back {read}: {got}");
+    }
+}
