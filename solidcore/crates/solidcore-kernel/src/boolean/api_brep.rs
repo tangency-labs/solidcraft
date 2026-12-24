@@ -1260,7 +1260,7 @@ fn merge_ball_pair(
             Err(e) if stopped(&e) => return Err(e),
             Err(e) => (Verdict::Wrong, Err(e)),
             Ok(mut made) => {
-                pair.lay_back(lay, &mut made.0.result)?;
+                BallPair::lay_back(lay, &mut made.0.result)?;
                 (pair.judge(k, &made.0.result, operation)?, Ok(made))
             }
         };

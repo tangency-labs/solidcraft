@@ -459,7 +459,7 @@ impl BallPair {
     /// # Errors
     ///
     /// Those of reading the faces.
-    pub(crate) fn lay_back(&self, lay: Lay, result: &mut Brep) -> Result<()> {
+    pub(crate) fn lay_back(lay: Lay, result: &mut Brep) -> Result<()> {
         if lay == Lay::LatitudeFromAxis {
             set_latitudes_from_axis(result, false)?;
         }
