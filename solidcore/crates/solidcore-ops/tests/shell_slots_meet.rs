@@ -332,3 +332,54 @@ fn two_short_walls_beside_each_other_are_hollowed() {
         );
     }
 }
+
+/// The three turned slots of tangency-labs/solidcraft#38871 in a 30 x 24 x 20 block open at the
+/// bottom. The first slot's side is 0.3 mm long before it runs into the lower slot, over that
+/// slot's height, and goes on above it. Its inset closes up there, and the hollow ran on past the
+/// lower slot's inset: 5660.8336 mm3 with a wall of 1.635 mm. What is left is the body less its
+/// hollow, the block moved in by the wall less each slot moved out by it. The lower slot is tried
+/// at the bottom, in the middle and at the top of the others' height, and turned upside down.
+#[test]
+fn a_wall_short_over_a_part_of_its_height_keeps_the_wall_beside_it() {
+    let outline = [[0.0, 0.0], [30.0, 0.0], [30.0, 24.0], [0.0, 24.0]];
+    let slots = [
+        [[35.0, 2.0], [35.0, 22.0], [25.0, 22.0], [25.0, 2.0]],
+        [
+            [41.16025403784439, 11.330127018922195],
+            [23.83974596215561, 21.330127018922195],
+            [18.83974596215561, 12.669872981077805],
+            [36.16025403784439, 2.6698729810778072],
+        ],
+        [
+            [39.96450507425709, 6.0958562414130455],
+            [27.28595722203611, 33.28508985251255],
+            [20.03549492574291, 29.904143758586955],
+            [32.7140427779639, 2.7149101474874513],
+        ],
+    ];
+    let (h, wall) = (20.0, 2.0);
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    for (low, height) in [(9.0, 2.0), (9.5, 2.0), (10.0, 2.0)] {
+        for flipped in [false, true] {
+            let spans = [(9.0, 3.0), (9.0, 3.0), (low, height)];
+            let up = |z: f64, tall: f64| if flipped { h - z - tall } else { z };
+            let mut body = prism(&outline, 0.0, h);
+            let mut hollow = prism(&moved_in(&outline, wall), up(0.0, h - wall), h - wall);
+            for (slot, (z, tall)) in slots.iter().zip(spans) {
+                body = less(body, prism(slot, up(z, tall), tall));
+                let (z, tall) = (z - wall, tall + 2.0 * wall);
+                hollow = less(hollow, prism(&moved_in(slot, -wall), up(z, tall), tall));
+            }
+            let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+            if low == 9.0 {
+                assert!((want - 5661.2995).abs() < 1e-4, "{want}");
+            }
+            let open = [15.0, 12.0, if flipped { h } else { 0.0 }];
+            let got = shelled(&body, open, wall).unwrap();
+            assert!(
+                (got - want).abs() < 1e-7 * want,
+                "from {low}, flipped {flipped}: {got}, not {want}"
+            );
+        }
+    }
+}

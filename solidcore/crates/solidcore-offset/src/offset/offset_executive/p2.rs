@@ -5694,19 +5694,17 @@ pub fn shell_brep_simple_reporting(
         return first;
     }
     let wall = -options.offset.distance;
-    // (any failure here but a cancellation leaves the shell, or its refusal, as it is)
-    let given = |e: SolidError| if e.is_cancelled() { Err(e) } else { Ok(None) };
-    let parts = (|| {
+    let parts = none_unless_cancelled((|| {
         let mut read = original.clone_standing_for_self_keeping_definitions()?;
-        super::part_wall::find(kernel, &mut read, faces, wall).map(Some)
-    })()
-    .or_else(given)?
+        super::part_wall::find(kernel, &mut read, faces, wall)
+    })())?
     .unwrap_or_default();
     if parts.is_empty() {
         return first;
     }
     let mut thin = |made: &Brep| {
-        super::part_wall::too_near(kernel, original, made, faces, wall, &parts).or_else(given)
+        let near = super::part_wall::too_near(kernel, original, made, faces, wall, &parts);
+        none_unless_cancelled(near).map(Option::flatten)
     };
     let at = match &first {
         Ok(made) => match thin(&made.shell)? {
@@ -5740,6 +5738,16 @@ pub fn shell_brep_simple_reporting(
             },
         )),
         None => first,
+    }
+}
+
+/// `r`'s value, or `None` where it failed: a check that fails leaves a shell, or its refusal, as
+/// it is. A cancellation is passed on.
+fn none_unless_cancelled<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
     }
 }
 

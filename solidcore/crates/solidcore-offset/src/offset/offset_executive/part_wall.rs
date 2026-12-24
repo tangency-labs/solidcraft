@@ -100,7 +100,7 @@ fn find_in(
                     continue;
                 };
                 // the wall runs from the one edge to the other, not on their outer sides
-                let middle = c.corners[0].midpoint(c.corners[1]) + c.along * (c.height / 2.0);
+                let middle = (c.corners[0] + c.corners[1]) * 0.5 + c.along * (c.height / 2.0);
                 if on_face(k, b, p, middle)? {
                     found.push(c);
                 }
