@@ -94,6 +94,7 @@ use solidcore::blend::seam_pieces::{
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::intersect::surface_intersector::p3::{noting_knot_stops, without_knot_stops};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
 use solidcore::query::edge::edge_faces;
@@ -3798,6 +3799,26 @@ fn blend_impl(
     made
 }
 
+/// What `run` makes. Where it is refused and the curve of two surfaces was stopped on a `C0` knot
+/// line in it, what it makes without such stops ([`without_knot_stops`], #37198): a stop beside a
+/// round's rail can leave a curve that later steps do not get on with. Where that is refused
+/// too, the first refusal stands.
+fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
+    let ends = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    match noting_knot_stops(&run) {
+        (Err(refused), true) if !ends(&refused) => match without_knot_stops(&run) {
+            Err(e) if !ends(&e) => Err(refused),
+            made => made,
+        },
+        (made, _) => made,
+    }
+}
+
 /// [`blend_impl`], each path it tries recorded ([`crate::attempts`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_tried(
@@ -3853,20 +3874,22 @@ fn blend_impl_tried(
         None => (body, order),
     };
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
-        or_with_swept_walls(body, order, edges, || {
-            blend_impl_in(
-                body,
-                order,
-                kind,
-                edges,
-                sizes,
-                edge_turns,
-                setbacks,
-                corners,
-                options,
-                InTurn::No,
-                SplitEnds::No,
-            )
+        or_without_knot_stops(|| {
+            or_with_swept_walls(body, order, edges, || {
+                blend_impl_in(
+                    body,
+                    order,
+                    kind,
+                    edges,
+                    sizes,
+                    edge_turns,
+                    setbacks,
+                    corners,
+                    options,
+                    InTurn::No,
+                    SplitEnds::No,
+                )
+            })
         })
     };
     // a round over a hole or boss inside its band: refused where it would lose it
