@@ -8081,6 +8081,87 @@ fn turned_balls_join_where_a_pole_stands_in_the_cut() {
     }
 }
 
+/// Runs `script` and returns the one body it leaves: its volume and its face count.
+#[track_caller]
+fn one_body_of(case: &str, script: &Value) -> (f64, usize) {
+    let mut s = crate::session();
+    for c in script["commands"].as_array().unwrap() {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{case}: {}: {e}", c["command"]));
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1, "{case}");
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
+    (solidcraft_kernel::measure(body).unwrap().volume, body.face_count())
+}
+
+/// #37410: three balls of radius 6 on one centre, one of them turned, each with a wedge cut away
+/// through its poles and no part cut from all three, so the join is the whole ball: 4/3 pi 6^3 =
+/// 904.7787 mm3. It was refused.
+#[test]
+fn three_pieces_of_a_ball_join_into_the_whole_ball() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_pieces_join_3.json")).unwrap();
+    let want = 4.0 / 3.0 * std::f64::consts::PI * 216.0;
+    let (got, _) = one_body_of("three pieces", &script);
+    assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
+}
+
+/// Two joins that need no pole placed (#37410) and build without: placing them first refused both.
+///
+/// - A ball of radius 10 less a cylinder of radius 5 along Y through its centre, joined with that
+///   core of the same ball turned otherwise: the whole ball, 4/3 pi 10^3 = 4188.7902 mm3, one face.
+/// - Two balls of radius 6, each less a quarter of longitudes, turned about X by 30 and 228.1
+///   degrees. Both lack what lies in both quarters: seen from the centre a four-sided piece of the
+///   sphere between the planes of the cuts, of the solid angle 0.6485883904 by its corners. That is
+///   6^3 / 3 * 0.6485883904 = 46.6984 mm3 of 904.7787, so 858.0803 mm3 are left.
+#[test]
+fn balls_that_join_without_a_placed_pole_still_join() {
+    let ball = |radius: f64, name: &str| json!({"command": "solid.sphere", "params": {"center": [0, 0, 0], "radius": radius, "operation": "new", "body_name": name}});
+    let turn = |name: &str, axis: [i32; 3], degrees: f64| json!({"command": "solid.move", "params": {"bodies": [name], "axis": axis, "origin": [0, 0, 0], "angle": format!("{degrees} deg")}});
+    let combine = |target: &str, tool: &str, operation: &str| json!({"command": "solid.combine", "params": {"target": target, "tools": [tool], "operation": operation}});
+    let (x, y, z) = ([1, 0, 0], [0, 1, 0], [0, 0, 1]);
+
+    let core = |name: &str| json!({"command": "solid.cylinder", "params": {"base": [0, 0, -20], "radius": 5, "height": 40, "operation": "new", "body_name": name}});
+    let commands = [
+        ball(10.0, "A"),
+        turn("A", x, 237.73),
+        turn("A", z, 278.85),
+        core("QA"),
+        turn("QA", x, 270.0),
+        combine("A", "QA", "cut"),
+        ball(10.0, "B"),
+        turn("B", y, 45.0),
+        turn("B", z, 180.0),
+        turn("B", x, 180.0),
+        core("QB"),
+        turn("QB", x, 270.0),
+        combine("B", "QB", "intersect"),
+        combine("A", "B", "join"),
+    ];
+    let want = 4.0 / 3.0 * std::f64::consts::PI * 1000.0;
+    let (got, faces) = one_body_of("a ball and its core", &json!({"commands": commands}));
+    assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
+    assert_eq!(faces, 1);
+
+    let quarter = |name: &str| json!({"command": "solid.box", "params": {"corner": [0, 0, -10.5], "length": 21, "width": 21, "height": 21, "operation": "new", "body_name": name}});
+    let commands = [
+        ball(6.0, "A"),
+        quarter("QA"),
+        turn("QA", z, 258.34),
+        combine("A", "QA", "cut"),
+        turn("A", x, 30.0),
+        ball(6.0, "B"),
+        quarter("QB"),
+        turn("QB", z, 82.59),
+        combine("B", "QB", "cut"),
+        turn("B", x, 228.1),
+        combine("A", "B", "join"),
+    ];
+    let want = 4.0 / 3.0 * std::f64::consts::PI * 216.0 - 72.0 * 0.648_588_390_4;
+    let (got, _) = one_body_of("two balls less a quarter", &json!({"commands": commands}));
+    assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
+}
+
 /// #37283: two balls of radius 120 at the origin, each turned from its own half circle and with a
 /// wedge of longitudes taken off by a prism along Z, then joined. A is turned about X and loses
 /// 270..360 degrees, B is turned about Z and loses 210..276.46618394499177, so the join lacks the

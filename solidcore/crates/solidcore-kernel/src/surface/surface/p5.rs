@@ -1827,7 +1827,7 @@ fn try_cover<O: SolutionObject>(
             .any(|pole| !own.contains_value(pole, EFF_ZERO_SQRT))
     {
         if let SurfaceKind::Sphere(sphere) = cover.kind_mut() {
-            sphere.set_pole_placed(true);
+            sphere.set_merged_poles(crate::surface::sphere::MergedPoles::Placed);
         }
     }
     match cover.convert_domain_from_step_to_nurbs(k, &merged_step) {

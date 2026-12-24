@@ -253,6 +253,23 @@ pub(crate) struct PoleReach {
     pub(crate) whole_turn: bool,
 }
 
+/// Not upstream (solidcraft#37410): what a merge of another face of the same sphere onto a sphere
+/// does about the sphere's own poles ([`Sphere::set_merged_poles`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MergedPoles {
+    /// The merged face reaches as far as the points of the other face dropped on the sphere.
+    /// Every sphere is made so.
+    #[default]
+    AsDropped,
+    /// The poles and the seam are placed in the other face's domain exactly
+    /// (`pole_reach`), and the seam of the sphere that goes is taken out of the merged
+    /// face.
+    Place,
+    /// As [`MergedPoles::Place`], and a merge did place one: a face on this sphere reaches a pole
+    /// that neither the face the sphere came with nor the points dropped on it reached.
+    Placed,
+}
+
 /// A sphere (`SmSphere`): the surface of revolution of a meridian circle of radius
 /// [`Sphere::radius`] about the Z axis of the placement. STEP parameters are the
 /// longitude `u` (from the X axis about Z) and the latitude `v` (from the equator
@@ -268,12 +285,12 @@ pub struct Sphere {
     /// Not upstream (solidcraft#37283): whether [`Sphere::step_inversion`] takes every point's
     /// latitude from its distance to the axis ([`Sphere::set_latitude_from_axis`]).
     pub(crate) latitude_from_axis: bool,
-    /// Not upstream (solidcraft#37410): whether a face on this sphere reaches a pole only because
-    /// a merge placed the pole there ([`Sphere::set_pole_placed`]).
-    pub(crate) pole_placed: bool,
+    /// Not upstream (solidcraft#37410): what a merge onto this sphere does about its poles
+    /// ([`Sphere::set_merged_poles`]).
+    pub(crate) merged_poles: MergedPoles,
 }
 
-/// The derived form, with `latitude_from_axis` and `pole_placed` only where they are set: they
+/// The derived form, with `latitude_from_axis` and `merged_poles` only where they are set: they
 /// say what an operation does with the sphere, not which sphere it is.
 impl std::fmt::Debug for Sphere {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -284,8 +301,8 @@ impl std::fmt::Debug for Sphere {
         if self.latitude_from_axis {
             s.field("latitude_from_axis", &true);
         }
-        if self.pole_placed {
-            s.field("pole_placed", &true);
+        if self.places_poles() {
+            s.field("merged_poles", &self.merged_poles);
         }
         s.finish()
     }
@@ -336,7 +353,7 @@ impl Sphere {
             radius: UNDEF_DOUBLE,
             inside_out: false,
             latitude_from_axis: false,
-            pole_placed: false,
+            merged_poles: MergedPoles::AsDropped,
         }
     }
 
@@ -403,7 +420,7 @@ impl Sphere {
             radius,
             inside_out: opts.inside_out,
             latitude_from_axis: false,
-            pole_placed: false,
+            merged_poles: MergedPoles::AsDropped,
         })
     }
 
@@ -610,7 +627,7 @@ impl Sphere {
             radius,
             inside_out: read.inside_out,
             latitude_from_axis: false,
-            pole_placed: false,
+            merged_poles: MergedPoles::AsDropped,
         };
         sphere.rebuild_polar_converter(k)?;
         sphere.sync_domain_with_converters();
@@ -648,19 +665,20 @@ impl Sphere {
         self.latitude_from_axis = on;
     }
 
-    /// Not upstream (solidcraft#37410): records with `on` that a face merged onto this sphere
-    /// reaches one of its poles only because the cover (`pole_reach`) placed the pole in the other
-    /// face's domain: neither the face the sphere came with nor the points dropped on it reached
-    /// that far. A boolean sets it on the sphere it keeps, for the operation to read
-    /// ([`crate::boolean::merge::p1::ball_left_in_pieces`]) and take off its result.
-    pub const fn set_pole_placed(&mut self, on: bool) {
-        self.pole_placed = on;
+    /// Not upstream (solidcraft#37410): sets what a merge onto this sphere does about its poles.
+    /// An operation that was refused with [`MergedPoles::AsDropped`] sets [`MergedPoles::Place`] on
+    /// its own copies of the operands. A merge that places a pole sets [`MergedPoles::Placed`] on
+    /// the sphere it keeps, for the operation to read
+    /// ([`crate::boolean::merge::p1::ball_left_in_pieces`]), which then sets its result's spheres
+    /// back.
+    pub const fn set_merged_poles(&mut self, poles: MergedPoles) {
+        self.merged_poles = poles;
     }
 
-    /// Whether a face on this sphere rests on a placed pole ([`Sphere::set_pole_placed`]).
+    /// Whether a merge onto this sphere places its poles ([`Sphere::set_merged_poles`]).
     #[must_use]
-    pub const fn pole_placed(&self) -> bool {
-        self.pole_placed
+    pub const fn places_poles(&self) -> bool {
+        !matches!(self.merged_poles, MergedPoles::AsDropped)
     }
 
     /// The `SmSurfOfRevolution` base object.
@@ -3698,8 +3716,7 @@ impl crate::geom::content::Content for Sphere {
             radius,
             inside_out,
             latitude_from_axis,
-            // (how a merge found the face's domain, which the domain itself says)
-            pole_placed: _,
+            merged_poles,
         } = self;
         d.tag(0x5F);
         base.content(d)?;
@@ -3708,6 +3725,10 @@ impl crate::geom::content::Content for Sphere {
         // only where it is set, so that every other sphere keeps the digest it had
         if *latitude_from_axis {
             d.bool(true);
+        }
+        // (whether a pole was placed already, the face's domain says)
+        if *merged_poles != MergedPoles::AsDropped {
+            d.bool(false);
         }
         Some(())
     }

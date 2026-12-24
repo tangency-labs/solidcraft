@@ -312,39 +312,70 @@ fn settling<T>(
 /// only where it stands, and else the first, with its failure's words and code for
 /// [`take_failure_detail`] and [`take_failure_code`].
 ///
-/// A first answer that stands is tried again too where its last boolean left the face of one ball
-/// in pieces and rests on a pole a merge had to place
-/// ([`solidcore::boolean::merge::p1::ball_left_in_pieces`], tangency-labs/solidcraft#37410): the
-/// merges stopped there for the same rounding. The second answer is then returned only where it
-/// stands and left none.
+/// Where that fails too, the merges are allowed to place the poles of the spheres they keep
+/// ([`solidcore::surface::sphere::Sphere::set_merged_poles`], tangency-labs/solidcraft#37410), with
+/// the latitudes taken one way and the other. Whatever builds without that is what it always was.
+/// With poles placed, an answer that stands is tried the other way as well where its last boolean
+/// left the face of one ball in pieces and rests on a placed pole
+/// ([`solidcore::boolean::merge::p1::ball_left_in_pieces`]): the merges stopped there for the same
+/// rounding. The other answer is then returned only where it stands and left none.
 ///
 /// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            LATITUDE_FROM_AXIS.with(|l| l.set(self.0));
-        }
-    }
+    let usual = SphereReading::default();
     let first = attempt();
-    if latitude_from_axis() {
+    if sphere_reading() != usual || stands(&first) {
         return first;
     }
-    let first_stands = stands(&first);
-    if first_stands && !ball_in_pieces() {
-        return first;
-    }
-    let (words, code) = (take_failure_detail(), take_failure_code());
-    let second = {
-        let _restore = Restore(LATITUDE_FROM_AXIS.with(|l| l.replace(true)));
-        attempt()
+    let from_axis = SphereReading {
+        latitude_from_axis: true,
+        ..usual
     };
-    if !(first_stands && ball_in_pieces()) && stands(&second) {
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = reading_spheres(from_axis, &mut attempt);
+    if stands(&second) {
         return second;
+    }
+    let placing = |reading: SphereReading| SphereReading {
+        places_poles: true,
+        ..reading
+    };
+    let placed = reading_spheres(placing(usual), &mut attempt);
+    let placed_stands = stands(&placed);
+    if placed_stands && !ball_in_pieces() {
+        return placed;
+    }
+    let last = reading_spheres(placing(from_axis), &mut attempt);
+    if !(placed_stands && ball_in_pieces()) && stands(&last) {
+        return last;
+    }
+    if placed_stands {
+        return placed;
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// How the booleans of a try read the spheres of their operands ([`settling_latitudes`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SphereReading {
+    /// Every latitude is taken from the distance to the sphere's axis.
+    pub(crate) latitude_from_axis: bool,
+    /// The merges place the poles of the spheres they keep.
+    pub(crate) places_poles: bool,
+}
+
+/// `attempt` with this thread's booleans reading spheres as `reading` says.
+fn reading_spheres<T>(reading: SphereReading, attempt: impl FnOnce() -> T) -> T {
+    struct Restore(SphereReading);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPHERES.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SPHERES.with(|s| s.replace(reading)));
+    attempt()
 }
 
 /// Says whether the boolean that ran last on this thread left a ball in pieces
@@ -358,10 +389,9 @@ fn ball_in_pieces() -> bool {
     BALL_IN_PIECES.with(Cell::get)
 }
 
-/// Whether this thread's booleans take every latitude on a sphere from the distance to its axis
-/// ([`settling_latitudes`]).
-pub(crate) fn latitude_from_axis() -> bool {
-    LATITUDE_FROM_AXIS.with(Cell::get)
+/// How this thread's booleans read spheres now ([`settling_latitudes`]).
+pub(crate) fn sphere_reading() -> SphereReading {
+    SPHERES.with(Cell::get)
 }
 
 /// The names of the fixes the kernel runs with now.
@@ -776,8 +806,13 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
-    /// Whether this thread's booleans are a second try ([`settling_latitudes`]).
-    static LATITUDE_FROM_AXIS: Cell<bool> = const { Cell::new(false) };
+    /// How this thread's booleans read spheres ([`settling_latitudes`]).
+    static SPHERES: Cell<SphereReading> = const {
+        Cell::new(SphereReading {
+            latitude_from_axis: false,
+            places_poles: false,
+        })
+    };
     /// Whether the last boolean on this thread left a ball in pieces ([`note_ball_in_pieces`]).
     static BALL_IN_PIECES: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).

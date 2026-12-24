@@ -34,7 +34,7 @@ use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
-use solidcore::surface::sphere::Sphere;
+use solidcore::surface::sphere::MergedPoles;
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::{
@@ -49,7 +49,7 @@ use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
-use crate::session::{read_locked, run_on, run_taking};
+use crate::session::{read_locked, run_on, run_taking, SphereReading};
 use crate::{Error, Order, Result};
 
 /// Which boolean.
@@ -170,52 +170,36 @@ fn take(b: &Body) -> (Brep, Proof) {
     b.take_held()
 }
 
-/// Edits with `edit` the spheres of `b`'s faces that `which` names, and no other surface.
-fn edit_spheres(
-    b: &mut Brep,
-    which: impl Fn(&Sphere) -> bool,
-    edit: impl Fn(&mut Sphere),
-) -> KernelResult<()> {
+/// Has the spheres of `b`'s faces read as `reading` says: how a point's latitude is taken
+/// ([`set_latitude_from_axis`](solidcore::surface::sphere::Sphere::set_latitude_from_axis)) and
+/// whether a merge places the poles
+/// ([`set_merged_poles`](solidcore::surface::sphere::Sphere::set_merged_poles)).
+fn spheres_read_as(b: &mut Brep, reading: SphereReading) -> KernelResult<()> {
+    let poles = if reading.places_poles {
+        MergedPoles::Place
+    } else {
+        MergedPoles::AsDropped
+    };
     for f in b.face_list().to_vec() {
-        let meant = b.face(f)?.surface.as_ref().is_some_and(|s| match s.kind() {
-            SurfaceKind::Sphere(sphere) => which(sphere),
-            _ => false,
-        });
-        if !meant {
-            continue;
-        }
         if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
-            if let SurfaceKind::Sphere(sphere) = surface.kind_mut() {
-                edit(sphere);
+            if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
+                if let SurfaceKind::Sphere(sphere) = surface.kind_mut() {
+                    sphere.set_latitude_from_axis(reading.latitude_from_axis);
+                    sphere.set_merged_poles(poles);
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Sets how the spheres of `b`'s faces take a point's latitude
-/// ([`Sphere::set_latitude_from_axis`]).
-fn latitudes_from_axis(b: &mut Brep, on: bool) -> KernelResult<()> {
-    edit_spheres(b, |_| true, |s| s.set_latitude_from_axis(on))
-}
-
-/// Takes the note of a pole an earlier merge placed off the spheres of `b`'s faces
-/// ([`Sphere::set_pole_placed`]).
-fn placed_poles_forgotten(b: &mut Brep) -> KernelResult<()> {
-    edit_spheres(b, Sphere::pole_placed, |s| s.set_pole_placed(false))
-}
-
-/// `done` with its body's spheres as every other body's are: without the note of a placed pole,
-/// and where the operands took their latitudes `from_axis`, taking them as other spheres do.
-/// Whether a placed pole left a ball in pieces ([`ball_left_in_pieces`]) is told to the session
-/// first, for [`settling_latitudes`](crate::session::settling_latitudes).
-fn spheres_put_back(mut done: Done, from_axis: bool) -> KernelResult<Done> {
+/// `done` with its body's spheres read as every other body's are. Whether a placed pole left a
+/// ball in pieces ([`ball_left_in_pieces`]) is told to the session first, for
+/// [`settling_latitudes`](crate::session::settling_latitudes).
+fn spheres_put_back(mut done: Done) -> KernelResult<Done> {
     if let Done::Body(b, _) = &mut done {
         crate::session::note_ball_in_pieces(ball_left_in_pieces(b)?);
-        placed_poles_forgotten(b)?;
-        if from_axis {
-            latitudes_from_axis(b, false)?;
-        }
+        spheres_read_as(b, SphereReading::default())?;
     }
     Ok(done)
 }
@@ -259,18 +243,16 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
     // imprinted: refused here by that reason. Only here: inside a fillet or an offset the same
     // kernel failure stays the generic one their fallbacks act on.
     let not_imprinted = std::cell::Cell::new(None);
-    let from_axis = crate::session::latitude_from_axis();
+    let reading = crate::session::sphere_reading();
     crate::session::note_ball_in_pieces(false);
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
         let expect = expect_of(k, &mut operands, contract)?;
         let [(mut ca, _), (mut cb, _)] = operands;
-        placed_poles_forgotten(&mut ca)?;
-        placed_poles_forgotten(&mut cb)?;
-        if from_axis {
-            latitudes_from_axis(&mut ca, true)?;
-            latitudes_from_axis(&mut cb, true)?;
+        if reading != SphereReading::default() {
+            spheres_read_as(&mut ca, reading)?;
+            spheres_read_as(&mut cb, reading)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
@@ -309,7 +291,10 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
                 not_imprinted.set(Some(e.operation()));
             }
         }
-        spheres_put_back(done?, from_axis)
+        if reading != SphereReading::default() {
+            return spheres_put_back(done?);
+        }
+        done
     });
     let d = match (d, not_imprinted.get()) {
         (Err(_), Some(operation)) => {
@@ -983,16 +968,15 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         return Err(Error::Argument);
     }
     usable("union_all", &bodies)?;
-    let from_axis = crate::session::latitude_from_axis();
+    let reading = crate::session::sphere_reading();
     crate::session::note_ball_in_pieces(false);
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
         let mut breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
-        for b in &mut breps {
-            placed_poles_forgotten(b)?;
-            if from_axis {
-                latitudes_from_axis(b, true)?;
+        if reading != SphereReading::default() {
+            for b in &mut breps {
+                spheres_read_as(b, reading)?;
             }
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
@@ -1024,7 +1008,10 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
             }
             None => Ok(Done::Empty),
         }?;
-        spheres_put_back(done, from_axis)
+        if reading != SphereReading::default() {
+            return spheres_put_back(done);
+        }
+        Ok(done)
     })?;
     result(d, Err(Error::Empty))?.ok_or(Error::Empty)
 }

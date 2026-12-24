@@ -1200,9 +1200,34 @@ fn lone_vertex_can_go(brep: &mut Brep, v: VertexId) -> Result<bool> {
     Ok(true)
 }
 
+/// The sphere face `f` lies on, `None` where its surface is another.
+fn sphere_of(brep: &Brep, f: FaceId) -> Result<Option<&crate::surface::sphere::Sphere>> {
+    let kind = brep
+        .face(f)?
+        .surface
+        .as_ref()
+        .map(crate::surface::surface::Surface::kind);
+    Ok(match kind {
+        Some(crate::surface::surface::SurfaceKind::Sphere(s)) => Some(&**s),
+        _ => None,
+    })
+}
+
+/// Not upstream (tangency-labs/solidcraft#37410): whether the merges of `brep`'s faces place the
+/// poles of the spheres they keep and take out the seams of the ones that go
+/// ([`crate::surface::sphere::Sphere::set_merged_poles`]).
+fn merges_place_poles(brep: &Brep) -> Result<bool> {
+    for &f in brep.face_list() {
+        if sphere_of(brep, f)?.is_some_and(crate::surface::sphere::Sphere::places_poles) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Not upstream (tangency-labs/solidcraft#37410): whether `brep`, a boolean's result, has the
 /// surface of one ball in more pieces than its shape asks for, and one of those pieces rests on a
-/// pole a merge placed ([`crate::surface::sphere::Sphere::set_pole_placed`]): an edge lies between
+/// pole a merge placed ([`crate::surface::sphere::MergedPoles::Placed`]): an edge lies between
 /// two faces of one sphere, which run smoothly into each other there and are no single face with
 /// its seam. Such a body is sound, and the merges stopped where another way of taking the
 /// latitudes may not.
@@ -1213,22 +1238,12 @@ fn lone_vertex_can_go(brep: &mut Brep, v: VertexId) -> Result<bool> {
 ///
 /// Those of reading the B-rep's edges and faces.
 pub fn ball_left_in_pieces(brep: &Brep) -> Result<bool> {
-    let sphere_of = |f: FaceId| -> Result<Option<&crate::surface::sphere::Sphere>> {
-        Ok(
-            match brep
-                .face(f)?
-                .surface
-                .as_ref()
-                .map(crate::surface::surface::Surface::kind)
-            {
-                Some(crate::surface::surface::SurfaceKind::Sphere(s)) => Some(&**s),
-                _ => None,
-            },
-        )
+    let is_placed = |s: &crate::surface::sphere::Sphere| {
+        s.merged_poles == crate::surface::sphere::MergedPoles::Placed
     };
     let mut placed = false;
     for &f in brep.face_list() {
-        placed |= sphere_of(f)?.is_some_and(|s| s.pole_placed);
+        placed |= sphere_of(brep, f)?.is_some_and(is_placed);
     }
     if !placed {
         return Ok(false);
@@ -1239,7 +1254,7 @@ pub fn ball_left_in_pieces(brep: &Brep) -> Result<bool> {
         let [f, g] = between[..] else {
             continue;
         };
-        let (Some(a), Some(b)) = (sphere_of(f)?, sphere_of(g)?) else {
+        let (Some(a), Some(b)) = (sphere_of(brep, f)?, sphere_of(brep, g)?) else {
             continue;
         };
         let apart = a
@@ -1247,7 +1262,7 @@ pub fn ball_left_in_pieces(brep: &Brep) -> Result<bool> {
             .position()
             .origin()
             .distance(b.base().position().origin());
-        if (a.pole_placed || b.pole_placed) && apart + (a.radius() - b.radius()).abs() <= tol {
+        if (is_placed(a) || is_placed(b)) && apart + (a.radius() - b.radius()).abs() <= tol {
             return Ok(true);
         }
     }
@@ -1299,6 +1314,8 @@ pub fn boolean_post_process_with_notifications(
     // merged face is that input face continued, whichever of the two ids it keeps.
     let mut kept_faces = relations.kept_faces.clone();
     // Not upstream (tangency-labs/solidcraft#37410): the ends of the slits removed below.
+    // Nothing is taken out that way unless the operation asks for it.
+    let places_poles = merges_place_poles(brep)?;
     let mut slit_ends: HashSet<VertexId> = HashSet::new();
     // The merges of two faces that may still queue edges a second time: no more than the faces
     // there are to merge, so the queue ends.
@@ -1393,7 +1410,7 @@ pub fn boolean_post_process_with_notifications(
             if endpoint_seen.insert(v) {
                 endpoints.push(v);
             }
-            if f0 == f1 {
+            if places_poles && f0 == f1 {
                 slit_ends.insert(v);
             }
         }
@@ -1402,7 +1419,7 @@ pub fn boolean_post_process_with_notifications(
         // slit inside the merged face (a piece of one ball's seam, on the other ball's sphere).
         // The edges with that face on both sides are tested again after the merge.
         let mut retest = Vec::new();
-        if f0 != f1 && retests_left > 0 {
+        if places_poles && f0 != f1 && retests_left > 0 {
             retests_left -= 1;
             for face_edge in face_edges(brep, if keep == f0 { f1 } else { f0 })? {
                 if face_edge != e && edge_has_single_face(brep, face_edge)? {
