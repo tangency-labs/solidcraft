@@ -160,6 +160,58 @@ const OP_TEST: &str = "intersect::surface_intersector::p3::SurfaceIntersector::t
 const OP_ALONG: &str =
     "intersect::surface_intersector::p3::SurfaceIntersector::runs_along_boundary";
 
+/// What the traces on this thread do where they cross a `C0` knot line
+/// ([`SurfaceIntersector::cross_knot_line`], [`SurfaceIntersector::corner_at_crossing`],
+/// [`SurfaceIntersector::crossing_at_smooth_knot`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnotStops {
+    /// They stop on it; whether one has since [`noting_knot_stops`] began.
+    Made(bool),
+    /// They run on over it, as they did before they stopped there (#32914).
+    None,
+}
+
+std::thread_local! {
+    static KNOT_STOPS: core::cell::Cell<KnotStops> =
+        const { core::cell::Cell::new(KnotStops::Made(false)) };
+}
+
+/// `f` with [`KNOT_STOPS`] at `during`, put back as it was afterwards, also by a panic; and what
+/// it was at the end of `f`.
+fn with_knot_stops<T>(during: KnotStops, f: impl FnOnce() -> T) -> (T, KnotStops) {
+    struct Restore(KnotStops);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // (a stop made meanwhile is one of the run around it too)
+            KNOT_STOPS.with(|c| {
+                if !(matches!(self.0, KnotStops::Made(_)) && c.get() == KnotStops::Made(true)) {
+                    c.set(self.0);
+                }
+            });
+        }
+    }
+    let before = KNOT_STOPS.with(|c| c.replace(during));
+    let _restore = Restore(before);
+    let out = f();
+    (out, KNOT_STOPS.with(core::cell::Cell::get))
+}
+
+/// `f`, and whether a trace on this thread stopped on a `C0` knot line in it.
+pub fn noting_knot_stops<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    if KNOT_STOPS.with(core::cell::Cell::get) == KnotStops::None {
+        return (f(), false);
+    }
+    let (out, stops) = with_knot_stops(KnotStops::Made(false), f);
+    (out, stops == KnotStops::Made(true))
+}
+
+/// `f`, with the traces on this thread running on over `C0` knot lines: for a curve that was not
+/// found with the stops there (#37198). Beside a rail a round and the face it touches are almost
+/// tangent, and the step after a stop can end on the round's boundary, short of the curve's end.
+pub fn without_knot_stops<T>(f: impl FnOnce() -> T) -> T {
+    with_knot_stops(KnotStops::None, f).0
+}
+
 /// Solved `C0` knot-line crossing: UV positions on both surfaces, 3D point, and arriving
 /// evaluation sides.
 struct KnotCrossing {
@@ -1863,7 +1915,9 @@ impl SurfaceIntersector<'_> {
     /// curve that starts beside it does not close.
     ///
     /// A start point the curve leaves the side at stays: moved, the curve would end short of
-    /// the side.
+    /// the side. One it leaves at a small angle, short of the line by less than the tolerance,
+    /// is moved, and a trace that comes to it ends there as at any other start point: gone past,
+    /// the curve would end twice within the tolerance (tangency-labs/solidcraft#38881).
     pub(crate) fn put_starts_on_knot_lines(&mut self, k: &Kernel) -> Result<()> {
         self.knot_line_starts.clear();
         let lines = self.trace_knot_lines(k)?;
@@ -1992,7 +2046,8 @@ impl SurfaceIntersector<'_> {
     }
 
     /// Drops the start points [`SurfaceIntersector::put_starts_on_knot_lines`] moved that lie
-    /// on one of the curves found, `curves_3d`: the traces do not end at them.
+    /// on one of the curves found, `curves_3d`: a trace that only touches the side may go on past
+    /// them.
     pub(super) fn drop_found_knot_line_starts(
         &mut self,
         k: &Kernel,
@@ -2293,7 +2348,10 @@ impl SurfaceIntersector<'_> {
         prev: &TsectPnt,
         next_uvs: [Point2; 2],
     ) -> Result<Option<(TsectPnt, TsectPnt)>> {
-        if prev.point_type != IntersectionPointType::Crossing || self.doing_self_intersection {
+        if prev.point_type != IntersectionPointType::Crossing
+            || self.doing_self_intersection
+            || KNOT_STOPS.with(core::cell::Cell::get) == KnotStops::None
+        {
             return Ok(None);
         }
         let surfaces = [SrfIndex::First, SrfIndex::Second];
@@ -2326,6 +2384,9 @@ impl SurfaceIntersector<'_> {
                     }
                 }
             }
+        }
+        if first.is_some() {
+            KNOT_STOPS.with(|c| c.set(KnotStops::Made(true)));
         }
         Ok(first.map(|(_, arriving, departing)| (arriving, departing)))
     }
@@ -3244,6 +3305,9 @@ impl SurfaceIntersector<'_> {
         prev_tsp: &TsectPnt,
         next_uvs: [Point2; 2],
     ) -> Result<Option<KnotCrossing>> {
+        if KNOT_STOPS.with(core::cell::Cell::get) == KnotStops::None {
+            return Ok(None);
+        }
         if prev_tsp.point_type != IntersectionPointType::Crossing {
             return Ok(None);
         }
@@ -3334,6 +3398,7 @@ impl SurfaceIntersector<'_> {
         let Some(pos) = solved_pos else {
             return Ok(None);
         };
+        KNOT_STOPS.with(|c| c.set(KnotStops::Made(true)));
         let came_sides = Self::arriving_sides(&lines, prev_uvs, target_uvs);
         Ok(Some(KnotCrossing {
             uvs: target_uvs,
@@ -3623,6 +3688,9 @@ impl SurfaceIntersector<'_> {
         k: &Kernel,
         at: TsectId,
     ) -> Result<Option<TsectPnt>> {
+        if KNOT_STOPS.with(core::cell::Cell::get) == KnotStops::None {
+            return Ok(None);
+        }
         let prev = match self.curve_points.as_slice() {
             [.., before, last_id] if *last_id == at => *before,
             _ => return Ok(None),
@@ -3678,6 +3746,7 @@ impl SurfaceIntersector<'_> {
         if leaving == [(None, None); 2] {
             return Ok(None);
         }
+        KNOT_STOPS.with(|c| c.set(KnotStops::Made(true)));
 
         let tol = self.this_approx_tol_3d;
         let evaluate =
@@ -4429,10 +4498,6 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
     for &start in starts.iter().rev() {
         // Skip pPrev1 if it's the same as m_pStartPoint.
         if prev1 == v.intersector().start_point {
-            continue;
-        }
-        // Not upstream: a start point on a knot line is a stop of the trace already
-        if v.intersector().knot_line_starts.contains(&start) {
             continue;
         }
         let p1 = need_prev()?;
@@ -6293,6 +6358,19 @@ mod tests {
             );
         }
 
+        // Without the stops the same curve is found with no corner there, and only a run that
+        // stopped says so (#37198).
+        let run = || {
+            c0_sheet
+                .global_surface_intersect(&k, &d0, &plane, &d1, [true, true], Some(1e-5), None)
+                .expect("intersect")
+        };
+        assert!(noting_knot_stops(run).1);
+        let (over, stopped) = noting_knot_stops(|| without_knot_stops(run));
+        assert!(!stopped);
+        assert_eq!(over.curves_3d.len(), 1);
+        assert!(noting_knot_stops(run).1, "the stops are back");
+
         // Case 2: C1 double knot at v = 1 (y_mid = 6 -> constant speed 6 on both sides).
         let c1_sheet = make_sheet(6.0);
         let d0_c1 = c1_sheet.natural_uv_domain_with_nurb(&k).expect("d0_c1");
@@ -6320,6 +6398,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #36862: a spline side runs flush with a plane, rises off it by about 1.6e-4 and dips
+    /// through it, all in one span. The solve of its edges with the plane reached the contact at
+    /// x = 0 and lost the crossing beside it, so the two surfaces did not cross at all where the
+    /// plane reaches past the side at both ends (nothing else gave the curve a start). The
+    /// crossings' places are the ones the plane's own edge gives where it lies on the side.
+    #[test]
+    fn a_flush_side_that_dips_through_a_plane_crosses_it() {
+        for (y3, x) in [
+            (0.04, 1.057_762_087_264_62),
+            (0.05, 1.219_570_725_610_172),
+            (0.06, 1.358_879_251_921_654),
+        ] {
+            for (z, top) in [([-1.0, 3.0], 2.0), ([-1.0, 1.5], 1.5)] {
+                for swapped in [false, true] {
+                    let crossings = flush_side_that_dips(y3, z, swapped);
+                    let what = format!("y {y3}, z {z:?}, swapped {swapped}: {crossings:?}");
+                    let [ends] = crossings.as_slice() else {
+                        panic!("one crossing: {what}");
+                    };
+                    let (low, high) = (ends[0].z.min(ends[1].z), ends[0].z.max(ends[1].z));
+                    assert!(low.abs() < 1e-6 && (high - top).abs() < 1e-6, "{what}");
+                    for end in ends {
+                        assert!((end.x - x).abs() < 1e-6 && end.y.abs() < 1e-9, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The spline side of #36862 (control points (i, y), degree 5, simple knots, heights 0 but
+    /// the fourth, `y3`, and the fifth, -1) swept 2 up, and the plane y = 0 over -1 <= x <= 16 and `z`: the
+    /// ends of the curves they cross in.
+    fn flush_side_that_dips(y3: f64, z: [f64; 2], swapped: bool) -> Vec<[Point3; 2]> {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let net: Vec<Vec<CPoint>> = (0..16)
+            .map(|i| {
+                let y = match i {
+                    3 => y3,
+                    4 => -1.0,
+                    _ => 0.0,
+                };
+                [0.0, 2.0]
+                    .iter()
+                    .map(|&z| CPoint::new(f64::from(i), y, z, 1.0))
+                    .collect()
+            })
+            .collect();
+        let mut knots = vec![0.0; 6];
+        knots.extend((1..11).map(f64::from));
+        knots.extend([11.0; 6]);
+        let net = NlSurface::new(net, 5, 1, knots, vec![0.0, 0.0, 2.0, 2.0]).expect("net");
+        let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-1.0, z[0], 16.0, z[1]),
+        ));
+        let (d0, d1) = (
+            sheet.natural_uv_domain_with_nurb(&k).expect("d0"),
+            plane.natural_uv_domain_with_nurb(&k).expect("d1"),
+        );
+        let (a, da, b, db) = if swapped {
+            (&plane, &d1, &sheet, &d0)
+        } else {
+            (&sheet, &d0, &plane, &d1)
+        };
+        let r = a
+            .global_surface_intersect(&k, da, b, db, [true, true], Some(1e-5), Some(0.35))
+            .expect("intersect");
+        r.curves_3d
+            .iter()
+            .zip(&r.curve_types)
+            .filter(|(_, &kind)| {
+                matches!(kind, TsectCurveType::Crossing | TsectCurveType::NearTangent)
+            })
+            .map(|(c, _)| {
+                let i = c.natural_interval();
+                [i.min(), i.max()].map(|t| c.evaluate_point(&k, t).expect("end"))
+            })
+            .collect()
     }
 
     /// #37162: two `C0` knot lines so close together that the curve between them would be a point.

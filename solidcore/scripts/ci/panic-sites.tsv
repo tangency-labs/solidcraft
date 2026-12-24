@@ -30,8 +30,8 @@ crates/solidcore-kernel/src/eval/forms_view_queries/native_face/trim.rs	restrict
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face/trim.rs	restrict_trim	with_capacity	1	proven	Vec::with_capacity(pieces.len())	bounded_bezier_pieces emits at most count - degree pieces and checks count <= MAX_CONTROLS (16384).
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face/trim.rs	restrict_trim	with_capacity	2	proven	Vec::with_capacity(p + 1)	restrict_trim checks 1 <= p <= MAX_DEGREE (32) before reserving at most 33 interval controls.
 crates/solidcore-kernel/src/eval/ray_spline.rs	clamp_trim_range	f64::clamp	1	proven	clamp(low, high)	The closure is evaluated only when both bounds are finite and low < high.
-crates/solidcore-step/src/eval.rs	BSplineSurface::point	with_capacity	1	proven	Vec::with_capacity(nu)	nu = points.len(), already in memory
 crates/solidcore-step/src/eval.rs	expanded	with_capacity	1	proven	Vec::with_capacity(total)	total == points + degree + 1 with degree < points, checked just above: at most twice the points, already in memory
+crates/solidcore-step/src/eval.rs	de_boor_lazy	with_capacity	1	proven	Vec::with_capacity(count)	count = degree + 1; every caller gets its span from span_and_window, whose validate_knots refuses degree >= the control-point count, so count is at most the control points already in memory
 crates/solidcore-step/src/read.rs	Reader::bspline_surface	with_capacity	1	proven	Vec::with_capacity(rows.len().min(MAX_CTRL))	rows.len() of rows already in memory, and at most MAX_CTRL
 crates/solidcore-step/src/read.rs	Reader::read_curve	with_capacity	1	proven	Vec::with_capacity(items.len())	the length of a collection already in memory
 crates/solidcore-step/src/read.rs	implied_knots	int-div	1	proven	(n_ctrl - 1) / degree	degree == 0 is refused just above
@@ -951,12 +951,13 @@ crates/solidcore-kernel/src/primitive/primitive_creation/p2/planar_path.rs	Primi
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/planar_path.rs	PrimitiveCreation::create_sweep_along_planar_path_owned	with_capacity	2	proven	Vec::with_capacity(count)	count is new_breps.len(), an in-memory Vec length
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper.rs	taper	Vec::split_off	1	proven	split_off(start.min(rest.len()))	start.min(rest.len()) is at most rest.len()
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper.rs	taper	with_capacity	1	proven	Vec::with_capacity(composite.segments().len())	composite.segments().len() is an in-memory slice length
-crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	crossing	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	2	proven	(i + 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	3	proven	(i + 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	half_quadratic_roots	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	has_corner	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
+crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	runs_out	int-rem	1	proven	(i + count - 1) % count	at_ref(walls, i)? succeeded just above, so walls is not empty and count > 0
+crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	runs_out	int-rem	2	proven	(i + 1) % count	at_ref(walls, i)? succeeded just above, so walls is not empty and count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	seam_pcurve	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	2	proven	(i + 1) % count	inside for i in 0..count, so count > 0
@@ -1339,3 +1340,4 @@ crates/solidcore-step-export/src/map.rs	check_knots	windows	1	proven	windows(2)	
 crates/solidcore-step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) / dd	dd == 0 returns Err just above
 crates/solidcore-step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
 crates/solidcore-kernel/src/curve/curve/turning.rs	binom	int-div	1	proven	c.saturating_mul((n - i) as u128) / (i as u128 + 1)	the divisor i + 1 is at least 1
+crates/solidcore-kernel/src/eval/agreement.rs	walk	with_capacity	1	proven	Vec::with_capacity(brep.edges.len())	the length of a collection already in memory
