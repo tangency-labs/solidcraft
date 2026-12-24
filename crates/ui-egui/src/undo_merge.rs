@@ -4,39 +4,29 @@
 
 use std::sync::Arc;
 
-use solidcraft_engine::Snapshot;
 use solidcraft_engine::doc::Document;
+use solidcraft_engine::{Snapshot, StepId};
 
 /// Which undo step is the last one done: the history's depth and its top step.
 #[derive(Clone, Debug)]
 pub struct UndoMark {
     pub(crate) depth: usize,
-    pub(crate) top: Option<Box<Snapshot>>,
+    pub(crate) top: Option<StepId>,
 }
 
 impl UndoMark {
     pub fn of(undo: &[Snapshot]) -> Self {
-        // Not the model the step goes back to: the history drops that with the step or past its
-        // memory budget, and the chat keeps a mark for every message that changed the design.
-        let top = undo.last().cloned().map(|mut step| {
-            step.evaluated = None;
-            Box::new(step)
-        });
-        UndoMark { depth: undo.len(), top }
+        UndoMark { depth: undo.len(), top: undo.last().map(|step| step.id) }
     }
 
     /// Whether `undo` is still as it was when marked.
     pub fn is_at(&self, undo: &[Snapshot]) -> bool {
-        self.depth == undo.len()
-            && match (&self.top, undo.last()) {
-                (Some(a), Some(b)) => same_step(a, b),
-                (a, b) => a.is_none() && b.is_none(),
-            }
+        self.depth == undo.len() && self.top == undo.last().map(|step| step.id)
     }
 }
 
 /// Where the undo history was when a gesture began, so all its steps fold into one. The step that
-/// was on top then is found again by what it is, not by the history's length: a full history drops
+/// was on top then is found again by its id, not by the history's length: a full history drops
 /// its oldest step for each new one and keeps its length (#37132).
 #[derive(Clone, Debug)]
 pub struct GestureStart(Arc<UndoMark>);
@@ -48,12 +38,34 @@ impl GestureStart {
 
     /// Keep only the first of the steps made since: it goes back to before the gesture.
     pub(crate) fn fold(&self, undo: &mut Vec<Snapshot>) {
-        let UndoMark { depth, top } = &*self.0;
-        let first = match top {
+        undo.truncate(self.first(undo) + 1);
+    }
+
+    /// Drop the steps made since: what they did belongs to the step on top at the start.
+    pub(crate) fn join(&self, undo: &mut Vec<Snapshot>) {
+        undo.truncate(self.first(undo));
+    }
+
+    /// The first step made since, if there is one.
+    pub(crate) fn first_step<'a>(&self, undo: &'a [Snapshot]) -> Option<&'a Snapshot> {
+        undo.get(self.first(undo))
+    }
+
+    /// For a card that stays open: when Undo has taken the step on top at the start, the steps made
+    /// from here on are the card's.
+    pub(crate) fn follow_undo(&mut self, undo: &[Snapshot]) {
+        if self.0.top.is_some_and(|top| !undo.iter().any(|step| step.id == top)) {
+            *self = GestureStart::of(undo);
+        }
+    }
+
+    /// Where the first step made since is, or would be. With the step on top at the start gone, that
+    /// is where it was in the history then.
+    fn first(&self, undo: &[Snapshot]) -> usize {
+        match self.0.top {
             None => 0,
-            Some(top) => (0..undo.len().min(*depth)).rev().find(|&i| undo.get(i).is_some_and(|s| same_step(s, top))).map_or(*depth, |i| i + 1),
-        };
-        undo.truncate(first + 1);
+            Some(top) => undo.iter().rposition(|step| step.id == top).map_or(self.0.depth, |at| at + 1),
+        }
     }
 }
 
@@ -63,15 +75,6 @@ impl PartialEq for GestureStart {
     }
 }
 
-fn same_step(a: &Snapshot, b: &Snapshot) -> bool {
-    Arc::ptr_eq(&a.doc, &b.doc)
-        && a.label == b.label
-        && a.section == b.section
-        && a.visibility == b.visibility
-        && a.active_sketch == b.active_sketch
-        && a.pending_moves == b.pending_moves
-}
-
 /// Merge the undo steps made since `start_doc` (with the history at `start`) into one, labelled
 /// `label`; how many steps it took in (0: none were made, the history no longer reaches that far, or
 /// they changed several parts of the design, whose steps are each undone in their own part).
@@ -79,13 +82,13 @@ pub(crate) fn merge_undo(undo: &mut Vec<Snapshot>, start_doc: &Arc<Document>, st
     if start.is_at(undo) {
         return 0;
     }
-    // The first step to merge follows the top step at the start; a full history drops its oldest
-    // steps, so look at or below where that was, and past it for the design the first step saved.
+    // The first step to merge follows the top step at the start. A full history can have dropped
+    // that one: look below where it was for the design the first step saved.
     let below = 0..undo.len().min(start.depth);
     let trimmed = undo.len() >= start.depth;
-    let first = match &start.top {
+    let first = match start.top {
         None => Some(0),
-        Some(top) => below.clone().rev().find(|&i| undo.get(i).is_some_and(|s| same_step(s, top))).map(|i| i + 1),
+        Some(top) => undo.iter().rposition(|step| step.id == top).map(|at| at + 1),
     }
     .or_else(|| below.rev().find(|&i| trimmed && undo.get(i).is_some_and(|s| Arc::ptr_eq(&s.doc, start_doc))));
     let Some(first) = first.filter(|&f| f < undo.len()) else {
@@ -106,4 +109,45 @@ pub(crate) fn merge_undo(undo: &mut Vec<Snapshot>, start_doc: &Arc<Document>, st
         s.section = s.section.take().or(section);
     }
     steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step() -> Snapshot {
+        Snapshot::with_doc(Arc::default())
+    }
+
+    fn ids(undo: &[Snapshot]) -> Vec<StepId> {
+        undo.iter().map(|step| step.id).collect()
+    }
+
+    /// Steps that hold the same state are told apart, wherever a full history has moved them.
+    #[test]
+    fn a_gesture_folds_its_own_steps_in_a_full_history() {
+        let steps: Vec<_> = (0..6).map(|_| step()).collect();
+        let start = GestureStart::of(&steps[..3]);
+        let mut undo = steps[2..6].to_vec();
+        start.fold(&mut undo);
+        assert_eq!(ids(&undo), ids(&steps[2..4]), "the first step of the gesture stays");
+        start.join(&mut undo);
+        assert_eq!(ids(&undo), ids(&steps[2..3]), "joined to the step before it");
+        start.fold(&mut undo);
+        assert_eq!(ids(&undo), ids(&steps[2..3]), "a gesture that made no step folds nothing");
+    }
+
+    /// An open card whose starting step was undone folds the steps it makes after that.
+    #[test]
+    fn an_open_card_follows_an_undo_past_its_start() {
+        let mut undo: Vec<_> = (0..3).map(|_| step()).collect();
+        let mut start = GestureStart::of(&undo);
+        undo.pop();
+        start.follow_undo(&undo);
+        let kept = ids(&undo);
+        undo.extend([step(), step()]);
+        start.follow_undo(&undo);
+        start.fold(&mut undo);
+        assert_eq!((undo.len(), &ids(&undo)[..2]), (3, &kept[..]));
+    }
 }
