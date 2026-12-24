@@ -5255,6 +5255,11 @@ impl LapBand {
         self.start + self.way * s + self.into * self.cut
     }
 
+    /// The band's part from `lo` to `hi` along the rip from its start.
+    pub(crate) fn stretch(&self, lo: f64, hi: f64) -> Region2 {
+        cad_geom::loop_lines::band_beside(self.start, self.way, (lo, hi), self.into * self.cut)
+    }
+
     /// Whether both ends of the edge `a`–`b` lie in the band, within a rounding.
     fn holds(&self, a: Vec2, b: Vec2) -> bool {
         [a, b].into_iter().all(|p| {

@@ -81,6 +81,36 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                 expressions.remove(spacing_key);
             }
         }
+        // A value the edit gives is checked as one typed (#37974). One the pattern was saved with
+        // stays as it is, given again or not, so its other values can still be edited (#38118).
+        let saved = |key: &str| {
+            let old = old.as_ref()?;
+            old.expressions.get(key).or(old.count_expression.as_ref().filter(|_| key == "count")).map(String::as_str)
+        };
+        for (key, expression) in &expressions {
+            if p.get(key).is_some() && saved(key) != Some(expression.as_str()) {
+                crate::cmd::features::typed(expression).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+            }
+        }
+        let rows = old.as_ref().and_then(|old| match &old.kind {
+            SketchPatternKind::Rectangular { row, row2, .. } => Some([row, row2]),
+            SketchPatternKind::Circular { .. } => None,
+        });
+        for (i, k) in ["1", "2"].into_iter().enumerate().filter(|_| !circular) {
+            let row = rows.and_then(|rows| rows.get(i).copied());
+            let (extent, list) = (format!("extent{k}"), format!("spacing_list{k}"));
+            if let Some(given) = pattern_length_param(p, &extent, cmd)?
+                && row.and_then(|row| row.extent.as_ref()) != Some(&given)
+            {
+                crate::cmd::features::typed(&given).map_err(|e| bad(cmd, format!("`{extent}`: {e}")))?;
+            }
+            for (j, given) in pattern_spacing_list_param(p, &list, cmd)?.iter().enumerate() {
+                if row.and_then(|row| row.spacing_list.get(j)) != Some(given) {
+                    crate::cmd::features::typed(given).map_err(|e| bad(cmd, format!("`{list}`: {e}")))?;
+                }
+            }
+        }
+        let _saved = crate::cmd::features::SavedValues::keep(doc, ["count", "count2", "spacing", "spacing2", "angle"].into_iter().filter_map(saved));
         for (key, expression) in &expressions {
             let kind = match key.as_str() {
                 "count" | "count2" => solidcraft_doc::expr::Kind::Unitless,
