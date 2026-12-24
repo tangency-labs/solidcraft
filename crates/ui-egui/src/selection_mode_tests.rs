@@ -531,10 +531,19 @@ fn a_face_is_lit_under_a_sketch_tool_only_when_the_tool_takes_faces() {
     assert!(lights(&h, &top), "no tool");
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
     assert!(lights(&h, &top), "a sketch with no tool");
-    for (cmd, lit) in [("sketch.line", false), ("sketch.trim", false), ("sketch.dimension", false), ("sketch.project", true)] {
+    for cmd in ["sketch.line", "sketch.trim", "sketch.dimension", "sketch.constraint.parallel"] {
         h.app.start(cmd);
         h.frames(1);
-        assert_eq!(lights(&h, &top), lit, "{cmd}");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some(cmd));
+        assert!(!lights(&h, &top), "{cmd}");
         assert!(lights(&h, &edge), "{cmd}");
     }
+    // Project takes faces: its window's input decides the pick, and the face is lit.
+    h.app.start("sketch.project");
+    h.frames(1);
+    assert!(h.app.tool.is_some() || h.app.dialog.is_some(), "Project started");
+    assert!(lights(&h, &top) && lights(&h, &edge));
+    // The tools that click model geometry keep their faces; the ones that click the sketch don't.
+    assert!(crate::sketch_tools::picks_model("sketch.include_3d") && crate::sketch_tools::picks_model("sketch.project_to_surface"));
+    assert!(!crate::sketch_tools::picks_model("sketch.trim") && !crate::sketch_tools::picks_model("sketch.ellipse"));
 }

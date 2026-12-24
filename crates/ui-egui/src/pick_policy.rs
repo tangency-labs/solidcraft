@@ -93,8 +93,9 @@ fn tool_takes_faces(app: &SolveApp, tool: &Tool) -> bool {
     match tool.kind {
         Kind::Brush3d => true,
         Kind::Draw(_) | Kind::HorizontalVertical | Kind::Dimension => false,
-        // Parallel, Perpendicular and Tangent take a face as a plane.
-        Kind::Pick(_) => crate::tools::takes_plane_pick(tool.cmd),
+        // Parallel, Perpendicular and Tangent take a face as a plane once a drawn 3D curve is
+        // among their picks.
+        Kind::Pick(_) => crate::tools::plane_pick_open(app, tool),
         Kind::Ext => crate::sketch_tools::picks_model(tool.cmd),
     }
 }
