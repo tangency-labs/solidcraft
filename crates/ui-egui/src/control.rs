@@ -1438,6 +1438,9 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         // What is selected, described for an agent (the MCP server adds it to every reply).
         "document.selection" => ok(document_selection(app, in_chat_turn)),
         // A host that keeps the files itself (an editing embed, #8517).
+        "review.import" => wrap(crate::review_pins::import(app, p)),
+        "review.export" => wrap(crate::review_pins::export(&app.session)),
+        "review.saved" => wrap(crate::review_pins::saved(&mut app.session, p)),
         "document.export" => wrap(crate::documents::export(&mut app.session)),
         "document.import" => wrap(crate::documents::import(app, p)),
         "document.saved" => wrap(crate::documents::saved(&mut app.session, p)),
@@ -2902,6 +2905,8 @@ fn dispatch_background(
         "document.revision" => wrap(session.execute("document.revision", p).map_err(|e| e.to_string())),
         "document.export" => wrap(crate::documents::export(session)),
         "document.saved" => wrap(crate::documents::saved(session, p)),
+        "review.export" => wrap(crate::review_pins::export(session)),
+        "review.saved" => wrap(crate::review_pins::saved(session, p)),
         "document.selection" => ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(session)})),
         "engine.commands" => wrap(execute_background(session, cam, big_operation, sketch_last_views, bg, "engine.commands", json!({}))),
         "ui.render" => with(p, |q: params::Render| ui_render_background(session, cam, bg, q)),

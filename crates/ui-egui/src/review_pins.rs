@@ -29,8 +29,8 @@ use std::sync::Arc;
 use egui::{Align, Color32, ColorImage, Id, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
 use solidcraft_engine::io::markups::{Anchor, Geometry, Reattachment};
+use solidcraft_engine::{Sel, Session};
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_theme::Tokens;
 
@@ -256,6 +256,8 @@ pub(crate) struct Listing {
 /// What the list was made from: when any of it changes, the set is listed again.
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
+    document: u64,
+    hosted_revision: Option<u64>,
     set: String,
     stamp: Option<(u64, u128)>,
     revision: u64,
@@ -396,9 +398,57 @@ pub(crate) fn me() -> String {
         .unwrap_or_else(|| "reviewer".to_owned())
 }
 
-/// The set's file, beside the design, while the design has one.
+/// Review revisions can coincide in different tabs. Check the ID even for a named tab.
+fn check_document(session: &Session, p: &Value) -> Result<(), String> {
+    if p.get("document_id").and_then(Value::as_str) != Some(session.document_id.as_str()) {
+        return Err("the review must name the selected document_id".into());
+    }
+    Ok(())
+}
+
+/// Import a complete companion file. A late refresh must never discard local edits.
+pub(crate) fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
+    if !app.embed_editor {
+        return Err("hosted reviews require an editing embed".into());
+    }
+    check_document(&app.session, p)?;
+    if app.file_load.busy() || app.review.draft.is_some() || !app.review.reply.is_empty() || app.review.ask.is_some() {
+        return Err("finish opening the design or editing the review first".into());
+    }
+    let revision = match &app.session.hosted_review {
+        Some(current) => {
+            if current.dirty || p.get("revision").and_then(Value::as_u64) != Some(current.revision) {
+                return Err("the review has changed since it was loaded".into());
+            }
+            current.revision + 1
+        }
+        None => 1,
+    };
+    let text = p.get("text").and_then(Value::as_str).ok_or("missing review text")?;
+    let review = solidcraft_engine::io::markups::Hosted::import(text, revision)?;
+    app.session.hosted_review = Some(Box::new(review));
+    app.review = State { open: app.review.open, stale: true, ..State::default() };
+    Ok(json!({"document_id":app.session.document_id, "revision":revision, "dirty":false}))
+}
+
+pub(crate) fn export(session: &Session) -> Result<Value, String> {
+    let review = session.hosted_review.as_ref().ok_or("import the review for this design first")?;
+    Ok(json!({"document_id":session.document_id, "revision":review.revision, "dirty":review.dirty, "text":review.text()}))
+}
+
+/// Acknowledge exactly the export that reached the host, independently of document.saved.
+pub(crate) fn saved(session: &mut Session, p: &Value) -> Result<Value, String> {
+    check_document(session, p)?;
+    let review = session.hosted_review.as_mut().ok_or("import the review for this design first")?;
+    if p.get("revision").and_then(Value::as_u64) != Some(review.revision) {
+        return Err("the review changed since export".into());
+    }
+    review.dirty = false;
+    Ok(json!({"revision":review.revision, "dirty":false}))
+}
+
 fn set_of(app: &SolveApp) -> Option<String> {
-    app.session.path.as_deref().and_then(solidcraft_engine::io::markups::for_design)
+    app.session.review_set()
 }
 
 /// The file's length and change time, where there is a file system to ask.
@@ -443,6 +493,8 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         app.review.stamped_at = now;
     }
     let key = Key {
+        document: app.session.uid,
+        hosted_revision: app.session.hosted_review.as_ref().map(|r| r.revision),
         set,
         stamp: app.review.stamp,
         revision: app.session.model_revision(),
@@ -1228,6 +1280,10 @@ fn list_head(app: &mut SolveApp, ui: &mut egui::Ui, close: &mut bool) {
         let (words, bad) = match (&app.review.error, set_of(app)) {
             (Some(_), _) => (app.tr("review.not_read").to_owned(), true),
             (None, None) => (app.tr("review.no_file").to_owned(), false),
+            (None, Some(_)) if let Some(review) = &app.session.hosted_review => {
+                let words = if review.dirty { tr!(app, "document.tab_unsaved_changes").to_owned() } else { String::new() };
+                (words, false)
+            }
             (None, Some(_)) if cfg!(target_arch = "wasm32") => (app.tr("review.in_browser").to_owned(), false),
             (None, Some(_)) => (app.tr("review.saved").to_owned(), false),
         };
@@ -1742,6 +1798,9 @@ fn tools(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do>)
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if app.session.hosted_review.is_some() && !row.images.is_empty() {
+                return;
+            }
             let d = ui_kit::button(ui, app.tr("review.delete"), ui_kit::Button::Ghost);
             solidcraft_ui_registry::publish_handle("review:delete", d.rect.center());
             if d.clicked() {
@@ -1833,7 +1892,7 @@ fn pictures(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<D
             solidcraft_ui_registry::publish_handle(&format!("review:picture:{n}"), rect.center());
             resp.backing_on_hover_text(&p.name);
         }
-        if row.images.len() < solidcraft_engine::io::markups::MAX_IMAGES {
+        if app.session.hosted_review.is_none() && row.images.len() < solidcraft_engine::io::markups::MAX_IMAGES {
             let s = ui_kit::button(ui, app.tr("review.screenshot"), ui_kit::Button::Small).backing_on_hover_text(app.tr("review.screenshot_tip"));
             solidcraft_ui_registry::publish_handle("review:screenshot", s.rect.center());
             if s.clicked() {

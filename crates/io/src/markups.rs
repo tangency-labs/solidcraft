@@ -18,6 +18,8 @@
 //! This module holds the file and its rules only. Which face a markup is on, and where it is now,
 //! is the engine's (`markup.*` commands in `solidcraft-engine`).
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -730,7 +732,13 @@ pub fn update<T>(set: &str, step: impl FnOnce(&mut Set) -> Result<T, String>) ->
     vfs::check_new(set).map_err(|e| format!("{set}: {e}"))?;
     let dir = make_folder(set)?;
     let _held = lock(&dir)?;
-    let mut s = read(set)?;
+    let (out, text) = edited(read(set)?, step)?;
+    crate::safe_write::write_atomic_no_follow(std::path::Path::new(set), text.as_bytes()).map_err(|e| format!("{set}: {e}"))?;
+    Ok(out)
+}
+
+/// File and host writes validate the same complete candidate before replacing anything.
+fn edited<T>(mut s: Set, step: impl FnOnce(&mut Set) -> Result<T, String>) -> Result<(T, String), String> {
     let out = step(&mut s)?;
     s.format = s.markups.iter().map(Markup::required_format).fold(s.format, u32::max);
     s.check()?;
@@ -738,8 +746,47 @@ pub fn update<T>(set: &str, step: impl FnOnce(&mut Set) -> Result<T, String>) ->
     if text.len() > MAX_FILE {
         return Err(format!("a markup set holds at most {MAX_FILE} bytes"));
     }
-    crate::safe_write::write_atomic_no_follow(std::path::Path::new(set), text.as_bytes()).map_err(|e| format!("{set}: {e}"))?;
-    Ok(out)
+    Ok((out, text))
+}
+
+/// In an editing embed the host owns the companion file. Only the active copy lives here.
+/// Its revision is independent of the design's revision and undo stack.
+#[derive(Clone)]
+pub struct Hosted {
+    text: Arc<str>,
+    pub revision: u64,
+    pub dirty: bool,
+}
+
+impl Hosted {
+    // review.import carries the file as a JSON string. Reserve space for the
+    // document id, revision and field names in the browser's 16 MiB request.
+    fn check_size(text: &str) -> Result<(), String> {
+        const LIMIT: usize = (16 << 20) - 512;
+        if text.len() > LIMIT || serde_json::to_string(text).map_err(|e| e.to_string())?.len() > LIMIT {
+            return Err("the review would exceed the browser's 16 MiB import limit".into());
+        }
+        Ok(())
+    }
+
+    pub fn import(text: &str, revision: u64) -> Result<Self, String> {
+        Self::check_size(text)?;
+        parse(text)?;
+        Ok(Self { text: text.into(), revision, dirty: false })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn update<T>(&mut self, step: impl FnOnce(&mut Set) -> Result<T, String>) -> Result<T, String> {
+        let (out, text) = edited(parse(&self.text)?, step)?;
+        Self::check_size(&text)?;
+        self.text = text.into();
+        self.revision += 1;
+        self.dirty = true;
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

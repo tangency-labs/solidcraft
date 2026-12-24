@@ -17,6 +17,7 @@
     "review.previous_change": "Previous pin change",
     "review.previous_targets": "Previous",
     "review.reattach": "Replace all targets",
+    "review.save_before_close": "Save the review before closing this design.",
     "review.uncertain": "Check pin location",
     "review.use_selection": "Use current selection",
     "review.vertices": "{count} vertices"
@@ -39,6 +40,7 @@
     "review.previous_change": "تغيير الدبوس السابق",
     "review.previous_targets": "السابق",
     "review.reattach": "استبدال كل الأهداف",
+    "review.save_before_close": "احفظ المراجعة قبل إغلاق هذا التصميم.",
     "review.uncertain": "تحقق من موضع الدبوس",
     "review.use_selection": "استخدام التحديد الحالي",
     "review.vertices": "الرؤوس ({count})"
@@ -61,6 +63,7 @@
     "review.previous_change": "Vorherige Pin-Änderung",
     "review.previous_targets": "Vorher",
     "review.reattach": "Alle Ziele ersetzen",
+    "review.save_before_close": "Speichern Sie die Überprüfung, bevor Sie diesen Entwurf schließen.",
     "review.uncertain": "Pin-Position prüfen",
     "review.use_selection": "Aktuelle Auswahl verwenden",
     "review.vertices": "{count} Ecken"
@@ -83,6 +86,7 @@
     "review.previous_change": "השינוי הקודם בסיכה",
     "review.previous_targets": "קודם",
     "review.reattach": "החלפת כל היעדים",
+    "review.save_before_close": "יש לשמור את הסקירה לפני סגירת התכנון.",
     "review.uncertain": "יש לבדוק את מיקום הסיכה",
     "review.use_selection": "שימוש בבחירה הנוכחית",
     "review.vertices": "{count} קודקודים"
@@ -105,6 +109,7 @@
     "review.previous_change": "前のピン変更",
     "review.previous_targets": "変更前",
     "review.reattach": "すべての対象を置き換え",
+    "review.save_before_close": "この設計を閉じる前にレビューを保存してください。",
     "review.uncertain": "ピンの位置を確認",
     "review.use_selection": "現在の選択を使用",
     "review.vertices": "頂点 {count} 個"
@@ -127,6 +132,7 @@
     "review.previous_change": "이전 핀 변경",
     "review.previous_targets": "이전",
     "review.reattach": "모든 대상 바꾸기",
+    "review.save_before_close": "이 설계를 닫기 전에 검토 내용을 저장하세요.",
     "review.uncertain": "핀 위치 확인",
     "review.use_selection": "현재 선택 사용",
     "review.vertices": "꼭짓점 {count}개"
@@ -149,6 +155,7 @@
     "review.previous_change": "Thay đổi ghim trước đó",
     "review.previous_targets": "Trước",
     "review.reattach": "Thay tất cả đối tượng",
+    "review.save_before_close": "Lưu nội dung đánh giá trước khi đóng thiết kế này.",
     "review.uncertain": "Kiểm tra vị trí ghim",
     "review.use_selection": "Dùng lựa chọn hiện tại",
     "review.vertices": "{count} đỉnh"
@@ -171,6 +178,7 @@
     "review.previous_change": "上一次标记更改",
     "review.previous_targets": "原目标",
     "review.reattach": "替换所有目标",
+    "review.save_before_close": "请先保存评审内容，再关闭此设计。",
     "review.uncertain": "请检查标记位置",
     "review.use_selection": "使用当前选择",
     "review.vertices": "{count} 个顶点"

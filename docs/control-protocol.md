@@ -737,6 +737,9 @@ a menu (neither describes the open one).
 | `document.export` | — | `{document_id, name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `document_id` and `revision` are the ones `document.revision` answers for this state, so the reply says which design was read. Only reads |
 | `document.import` | `text`: a design's JSON; `name?`: the name it takes | `{name, features, errors, revision}`: replaces the active design with `text`, timeline and parameters as saved; it opens saved, with a new `document_id` and nothing to undo. It does not ask about unsaved changes in the design it replaces: that is the caller's to decide. A text that does not read changes nothing. Waits behind a file loading or a design change, and evaluates on the window thread in the frame it runs |
 | `document.saved` | `revision`: as `document.export` gave it | `{revision, dirty}`: the host saved the design at that revision, so it counts as saved from there. Refused when the design has changed since |
+| `review.import` | `document_id`, `text`, `revision` for refresh | `{document_id, revision, dirty}` loads the host's review file into the active [editing embed](browser-api.md#keeping-review-comments-with-a-design). Refresh requires the current clean review revision. The escaped review must fit the browser's 16 MiB request limit with 512 bytes reserved for other fields |
+| `review.export` | `document?` | `{document_id, revision, dirty, text}` reads the selected tab's review. Its revision is independent of the design |
+| `review.saved` | `document?`, `document_id` and `revision` from `review.export` | `{revision, dirty}` marks the selected tab's review clean only if the document and review revision still match. Pass `document` to finish a save in a background tab |
 
 The selection alone is the engine command `selection.get` (run it with `engine.execute`; read-only, no undo step, headless too): `{count, items}`, each item as `select.set` takes it (`type`, `body`, `index`, `point`, `id`, `sketch`, `path`…) with `kind` and, unless `detail: false`, what it resolves to: a face's persistent `name`, `surface` (`plane` with `normal`, `cylinder` with `origin`, `axis` and `radius`, `cone`, `sphere`, `torus`, or `other`) and `area_mm2`; an edge's persistent `name`, `curve` (`line`, `circle`, `arc`, `other`), `length_mm`, `start`, `end` and, when round, `center`, `axis` and `radius`; a body's `volume_mm3`, `feature` and `visible`; a body item's `component` and `occurrence_path` in an assembly; a sketch item's `sketch` (its id, so the item can go back to `select.set`), `sketch_name` and `entity` (a line's `sketch_midpoint` gives `midpoint` and its `position`). `ui.selection` (below) reports the window's view of it with the open dialog's inputs and the hovered item.
 
@@ -775,7 +778,7 @@ approval again.
 A program that puts one sheet in each tab runs, for each sheet: `file.new {"name": "Sheet 1",
 "new_tab": true}`, then the plugin and `file.save_as`, which both act on the new design. A first
 design that is still blank when the program starts (a freshly launched window has one) keeps its
-tab; `document.close` closes it when it is not wanted.
+tab. `document.close` refuses to close a tab with unsaved hosted comments unless the caller explicitly passes `discard: true`.
 
 ### View windows
 

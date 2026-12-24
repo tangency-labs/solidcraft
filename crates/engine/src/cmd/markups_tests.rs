@@ -37,6 +37,26 @@ fn close(a: &Value, b: [f64; 3]) -> bool {
 }
 
 #[test]
+fn returning_to_a_replaced_design_restores_its_latest_review() {
+    let mut s = Session::default();
+    let id = s.document_id.clone();
+    let text = r#"{"format":1,"next_id":1,"markups":[]}"#;
+    s.hosted_review = Some(Box::new(solidcraft_io::markups::Hosted::import(text, 1).unwrap()));
+    let checkpoint = s.checkpoint();
+    run(&mut s, "markup.add", json!({"at":[1,2,3],"text":"Keep this"}));
+    let same = s.checkpoint();
+    run(&mut s, "markup.reply", json!({"markup":1,"text":"Keep this too"}));
+    s.restore_checkpoint(same).unwrap();
+    assert_eq!(listed(&mut s)[0]["thread"].as_array().unwrap().len(), 2);
+    run(&mut s, "file.new", json!({}));
+    assert!(s.hosted_review.is_none());
+    s.restore_checkpoint(checkpoint).unwrap();
+    assert_eq!(s.document_id, id);
+    assert!(s.review_dirty());
+    assert_eq!(listed(&mut s)[0]["thread"][1]["text"], "Keep this too");
+}
+
+#[test]
 fn a_markup_is_added_replied_to_closed_reopened_and_deleted_without_touching_the_design() {
     let (mut s, dir) = session("round-trip");
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Box", "name": "Base"}));
@@ -310,6 +330,13 @@ fn a_picture_is_attached_listed_and_taken_off() {
     // Deleting the markup takes its pictures out of the design.
     let left = listed(&mut s)[0]["images"][0]["file"].as_str().unwrap().to_string();
     assert!(s.doc.markup_images.contains_key(&left));
+    // A review-only host cannot also remove the picture bytes from the design.
+    let text = std::fs::read_to_string(s.review_set().unwrap()).unwrap();
+    s.hosted_review = Some(Box::new(solidcraft_io::markups::Hosted::import(&text, 1).unwrap()));
+    refusal(&mut s, "markup.image", json!({"markup": id, "remove": left}));
+    refusal(&mut s, "markup.delete", json!({"markup": id}));
+    assert!(s.doc.markup_images.contains_key(&left));
+    assert_eq!(s.hosted_review.take().unwrap().text(), text);
     run(&mut s, "markup.delete", json!({"markup": id}));
     assert!(s.doc.markup_images.is_empty());
 }

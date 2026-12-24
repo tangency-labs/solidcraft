@@ -120,6 +120,29 @@ fn a_browser_review_never_writes_to_the_design_handle() {
 }
 
 #[test]
+fn a_hosted_edit_must_fit_back_through_review_import() {
+    let mut review = Hosted::import(FORMAT_1, 1).unwrap();
+    let result = review.update(|set| {
+        // Quotes need escaping both in the file and again in the request.
+        let mut message = set.markups[0].thread[0].clone();
+        message.text = "\"".repeat(MAX_NOTE);
+        for id in 3..=9 {
+            let mut note = set.markups[0].clone();
+            note.id = id;
+            note.guid = format!("{id:032x}");
+            note.thread = vec![message.clone(); MAX_MESSAGES];
+            set.markups.push(note);
+        }
+        set.next_id = 10;
+        Ok(())
+    });
+    assert!(result.unwrap_err().contains("16 MiB"));
+    assert_eq!(review.text(), FORMAT_1);
+    assert!(!review.dirty);
+    assert_eq!(review.revision, 1);
+}
+
+#[test]
 fn a_set_path_names_its_folder_and_pictures_are_entry_names() {
     assert_eq!(beside("/d/part.sc"), "/d/part.sc.markups.json");
     assert_eq!(folder("/d/part.sc.markups.json").unwrap(), "/d/part.sc.markups");

@@ -108,10 +108,29 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("markup: id or guid; set? → deleted: id (its pictures leave the design too)"),
 ];
 
-/// The set a call works on: `set`, or the one beside the design's file.
+impl Session {
+    /// A hosted set has a logical name only. It never goes through a filesystem.
+    pub fn review_set(&self) -> Option<String> {
+        if self.hosted_review.is_some() {
+            return Some("review.markups.json".into());
+        }
+        self.path.as_deref().and_then(set::for_design)
+    }
+}
+
+fn update<T>(s: &mut Session, path: &str, step: impl FnOnce(&mut Set) -> std::result::Result<T, String>) -> std::result::Result<T, String> {
+    match &mut s.hosted_review {
+        Some(hosted) => hosted.update(step),
+        None => set::update(path, step),
+    }
+}
+
 fn set_path(s: &Session, p: &Value, cmd: &str) -> Result<String> {
     if let Some(v) = p.get("set").filter(|v| !v.is_null()) {
         let path = v.as_str().filter(|t| !t.trim().is_empty()).ok_or_else(|| bad(cmd, "`set` must be a path"))?;
+        if s.hosted_review.is_some() && s.review_set().as_deref() != Some(path) {
+            return Err(bad(cmd, "this review is managed by the host"));
+        }
         set::folder(path).map_err(|e| bad(cmd, e))?;
         if path.chars().count() > set::MAX_NAME || path.contains('\0') {
             return Err(bad(cmd, "`set` is too long a path"));
@@ -122,7 +141,7 @@ fn set_path(s: &Session, p: &Value, cmd: &str) -> Result<String> {
         }
         return Ok(path.to_string());
     }
-    s.path.as_deref().and_then(set::for_design).ok_or_else(|| bad(cmd, "the design has no file yet: save it first, or give `set`"))
+    s.review_set().ok_or_else(|| bad(cmd, "the design has no file yet: save it first, or give `set`"))
 }
 
 /// Who a call writes as: `by`, or [`AGENT`].
@@ -1157,7 +1176,11 @@ fn markup_list(s: &mut Session, p: &Value) -> Result<Value> {
         Some(w) => Some(Status::from_word(w).ok_or_else(|| bad(CMD, "`status` is open, resolved or rejected"))?),
         None => None,
     };
-    let mut the_set = set::read(&path).map_err(|e| bad(CMD, e))?;
+    let mut the_set = match &s.hosted_review {
+        Some(hosted) => set::parse(hosted.text()),
+        None => set::read(&path),
+    }
+    .map_err(|e| bad(CMD, e))?;
     // Omit potentially large display data before building the response. This is
     // the read-only copy, so listing the set never drops samples from disk.
     if !p.get("include_samples").and_then(Value::as_bool).unwrap_or(false) {
@@ -1207,7 +1230,7 @@ fn markup_add(s: &mut Session, p: &Value) -> Result<Value> {
         changed: at,
         outcome: None,
     };
-    let id = set::update(&path, move |the_set| {
+    let id = update(s, &path, move |the_set| {
         if the_set.markups.len() >= set::MAX_MARKUPS {
             return Err(format!("a set holds at most {} markups", set::MAX_MARKUPS));
         }
@@ -1231,10 +1254,10 @@ fn markup_add(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// One change to markup `markup`, under the set's lock: `step` gets it and the time.
-fn change(s: &Session, p: &Value, cmd: &str, step: impl FnOnce(&mut Markup, u64) -> std::result::Result<Value, String>) -> Result<Value> {
+fn change(s: &mut Session, p: &Value, cmd: &str, step: impl FnOnce(&mut Markup, u64) -> std::result::Result<Value, String>) -> Result<Value> {
     let path = set_path(s, p, cmd)?;
     let at = now();
-    let (id, status, extra) = set::update(&path, |the_set| {
+    let (id, status, extra) = update(s, &path, |the_set| {
         let id = which(the_set, p)?;
         let m = the_set.get_mut(id).ok_or_else(|| format!("no markup {id}"))?;
         let extra = step(m, at)?;
@@ -1381,6 +1404,9 @@ fn markup_reopen(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn markup_image(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "markup.image";
+    if s.hosted_review.is_some() {
+        return Err(bad(CMD, "pictures require saving the design file"));
+    }
     set_path(s, p, CMD)?;
     let by = who(p, CMD)?;
     let given = ["file", "remove"].iter().filter(|k| p.get(**k).is_some_and(|v| !v.is_null())).count();
@@ -1438,9 +1464,13 @@ fn markup_image(s: &mut Session, p: &Value) -> Result<Value> {
 fn markup_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "markup.delete";
     let path = set_path(s, p, CMD)?;
-    let (id, files) = set::update(&path, |the_set| {
+    let hosted = s.hosted_review.is_some();
+    let (id, files) = update(s, &path, |the_set| {
         let id = which(the_set, p)?;
         let i = the_set.markups.iter().position(|m| m.id == id).ok_or_else(|| format!("no markup {id}"))?;
+        if hosted && !the_set.markups[i].images.is_empty() {
+            return Err("deleting a markup with pictures requires saving the design file".into());
+        }
         let m = the_set.markups.remove(i);
         Ok((id, m.images.into_iter().map(|i| i.file).collect::<Vec<_>>()))
     })
