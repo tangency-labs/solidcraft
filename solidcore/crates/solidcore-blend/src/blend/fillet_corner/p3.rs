@@ -3057,13 +3057,18 @@ fn rails_cross_beside_a_closing_face(
         let ends = crate::blend::foot_touching_rim::leaving_ends(k, b, e, vertex)?;
         blended.push((concave, edge::faces(b, e, None)?, ends));
     }
-    Ok(blended.iter().enumerate().any(|(i, (concave0, faces0, ends0))| {
-        blended.iter().skip(i + 1).any(|(concave1, faces1, ends1)| {
-            concave0 != concave1
-                && faces0.iter().any(|f| faces1.contains(f))
-                && ends0.iter().any(|d0| ends1.iter().any(|d1| d0.dot(*d1) > along))
-        })
-    }))
+    Ok(blended
+        .iter()
+        .enumerate()
+        .any(|(i, (concave0, faces0, ends0))| {
+            blended.iter().skip(i + 1).any(|(concave1, faces1, ends1)| {
+                concave0 != concave1
+                    && faces0.iter().any(|f| faces1.contains(f))
+                    && ends0
+                        .iter()
+                        .any(|d0| ends1.iter().any(|d1| d0.dot(*d1) > along))
+            })
+        }))
 }
 
 /// An endpoint tangent for the face-closing test: an unevaluable tangent cannot match,

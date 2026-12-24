@@ -6265,7 +6265,10 @@ fn rims_before_feet(
         },
         InTurn::No,
         split,
-    )?;
+    );
+    if let (Some(_), Err(e)) = (std::env::var_os("RBF"), &rims) { eprintln!("RBF rims {at:?} refused {e:?}"); } // DIAG
+    let rims = rims?;
+    if std::env::var_os("RBF").is_some() { eprintln!("RBF rims {:?} -> made {:?} vol {:?}", at, rims.made, out.volume(1e-9)); } // DIAG
     // what the rims left of the other edges: the edges whose middles lie on them
     let left = with_body(CALL, &out, |k, b| {
         let faces = b.face_list().to_vec();
@@ -6356,6 +6359,7 @@ fn rims_before_feet(
         .iter()
         .filter_map(|&(_, i)| edge_turns.get(i).copied())
         .collect();
+    if std::env::var_os("RBF").is_some() { eprintln!("RBF first {first:?} feet {feet:?} sizes {sizes:?} of {} middles", left.len()); } // DIAG
     let foot = blend_impl_in(
         &out,
         None,
@@ -6368,7 +6372,9 @@ fn rims_before_feet(
         options,
         InTurn::No,
         split,
-    )?;
+    );
+    if std::env::var_os("RBF").is_some() { eprintln!("RBF foot {:?}", foot.as_ref().map(|f| &f.made)); } // DIAG
+    let foot = foot?;
     // the marks off; the faces both turns made, by index
     let made = with_body(CALL, &out, |_, b| {
         let mut made = foot.made.clone();
