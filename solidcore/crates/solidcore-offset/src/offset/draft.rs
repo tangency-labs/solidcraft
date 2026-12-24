@@ -71,6 +71,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
 use crate::nurbs::srf_tool::p1::insert_knots;
 use crate::offset::construction::sheets::{certified_offset, certify_regular, Regularity};
+#[cfg(test)]
 use crate::surface::cone::Cone;
 #[cfg(test)]
 use crate::surface::implicit::lies_on;
@@ -448,8 +449,8 @@ fn finalize_draft_face(
 
 /// Not upstream (solidcraft#38627): the face on `source` (a cone or cylinder) of `b` drafted by
 /// `draft`, closed to a point at an end where that leaves a radius within twice the body's
-/// tolerance of 0 and nothing stands there ([`end_stands_alone`]), with its definition ([`Cone::drafted_on_its_net`]); `None` where that gives
-/// none. Two points of a rim that small are within reach of each other
+/// tolerance of 0 and nothing stands there ([`standing_on_end`]), with its definition
+/// ([`Cone::drafted_on_its_net`]), and whether an end was closed; `None` where that gives none. Two points of a rim that small are within reach of each other
 /// at their tolerances: it is no edge the body can hold.
 ///
 /// # Errors
@@ -464,36 +465,36 @@ fn on_its_net(
     source: &Surface,
     outward: bool,
     draft: &Draft,
-) -> Result<Option<Surface>> {
+) -> Result<Option<(Surface, bool)>> {
     let SurfaceKind::Cone(cone) = source.kind_with_nurb(k)? else {
         return Ok(None);
     };
     let reach = 2.0 * b.tolerance();
-    let Some((tipped, closing)) = cone.drafted_on_its_net(k, outward, draft, reach)? else {
+    let Some((tipped, closing, tip)) = cone.drafted_on_its_net(k, outward, draft, reach)? else {
         return Ok(None);
     };
-    if let Some(tip) = tipped.tip()? {
-        if !end_stands_alone(k, b, f, faces, tip, draft.pull(), reach)? {
+    if let Some(tip) = tip {
+        if !standing_on_end(k, b, f, faces, tip, draft.pull(), reach)?.is_empty() {
             return Ok(None);
         }
     }
     match finalize_draft_face(k, source, outward, &closing, Surface::from(tipped)) {
-        Ok(tipped) => Ok(Some(tipped)),
+        Ok(tipped) => Ok(Some((tipped, tip.is_some()))),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
 }
 
-/// Whether the end of face `f` of `b` at the height of `tip` along the unit `pull` can close to
-/// that point: every face across an edge there (all of the edge within `reach` of that height)
-/// has only edges with the drafted `faces`, so it goes with its rim. A face that has others, as
-/// the top of a pin round a boss that stands on it, or a block's face round a hole, would be left
-/// with a rim of no size, and what it carries with nothing to stand on.
+/// What stands on the end of face `f` of `b` at the height of `tip` along the unit `pull`, or runs
+/// through it: a face across an edge there (all of the edge within `reach` of that height) that has
+/// edges with others than the drafted `faces` gives those others, as the top of a pin gives the side
+/// of a boss on it, and a block's top the block's sides round a hole. Such an end cannot close to
+/// that point: its face would be left with a rim of no size.
 ///
 /// # Errors
 ///
 /// Those of the topology's queries and of the evaluations.
-fn end_stands_alone(
+fn standing_on_end(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -501,11 +502,12 @@ fn end_stands_alone(
     tip: Point3,
     pull: Vec3,
     reach: f64,
-) -> Result<bool> {
+) -> Result<Vec<FaceId>> {
+    let mut others = Vec::new();
     for e in face_edges(b, f)? {
         let span = edge::interval(b, e)?;
         let Some(curve) = edge::curve(b, e)? else {
-            return Ok(false);
+            continue;
         };
         let mut there = true;
         for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
@@ -520,46 +522,92 @@ fn end_stands_alone(
                 continue;
             }
             for rim in face_edges(b, cap)? {
-                if !edge::faces(b, rim, None)?.iter().any(|g| faces.contains(g)) {
-                    return Ok(false);
+                let across = edge::faces(b, rim, None)?;
+                if !across.iter().any(|g| faces.contains(g)) {
+                    others.extend(across.into_iter().filter(|&g| g != cap));
                 }
             }
         }
     }
-    Ok(true)
+    Ok(others)
 }
 
-/// Whether face `f` of `b`, the cone `cone`, drafts to an end the body cannot tell from a point
-/// while something stands on that end or runs through it ([`end_stands_alone`]). The cone itself is
-/// valid, but its rim is too small for the body: a boss on it was dropped without a word where the
-/// merge closed the rim.
+/// Not upstream (solidcraft#38627): points of each face that stands on an end of `faces` of `b`, or
+/// runs through it, where the drafted `surfaces` leave that end a radius within twice the body's
+/// tolerance of 0 ([`standing_on_end`]). The cone itself is valid, and some of these drafts build,
+/// but where the merge took the rim for a point a boss on it was gone without a word. Asked of the
+/// drafted body again, [`still_there`] tells the two apart.
 ///
 /// # Errors
 ///
-/// A cancel, or a step that is not ported; any other failure is no such end.
-fn drops_what_it_carries(
+/// A cancel, or a step that is not ported; any other failure gives no such face.
+pub fn standing_on_closed_ends(
     k: &Kernel,
     b: &Brep,
-    f: FaceId,
     faces: &[FaceId],
-    cone: &Cone,
-    outward: bool,
-    draft: &Draft,
-) -> Result<bool> {
+    surfaces: &[Surface],
+) -> Result<Vec<Vec<Point3>>> {
+    use crate::surface::procedural_blend::BlendRef;
     let reach = 2.0 * b.tolerance();
-    let carries = || -> Result<bool> {
-        let Some((tipped, _)) = cone.drafted_on_its_net(k, outward, draft, reach)? else {
-            return Ok(false);
+    let mut others = Vec::new();
+    for (&f, surface) in faces.iter().zip(surfaces) {
+        let Some(BlendRef::Draft { draft, .. }) = surface.procedural_blend() else {
+            continue;
         };
-        let Some(tip) = tipped.tip()? else {
-            return Ok(false);
+        let (outward, draft) = (draft.outward(), draft.draft());
+        let found = || -> Result<Vec<FaceId>> {
+            let Some(source) = b.face(f)?.surface.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let SurfaceKind::Cone(cone) = source.kind_with_nurb(k)? else {
+                return Ok(Vec::new());
+            };
+            match cone.drafted_on_its_net(k, outward, draft, reach)? {
+                Some((_, _, Some(tip))) => {
+                    standing_on_end(k, b, f, faces, tip, draft.pull(), reach)
+                }
+                _ => Ok(Vec::new()),
+            }
         };
-        Ok(!end_stands_alone(k, b, f, faces, tip, draft.pull(), reach)?)
-    };
-    match carries() {
-        Err(e) if !e.is_unported_or_cancelled() => Ok(false),
-        r => r,
+        match found() {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            r => others.extend(r.unwrap_or_default()),
+        }
     }
+    others.sort_unstable();
+    others.dedup();
+    if others.is_empty() {
+        return Ok(Vec::new());
+    }
+    // a copy, so the trims the sampling makes stay off the body
+    let mut copy = b.clone_standing_for_self()?;
+    let sample = |f| super::offset_executive::points_on(k, &mut copy, f);
+    others.into_iter().map(sample).collect()
+}
+
+/// Whether each of the faces [`standing_on_closed_ends`] gave points of has one of them on a face of
+/// `b`, the body after the draft. A face with no points counts as there.
+///
+/// # Errors
+///
+/// Those of the topology's queries and of the solves.
+pub fn still_there(k: &Kernel, b: &mut Brep, standing: &[Vec<Point3>]) -> Result<bool> {
+    if standing.is_empty() {
+        return Ok(true);
+    }
+    let all = crate::topology::brep::p1::faces(b, None)?;
+    for points in standing {
+        let mut found = points.is_empty();
+        for &p in points {
+            for &f in &all {
+                found = found || crate::query::pull_side::normal_at(k, b, f, p)?.is_some();
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Not upstream (solidcraft#38627): `surfaces`, those [`draft_surfaces`] gave `faces` of `b`, with
@@ -582,20 +630,12 @@ pub(crate) fn closed_to_tips(
         let Some(BlendRef::Draft { draft, .. }) = surface.procedural_blend() else {
             continue;
         };
-        let SurfaceKind::Cone(cone) = surface.kind() else {
-            continue;
-        };
         let Some(source) = b.face(f)?.surface.as_ref() else {
             continue;
         };
-        if cone.tip()?.is_some() {
-            continue;
-        }
-        let Some(again) = on_its_net(k, b, f, faces, source, draft.outward(), draft.draft())?
-        else {
-            continue;
-        };
-        if matches!(again.kind(), SurfaceKind::Cone(cone) if cone.tip()?.is_some()) {
+        if let Some((again, true)) =
+            on_its_net(k, b, f, faces, source, draft.outward(), draft.draft())?
+        {
             *surface = again;
             any = true;
         }
@@ -618,15 +658,12 @@ fn prepare_draft_face(
     let outward = b.faceuse(fu)?.orientation == OrientType::Same;
     let ready = match surf.kind_with_nurb(k)? {
         SurfaceKind::Cone(c) => match c.drafted_about_plane(k, outward, draft)? {
-            Ok(_) if drops_what_it_carries(k, b, f, faces, c, outward, draft)? => {
-                return Ok(Err(DraftRefusal::ConeCloses));
-            }
             Ok(cone) => Surface::from(cone),
             // (solidcraft#38627) closed by no more than the rounding of its angle, or not at all:
             // a small end far from the origin
             Err(DraftRefusal::ConeCloses) => {
                 match on_its_net(k, b, f, faces, surf, outward, draft)? {
-                    Some(tipped) => return Ok(Ok(PendingDraftFace::Ready(Box::new(tipped)))),
+                    Some((tipped, _)) => return Ok(Ok(PendingDraftFace::Ready(Box::new(tipped)))),
                     None => return Ok(Err(DraftRefusal::ConeCloses)),
                 }
             }

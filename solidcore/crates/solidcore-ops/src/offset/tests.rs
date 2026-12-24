@@ -12054,60 +12054,72 @@ mod drafts {
 
     /// What stands on the end a draft would close to a point has nothing left to stand on: a boss on
     /// a pin's top, and a block round a hole through it. Each is refused as a cone that would
-    /// close within the face, and the body is left as it came in. A little less of an angle leaves
-    /// the boss its rim, and the frustum and the boss are one body.
+    /// close within the face, and the body is left as it came in: past the point by 1e-6, at it (on
+    /// numbers that round and ones that do not), and where a radius of 5e-12 is left, which gave the
+    /// bare cone, the boss gone. A radius of 1.5e-5, just more than the body's tolerance, builds,
+    /// and the frustum and the boss are one body.
     #[test]
     fn a_draft_to_a_point_under_a_boss_or_round_a_through_hole_is_refused() {
         all_fixes();
-        // the side of radius 10
-        let wide_side = |b: &crate::Body, o: &Order| {
-            face(b, o, |bx| {
-                let size = bx.max() - bx.min();
-                (size.x - 20.0).abs() < 0.1 && size.y > 1.0 && size.z > 15.0
-            })
-        };
-        let pin = || make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
-        let boss = make_cylinder([0.0, 0.0, 20.0], 5.0, 10.0).unwrap();
-        let topped = crate::boolean::boolean(pin(), boss, crate::BooleanOp::Union)
-            .unwrap()
-            .unwrap();
-        let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
-        let holed = crate::boolean::boolean(block, pin(), crate::BooleanOp::Subtract)
-            .unwrap()
-            .unwrap();
-        // past the point, and a radius of 1e-11 short of it, where the boss was dropped
-        let ends = [1e-6, -1e-11];
-        let parts = [(&topped, [0.0; 3]), (&holed, [0.0, 0.0, 20.0])];
-        for ((body, neutral), past) in parts.into_iter().flat_map(|p| ends.map(|e| (p, e))) {
-            let o = order(body);
-            let before = body.to_smb(false).unwrap();
-            let side = wide_side(body, &o);
-            let angle = atan((10.0 + past) / 20.0);
-            let refused = draft(body, &o, &[side], neutral, Z, Z, angle);
-            let closes = matches!(
-                refused,
-                Err(Error::OffsetRefused {
-                    why: crate::OffsetRefusal::DraftConeCloses,
-                    ..
+        for (r, h, at) in [
+            (10.0, 20.0, [0.0; 3]),
+            (14.712, 23.247, [0.0; 3]),
+            (11.377, 22.441, [768.517, 1792.641, -1018.654]),
+        ] {
+            let end = [at[0], at[1], at[2] + h];
+            let pin = || make_cylinder(at, r, h).unwrap();
+            let topped = || {
+                let boss = make_cylinder(end, r / 2.0, h / 2.0).unwrap();
+                crate::boolean::boolean(pin(), boss, crate::BooleanOp::Union)
+                    .unwrap()
+                    .unwrap()
+            };
+            let corner = [at[0] - 2.0 * r, at[1] - 2.0 * r, at[2]];
+            let block = make_box(corner, [4.0 * r, 4.0 * r, h]).unwrap();
+            let holed = crate::boolean::boolean(block, pin(), crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            // the side of radius r, h tall
+            let wide_side = |b: &crate::Body, o: &Order| {
+                face(b, o, |bx| {
+                    let size = bx.max() - bx.min();
+                    (size.x - 2.0 * r).abs() < 0.1 && (size.z - h).abs() < 0.1
                 })
-            );
-            assert!(closes, "{neutral:?}, {past}: {refused:?}");
-            assert_eq!(body.to_smb(false).unwrap(), before);
+            };
+            for (body, neutral) in [(topped(), at), (holed, end)] {
+                for past in [1e-6, 0.0, -5e-12] {
+                    let o = order(&body);
+                    let before = body.to_smb(false).unwrap();
+                    let side = wide_side(&body, &o);
+                    let angle = atan((r + past) / h);
+                    let refused = draft(&body, &o, &[side], neutral, Z, Z, angle);
+                    // the block's far too small rim fails the operation's own check instead
+                    let closes = matches!(
+                        refused,
+                        Err(Error::OffsetRefused {
+                            why: crate::OffsetRefusal::DraftConeCloses,
+                            ..
+                        })
+                    );
+                    let boss = neutral == at;
+                    assert!(
+                        closes || (!boss && refused.is_err()),
+                        "{r}, {neutral:?}, {past}: {refused:?}"
+                    );
+                    assert_eq!(body.to_smb(false).unwrap(), before);
+                }
+            }
+            for left in [1.5e-5, 0.6 * r] {
+                let body = topped();
+                let o = order(&body);
+                let side = wide_side(&body, &o);
+                draft(&body, &o, &[side], at, Z, Z, atan((r - left) / h)).unwrap();
+                let frustum = PI * h * (r * r + r * left + left * left) / 3.0;
+                let want = frustum + PI * r * r * h / 8.0;
+                let got = volume(&body);
+                assert!(rel(got, want) < 1e-9, "{r}, {left}: {got} against {want}");
+            }
         }
-        let o = order(&topped);
-        draft(
-            &topped,
-            &o,
-            &[wide_side(&topped, &o)],
-            [0.0; 3],
-            Z,
-            Z,
-            atan(0.2),
-        )
-        .unwrap();
-        // 10 at the base, 6 at the top, and the boss
-        let want = PI * 20.0 * (100.0 + 60.0 + 36.0) / 3.0 + PI * 25.0 * 10.0;
-        assert!(rel(volume(&topped), want) < 1e-9);
     }
 
     /// A cylinder along the pull z whose axis runs parallel to the neutral plane x = c is refused

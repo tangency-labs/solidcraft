@@ -44,7 +44,7 @@ fn rows(net: &BSplineSurface, from: Point3, up: Vec3) -> Result<Vec<Row>> {
 impl Cone {
     /// The face on this cone or cylinder drafted by `draft` as [`Cone::drafted_about_plane`]
     /// drafts it, but closed to a point exactly at an end where that leaves a radius within
-    /// `reach` of 0, with the draft that does so. That draft's angle differs from `draft`'s by
+    /// `reach` of 0, with the draft that does so and that point, if there is one. That draft's angle differs from `draft`'s by
     /// what takes the end's radius to 0, so with R0 the radius on the neutral plane and h the
     /// end's height above it, the slope is `-R0 / h`. The radius law is affine in the height and
     /// both pass through the hinge circle, so between the hinge and that end no point moves by
@@ -68,7 +68,7 @@ impl Cone {
         outward: bool,
         draft: &Draft,
         reach: f64,
-    ) -> Result<Option<(Self, Draft)>> {
+    ) -> Result<Option<(Self, Draft, Option<Point3>)>> {
         let Ok(mut d) = cone_draft(self, outward, draft)? else {
             return Ok(None);
         };
@@ -122,41 +122,9 @@ impl Cone {
             }
         }
         match self.drafted_on_source_axis(k, form, d) {
-            Ok(cone) => Ok(Some((cone, closed))),
+            Ok(cone) => Ok(Some((cone, closed, tip.map(|h| d.centre + d.along * h)))),
             Err(e) if e.is_unported_or_cancelled() => Err(e),
             Err(_) => Ok(None),
         }
-    }
-
-    /// The point one end of this cone's net is, for a cone with its tip; `None` for any other.
-    ///
-    /// # Errors
-    ///
-    /// Those of the net's queries.
-    pub fn tip(&self) -> Result<Option<Point3>> {
-        let net = self.rev.base();
-        let last = |along| net.number_control_points(along).saturating_sub(1);
-        let (nu, nv) = (last(SurfParamType::U), last(SurfParamType::V));
-        let one_point = |ends: &mut dyn Iterator<Item = (usize, usize)>| -> Result<Option<Point3>> {
-            let mut first: Option<Point3> = None;
-            for (i, j) in ends {
-                let (p, _) = net.control_point(ControlPointForm::EuclideanRational, i, j)?;
-                if *first.get_or_insert(p) != p {
-                    return Ok(None);
-                }
-            }
-            Ok(first)
-        };
-        for ends in [
-            &mut (0..=nu).map(|i| (i, 0_usize)) as &mut dyn Iterator<Item = (usize, usize)>,
-            &mut (0..=nu).map(|i| (i, nv)),
-            &mut (0..=nv).map(|j| (0, j)),
-            &mut (0..=nv).map(|j| (nu, j)),
-        ] {
-            if let Some(tip) = one_point(ends)? {
-                return Ok(Some(tip));
-            }
-        }
-        Ok(None)
     }
 }

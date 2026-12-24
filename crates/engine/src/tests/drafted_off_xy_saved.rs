@@ -350,3 +350,26 @@ fn a_tapered_thin_extrude_refused_by_0_69_0_builds_when_opened() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     assert!(rel(volume(&mut opened), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut opened));
 }
+
+/// `drafted-end-lost-boss-0.71.0.sc` was saved by the SolidCraft 0.71.0 release CLI: a cylinder of
+/// radius 10, 20 tall, a boss of radius 5, 10 tall on it, the cylinder's side then drafted 5e-12
+/// short of a point at the top. 0.71.0 gave the bare cone, 100 pi 20 / 3 = 2094.395 mm3, the boss
+/// gone without a word. The draft is refused now (#38627, the offset family's pending result
+/// version, `offset-draft-end-with-a-boss-refused.txt`). Opened, the cone is kept as saved, the
+/// open says the draft can't be rebuilt and why, and Undo shows the body before the draft.
+#[test]
+fn a_draft_that_lost_a_boss_saved_by_0_71_0_is_kept_as_saved_and_said() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/drafted-end-lost-boss-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| body_volumes(s).into_iter().map(|(_, v)| v).sum::<f64>();
+    let cone = 100.0 * PI * 20.0 / 3.0;
+    assert!(rel(volume(&mut opened), cone) < 1e-9, "shown as 0.71.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Draft1 can't be rebuilt in this version (") && said.contains("a drafted cone would close within the face"), "{said}");
+    assert!(said.contains("The body as it was saved is kept"), "{said}");
+    assert!(rel(volume(&mut opened), cone) < 1e-9, "kept as 0.71.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let undrafted = PI * (100.0 * 20.0 + 25.0 * 10.0);
+    assert!(rel(volume(&mut opened), undrafted) < 1e-9, "the cylinder and its boss: {}", volume(&mut opened));
+}

@@ -32,7 +32,9 @@ use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
-use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
+use solidcore::offset::draft::{
+    draft_surfaces, standing_on_closed_ends, still_there, Draft, DraftRefusal,
+};
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
@@ -2009,6 +2011,8 @@ pub fn draft_with(
         // effort: a check that fails itself leaves the kernel's own refusal, and never refuses
         // a draft the kernel builds
         let through = drafted_through(k, b, &picked, &surfaces).ok().flatten();
+        // (solidcraft#38627) what stands on an end the draft closes, or runs through it
+        let standing = standing_on_closed_ends(k, b, &picked, &surfaces)?;
         mark_moved(b, &picked)?;
         // the tangent blends on the drafted faces follow them: taken off, the faces drafted,
         // put back (the kernel's face move whose blends follow; with none, the local operation)
@@ -2061,6 +2065,9 @@ pub fn draft_with(
         }
         if !moved_faces(b)? {
             return Ok(Err(Error::NoEffect));
+        }
+        if !still_there(k, b, &standing)? {
+            return Ok(Err(draft_refused(DraftRefusal::ConeCloses)));
         }
         let mut drafted = std::mem::take(b);
         if let Some(rest) = rest {

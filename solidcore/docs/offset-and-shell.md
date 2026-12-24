@@ -908,6 +908,12 @@ that end's radius. Only where the draft as typed has no cone, or the operation r
 (`closed_to_tips`); that failing too, the first refusal stands. A cone that closes farther below the
 end than that is refused as before (`DraftRefusal::ConeCloses`).
 
+An end closes only where nothing stands on it or runs through it (`standing_on_end`): the top of a
+pin under a boss, or a block's face round a through hole, keeps other edges, and would be left with
+a rim of no size. Such a draft is built as typed. The merge can take its rim for a point and drop
+the boss, so points of each face that stood there are looked for on the drafted body
+(`still_there`), and where all of one face's are gone the draft is refused as a cone that closes.
+
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one
 material region and no cavity), the draft removes the set W = { r_new(z) ≤ ρ ≤ r_old(z) } over
