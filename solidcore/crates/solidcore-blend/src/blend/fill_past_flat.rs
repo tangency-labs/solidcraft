@@ -93,9 +93,9 @@ fn others_at(b: &Brep, v: VertexId, e: EdgeId) -> Result<Option<[EdgeId; 2]>> {
 
 /// The face of `e` that is not `f`, where `e` lies between `f` and one other face.
 fn across(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<FaceId>> {
-    Ok(match edge::faces(b, e, None)?.as_slice() {
-        &[x, y] if x == f => Some(y),
-        &[x, y] if y == f => Some(x),
+    Ok(match *edge::faces(b, e, None)? {
+        [x, y] if x == f => Some(y),
+        [x, y] if y == f => Some(x),
         _ => None,
     })
 }
