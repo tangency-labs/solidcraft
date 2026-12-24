@@ -648,17 +648,25 @@ pub(crate) fn half_walls_named(wall: Body, source: &Body, thickness: f64) -> Res
 /// (its walls are offset surfaces, on which it takes no volume), and a sheet left open along a seam
 /// whose edges lie on each other can pass that test with walls that cross (#38961). The record `r`
 /// holds has every surface written out, so its volume is measured here, and kept with the body for
-/// whoever asks next. Work that was stopped, and a panic, are passed on as they are.
+/// whoever asks next. Work that was stopped, and a panic, are passed on as they are. A wall whose
+/// integration fails in any other way (one that does not converge, say) says nothing of the volume,
+/// so it is given as it always was.
 fn require_volume(r: &Body) -> Result<()> {
+    /// How the integration refuses a body that encloses nothing
+    /// (`mass::integrator::properties`).
+    const NO_VOLUME: &str = "nonpositive mass or volume";
     match crate::measure::measure_mass(r) {
-        Ok(m) if m.volume > 0.0 => Ok(()),
-        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => Err(e),
-        Ok(_) | Err(_) => Err(KernelError::Failed(
-            "thicken: the walls do not enclose a volume that can be measured. If the surface was stitched, a seam may still be open: \
-             stitch it again with a larger tolerance"
-                .into(),
-        )),
+        Ok(m) if m.volume > 0.0 => return Ok(()),
+        Ok(_) => {}
+        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => return Err(e),
+        Err(e) if e.to_string().contains(NO_VOLUME) => {}
+        Err(_) => return Ok(()),
     }
+    Err(KernelError::Failed(
+        "thicken: the walls do not enclose a volume. If the surface was stitched, a seam may still be open: \
+         stitch it again with a larger tolerance"
+            .into(),
+    ))
 }
 
 /// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin
