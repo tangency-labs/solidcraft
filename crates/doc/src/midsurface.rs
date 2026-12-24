@@ -10202,6 +10202,7 @@ mod tests {
             corners: corners.iter().map(|[x, y]| [*x, *y, 0.0]).collect(),
             outline: Loop2::default(),
             curved: false,
+            rounded: false,
             collapsed: false,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
