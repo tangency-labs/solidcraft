@@ -1,1 +1,0 @@
-blend: a fillet whose round runs past the end of a face carries that face on as a sheet thickened both ways (thicken_both_sides, which moves the sheet back by an inset with merged results through the offset executive), so that inset is rebuilt with its seam where its loop crosses itself, as offset-loop-crossing-itself-with-a-seam (#32440)
