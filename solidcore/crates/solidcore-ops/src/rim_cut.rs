@@ -132,6 +132,12 @@ pub fn heights(points: &[[f64; 3]], (n, d): ([f64; 3], f64)) -> Option<[f64; 2]>
     k::heights(&points, vec(n), d)
 }
 
+/// Points over and under the box from `low` to `high` to look at a face from ([`k::lookouts`]).
+#[must_use]
+pub fn lookouts(low: [f64; 3], high: [f64; 3], n: [f64; 3]) -> [[f64; 3]; 4] {
+    k::lookouts(vec(low), vec(high), vec(n)).map(arr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -252,6 +252,30 @@ pub fn heights(points: &[Vec3], n: Vec3, d: f64) -> Option<[f64; 2]> {
     Some(over.fold([first, first], |[lo, hi], h| [lo.min(h), hi.max(h)]))
 }
 
+/// Four points to look at a face from, the nearest point of the face to each telling how far it
+/// goes over and under a plane of unit normal `n` near the box from `low` to `high`: two far off
+/// straight over and under the box, which find the face's highest and lowest point, and two near,
+/// each off to one side, so that no two of them stand opposite each other about a ball's centre.
+#[must_use]
+pub fn lookouts(low: Vec3, high: Vec3, n: Vec3) -> [Vec3; 4] {
+    let centre = (low + high) * 0.5;
+    let size = low.distance(high);
+    let square = n.cross(if n.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    });
+    // `n` is within 0.9 of square to that axis, so this length is over 0.4.
+    let aside = square * (0.5 * size / square.length());
+    let (near, far) = (n * size, n * (100.0 * size));
+    [
+        centre + far,
+        centre - far,
+        centre + near + aside,
+        centre - near + aside,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test helpers
@@ -446,5 +470,25 @@ mod tests {
         let pts = [at(9.0), at(6.0), at(12.0)];
         assert_eq!(heights(&pts, Z, 8.0), Some([-2.0, 4.0]));
         assert_eq!(heights(&[], Z, 8.0), None);
+    }
+
+    /// Round a box 3 x 4 x 12, 13 across: 1300 over and under its middle, and 13 over and under
+    /// it, 6.5 aside.
+    #[test]
+    fn a_face_is_looked_at_from_over_and_under_a_box() {
+        for n in [X, Y, Z] {
+            let (low, high) = (Vec3::new(1.0, 1.0, 1.0), Vec3::new(4.0, 5.0, 13.0));
+            let centre = Vec3::new(2.5, 3.0, 7.0);
+            let off = lookouts(low, high, n).map(|p| {
+                let w = p - centre;
+                (n.dot(w), w.cross(n).length())
+            });
+            for ((up, aside), (want_up, want_aside)) in
+                off.into_iter()
+                    .zip([(1300.0, 0.0), (-1300.0, 0.0), (13.0, 6.5), (-13.0, 6.5)])
+            {
+                assert!((up - want_up).abs() < 1e-9 && (aside - want_aside).abs() < 1e-9);
+            }
+        }
     }
 }

@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::cap::is_face_on_plane;
-use solidcore_ops::rim_cut::{Rim, RoundWall, heights, slides_along};
+use solidcore_ops::rim_cut::{Rim, RoundWall, heights, lookouts, slides_along};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Surface};
 use solidcraft_geom::Aabb3;
@@ -354,19 +354,20 @@ impl<'a> Gap<'a> {
             gap.add(*p);
         }
         let gap = gap.inflated(self.tol);
-        for f in 0..self.rec.faces.len() {
-            if self.gone(f) || plan.members.contains(&f) || plan.walls.contains_key(&f) {
-                continue;
-            }
+        let kept: Vec<usize> =
+            (0..self.rec.faces.len()).filter(|f| !(self.gone(*f) || plan.members.contains(f) || plan.walls.contains_key(f))).collect();
+        let bulges = self.bulges(&kept, &gap, &plan.plane)?;
+        for f in kept {
             let Some(points) = self.rim_points(f) else { continue };
+            let bulge = bulges.get(&f).map_or(&[][..], Vec::as_slice);
             let mut held = Aabb3::EMPTY;
             for p in &points {
                 held.add(*p);
             }
-            if !held.meets(&gap) {
+            if bulge.is_empty() && !held.meets(&gap) {
                 continue;
             }
-            for x in self.on_the_plane(f, &points, &plan.plane)? {
+            for x in self.on_the_plane(f, &points, bulge, &plan.plane)? {
                 let near = |faces: &[usize], edges: &[usize]| healed.closest_to_point(faces, edges, arr(x)).map(|c| c.map(|c| c.distance));
                 // Clear of the closing face's rim, where the faces beside it end.
                 if near(&[closing], &[])?.is_some_and(|d| d <= self.tol) && near(&[], &rim)?.is_none_or(|d| d > 10.0 * self.tol) {
@@ -380,6 +381,37 @@ impl<'a> Gap<'a> {
         Ok(None)
     }
 
+    /// Points inside each curved one of `faces` that comes near the box `gap`, over and under
+    /// `plane` as far as the face goes there: a dome or a ball can go past the plane with every
+    /// edge it has on one side of it, or on it. (A flat face goes no further than its edges.)
+    fn bulges(&self, faces: &[usize], gap: &Aabb3, plane: &Plane) -> Result<BTreeMap<usize, Vec<Vec3>>> {
+        let curved = faces.iter().copied().filter(|f| !matches!(surf_of(self.rec, *f), Some(Surf::Plane { .. })));
+        let centre = arr(gap.min.lerp(gap.max, 0.5));
+        let half = 0.5 * gap.min.dist(gap.max);
+        let pairs: Vec<(usize, [f64; 3])> = curved.map(|f| (f, centre)).collect();
+        let mut out: BTreeMap<usize, Vec<Vec3>> = BTreeMap::new();
+        if pairs.is_empty() {
+            return Ok(out);
+        }
+        let nearest = self.body.closest_on_faces(&pairs)?;
+        for ((f, _), c) in pairs.iter().zip(nearest) {
+            if let Some(c) = c.filter(|c| c.distance <= half) {
+                out.insert(*f, vec![Vec3::from(c.to)]);
+            }
+        }
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let from = lookouts(arr(gap.min), arr(gap.max), arr(plane.0));
+        let looks: Vec<(usize, [f64; 3])> = out.keys().flat_map(|f| from.map(|p| (*f, p))).collect();
+        for ((f, _), c) in looks.iter().zip(self.body.closest_on_faces(&looks)?) {
+            if let (Some(points), Some(c)) = (out.get_mut(f), c) {
+                points.push(Vec3::from(c.to));
+            }
+        }
+        Ok(out)
+    }
+
     /// The points along the edges of face `f`; `None` where one cannot be read.
     fn rim_points(&self, f: usize) -> Option<Vec<Vec3>> {
         let mut out = Vec::new();
@@ -389,19 +421,22 @@ impl<'a> Gap<'a> {
         Some(out)
     }
 
-    /// Points of face `f`, with `points` along its edges, on `plane`: one inside it where it lies
-    /// on the plane, and where its edges are on both sides, points where it passes through. Each
-    /// is found from a point over the plane and the nearest one under it by halving: the middle
-    /// of the two is dropped on the face, and takes the place of the one on its side.
-    fn on_the_plane(&self, f: usize, points: &[Vec3], plane: &Plane) -> Result<Vec<Vec3>> {
+    /// Points of face `f`, with `points` along its edges and `bulge` inside it, on `plane`: those
+    /// of its edges that lie on it, one inside the face where all its edges do, and where it goes
+    /// to both sides, points where it passes through. Each of these is found from a point over
+    /// the plane and the nearest one under it by halving: the middle of the two is dropped on the
+    /// face, and takes the place of the one on its side.
+    fn on_the_plane(&self, f: usize, points: &[Vec3], bulge: &[Vec3], plane: &Plane) -> Result<Vec<Vec3>> {
         let height = |p: Vec3| reach(&[p], plane).map_or(0.0, |(h, _)| h);
-        let over: Vec<Vec3> = points.iter().copied().filter(|p| height(*p) > self.tol).collect();
-        let under: Vec<Vec3> = points.iter().copied().filter(|p| height(*p) < -self.tol).collect();
-        if over.is_empty() && under.is_empty() && !points.is_empty() {
-            return Ok(vec![crate::surface_untrim::face_point(self.body, f)?]);
+        let above = |p: &Vec3| height(*p) > self.tol;
+        let beneath = |p: &Vec3| height(*p) < -self.tol;
+        let mut out: Vec<Vec3> = points.iter().copied().filter(|p| !above(p) && !beneath(p)).step_by(FOLLOWED).collect();
+        if !points.is_empty() && !points.iter().any(|p| above(p) || beneath(p)) {
+            out.push(crate::surface_untrim::face_point(self.body, f)?);
         }
-        let mut out = Vec::new();
-        for start in over.iter().step_by(FOLLOWED) {
+        let starts = bulge.iter().filter(|p| above(p)).chain(points.iter().filter(|p| above(p)).step_by(FOLLOWED));
+        let under: Vec<Vec3> = bulge.iter().chain(points).copied().filter(|p| beneath(p)).collect();
+        for start in starts {
             let Some(end) = under.iter().min_by(|a, b| a.dist(*start).total_cmp(&b.dist(*start))) else { break };
             let (mut above, mut below) = (*start, *end);
             for _ in 0..HALVINGS {

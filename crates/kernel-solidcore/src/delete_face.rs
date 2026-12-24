@@ -5265,6 +5265,40 @@ mod tests {
         closed_by_a_plane("post beside the boss", &beside, &picks, 80000.0 - 128.0 * PI + 48.0 * PI, 2);
     }
 
+    /// #38543, review: the hole from below has a ball end of radius 2, on an upright plate, so
+    /// that the ball's poles lie along the plate and no edge of the dome runs over its top. Its
+    /// one edge, where it meets the hole, is on the plate's plane y = 8 or under it, and the dome
+    /// goes past: refused, and so is a ball-shaped cavity across that plane, which has no hole.
+    /// With the dome's top at y = 7 the boss comes off: 80000 less 8 of the radius 4 hole, 128π,
+    /// 5 of the radius 2 one, 20π, and the dome, 16π/3.
+    #[test]
+    fn a_ball_ended_hole_that_reaches_into_the_boss_is_refused() {
+        use std::f64::consts::PI;
+        let with = |hole: Option<f64>, ball: f64| {
+            let plate = box_solid(Vec3::ZERO, Vec3::new(100.0, 8.0, 100.0)).unwrap();
+            let boss = cylinder(Vec3::new(50.0, 8.0, 50.0), Vec3::Y, 16.0, 4.0).unwrap();
+            let mut body = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+            let bore = |x: f64, r: f64, h: f64| cylinder(Vec3::new(x, -1.0, 50.0), Vec3::Y, r, h).unwrap();
+            let mut tools = vec![bore(44.0, 4.0, 20.0)];
+            tools.extend(hole.map(|h| bore(57.0, 2.0, h)));
+            tools.push(crate::sphere(Vec3::new(57.0, ball, 50.0), 2.0).unwrap());
+            for tool in &tools {
+                body = boolean(&body, tool, BoolOp::Cut).unwrap().unwrap();
+            }
+            body
+        };
+        let picks = [Vec3::new(50.0, 10.0, 34.0), Vec3::new(50.0, 12.0, 65.5)];
+        for (name, hole, ball) in [("rim on the plane", 9.0, 8.0), ("rim under it", 8.0, 7.0), ("rim past it", 10.0, 9.0)] {
+            let body = with(Some(hole), ball);
+            let e = delete_faces(&body, &picked_faces(&body, &picks)).map(|b| b.volume_at(1e-8)).unwrap_err().to_string();
+            assert!(e.contains("ends among the faces taken off"), "{name}: {e}");
+        }
+        let cavity = with(None, 7.5);
+        assert!(delete_faces(&cavity, &picked_faces(&cavity, &picks)).is_err(), "a cavity across the plane");
+        let short = with(Some(6.0), 5.0);
+        closed_by_a_plane("ends in the plate", &short, &picks, 80000.0 - 148.0 * PI - 16.0 / 3.0 * PI, 2);
+    }
+
     /// Both chamfers of a tube picked (every blend face there is): the refusal does not ask for
     /// "all the round faces" (#31702).
     #[test]
