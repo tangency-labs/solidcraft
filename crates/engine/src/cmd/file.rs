@@ -6759,10 +6759,10 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     // (#34951) the slicer project whose print settings a 3MF keeps; a request that cannot use it
     // (an STL, or a send to a slicer) is refused before the preset is read
     let wants_preset = p.get("preset").is_some_and(|x| !x.is_null());
-    if wants_preset && format != Format::THREE_MF {
+    if wants_preset && format != Format::THREE_MF && format != Format::THREE_MF_TAGGED {
         return Err(bad(
             cmd,
-            "`preset` keeps a slicer project's print settings in a 3MF file: give `format: 3mf` (or a .3mf path), or leave `preset` out",
+            "`preset` keeps a slicer project's print settings in a 3MF file: give `format: 3mf` or `3mf-tagged` (or a .3mf path), or leave `preset` out",
         ));
     }
     if wants_preset && p.get("slicer").is_some_and(|x| !x.is_null()) {
@@ -8203,6 +8203,27 @@ Shape { geometry Box { size 2 2 2 } }",
         for refused in ["refused.stl", "sent.3mf"] {
             assert!(!std::path::Path::new(&path(refused)).exists(), "{refused}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36103 review: `format: 3mf-tagged` takes `preset` too, and the file then holds both: the
+    /// project's print settings and the face tags. It was refused as if it were an STL.
+    #[test]
+    fn a_tagged_3mf_keeps_its_face_tags_and_the_presets_print_settings() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-tagged-preset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        write_slicer_project(&path("project.3mf"));
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 5, "body_name": "Disc"})).unwrap();
+        s.execute("file.save_mesh", &json!({"path": path("tagged.3mf"), "format": "3mf-tagged"})).unwrap();
+        s.execute("file.save_mesh", &json!({"path": path("merged.3mf"), "format": "3mf-tagged", "preset": path("project.3mf")})).unwrap();
+        // the tags, one per triangle, are the same with the preset and without it
+        let tags = |file: &str| zip_part(&path(file), "3D/3dmodel.model").matches(" ft:face=\"").count();
+        assert!(tags("tagged.3mf") > 0, "the plain tagged file has face tags");
+        assert_eq!(tags("merged.3mf"), tags("tagged.3mf"));
+        assert_eq!(zip_part(&path("merged.3mf"), "Metadata/project_settings.config"), PROJECT_SETTINGS);
+        assert!(zip_part(&path("merged.3mf"), "3D/3dmodel.model").contains("BambuStudio-02.00.02.57"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

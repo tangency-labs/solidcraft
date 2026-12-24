@@ -152,9 +152,10 @@ fn close_discards(params: &Value) -> bool {
 /// Whether an export with `params` also reads a second file: `preset`, a slicer project whose print
 /// settings it copies into the file it writes (`file.export_3mf`, `file.save_mesh`). "Always allow"
 /// remembers it under a key of its own, so an answer given for writing an export never covers
-/// reading another file into it (#36103 review).
+/// reading another file into it (#36103 review). Those two commands only: another one does not read
+/// a `preset` it is given, and its question names what it does use.
 fn reads_preset(id: &str, params: &Value) -> bool {
-    id.starts_with("file.") && params.get("preset").is_some_and(|preset| !preset.is_null())
+    matches!(id, "file.export_3mf" | "file.save_mesh") && params.get("preset").is_some_and(|preset| !preset.is_null())
 }
 
 /// The key "Always allow" remembers for the command `id` (registered) run with `params`.
@@ -1516,6 +1517,40 @@ mod tests {
             }
             let spelled = json!({"id": format!(" {} ", id.to_uppercase()), "params": {"path": "out.3mf", "preset": "mine.3mf"}});
             assert_eq!(tool_key("engine.execute", &spelled), with_preset);
+        }
+    }
+
+    /// #36103 review: only the two commands that read a `preset` get the question about it. Another
+    /// file command given one by mistake is still asked about by what it does use, its folder.
+    #[test]
+    fn a_preset_given_to_another_command_leaves_its_question_alone() {
+        solidcraft_engine_app::install();
+        let ask = |params: Value| match exec("file.locks", params) {
+            Verdict::Ask(question) => question,
+            other => panic!("{other:?}"),
+        };
+        let plain = ask(json!({"folder": "/allowed/designs"}));
+        assert!(plain.contains("/allowed/designs"), "{plain}");
+        let params = json!({"folder": "/allowed/designs", "preset": "mine.3mf"});
+        let given = ask(params.clone());
+        assert!(given.starts_with(&plain) && !given.contains("print settings"), "{given}");
+        assert_eq!(asking_keys("engine.execute", &json!({"command": "file.locks", "params": params}), 0), ["file.locks"]);
+    }
+
+    /// #36103 review: the card shows the whole question of a batch that reads presets. It took the
+    /// text after `batch: ` for a list of command names, cut it at the commas and kept three
+    /// pieces, so of four presets the last two were not shown to the user who was asked.
+    #[test]
+    fn the_card_of_a_batch_shows_every_preset_it_reads() {
+        solidcraft_engine_app::install();
+        crate::i18n::install();
+        let step = |i: usize| json!({"command": "file.export_3mf", "params": {"path": format!("out{i}.3mf"), "preset": format!("mine{i}.3mf")}});
+        let Verdict::Ask(question) = request("engine.batch", &json!({"commands": (0..4).map(step).collect::<Vec<_>>()}), 0) else {
+            panic!("a batch that writes files asks");
+        };
+        let shown = crate::agent_label::card_title(solidcraft_ui_text::Locale::for_language("en"), &question);
+        for i in 0..4 {
+            assert!(shown.contains(&format!("write out{i}.3mf, with the print settings read from mine{i}.3mf")), "{shown}");
         }
     }
 
