@@ -6063,6 +6063,128 @@ fn surfaces_of_revolution_read_as_placed_revolutions() {
     faces_away(&s.brep, 0, |_| [0.0; 3]);
 }
 
+/// A ball of radius 6.5 about the origin with flat openings 5.2 from its centre, 3.9 in radius,
+/// towards each of `openings` (square to x), and nothing else on its face: no seam. The ball is a
+/// half circle turned about x, from the pole at +x (STEP's normal points into the ball) or from
+/// the one at -x (out of it). As a solid with flats across its openings, or as a `pocket` in a
+/// block whose top, and bottom where there are two, are the openings' planes.
+fn turned_ball_with_openings(openings: &[V], from_plus_x: bool, pocket: bool) -> Solid {
+    let (r, h, rim) = (6.5, 5.2, 3.9);
+    let x = [1.0, 0.0, 0.0];
+    let mut w = W::default();
+    let rims: Vec<u64> = openings
+        .iter()
+        .map(|a| {
+            let c = a.map(|q| h * q);
+            let v = w.vertex([rim, c[1], c[2]]);
+            let k = w.circle(c, *a, x, rim);
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+        })
+        .collect();
+    let start = if from_plus_x { x } else { [-1.0, 0.0, 0.0] };
+    let k = w.circle([0.0; 3], [0.0, 1.0, 0.0], start, r);
+    let half = w.add(format!("TRIMMED_CURVE('',#{k},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({})),.T.,.PARAMETER.)", real(PI)));
+    let (o, d) = (w.pt([0.0; 3]), w.dir(x));
+    let about = w.add(format!("AXIS1_PLACEMENT('',#{o},#{d})"));
+    let surface = w.add(format!("SURFACE_OF_REVOLUTION('',#{half},#{about})"));
+    // Counter-clockwise about its opening's direction, a rim has the pocket's wall on its left
+    // and, seen from outside, the flat; the ball's own face is on its right.
+    let bounds: Vec<u64> = rims
+        .iter()
+        .map(|e| {
+            let u = w.oe(*e, pocket);
+            w.bound(&[u], false, true)
+        })
+        .collect();
+    let ball = w.face(&bounds, surface, from_plus_x == pocket);
+    let mut faces = if pocket {
+        let low = if openings.len() > 1 { -h } else { -16.0 };
+        box_faces(&mut w, [-11.0, -12.0, low], [11.0, 12.0, h], BoxStyle::default(), &mut |w, up| {
+            openings
+                .iter()
+                .zip(&rims)
+                .filter(|(a, _)| a[2] * up > 0.0)
+                .map(|(_, e)| {
+                    let u = w.oe(*e, false);
+                    w.bound(&[u], false, true)
+                })
+                .collect()
+        })
+    } else {
+        openings
+            .iter()
+            .zip(&rims)
+            .map(|(a, e)| {
+                let u = w.oe(*e, true);
+                let bound = w.bound(&[u], true, true);
+                let plane = w.plane(a.map(|q| h * q), *a, x);
+                w.face(&[bound], plane, true)
+            })
+            .collect()
+    };
+    faces.push(ball);
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+    one_solid(&w.file(&[solid]))
+}
+
+/// A ball written as a half circle turned about its axis, whose openings lie beside the axis and
+/// are all that bounds its face: it was read as the inside of its openings, a pocket too big by two
+/// balls with no word of it, a solid with no volume. It is the ball less a cap of height 1.3 at
+/// each opening, 4/3 π 6.5³ − n π 1.3² (3 · 6.5 − 1.3) / 3, and nothing is turned over. Openings that
+/// don't face each other need a kernel's trims: the kernel crate's STEP tests have two at a right angle.
+#[test]
+fn a_turned_half_circle_with_openings_beside_its_axis_is_the_ball_less_its_caps() {
+    let (up, down) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]);
+    let left = |n: usize| 4.0 / 3.0 * PI * 274.625 - n as f64 * PI * 1.69 * 18.2 / 3.0;
+    for from_plus_x in [true, false] {
+        for (openings, pocket) in [(vec![up], false), (vec![up, down], false), (vec![up], true), (vec![up, down], true)] {
+            let what = format!("{} openings, pocket {pocket}, from +x {from_plus_x}", openings.len());
+            let s = turned_ball_with_openings(&openings, from_plus_x, pocket);
+            let (volume, report) = volume_and_check(&s);
+            let ball = left(openings.len());
+            let block = 22.0 * 24.0 * if openings.len() > 1 { 10.4 } else { 21.2 };
+            let expected = if pocket { block - ball } else { ball };
+            assert!((volume - expected).abs() < 1e-6 * expected, "{what}: {volume}, {expected} expected");
+            assert!(report.is_valid(), "{what}: {report}");
+            assert!(!s.notes.iter().any(|n| n.contains("turned")), "{what}: {:?}", s.notes);
+        }
+    }
+}
+
+/// A half circle turned about a line 0.0001 beside its ends is no ball: half a turn on, its middle
+/// is 0.0002 off one. It is told from a ball wherever along the line the axis was written. Written
+/// so far off that its numbers can't show it to pass through the ends, it is no ball either: at
+/// 3e10 a coordinate is good to 4e-6, and the slanted axis is 9.6e-7 beside them, which its
+/// distance worked out in those numbers does not say.
+#[test]
+fn a_half_circle_turned_beside_its_ends_is_no_ball_however_far_off_its_axis_is_written() {
+    // The half circle of 6.5 about the origin from `x` round to its opposite, turned about the line
+    // along `x` through `origin`.
+    let turned_is_ball = |x: V, origin: V| {
+        let circle = Curve::Circle { position: Placement { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], ref_direction: x }, radius: 6.5 };
+        let half = Curve::Trimmed {
+            basis: std::sync::Arc::new(circle),
+            trim_1: vec![crate::geom::Trim::Parameter(0.0)],
+            trim_2: vec![crate::geom::Trim::Parameter(PI)],
+            sense: true,
+            preference: crate::geom::TrimPreference::Parameter,
+        };
+        let axis = crate::geom::Axis1 { origin, direction: x };
+        let turned = crate::geom::Surface::Revolution { profile: std::sync::Arc::new(half), axis };
+        swept::turned_ball(&turned, &swept::Extent::default(), 1e-7).is_some()
+    };
+    let is_ball = |along: f64, beside: f64| turned_is_ball([1.0, 0.0, 0.0], [along, 0.0, beside]);
+    for along in [0.0, -40.0, 1e6] {
+        assert!(is_ball(along, 0.0), "about its ends, written at {along}");
+        assert!(!is_ball(along, 1e-4), "0.0001 beside them, written at {along}");
+        assert!(!is_ball(along, 8e-8), "off a ball by 1.6e-7, past the tolerance, written at {along}");
+    }
+    assert!(turned_is_ball([0.6, 0.8, 0.0], [6.0, 8.0, 0.0]), "about its ends, slanted");
+    assert!(!turned_is_ball([0.6, 0.8, 0.0], [18_000_000_000.0, 24_000_000_000.000_004, 0.0]), "beside them, slanted and far off");
+    assert!(!is_ball(3e10, 0.0), "too far off to tell");
+}
+
 #[test]
 fn surfaces_of_extrusion_read_as_splines_or_cylinders() {
     // A half elliptic prism: the ellipse (6 by 3) from −y round +x to +y, extruded 5 up, cut
