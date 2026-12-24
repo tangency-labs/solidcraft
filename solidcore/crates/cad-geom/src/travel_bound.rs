@@ -1,0 +1,285 @@
+//! How near two bodies can come while one travels past the other, from the gaps measured at the
+//! two ends of the travel.
+//!
+//! Let `d(s)` be the least distance between the bodies once no point of the moving one is more
+//! than `s` from where it started, and `p`, `q` their nearest points there. After a further
+//! travel `t` the same two points are at most `d(s) + t` apart, so `d(s + t) <= d(s) + t`; read
+//! backwards, `d(s + t) >= d(s) - t`. The gap changes no faster than the body moves. Between two
+//! ends a travel `m` apart, with gaps `d0` and `d1`, it is therefore at least `d0 - s` and at
+//! least `d1 - (m - s)`. The larger of the two is least where they are equal, and is
+//! `(d0 + d1 - m) / 2` there ([`gap_floor`]). The same step gives the most it can be
+//! ([`gap_ceiling`]).
+//!
+//! A body that slides travels as far as the slide. One that turns by an angle `a` about an axis
+//! travels at most `r * a`, `r` being its farthest reach from that axis ([`reach_from_axis`]).
+//!
+//! Nothing here reads a body: a caller measures the gaps and says how far the body travels.
+
+use std::f64::consts::{FRAC_PI_4, TAU};
+
+use cad_values::Vec3;
+
+use crate::affine::{Matrix, apply_point, rotation};
+use crate::det;
+use crate::values::Aabb3;
+use crate::vec_geom::{Vec3Geom, line_point_distance};
+
+/// The least the gap can be anywhere on a travel of `travel`, where it is at least `start` at
+/// one end and at least `end` at the other. Negative where the bodies may pass into each other
+/// by that much of the travel. An end nothing is known of is `f64::NEG_INFINITY`: the other end
+/// alone then bounds the gap.
+///
+/// `start` and `end` may themselves be lower bounds that do not fit together (further apart than
+/// `travel`): the nearer one is then too low, and the bound from the other end is the better one.
+#[must_use]
+pub fn gap_floor(start: f64, end: f64, travel: f64) -> f64 {
+    ((start + end - travel) / 2.0)
+        .max(start - travel)
+        .max(end - travel)
+}
+
+/// The most the gap can be anywhere on a travel of `travel`, where it is at most `start` at one
+/// end and at most `end` at the other. An end nothing is known of is `f64::INFINITY`.
+#[must_use]
+pub fn gap_ceiling(start: f64, end: f64, travel: f64) -> f64 {
+    ((start + end + travel) / 2.0)
+        .min(start + travel)
+        .min(end + travel)
+}
+
+/// The most any point of the box `b` is moved apart by the two maps `m` and `n`: how far the one
+/// is from the other over that box. The difference of two affine maps is affine, and the length
+/// of an affine map's value is convex, so it is greatest at a corner. 0 for an empty box.
+#[must_use]
+pub fn moved_apart(b: &Aabb3, m: &Matrix, n: &Matrix) -> f64 {
+    let mut most = 0.0_f64;
+    b.image_bounds(|p| {
+        let (at_m, at_n) = (
+            apply_point(m, [p.x, p.y, p.z]),
+            apply_point(n, [p.x, p.y, p.z]),
+        );
+        let apart =
+            Vec3::new(at_m[0], at_m[1], at_m[2]).distance(Vec3::new(at_n[0], at_n[1], at_n[2]));
+        // A map with a number that is not finite is as far from any other as can be.
+        most = if apart.is_finite() {
+            most.max(apart)
+        } else {
+            f64::INFINITY
+        };
+        p
+    });
+    most
+}
+
+/// The box holding every point of `b` while it slides along `along` from `from` to `to` (in
+/// lengths of `along`): of a box moved straight, the box of its two ends.
+#[must_use]
+pub fn box_over_slide(b: &Aabb3, along: Vec3, from: f64, to: f64) -> Aabb3 {
+    let at = |s: f64| b.image_bounds(|p| p + along * s);
+    at(from).union(&at(to))
+}
+
+/// The farthest a point of the box `b` is from the axis through `on_axis` along `axis`. The
+/// distance from a line is convex, so it is greatest at a corner. 0 for an empty box; not finite
+/// where a number given is not.
+#[must_use]
+pub fn reach_from_axis(b: &Aabb3, on_axis: Vec3, axis: Vec3) -> f64 {
+    let mut most = 0.0_f64;
+    b.image_bounds(|p| {
+        let reach = line_point_distance(on_axis, axis, p);
+        most = if reach.is_finite() {
+            most.max(reach)
+        } else {
+            f64::INFINITY
+        };
+        p
+    });
+    most
+}
+
+/// A box holding every point of `b` while it turns about the axis through `on_axis` along `axis`
+/// from the angle `from` to `to` (radians; `b` is where the body is at 0).
+///
+/// The turn is taken in pieces of at most an eighth of a circle. Over one, a point at the
+/// distance `r` from the axis leaves the straight line between its two ends by at most the
+/// arc's rise, `r (1 - cos(piece / 2))`, and that line lies in the box of the two ends: that
+/// box, grown by the rise at the farthest reach, holds the piece. A whole circle or more is one
+/// circle. The box of everything where the axis has no direction or a number is not finite.
+#[must_use]
+pub fn box_over_turn(b: &Aabb3, on_axis: Vec3, axis: Vec3, from: f64, to: f64) -> Aabb3 {
+    let everything = Aabb3 {
+        min: Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        max: Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+    };
+    if b.is_empty() {
+        return *b;
+    }
+    let turn = (to - from).clamp(-TAU, TAU);
+    let reach = reach_from_axis(b, on_axis, axis);
+    if !(turn.is_finite() && reach.is_finite()) {
+        return everything;
+    }
+    let pieces = (turn.abs() / FRAC_PI_4).ceil().max(1.0);
+    let rise = reach * (1.0 - det::cos(turn / pieces / 2.0));
+    let (point, along) = ([on_axis.x, on_axis.y, on_axis.z], [axis.x, axis.y, axis.z]);
+    let mut over = Aabb3::EMPTY;
+    let mut k = 0.0;
+    while k <= pieces {
+        let Ok(m) = rotation(point, along, from + turn * (k / pieces)) else {
+            return everything;
+        };
+        over = over.union(&b.image_bounds(|p| {
+            let [x, y, z] = apply_point(&m, [p.x, p.y, p.z]);
+            Vec3::new(x, y, z)
+        }));
+        k += 1.0;
+    }
+    over.inflated(rise)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::affine::{IDENTITY, translation_of};
+
+    fn cube(lo: [f64; 3], size: f64) -> Aabb3 {
+        let min = Vec3::new(lo[0], lo[1], lo[2]);
+        Aabb3 {
+            min,
+            max: min + Vec3::new(size, size, size),
+        }
+    }
+
+    /// A point passing another at (0, 3): the gap at `x` is √(x² + 9). From x = -4 to 4 it is 5
+    /// at both ends and 3 in the middle; the bound, (5 + 5 - 8) / 2 = 1, lies below it.
+    #[test]
+    fn the_floor_lies_below_every_gap_between_the_ends() {
+        let gap = |x: f64| (x * x + 9.0).sqrt();
+        assert_eq!(gap_floor(gap(-4.0), gap(4.0), 8.0), 1.0);
+        for (from, to) in [(-4.0, 4.0), (-9.0, 2.0), (0.0, 7.5), (-0.1, 0.1)] {
+            let (floor, ceiling) = (
+                gap_floor(gap(from), gap(to), to - from),
+                gap_ceiling(gap(from), gap(to), to - from),
+            );
+            for k in 0..=1000 {
+                let d = gap(from + (to - from) * f64::from(k) / 1000.0);
+                assert!(
+                    floor <= d + 1e-12 && d <= ceiling + 1e-12,
+                    "{from} to {to}: {d}"
+                );
+            }
+        }
+    }
+
+    /// A body that goes straight at a wall and back closes the gap as fast as it moves, so the
+    /// bound is reached: 5 mm away at both ends of an 8 mm travel it came to 1 mm.
+    #[test]
+    fn the_floor_is_reached_by_a_body_going_straight_there_and_back() {
+        let gap = |s: f64| 5.0 - s.min(8.0 - s);
+        assert_eq!(gap_floor(gap(0.0), gap(8.0), 8.0), gap(4.0));
+        assert_eq!(gap(4.0), 1.0);
+    }
+
+    /// An end nothing is known of leaves the bound from the other: 5 mm less the 2 mm travelled.
+    #[test]
+    fn one_known_end_bounds_the_gap_alone() {
+        assert_eq!(gap_floor(f64::NEG_INFINITY, 5.0, 2.0), 3.0);
+        assert_eq!(gap_floor(5.0, f64::NEG_INFINITY, 2.0), 3.0);
+        assert_eq!(gap_ceiling(f64::INFINITY, 5.0, 2.0), 7.0);
+        // Two lower bounds further apart than the travel: the 1 is too low, 9 - 2 holds.
+        assert_eq!(gap_floor(1.0, 9.0, 2.0), 7.0);
+        assert_eq!(gap_ceiling(1.0, 9.0, 2.0), 3.0);
+    }
+
+    /// Two moves are as far apart as at the worst corner: 3-4-5 for two shifts, and for a quarter
+    /// turn about z of the corner (10, 10), 10·√2·√2 = 20.
+    #[test]
+    fn moves_are_compared_at_the_corners() {
+        let b = cube([0.0, 0.0, 0.0], 10.0);
+        let (m, n) = (
+            translation_of([3.0, 0.0, 1.0]),
+            translation_of([0.0, 4.0, 1.0]),
+        );
+        assert!((moved_apart(&b, &m, &n) - 5.0).abs() < 1e-12);
+        let quarter = rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2).unwrap();
+        assert!((moved_apart(&b, &IDENTITY, &quarter) - 20.0).abs() < 1e-12);
+        assert_eq!(moved_apart(&b, &m, &m), 0.0);
+        assert_eq!(moved_apart(&Aabb3::EMPTY, &m, &n), 0.0);
+        let mut broken = IDENTITY;
+        broken[3][0] = f64::NAN;
+        assert_eq!(moved_apart(&b, &IDENTITY, &broken), f64::INFINITY);
+    }
+
+    #[test]
+    fn a_slide_fills_the_box_of_its_two_ends() {
+        let b = cube([0.0, 0.0, 0.0], 10.0);
+        let over = box_over_slide(&b, Vec3::new(1.0, 0.0, 0.0), 30.0, -5.0);
+        assert_eq!(over.min, Vec3::new(-5.0, 0.0, 0.0));
+        assert_eq!(over.max, Vec3::new(40.0, 10.0, 10.0));
+        assert!(box_over_slide(&Aabb3::EMPTY, Vec3::new(1.0, 0.0, 0.0), 0.0, 1.0).is_empty());
+    }
+
+    const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+    /// The corner (10, 10) of a cube on the origin is √200 from the z axis; from a vertical line
+    /// through (10, 0) the farthest corner is (0, 10), as far.
+    #[test]
+    fn the_reach_is_the_farthest_corners() {
+        let b = cube([0.0, 0.0, 0.0], 10.0);
+        let diagonal = 200.0_f64.sqrt();
+        assert!((reach_from_axis(&b, Vec3::ZERO, Z) - diagonal).abs() < 1e-12);
+        assert!(
+            (reach_from_axis(&b, Vec3::new(10.0, 0.0, 7.0), Z * -3.0) - diagonal).abs() < 1e-12
+        );
+        assert_eq!(reach_from_axis(&Aabb3::EMPTY, Vec3::ZERO, Z), 0.0);
+        assert!(!reach_from_axis(&b, Vec3::new(f64::NAN, 0.0, 0.0), Z).is_finite());
+    }
+
+    /// A point at (10, 0) turned from -90 to 90 degrees reaches x = 10 halfway, where neither
+    /// end's box does (both have x = 0). Over any turn the box holds every place on the way, and
+    /// goes past the farthest of them by no more than the rise of a 45 degree arc.
+    #[test]
+    fn a_turn_stays_in_its_box() {
+        let b = Aabb3 {
+            min: Vec3::new(10.0, 0.0, 0.0),
+            max: Vec3::new(10.0, 0.0, 0.0),
+        };
+        let half = std::f64::consts::FRAC_PI_2;
+        let over = box_over_turn(&b, Vec3::ZERO, Z, -half, half);
+        assert!(over.max.x >= 10.0 && over.max.x < 10.0 + 0.77, "{over:?}");
+        assert!(over.max.y >= 10.0 && over.min.y <= -10.0, "{over:?}");
+        let b = cube([3.0, -2.0, 1.0], 10.0);
+        let axis = Vec3::new(1.0, 2.0, 2.0);
+        for (from, to) in [(0.0, 0.3), (1.0, -2.5), (0.2, 7.0), (0.0, 40.0)] {
+            let over = box_over_turn(&b, Vec3::new(1.0, 1.0, 0.0), axis, from, to);
+            for k in 0..=500 {
+                let angle = from + (to - from) * f64::from(k) / 500.0;
+                let m = rotation([1.0, 1.0, 0.0], [1.0, 2.0, 2.0], angle).unwrap();
+                b.image_bounds(|p| {
+                    let [x, y, z] = apply_point(&m, [p.x, p.y, p.z]);
+                    let held = |lo: f64, v: f64, hi: f64| lo - 1e-12 <= v && v <= hi + 1e-12;
+                    assert!(
+                        held(over.min.x, x, over.max.x)
+                            && held(over.min.y, y, over.max.y)
+                            && held(over.min.z, z, over.max.z),
+                        "{from} to {to} at {angle}"
+                    );
+                    p
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_about_nothing_rules_nothing_out() {
+        let b = cube([0.0, 0.0, 0.0], 10.0);
+        for (axis, to) in [(Vec3::ZERO, 1.0), (Z, f64::NAN), (Z, f64::INFINITY)] {
+            let over = box_over_turn(&b, Vec3::ZERO, axis, 0.0, to);
+            assert!(
+                over.max.x == f64::INFINITY || over.min.x <= -14.0,
+                "{over:?}"
+            );
+        }
+        assert!(box_over_turn(&Aabb3::EMPTY, Vec3::ZERO, Z, 0.0, 1.0).is_empty());
+    }
+}
