@@ -658,6 +658,46 @@ mod tests {
         assert!(!holds(&p.matrix, &[seat, step(12.001)], TOL, LEAN));
     }
 
+    /// A third direction that follows from the first two but for 1e-6 rad leaves their slide, and
+    /// all three pairs hold along it (review of #37748): a second side or an axis after a seat and
+    /// a side, and the third side of a hexagon.
+    #[test]
+    fn a_third_direction_off_by_noise_leaves_the_slide_and_holds_along_it() {
+        let flat = |n| (Plane(O, n), Plane(O, n));
+        let (t, half) = (1e-6, 0.75_f64.sqrt());
+        let (side, edge, hexagon) = ([1., t, 0.], [t, 1., 0.], [-0.5, half, t]);
+        // The third pair's picks stand 50 mm apart along the slide.
+        for (first, second, third) in [
+            (Z, X, [Plane([0., 50., 0.], side), Plane(O, side)]),
+            (Z, X, [Line([0., 50., 0.], edge), Line(O, edge)]),
+            (
+                X,
+                [0.5, half, 0.],
+                [Plane([0., 0., 50.], hexagon), Plane(O, hexagon)],
+            ),
+        ] {
+            let [from, to] = third;
+            let pairs = [flat(first), flat(second), (from, to)];
+            let (p, free) = fit_from(&IDENTITY, &pairs, [X, Y], TOL, LEAN).unwrap();
+            assert_eq!(
+                (free.slides, free.turns),
+                ([true, false, false], [false; 3])
+            );
+            assert!(close(at(&p.matrix, O), O) && holds(&p.matrix, &pairs, TOL, LEAN));
+            // Slid by s, the third pair is (50 + s) t off, and the lean explains twice that.
+            for by in [-500., 500.] {
+                let slid = free.moved(&p.matrix, [by; 3], O).unwrap();
+                assert!((length(at(&slid, O)) - 500.).abs() < 1e-9);
+                assert!(holds(&slid, &pairs, TOL, LEAN), "{third:?} slid by {by}");
+            }
+            // With its target 0.001 mm further along X, the third pair is at least 0.0005 mm off.
+            // The lean explains 2 t (50 + 50) = 0.0002 mm.
+            let off = to.moved(&affine::translation([1e-3, 0., 0.]).unwrap());
+            let pairs = [flat(first), flat(second), (from, off)];
+            assert!(!holds(&p.matrix, &pairs, TOL, LEAN), "{third:?}");
+        }
+    }
+
     #[test]
     fn an_axis_leaves_the_slide_and_turn_along_it() {
         let axis = (Line([100., 20., 6.], Z), Line([45., 20., 10.], Z));
