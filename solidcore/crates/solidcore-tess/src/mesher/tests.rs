@@ -704,7 +704,8 @@ fn an_arc_is_divided_the_same_with_and_without_its_direction() {
                         let rules = size::Rules { tol: chord, max_len: f64::INFINITY, turn };
                         let initial = if share == 1.0 { 4 } else { 1 };
                         let nodes = |direction: &dyn Fn(f64) -> Option<Vec3>| {
-                            let n = edges::bisect(&at, direction, [0.0, 1.0], [point(0.0), point(1.0)], initial, &rules, f64::INFINITY).unwrap();
+                            let between = edges::Between { direction, strays: &|_, _| false };
+                            let n = edges::bisect(&at, &between, [0.0, 1.0], [point(0.0), point(1.0)], initial, &rules, f64::INFINITY).unwrap();
                             assert!(n.capped.is_none());
                             n.params.iter().map(|t| t.to_bits()).collect::<Vec<u64>>()
                         };

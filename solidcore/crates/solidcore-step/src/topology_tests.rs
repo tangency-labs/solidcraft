@@ -4119,7 +4119,7 @@ fn edges_written_twice_on_one_curve_record_are_one_edge() {
 
 /// A straight edge written as a cubic B-spline with four collinear, evenly spaced poles that run
 /// 0.75 mm off both its vertices, on a 40 x 25 x 12 block in a file stating 1e-5 mm (found while
-/// testing a synthetic part). 1.5 times the gap is over the 1 mm cap on a vertex's tolerance, so
+/// testing a synthetic part). 1.5 times the gap was over the 1 mm cap on a vertex's tolerance, so
 /// the edge was refused ("a vertex lies 0.75 mm off its curve"), both its faces were left out and
 /// the block came in open, while the same line written as a LINE is read as the segment between
 /// its vertices. The straight spline is read the same way: the block closes with its 6 faces and
@@ -4127,14 +4127,15 @@ fn edges_written_twice_on_one_curve_record_are_one_edge() {
 /// spline's span along its line is not the edge's: shorter, both vertices past its ends; past
 /// the same end, at either end, the spline written either way (both vertices then project to one
 /// end of the spline, which was refused as "a degenerate edge on a spline", while a LINE through
-/// the same points tells them apart). A spline that bows 0.5 mm further between the same ends is
-/// a curved edge, not a line: a vertex that far off it is still refused, and two vertices past
-/// one end of it are still a degenerate edge.
+/// the same points tells them apart). A spline 1.2 mm off that bows 0.5 mm further between the same
+/// ends is a curved edge, not a line: no tolerance a vertex may have (1 mm) covers 1.2 mm, so a
+/// vertex that far off it is still refused, and two vertices past one end of it are still a
+/// degenerate edge.
 #[test]
 fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them() {
-    let block = |bow: f64, span: [f64; 2]| {
+    let block = |off: f64, bow: f64, span: [f64; 2]| {
         let mut w = W::default();
-        let style = BoxStyle { spline_edge: Some((0.75, bow, span)), ..BoxStyle::default() };
+        let style = BoxStyle { spline_edge: Some((off, bow, span)), ..BoxStyle::default() };
         let faces = box_faces(&mut w, [0.0; 3], [40.0, 25.0, 12.0], style, &mut |_, _| Vec::new());
         assert_eq!(w.s.matches("B_SPLINE_CURVE_WITH_KNOTS(").count(), 1);
         let shell = closed_shell(&mut w, &faces);
@@ -4144,7 +4145,7 @@ fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them(
     // Include a vertex barely inside either end, where bounded projection can still snap it
     // to the same end as the other vertex. The edge runs 25 mm along the spline's support line.
     for span in [[0.0, 1.0], [0.2, 0.8], [1.2, 1.6], [1.6, 1.2], [-0.6, -0.2], [1.0 - 8e-8, 1.4], [1.0 - 8e-11, 1.4], [-0.4, 8e-11]] {
-        let r = block(0.0, span);
+        let r = block(0.75, 0.0, span);
         assert!(r.failures.is_empty(), "{span:?}: {:?}", r.failures);
         assert_eq!(r.solids.len(), 1, "{span:?}");
         let s = &r.solids[0];
@@ -4164,13 +4165,120 @@ fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them(
         assert!((mass.volume - 12000.0).abs() < 1e-6 * 12000.0, "{span:?}: volume {} vs 12000", mass.volume);
     }
 
-    for (span, refusal) in [([0.0, 1.0], "a vertex lies 0.75"), ([1.2, 1.6], "a degenerate edge on a spline")] {
-        let r = block(0.5, span);
+    for (span, refusal) in [([0.0, 1.0], "a vertex lies 1.2"), ([1.2, 1.6], "a degenerate edge on a spline")] {
+        let r = block(1.2, 0.5, span);
         let said = |m: &str| r.failures.iter().any(|f| f.message.contains(m)) || r.solids.iter().any(|s| s.notes.iter().any(|n| n.contains(m)));
         assert!(said(refusal), "{span:?}: {:?} {:?}", r.failures, r.solids.iter().map(|s| &s.notes).collect::<Vec<_>>());
         assert!(!said("straight B-spline edges"), "{span:?}");
         assert!(r.solids.iter().all(|s| s.sheet || s.brep.faces.len() < 6), "{span:?}");
     }
+}
+
+/// Two blocks, 12 x 12 x 5 below z = 0 and 8 x 8 x 5 above it, joined through a round hole of
+/// radius `r` in the faces where they meet, whose rim is loose: it keeps two opposite quarter arcs
+/// of its four, and each of their two vertices stands midway between the arc ends it joins,
+/// `(r, 0)` and `(0, -r)` at `(r/2, -r/2)`, so `r / sqrt(2)` mm off both.
+fn blocks_joined_by_a_loose_rim(r: f64) -> Solids {
+    let mut w = W::default();
+    let (a, z) = (w.vertex([0.5 * r, -0.5 * r, 0.0]), w.vertex([-0.5 * r, 0.5 * r, 0.0]));
+    let arc = |w: &mut W, from: u64, to: u64, side: f64| {
+        // A quarter circle as one cubic: only its ends matter here.
+        let k = 4.0 / 3.0 * (2f64.sqrt() - 1.0) * r;
+        let poles: Vec<u64> = [[r, 0.0], [r, k], [k, r], [0.0, r]].iter().map(|p| w.pt([side * p[0], side * p[1], 0.0])).collect();
+        let c = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&poles)));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"))
+    };
+    let arcs = [arc(&mut w, a, z, 1.0), arc(&mut w, z, a, -1.0)];
+    // The arcs run anticlockwise about +z: a hole's bound runs clockwise about its face's normal.
+    let rim = |w: &mut W, up: bool| {
+        let uses = if up { [w.oe(arcs[1], false), w.oe(arcs[0], false)] } else { [w.oe(arcs[0], true), w.oe(arcs[1], true)] };
+        vec![w.bound(&uses, false, true)]
+    };
+    let style = BoxStyle::default();
+    let mut faces = box_faces(&mut w, [-6.0, -6.0, -5.0], [6.0, 6.0, 0.0], style, &mut |w, n| if n > 0.0 { rim(w, true) } else { Vec::new() });
+    faces.extend(box_faces(&mut w, [-4.0, -4.0, 0.0], [4.0, 4.0, 5.0], style, &mut |w, n| if n < 0.0 { rim(w, false) } else { Vec::new() }));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('necked',#{shell})"));
+    read_solids(&w.file_with_uncertainty(&[solid], 1e-5))
+}
+
+/// A linear guide's carriage, saved by its CAD system with vertices 0.919 mm off their curves and a
+/// tolerance of 0.919 mm on each, came in as surfaces with its faces there left out: the reader
+/// asked for a tolerance of 1.5 times the gap, 1.38 mm, over the 1 mm a vertex may have, though
+/// 1 mm covers the gap. The same loose rim on two joined blocks, 0.64 mm off (read before too) and
+/// `1.3 / sqrt(2)` = 0.919 mm off: one closed solid, whose volume is the two blocks',
+/// `12 * 12 * 5 + 8 * 8 * 5` = 1040 mm^3, whatever the rim, since the two faces it lies on are at
+/// z = 0. `1.5 / sqrt(2)` = 1.06 mm off is past what a tolerance may cover, and is still refused.
+#[test]
+fn a_vertex_off_its_curve_by_less_than_the_largest_tolerance_keeps_its_faces() {
+    for r in [0.9, 1.3] {
+        let gap = r / 2f64.sqrt();
+        let read = blocks_joined_by_a_loose_rim(r);
+        assert!(read.failures.is_empty(), "{r}: {:?}", read.failures);
+        assert_eq!(read.solids.len(), 1, "{r}");
+        let s = &read.solids[0];
+        assert!(!s.sheet, "{r}: {:?}", s.notes);
+        assert!(!s.notes.iter().any(|n| n.contains("left out") || n.contains("off its curve")), "{r}: {:?}", s.notes);
+        // Two blocks of 6 faces, 12 edges and 8 vertices, and the rim's two edges and vertices.
+        assert_eq!(counts(&s.brep)[2..], [12, 26, 18], "{r}");
+        let loose: Vec<f64> = s.brep.vertices.iter().map(|v| v.tolerance).filter(|t| *t > 0.1).collect();
+        assert_eq!(loose.len(), 2, "{r}: {loose:?}");
+        assert!(loose.iter().all(|t| (gap..=1.0).contains(t)), "{r}: {loose:?} covers {gap}");
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{r}");
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.volume - 1040.0).abs() < 1e-6 * 1040.0, "{r}: volume {} vs 1040", mass.volume);
+    }
+    let far = blocks_joined_by_a_loose_rim(1.5);
+    let said = |m: &str| far.failures.iter().any(|f| f.message.contains(m)) || far.solids.iter().any(|s| s.notes.iter().any(|n| n.contains(m)));
+    assert!(said("a vertex lies 1.06"), "{:?} {:?}", far.failures, far.solids.iter().map(|s| &s.notes).collect::<Vec<_>>());
+    assert!(far.solids.iter().all(|s| s.sheet || s.brep.faces.len() < 12));
+}
+
+/// A cylinder of radius 50 and height 70 written with no seam, its top rim's vertex 0.9 mm above
+/// the rim and a hair (1e-7 rad) round from the bottom's. The seam's ruling runs through both
+/// vertices, so the top one is moved that hair onto it, and its tolerance then covers the rim's
+/// ends, 0.9 mm away: 1.5 times that is 1.35 mm, over the 1 mm a vertex may have, so the
+/// tolerance stops at 1 mm. The rim is within that of z = 70, so the volume is
+/// `pi * 50^2 * 70` to within `pi * 50^2 * 1`.
+#[test]
+fn a_seam_through_a_rim_vertex_0_9_mm_off_keeps_its_tolerance_within_the_limit() {
+    let (r, h, off, turn) = (50.0, 70.0, 0.9, 1e-7);
+    let mut w = W::default();
+    let v_low = w.vertex([r, 0.0, 0.0]);
+    let v_high = w.vertex([r * det::cos(turn), r * det::sin(turn), h + off]);
+    let rim = |w: &mut W, v: u64, z: f64| {
+        let k = w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+    };
+    let (low, high) = (rim(&mut w, v_low, 0.0), rim(&mut w, v_high, h));
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    let (x, y) = (w.oe(low, true), w.oe(high, false));
+    let (bx, by) = (w.bound(&[x], true, true), w.bound(&[y], false, true));
+    let side = w.face(&[bx, by], cylinder, true);
+    let cap = |w: &mut W, edge: u64, z: f64, top: bool| {
+        let use_ = w.oe(edge, top);
+        let bound = w.bound(&[use_], true, true);
+        let plane = w.plane([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        w.face(&[bound], plane, top)
+    };
+    let (bottom, top) = (cap(&mut w, low, 0.0, false), cap(&mut w, high, h, true));
+    let shell = closed_shell(&mut w, &[bottom, side, top]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    let read = read_solids(&w.file_with_uncertainty(&[solid], 1e-5));
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let s = &read.solids[0];
+    assert!(!s.sheet, "{:?}", s.notes);
+    assert!(s.notes.iter().any(|n| n.contains("1 seam edges added")), "{:?}", s.notes);
+    let tolerances: Vec<f64> = s.brep.vertices.iter().map(|v| v.tolerance).collect();
+    assert!(tolerances.iter().all(|t| *t <= 1.0) && tolerances.iter().any(|t| *t >= off), "{tolerances:?}");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    assert!(body.is_manifold_solid().unwrap());
+    let mass = body.mass_properties(1e-8).unwrap();
+    let exact = PI * r * r * h;
+    assert!((mass.volume - exact).abs() < PI * r * r, "volume {} vs {exact}", mass.volume);
 }
 
 /// Two edges on the same vertices whose curves are different records are not merged, however
@@ -7839,6 +7947,14 @@ fn a_spline_face_imported_with_coarse_distance_accuracy_keeps_its_boundary() {
         assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
         assert_eq!(s.brep.tolerance, uncertainty, "source tolerance is retained for accepting data");
         assert!(trims.0.load(std::sync::atomic::Ordering::Relaxed) >= 2, "the horizontal boundaries need quadratic pcurves");
+        // The parameter warp changes only the coordinates on the top plane, not the
+        // unit cube it bounds: its closed body's volume is 1 * 1 * 1 mm³.
+        // Check before healing, which could otherwise conceal an import defect.
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "accuracy {uncertainty}: {check}");
+        let volume = body.mass_properties(1e-9).unwrap().volume;
+        assert!((volume - 1.0).abs() < 1e-9, "accuracy {uncertainty}: {volume} mm³");
         let f = s.brep.faces.iter().find(|f| matches!(f.surface, BSurface::Spline { .. })).unwrap();
         let surface = SurfaceEval::new(f.parameters()).unwrap();
         for l in &f.loops {
@@ -8253,6 +8369,12 @@ fn block_with_a_twisted_patch(off: f64) -> p21::Exchange {
 /// surface, not a polynomial net). The patch is on (u, v) = (x / 10, y / 10): edge 0 is v = 0,
 /// edge 1 is u = 1, edge 2 is v = 1 and edge 3 is u = 0.
 fn block_under_a_patch(offs: [f64; 4], reversed: [bool; 4], rational: bool) -> p21::Exchange {
+    block_with_a_wall_at(10.0, offs, reversed, rational)
+}
+
+/// [`block_under_a_patch`] with the plane of its wall at x = 10 at `wall` instead: that wall's four
+/// edges stay at x = 10, so each lies off it by the whole of the difference.
+fn block_with_a_wall_at(wall: f64, offs: [f64; 4], reversed: [bool; 4], rational: bool) -> p21::Exchange {
     let mut w = W::default();
     let top = [5.0, 5.0, 6.0, 5.0];
     let bottom: Vec<(u64, V)> =
@@ -8272,7 +8394,7 @@ fn block_under_a_patch(offs: [f64; 4], reversed: [bool; 4], rational: bool) -> p
     let floor = w.plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
     let walls = [
         w.plane([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
-        w.plane([10.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        w.plane([wall, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
         w.plane([0.0, 10.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]),
         w.plane([0.0; 3], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
     ];
@@ -8462,6 +8584,37 @@ fn vertices_shared_by_raised_boundary_edges_hold_the_larger_tolerance() {
     let (body, _) = solidcore_ops::body::Body::from_record(b, false).unwrap();
     let volume = body.mass_properties(1e-6).unwrap().volume;
     assert!((volume - 525.0).abs() < 0.05, "{volume}");
+}
+
+/// #19756: the note on edges off their faces gives the gap itself, not the tolerance that covers
+/// it with a margin, and where the widest is. The kernel's check takes no edge tolerance of 1000
+/// times the body's or more (`LARGE_SMALL_SIZE_RATIO`), and the import gives an edge off a plane
+/// three times its gap (`SURFACE_GAP_MARGIN`), so in a file that states 1e-5 mm the check refuses
+/// from a gap of 1000 / 3 x 1e-5 = 0.0033333 mm. From there the note says what to change in the
+/// file. 0.0033 mm is just below (tolerance 0.0099 mm, under the limit of 0.01) and 0.00337 mm
+/// just above (0.01011 mm). 5e-6 mm is under the stated 1e-5 mm and noted all the same, as three
+/// times it is over: the note must not say that the gap is more than the file states. The plane
+/// of the block's wall at x = 10 stands the whole gap off the wall's four edges.
+#[test]
+fn the_note_on_edges_off_their_faces_gives_the_gap_and_says_what_to_change() {
+    let relative = "Edge tolerance relative to brep tolerance";
+    let advice = "rebuild the faces there so that they meet, then export it again";
+    for (off, held) in [(5e-6, true), (7.5e-5, true), (0.0033, true), (0.00337, false), (0.02, false)] {
+        let s = one_solid(&block_with_a_wall_at(10.0 + off, [0.0; 4], [false; 4], false));
+        let note = s.notes.iter().find(|n| n.contains("edges lie off their faces' surfaces")).unwrap_or_else(|| panic!("{off}: {:?}", s.notes));
+        assert!(note.starts_with("4 edges lie off their faces' surfaces (up to "), "{note}");
+        let gap: f64 = note.split("(up to ").nth(1).and_then(|t| t.split(" mm").next()).unwrap().parse().unwrap();
+        assert!(gap >= off * 0.999 && gap <= off * 1.01, "the gap of {off} mm, not its tolerance: {note}");
+        assert!(note.contains("the edge from (10.000, 0.000, 0.000) to (10.000, 10.000, 0.000)"), "an edge of the wall: {note}");
+        assert_eq!(note.contains(advice), !held, "{note}");
+        assert_eq!(note.contains("; 4 of them by 3.33e-3 mm or more, too far for a part accurate to 0.00001 mm"), !held, "{note}");
+        // The advice is given where the kernel's check refuses the edges, and only there.
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(!held || check.is_valid(), "{off}: {check}");
+        let report = check.to_string();
+        assert_eq!(report.contains(relative), !held, "{off}: {report}");
+    }
 }
 
 /// One edge of a [`patch_sheet`]'s loop: the line between two points on the patch, or the curved
@@ -8678,6 +8831,11 @@ fn an_edge_refitted_at_its_own_pace_along_a_patch_boundary_is_read_without_the_p
     // Covered by the gap the proof found (a few micrometres), nowhere near the 0.16 mm at equal parameter.
     let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
     assert!(widest < 1e-3, "an edge tolerance of {widest} mm");
+    // A small fitted gap alone does not establish that the imported solid is valid.
+    // Check the reader's body before any later boolean or healing can change it.
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "refitted patch boundary: {report}");
 }
 
 /// `text` with the reference direction of every conical surface's placement turned about its axis by `angle`.
@@ -11467,4 +11625,65 @@ fn a_cavity_touching_a_face_along_a_line_in_pieces_keeps_the_face() {
         assert_eq!(count, 11, "cuts {cuts:?}");
         assert!((volume - 3880.0).abs() < 1e-6, "cuts {cuts:?}: {volume}");
     }
+}
+
+/// #35994: a cylinder of radius 15 and height 40 with a hole of radius 4 right across it, as
+/// Open CASCADE writes it: both rims of the hole are splines on both cylinders, whose pcurves
+/// the kernel makes ([`KernelTrims`]). Its sheets were healed first and their trims proved, which
+/// took most of the read, and the rims came in with 150 times the gap they have. The work is the
+/// kernel's own count of its checks for a stop, the same on every machine. The volume is the
+/// cylinder's less the two cylinders' common part, ∫ 4 √(r² − y²) √(R² − y²) dy across the hole.
+#[test]
+fn a_cross_hole_s_spline_rims_are_read_without_healing_its_faces() {
+    let (big, small, height) = (15.0_f64, 4.0_f64, 40.0_f64);
+    let n = 2000;
+    let slice = |k: i32| {
+        let at = (f64::from(k) + 0.5) * PI / f64::from(n) - FRAC_PI_2;
+        let (s, c) = (det::sin(at), det::cos(at));
+        4.0 * small * small * c * c * (big * big - small * small * s * s).sqrt()
+    };
+    let common = (0..n).map(slice).sum::<f64>() * PI / f64::from(n);
+    let ex = p21::parse(include_str!("../tests/fixtures/cylinder-cross-hole-occ.step")).unwrap();
+    let work = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+    let s = solidcore_ops::cancel::within(&work, || one_solid(&ex));
+    let (volume, report) = volume_and_check(&s);
+    let whole = PI * big * big * height - common;
+    assert!((volume - whole).abs() < 1e-6 * whole, "{volume} vs {whole}");
+    assert!(report.is_valid(), "{report}");
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    let polls = work.polls().unwrap();
+    // 1.98e-5 mm and 150,003 checks as it was; 2.0e-7 mm and 50,891 now.
+    assert!(widest < 1e-6, "{widest}");
+    assert!(polls < 100_000, "{polls}");
+}
+
+/// #35994: a torus with a hole through it at an angle, from a file with no pcurves. On the hole's
+/// cylinder the sheet taken as it is gives a rim whose pcurve lies on the edge but runs 0.11 mm
+/// ahead of it in one short span, and the edge came in 0.22 mm wide to cover that. The healed
+/// sheet's pcurve is the nearer one ([`solidcore_ops::pcurve::KernelTrims`]) and the edge stays as tight as it was. The
+/// solid is the one written.
+#[test]
+fn a_pcurve_that_runs_ahead_of_its_edge_is_made_from_the_healed_sheet() {
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    let torus = solidcore_ops::make_torus([0.0; 3], 682.680_231_867_409_4, 217.732_557_792_603_2).unwrap();
+    let corner = [65.933_653_554_030_03, 65.924_257_239_163_3, -2_932.680_231_867_409_5];
+    let hole = solidcore_ops::make_cylinder(corner, 134.030_618_066_052_77, 5_865.360_463_734_819).unwrap();
+    let axis = [-0.781_879_557_807_259, 0.623_429_512_521_764_7, 0.0];
+    hole.transform(&solidcore_ops::affine::rotation([0.0; 3], axis, 0.865_331_081_779_57).unwrap()).unwrap();
+    let cut = boolean(torus, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let written_volume = cut.mass_properties(1e-6).unwrap().volume;
+    let (record, _) = cut.to_record().unwrap();
+    let mut w = Writer::new();
+    crate::write::topology::brep(&mut GeomWriter::new(&mut w), &record, "drilled torus").unwrap();
+    let text = w.file("drilled torus", "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF");
+    assert!(!text.contains("PCURVE("), "the file has pcurves of its own");
+    let read = read_solids_with(&p21::parse(&text).unwrap(), &solidcore_ops::pcurve::KernelTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    let [s] = read.solids.as_slice() else { panic!("{} solids", read.solids.len()) };
+    let (volume, report) = volume_and_check(s);
+    assert!((volume - written_volume).abs() < 1e-6 * written_volume, "{volume} vs {written_volume}");
+    assert!(report.is_valid(), "{report}");
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    // 0.001 mm with the healed sheet, 0.22 mm with the sheet as it is.
+    assert!(widest < 2e-3, "{widest}");
 }
