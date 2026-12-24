@@ -359,6 +359,12 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
     solidcraft_kernel_solidcore::offset_on_face(body, face, from, distance, toward, tolerance)
 }
 
+/// [`solidcraft_kernel_solidcore::offset_on_face_alone`], marking the OffsetFaces operation's family used.
+pub fn offset_on_face_alone(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_on_face_alone(body, face, from, distance, toward, tolerance)
+}
+
 /// [`solidcraft_kernel_solidcore::offset_surface`], marking the OffsetFaces operation's family
 /// used: the faces picked by index moved along their normals and stitched
 /// ([`crate::surfaces::offset_faces`]), so a feature built on it (Frame Trim's cope to a surface

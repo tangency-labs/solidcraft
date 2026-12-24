@@ -385,6 +385,30 @@ fn the_picked_edges_offset_comes_first_in_a_chain() {
     assert!((total - (20.0 + 5.0 * PI)).abs() < 2e-3, "{total}");
 }
 
+/// On the face alone ([`offset_on_face_alone`]) nothing runs on: on the issue's sheet (#34046) the
+/// plane's bottom edge offset 5 is the line z = 5 over the plane, 20 long, where the offset that
+/// runs on has the quarter circle's 5 π too, and its left edge offset 25 is off the plane, refused,
+/// where the one that runs on has a line on the cylinder.
+#[test]
+fn an_offset_on_the_face_alone_does_not_run_on_across_a_smooth_edge() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
+    let on_plane = Vec3::new(10.0, 0.0, 2.0);
+    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
+    let total = |r: &FaceOffset| r.curves.iter().map(length).sum::<f64>();
+    let bottom = || OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0));
+    let on = offset_on_face(&body, plane, bottom(), 5.0, on_plane, TOL).unwrap();
+    assert!((total(&on) - (20.0 + 5.0 * PI)).abs() < 2e-3, "{on:?}");
+    let r = offset_on_face_alone(&body, plane, bottom(), 5.0, on_plane, TOL).unwrap();
+    assert_eq!(r.curves.len(), 1, "{r:?}");
+    assert!((total(&r) - 20.0).abs() < 1e-9 && !r.clipped && !continued(&r) && r.warnings.is_empty(), "{r:?}");
+    assert!(points(&r.curves[0], 16).iter().all(|p| (p.z - 5.0).abs() < 1e-9 && p.y.abs() < 1e-9 && p.x <= 20.0 + 1e-9), "{r:?}");
+    let left = || OffsetFrom::Edge(Vec3::new(0.0, 0.0, 5.0));
+    assert!(offset_on_face(&body, plane, left(), 25.0, on_plane, TOL).is_ok());
+    let off = offset_on_face_alone(&body, plane, left(), 25.0, on_plane, TOL);
+    assert!(off.as_ref().is_err_and(|e| e.to_string().contains("runs off the face everywhere")), "{off:?}");
+}
+
 /// An offset of an offset across a smooth edge (#34046): on the issue's sheet the plane's bottom
 /// edge offset 5 runs on round the quarter cylinder (the line z = 5 and the quarter circle R10 at
 /// z = 5). Offset again 3 from those curves, toward (10, 0, 9) on the plane, it is the line z = 8
