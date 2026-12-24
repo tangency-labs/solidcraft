@@ -2817,7 +2817,8 @@ pub(crate) fn midsurface_sheet_between(
         }
     };
     let (_, point) = nearest_on_face(&b.mesh(), face, p)?;
-    Some(FaceHit { body: at, face, point, verified: names.verified(face), on_point: false })
+    // The names of the walls tell, not the place: that is as certain as a face's own name.
+    Some(FaceHit { body: at, face, point, verified: true, on_point: point.dist(p) <= saved_point_tolerance(b) })
 }
 
 /// The sheet of a Midsurface saved as `name` (`F3:face:0`) at the point `p`, found by its walls:
