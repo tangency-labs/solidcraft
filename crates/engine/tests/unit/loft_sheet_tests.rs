@@ -181,6 +181,22 @@ fn a_turned_loft_whose_flat_floor_turns_round_saved_by_0_70_0_says_so_on_open() 
     assert!(matches!(volumes.as_slice(), [only] if (only - 101_625.02).abs() < 0.1), "the saved body is shown: {volumes:?}");
 }
 
+/// `loft-groove-floor-typed-0.71.0.sc` was saved by the SolidCraft 0.71.0 release CLI: the turned
+/// plate above with the corners of its three sketches typed to two decimals, so that the groove's
+/// floor turns a little from section to section. Its walls cross as they do there.
+#[test]
+fn a_loft_of_typed_corners_whose_flat_floor_turns_round_saved_by_0_71_0_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-groove-floor-typed-0.71.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(opened.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross")));
+    let volume = run(&mut opened, "inspect.measure", json!({"bodies": ["A"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 101_624.22).abs() < 0.1, "the saved body is shown: {volume}");
+}
+
 /// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
 /// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
 /// z = 1016). 0.69.0 spaced its sections by homogeneous control points, so lying at z = 1000 shrank
