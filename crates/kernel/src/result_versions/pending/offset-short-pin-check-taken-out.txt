@@ -1,1 +1,0 @@
-offset: a round put back by a face move that drops only a piece of a boss inside its band is not refused for it, as in 0.70.0 (#37101)
