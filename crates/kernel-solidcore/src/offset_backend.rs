@@ -667,7 +667,10 @@ fn flat_volume(sheet: &Body, wall: f64) -> Result<Option<f64>> {
     let Some(first) = (sheet.face_count() > 0).then(|| sheet.planar_face(0)).flatten() else { return Ok(None) };
     let normal = first.normal();
     let within = 1e-9 * (1.0 + sheet.size());
-    let level = |plane: solidcore_record::Plane| plane.normal().cross(normal).length() <= 1e-9 && first.height(plane.origin).abs() <= within;
+    let level = |plane: solidcore_record::Plane| {
+        let [at, facing, origin, along] = [plane.origin, plane.normal(), first.origin, normal].map(|v| [v.x, v.y, v.z]);
+        solidcore_ops::cap::is_square_plane_at_height(at, facing, origin, along, 0.0, within)
+    };
     if !(1..sheet.face_count()).all(|face| sheet.planar_face(face).is_some_and(level)) {
         return Ok(None);
     }
