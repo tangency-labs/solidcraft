@@ -151,6 +151,16 @@ fn failure_after(cause: SolidError) -> SolidError {
     keeping_cause(failure(), cause)
 }
 
+/// Temporary (#38216): whether this process runs the one test that prints how a G2 round past
+/// the chamfers of two notches is judged. Goes with the prints that ask it.
+#[must_use]
+pub fn prints_two_notch_round() -> bool {
+    std::env::args_os().any(|a| {
+        a.to_str()
+            .is_some_and(|a| a.ends_with("the_g2_round_of_two_notches_prints_how_it_is_judged"))
+    })
+}
+
 /// The initialized error-info members p3 reads or writes. Corner kinds use the
 /// shared upstream enum; the other numeric enum values are `SmFilletErrorType`,
 /// `SmFilStatus` and `SmFilletEdgeType`.
@@ -3586,6 +3596,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 if run.clear && run.into_material && access.geometry_generator_is_linear(solver)? {
                     end_fit = false;
                 }
+            }
+            if prints_two_notch_round() {
+                println!(
+                    "blend {index}: rails fit {}, ends fit {end_fit}, continued {continued}, into material {}",
+                    judged.fit, judged.into_material
+                );
             }
             if judged.fit && end_fit && !continued {
                 continue;

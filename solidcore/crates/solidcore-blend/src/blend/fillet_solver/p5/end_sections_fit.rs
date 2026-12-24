@@ -1258,6 +1258,16 @@ impl FilletSolver {
                                     }
                                 }
                             }
+                            if crate::blend::fillet_executive::p3::prints_two_notch_round() {
+                                println!(
+                                    "end at {v_point:?}, rail {ii}: section {:?}, meets the end face at {crossing:?}, fit {fit}",
+                                    solver
+                                        .solver()
+                                        .fsg
+                                        .as_ref()
+                                        .map(FilletSurfaceGenerator::fillet_surface_generator_type)
+                                );
+                            }
                         }
                         both = false;
                     }

@@ -3612,6 +3612,14 @@ impl FilletSession<'_> {
                         &mut meet_splits,
                     )?;
                 }
+                if crate::blend::fillet_executive::p3::prints_two_notch_round() {
+                    println!(
+                        "trim: sheet face {s:?} by face {f:?}: holds an edge {}, met across {}, creases {}",
+                        held.contains(&f),
+                        held_across.contains(&f),
+                        pieces.len() - before
+                    );
+                }
                 if pieces.len() > before {
                     // A face past a cliff meets the face the rail leaves (one the blend
                     // rolls on) at a sharp edge. One that runs on from it tangentially (a
