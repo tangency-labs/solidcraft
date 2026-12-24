@@ -1022,3 +1022,115 @@ fn a_cones_top_moved_past_its_tip_is_refused_naming_the_reach_of_its_flat() {
     assert!(ex.offset_faces(&mut k, &mut b, &[f], 40.0).is_err());
     assert!(ex.reason().contains("after 6.666 mm"), "{}", ex.reason());
 }
+
+/// The area of the disc of radius `r` about the origin that has x < `f` and y < `g`. With the
+/// corner (`f`, `g`) in the disc: the sector round from the flat y = g to x = f, and the two
+/// triangles on each side of the corner's line. With it outside, the flats cut off two segments
+/// that do not overlap.
+fn disc_in_corner(r: f64, f: f64, g: f64) -> f64 {
+    if f * f + g * g >= r * r {
+        return disc_behind(r, f) + disc_behind(r, g) - PI * r * r;
+    }
+    let sector = (PI - det::acos(f / r) + det::asin(g / r)) * r * r / 2.0;
+    sector + f * (r * r - f * f).sqrt() / 2.0 + g * (r * r - g * g).sqrt() / 2.0 + f * g
+}
+
+/// tangency-labs/solidcraft#38686: the cone of [`cut_cone`] flat at x = 5 and at y = 5. Its top's
+/// corner at (5, 5) leaves the cone at 25 - 0.3 z = 5 sqrt 2, 9.763 above the top. From there the
+/// cone comes back between the flats: six faces with the bottom, where the old move kept the
+/// corner sharp (24494.553 at 12 and 24898.918 at 16, too much).
+#[test]
+fn a_cones_top_moved_past_the_corner_of_two_flats_keeps_the_cone_between_them() {
+    let out = (25.0 - 50.0_f64.sqrt()) / 0.3;
+    let area = |z: f64| disc_in_corner(25.0 - 0.3 * z, 5.0, 5.0);
+    for d in [5.0, 9.0, 12.0, 16.0] {
+        let end = 50.0 + d;
+        let want = swept_area(0.0, out.min(end), area) + swept_area(out.min(end), end, area);
+        let mut k = Kernel::default();
+        let mut b = cut_cone(
+            &mut k,
+            &[
+                [5.0, -40.0, -5.0, 80.0, 80.0, 80.0],
+                [-40.0, 5.0, -5.0, 80.0, 80.0, 80.0],
+            ],
+        );
+        let (got, _) = plane_moved(&mut k, &mut b, 50.0, d);
+        assert!(near(got, want, 1e-8), "by {d}: {got}, want {want}");
+    }
+}
+
+/// tangency-labs/solidcraft#38686: the same cone flat at x = 5 with a hole of radius 2 about
+/// (5, 0), which the flat runs into: the top's edge on the flat ends on the hole at (5, 2) and
+/// (5, -2), and both corners leave the cone at 25 - 0.3 z = sqrt 29, 15.383 above the top. The
+/// flat ends there and the cone runs on to the hole. As the same part made at its full height.
+#[test]
+fn a_cones_top_moved_past_a_flat_that_cuts_a_hole_ends_on_the_hole() {
+    let mut k = Kernel::default();
+    let b = cut_cone(&mut k, &[[5.0, -40.0, -5.0, 80.0, 80.0, 80.0]]);
+    let drill = create_cylinder(&mut k, Point3::new(5.0, 0.0, -5.0), 2.0, 60.0).unwrap();
+    let mut b = boolean_difference(&mut k, b, drill).unwrap();
+    let (got, _) = plane_moved(&mut k, &mut b, 50.0, 17.0);
+    // the same part made at its full height
+    let mut whole = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 25.0, 4.9, 67.0).unwrap();
+    let beyond = create_box(&mut k, Point3::new(5.0, -40.0, -5.0), 80.0, 80.0, 80.0).unwrap();
+    whole = boolean_difference(&mut k, whole, beyond).unwrap();
+    let drill = create_cylinder(&mut k, Point3::new(5.0, 0.0, -5.0), 2.0, 80.0).unwrap();
+    let mut whole = boolean_difference(&mut k, whole, drill).unwrap();
+    let want = volume(&k, &mut whole);
+    assert!(near(got, want, 1e-8), "{got}, want {want}");
+}
+
+/// tangency-labs/solidcraft#38686: at the sunk floor of a tapered pocket with a post on it that a
+/// flat side runs into, the piece is not made: the move past the place is refused, naming how far
+/// the floor can go, where it was built wrong. The pocket's radius is 10 + 0.3 z, and the corners
+/// at (5, 2) and (5, -2) leave it at sqrt 29, 15.383 below the floor.
+#[test]
+fn a_pockets_floor_with_a_post_moved_past_its_corner_is_refused_naming_the_reach() {
+    let mut k = Kernel::default();
+    let block = create_box(&mut k, Point3::new(-40.0, -40.0, -30.0), 80.0, 80.0, 80.0).unwrap();
+    let plug = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 25.0, 50.0).unwrap();
+    let beyond = create_box(&mut k, Point3::new(5.0, -40.0, -5.0), 80.0, 80.0, 80.0).unwrap();
+    let plug = boolean_difference(&mut k, plug, beyond).unwrap();
+    let post = create_cylinder(&mut k, Point3::new(5.0, 0.0, -5.0), 2.0, 80.0).unwrap();
+    let plug = boolean_difference(&mut k, plug, post).unwrap();
+    let mut b = boolean_difference(&mut k, block, plug).unwrap();
+    let f = top_at(&b, 0.0);
+    let mut ex = OffsetFacesExecutive::new();
+    assert!(ex.offset_faces(&mut k, &mut b, &[f], -16.0).is_err());
+    assert!(ex.reason().contains("after 15.382 mm"), "{}", ex.reason());
+}
+
+/// tangency-labs/solidcraft#38686: the cone of [`cut_cone`] with a notch past x = 4 and y = 3,
+/// whose corner leaves the cone at 25 - 0.3 z = 5, 16.67 above the top, and with a slot past
+/// x = 4 from y = -3 to 3, whose two corners do so there too. Each top moves from 50 to 70: above
+/// that place the whole disc. The notch is the disc less itself behind either flat; the slot is
+/// what two such notches, at y = 3 and at y = -3, do not share.
+#[test]
+fn a_cones_top_moved_past_a_notch_or_a_slot_closes_over_it() {
+    let whole = |r: f64| PI * r * r;
+    // past x = 4 and y = 3, and past x = 4 with y between -3 and 3
+    let notch = |r: f64| {
+        whole(r) - disc_behind(r, 4.0) - disc_behind(r, 3.0) + disc_in_corner(r, 4.0, 3.0)
+    };
+    let slot = |r: f64| whole(r) - disc_behind(r, 4.0) - 2.0 * notch(r);
+    let out = 20.0 / 0.3;
+    let cone = swept_area(0.0, 70.0, |z| whole(25.0 - 0.3 * z));
+    for (what, cut, gone) in [
+        (
+            "a notch",
+            [4.0, 3.0, -5.0, 80.0, 80.0, 80.0],
+            swept_area(0.0, out, |z| notch(25.0 - 0.3 * z)),
+        ),
+        (
+            "a slot",
+            [4.0, -3.0, -5.0, 80.0, 6.0, 80.0],
+            swept_area(0.0, out, |z| slot(25.0 - 0.3 * z)),
+        ),
+    ] {
+        let mut k = Kernel::default();
+        let mut b = cut_cone(&mut k, &[cut]);
+        let (got, _) = plane_moved(&mut k, &mut b, 50.0, 20.0);
+        let want = cone - gone;
+        assert!(near(got, want, 1e-8), "{what}: {got}, want {want}");
+    }
+}

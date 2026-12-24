@@ -16,8 +16,18 @@
 //! is taken here (outward beside a convex edge, inward beside a concave one); the other way F
 //! is only trimmed, and the local operation does that.
 //!
+//! **The same at a corner** (solidcraft#38686). Where such an edge ends on another flat side, or on
+//! a hole, instead of on G, that corner of M runs along the two sides' common line, or curve, and
+//! can leave G before the edge closes: from there G lies between the two sides, on an edge M
+//! did not have ([`corner_leaves`]). For two flats the corner's path is straight and G's
+//! equation along it a quadratic in `s`; for a flat and a hole it is followed in steps, to where
+//! it leaves G or a leaning flat leaves the hole, whichever is first. It
+//! counts only for a G that is cut off at its ends, not one that runs smoothly into the flats
+//! beside it (a block's rounded corner), which goes no further round. An inward corner, of a notch
+//! or a slot, counts the same: from there the notch no longer reaches M.
+//!
 //! **What is built.** The part of space M sweeps: the cone between M's two places, cut by the
-//! planes of all M's flat sides, less the round holes through M and the pins on it that reach its
+//! planes of all M's flat sides (a notch's together, as one block), less the round holes through M and the pins on it that reach its
 //! new place (it closes over a pin that ends or is cut into before that). It is joined to the body where
 //! M moves out and cut from it where M moves in, and the joins it leaves on the sides are taken
 //! out. M must be covered by the piece's own end exactly: a piece of either left over means
@@ -29,15 +39,16 @@
 
 use super::{
     face_across, face_edges, keep, put, FollowedBlendMark, OffsetFacesExecutive,
-    OffsetFacesRefusal, MARK_FAR, MARK_NEAR, MARK_PIECE,
+    OffsetFacesRefusal, MARK_FAR, MARK_NEAR, MARK_PIECE, TANGENCY_TOL_DEG,
 };
 use crate::blend::feature_executive::remove_patch_rims;
-use crate::boolean::api_brep::{boolean_difference, boolean_union};
+use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use crate::error::{EntityRef, Result};
 use crate::geom::attribute::Attribute;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::offset::offset_executive::consumed;
 use crate::primitive::api_primitives::{create_box_on, create_cone_on, create_cylinder_on};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
@@ -181,12 +192,85 @@ fn leaves_at(
     if under.is_nan() || under < 0.0 {
         return None;
     }
+    first_zero(g, h, e, under, distance)
+}
+
+/// The zero of `g + 2 h s + e s^2` nearest to 0 with the sign of `distance`, `under` being
+/// `h^2 - e g`, not negative.
+fn first_zero(g: f64, h: f64, e: f64, under: f64, distance: f64) -> Option<f64> {
     // (the root of larger size first, so neither is lost to cancellation)
     let q = -(h + under.sqrt().copysign(h));
     [g / q, q / e]
         .into_iter()
         .filter(|s| s.is_finite() && s * distance > 0.0)
         .min_by(|x, y| x.abs().total_cmp(&y.abs()))
+}
+
+/// How many steps the corner between a flat side and a hole is followed in.
+const CORNER_STEPS: u32 = 64;
+
+/// How far the plane `m`, moved as in [`leaves_at`], can go before its corner `at` between the
+/// flat side `flat` and `other` leaves `round`, which it is inside of, or before `flat` leaves
+/// the hole `other` and the corner is gone. `None` where neither happens.
+fn corner_leaves(
+    round: &Round,
+    m: consumed::Plane,
+    flat: consumed::Plane,
+    other: &Beside,
+    at: Vec3,
+    distance: f64,
+) -> Option<f64> {
+    match other {
+        Beside::Flat(second) => {
+            // along both flats, one unit of `m`'s own way
+            let line = flat.normal.cross(second.normal);
+            let rise = line.dot(m.normal);
+            if rise.abs() <= ALONG {
+                return None;
+            }
+            let way = line * (1.0 / rise);
+            let (g, h, e) = (round.value(at), round.slope(at, way), round.form(way, way));
+            let under = h * h - e * g;
+            if under.is_nan() || under < 0.0 {
+                return None;
+            }
+            first_zero(g, h, e, under, distance)
+        }
+        Beside::Round(hole) => {
+            let u = m.normal.cross(flat.normal).unitize().ok()?;
+            let lean = m.normal.dot(flat.normal);
+            let w = (m.normal - flat.normal * lean) * (1.0 / (1.0 - lean * lean));
+            let a = hole.form(u, u);
+            let start = hole.slope(at, u);
+            if a.is_nan() || a <= ALONG || start == 0.0 {
+                return None;
+            }
+            // whether the corner, on the same end of the hole's chord, is still in the round
+            // (not a number where the flat has left the hole)
+            let inside = |s: f64| {
+                let p = at + w * s;
+                let b = hole.slope(p, u);
+                let under = b * b - a * hole.value(p);
+                let x = (under.sqrt().copysign(start) - b) / a;
+                round.value(p + u * x) <= 0.0
+            };
+            let step = distance / f64::from(CORNER_STEPS);
+            let first = (1..=CORNER_STEPS)
+                .map(|i| step * f64::from(i))
+                .find(|&s| !inside(s))?;
+            let (mut within, mut past) = (first - step, first);
+            for _ in 0..60 {
+                let middle = 0.5 * (within + past);
+                if inside(middle) {
+                    within = middle;
+                } else {
+                    past = middle;
+                }
+            }
+            Some(past)
+        }
+        Beside::Other => None,
+    }
 }
 
 /// The ends and the middle of edge `e`, with how far they may be from the edge's own faces.
@@ -205,6 +289,25 @@ fn points(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<([Vec3; 3], f64)>> {
         [vertex::point(b, s)?, middle, vertex::point(b, t)?],
         slack,
     )))
+}
+
+/// The block past the plane `flat` on its side `out`, over all of a piece that lies within `reach`
+/// of `middle`; `None` where the plane passes the piece by.
+fn block_beyond(
+    k: &mut Kernel,
+    out: Vec3,
+    flat: consumed::Plane,
+    middle: Vec3,
+    reach: f64,
+) -> Result<Option<Brep>> {
+    let away = (flat.origin - middle).dot(out);
+    if away >= reach {
+        return Ok(None);
+    }
+    let z = frame(middle + out * away, out, across(out))?;
+    let corner = z.origin() - (z.x_axis() + z.y_axis()) * (2.0 * reach);
+    let z = frame(corner, out, z.x_axis())?;
+    create_box_on(k, &z, 4.0 * reach, 4.0 * reach, 4.0 * reach).map(Some)
 }
 
 /// The side of the plane `flat` all of `outline` lies on: -1 behind it, 1 in front of it, or
@@ -241,6 +344,40 @@ struct Rim {
     stays: bool,
     /// How far in front of the plane the edges of a round face across lie.
     heights: Vec<f64>,
+}
+
+/// A corner of the moved plane between the flat side `flat` and `other`.
+struct Corner<'a> {
+    flat: consumed::Plane,
+    other: &'a Beside,
+    at: Vec3,
+    /// The other end of the plane's edge on `flat`, and of the one on `other`.
+    far: Vec3,
+    next_far: Vec3,
+}
+
+impl Corner<'_> {
+    /// Whether it is an inward corner of two flat sides, a notch's, that a move in the direction
+    /// of the sign of `distance` carries on: each edge runs off on the empty side of the other.
+    fn is_notch(&self, distance: f64, slack: f64) -> bool {
+        let Beside::Flat(second) = self.other else {
+            return false;
+        };
+        let beyond = |flat: consumed::Plane, x: Vec3| {
+            (x - flat.origin).dot(flat.normal) * 1.0_f64.copysign(distance) > slack
+        };
+        beyond(self.flat, self.next_far) && beyond(*second, self.far)
+    }
+}
+
+/// Where the moved plane's outline changes on its way ([`Outline::leaves`]).
+struct Leaves {
+    /// How far the plane can go before that.
+    after: f64,
+    /// The round beside it that the piece it sweeps is made of.
+    round: Round,
+    /// Whether it is a corner that leaves it, or a flat side that leaves a hole.
+    corner: bool,
 }
 
 /// The moved plane's outline, as read from the body.
@@ -312,10 +449,25 @@ impl Outline {
     }
 
     /// The nearest place short of `distance` where the plane leaves a flat side it carries on,
-    /// and the round it leaves it on.
-    fn leaves(&self, distance: f64) -> Option<(f64, Round)> {
+    /// or a corner of it on such a side leaves the round beside it.
+    fn leaves(&self, distance: f64) -> Option<Leaves> {
         let outline = self.all_points();
-        let mut first: Option<(f64, Round)> = None;
+        let mut first: Option<Leaves> = None;
+        let mut nearer = |after: f64, round: Round, corner: bool| {
+            if after.abs() < distance.abs()
+                && first.as_ref().is_none_or(|x| after.abs() < x.after.abs())
+            {
+                first = Some(Leaves {
+                    after,
+                    round,
+                    corner,
+                });
+            }
+        };
+        // (the flat carried on past the edge, not trimmed)
+        let carried = |flat: consumed::Plane| {
+            side_of(&outline, flat, self.slack).is_some_and(|side| side * distance < 0.0)
+        };
         for rim in &self.rims {
             let Beside::Flat(flat) = rim.beside else {
                 continue;
@@ -332,21 +484,130 @@ impl Outline {
             if round.distance(from).max(round.distance(to)) > self.slack {
                 continue;
             }
-            // the flat carried on past the edge, not trimmed
-            let carried =
-                side_of(&outline, flat, self.slack).is_some_and(|side| side * distance < 0.0);
-            if !carried {
+            if !carried(flat) {
                 continue;
             }
             let middle = from + (to - from) * 0.5;
             let Some(s) = leaves_at(&round, self.plane, flat, middle, distance) else {
                 continue;
             };
-            if s.abs() < distance.abs() && first.is_none_or(|(x, _)| s.abs() < x.abs()) {
-                first = Some((s, round));
+            nearer(s, round, false);
+        }
+        for round in self.rounds_round_it() {
+            for corner in self.corners() {
+                let (flat, other, at) = (corner.flat, corner.other, corner.at);
+                let both = match other {
+                    Beside::Flat(second) => {
+                        (carried(flat) && carried(*second)) || corner.is_notch(distance, self.slack)
+                    }
+                    _ => carried(flat),
+                };
+                if !both || round.value(at) >= 0.0 || round.distance(at) <= self.slack {
+                    continue;
+                }
+                if let Some(s) = corner_leaves(&round, self.plane, flat, other, at, distance) {
+                    nearer(s, round, true);
+                }
             }
         }
         first
+    }
+
+    /// The corners between a flat side and another side, flat or round, that stay.
+    fn corners(&self) -> impl Iterator<Item = Corner<'_>> {
+        self.rims.iter().enumerate().flat_map(move |(i, rim)| {
+            let [from, _, to] = rim.points;
+            let ends = [(rim.ends[0], from, to), (rim.ends[1], to, from)];
+            ends.into_iter().flat_map(move |(v, at, far)| {
+                self.rims.iter().enumerate().filter_map(move |(j, next)| {
+                    let Beside::Flat(flat) = rim.beside else {
+                        return None;
+                    };
+                    let meet = i != j && v.is_some() && next.ends.contains(&v);
+                    let next_far = next.points[if next.ends[0] == v { 2 } else { 0 }];
+                    (meet && rim.stays && next.stays).then_some(Corner {
+                        flat,
+                        other: &next.beside,
+                        at,
+                        far,
+                        next_far,
+                    })
+                })
+            })
+        })
+    }
+
+    /// The rounds beside the plane that stay, hold all of its outline, and meet the flats
+    /// beside them at an angle.
+    fn rounds_round_it(&self) -> Vec<Round> {
+        let outline = self.all_points();
+        let normal = self.plane.normal;
+        let mut found = Vec::new();
+        for rim in &self.rims {
+            let Beside::Round(round) = rim.beside else {
+                continue;
+            };
+            let within = |x: &Vec3| round.value(*x) <= 0.0 || round.distance(*x) <= self.slack;
+            // whether the flat across a corner runs on from the round's own direction there
+            let smooth = |corner: Corner<'_>| {
+                let here = matches!(corner.other, Beside::Round(_))
+                    && round.distance(corner.at) <= self.slack;
+                let out = corner.at - round.origin;
+                let out = out - round.axis * out.dot(round.axis);
+                let (a, b) = (normal.cross(out), normal.cross(corner.flat.normal));
+                let limit = det::sin(TANGENCY_TOL_DEG.to_radians());
+                here && a.cross(b).length() <= limit * a.length() * b.length()
+            };
+            if rim.stays && outline.iter().all(within) && !self.corners().any(smooth) {
+                found.push(round);
+            }
+        }
+        found
+    }
+
+    /// The flat sides that have the outline on both sides of them, those that run on from one
+    /// another together: each a notch, a slot or a hole with flat walls. No two of one lie on one
+    /// plane.
+    fn notches(&self) -> Vec<Vec<consumed::Plane>> {
+        let outline = self.all_points();
+        let mut left: Vec<(consumed::Plane, &Rim)> = self
+            .rims
+            .iter()
+            .filter_map(|rim| match rim.beside {
+                Beside::Flat(flat) if side_of(&outline, flat, self.slack).is_none() => {
+                    Some((flat, rim))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut found = Vec::new();
+        while let Some(first) = left.pop() {
+            let mut chain = vec![first];
+            let mut at = 0;
+            while let Some(&(_, rim)) = chain.get(at) {
+                let meets = |other: &Rim| {
+                    let mut ends = other.ends.iter().flatten();
+                    ends.any(|v| rim.ends.contains(&Some(*v)))
+                };
+                let (next, rest) = left.into_iter().partition(|(_, other)| meets(other));
+                chain.extend::<Vec<_>>(next);
+                left = rest;
+                at += 1;
+            }
+            let mut flats: Vec<consumed::Plane> = Vec::new();
+            for (flat, rim) in chain {
+                let on = |p: &consumed::Plane| {
+                    let off = |x: &Vec3| (*x - p.origin).dot(p.normal).abs();
+                    rim.points.iter().all(|x| off(x) <= self.slack)
+                        && p.normal.cross(flat.normal).length() <= ALONG
+                };
+                if !flats.iter().any(on) {
+                    flats.push(flat);
+                }
+            }
+            found.push(flats);
+        }
+        found
     }
 
     /// The piece of space the plane sweeps as it moves by `distance`, inside `round`, its ends
@@ -408,7 +669,8 @@ impl Outline {
                 Beside::Other => return Ok(None),
                 Beside::Flat(flat) => {
                     let Some(side) = side_of(&outline, flat, self.slack) else {
-                        return Ok(None);
+                        // (a notch's: cut below, with the others of the notch)
+                        continue;
                     };
                     let off = |p: &consumed::Plane| {
                         p.normal.cross(flat.normal).length() * reach
@@ -418,16 +680,11 @@ impl Outline {
                         continue;
                     }
                     cut.push(flat);
-                    // a block on the far side of the flat, over all of the piece there
-                    let out = flat.normal * -side;
-                    let away = (flat.origin - middle).dot(out);
-                    if away >= reach {
+                    let Some(block) = block_beyond(k, flat.normal * -side, flat, middle, reach)?
+                    else {
                         continue;
-                    }
-                    let z = frame(middle + out * away, out, across(out))?;
-                    let corner = z.origin() - (z.x_axis() + z.y_axis()) * (2.0 * reach);
-                    let z = frame(corner, out, z.x_axis())?;
-                    create_box_on(k, &z, 4.0 * reach, 4.0 * reach, 4.0 * reach)?
+                    };
+                    block
                 }
                 Beside::Round(other) => {
                     if rim.points.iter().all(|&x| round.distance(x) <= self.slack) {
@@ -458,6 +715,25 @@ impl Outline {
             };
             piece = boolean_difference(k, piece, tool)?;
         }
+        for notch in self.notches() {
+            // what lies past every one of its flats
+            let mut tool: Option<Brep> = None;
+            let mut empty = false;
+            for flat in notch {
+                let out = flat.normal * 1.0_f64.copysign(distance);
+                let Some(block) = block_beyond(k, out, flat, middle, reach)? else {
+                    empty = true;
+                    break;
+                };
+                tool = Some(match tool {
+                    Some(tool) => boolean_intersection(k, tool, block)?,
+                    None => block,
+                });
+            }
+            if let (Some(tool), false) = (tool, empty) {
+                piece = boolean_difference(k, piece, tool)?;
+            }
+        }
         for f in crate::topology::brep::p1::faces(&piece, None)? {
             let face = Some(EntityRef::Face(f));
             if !FollowedBlendMark::has(&piece, face, MARK_NEAR)
@@ -473,13 +749,14 @@ impl Outline {
 
 impl OffsetFacesExecutive {
     /// (not in the fork, solidcraft#38156) The move by `distance` of the one plane `moved`
-    /// past the place where it leaves a flat side: the piece of space it sweeps joined to the
-    /// body, or cut from it. False, and `b` as it was, for a move that is not one.
+    /// past the place where it leaves a flat side, or a corner of it a round one: the piece of
+    /// space it sweeps joined to the body, or cut from it. False, and `b` as it was, for a move
+    /// that is not one.
     ///
     /// # Errors
     ///
     /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`], naming how far the face can move,
-    /// where the plane leaves a flat side and the piece cannot be made or does not fit, or
+    /// where there is such a place and the piece cannot be made or does not fit, or
     /// other faces move too; those of the topology queries.
     pub(super) fn move_past_flat(
         &mut self,
@@ -489,25 +766,28 @@ impl OffsetFacesExecutive {
         distance: f64,
         tol: f64,
     ) -> Result<bool> {
-        let mut first: Option<(f64, FaceId, Outline, Round)> = None;
+        let mut first: Option<(FaceId, Outline, Leaves)> = None;
         for &f in moved {
             let Some(outline) = Outline::of(k, b, f, moved, tol)? else {
                 continue;
             };
-            if let Some((s, round)) = outline.leaves(distance) {
-                if first.as_ref().is_none_or(|(x, ..)| s.abs() < x.abs()) {
-                    first = Some((s, f, outline, round));
+            if let Some(found) = outline.leaves(distance) {
+                if first
+                    .as_ref()
+                    .is_none_or(|(.., x)| found.after.abs() < x.after.abs())
+                {
+                    first = Some((f, outline, found));
                 }
             }
         }
-        let Some((leaves, face, outline, round)) = first else {
+        let Some((face, outline, leaves)) = first else {
             return Ok(false);
         };
         if !crate::topology::brep::p2::is_manifold_solid(b)? {
             return Ok(false);
         }
         let cause = if moved.len() == 1 {
-            match Self::join_swept(k, b, face, &outline, &round, distance) {
+            match Self::join_swept(k, b, face, &outline, &leaves.round, distance) {
                 Ok(true) => return Ok(true),
                 Ok(false) => None,
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -517,11 +797,16 @@ impl OffsetFacesExecutive {
             None
         };
         // (rounded down, so that the distance named is one the face can move)
-        let most = (leaves.abs() * 1000.0).floor() / 1000.0;
+        let most = (leaves.after.abs() * 1000.0).floor() / 1000.0;
+        let what = if leaves.corner {
+            "the outline of the face changes"
+        } else {
+            "the face stops reaching a flat side"
+        };
         Err(self.refuse_after(
             OffsetFacesRefusal::Unsupported,
             &format!(
-                "the face stops reaching a flat side after {most} mm, and the part cannot be built past there; move it by less"
+                "{what} after {most} mm, and the part cannot be built past there; move it by less"
             ),
             None,
             cause,

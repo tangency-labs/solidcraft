@@ -852,6 +852,14 @@ it and by the pins on it that reach its new place (it closes over a shorter one)
 leans against the cone's axis, one with a side of another kind, several faces moved together, and a
 move past the cone's own tip are refused, naming that distance.
 
+The same is done where a corner of the plane, between two flats or between a flat and a hole, leaves
+the cone before the edge closes: the cone then comes back between the two sides. A corner of two
+flats runs along their common line, so where it leaves is again the zero of a quadratic; one of a
+flat and a hole is followed in steps, and so is a leaning flat that leaves the hole. A round corner
+that runs smoothly into the flats beside it does not count: it reaches no further round.
+An inward corner counts too: a notch, a slot or a hole with flat walls is cut from the piece as one
+block, and ends where the plane has left it.
+
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
 pull moves each control point radially, keeping its parameters. The hinge, the lean and a cone's
