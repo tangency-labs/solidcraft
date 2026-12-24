@@ -548,3 +548,53 @@ fn a_triangle_with_two_corners_at_one_point_is_measured_as_its_segment() {
     let q = closest_on_triangle(Vec3::new(4.0, 3.0, 0.0), e, e, e);
     assert_eq!(q, e, "three corners at one point are that point");
 }
+
+/// On a thin triangle the areas that weigh its corners cancel when taken as differences of
+/// products. `p` lies in the first triangle, so it is its own nearest point; the differences
+/// put the answer 0.0027 away, farther than a second triangle that passes 0.001 above `p`.
+#[test]
+fn a_point_in_a_thin_triangle_is_its_own_nearest_point() {
+    let p = Vec3::new(0.7, 3e-8, 0.0);
+    let thin = [Vec3::ZERO, Vec3::X, Vec3::new(1.5, 1e-7, 0.0)];
+    let above = [(-1.0, -1.0), (2.0, -1.0), (0.5, 2.0)].map(|(x, y)| Vec3::new(x, y, 0.001));
+    for k in 0..3 {
+        let from = |t: [Vec3; 3]| closest_on_triangle(p, t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+        assert!(from(thin).dist(p) < 1e-12, "{:?}", from(thin));
+        assert!(
+            from(thin).dist(p) < from(above).dist(p),
+            "the face `p` lies on wins"
+        );
+    }
+}
+
+/// Triangles from thin down to corners in one line but for rounding, in a direction whose
+/// coordinates do round, and points over them at height `h`, whose distance is therefore `h`.
+/// With length `l`, width `w` and rounding `e`, the point found inside is off by about `e l² / w`
+/// and the nearest edge by at most `w`. The smaller of the two is at most `l √e`, 1.5e-7 here.
+#[test]
+fn the_nearest_point_of_a_triangle_holds_as_it_thins_to_a_line() {
+    let u = Vec3::new(3.0, 5.0, 7.0) * (1.0 / 83f64.sqrt());
+    let v = Vec3::new(5.0, -3.0, 0.0) * (1.0 / 34f64.sqrt());
+    let w = u.cross(v);
+    let origin = Vec3::new(0.1, 0.2, 0.3);
+    let at = |x: f64, y: f64, z: f64| origin + u * x + v * y + w * z;
+    let bound = 10.0 * f64::EPSILON.sqrt();
+    for width in [1.0, 1e-3, 1e-6, 1e-8, 1e-10, 1e-13, 0.0] {
+        let [a, b, c] = [at(0.0, 0.0, 0.0), at(10.0, 0.0, 0.0), at(4.0, width, 0.0)];
+        for h in [0.0, 1e-3, 1.0, 30.0] {
+            for i in 1..100 {
+                let x = f64::from(i) * 0.1;
+                let top = width * (x / 4.0).min((10.0 - x) / 6.0);
+                let p = at(x, 0.5 * top, h);
+                for [a, b, c] in [[a, b, c], [b, c, a], [c, a, b], [a, c, b]] {
+                    let q = closest_on_triangle(p, a, b, c);
+                    let off = q.dist(p) - h;
+                    assert!(
+                        off.abs() < bound,
+                        "width {width}, over {x} at {h}: {q:?} is {off} off"
+                    );
+                }
+            }
+        }
+    }
+}
