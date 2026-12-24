@@ -8278,3 +8278,21 @@ fn a_spline_edge_dipping_into_a_box_is_cut_or_refused() {
         Err(e) => assert!((got - whole).abs() < 1e-4, "refused ({e}), yet the plate is {got}"),
     }
 }
+
+/// #38422: a ball of radius 300 sunk 0.00001 mm into a plate joins it, as in 0.71.0. The two cross
+/// in one small circle, 0.0775 mm in radius, and stay within the tolerance of each other in it. The
+/// join holds both volumes, 4/3 pi 300³ = 113097335.529 and 1200 x 1200 x 300 = 432000000, less a
+/// cap of under 1e-7 mm³.
+#[test]
+fn a_ball_sunk_a_hair_into_a_plate_joins_it() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.sphere", json!({"center": [0, 0, 0], "radius": 300, "operation": "new", "body_name": "P"})),
+        ("solid.box", json!({"corner": [-600, -600, 299.99999], "length": 1200, "width": 1200, "height": 300, "operation": "new", "body_name": "Z"})),
+        ("solid.combine", json!({"target": "P", "tools": ["Z"], "operation": "join"})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let (got, expected) = (volume(&s, "P"), 545_097_335.529);
+    assert!((got - expected).abs() < 1e-6 * expected, "{got}, expected {expected}");
+}

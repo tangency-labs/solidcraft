@@ -1140,8 +1140,8 @@ What the port does today:
   rest of it too). It takes the class of the point a hundred intersection tolerances off the
   other surface on its own side. The faces past the bands are read by the radial sector, whose
   held steps triple: the step that leaves a band before the surfaces part is halved back towards
-  the last one on every face (`Overstep`, `query/edge.rs`), and only faces that part nowhere
-  before a face ends are read as one surface. Where two faces are still taken for one, each
+  the last one on every face where one of the two faces is a torus (`Overstep`,
+  `query/edge.rs`), and only faces that part nowhere before a face ends are read as one surface. Where two faces are still taken for one, each
   one's edges are dropped onto the other's surface, and an edge farther from it than ten
   tolerances is skipped. The torus's seam circle is on the sphere at its two ends and up to 160
   mm away between them (radii 300 and 80), and its drop spent the work limit where the circle

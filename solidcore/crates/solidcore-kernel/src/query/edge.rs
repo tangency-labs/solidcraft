@@ -594,6 +594,16 @@ fn on_exact_surface(brep: &Brep, eu: EdgeuseId) -> Result<bool> {
         .is_some_and(analytic_surface))
 }
 
+/// Whether the face surface of a loop edge use is a torus.
+fn on_torus(brep: &Brep, eu: EdgeuseId) -> Result<bool> {
+    let face = eu1::face(brep, eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without face"))?;
+    Ok(brep
+        .face(face)?
+        .surface
+        .as_ref()
+        .is_some_and(|s| matches!(s.kind(), crate::surface::surface::p2::SurfaceKind::Torus(_))))
+}
+
 /// Whether the faces of two loop edge uses may lie on different surfaces, so that their
 /// coincidence is read from where they part rather than from their angle near the edge:
 /// the definitions show the surfaces to differ
@@ -1127,6 +1137,10 @@ const OVERSTEP_HALVINGS: u32 = 8;
 /// holds the error too, and passing the tolerance somewhere before a face ends shows no parting:
 /// a twisted sweep's skinned arc wall and the cylinder it was swept along are one there. Its
 /// coincidence is read at the step that leaves the face.
+///
+/// And only where one of the two is a torus ([`on_torus`]), whose thin faces end at its seam. A
+/// ball sunk 1e-5 into a plate crosses it in one small circle, where the overlong step's reading
+/// is the right one and a halved step's leaves an edge of more than two faces.
 struct Overstep {
     /// The class the overlong step gave.
     reading: RadialSectorClass,
@@ -1377,7 +1391,7 @@ fn sector_classify(
             if let Some((reading, face_eu)) = coincident {
                 // (not upstream) a coincidence held back while the steps grew: the faces may
                 // part between the last step on them all and this one, where both surfaces are
-                // exact ([`Overstep`])
+                // exact and one is a torus ([`Overstep`])
                 let classify_brep = other_brep.as_deref().unwrap_or(&*brep);
                 if held
                     && !lamina_edge
@@ -1385,6 +1399,7 @@ fn sector_classify(
                     && !radial_left
                     && on_exact_surface(brep, face_eu)?
                     && on_exact_surface(classify_brep, classify_eu)?
+                    && (on_torus(brep, face_eu)? || on_torus(classify_brep, classify_eu)?)
                 {
                     let mut over = Overstep {
                         reading,
