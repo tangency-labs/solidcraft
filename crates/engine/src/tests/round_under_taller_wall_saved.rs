@@ -81,3 +81,48 @@ fn a_corner_round_ending_past_a_foot_round_refused_by_0_69_0_builds_when_opened(
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }
+
+/// The arm of #33644 as three joined bodies: 36 x 45 and 76 x 20, both 5 high, and a boss of radius 18
+/// and height 25 about the origin, its foot on the arm rounded 5. The inner corner (18, 25) is
+/// chamfered by 10.6972, which ends 0.015 past the point where the foot round starts, and the wall at
+/// y = 45, 76 x 5, is then moved out by 1. Every release up to 0.70.0 builds both.
+///
+/// The arm is `5 (1620 + 800 + 162 pi)`, the boss above it `20 * 324 pi`, the foot round
+/// 257.830087629585 (as in the design above), the chamfer `5 * 10.6972^2 / 2` and the moved wall 380.
+fn chamfered_past_a_foot_round_and_offset() -> f64 {
+    5.0 * (2420.0 + 162.0 * PI) + 20.0 * 324.0 * PI + 257.830087629585 + 2.5 * 10.6972 * 10.6972 + 380.0
+}
+
+#[test]
+fn a_wall_moves_after_a_corner_chamfer_just_past_a_foot_round() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-18, 0, 0], "length": 36, "width": 45, "height": 5, "operation": "new", "body_name": "A"})),
+        ("solid.box", json!({"corner": [-18, 25, 0], "length": 76, "width": 20, "height": 5, "operation": "new", "body_name": "B"})),
+        ("solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 18, "height": 25, "operation": "new", "body_name": "D"})),
+        ("solid.combine", json!({"target": "A", "tools": ["B", "D"], "operation": "join"})),
+        ("solid.fillet", json!({"edges": [[0, 18, 5]], "radius": 5})),
+        ("solid.chamfer", json!({"edges": [[18, 25, 2.5]], "distance": 10.6972})),
+        ("solid.offset_face", json!({"faces": [[0, 45, 2.5]], "distance": 1})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let want = chamfered_past_a_foot_round_and_offset();
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} against {want}", volume(&mut s));
+}
+
+/// The same steps saved by the SolidCraft 0.70.0 release
+/// (`corner-chamfer-past-a-foot-round-then-offset-0.70.0.sc`) open and rebuild with the wall moved.
+#[test]
+fn a_corner_chamfer_past_a_foot_round_and_an_offset_saved_by_0_70_0_rebuild() {
+    let want = chamfered_past_a_foot_round_and_offset();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/corner-chamfer-past-a-foot-round-then-offset-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), want) < 1e-9, "shown as saved: {} against {want}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(refused.is_empty(), "refused on rebuild: {refused:?}");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(rel(volume(&mut s), want) < 1e-9, "rebuilt: {} against {want}", volume(&mut s));
+}
