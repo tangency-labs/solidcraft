@@ -847,7 +847,7 @@ pub fn longest_side(k: &Kernel, breps: &[&Brep]) -> Result<f64> {
     for b in breps {
         match crate::query::api_queries::brep_bounding_box(k, b, false) {
             Ok(held) => {
-                longest = longest.max(held.x_length().max(held.y_length()).max(held.z_length()))
+                longest = longest.max(held.x_length().max(held.y_length()).max(held.z_length()));
             }
             Err(e) if e.is_cancelled() => return Err(e),
             Err(_) => {}
