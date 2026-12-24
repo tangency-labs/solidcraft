@@ -161,7 +161,7 @@ impl Row<'_> {
         match (self.record.constraint(), self.record.controls()) {
             (Some(constraint), _) => self.host.now.measured(constraint),
             (None, Some(controls)) => {
-                let status = reference_status(s, self.host.plane, &self.host.now, controls);
+                let status = reference_status(s, self.host.plane, || &self.host.now, controls);
                 references(controls).into_iter().map(|r| (r, status.clone())).collect()
             }
             (None, None) => Vec::new(),

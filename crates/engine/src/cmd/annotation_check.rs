@@ -200,7 +200,7 @@ fn reference_findings(
     record: &str,
 ) -> Vec<(CheckKind, String, String)> {
     let mut out = Vec::new();
-    if let Some((kind, why)) = kind_of(reference_status(s, plane, now, controls), "its reference") {
+    if let Some((kind, why)) = kind_of(reference_status(s, plane, || now, controls), "its reference") {
         out.push((kind, why, status_fix(kind, record)));
     } else if let ModelControls::Dimension { constraint } = controls
         && let Some(why) = not_a_size(s, plane, now, constraint)
