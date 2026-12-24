@@ -5391,13 +5391,23 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
     }
     let tears = |shape: &str| crate::sheet::BendReliefShape::parse(shape) == Some(crate::sheet::BendReliefShape::Tear);
-    if f.kind.is_sheet()
-        && (matches!(&f.kind, FeatureKind::SheetFlange { bend_relief_shape: Some(own), .. } if tears(own))
-            || doc.sheet.rules.iter().any(|r| tears(&r.bend_relief_shape)))
-    {
-        // Saved sheets with a tear bend relief predating its cut stopping where the plate does
-        // (#39416) rebuild once: the flat they keep holds the flange's free side as a cut too.
-        "sheet-tear-along-the-outline-39416".hash(&mut h);
+    let slit = match &f.kind {
+        FeatureKind::SheetFlange { bend_relief_shape, edges, .. } => {
+            edges.iter().any(|e| !e.segments.is_empty()) || bend_relief_shape.as_deref().is_some_and(tears)
+        }
+        FeatureKind::SheetBase { rule, .. }
+        | FeatureKind::SheetContour { rule, .. }
+        | FeatureKind::SheetConvert { rule, .. }
+        | FeatureKind::SheetSurfaceConvert { rule, .. }
+        | FeatureKind::SheetRecognize { rule, .. } => tears(&doc.sheet_rule(rule.as_deref()).bend_relief_shape),
+        _ => false,
+    };
+    if slit {
+        // Saved sheets whose flat is cut with no width, by a tear bend relief (the rule of the
+        // sheet, or a flange's own) or between the segments of a split edge, predating the cut
+        // leaving out what the outline holds already (#39416) rebuild once, with the features
+        // after them: the flat they keep holds a flange's free side, or a hole's, as a cut too.
+        "sheet-slit-along-the-outline-39416".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
