@@ -557,8 +557,8 @@ fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
 }
 
 /// #37253: a design the first build that stores the names saved without them is looked at again, and
-/// one it saved with them is left alone, with nothing said. So is one with the later record alone
-/// (#38829): that step may be one made after the join nobody looked at.
+/// one it saved with them is left alone, with nothing said. One with the later record
+/// alone says what to check (#38829): that step may be one made after the join nobody looked at.
 #[test]
 fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them() {
     let dir = tempfile::tempdir().unwrap();
