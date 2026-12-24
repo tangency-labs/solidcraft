@@ -206,7 +206,7 @@ pub(crate) fn hold_moved(app: &mut SolveApp, at: Pos2) -> bool {
 
 /// Before the frame: do the jobs of this frame's pen buttons, and take out the mouse buttons the
 /// platform made of a button with a job. Nothing at all without a job.
-pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
+pub(crate) fn apply(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput) {
     let jobs: Vec<(usize, PenButton, PenJob)> =
         PenButton::ALL.iter().enumerate().filter_map(|(slot, &button)| Some((slot, button, job(app, button)?))).collect();
     let wheel_open = crate::pen_wheel::is_open(app);
@@ -316,7 +316,9 @@ pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
     raw.events.extend(out);
     let modifiers = state.modifiers;
     for job in run {
-        crate::space_mouse::run_button_job(app, &job, modifiers, raw);
+        if !crate::space_mouse::behind_card(ctx, &job) {
+            crate::space_mouse::run_button_job(app, &job, modifiers, raw);
+        }
     }
 }
 
