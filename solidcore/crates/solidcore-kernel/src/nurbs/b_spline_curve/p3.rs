@@ -618,6 +618,11 @@ pub(crate) struct EdgeEnds {
     /// uses lies on a plane, excluding edges supported entirely by multiple planes
     /// (whose intersection is a line; coplanar faces use `faces_tangent`).
     pub bounds_plane: bool,
+    /// Not in the fork (tangency-labs/solidcraft#38974): where the edge's faces lie on
+    /// exactly one plane and one cylinder whose axis the plane crosses, the smallest radius
+    /// of curvature of their section, `R |n . a|` (`section_radius` in the edge check);
+    /// `None` for every other edge.
+    pub section_radius: Option<f64>,
 }
 
 /// Whether end `end` (0: the start, 1: the end) of `curve` is a zero-speed tangent
@@ -3203,6 +3208,28 @@ impl BSplineCurve {
                                 let hi = domain.max() - max2(stretch[1], 0.0);
                                 let mut c =
                                     radius_clears_on_surface(k, self, surface, lo, hi, radius_tol)?;
+                                // Not upstream (tangency-labs/solidcraft#38974): on an edge
+                                // between a plane and a cylinder the exact curve is their
+                                // section, an ellipse that turns as tightly as `R |n . a|`
+                                // at its ends ([`EdgeEnds::section_radius`]). A plane a
+                                // hair off the axis puts that below the tolerance, which
+                                // grows with the long ellipse's size while the radius does
+                                // not: the trim is held to half the section's own smallest
+                                // radius instead, still certified over the whole trim. A
+                                // corner turns tighter than any positive radius, so it is
+                                // still refused; half leaves room for a trim that follows
+                                // the section to its fit, not exactly.
+                                let floor = ovr
+                                    .edge_ends
+                                    .and_then(|edge| edge.section_radius)
+                                    .map(|rho| 0.5 * rho);
+                                if let Some(floor) = floor {
+                                    if !c && floor < radius_tol {
+                                        c = radius_clears_on_surface(
+                                            k, self, surface, lo, hi, floor,
+                                        )?;
+                                    }
+                                }
                                 // the zero-speed stretches: on the surface, at least half
                                 // the growth line they stand for
                                 for (end, &len) in stretch.iter().enumerate() {
@@ -5126,6 +5153,7 @@ mod tests {
             interval: Extent1d::from_raw(interval.0, interval.1),
             faces_tangent: [Ok(faces_tangent), Ok(faces_tangent)],
             bounds_plane: false,
+            section_radius: None,
         }
     }
 
@@ -5172,6 +5200,7 @@ mod tests {
                 Ok(true),
             ],
             bounds_plane: false,
+            section_radius: None,
         };
         assert!(c
             .assert_valid_on_edge(&k, None, true, ObjectKey(7), None, Some(&unported))
@@ -5282,6 +5311,7 @@ mod tests {
         // nor on a planar face's boundary
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         assert!(!is_zero_speed_tangent_end(&c, 0, EFF_ZERO, Some(&planar)).unwrap());
@@ -5384,6 +5414,7 @@ mod tests {
         );
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         let failures = edge_failed_tests(&Kernel::default(), &c, Some(&planar));
@@ -5413,6 +5444,7 @@ mod tests {
         ]);
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         let failures = |trim: &BSplineCurve| {
@@ -5443,6 +5475,7 @@ mod tests {
         let k = Kernel::default();
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         let c = zero_speed_end_curve();
@@ -5451,6 +5484,7 @@ mod tests {
         assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
         let inner = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.25, 1.0), false)
         };
         assert_eq!(edge_failed_tests(&k, &c, Some(&inner)), vec![3, 14]);
@@ -5464,6 +5498,7 @@ mod tests {
             assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
             let longer = EdgeEnds {
                 bounds_plane: true,
+                section_radius: None,
                 ..ends((0.0, 1.25), false)
             };
             assert_eq!(

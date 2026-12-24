@@ -273,7 +273,73 @@ pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
             faces_tangent_at(k, b, e, interval.max()),
         ],
         bounds_plane: bounds_plane(b, e)?,
+        section_radius: section_radius(b, e)?,
     })
+}
+
+/// Not in the fork (tangency-labs/solidcraft#38974): where the faces of the edge's uses
+/// lie on exactly one plane (unit normal `n`) and one cylinder (radius `R`, unit axis
+/// `a`, semi-angle exactly 0) and the plane crosses the axis (`n . a` not 0), the
+/// smallest radius of curvature of the plane's section of the cylinder: `R |n . a|`.
+///
+/// The section is an ellipse with semi-axes `R` and `R / |n . a|` (a plane at the angle
+/// `θ` to the axis, `|n . a| = |cos θ|`, stretches the circle by `1 / |n . a|` across
+/// the axis), and an ellipse with semi-axes `b <= a_e` has its smallest radius of
+/// curvature `b^2 / a_e` at the ends of its major axis (Goldman, "Curvature formulas for
+/// implicit curves and surfaces", *Computer Aided Geometric Design* 22, 2005, the plane
+/// curve's curvature from its implicit equation), so every arc of the section turns no
+/// tighter than `R^2 / (R / |n . a|) = R |n . a|`. A plane nearly parallel to the axis
+/// gives a long, thin ellipse whose ends turn very tightly: their radius is that small,
+/// and so is the edge's curve there.
+///
+/// `None` for any other set of faces, a cone, a frame whose axes are not finite or of
+/// zero length, and a plane parallel to the axis (`n . a` of 0: two lines, no ends).
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn section_radius(b: &Brep, e: EdgeId) -> Result<Option<f64>> {
+    let mut normal = None;
+    let mut cylinder = None;
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(f) = eu1::face(b, eu)? else {
+            continue;
+        };
+        match b.face(f)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Plane(plane)) => {
+                let n = plane.is_planar().1;
+                let same = normal.is_some_and(|m: crate::math::Vec3| m.cross(n).length() == 0.0);
+                if normal.is_some() && !same {
+                    return Ok(None);
+                }
+                normal = Some(n);
+            }
+            Some(SurfaceKind::Cone(cone)) if cone.semi_angle_deg() == 0.0 => {
+                let axis = cone.rev().position.z_axis();
+                let radius = cone.base_radius().abs();
+                if cylinder.is_some_and(|(a, r): (crate::math::Vec3, f64)| {
+                    a.cross(axis).length() != 0.0 || r != radius
+                }) {
+                    return Ok(None);
+                }
+                cylinder = Some((axis, radius));
+            }
+            Some(_) => return Ok(None),
+            None => {}
+        }
+    }
+    let (Some(n), Some((a, radius))) = (normal, cylinder) else {
+        return Ok(None);
+    };
+    let (ln, la) = (n.length(), a.length());
+    // (written to accept: a NaN fails)
+    let usable = ln > 0.0 && la > 0.0 && ln.is_finite() && la.is_finite() && radius.is_finite();
+    if !usable {
+        return Ok(None);
+    }
+    let cos = (n.dot(a) / (ln * la)).abs();
+    let rho = radius * cos;
+    Ok((rho > 0.0 && rho.is_finite()).then_some(rho))
 }
 
 /// Whether the edge bounds a planar outline, excluding an edge supported entirely

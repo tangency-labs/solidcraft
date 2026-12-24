@@ -32,6 +32,22 @@
 //!
 //! The piece clears the tolerance where that lower bound is at least it.
 //!
+//! **A rational trim** `c = (X / w, Y / w)` (`X`, `Y`, `w` the homogeneous trim, a
+//! polynomial of degree `p` on a knot span) composes the same way once the surface's
+//! Taylor terms are multiplied through by `w`: with the surface piece of degree
+//! `(P, Q)` about `(u0, v0)`,
+//! `H(c) = sum H_ab (X / w - u0)^a (Y / w - v0)^b = w^-(P+Q) sum H_ab (X - u0 w)^a
+//! w^(P-a) (Y - v0 w)^b w^(Q-b)`, and the same factor `w^-(P+Q)` divides `W(c)`, so the
+//! sums without it are a homogeneous image `(Q, W)` of the same point, polynomials in `s`
+//! as above, and every bound after it is unchanged (the radius and the speed are those of
+//! `g = Q / W`, whatever factor `Q` and `W` share). `W` is then `w^(P+Q)` times the
+//! surface's weight at `c`: positive where both are, and the bound's `W_lo > 0` checks it.
+//! The differences `x_i - u0 w_i` are taken control by control before the sum, as the
+//! polynomial trim's derivatives are summed about a control ([`homogeneous_piece`]).
+//! MEASURED (tangency-labs/solidcraft#38974): the exact trims of a plane a hair off a
+//! cylinder's axis, a conic's quadratic arc and the cylinder's own rational quartic, were
+//! never certified before this.
+//!
 //! **The speed** (test 11, [`speed_clears_on_surface`]) is bounded from the same
 //! composition: `|g'| >= (N . n)_lo / (|n| W_hi^2)` in `s`, and in the trim's own
 //! parameter `t = m + h s` the speed is that over `h` (rounded up, so the quotient is a
@@ -71,13 +87,13 @@
 //! **Rounding.** Every coefficient is computed in rounded interval arithmetic
 //! ([`Ivl`]): the surface's homogeneous control points and a non-rational trim's control
 //! points enter exactly (`Nurbs::of` and `NurbsCurve::of` copy them; a weight 1 multiplies
-//! exactly), the basis functions' derivatives are rounded intervals ([`ders_basis`]), and so
+//! exactly; a rational trim's `x_i - u0 w_i` is rounded), the basis functions' derivatives are rounded intervals ([`ders_basis`]), and so
 //! is every sum and product after them. A NaN or an infinite bound clears nothing.
 //!
 //! Deviations: not upstream. No recursion: a queue of pieces, at most
 //! [`MAX_PIECES`] enclosed and each halved at most [`MAX_HALVINGS`] times; cancellation is
-//! polled once per piece. A rational trim and a trim on a procedural blend (whose NURBS
-//! net only approximates its positions) are not certified (the caller reports as before).
+//! polled once per piece. A trim on a procedural blend (whose NURBS net only approximates
+//! its positions) is not certified (the caller reports as before).
 //! A trim the bound fails to clear costs every piece the budget allows (up to
 //! [`MAX_PIECES`] enclosures) before the solution is reported, unless the image is
 //! certified to miss the bound at the middle of a piece that does not clear
@@ -126,8 +142,8 @@ type Poly = Vec<Ivl>;
 /// radius of curvature of at least `tol` at every parameter of `[lo, hi]` (from either side
 /// of a knot of the trim or of the surface): certified as the module docs describe.
 ///
-/// `false` (not certified: the caller reports as before) for a rational trim, a trim or
-/// surface without a NURBS form, a procedural blend (its net only approximates it), a
+/// `false` (not certified: the caller reports as before) for a trim or surface without a
+/// NURBS form, a procedural blend (its net only approximates it), a
 /// piece that does not clear or whose range runs off the surface's knots after
 /// [`MAX_HALVINGS`] halvings, more than [`MAX_PIECES`] pieces, or a bound that is not
 /// finite.
@@ -210,10 +226,8 @@ fn image_clears(
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(false),
     };
-    let polynomial = curve.pw.chunks(4).all(|c| c.get(3) == Some(&1.0));
-    if !polynomial {
-        return Ok(false);
-    }
+    // a rational trim is composed in homogeneous form (the module docs' "A rational
+    // trim"); `NurbsCurve::of` refuses a weight that is not positive
     // a knot of full multiplicity inside the trim can carry a tangent jump (a C0 corner)
     // that the pieces, cut at the knots, never see: not certified unless its two tangents
     // are certified parallel (a corner has a radius of 0; its speed on either side is
@@ -564,6 +578,10 @@ fn piece_clears(curve: &NurbsCurve, net: &Nurbs, a: f64, b: f64, bound: ImageBou
     let gap = if b - m > m - a { b - m } else { m - a };
     let h = Ivl::from(round_up(gap));
     let span_t = span(&curve.u, curve.p, curve.n, m);
+    let rational = curve.pw.chunks(4).any(|c| c.get(3) != Some(&1.0));
+    if rational {
+        return rational_piece_clears(curve, net, span_t, m, h, bound);
+    }
     // Not upstream (tangency-labs/solidcraft#26442): the derivatives are summed about the
     // control point at the nearer end of the trim, which is where a zero-speed end's stretch
     // lies. A trim far from its parameter origin has controls of the size of that distance,
@@ -611,13 +629,123 @@ fn piece_clears(curve: &NurbsCurve, net: &Nurbs, a: f64, b: f64, bound: ImageBou
     }
     for &ku in &us {
         for &kv in &vs {
-            let verdict = patch_clears(net, ku, kv, &cu, &cv, ur, vr, bound, h);
+            let piece = TrimPiece::Polynomial { cu: &cu, cv: &cv };
+            let verdict = patch_clears(net, ku, kv, &piece, ur, vr, bound, h);
             if verdict != Verdict::Clears {
                 return verdict;
             }
         }
     }
     Verdict::Clears
+}
+
+/// [`piece_clears`] for a rational trim, composed in homogeneous form (the module docs' "A
+/// rational trim"): the piece's (u, v) range is what the quotient of its homogeneous
+/// coefficients' ranges and its span's control points share ([`piece_range`]), and each
+/// surface piece it meets is composed about its own `(u0, v0)` ([`patch_clears`]).
+fn rational_piece_clears(
+    curve: &NurbsCurve,
+    net: &Nurbs,
+    span_t: usize,
+    m: f64,
+    h: Ivl,
+    bound: ImageBound,
+) -> Verdict {
+    let Some([cx, cy, cw]) = homogeneous_piece(curve, span_t, m, h, [0.0, 0.0]) else {
+        return Verdict::Halve;
+    };
+    // (written to accept: a NaN fails) the weight is positive over the piece
+    let positive = lower_bound(&cw) > 0.0;
+    if !positive {
+        return Verdict::Halve;
+    }
+    let weight = range(&cw);
+    let taylor = (range(&cx) / weight, range(&cy) / weight);
+    let Some((ur, vr)) = piece_range(curve, span_t, taylor) else {
+        return Verdict::Halve;
+    };
+    let (Some(us), Some(vs)) = (
+        spans_met(&net.u, net.p, net.nu, ur),
+        spans_met(&net.v, net.q, net.nv, vr),
+    ) else {
+        return Verdict::Halve;
+    };
+    if us.len() * vs.len() > MAX_PATCHES {
+        return Verdict::Halve;
+    }
+    let piece = TrimPiece::Rational {
+        curve,
+        span: span_t,
+        m,
+    };
+    for &ku in &us {
+        for &kv in &vs {
+            let verdict = patch_clears(net, ku, kv, &piece, ur, vr, bound, h);
+            if verdict != Verdict::Clears {
+                return verdict;
+            }
+        }
+    }
+    Verdict::Clears
+}
+
+/// One piece of the trim as [`patch_clears`] composes it.
+enum TrimPiece<'a> {
+    /// A polynomial trim's power coefficients in `s`.
+    Polynomial {
+        /// `u(s)`.
+        cu: &'a Poly,
+        /// `v(s)`.
+        cv: &'a Poly,
+    },
+    /// A rational trim's knot span `span` about the parameter `m`, its homogeneous
+    /// coefficients taken about each surface piece's `(u0, v0)` ([`homogeneous_piece`]).
+    Rational {
+        /// The trim.
+        curve: &'a NurbsCurve,
+        /// Its knot span.
+        span: usize,
+        /// The piece's middle.
+        m: f64,
+    },
+}
+
+/// The power coefficients in `s` (`t = m + h s`) of the homogeneous trim on its knot span
+/// `k`, taken about the point `about`: `X - about_u w`, `Y - about_v w` and `w`, each
+/// control's difference `x_i - about_u w_i` taken before the sum (so a control at `about`
+/// enters as an exact zero), the basis functions' derivatives at `m` in rounded intervals
+/// ([`ders_basis`]), the coefficient of `s^d` the `d`-th derivative times `h^d / d!`. The
+/// homogeneous trim is a polynomial of degree `p` on the span, so the coefficients are
+/// exact but for rounding. `None` where a control is missing or a coefficient is not finite.
+fn homogeneous_piece(
+    curve: &NurbsCurve,
+    k: usize,
+    m: f64,
+    h: Ivl,
+    about: [f64; 2],
+) -> Option<[Poly; 3]> {
+    let nb = ders_basis(&curve.u, k, curve.p, Ivl::from(m), curve.p);
+    let mut out = [Poly::new(), Poly::new(), Poly::new()];
+    let mut scale = Ivl::from(1.0);
+    for (d, row) in nb.iter().enumerate() {
+        if d > 0 {
+            scale = scale * h / Ivl::from(d as f64);
+        }
+        let mut acc = [Ivl::from(0.0); 3];
+        for (j, &n) in row.iter().enumerate() {
+            let i = (k + j).checked_sub(curve.p)?;
+            let x = Ivl::from(*curve.pw.get(4 * i)?);
+            let y = Ivl::from(*curve.pw.get(4 * i + 1)?);
+            let w = Ivl::from(*curve.pw.get(4 * i + 3)?);
+            acc[0] = acc[0] + n * (x - Ivl::from(about[0]) * w);
+            acc[1] = acc[1] + n * (y - Ivl::from(about[1]) * w);
+            acc[2] = acc[2] + n * w;
+        }
+        for (o, a) in out.iter_mut().zip(acc) {
+            o.push(a * scale);
+        }
+    }
+    out.iter().flatten().all(|x| x.is_finite()).then_some(out)
 }
 
 /// The control point (as `x, y, z`) at the end of the polynomial `curve` that the parameter
@@ -647,20 +775,25 @@ fn nearer_end_control(curve: &NurbsCurve, m: f64) -> Option<[f64; 3]> {
 /// so a trim whose control points lie within the surface's knots has no piece that passes
 /// them by the rounding of its coefficients.
 ///
-/// `None` where the span has no control points, one of their weights is not 1 (the
-/// homogeneous coordinates are then not the point's), or the two ranges share nothing.
+/// A rational trim's control points are `x_i / w_i` (in rounded intervals; a weight of 1
+/// divides exactly): with positive weights its piece is still a convex combination of
+/// them (Piegl and Tiller, *The NURBS Book*, section 4.2).
+///
+/// `None` where the span has no control points, one of their weights is not positive, or
+/// the two ranges share nothing.
 fn piece_range(curve: &NurbsCurve, k: usize, taylor: (Ivl, Ivl)) -> Option<(Ivl, Ivl)> {
     let mut hull: Option<(Ivl, Ivl)> = None;
     for i in k.checked_sub(curve.p)?..=k {
-        let (x, y, w) = (
-            Ivl::from(*curve.pw.get(4 * i)?),
-            Ivl::from(*curve.pw.get(4 * i + 1)?),
-            *curve.pw.get(4 * i + 3)?,
-        );
-        let polynomial = w == 1.0;
-        if !polynomial {
+        let w = *curve.pw.get(4 * i + 3)?;
+        // (written to accept: a NaN fails)
+        let positive = w > 0.0;
+        if !positive {
             return None;
         }
+        let (x, y) = (
+            Ivl::from(*curve.pw.get(4 * i)?) / Ivl::from(w),
+            Ivl::from(*curve.pw.get(4 * i + 1)?) / Ivl::from(w),
+        );
         hull = Some(hull.map_or((x, y), |(u, v)| (u.hull(x), v.hull(y))));
     }
     let (hu, hv) = hull?;
@@ -702,7 +835,8 @@ fn spans_met(knots: &[f64], p: usize, n: usize, x: Ivl) -> Option<Vec<usize>> {
 }
 
 /// Whether the bound clears its tolerance with the surface's polynomial piece `(ku, kv)`
-/// composed with the trim piece `(cu, cv)` (power coefficients in `s`; `ur`, `vr` their
+/// composed with the trim piece `piece` (power coefficients in `s`, or a rational trim's
+/// homogeneous ones, as the module docs' "A rational trim" composes them; `ur`, `vr` its
 /// ranges; `h` the piece's half-length rounded up, `t = m + h s`): [`Verdict::Clears`],
 /// or where it does not, [`Verdict::Refuted`] if the surface piece's closed (u, v) box
 /// holds the enclosure of the trim's point at `s = 0` and [`middle_refutes`] there, else
@@ -712,8 +846,7 @@ fn patch_clears(
     net: &Nurbs,
     ku: usize,
     kv: usize,
-    cu: &Poly,
-    cv: &Poly,
+    piece: &TrimPiece<'_>,
     ur: Ivl,
     vr: Ivl,
     bound: ImageBound,
@@ -796,10 +929,20 @@ fn patch_clears(
         }
         out
     };
-    let (du, dv) = (
-        powers(&shifted(cu, u0), net.p),
-        powers(&shifted(cv, v0), net.q),
-    );
+    // u - u0 and v - v0 (homogeneous for a rational trim: X - u0 w, Y - v0 w, and w)
+    let (base_u, base_v, weight) = match piece {
+        TrimPiece::Polynomial { cu, cv } => (shifted(cu, u0), shifted(cv, v0), None),
+        TrimPiece::Rational { curve, span, m } => {
+            let Some([x, y, w]) = homogeneous_piece(curve, *span, *m, h, [u0, v0]) else {
+                return Verdict::Halve;
+            };
+            (x, y, Some(w))
+        }
+    };
+    let (du, dv) = (powers(&base_u, net.p), powers(&base_v, net.q));
+    // w^(p - a) w^(q - b): the image of a rational trim is H(X / w, Y / w) times
+    // w^(p + q), the same point
+    let wp = weight.as_ref().map(|w| powers(w, net.p.max(net.q)));
     // the homogeneous image (Q about s0, W)
     let mut q: [Poly; 3] = [Poly::new(), Poly::new(), Poly::new()];
     let mut w = Poly::new();
@@ -808,7 +951,13 @@ fn patch_clears(
             let (Some(pa), Some(pb)) = (du.get(a), dv.get(b)) else {
                 return Verdict::Halve;
             };
-            let basis = mul(pa, pb);
+            let mut basis = mul(pa, pb);
+            if let Some(wp) = &wp {
+                let (Some(wa), Some(wb)) = (wp.get(net.p - a), wp.get(net.q - b)) else {
+                    return Verdict::Halve;
+                };
+                basis = mul(&basis, &mul(wa, wb));
+            }
             for ((qe, &he), &se) in q.iter_mut().zip(hab.iter()).zip(s0.iter()) {
                 let coeff = he - Ivl::from(se) * hab[3];
                 add_into(qe, &basis, coeff);
@@ -820,8 +969,18 @@ fn patch_clears(
         return Verdict::Clears;
     }
     // the trim's point at the piece's middle, enclosed
-    let (Some(&pu), Some(&pv)) = (cu.first(), cv.first()) else {
+    let (Some(&bu), Some(&bv)) = (base_u.first(), base_v.first()) else {
         return Verdict::Halve;
+    };
+    let (pu, pv) = match (piece, weight.as_ref().and_then(|w| w.first())) {
+        (TrimPiece::Rational { .. }, Some(&w0)) => {
+            (bu / w0 + Ivl::from(u0), bv / w0 + Ivl::from(v0))
+        }
+        (TrimPiece::Polynomial { cu, cv }, _) => match (cu.first(), cv.first()) {
+            (Some(&pu), Some(&pv)) => (pu, pv),
+            _ => return Verdict::Halve,
+        },
+        (TrimPiece::Rational { .. }, None) => return Verdict::Halve,
     };
     // (written to accept: a NaN fails)
     let on_patch = pu.lo >= u_a && pu.hi <= u_b && pv.lo >= v_a && pv.hi <= v_b;
