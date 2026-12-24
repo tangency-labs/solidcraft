@@ -4330,6 +4330,55 @@ fn a_loft_between_circles_that_neither_folds_nor_pinches_is_as_it_was() {
     assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
 }
 
+/// A square bore half as wide as the square block round it, both on the same three planes, the
+/// block's middle moving far sideways. Each wall alone is a sound one that leans as its
+/// neighbours have it, but they lean by different amounts there, and between the planes the bore
+/// ran out of the block by over a third of the block's size. Now both stand square to the middle
+/// plane: every slice is a mix `(1 - q) a + q b` of the two sections beside it, `q = t^2 (3 - 2 t)`,
+/// at the height that starts at 1 times the even rise at an outer plane and passes the inner one
+/// at 2.4 times (the root of the steepest slope there is more, for block and bore). The bore
+/// takes a quarter of the area of every slice, so the volume is 3/4 of the integral of
+/// `(2 h)^2 dz`, `h` the block's half side.
+#[test]
+fn a_loft_s_bore_stays_inside_its_block_between_sections() {
+    rig_fixes();
+    // Each plane's height, the block's middle along x there and its half side.
+    for sections in [
+        [[0.0, 0.0, 12.0], [3.0, 9.0, 3.0], [6.0, -15.0, 3.0]],
+        [[0.0, 0.0, 20.0], [2.0, 10.0, 4.0], [4.0, -10.0, 3.0]],
+    ] {
+        let loops: Vec<Vec<Curve>> = sections
+            .iter()
+            .map(|&[z, x, h]| {
+                let mut both = square(x - h, -h, 2.0 * h, z);
+                both.extend(square(x - 0.5 * h, -0.5 * h, h, z));
+                both
+            })
+            .collect();
+        let b = loft(&loops, 3, true).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let mut truth = 0.0;
+        for (i, lean) in [(0, [1.0, 2.4]), (1, [2.4, 1.0])] {
+            let ([z0, _, h0], [z1, _, h1]) = (sections[i], sections[i + 1]);
+            let slab = |t: f64| {
+                let u = 1.0 - t;
+                let q = t * t * (3.0 - 2.0 * t);
+                let rise =
+                    6.0 * t * u + lean[0] * u * (1.0 - 3.0 * t) - lean[1] * t * (2.0 - 3.0 * t);
+                3.0 * (h0 + q * (h1 - h0)).powi(2) * rise * (z1 - z0)
+            };
+            let steps = 1000;
+            for j in 0..steps {
+                let at = |j: f64| slab(j / f64::from(steps));
+                let j = f64::from(j);
+                truth += (at(j) + 4.0 * at(j + 0.5) + at(j + 1.0)) / (6.0 * f64::from(steps));
+            }
+        }
+        let v = b.volume(1e-9).unwrap();
+        assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+    }
+}
+
 /// A thin zigzag band of 142 corners on five planes, each section the same outline times its half
 /// width `h`. With every second corner left out the outline crosses itself 40 times, and a wall
 /// looked at so was taken for one that runs through itself. This one does not, and keeps the
