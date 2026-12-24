@@ -2057,7 +2057,7 @@ fn network_sources(
 pub fn boundary_notice(note: &kernel::BoundaryNote) -> String {
     match note {
         kernel::BoundaryNote::Eased { label, strength } => format!(
-            "Boundary Surface: the tangent across {label} is shortened to strength {strength:.2}, \
+            "Boundary Surface: the tangent across {label} is shortened to strength {strength:.4}, \
              because at full length the surface would turn back over itself there"
         ),
         kernel::BoundaryNote::TurnsBack { label } => format!(

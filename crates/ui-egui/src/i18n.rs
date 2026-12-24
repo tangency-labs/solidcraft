@@ -1545,7 +1545,7 @@ mod tests {
         install();
         use solidcraft_engine::doc::boundary_notice;
         use solidcraft_engine::kernel::BoundaryNote;
-        // 0.75^5 = 0.2373, shown as 0.24
+        // 0.75^5 = 0.2373
         let eased = boundary_notice(&BoundaryNote::Eased { label: "U2".into(), strength: 0.237_304_687_5 });
         let turns = boundary_notice(&BoundaryNote::TurnsBack { label: "V1".into() });
         let message = format!("{eased}; {turns}");
@@ -1554,12 +1554,12 @@ mod tests {
             let locale = Locale::for_language(language);
             let expected = format!(
                 "{}; {}",
-                locale.format("diagnostic.boundary_side_eased", &[("side", "U2"), ("strength", "0.24")]),
+                locale.format("diagnostic.boundary_side_eased", &[("side", "U2"), ("strength", "0.2373")]),
                 locale.format("diagnostic.boundary_side_turns_back", &[("side", "V1")])
             );
             let translated = locale.diagnostic(&message);
             assert_eq!(translated, expected, "{language}");
-            assert!(!translated.contains("turn back") && translated.contains("0.24"), "{language}: {translated}");
+            assert!(!translated.contains("turn back") && translated.contains("0.2373"), "{language}: {translated}");
         }
         // a look-alike stays as it is
         let other = "Boundary Surface: the tangent across U2 is long";
