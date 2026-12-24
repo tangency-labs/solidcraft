@@ -127,6 +127,30 @@ pub const SIDES_CHAIN_TURN: f64 = crate::math::PI / 90.0;
 /// more is the same on every copy of the body.
 pub const SIDES_LEAN_APART: f64 = 1e-9;
 
+/// [`faces_along`] for a direction that was carried from one frame to another, whose last digits
+/// are not the same in every frame: the leans along `dir` as a unit vector, and where they differ
+/// by no more than [`SIDES_LEAN_APART`] both the first face's. Rounding then never says which face
+/// leans more: a near tie takes the edge's first face, as an exact one does.
+///
+/// # Errors
+/// As [`faces_along`]; [`SolidError::InvalidInput`] for a direction with no length.
+pub fn faces_along_steady(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    dir: Vec3,
+) -> Result<[(FaceId, f64); 2]> {
+    // By its largest component first, so that no square overflows or vanishes.
+    let largest = dir.x.abs().max(dir.y.abs()).max(dir.z.abs());
+    if !(largest > 0.0 && largest.is_finite()) {
+        return Err(invalid("the direction is finite and has a length"));
+    }
+    let scaled = Vec3::new(dir.x / largest, dir.y / largest, dir.z / largest);
+    let [(f0, l0), (f1, l1)] = faces_along(k, b, e, scaled * (1.0 / scaled.length()))?;
+    let apart = (l1 - l0).abs() > SIDES_LEAN_APART;
+    Ok([(f0, l0), (f1, if apart { l1 } else { l0 })])
+}
+
 /// The face of each of `edges` a two-sided chamfer's first size is along, `leans` each edge's
 /// two faces with how far each leans along the chooser's direction ([`faces_along`]), kept on
 /// one side along every tangent chain the edges make.
@@ -767,6 +791,59 @@ mod tests {
         );
         assert_ne!(leans[0].0, leans[1].0);
         assert!(faces_along(&k, &mut b, e, Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
+    }
+
+    /// The top front edge of a unit box again: its top leans z along a direction (0, -y, z), its
+    /// front y. At 45 degrees the two are alike, and a last digit either way leaves them so
+    /// (#38421); 44 and 46 degrees are no tie, and neither is a difference of 1e-8. A direction
+    /// of any length says the same, and one that is none is refused.
+    #[test]
+    fn a_direction_off_by_rounding_leaves_a_tie_a_tie() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let p = Vec3::new(0.5, 0.0, 1.0);
+        let e = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| edge_closest_point(&k, &b, e, p).unwrap().closest.distance < 1e-12)
+            .unwrap();
+        let up = faces_along(&k, &mut b, e, Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let top = if up[0].1 > up[1].1 { up[0].0 } else { up[1].0 };
+        let half = 0.5_f64.sqrt();
+        for (y, z) in [
+            (half, half),
+            (half, half + 3e-16),
+            (half + 3e-16, half),
+            (half + 1e-11, half),
+            (3.0, 3.0),
+            (1e300, 1e300),
+            (1e-300, 1e-300),
+        ] {
+            let [(f0, l0), (f1, l1)] =
+                faces_along_steady(&k, &mut b, e, Vec3::new(0.0, -y, z)).unwrap();
+            assert_eq!([f0, f1], [up[0].0, up[1].0], "{y} {z}");
+            assert!(l0 == l1 && (l0 - half).abs() < 1e-9, "{y} {z}: {l0} {l1}");
+        }
+        let (s, c) = (
+            det::sin(crate::math::PI * 44.0 / 180.0),
+            det::cos(crate::math::PI * 44.0 / 180.0),
+        );
+        for (y, z, top_leans_more) in [(s, c, true), (c, s, false), (half - 1e-8, half, true)] {
+            let leans = faces_along_steady(&k, &mut b, e, Vec3::new(0.0, -y, z)).unwrap();
+            let more = if leans[1].1 > leans[0].1 {
+                leans[1].0
+            } else {
+                leans[0].0
+            };
+            assert_eq!(more == top, top_leans_more, "{y} {z}: {leans:?}");
+        }
+        for bad in [0.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                faces_along_steady(&k, &mut b, e, Vec3::new(0.0, 0.0, bad)).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// [`sides_kept_along_chains`] carries a side on only where an edge runs on into the next:

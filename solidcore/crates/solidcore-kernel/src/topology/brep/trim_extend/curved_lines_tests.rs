@@ -553,6 +553,72 @@ fn assert_side_kept(k: &mut Kernel, on: &On, (b, f): (&Brep, FaceId), how: Conti
     assert!(out.brep.vertex_list().iter().any(on_side), "{how:?}");
 }
 
+/// The flat patch from (0, 0) to (10, 0) and (-10, 10): its far corner (0, 10), where the side
+/// x + y = 10 meets the side y = 10, is 135 degrees wide.
+fn leaning_patch() -> On {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let row = |x: f64| {
+        vec![
+            CPoint::new(x, 0.0, 0.0, 1.0),
+            CPoint::new(x - 10.0, 10.0, 0.0, 1.0),
+        ]
+    };
+    let net = [row(0.0), row(10.0)];
+    let knots = [0.0, 0.0, 10.0, 10.0];
+    let patch = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net, &knots, &knots);
+    On {
+        name: "leaning patch",
+        surface: Surface::from(patch.expect("a patch")),
+        at: Box::new(|x, y| Point3::new(x, y, 0.0)),
+        strip: Box::new(|d| d),
+    }
+}
+
+/// A side found passed only once another is continued is continued too. The edge from (7.5, 2) to
+/// (-0.1, 9.6) moves 2 to x + y = 9.5 + 2 sqrt 2, and the edge beside it, 1 up in 4, runs on
+/// 0.4 sqrt 2 up to it: past x + y = 10, then past y = 10 to 10.17. All of that is nearest to a
+/// point of the side x + y = 10 below the wide corner, so the first look tells that side alone.
+/// The sheet gains the trapezoid between the edge, 7.6 sqrt 2 long, and the moved one,
+/// 7.6 sqrt 2 + 0.8. A caller with another extension for the face is refused, as it was.
+#[test]
+fn a_side_told_only_past_another_is_continued_too() {
+    let mut k = Kernel::default();
+    let on = leaning_patch();
+    let (mut b, f) = on.face(
+        &mut k,
+        vec![
+            on.line([-1.0, 2.0], [7.5, 2.0]),
+            on.line([7.5, 2.0], [-0.1, 9.6]),
+            on.line([-0.1, 9.6], [-6.1, 8.1]),
+            on.line([-6.1, 8.1], [-1.0, 2.0]),
+        ],
+    );
+    let at = [3.7, 5.8];
+    let up = 0.4 * 2f64.sqrt();
+    let gain = 15.2 * 2f64.sqrt() + 0.8;
+    for how in [
+        Continuity::Natural,
+        Continuity::Tangent,
+        Continuity::Curvature,
+    ] {
+        let mut out = grown_by(&mut k, &on, (&b, f), at, 2.0, how);
+        assert_grown(&k, on.name, (&mut b, f), &mut out, gain, [4, 0]);
+        on.assert_corners(&out.brep, &[[4.0 * up - 0.1, 9.6 + up]]);
+        let e = on.edge(&k, &b, at[0], at[1]);
+        let beside = Neighbours {
+            all_carried: true,
+            ..Neighbours::default()
+        };
+        match extend_trim_keeping_on_surface(&mut k, &b, f, e, 2.0, how, beside) {
+            Err(SolidError::ExtendRefused { refusal, .. }) => {
+                assert_eq!(refusal, ExtendRefusal::PastContinuation, "{how:?}");
+            }
+            other => panic!("{how:?}: {:?}", other.map(|_| ())),
+        }
+    }
+}
+
 /// The surface of `on` continued 6 as itself past every side.
 fn continued(k: &Kernel, on: &On) -> Surface {
     grown(k, &on.surface, &BoxSide::ALL, Continuity::Natural, 6.0).expect("continued")
