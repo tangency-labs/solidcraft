@@ -79,9 +79,13 @@ fn a_join_of_a_wedge_at_a_shared_corner_refused_by_0_69_0_builds_when_its_design
 }
 
 /// #38144: `intersect-turned-box-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 0.6117 mm cube `P`
-/// intersected with a box turned about 6e-5 rad. 0.69.0 reported success and saved the whole cube;
-/// the two share only 0.0195786. Such a result is refused now (or right, once the intersection the
-/// boolean misses is found): the design opens with the cube as it was saved, and says so.
+/// intersected with a box `T` turned about 6e-5 rad (Combine1). 0.69.0 reported success and saved
+/// the whole cube; the two share only 0.0195786.
+///
+/// Combine1 is refused now, which leaves `P` as it was before it: the whole cube, the same shape as
+/// the saved body. So no body came out differently, and the design opens with the cube as saved. The
+/// note says that Combine1 no longer builds and that `T`, which it had used up, is left out. Undo
+/// shows `T` again.
 #[test]
 fn a_whole_cube_saved_by_0_69_0_as_an_intersection_opens_as_saved_with_a_note() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/intersect-turned-box-0.69.0.sc");
@@ -89,7 +93,14 @@ fn a_whole_cube_saved_by_0_69_0_as_an_intersection_opens_as_saved_with_a_note() 
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = [("P", 0.611_659_366_588_436_9_f64.det_powi(3), 6)];
     holds(&mut s, "shown as saved", &saved);
+    assert_eq!(refusal(&s, "Combine1"), None, "0.69.0 built it");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(refusal(&s, "Combine1").is_some(), "it is refused now");
+    assert!(said.contains("Combine1 built when this design was saved and no longer builds"), "{said}");
+    assert!(said.contains("T is left out") && !said.contains("came out differently"), "{said}");
     holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["P", "T"], "both operands, as the refused step leaves them");
 }
