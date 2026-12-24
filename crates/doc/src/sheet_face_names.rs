@@ -689,7 +689,7 @@ impl SurfaceSheet {
                 let lies = |g: &Seg2| [h.start(), h.point_at(0.5), h.end()].iter().all(|x| on_seg(g, *x, small));
                 let found = mapped.iter().find_map(|(d, g)| {
                     let g = lies(g).then_some(*g)?;
-                    Some((curves.find_all_along(d).into_iter().next()?, g))
+                    Some((curves.find_all_along(d, true).into_iter().next()?, g))
                 });
                 match found {
                     Some((curve, g)) => (*h, curve, Some(g)),

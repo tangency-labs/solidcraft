@@ -9,7 +9,7 @@
 use crate::prelude::*;
 use std::collections::BTreeSet;
 
-use cad_values::{Loop2, Region2, Seg2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 /// The loops of `regions` in profile order: each region's outer loop, then its holes.
 pub fn profile_loops(regions: &[Region2]) -> impl Iterator<Item = &Loop2> {
@@ -447,4 +447,57 @@ pub fn continues_straight(s: &Seg2, t: &Seg2) -> bool {
         && s.end().dist(t.start()) <= 1e-9 * (lu + lv)
         && u.dot(v) > 0.0
         && u.cross(v).abs() <= 1e-9 * lu * lv
+}
+
+/// Whether the drawn line `a`→`b` is taken as one of the lines merged into the straight segment
+/// `c`→`d` (the chord). `true` when the chord has a length and each of `a` and `b` lies off the
+/// line through `c` and `d` by no more than `turn` times the distance, measured along the chord,
+/// from that point's foot on the chord to the chord's nearer end (nothing where the foot falls
+/// outside the chord), plus a rounding allowance: 1e-10 times the square of the longest of the
+/// chord, the line and 1, over the chord's length. `false` for a chord of no length.
+pub fn merged_into_chord(a: Vec2, b: Vec2, c: Vec2, d: Vec2, turn: f64) -> bool {
+    let chord = d - c;
+    let l2 = chord.len2();
+    if l2.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return false;
+    }
+    let scale = chord.len().max((b - a).len()).max(1.0);
+    let near = |p: Vec2| {
+        // `along` and the cross product: the distance along the chord and the distance off its
+        // line, each times the chord's length.
+        let along = (p - c).dot(chord);
+        let reach = along.min(l2 - along).max(0.0);
+        chord.cross(p - c).abs() <= turn * reach + 1e-10 * scale * scale
+    };
+    near(a) && near(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_merged_into_a_chord_is_told_from_a_line_beside_it() {
+        // Two lines and the chord between their far ends; `middle` lies about 3.8e-8 off the chord.
+        let (right, middle, left) = (
+            Vec2::new(45., -43.94999999955),
+            Vec2::new(-2.8e-10, -43.949999961),
+            Vec2::new(-45., -43.9499999989),
+        );
+        assert!(merged_into_chord(right, middle, right, left, 1e-6));
+        assert!(merged_into_chord(left, middle, left, right, 1e-6));
+        // A line 5e-5 beside the chord (0,0)-(100,0), from 10 to 90 along it.
+        let (c, d) = (Vec2::new(0., 0.), Vec2::new(100., 0.));
+        assert!(!merged_into_chord(
+            Vec2::new(10., -0.00005),
+            Vec2::new(90., -0.00005),
+            c,
+            d,
+            1e-6
+        ));
+        // A line from the chord's start to a point 50 along it: 4e-5 off passes, 6e-5 off does not.
+        assert!(merged_into_chord(c, Vec2::new(50., 0.00004), c, d, 1e-6));
+        assert!(!merged_into_chord(c, Vec2::new(50., 0.00006), c, d, 1e-6));
+        assert!(!merged_into_chord(c, d, c, c, 1e-6));
+    }
 }

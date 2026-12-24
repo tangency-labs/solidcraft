@@ -525,8 +525,9 @@ impl ExactSketchCurves<'_> {
     /// were drawn over (four squares drawn edge to edge), or one a profile merged from collinear
     /// curves (the outline of several adjacent profiles extruded together), is drawn on all of
     /// them: the set is exact and fixed by the sketch, so its face is named by it (the first its
-    /// name, the others aliases) rather than not at all. Empty when it lies on none.
-    pub(crate) fn find_all_along(&self, generated: &Seg2) -> Vec<String> {
+    /// name, the others aliases) rather than not at all. With `chords`, a line merged into the
+    /// segment that lies a hair off it is one of them (#35622). Empty when it lies on none.
+    pub(crate) fn find_all_along(&self, generated: &Seg2, chords: bool) -> Vec<String> {
         if let Some(id) = self.find_along(generated) {
             return vec![id];
         }
@@ -537,10 +538,11 @@ impl ExactSketchCurves<'_> {
             let (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) = (*original, *generated) else { return false };
             let direction = b - a;
             let scale = direction.len().max((d - c).len()).max(1.);
-            if direction.len() <= 1e-12
-                || direction.cross(c - a).abs() > 1e-10 * scale * scale
-                || direction.cross(d - a).abs() > 1e-10 * scale * scale
-            {
+            let on_original = direction.cross(c - a).abs() <= 1e-10 * scale * scale && direction.cross(d - a).abs() <= 1e-10 * scale * scale;
+            // Or the drawn line passes `merged_into_chord` against the segment, with a turn of
+            // 1e-6 (#35622).
+            let on_chord = chords && cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
+            if direction.len() <= 1e-12 || !(on_original || on_chord) {
                 return false;
             }
             let (tc, td) = ((c - a).dot(direction) / direction.len2(), (d - a).dot(direction) / direction.len2());
@@ -555,6 +557,15 @@ impl ExactSketchCurves<'_> {
         };
         let drawn = pick(false);
         if drawn.is_empty() { pick(true) } else { drawn }
+    }
+
+    /// [`find_all_along`](Self::find_all_along)'s curves with chords, and whether they were found
+    /// only as lines merged into a chord that lies on none of them exactly (#35622): 0.70.0 and
+    /// before found no curve for such a segment and guessed its face's name.
+    pub(crate) fn find_all_along_or_chord(&self, generated: &Seg2) -> (Vec<String>, bool) {
+        let all = self.find_all_along(generated, true);
+        let chord = !all.is_empty() && self.find_all_along(generated, false).is_empty();
+        (all, chord)
     }
 }
 
@@ -1531,5 +1542,57 @@ mod tests {
         // output: the pick point (25, 0, 15) is about 40 units from this plane, not 5.
         let cert = doc.is_current_offset_face(body, idx, picked.origin);
         assert!(cert.is_none(), "non-offset face on same body must not get Lineage: {:?}", cert);
+    }
+
+    /// Two profiles side by side extruded together, whose bottoms are two lines the solver left
+    /// meeting about 3.8e-8 mm off straight under the line between them: the merged
+    /// outline makes them one bottom segment, which is still drawn on both lines, so the bottom
+    /// keeps its exact name `side:bottom_right` (alias `side:bottom_left`) instead of a name
+    /// guessed from its midpoint, which sits on the end of all three lines and so went to
+    /// `side:middle` or `side:bottom_right` by rounding (#35622).
+    #[test]
+    fn a_bottom_merged_from_two_lines_meeting_slightly_off_straight_keeps_its_exact_name() {
+        use crate::{PlaneRef, ProfileSel, SketchId};
+        use Vec2;
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let mut point = |x: f64, y: f64| sketch.add_point(Vec2::new(x, y), None).unwrap();
+        let (br, bm, bl) = (point(45., -43.94999999955), point(-2.8e-10, -43.949999961), point(-45., -43.9499999989));
+        let (tl, tm, tr) = (point(-45., 24.5), point(0., 24.5), point(45., 24.5));
+        for (a, b, id) in [
+            (br, bm, "bottom_right"),
+            (bl, bm, "bottom_left"),
+            (tm, bm, "middle"),
+            (br, tr, "right"),
+            (tr, tm, "top_right"),
+            (tm, tl, "top_left"),
+            (tl, bl, "left"),
+        ] {
+            sketch.add_line_pts(a, b, Some(id)).unwrap();
+        }
+        let mut doc = Document::new("kinked bottom");
+        let sk = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Sketch1")).unwrap();
+        doc.add_feature(
+            FeatureKind::Extrude {
+                sketch: SketchId(sk),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                target_features: Vec::new(),
+                thin: None,
+            },
+            Some("Extrude1"),
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let st = model.state();
+        assert_eq!(st.bodies.len(), 1);
+        let b = &st.bodies[0];
+        let bottom = b.body.face_at_point(Vec3::new(20., -43.95, 5.)).unwrap().expect("a face at the bottom");
+        let names = crate::naming::face_names(b);
+        assert!(names[bottom].ends_with(":side:bottom_right"), "{}", names[bottom]);
+        assert!(crate::naming::face_name_exact(b, bottom), "{} is guessed from geometry", names[bottom]);
     }
 }
