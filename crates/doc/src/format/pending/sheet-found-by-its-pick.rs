@@ -11,6 +11,9 @@ use serde_json::Value;
 /// may too, and were refused already where two sheets would take them.
 const ON_ONE_SHEET: [&str; 7] = ["sheet_flange", "sheet_hem", "sheet_path", "sheet_fold", "sheet_jog", "sheet_perforate", "sheet_unfold"];
 
+/// Each feature is marked by itself, so a large design is upgraded without holding it whole.
+pub const EACH_FEATURE: &[&str] = &ON_ONE_SHEET;
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     for feature in v.get_mut("features").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
         let named = feature.get("body").is_some_and(|b| !b.is_null());
