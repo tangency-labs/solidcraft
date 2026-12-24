@@ -9620,9 +9620,10 @@ fn blend_running_out(
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
-    let mut runs = plans;
+    // Each run goes with its extent as planned, which tells its stopped ends.
+    let mut runs: Vec<_> = plans.into_iter().map(|p| ([p.from, p.to], p)).collect();
     runs.reverse();
-    while let Some(run) = runs.pop() {
+    while let Some((full, run)) = runs.pop() {
         let p = &run;
         let out: &Body = built.as_ref().unwrap_or(&snapshot);
         // A connected piece may have carried the same section across two picks.
@@ -9646,6 +9647,7 @@ fn blend_running_out(
             out
         };
         let mut prism = Prism::of(p);
+        prism.full = full;
         let within = if p.concave {
             backed_fill(source, &prism, p)?
         } else {
@@ -9730,7 +9732,7 @@ fn blend_running_out(
                 let Some(ended) = p.ended_where(on).filter(|ended| ended != p) else {
                     return Ok(None);
                 };
-                runs.push(ended);
+                runs.push((full, ended));
                 continue;
             }
         }
@@ -9766,7 +9768,7 @@ fn blend_running_out(
             let Some(short) = p.short_of_loose() else {
                 return Ok(None);
             };
-            runs.push(short);
+            runs.push((full, short));
             continue;
         }
         if let Some(limits) = &limits {
@@ -10083,6 +10085,8 @@ struct Prism {
     section: solidcore_record::Loop2,
     from: f64,
     to: f64,
+    /// The extent of the full run: an end short of it is a stopped one ([`Self::body`]).
+    full: [f64; 2],
     /// A whole circular rim's run-out: its section's pieces in space and the axis they are
     /// turned a whole turn about, instead of the prism ([`solidcore::blend::run_out::RunOut::about`]).
     turned: Option<(
@@ -10170,6 +10174,7 @@ impl Prism {
             section,
             from: p.from,
             to: p.to,
+            full: [p.from, p.to],
             turned: p.about.map(|axis| (p.section_pieces(), axis)),
         }
     }
@@ -10228,7 +10233,7 @@ impl Prism {
             )?
         };
         let mut on = vec![p.face_point];
-        for (end, full) in [(self.from, p.from), (self.to, p.to)] {
+        for (end, full) in [self.from, self.to].into_iter().zip(self.full) {
             if end != full {
                 on.push(p.end_point(end));
             }

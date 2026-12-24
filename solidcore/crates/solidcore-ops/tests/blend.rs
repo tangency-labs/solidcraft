@@ -39766,8 +39766,11 @@ fn a_round_whose_wall_steps_back_less_than_its_reach_ends_at_its_edges_end() {
         let before = volume(&b);
         let x = if mirrored { -16.0 } else { 16.0 };
         let e = nearest_edge(&b, [x, 0.0, 7.0]);
-        blend(&b, Blend::Round, &[e], &[radius], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let made = blend(&b, Blend::Round, &[e], &[radius], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+            .made;
+        // the round and the flat face it stops with at each stepped end
+        assert_eq!(made.len(), if both { 3 } else { 2 }, "{what}");
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
         let length = if both { 16.0 } else { 24.0 };
         let quarter = length * radius * radius * (1.0 - PI / 4.0);
