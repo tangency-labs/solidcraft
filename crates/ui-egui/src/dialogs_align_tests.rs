@@ -155,6 +155,43 @@ fn undo_takes_back_a_kept_match_before_the_design() {
     assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 2);
 }
 
+/// Undo last match and Clear matches leave nothing kept. A click on empty space or a key that types
+/// then forgot the steps, and Ctrl+Z could not bring the match back (review of #37748).
+#[test]
+fn undo_brings_removed_matches_back_after_a_click_on_empty_space() {
+    for button in ["undo_match", "clear_matches"] {
+        let mut h = plate_and_peg();
+        align_click(&mut h, "Cumulative snap");
+        click_edge(&mut h, Vec3::new(104., 20., 0.));
+        click_edge(&mut h, Vec3::new(49., 20., 10.));
+        align_click(&mut h, "action:keep_match");
+        let design = h.app.session.undo.len();
+        let matches = |h: &Harness| {
+            let draft = h.app.dialog.as_ref().unwrap().align_matches.as_deref().unwrap();
+            (draft.is_empty(), format!("{draft:?}"))
+        };
+        let harmless = |h: &mut Harness| {
+            h.step(&json!({"click": {"world": [150., -120., 0.]}})).unwrap();
+            h.step(&json!({"text": "q"})).unwrap();
+            h.frames(3);
+        };
+        let kept = matches(&h);
+        assert!(!kept.0);
+        align_click(&mut h, &format!("action:{button}"));
+        harmless(&mut h);
+        assert!(matches(&h).0, "{button} leaves nothing kept");
+        undo_key(&mut h, "Z");
+        assert_eq!(matches(&h), kept, "{button} goes back after the click");
+        // Keep match goes back too, and Redo reaches it past the same click.
+        undo_key(&mut h, "Z");
+        assert!(matches(&h).0);
+        harmless(&mut h);
+        undo_key(&mut h, "Y");
+        assert_eq!(matches(&h), kept, "Redo keeps it again after the click");
+        assert_eq!(h.app.session.undo.len(), design, "the design is left as it was");
+    }
+}
+
 #[test]
 fn cumulative_snap_flips_a_kept_origin_axis_without_losing_concentricity() {
     let mut h = plate_and_peg();

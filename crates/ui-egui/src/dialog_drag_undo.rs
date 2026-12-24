@@ -7,8 +7,9 @@
 //! Only drags and picks made one after another go back: typing, or a click that drags no handle,
 //! picks nothing and counts no component whole (As-Built, Rigid Group), forgets them, so Undo never
 //! throws away a value typed or chosen after them. While Align keeps matches (Cumulative snap,
-//! #37728) nothing forgets: each of its buttons is a step of its own, and the dialog shows no other
-//! value a step back could throw away, so Undo reaches the design only after the last match.
+//! #37728), or a step goes back or on to one, nothing forgets: each of its buttons is a step of its
+//! own, and the dialog shows no other value a step back could throw away, so Undo reaches the design
+//! only after the last match.
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -117,9 +118,12 @@ impl DragUndo {
     }
 }
 
-/// Align keeps matches: what else is clicked or pressed does not forget the steps to them.
+/// Align keeps matches, or did before Clear matches, Undo last match or an Undo: what else is
+/// clicked or pressed does not forget the steps to them.
 fn keeps_matches(d: &Dialog) -> bool {
-    d.align_matches.as_deref().is_some_and(|matches| !matches.is_empty())
+    let Some(now) = d.align_matches.as_deref() else { return false };
+    let steps = d.drag_undo.undo.iter().chain(&d.drag_undo.redo);
+    !now.is_empty() || steps.filter_map(|step| step.align_matches.as_deref()).any(|matches| !matches.is_empty())
 }
 
 /// Decide what the last click without a handle drag was: one that picked something, or changed
