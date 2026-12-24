@@ -64,3 +64,17 @@ fn a_box_taller_by_less_than_a_corner_may_slide_is_another_shape() {
     let said = differs(&made(5.0), &made(5.0015));
     assert!(said.as_ref().is_some_and(|w| w.contains("corner")), "{said:?}");
 }
+
+/// 0.71.0 put such corners elsewhere along the same edges, and since #39070 they are back where
+/// 0.70.0 had them: a shell beside a ball saved by 0.71.0 opens without a word too, and its body is
+/// not kept as saved.
+#[test]
+fn a_shell_whose_corners_0_71_0_put_elsewhere_opens_as_the_same_shape() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shelled-block-ball-cut-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(s.doc.features.iter().all(|f| !f.name.contains("Saved Model")), "no feature keeps the saved body");
+}
