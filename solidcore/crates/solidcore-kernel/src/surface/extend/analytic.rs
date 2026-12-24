@@ -538,17 +538,25 @@ impl TorusForm {
         if !arcs {
             return Ok(None);
         }
-        let implicit = match crate::surface::recognise::analytic_of_form(k, &form, FITTED)? {
-            Some(found) if found.exact => found.implicit,
-            // the numbers fitted to a form carried on are a few last places off, which the
-            // extension's proof does not take: a span the first extension left as it was has them
-            Some(found) if matches!(found.implicit, Implicit::Torus { .. }) => {
-                match torus_of_a_span(k, &form)? {
-                    Some(implicit) => implicit,
-                    None => return Ok(None),
-                }
-            }
-            _ => return Ok(None),
+        let within = |tol| crate::surface::recognise::analytic_of_form(k, &form, tol);
+        // the strict reading first: a wider one takes the first fit inside it, whose numbers the
+        // extension's proof need not take
+        let implicit = if let Some(found) = within(0.0)? {
+            found.implicit
+        } else {
+            // the numbers fitted to a form carried on can be a few last places off: a span the
+            // first extension left as it was has them
+            let near = within(FITTED)?
+                .is_some_and(|found| matches!(found.implicit, Implicit::Torus { .. }));
+            let read = if near {
+                torus_of_a_span(k, &form)?
+            } else {
+                None
+            };
+            let Some(implicit) = read else {
+                return Ok(None);
+            };
+            implicit
         };
         let Implicit::Torus {
             centre,
