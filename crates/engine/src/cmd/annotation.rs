@@ -872,12 +872,16 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
     let mut sketch = plane.sketch.clone();
     let mut lost = Vec::new();
     let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
-    let stands = |name: &str| missing(&s.model, name, None, GONE.into());
-    let mut links: BTreeMap<String, Status> = lost.into_iter().map(|l| (l.link, stands(&l.name))).collect();
+    // A name that says no step, as past the naming depth, leaves the one that made the link's body.
+    let stands = |link: &solidcraft_sketch::Link, name: &str| {
+        let maker = link.source.bodies().into_iter().find_map(|body| body_maker(s, body));
+        missing(&s.model, name, maker, GONE.into())
+    };
+    let mut links: BTreeMap<String, Status> = lost.iter().filter_map(|l| Some((l.link.clone(), stands(sketch.link(&l.link)?, &l.name)))).collect();
     // A link that can't be read for another reason than its name, such as the placed part it was
     // picked on being deleted, is only marked, and keeps its last geometry.
     for link in sketch.links.iter().filter(|l| l.lost) {
-        links.entry(link.id.clone()).or_insert_with(|| stands(&link_reference(link).map(|r| r.name).unwrap_or_default()));
+        links.entry(link.id.clone()).or_insert_with(|| stands(link, &link_reference(link).map(|r| r.name).unwrap_or_default()));
     }
     let is_lost = |saved: &solidcraft_sketch::Constraint| match sketch.constraints.iter().find(|c| c.id == saved.id) {
         Some(c) => dimension_links(&sketch, c).iter().any(|l| links.contains_key(&l.id)),
@@ -896,6 +900,13 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
         }
     }
     now
+}
+
+/// The feature that made body `name`. A suppressed one's body isn't in the model, but the feature
+/// keeps its name.
+pub(super) fn body_maker(s: &Session, name: &str) -> Option<u64> {
+    let made = s.model.state().body(name).map(|b| b.feature);
+    made.or_else(|| s.doc.features.iter().find(|f| f.body_names.iter().any(|own| own == name)).map(|f| f.id))
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.

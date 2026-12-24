@@ -20,7 +20,7 @@ use solidcraft_doc::persistent_name::{EdgeName, FaceName, same_edge};
 use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance};
 
 use super::CommandSpec;
-use super::annotation::{PlaneNow, dimension_text, has_component, measured_references, plane_now, reference_status, references};
+use super::annotation::{PlaneNow, body_maker, dimension_text, has_component, measured_references, plane_now, reference_status, references};
 use super::annotation_check::{kind_of, on_plane, plane_finding};
 use super::annotation_rules::faces_between;
 use crate::params::bad;
@@ -281,13 +281,6 @@ fn made_by(s: &Session, name: &str) -> Option<u64> {
     // A deleted feature is no longer in the timeline: the edge went with it.
     let at = |id: &u64| s.doc.features.iter().position(|f| f.id == *id).unwrap_or(usize::MAX);
     read.faces.iter().filter_map(FaceName::feature).map(|f| f.0).max_by_key(at)
-}
-
-/// The feature that made body `name`. A suppressed one's body isn't in the model, but the feature
-/// keeps its name.
-fn body_maker(s: &Session, name: &str) -> Option<u64> {
-    let made = s.model.state().body(name).map(|b| b.feature);
-    made.or_else(|| s.doc.features.iter().find(|f| f.body_names.iter().any(|own| own == name)).map(|f| f.id))
 }
 
 /// The component that body `name` is in, or was in while the model had it. `None` when the feature that

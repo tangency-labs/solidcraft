@@ -1213,6 +1213,12 @@ fn a_query_by_step_finds_what_is_on_a_body_named_past_the_naming_depth() {
     assert!(of(&mut s, "B0").is_empty());
     run(&mut s, "timeline.suppress", json!({"feature": "Cleat"}));
     assert_eq!(of(&mut s, "Cleat"), ids(&all), "suppressed");
+    // Each waits for the step, though none of the names says which one that is.
+    let waiting = run(&mut s, "annotation.query", json!({"status": "suppressed"}));
+    assert_eq!(ids(&waiting), ids(&all), "{waiting}");
+    for target in waiting["items"].as_array().unwrap().iter().flat_map(|item| item["targets"].as_array().unwrap()) {
+        assert_eq!(target["status"], "suppressed", "{target}");
+    }
 }
 
 /// #36555: a height taken from two corners is the step's that made the faces it runs between, not the
