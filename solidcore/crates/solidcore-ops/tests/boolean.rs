@@ -1655,6 +1655,116 @@ fn a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts() {
     }
 }
 
+/// #38419: a box over the foot of a tube, its one side a gap g inside the wall of the bore, whose
+/// two rims are rounded. The side meets the lower round in two branches that end on the rim
+/// 2√(2 r g) apart, 0.005 to 0.006 mm here. The trace of one was ended on the other's end, the
+/// cut line was left open, and the cut gave the whole tube back. The box shares with the tube,
+/// at each height, the part between the box's two sides of the ring from the bore to the
+/// outside; over the round, `size` high, the bore's radius is r + size (1 − sin θ) at
+/// size (1 − cos θ) above the foot.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_box_side_a_hair_inside_a_bore_with_rounded_rims_combines() {
+    all_fixes();
+    let (outside, bore, height, size) = (
+        13.052656520475987,
+        3.988068071802873,
+        41.018923941911495,
+        1.274587613290846,
+    );
+    // the box from 1.3 below the tube's foot, `far` to `bore - gap` across, 31.3 mm wide
+    let (far, half_width, tall): (f64, f64, f64) =
+        (-12.980386493792784, 15.663187824571184, 27.860192461162825);
+    let circle = |radius: f64, z: f64, tall: f64| {
+        let rim = [Curve::Arc {
+            center: [0.0, 0.0, z],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        let up = [0.0, 0.0, 1.0];
+        extrude(&rim, up, tall, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let hole = through_record(&circle(bore, -height - 5.0, height + 10.0));
+    let tube = through_record(&circle(outside, -height, height));
+    let tube = boolean(tube, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let mut tube = through_record(&tube);
+    let rims = [-height, 0.0]
+        .map(|z| common::edge_at(&tube, [-2.3928408430817236, 3.1904544574422986, z]));
+    let sizes = [size; 2];
+    blend(&mut tube, Blend::Round, &rims, &sizes, &[], Corners::Filled).unwrap();
+    let tube = through_record(&tube);
+
+    // the disc of radius `r` up to `y` from its centre
+    let disc = |r: f64, y: f64| {
+        let y = y.clamp(-r, r);
+        r * r * (PI / 2.0 + (y / r).asin()) + y * (r * r - y * y).sqrt()
+    };
+    let a = bore + size;
+    let rounded = PI * size * (a * a - PI / 2.0 * a * size + 2.0 / 3.0 * size * size);
+    let whole =
+        PI * outside * outside * height - PI * bore * bore * (height - 2.0 * size) - 2.0 * rounded;
+    for (gap, op) in [
+        (-1e-6, BooleanOp::Subtract),
+        (1e-7, BooleanOp::Subtract),
+        (8e-7, BooleanOp::Subtract),
+        (1e-6, BooleanOp::Subtract),
+        (1.0889768729995239e-6, BooleanOp::Subtract),
+        (1.0889768729995239e-6, BooleanOp::Intersect),
+        (1.0889768729995239e-6, BooleanOp::Union),
+        (1.2e-6, BooleanOp::Subtract),
+        (1e-4, BooleanOp::Subtract),
+    ] {
+        let near_side = bore - gap;
+        let plane = Plane {
+            origin: solidcore_record::Vec3::new(0.0, 0.0, -height - 1.3),
+            x: solidcore_record::Vec3::new(0.14328979964186886, 0.9896807734409075, 0.0),
+            y: solidcore_record::Vec3::new(-0.9896807734409075, 0.14328979964186886, 0.0),
+        };
+        let corners = [
+            Vec2::new(-half_width, far),
+            Vec2::new(half_width, far),
+            Vec2::new(half_width, near_side),
+            Vec2::new(-half_width, near_side),
+        ];
+        let region = Region2 {
+            outer: Loop2::polygon(&corners),
+            holes: vec![],
+        };
+        let tool = extrude_planar_regions(&plane, &[region], 0.0, tall).unwrap();
+        let made = boolean(tube.copy().unwrap(), through_record(&tool), op);
+        let made = made
+            .unwrap_or_else(|e| panic!("{gap} {op:?}: {e:?}"))
+            .unwrap();
+
+        let ring = |r: f64| {
+            disc(outside, near_side) - disc(outside, far) - disc(r, near_side) + disc(r, far)
+        };
+        let step = PI / 2.0 / 4000.0;
+        let round: f64 = (0..4000)
+            .map(|i| {
+                let sin = ((f64::from(i) + 0.5) * step).sin();
+                ring(bore + size * (1.0 - sin)) * size * sin * step
+            })
+            .sum();
+        let shared = round + ring(bore) * (tall - 1.3 - size);
+        let want = match op {
+            BooleanOp::Subtract => whole - shared,
+            BooleanOp::Intersect => shared,
+            _ => whole + 2.0 * half_width * (near_side - far) * tall - shared,
+        };
+        let report = made.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{gap} {op:?}: {}", report.text);
+        assert!(
+            near(volume(&made), want),
+            "{gap} {op:?}: {}, closed form {want}",
+            volume(&made)
+        );
+    }
+}
+
 /// A hole of radius 1 along y beside a hole of radius 2.5 along z, its axis 3.5 − ε from the
 /// first's, so that its wall dips ε into the first hole across their axes' common
 /// perpendicular (tangency-labs/solidcraft#31988: a hole crossing the start of a round, 2e-6

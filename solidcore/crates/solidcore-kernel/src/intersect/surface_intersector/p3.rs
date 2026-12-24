@@ -57,6 +57,9 @@
 //!   manager for every solution and leaks those it does not keep; here a solution's
 //!   point is a local [`TsectPnt::zeroed`] value that gets its arena slot when it
 //!   becomes a start point.
+//! - **The nearest start point ends a trace** (not upstream, solidcraft#38419). `TestPoint`
+//!   ends a span on the first listed start point that its widened tolerance takes; here on
+//!   the first within the tolerance itself, or else on the nearest (`next_start_on_span`).
 //! - **Touching points on a start point** (not upstream). `FindBoundaryStartPoints`
 //!   drops a touching point on a start point for good; here it is kept aside, and
 //!   `DoIntersection` adds it at the end when no curve found covers it
@@ -3986,6 +3989,63 @@ fn along_boundary_limit(size: f64) -> f64 {
     EFF_ZERO_SQRT * (1.0 + size) * 10.0
 }
 
+/// The start point of `starts`, in the order they are to be tried, that the span from `prev`
+/// to `next` has come to; `None` where it has come to none, or `prev` is the trace's own start.
+///
+/// Not upstream (solidcraft#38419): the first one within the tolerance of the span, or else the
+/// nearest one the span test takes. Where the surfaces nearly touch, that test takes points up to
+/// 1000 times the tolerance off the span. Two branches that end side by side on a boundary there
+/// (a plane a hair inside a bore's wall, and the round of the bore's rim) both matched, and the
+/// first in the list ended the trace on the other branch, up to 0.006 mm away.
+///
+/// # Errors
+///
+/// Those of [`super::p1::distance_on_tsect_curve`]; an unknown point id, or starts and no `prev`,
+/// is [`SolidError::InvalidInput`].
+fn next_start_on_span(
+    si: &SurfaceIntersector<'_>,
+    k: &Kernel,
+    prev: Option<TsectId>,
+    next: TsectId,
+    starts: &[TsectId],
+) -> Result<Option<TsectId>> {
+    // Skip pPrev1 if it's the same as m_pStartPoint.
+    if starts.is_empty() || prev == si.start_point {
+        return Ok(None);
+    }
+    let prev = prev.ok_or_else(|| SolidError::invalid_input(OP_TEST, "no curve point"))?;
+    let prev_tsp = si.point(prev)?;
+    let next_tsp = si.point(next)?;
+    let tol = si.this_approx_tol_3d;
+    let mut nearest: Option<(f64, TsectId)> = None;
+    for &start in starts {
+        let start_tsp = si.point(start)?;
+
+        // Also skip it if it's at the same place as pStartTSP, unless a seam
+        if prev_tsp.crv_pos().distance(start_tsp.crv_pos()) < tol {
+            let beside = |s: SrfIndex| {
+                prev_tsp.uv_pos(s).distance(start_tsp.uv_pos(s))
+                    < at(&si.uv_domains, s).size().length() / 2.0
+            };
+            if beside(SrfIndex::First) && beside(SrfIndex::Second) {
+                continue;
+            }
+        }
+
+        // if StartTsp is on xsect curve segment
+        let off = super::p1::distance_on_tsect_curve(k, start_tsp, prev_tsp, next_tsp, tol)?;
+        if let Some(off) = off {
+            if nearest.is_none_or(|(least, _)| off < least) {
+                nearest = Some((off, start));
+            }
+            if off <= tol {
+                break;
+            }
+        }
+    }
+    Ok(nearest.map(|(_, start)| start))
+}
+
 /// [`SurfaceIntersector::test_point`] on the intersector of `v`, the snapping
 /// ([`update_tsect_point_with`]) dispatched to `v`.
 ///
@@ -4060,43 +4120,12 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
     }
 
     // Check against Start Points, the better ones (at the end) first.
-    let starts = v.intersector().start_points.clone();
-    for &start in starts.iter().rev() {
-        // Skip pPrev1 if it's the same as m_pStartPoint.
-        if prev1 == v.intersector().start_point {
-            continue;
-        }
+    let mut starts = v.intersector().start_points.clone();
+    starts.reverse();
+    while let Some(start) = next_start_on_span(v.intersector(), k, prev1, next, &starts)? {
+        starts.retain(|&id| id != start);
         let p1 = need_prev()?;
-
-        // Also skip it if it's at the same place as pStartTSP, unless a seam
-        {
-            let prev_tsp = v.intersector().point(p1)?;
-            let start_tsp = v.intersector().point(start)?;
-            let dist = prev_tsp.crv_pos().distance(start_tsp.crv_pos());
-            if dist < tol {
-                let dom1_size = v.intersector().uv_domains[0].size().length();
-                let dom2_size = v.intersector().uv_domains[1].size().length();
-                let dist1 = prev_tsp
-                    .uv_pos(SrfIndex::First)
-                    .distance(start_tsp.uv_pos(SrfIndex::First));
-                let dist2 = prev_tsp
-                    .uv_pos(SrfIndex::Second)
-                    .distance(start_tsp.uv_pos(SrfIndex::Second));
-                if dist1 < dom1_size / 2.0 && dist2 < dom2_size / 2.0 {
-                    continue;
-                }
-            }
-        }
-
-        // if StartTsp is on xsect curve segment
-        if is_point_on_tsect_curve(
-            k,
-            v.intersector().point(start)?,
-            v.intersector().point(p1)?,
-            v.intersector().point(next)?,
-            tol,
-        )? && snap_trace_point(v, k, p1, next, start, None)?
-        {
+        if snap_trace_point(v, k, p1, next, start, None)? {
             // Remove the start point we just crossed (not singular or tangent ones)
             let next_type = v.intersector().point(next)?.point_type;
             let start_tsp = v.intersector().point(start)?.clone();
