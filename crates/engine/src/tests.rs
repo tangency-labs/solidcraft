@@ -1575,6 +1575,59 @@ fn a_cut_that_splits_a_body_says_so_in_its_result() {
     }
 }
 
+/// #38045: a 50 × 50 × 10 block with a 16 × 12 pocket 4 deep whose floor is a freeform face, one
+/// corner of it 0.4 mm up, shelled 1 mm with its top open. A tray and a loose cup round the
+/// pocket come out, and with "Certify geometry" off, as in the app, the cup keeps that its
+/// floor's offset was sampled, not proved: it measures, and a cut takes it.
+///
+/// The tray is a 50 × 50 × 1 plate with 9 mm of wall 1 mm thick: 2500 + (2500 - 48²) 9 = 4264.
+///
+/// The cup is what lies above the floor's offset within 18 × 14, less the pocket. The floor is
+/// f = 6 + c x y, x and y from the pocket's corner opposite the raised one and c = 0.4 / (16 · 12),
+/// so the pocket holds 192 · 4 - 192 · 0.1 = 748.8. With g the floor's slope at a point, |H| = c
+/// its second derivative and W = √(1 + g²), the offset point is g / W to the side and 1 / W down,
+/// and as f is bilinear it lies exactly W + g·H·g / (2 W²) under f there. With G the slope of f
+/// over the offset point, |g - G| <= c |g|, that depth is 1 + G² / 2 to within
+/// 1.01 c G² + c G² / 2 + G⁴ / 8. G² is at most c² (17² + 13²) = 0.00199, so to within 6.8e-6, over
+/// 252 mm² less than 0.002 mm³. f's mean over 18 × 14 is its middle's, 6.1, and G²'s is
+/// c² (8² + 9² / 3 + 6² + 7² / 3), so the cup is 252 (10 - 6.1 + 1) - 748.8 + 126 of that,
+/// 486.0784. By symmetry it is the same for each corner.
+///
+/// A 1 × 1 hole down the middle takes 1 + G² / 2 of the floor: 1.0002, well within the same bound.
+#[test]
+fn a_cup_shelled_loose_round_an_edited_pocket_floor_measures_and_takes_a_cut() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let c: f64 = 0.4 / 192.0;
+        let cup = 252.0 * 4.9 - 748.8 + 126.0 * c * c * (64.0 + 27.0 + 36.0 + 49.0 / 3.0);
+        let hole = 1.0 + 0.5 * c * c * (64.0 + 36.0 + 1.0 / 6.0);
+        for corner in [[0, 0], [0, 1], [1, 0], [1, 1]] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-25, -25, 0], "length": 50, "width": 50, "height": 10, "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [-8, -6, 6], "length": 16, "width": 12, "height": 4, "operation": "cut", "targets": ["P"]}));
+            let moves = json!([{"at": corner, "by": [0, 0, 0.4]}]);
+            run(&mut s, "surface.edit_face", json!({"face": [0, 0, 6], "body": "P", "moves": moves, "freeform": true}));
+            let r = run(&mut s, "solid.shell", json!({"body": "P", "faces": [[24, 24, 10]], "thickness": 1}));
+            assert_eq!(r["note"], json!("`P` was split into 2 bodies: `P` (4,264 mm³) and `P (1)` (486 mm³)."), "{corner:?}: {r}");
+            let volumes = |s: &mut Session| {
+                let m = run(s, "inspect.measure", json!({}));
+                assert_eq!(m["body_count"], json!(2), "{corner:?}: {m}");
+                [0usize, 1].map(|i| m["bodies"][i]["volume_mm3"].as_f64().unwrap_or_else(|| panic!("{corner:?}: {m}")))
+            };
+            let [tray, loose] = volumes(&mut s);
+            assert!((tray - 4264.0).abs() < 1e-6, "{corner:?}: the tray is {tray}");
+            assert!((loose - cup).abs() < 2e-3, "{corner:?}: the cup is {loose}, not {cup}");
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-0.5, -0.5, 0], "length": 1, "width": 1, "height": 20, "operation": "cut", "targets": ["P (1)"]}),
+            );
+            let [tray, loose] = volumes(&mut s);
+            assert!((tray - 4264.0).abs() < 1e-6, "{corner:?}: the tray is {tray} after the cut");
+            assert!((loose - (cup - hole)).abs() < 2e-3, "{corner:?}: the cut cup is {loose}, not {}", cup - hole);
+        }
+    });
+}
+
 /// #29302, the issue's plate: a 20 × 20 × 2 plate with a 2 × 2 × 6 post joined at z 1, cut through
 /// the post by a slab at z 2.5 to 3. The plate's piece (800 + 2 × 2 × 0.5 = 802 mm³) keeps the
 /// name, not the post's top (2 × 2 × 4 = 16 mm³), and the reply and the timeline say so in that
@@ -2380,6 +2433,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod turned_ball_parts_saved;
 
+mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod barrel_join;
 mod bent_rod_saved;
@@ -2430,11 +2484,14 @@ mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
 mod join_copies_saved;
+mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;
+mod leaning_common_saved;
 mod leaning_loft_shell_saved;
+mod leg_foot_cut_saved;
 mod loft_ring;
 mod loft_spacing;
 mod match_surface_gap_saved;
@@ -2444,6 +2501,7 @@ mod mirror_planes;
 mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
+mod notch_rounds_ball_saved;
 mod nudge_slivers;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
@@ -2481,6 +2539,7 @@ mod seam_point_follows_height_saved;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_lost_pocket_saved;
+mod shelled_ball_saved;
 mod short_pin_under_a_blend;
 mod solid_sweep_saved;
 mod sphere_lens;
@@ -2489,6 +2548,7 @@ mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
+mod stitch_mirrored_nose_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod sweep_into_itself;
