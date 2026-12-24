@@ -26,7 +26,6 @@ use solidcraft_feature_weld::weld_joints::{FoundJoint, JointKind, PickedJoint, f
 use crate::ModelBody;
 use crate::weld_build::TOUCH;
 use crate::weld_follow::{FollowedWeld, WeldStatus, follow_weld};
-use crate::weld_import_place::found_below;
 
 /// One joint line between two parts with no weld that joins them: what a weld would run along.
 #[derive(Debug, Clone, PartialEq)]
@@ -120,15 +119,19 @@ struct Followed {
 /// Which parts of `parts` touch and have no weld between them. `reach` is how far apart two parts
 /// may be and still count as a joint ([`DEFAULT_REACH_MM`] unless the caller gives its own);
 /// `excluded` are pairs that are meant to have no weld, matched by name in either order;
-/// `selected`, when given, limits the reported pairs and parts (the welds are still followed
-/// against every part, so a weld that names an unselected part keeps building). Nothing is built
-/// on the design: the welds are followed on the parts as they are, in place, and nothing is saved.
+/// `selected`, when given, limits the reported pairs and parts; `suppressed` are the ids of the
+/// welds the document's own follower suppresses (a sketch in a left-out feature, a part unfolded
+/// flat) — with `weld.suppress`'s own flag they count as not built, so their pairs are still
+/// listed. The welds are still followed against every part, so a weld that names an unselected
+/// part keeps building. Nothing is built on the design: the welds are followed on the parts as
+/// they are, in place, and nothing is saved.
 pub fn unwelded(
     parts: &[&ModelBody],
     welds: &[WeldRecord],
     reach: f64,
     excluded: &BTreeSet<[String; 2]>,
     selected: Option<&BTreeSet<String>>,
+    suppressed: &BTreeSet<u64>,
     sealed: bool,
 ) -> Result<WeldUnwelded, String> {
     let excluded: BTreeSet<[String; 2]> = excluded
@@ -148,17 +151,20 @@ pub fn unwelded(
     let exact: Vec<usize> = (0..parts.len()).filter(|i| !parts[*i].body.is_mesh()).collect();
     let bodies: Vec<_> = exact.iter().map(|&i| &parts[i].body).collect();
 
-    // Where each weld stands on the parts as they are now.
+    // Where each weld stands on the parts as they are now. A suppressed weld (weld.suppress, W87,
+    // or the document's own follower's) is found as it would build, but not built.
     let mut followed: Vec<Followed> = Vec::new();
     for weld in welds {
         let now: FollowedWeld = follow_weld(&weld.settings, parts);
-        let (status, why) = status_text(&now.status);
+        let held_out = weld.suppressed || suppressed.contains(&weld.id);
+        let (status, why) = if held_out { ("suppressed", Some(format!("W{} is suppressed", weld.number))) } else { status_text(&now.status) };
+        let built = now.status == WeldStatus::Built && !held_out;
         let named = picks_parts(&weld.settings, parts);
         let mut touched = named.clone();
-        if now.status == WeldStatus::Built && weld.settings.weld_type == "spot" {
+        if built && weld.settings.weld_type == "spot" {
             touched.extend(spot_sheets(&weld.settings, parts));
         }
-        let touched = if now.status == WeldStatus::Built { touched } else { BTreeSet::new() };
+        let touched = if built { touched } else { BTreeSet::new() };
         followed.push(Followed { number: weld.number, status, why, touched, named, tack: weld.settings.weld_type == "tack", settings: now.settings });
     }
 
@@ -210,6 +216,18 @@ pub fn unwelded(
                     });
                 }
             }
+        }
+    }
+
+    // A part whose joints the finder does not read (a tube's curved faces) and that no joint
+    // names: named, so an empty `unwelded` list never hides it.
+    let in_joint: BTreeSet<usize> = joints.iter().flat_map(|(i, j, _)| [*i, *j]).collect();
+    for &i in &exact {
+        if !in_joint.contains(&i)
+            && parts[i].body.faces(0.01).is_ok_and(|faces| faces.iter().any(|face| face.plane_normal.is_none()))
+            && !report.unchecked.iter().any(|u| u.name == parts[i].name)
+        {
+            report.unchecked.push(UncheckedPart { name: parts[i].name.clone(), reason: "its curved faces are not checked".into() });
         }
     }
 
@@ -272,8 +290,9 @@ pub fn unwelded(
     }
 
     // With `sealed`: joint lines of welded pairs that no continuous weld covers. A tack, a spot,
-    // a stud or an intermittent weld never seals one; a continuous weld covers the joints its
-    // picks lie on.
+    // a stud or an intermittent weld never seals one; one continuous weld on one side of the
+    // joint is enough, as long as it runs the joint's whole length without a break (the issue's
+    // answer).
     if sealed {
         for (i, j, picked) in &joints {
             if excluded_pair(*i, *j) {
@@ -290,7 +309,7 @@ pub fn unwelded(
                     && ["fillet", "butt", "edge"].contains(&w.settings.weld_type.as_str())
                     && w.touched.contains(i)
                     && w.touched.contains(j)
-                    && covers(&w.settings, *i, *j, &picked.joint, parts)
+                    && seals(&w.settings, *i, *j, picked, parts)
             });
             if !welded {
                 let line = joint_line(&picked.joint);
@@ -349,32 +368,51 @@ fn spot_sheets(settings: &WeldSettings, parts: &[&ModelBody]) -> BTreeSet<usize>
     }
     let mut below: BTreeSet<usize> = named.iter().copied().collect();
     if named.is_empty() {
+        // The builder says which sheets it builds on: the whole stack it accepts, else its first
+        // two, so a separate sheet below them is not joined by the spot, and a stack that does
+        // build loses none of its sheets.
+        let Some(d) = settings.size.get("d").copied() else { return below };
+        let named_parts: Vec<(&str, &solidcraft_kernel::Body)> = parts.iter().map(|part| (part.name.as_str(), &part.body)).collect();
         for at in places {
-            // The builder accepts at most the first two sheets of the stack it finds under a
-            // place, so a separate sheet below them is not joined by the spot.
-            if let Some(found) = found_below(top, at, parts) {
-                below.extend(found.into_iter().take(2));
+            let Ok(Some(face)) = parts[top].body.face_within(at.into(), TOUCH) else { continue };
+            if let Some(order) = solidcraft_feature_weld::weld_build::spot_sheets_used(top, face, &[], false, at, d, &named_parts) {
+                below.extend(order.into_iter().skip(1));
             }
         }
     }
     below
 }
 
-/// Whether the weld's picks lie on the joint between `i` and `j`: a pick on the joint's edge, or
-/// on one of its two faces, on the part that face belongs to.
-fn covers(settings: &WeldSettings, i: usize, j: usize, joint: &FoundJoint, parts: &[&ModelBody]) -> bool {
+/// Whether the continuous weld seals the picked joint: one side of the joint is enough (the
+/// issue's answer), as long as the weld runs the joint's whole length without a break. Its picks
+/// must lie on the joint — a pick on its edge, or on one of its two faces, on the part that face
+/// belongs to — and the stretch the weld occupies (its settings', else the whole run) must
+/// contain the stretch the joint keeps (the finder's, else the whole run), along the contact the
+/// joint's kept stretch lies on when the weld names one.
+fn seals(settings: &WeldSettings, i: usize, j: usize, picked: &PickedJoint, parts: &[&ModelBody]) -> bool {
     let on_part = |part: usize, pick: &WeldPick| pick.body.as_deref() == Some(parts[part].name.as_str());
-    // One shared face is not enough: the joint on the far side of a tee shares its supporting
-    // face with the covered one, so every face of the joint must be picked.
+    let joint = &picked.joint;
     let picks = settings.picks.values().flatten();
     let edge = picks
         .clone()
         .any(|pick| pick.edge.is_some() && joint.edge.1 == pick.index.unwrap_or(usize::MAX) && on_part(if joint.edge.0 == 0 { i } else { j }, pick));
-    edge || joint.faces.iter().all(|face| {
+    let on_a_face = joint.faces.iter().any(|face| {
         picks
             .clone()
             .any(|pick| pick.face.is_some() && face.face == pick.index.unwrap_or(usize::MAX) && on_part(if face.part == 0 { i } else { j }, pick))
-    })
+    });
+    if !edge && !on_a_face {
+        return false;
+    }
+    let weld_run = settings.stretch.unwrap_or([0.0, 1.0]);
+    let joint_run = picked.stretch.unwrap_or([0.0, 1.0]);
+    if weld_run[0] > joint_run[0] + 1e-6 || joint_run[1] > weld_run[1] + 1e-6 {
+        return false;
+    }
+    match (settings.contact, picked.contact) {
+        (Some(weld), Some(joint)) => weld == joint,
+        _ => true,
+    }
 }
 
 fn joint_line(joint: &FoundJoint) -> UnweldedJoint {

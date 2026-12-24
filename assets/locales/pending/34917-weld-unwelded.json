@@ -1,0 +1,9 @@
+{
+  "en": { "cmd.weld.unwelded": "Unwelded Joints" },
+  "ar": { "cmd.weld.unwelded": "المفاصل غير الملحومة" },
+  "de": { "cmd.weld.unwelded": "Unverschweißte Verbindungen" },
+  "he": { "cmd.weld.unwelded": "מפרקים ללא ריתוך" },
+  "ja": { "cmd.weld.unwelded": "未溶接の継手" },
+  "vi": { "cmd.weld.unwelded": "Mối nối chưa hàn" },
+  "zh": { "cmd.weld.unwelded": "未焊接的接头" }
+}

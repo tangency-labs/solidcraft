@@ -4,7 +4,12 @@ use super::CommandSpec;
 use super::remove_history::{FrozenPayload, try_freeze_native};
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-    WeldBodyMade, WeldCopied, WeldCopyParams, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard, WeldDesignStandardParams, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams, WeldJointKind, WeldJointLine, WeldNotConverted, WeldPairWeldStatus, WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams, WeldToBodiesParams, WeldUncheckedPart, WeldUnsealedStretch, WeldUnwelded, WeldUnweldedPair, WeldUnweldedParams, WeldsToBodies
+    WeldBodyMade, WeldCopied, WeldCopyParams, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard,
+    WeldDesignStandardParams, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams, WeldJointKind, WeldJointLine,
+    WeldNotConverted, WeldPairWeldStatus, WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry,
+    WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted,
+    WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams,
+    WeldToBodiesParams, WeldUncheckedPart, WeldUnsealedStretch, WeldUnwelded, WeldUnweldedPair, WeldUnweldedParams, WeldsToBodies,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -1084,8 +1089,16 @@ fn unwelded(s: &mut Session, p: &Value) -> Result<Value> {
     if !reach.is_finite() || reach < 0. {
         return Err(bad(CMD, "reach must be a finite length in mm"));
     }
-    let report =
-        solidcraft_doc::weld_unwelded::unwelded(&parts, &s.doc.welds, reach, &excluded, selected.as_ref(), params.sealed).map_err(|e| bad(CMD, e))?;
+    // The welds the document's own follower suppresses (a sketch in a left-out feature, a part
+    // unfolded flat): found as they would build, but not built, like weld.suppress's own (W87).
+    let mut copy = (*s.doc).clone();
+    let suppressed: std::collections::BTreeSet<u64> = solidcraft_doc::weld_follow::follow_document(&mut copy, &state)
+        .into_iter()
+        .filter(|w| matches!(w.status, solidcraft_doc::weld_follow::WeldStatus::Suppressed(_)))
+        .map(|w| w.id)
+        .collect();
+    let report = solidcraft_doc::weld_unwelded::unwelded(&parts, &s.doc.welds, reach, &excluded, selected.as_ref(), &suppressed, params.sealed)
+        .map_err(|e| bad(CMD, e))?;
     let pair_of = |pair: &[String; 2]| [pair[0].clone(), pair[1].clone()];
     let out = WeldUnwelded {
         unwelded: report
@@ -1195,4 +1208,3 @@ fn symbol_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(WeldSymbolVisibility { changed, visible: params.visible, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
-
