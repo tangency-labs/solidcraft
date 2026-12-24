@@ -20,7 +20,7 @@
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
     Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, FirstFace, HeldBody, HeldKernel, Helix, Modelling, OpKind,
-    Primitive, RailFit, RevolveSides, Taper, ThickWall, TrimKeep,
+    Primitive, RailFit, RevolveSides, ShellNotes, Taper, TrimKeep,
 };
 
 use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
@@ -547,24 +547,24 @@ pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (walls that cannot be offset that far).
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+    shell_noted(b, open, thickness).map(|(made, _)| made)
 }
 
-/// [`shell`], with each place where a feature it left solid leaves the wall thicker than asked
-/// (solidcore's shell says so; another kernel's gives none).
+/// [`shell`], with what it made otherwise than asked: walls thicker than that, inside corners left
+/// sharp (solidcore's shell says so; another kernel's gives none).
 ///
 /// # Errors
 /// Those of [`shell`].
-pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<ThickWall>)> {
+pub fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, ShellNotes)> {
     if let Some(made) = held_body_as(b, OpKind::Shell, |k, h| k.shell(h, open, thickness), |made| adopt::shell(b, open, thickness, made)) {
-        return made.map(|made| (made, Vec::new()));
+        return made.map(|made| (made, ShellNotes::default()));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::shell(b, open, thickness)) {
-        return made.map(|made| (made, Vec::new()));
+        return made.map(|made| (made, ShellNotes::default()));
     }
     match which(OpKind::Shell) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_with_walls(b, open, thickness)),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_noted(b, open, thickness)),
     }
 }
 

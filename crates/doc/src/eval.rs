@@ -37352,15 +37352,15 @@ fn eval_feature_kind(
                 picks
             };
             let input = mb.traced();
-            // The shell, the operands of the operation that made it, and where it left the wall
-            // thicker than asked.
+            // The shell, the operands of the operation that made it, and what it made otherwise
+            // than asked.
             let build = || -> Result<_> {
                 shell_picks_have_faces(&mb, &crate::plain(faces))?;
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
-                        let (made, thick) = kernel::shell_with_walls(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
-                        (made, vec![mb.traced()], thick)
+                        let (made, notes) = kernel::shell_noted(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
+                        (made, vec![mb.traced()], notes)
                     }
                     "outside" | "both" => {
                         // Walls grown out of the faces (or half out, half in): an offset body less a
@@ -37400,13 +37400,13 @@ fn eval_feature_kind(
                         };
                         let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
                             .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
-                        (cut, vec![outer, cavity], Vec::new())
+                        (cut, vec![outer, cavity], kernel::ShellNotes::default())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
                 })
             };
             // Picks on faces of other bodies fail as picks the body has no face at: name the bodies.
-            let (nb, operands, thick) = build().map_err(|e| shell_picks_on_several_bodies(st, i, &crate::plain(faces)).unwrap_or(e))?;
+            let (nb, operands, notes) = build().map_err(|e| shell_picks_on_several_bodies(st, i, &crate::plain(faces)).unwrap_or(e))?;
             // Certifying may join faces; their history stays over the same operands.
             let nb = Traced::step(nb.with_shell_certificate(f.id)?, &operands.iter().collect::<Vec<_>>());
             // The walls must read back as SMLib reads them for measuring and every step after
@@ -37423,9 +37423,10 @@ fn eval_feature_kind(
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
-            // a wall left thicker than asked: never silently (#36479)
-            for wall in thick {
-                append_warning(warning, wall.to_string());
+            // a wall left thicker than asked (#36479), an inside corner left sharp (#30027): never
+            // silently
+            for note in notes.said() {
+                append_warning(warning, note);
             }
             Ok(())
         }

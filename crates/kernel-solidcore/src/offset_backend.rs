@@ -310,12 +310,11 @@ fn in_smlib_order(op: &str, faces: &[usize], order: &Order) -> Result<Vec<usize>
 /// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
 #[cfg(test)]
 pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+    shell_noted(b, open, thickness).map(|(made, _)| made)
 }
 
-/// [`crate::shell`] through SMLib, with each place where a feature it left solid leaves the wall
-/// thicker than asked.
-pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
+/// [`crate::shell`] through SMLib, with what it made otherwise than asked.
+pub(crate) fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, solidcraft_kernel_api::ShellNotes)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
@@ -330,9 +329,8 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // A refusal comes with the kernel's own, where the shell itself was refused.
     let once = |t: f64| {
         crate::validation::validating(crate::Validation::EachStep, || {
-            let (result, walls) =
-                tagged.shell_faces_with_walls(&opened, -t).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
-            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
+            let (result, notes) = tagged.shell_faces_noted(&opened, -t).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, notes)).map_err(|e| Box::new((e, None)))
         })
         .0
     };
@@ -344,7 +342,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         };
         solidcore_ops::session::settling_node_ends(|| once(t), stands)
     };
-    let ((r, h), walls) = match attempt(thickness) {
+    let ((r, h), notes) = match attempt(thickness) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;
@@ -378,14 +376,21 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
     let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-    let walls = walls.into_iter().map(|w| solidcraft_kernel_api::ThickWall {
-        face: b.nearest_face(point(w.outside)).map(|(_, face)| face),
+    let face_at = |p: [f64; 3]| b.nearest_face(point(p)).map(|(_, face)| face);
+    let walls = notes.walls.into_iter().map(|w| solidcraft_kernel_api::ThickWall {
+        face: face_at(w.outside),
         at: point(w.at),
         thickness: w.thickness,
         asked: thickness,
     });
-    let walls = walls.collect();
-    Ok((r.with_checked_history(h, &record::counts(&[b])), walls))
+    let sharp_inside = notes.sharp_inside.into_iter().map(|c| solidcraft_kernel_api::SharpInside {
+        face: c.at.and_then(face_at),
+        at: c.at.map(point),
+        radius: c.radius,
+        least: c.least,
+    });
+    let notes = solidcraft_kernel_api::ShellNotes { walls: walls.collect(), sharp_inside: sharp_inside.collect() };
+    Ok((r.with_checked_history(h, &record::counts(&[b])), notes))
 }
 
 /// The largest wall a fold refusal names for a wall of `thickness`: the smallest radius the

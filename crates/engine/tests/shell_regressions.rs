@@ -896,3 +896,92 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
     }
 }
+
+/// A 60 × 40 × 25 block with the edges at `first` rounded `r0`, then those at `then` rounded `r1`.
+fn rounded_block(first: &[[f64; 3]], r0: f64, then: &[[f64; 3]], r1: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60.0, "width": 40.0, "height": 25.0, "corner": [0.0, 0.0, 0.0], "body_name": "A"}));
+    for (edges, radius) in [(first, r0), (then, r1)] {
+        if !edges.is_empty() {
+            run(&mut s, "solid.fillet", json!({"edges": edges, "radius": radius, "body": "A"}));
+        }
+    }
+    s
+}
+
+/// The four upright edges of [`rounded_block`].
+const UPRIGHTS: [[f64; 3]; 4] = [[0.0, 0.0, 12.5], [60.0, 0.0, 12.5], [0.0, 40.0, 12.5], [60.0, 40.0, 12.5]];
+
+/// The loop of eight edges round the top of [`rounded_block`], once its uprights are rounded: the
+/// middles of the four straight ones, and `(x, y)` on the arc about its corner at the origin,
+/// mirrored to the other three.
+fn top_loop(x: f64, y: f64) -> [[f64; 3]; 8] {
+    let z = 25.0;
+    [[30.0, 0.0, z], [30.0, 40.0, z], [0.0, 20.0, z], [60.0, 20.0, z], [x, y, z], [x, 40.0 - y, z], [60.0 - x, y, z], [60.0 - x, 40.0 - y, z]]
+}
+
+/// What the last step says beside its result.
+fn said(s: &Session) -> Option<String> {
+    s.model.results.last().and_then(|r| r.warning.clone())
+}
+
+/// #30027: a round a hair larger than the wall would leave an inside round too small to build, so
+/// Shell leaves that inside corner sharp. It says so, with the radius left, the least one it
+/// builds (eight times the body's tolerance of 0.00001 mm) and the outer rounds. Walls 3, open at
+/// the bottom, on the block with one top edge rounded, and on the crown (uprights rounded 8, then
+/// the loop round the top).
+///
+/// Sharp inside, the first has 12 faces (6 outside, the rim, 5 inside) and the crown 27 (17, the
+/// rim, 9); with the inside rounds kept, 13 and 35. A round equal to the wall is sharp inside in
+/// the ordinary way, and one 0.0001 larger keeps its inside round: neither says anything.
+#[test]
+fn a_shell_says_which_inside_corners_it_left_sharp() {
+    let one = [[30.0, 0.0, 25.0]];
+    // on the arc of radius 8 about (8, 8): (8 - 4.8, 8 - 6.4)
+    let loop_round_the_top = top_loop(3.2, 1.6);
+    for (part, uprights, edges, sharp, kept) in [("one edge", &[][..], &one[..], 12, 13), ("crown", &UPRIGHTS[..], &loop_round_the_top[..], 27, 35)] {
+        for (round, left) in [(3.0, None), (3.00001, Some("0.00001")), (3.00002, Some("0.00002")), (3.00005, Some("0.00005")), (3.0001, None)] {
+            let case = format!("{part}, round {round}");
+            let mut s = rounded_block(uprights, 8.0, edges, round);
+            // the outer rounds: the faces nearest the edges they took the place of
+            let mut rounds: Vec<usize> = {
+                let body = &s.model.state().bodies[0].body;
+                edges.iter().map(|&[x, y, z]| body.nearest_face(cad_values::Vec3::new(x, y, z)).unwrap().1).collect()
+            };
+            rounds.sort_unstable();
+            rounds.dedup();
+            assert_eq!(rounds.len(), edges.len(), "{case}: a round for each edge");
+            run(&mut s, "solid.shell", json!({"faces": [[30.0, 20.0, 0.0]], "thickness": 3.0, "body": "A"}));
+            sound(&s);
+            let faces = s.model.state().bodies[0].body.face_count();
+            assert_eq!(faces, if round > 3.00009 { kept } else { sharp }, "{case}");
+            let want = left.map(|left| {
+                let list: Vec<_> = rounds.iter().map(usize::to_string).collect();
+                let word = if rounds.len() == 1 { "face" } else { "faces" };
+                let why = format!("their remaining round radius ({left} mm) is below the supported limit (0.00008 mm)");
+                let remedy = "Make the outer round equal to the wall, or larger than it by at least the limit.";
+                format!(
+                    "Some inside corners were left sharp because {why}. {remedy} Outer rounds: {word} {} of the body before the shell.",
+                    list.join(", ")
+                )
+            });
+            assert_eq!(said(&s), want, "{case}");
+        }
+    }
+}
+
+/// The part of #35793: uprights rounded 4 and the loop round the top 2, all thinner than the wall
+/// (or as thick), so every inside round is gone in the ordinary way. The sharp cavity is what was
+/// asked for, and the shell says nothing. Its faces are 5 planes and 12 rounds outside, the rim
+/// and 5 planes inside.
+#[test]
+fn a_shell_whose_rounds_are_no_larger_than_the_wall_says_nothing() {
+    for wall in [6.0, 4.0] {
+        // on the arc of radius 4 about (4, 4): (4 - 2.4, 4 - 3.2)
+        let mut s = rounded_block(&UPRIGHTS, 4.0, &top_loop(1.6, 0.8), 2.0);
+        run(&mut s, "solid.shell", json!({"faces": [[30.0, 20.0, 0.0]], "thickness": wall, "body": "A"}));
+        sound(&s);
+        assert_eq!(s.model.state().bodies[0].body.face_count(), 23, "wall {wall}");
+        assert_eq!(said(&s), None, "wall {wall}");
+    }
+}

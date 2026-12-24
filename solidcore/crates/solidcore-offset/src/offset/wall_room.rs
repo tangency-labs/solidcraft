@@ -1463,6 +1463,19 @@ fn planar_climb_direction(inward: Vec3, away: Vec3, remaining: f64) -> Vec3 {
         .map_or(inward, |(_, dir)| dir)
 }
 
+/// A point inside the trim of face `f` of `b`, the middle one of [`sample_wall`]'s; `None` where
+/// its finest grid has none.
+///
+/// # Errors
+/// Those of the classifications and evaluations but operation failures, whose samples are
+/// skipped.
+pub(super) fn point_inside(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Point3>> {
+    let domain = b.face(f)?.uv_domain;
+    let mut samples = Vec::new();
+    sample_wall(k, b, f, domain, 1.0, 0, &mut samples)?;
+    Ok(samples.get(samples.len() / 2).map(|&(at, ..)| at))
+}
+
 /// Sample the grid on one wall, refining it when no point lands inside the trim.
 fn sample_wall(
     k: &Kernel,

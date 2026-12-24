@@ -130,6 +130,7 @@ use crate::blend::feature_executive::{
 };
 use crate::blend::fillet_executive::p1::is_radius_supported;
 use crate::blend::fillet_executive::session::FilletSession;
+use crate::blend::fillet_executive::supported::SUPPORTED_TOLERANCES;
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_removal::ring::RingFilletRemoval;
 use crate::blend::fillet_removal::FilletRemoval;
@@ -3140,6 +3141,28 @@ fn outward_normal(
     Ok(Some((at, if same { normal } else { normal * -1.0 })))
 }
 
+/// An outer round whose inside corner a shell left sharp: the wall takes all of its radius but
+/// a rest too small for a fillet ([`is_radius_supported`], solidcraft#30027).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharpInside {
+    /// A point of the outer round, inside its face; `None` where none was found.
+    pub at: Option<crate::math::Point3>,
+    /// The radius left for the inside round: the outer round's less the wall.
+    pub radius: f64,
+    /// The least radius a fillet builds on the body.
+    pub least: f64,
+}
+
+/// What [`sharpen_inside_rounds`] did to the cavity's source.
+#[derive(Debug, Default)]
+pub(super) struct Sharpened {
+    /// Whether it took any round off, so that the source is not the body any more.
+    pub(super) changed: bool,
+    /// The rounds taken off though some radius was left for them inside. Not those the wall
+    /// takes whole: their inside corner is sharp in any shell.
+    pub(super) corners: Vec<SharpInside>,
+}
+
 /// On the private source of an open shell, take off convex rounds whose two walls
 /// move inward together and leave a positive radius too small for a fillet (#30027).
 /// Also remove an entire collapsed rim when it rides onto another collapsing round:
@@ -3150,9 +3173,9 @@ pub(super) fn sharpen_inside_rounds(
     b: &mut Brep,
     open: &[FaceId],
     wall: f64,
-) -> Result<bool> {
+) -> Result<Sharpened> {
     if open.is_empty() {
-        return Ok(false);
+        return Ok(Sharpened::default());
     }
     let faces = crate::topology::brep::p1::faces(b, None)?;
     let collapsed_rim = collapsed_round_rim(k, b, &faces, open, wall)?;
@@ -3173,15 +3196,24 @@ pub(super) fn sharpen_inside_rounds(
     } else {
         faces
     };
+    let only_rim = Sharpened {
+        changed: removed_rim,
+        corners: Vec::new(),
+    };
     let mut rounds = Vec::new();
+    let mut radii = Vec::new();
     for f in faces {
         k.check_cancelled(OP)?;
-        if !open.contains(&f) && inside_round_supports(k, b, f, open, wall, false)?.is_some() {
+        if open.contains(&f) {
+            continue;
+        }
+        if let Some(section) = inside_round_supports(k, b, f, open, wall, false)? {
             rounds.push(f);
+            radii.push((f, section.radius));
         }
     }
     if rounds.is_empty() {
-        return Ok(removed_rim);
+        return Ok(only_rim);
     }
     // Only the faces bordering the whole selection need to grow. A section at
     // the end of another section goes away with it.
@@ -3199,23 +3231,76 @@ pub(super) fn sharpen_inside_rounds(
                 continue;
             }
             let Some(s) = crate::topology::face::p2::surface(b, other)? else {
-                return Ok(removed_rim);
+                return Ok(only_rim);
             };
             if !grows_exactly(s)? {
-                return Ok(removed_rim);
+                return Ok(only_rim);
             }
         }
         // The chain edit joins opposite ends of four-sided sections. A lone
         // ring has no joins and uses the ordinary ring edit instead.
         if joins > 0 && (edges.len() != 4 || joins > 2) {
-            return Ok(removed_rim);
+            return Ok(only_rim);
         }
     }
 
+    // the points are read off the rounds before they go
+    let corners = sharp_corners(k, b, &radii, wall)?;
     // At a smooth corner all four edges of a section can be tangent. Remove
     // adjoining sections together so the chain identifies each section's ends.
     remove_cavity_rounds(k, b, open, &rounds)?;
-    Ok(true)
+    Ok(Sharpened {
+        changed: true,
+        corners,
+    })
+}
+
+/// The [`SharpInside`] of each of `rounds` (a face of `b` and its radius) under a wall of `wall`.
+/// A radius that differs from the wall by no more than the rounding of the two numbers
+/// ([`EFF_ZERO`](crate::math::EFF_ZERO) of it: 0.1 + 0.2 beside 0.3) is the wall's own, and leaves
+/// none.
+///
+/// The points only say where: finding them spends none of the shell's work budget, and one that
+/// is not found is left out. They are read off a copy, as the classifications may make UV trims
+/// on the body they read and the cavity is made from `b`.
+///
+/// # Errors
+/// A cancellation.
+fn sharp_corners(
+    k: &Kernel,
+    b: &Brep,
+    rounds: &[(FaceId, f64)],
+    wall: f64,
+) -> Result<Vec<SharpInside>> {
+    fn found<T>(r: Result<T>) -> Result<Option<T>> {
+        match r {
+            Err(e) if e.is_cancelled() => Err(e),
+            r => Ok(r.ok()),
+        }
+    }
+
+    let left: Vec<_> = rounds
+        .iter()
+        .map(|&(f, outer)| (f, outer, outer - wall))
+        .filter(|&(_, outer, radius)| radius > crate::math::EFF_ZERO * outer)
+        .collect();
+    if left.is_empty() {
+        return Ok(Vec::new());
+    }
+    let least = SUPPORTED_TOLERANCES * b.tolerance();
+    k.with_diagnostic_query(|k| {
+        let mut probe = found(b.clone_standing_for_self_keeping_definitions())?;
+        let mut corners = Vec::new();
+        for (f, _, radius) in left {
+            k.check_cancelled(OP)?;
+            let at = match &mut probe {
+                Some(probe) => found(super::wall_room::point_inside(k, probe, f))?.flatten(),
+                None => None,
+            };
+            corners.push(SharpInside { at, radius, least });
+        }
+        Ok(corners)
+    })
 }
 
 fn remove_cavity_rounds(
@@ -3345,6 +3430,8 @@ fn collapsed_round_rim(
 struct InsideRound {
     supports: [FaceId; 2],
     rails: [EdgeId; 2],
+    /// The outer round's radius.
+    radius: f64,
 }
 
 /// Recognition only nominates the rails. Prove the contacts on the actual
@@ -3550,6 +3637,7 @@ fn inside_round_supports(
     Ok(Some(InsideRound {
         supports: [a, z],
         rails: [*first, *last],
+        radius,
     }))
 }
 

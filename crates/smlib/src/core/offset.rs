@@ -127,17 +127,17 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
 }
 
 /// Open faces identified in the operand's own order, carrying that order through the copy. With
-/// the shell, the walls it left thicker than asked.
-pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
+/// the shell, what it made otherwise than asked.
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<(Body, solidcore_ops::offset::ShellNotes)> {
     if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_shell";
     let (w, order) = ordered_copy(CALL, body)?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::shell_with_walls(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::shell_noted(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
     }) {
-        Ok(walls) => Ok((w, walls)),
+        Ok(notes) => Ok((w, notes)),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
         // came in, so its faces are the body's
         Err(e) if is_bare_failure(&e) => match ops_as(CALL, &[], offset_error, || w.outline_touch())? {
