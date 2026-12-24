@@ -212,10 +212,15 @@ const TRIMMED_GAP_FACTOR: f64 = 4.0;
 /// hundredth above the gap.
 const LOOSE_EDGE_MARGIN: f64 = 1.02;
 
-/// Whether the kernel's full check, which attaches the trims it finds missing, takes `brep`.
+/// Whether the kernel's full check takes `brep` once its trims are attached, as every operation on
+/// it attaches them. The check of the record as read raises no edge, and so takes edges that an
+/// operation is then refused for.
 fn passes_the_check(brep: &Brep) -> bool {
     solidcore_ops::body::Body::from_record(brep, true)
-        .and_then(|(body, _)| body.check(solidcore_ops::check::CheckLevel::All))
+        .and_then(|(body, _)| {
+            body.give_trims()?;
+            body.check(solidcore_ops::check::CheckLevel::All)
+        })
         .is_ok_and(|report| report.is_valid())
 }
 
@@ -1134,9 +1139,10 @@ impl<'t> Assembly<'t> {
     /// third at most. From [`REFUSED_GAP_RATIO`] on the note asks for a better file, and the body
     /// keeps the file's.
     ///
-    /// `brep`, finished at the file's tolerance, keeps it as well where the check takes it so: a
-    /// cylinder whose wall and end both stand off the rim is modelled on at the file's tolerance,
-    /// and refused in some cuts at a coarser one.
+    /// `brep`, finished at the file's tolerance, keeps it as well where the check takes it so with
+    /// its trims attached: a cylinder whose wall and end both stand off the rim lies nearer each of
+    /// them than the gap between the two. It is modelled on at the file's tolerance, and refused in
+    /// some cuts at a coarser one.
     fn tolerance_for_loose_edges(&self, brep: &Brep) -> f64 {
         let widest = self.raised_edges.values().fold(0.0, |a: f64, &gap| a.max(gap));
         if widest >= REFUSED_GAP_RATIO * self.tol {

@@ -878,6 +878,20 @@ impl Body {
         })?
     }
 
+    /// Gives every use of an edge on a face its UV trim, as an operation does before it checks the
+    /// body it works on, with the tolerance raises attaching one makes. [`Body::check`] of a body
+    /// from a trusted record raises nothing, so it can take a loose edge that the same body is
+    /// refused for once an operation has given it its trims. A trim that can't be built stays
+    /// missing.
+    ///
+    /// # Errors
+    /// The kernel's cancellation and unported statuses.
+    pub fn give_trims(&self) -> Result<()> {
+        with_body("give trims", self, |k, b| {
+            Ok(give_missing_trims(k, b).map_err(status))
+        })?
+    }
+
     /// Turns this sheet over ([`turn_over_sheet`], `SmFace::SwapUV` on each face): each face's
     /// side the other way (its surface's u and v swapped, its normal reversed), its edges as they
     /// were, the body valid. Turning a sheet over twice gives it back. `order` is this body's

@@ -99,13 +99,30 @@ fn a_join_to_an_import_0_70_0_refused_for_its_loose_edges_builds_when_opened() {
 /// #38418: `loose-cylinder.step` is a cylinder of radius 5 and height 10 whose wall (radius 5.02) and
 /// top (z = 10.02) each stand 0.02 mm off the rim, in a file stating 0.0001 mm. The kernel's check takes
 /// it at that accuracy, and every release cuts it in half; read at a coarser one the cut was refused.
+/// The same holds for a wall and a top 0.2 mm off in a file stating 0.001 mm.
 ///
 /// By hand the whole is `pi 5.02^2 10.02 = 793.28` at most (wall and top met) and `pi 5^2 10 = 785.40` at
 /// least (both at the rim). The box takes the half with x > 0, up to the axis, so half of it is left.
+/// The rim is where the wall and the top part, so at 0.2 mm the half is only held between the halves of
+/// those two bounds.
 #[test]
 fn a_loose_cylinder_the_check_takes_at_its_files_accuracy_is_cut_in_half() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loose-cylinder.step");
-    let (most, least) = (PI * 5.02 * 5.02 * 10.02, PI * 250.0);
+    let near = std::fs::read_to_string(&path).unwrap();
+    let far =
+        near.replace("5.0200000000", "5.2000000000").replace("10.0200000000", "10.2000000000").replace("MEASURE(0.0001000)", "MEASURE(0.0010000)");
+    assert!(!far.contains("0200000000") && far.contains("0.0010000"), "every one of the three is in the file");
+    cut_a_loose_cylinder_in_half(&near, 0.02, 1e-2);
+    let (most, least) = (PI * 5.2 * 5.2 * 10.2, PI * 250.0);
+    cut_a_loose_cylinder_in_half(&far, 0.2, 0.5 * (most - least));
+}
+
+/// The cylinder of the test above from the STEP text `step`, its wall and top `off` the rim, cut in
+/// half: the half left is half of the whole, to `give`.
+fn cut_a_loose_cylinder_in_half(step: &str, off: f64, give: f64) {
+    let path = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-loose-cylinder-{off}-{}.step", std::process::id()));
+    std::fs::write(&path, step).unwrap();
+    let (most, least) = (PI * (5.0 + off) * (5.0 + off) * (10.0 + off), PI * 250.0);
     solidcraft_kernel::rigor::following_designs(|| {
         solidcraft_kernel::forget_recent_step_imports();
         let mut s = Session::default();
@@ -115,6 +132,7 @@ fn a_loose_cylinder_the_check_takes_at_its_files_accuracy_is_cut_in_half() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
         let half = volume(&mut s);
         assert!(whole > least && whole < most + 1e-6, "{whole}");
-        assert!((half - 0.5 * whole).abs() < 1e-2, "{half} of {whole}");
+        assert!((half - 0.5 * whole).abs() < give, "{half} of {whole}");
     });
+    let _ = std::fs::remove_file(&path);
 }
