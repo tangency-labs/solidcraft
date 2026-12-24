@@ -1242,6 +1242,26 @@ fn offsets_of_a_midsurface_follow_their_sheets_through_an_edit() {
     }
 }
 
+/// #39192: `midsurface-swapped-offset-0.70.0.sc` is that plate with its rib cut from 40 to 30 long
+/// by the 0.70.0 release CLI, which put the plate's Offset on the rib's sheet (30 x 22) and saved
+/// it so, the pick still at its point on the plate. It opens as it was saved and says that the
+/// Offset came out differently; rebuilt, the Offset is of the plate, 110 x 60.
+#[test]
+fn an_offset_0_70_0_saved_on_the_wrong_sheet_opens_as_saved_and_says_so() {
+    let mut opened = open_saved("midsurface-swapped-offset-0.70.0.sc");
+    let area = |s: &Session| {
+        let state = s.model.state();
+        let body = state.body("OffPlate").unwrap_or_else(|| panic!("no body OffPlate"));
+        solidcraft_kernel::measure(&body.body).unwrap_or_else(|e| panic!("{e}")).area
+    };
+    assert!((area(&opened) - 30.0 * 22.0).abs() < 1e-6, "shown as saved: {}", area(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("OffPlate"), "{said}");
+    assert!((area(&opened) - 30.0 * 22.0).abs() < 1e-6, "kept as saved: {}", area(&opened));
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert!((area(&opened) - 110.0 * 60.0).abs() < 1e-6, "rebuilt: {}", area(&opened));
+}
+
 /// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
 /// degrees outward, shelled 3 inward with its top open. Each wall's halfway plane stands
 /// 1.5 / cos 20 in from its outer face, c + z tan 20 from the axis (c = 30 - 1.5 / cos 20); the
