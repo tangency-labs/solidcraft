@@ -4520,6 +4520,7 @@ impl SolveApp {
             }
             return;
         }
+        let id = sketch3d::tool_command(self, id);
         if let Some(mut t) = tools::Tool::for_command(id) {
             if id == brush_3d::COMMAND && self.session.active_sketch.is_none() {
                 let name = self.session.doc.unique_name("Brush");
@@ -6463,6 +6464,7 @@ impl SolveApp {
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx, fresh_input);
+        context_menu::refresh_extract_trial(self, ctx);
         if fresh_input {
             let typing = ctx.egui_wants_keyboard_input();
             if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
@@ -6879,6 +6881,7 @@ impl SolveApp {
         // The view's own dark or light only changes tokens, not egui's visuals: no restyle.
         solidcraft_theme::set_viewport_dark(self.preferences.viewport_theme.dark());
         solidcraft_theme::set_viewport_background(self.preferences.viewport_background_colours());
+        solidcraft_theme::set_classic_view(self.preferences.viewport_look == prefs::ViewportLook::Classic);
         if !self.styled || solidcraft_theme::is_dark() != self.ui.dark || solidcraft_theme::vision() != self.preferences.color_vision {
             solidcraft_theme::set_dark(self.ui.dark);
             solidcraft_theme::set_vision(self.preferences.color_vision);
