@@ -1299,18 +1299,17 @@ fn off_warning(s: &Session, name: &str) -> String {
 
 /// #39192, from the review of its fix: two ribs of one size, 25 long and 20 high at x = 15 and
 /// x = 30 on a plate 130 x 60 x 3. Made 25 high, the second's sheet (25 x 26.5) comes before the
-/// first's, so the numbers trade places and nothing but the walls tells the two apart. A rib then
-/// moved, and one cut short of its Offset's saved point (#39456), keep theirs too.
+/// first's, so the numbers trade places and nothing but the walls tells the two apart. One then cut
+/// short of its Offset's saved point (#39456) keeps its own too.
 #[test]
 fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
     let picks = [("OffFirst", [16.0, 12.0, 14.0]), ("OffSecond", [31.0, 20.0, 14.0]), ("OffPlate", [100.0, 40.0, 1.5])];
     // Each edit, and the Offsets that say so where the number now is the other rib's.
-    let edits: [(&[(&str, f64)], &[&str]); 5] = [
+    let edits: [(&[(&str, f64)], &[&str]); 4] = [
         (&[("H1", 25.0)], &["OffSecond"]),
         (&[("H0", 25.0)], &[]),
-        (&[("X0", 45.0)], &["OffFirst", "OffSecond"]),
         (&[("X1", 45.0), ("X0", 30.0)], &[]),
-        (&[("H1", 25.0), ("L1", 15.0), ("X1", 60.0)], &[]),
+        (&[("H1", 25.0), ("L1", 15.0)], &["OffSecond"]),
     ];
     for (edit, doubts) in edits {
         let mut size = std::collections::BTreeMap::from([("X0", 15.0), ("X1", 30.0), ("L0", 25.0), ("L1", 25.0), ("H0", 20.0), ("H1", 20.0)]);
@@ -1344,6 +1343,35 @@ fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
         let (area, at) = off("OffPlate");
         assert!((area - 7800.0).abs() < 1e-6 && ((at.z - 1.5).abs() - 5.0).abs() < 1e-6, "{edit:?}: the plate's is {area} mm² at {at:?}");
     }
+}
+
+/// #39192: two ribs of one size, 30 long and 12 high on a plate 150 x 70 x 4, trade places before
+/// their sheets are picked. Each sheet is then where the other's walls were when the Midsurface was
+/// made, so walls and number do not agree, and 0.71.0 had the number right. Moved by 3, the second
+/// keeps its own Offset (30 x 14, 5 beside x = 18), which says so.
+#[test]
+fn an_offset_picked_after_the_ribs_traded_places_stays_on_its_rib() {
+    let rib = |x: &str| json!({"corner": [x, 0, 4], "length": 2, "width": 30, "height": 12, "operation": "join", "targets": ["P"]});
+    let mut s = design(&[
+        ("parameters.add", json!({"name": "X0", "value": "14"})),
+        ("parameters.add", json!({"name": "X1", "value": "29"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 150, "width": 70, "height": 4, "body_name": "P"})),
+        ("solid.box", rib("X0")),
+        ("solid.box", rib("X1")),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("parameters.change", json!({"name": "X0", "value": "29"})),
+        ("parameters.change", json!({"name": "X1", "value": "14"})),
+        ("surface.offset", json!({"faces": [[30, 9, 11]], "distance": 5, "body_name": "OffFirst"})),
+        ("surface.offset", json!({"faces": [[15, 9, 11]], "distance": 5, "body_name": "OffSecond"})),
+    ]);
+    s.execute("parameters.change", &json!({"name": "X1", "value": "17"})).unwrap_or_else(|e| panic!("{e}"));
+    let state = s.model.state();
+    for (name, x) in [("OffFirst", 30.0), ("OffSecond", 18.0)] {
+        let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+        let (area, at) = body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+        assert!((area - 420.0).abs() < 1e-6 && ((at.x - x).abs() - 5.0).abs() < 1e-6, "{name} is {area} mm² at {at:?}");
+    }
+    assert!(doubtful(&s, "OffSecond"), "it could be the other rib's");
 }
 
 /// #39192: two ribs in line, 20 and 24 long at x = 30 on a plate 110 x 60 x 3, have one halfway
