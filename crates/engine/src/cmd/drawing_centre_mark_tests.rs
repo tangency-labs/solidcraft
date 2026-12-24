@@ -893,7 +893,7 @@ fn a_pitch_circle_dimension_reads_its_diameter_as_a_pcd() {
     let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
     let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
     let pcd = run(&mut s, DIMENSION_ADD, pitch(view, &circle, None));
-    assert_eq!((pcd["status"].as_str(), pcd["text"].as_str()), (Some("ok"), Some("Ø60.00 PCD")), "{pcd}");
+    assert_eq!((pcd["status"].as_str(), pcd["text"].as_str()), (Some("ok"), Some("⌀60.00 PCD")), "{pcd}");
     assert!((pcd["value"].as_f64().unwrap() - 60.0).abs() < 1e-9, "{pcd}");
     assert_eq!(pcd["record"]["kind"], json!({"pitch": {"circle": circle, "diameter": true}}));
     assert_eq!(pcd["record"]["override_text"], "{value} PCD", "its own copy of the drawing's text");
@@ -910,9 +910,9 @@ fn a_pitch_circle_dimension_reads_its_diameter_as_a_pcd() {
         (json!(["pitch_text"]), json!(true), json!("{value} PCD TYP"))
     );
     assert_eq!(run(&mut s, DIMENSION_INSPECT, json!({"dimension": id}))["text"], "R30.00 B.C.", "placed before: its own text");
-    assert_eq!(run(&mut s, DIMENSION_ADD, pitch(view, &circle, None))["text"], "Ø60.00 PCD TYP");
+    assert_eq!(run(&mut s, DIMENSION_ADD, pitch(view, &circle, None))["text"], "⌀60.00 PCD TYP");
     let given = json!({"view": ids::encode(view), "kind": {"pitch": {"circle": circle}}, "override_text": "PCD {value}"});
-    assert_eq!(run(&mut s, DIMENSION_ADD, given)["text"], "PCD Ø60.00", "a text given wins");
+    assert_eq!(run(&mut s, DIMENSION_ADD, given)["text"], "PCD ⌀60.00", "a text given wins");
     let back = run(&mut s, "drawing.center_style.set", json!({"pitch_text": null}));
     assert_eq!((back["own"].clone(), back["style"]["pitch_text"].clone()), (json!(false), json!("{value} PCD")), "{back}");
 
@@ -944,7 +944,7 @@ fn a_pitch_circle_dimension_follows_its_holes_and_is_lost_while_the_circle_is_de
     }
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     let moved = run(&mut s, DIMENSION_INSPECT, json!({"dimension": id}));
-    assert_eq!((moved["status"].as_str(), moved["text"].as_str()), (Some("ok"), Some("Ø40.00 PCD")), "{moved}");
+    assert_eq!((moved["status"].as_str(), moved["text"].as_str()), (Some("ok"), Some("⌀40.00 PCD")), "{moved}");
     assert!((moved["value"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{moved}");
 
     run(&mut s, "drawing.center_circle.remove", json!({"circle": circle}));
@@ -954,7 +954,7 @@ fn a_pitch_circle_dimension_follows_its_holes_and_is_lost_while_the_circle_is_de
     assert!(lost.get("value").is_none_or(Value::is_null), "nothing measured: {lost}");
     run(&mut s, "edit.undo", json!({}));
     let healed = run(&mut s, DIMENSION_INSPECT, json!({"dimension": id}));
-    assert_eq!((healed["status"].as_str(), healed["text"].as_str()), (Some("ok"), Some("Ø40.00 PCD")), "{healed}");
+    assert_eq!((healed["status"].as_str(), healed["text"].as_str()), (Some("ok"), Some("⌀40.00 PCD")), "{healed}");
 
     let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
     let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": ids::encode(view), "sheet": sheet}));
@@ -964,7 +964,7 @@ fn a_pitch_circle_dimension_follows_its_holes_and_is_lost_while_the_circle_is_de
     let on = ids::decode(copied_circle.as_str().unwrap()).unwrap();
     assert_eq!(record.1, DimensionKind::Pitch { circle: on, diameter: true }, "on the circle's copy");
     let read = run(&mut s, DIMENSION_INSPECT, json!({"dimension": ids::encode(record.0)}));
-    assert_eq!((read["status"].as_str(), read["text"].as_str()), (Some("ok"), Some("Ø40.00 PCD")), "{read}");
+    assert_eq!((read["status"].as_str(), read["text"].as_str()), (Some("ok"), Some("⌀40.00 PCD")), "{read}");
 }
 
 fn centres(view: u64, a: Value, b: Value) -> Value {
@@ -1402,7 +1402,7 @@ fn a_dimension_on_a_deleted_centre_annotation_is_repaired_by_naming_another() {
     run(&mut s, "drawing.center_circle.remove", json!({"circle": circle}));
     let again = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
     let repaired = run(&mut s, DIMENSION_REPAIR, json!({"dimension": pcd, "slot": "circle", "pick": {"centre": {"circle": again}}}));
-    assert_eq!((repaired["status"].as_str(), repaired["text"].as_str()), (Some("ok"), Some("Ø60.00 PCD")), "{repaired}");
+    assert_eq!((repaired["status"].as_str(), repaired["text"].as_str()), (Some("ok"), Some("⌀60.00 PCD")), "{repaired}");
 
     let centre = |rim: usize| json!({"centre": {"body": "Plate", "index": rim}});
     let line = |s: &mut Session, a: usize, b: usize| {

@@ -772,7 +772,7 @@ fn an_inch_length_shows_the_decimals_it_asks_for() {
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 1), "1.5");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 2), "1.50");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 3), "1.500");
-    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "Ø1.5");
+    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "⌀1.5");
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 2), "3.15");
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
@@ -799,7 +799,7 @@ fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
     ] {
         assert_eq!(reading_label(LabelKind::Length, inches * 25.4, "in", places), expected, "{inches} in at {places} places");
     }
-    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "Ø0.38");
+    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "⌀0.38");
     assert_eq!(reading_label(LabelKind::Radius, 0.375 * 25.4, "inch", 2), "R0.38");
     assert_eq!(reading_label(LabelKind::Length, -0.375 * 25.4, "in", 2), "-0.38", "a hyphen-minus, as before");
     assert_eq!(reading_label(LabelKind::Length, 1.015, "mm", 2), "1.02");
@@ -833,9 +833,9 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     let inch_and_three_eighths = 34.925;
     assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "in", 3, sixteenths), "1 3/8");
     assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "inch", 0, sixteenths), "1 3/8", "the decimals are not used");
-    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "Ø1/2");
+    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "⌀1/2");
     assert_eq!(reading_label_in(LabelKind::Radius, 25.4, "in", 2, sixteenths), "R1");
-    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "SØ3/4");
+    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "S⌀3/4");
     // Everything else is the decimal it was.
     for (kind, value, units, decimals) in [
         (LabelKind::Length, inch_and_three_eighths, "mm", 2),
@@ -858,12 +858,12 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     );
 }
 
-/// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).
+/// A sphere's size reads S⌀ or SR, the diameter sign as a diameter's (ISO 129-1).
 #[test]
 fn a_spheres_label_is_sr_or_s_diameter() {
-    assert_eq!(reading_label(LabelKind::SphericalDiameter, 20.0, "mm", 2), "SØ20.00");
+    assert_eq!(reading_label(LabelKind::SphericalDiameter, 20.0, "mm", 2), "S⌀20.00");
     assert_eq!(reading_label(LabelKind::SphericalRadius, 10.0, "mm", 1), "SR10.0");
-    assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "Ø20", "unchanged");
+    assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "⌀20", "unchanged");
 }
 
 /// A length reads its sign, with a hyphen-minus as the drawing's other numbers (#15539), but one
@@ -1189,7 +1189,7 @@ fn faces_lie_on_one_cone_by_its_apex_axis_and_half_angle() {
 /// drawing's text is carried over.
 #[test]
 fn a_text_template_fills_its_value_and_keeps_literal_braces() {
-    assert_eq!(text_shown("2× {value} THRU", Some("Ø6.00")), "2× Ø6.00 THRU");
+    assert_eq!(text_shown("2× {value} THRU", Some("⌀6.00")), "2× ⌀6.00 THRU");
     assert_eq!(text_shown("{value}", Some("6.00")), "6.00");
     assert_eq!(text_shown("{value} / {value}", Some("6")), "6 / 6");
     assert_eq!(text_shown("2× {value}", None), "2× ?", "nothing measured to show");
