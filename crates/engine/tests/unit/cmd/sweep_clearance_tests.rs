@@ -275,6 +275,9 @@ fn bad_calls_are_refused() {
         ("a negative clearance", with("clearance", json!(-1))),
         ("a clearance past the largest", with("clearance", json!(2e6))),
         ("a contact tolerance of 0", with("contact_tolerance", json!(0))),
+        ("a gap tolerance of 0", with("gap_tolerance", json!(0))),
+        ("a gap tolerance finer than a gap is measured", with("gap_tolerance", json!(1e-6))),
+        ("a gap tolerance that is not a number", with("gap_tolerance", json!("0.01"))),
         ("an ignore that is not a list of names", with("ignore_after_contact", json!([1]))),
         ("an ignore pair of three", with("ignore_after_contact", json!([["BA", "BB", "BA"]]))),
         ("an unknown ignored body", with("ignore_after_contact", json!(["Nope"]))),
@@ -342,4 +345,187 @@ fn the_reply_says_only_the_positions_tried_were_measured() {
     let b = occurrence(&s, "B");
     let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5}));
     assert!(r["sampling"].as_str().unwrap_or_default().contains("5 mm"), "{r}");
+}
+
+/// A 10 mm cube `Block` on the origin in the component `Carriage`, and a post of radius 5 about
+/// (53, 18), `Post`. Slid 100 mm along x the cube passes the post 18 - 10 - 5 = 3 mm away, while
+/// the post's axis is beside its top side: from 43 (53 less the cube's 10) to 53.
+fn carriage_past_a_post() -> Session {
+    let mut s = crate::session();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Column"}));
+    run(&mut s, "solid.cylinder", json!({"base": [53, 18, 0], "radius": 5, "height": 10, "body_name": "Post"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    s
+}
+
+/// The post's slide, `step` apart, with `more` parameters.
+fn past_the_post(s: &mut Session, step: f64, more: Value) -> Value {
+    let mut p = json!({"occurrence": occurrence(s, "Carriage"), "direction": [1, 0, 0], "from": 0, "to": 100, "step": step});
+    for (k, v) in more.as_object().into_iter().flatten() {
+        p[k] = v.clone();
+    }
+    run(s, SWEEP, p)
+}
+
+fn stretches(p: &Value) -> Vec<[f64; 2]> {
+    p["too_close"].as_array().map(|list| list.iter().map(|i| [f(&i[0]), f(&i[1])]).collect()).unwrap_or_else(|| panic!("no too_close in {p}"))
+}
+
+/// `got` holds the stretch `want` and is at most `tol` longer at each end.
+fn encloses(got: [f64; 2], want: [f64; 2], tol: f64) -> bool {
+    let way = if want[1] >= want[0] { 1.0 } else { -1.0 };
+    let (before, after) = ((want[0] - got[0]) * way, (got[1] - want[1]) * way);
+    (-1e-6..=tol + 1e-6).contains(&before) && (-1e-6..=tol + 1e-6).contains(&after)
+}
+
+/// #39282: the least gap of a slide is 3 mm whatever the step. At positions 30 mm apart alone the
+/// nearest is 60, where the cube's corner (60, 10) is √(7² + 8²) - 5 = 5.63 mm from the post.
+/// The cube is within 4 mm of it while its side is within √(9² - 8²) = 4.123 of the post's axis:
+/// from 53 - 4.123 - 10 = 38.877 to 53 + 4.123 = 57.123. The design is not changed.
+#[test]
+fn a_gap_tolerance_finds_the_least_gap_between_the_positions() {
+    let mut s = carriage_past_a_post();
+    let before = s.doc.to_json();
+    let sampled = past_the_post(&mut s, 30.0, json!({"clearance": 20}));
+    let p = pair(&sampled, "Block", "Post");
+    assert!((f(&p["min_clearance"]) - (113.0_f64.sqrt() - 5.0)).abs() < 1e-6 && f(&p["at"]) == 60.0, "{p}");
+    let half = 17.0_f64.sqrt();
+    for step in [30.0, 10.0, 1.0, 200.0] {
+        let r = past_the_post(&mut s, step, json!({"clearance": 4, "gap_tolerance": 0.01}));
+        let p = pair(&r, "Block", "Post");
+        assert!((f(&p["min_clearance"]) - 3.0).abs() < 1e-6, "step {step}: {p}");
+        assert!((f(&p["min_clearance_at_least"]) - 3.0).abs() <= 0.01 && f(&p["min_clearance_at_least"]) <= 3.0 + 1e-6, "step {step}: {p}");
+        assert!((f(&p["at"]) - 43.0).abs() <= 0.02, "the first of the positions 3 mm away, step {step}: {p}");
+        let close = stretches(p);
+        assert!(close.len() == 1 && encloses(close[0], [53.0 - half - 10.0, 53.0 + half], 0.01), "step {step}: {p}");
+        assert_eq!((&r["certain"], &p["certain"], &r["unchecked"]), (&json!(true), &json!(true), &json!([])), "step {step}: {r}");
+        assert!(p.get("exact").is_none() && p.get("uncertain").is_none(), "step {step}: {p}");
+        let runs = intervals(p);
+        assert!(runs.len() == 1 && (f(&p["first_contact"]) - 38.877).abs() <= 0.02, "the runs and the first contact know it too: {p}");
+    }
+    assert_eq!(before, s.doc.to_json(), "the design is not changed");
+}
+
+/// With a clearance of 0 nothing is too close, and the pair's boxes never meet: its least gap is
+/// given all the same, when it is asked for. Without `gap_tolerance` there is no pair, as before.
+#[test]
+fn the_least_gap_is_given_without_a_clearance() {
+    let mut s = carriage_past_a_post();
+    assert_eq!(past_the_post(&mut s, 10.0, json!({}))["pairs"], json!([]));
+    let r = past_the_post(&mut s, 30.0, json!({"gap_tolerance": 0.01}));
+    let p = pair(&r, "Block", "Post");
+    assert!((f(&p["min_clearance"]) - 3.0).abs() < 1e-6, "{p}");
+    assert_eq!((stretches(p).len(), &p["first_contact"], &r["certain"]), (0, &json!(null), &json!(true)), "{r}");
+}
+
+/// A 0.5 mm slat slid past a 0.5 mm plate at x 33 to 33.5 is in it from 32.5 to 33.5 only: at
+/// positions 10 mm apart they never meet, 2.5 mm being the nearest (30, where the slat ends at
+/// 30.5).
+#[test]
+fn a_thin_plate_between_two_positions_is_found() {
+    let mut s = crate::session();
+    for (component, body, x) in [("Slats", "Slat", 0.0), ("Plates", "Plate", 33.0)] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": component}));
+        run(&mut s, "solid.box", json!({"length": 0.5, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": body}));
+    }
+    let o = occurrence(&s, "Slats");
+    let mut call = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 10});
+    let r = run(&mut s, SWEEP, call.clone());
+    let p = pair(&r, "Slat", "Plate");
+    assert!((f(&p["min_clearance"]) - 2.5).abs() < 1e-6 && p["first_contact"].is_null(), "not seen at the positions alone: {p}");
+    call["gap_tolerance"] = json!(0.01);
+    for (from, to, met) in [(0.0, 100.0, [32.5, 33.5]), (100.0, 0.0, [33.5, 32.5])] {
+        (call["from"], call["to"]) = (json!(from), json!(to));
+        let r = run(&mut s, SWEEP, call.clone());
+        let p = pair(&r, "Slat", "Plate");
+        assert_eq!((f(&p["min_clearance"]), f(&p["min_clearance_at_least"])), (0.0, 0.0), "{p}");
+        let close = stretches(p);
+        assert!(close.len() == 1 && encloses(close[0], met, 0.01), "from {from}: {p}");
+        assert!((f(&p["at"]) - met[0]).abs() <= 0.02 && (f(&p["first_contact"]) - met[0]).abs() <= 0.02, "{p}");
+        assert_eq!(r["certain"], true, "{r}");
+    }
+    // Not followed past its first contact, the pair's stretch ends there.
+    (call["from"], call["to"], call["ignore_after_contact"]) = (json!(0), json!(100), json!(["Plate"]));
+    let r = run(&mut s, SWEEP, call);
+    let close = stretches(pair(&r, "Slat", "Plate"));
+    assert!(close.len() == 1 && (close[0][0] - 32.5).abs() <= 0.01 && (close[0][1] - 32.5).abs() <= 0.01, "{r}");
+}
+
+/// A cube that slides along another's face touches it all the way: the gap is 0, and the boxes
+/// show that the two share no volume, so the pair is settled without following it 0.01 mm at a
+/// time. `BA` ends at x = 10 and `BB` starts there.
+#[test]
+fn parts_that_slide_on_each_other_are_not_too_close_without_a_clearance() {
+    let mut s = crate::session();
+    block(&mut s, "A", "BA", 0.0);
+    block(&mut s, "B", "BB", 10.0);
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [0, 1, 0], "from": -30, "to": 30, "step": 7, "gap_tolerance": 0.01}));
+    let p = pair(&r, "BB", "BA");
+    assert_eq!((f(&p["min_clearance"]), stretches(p).len(), &r["certain"]), (0.0, 0, &json!(true)), "{r}");
+    assert!((f(&p["at"]) + 10.0).abs() <= 0.02, "they first meet at -10, corner on corner: {p}");
+    assert!(r["measurements"].as_u64().unwrap() < 100, "{r}");
+}
+
+/// A joint that slides is followed as a slide is: `BB` on its rail is as far from `BA` as the
+/// joint's value, touches it at 0 and overlaps it from there to -10.
+#[test]
+fn a_gap_tolerance_follows_a_joint_that_slides() {
+    let mut s = slider();
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Rail", "from": 10, "to": -10, "step": 20, "clearance": 2, "gap_tolerance": 0.01}));
+    let p = pair(&r, "BB", "BA");
+    let close = stretches(p);
+    assert!(close.len() == 1 && encloses(close[0], [2.0, -10.0], 0.01), "{p}");
+    assert_eq!((f(&p["min_clearance"]), &r["certain"]), (0.0, &json!(true)), "{r}");
+}
+
+/// A motion link can move a part another way between two positions than from the one to the other,
+/// so a sweep with one is never certain, though every position can be measured.
+#[test]
+fn a_linked_joint_leaves_the_sweep_uncertain() {
+    let mut s = slider();
+    block(&mut s, "C", "BC", -40.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [0, 5, 5]}, "b": {"face": [-30, 5, 5]}, "name": "Other"}));
+    run(&mut s, "motion.link", json!({"a": "Rail", "b": "Other", "ratio": 1}));
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Rail", "from": 5, "to": 15, "step": 5, "against": ["BA"], "gap_tolerance": 0.01}));
+    let p = pair(&r, "BB", "BA");
+    assert!((f(&p["min_clearance"]) - 5.0).abs() < 1e-6, "{p}");
+    assert_eq!((&r["certain"], &p["certain"], f(&p["min_clearance_at_least"])), (&json!(false), &json!(false), 0.0), "{r}");
+    assert!(p["uncertain"].as_str().unwrap_or_default().contains("motion link"), "{p}");
+}
+
+/// A mesh body is measured on its triangles, and the reply says so: a cube's STL is the cube, so
+/// `Block` slid along x under the one at y 13 to 19 passes it 3 mm away. Without `gap_tolerance`
+/// it is left out, as before.
+#[test]
+fn a_mesh_body_is_measured_on_its_triangles() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-sweep-mesh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cube.stl");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [40, 13, 2], "body_name": "Cube"}));
+    run(&mut part, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = crate::session();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    assert_eq!(past_the_post(&mut s, 30.0, json!({"clearance": 20}))["pairs"], json!([]));
+    let r = past_the_post(&mut s, 25.0, json!({"clearance": 4, "gap_tolerance": 0.01}));
+    let p = pair(&r, "Block", &mesh);
+    assert!((f(&p["min_clearance"]) - 3.0).abs() <= 0.01 && f(&p["min_clearance_at_least"]) >= 2.98, "{p}");
+    assert_eq!((&p["exact"], &p["certain"]), (&json!(false), &json!(true)), "{p}");
+    // Within 4 mm while the cubes are within √(4² - 3²) = 2.646 of each other along x: from
+    // 40 - 2.646 - 10 to 46 + 2.646.
+    let half = 7.0_f64.sqrt();
+    let close = stretches(p);
+    assert!(close.len() == 1 && (close[0][0] - (30.0 - half)).abs() <= 0.03 && (close[0][1] - (46.0 + half)).abs() <= 0.03, "{p}");
 }

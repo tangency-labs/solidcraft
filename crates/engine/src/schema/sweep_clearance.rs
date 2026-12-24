@@ -67,6 +67,27 @@ macro_rules! optional_up_to {
 optional_up_to!(clearance, clearance_schema, "clearance", super::clearance::MAX_CLEARANCE, false);
 optional_up_to!(contact_tolerance, contact_tolerance_schema, "contact_tolerance", 1e6_f64, true);
 
+/// The least `gap_tolerance` (mm): a gap is measured to a millionth of a millimetre.
+pub const MIN_GAP_TOLERANCE: f64 = 1e-5;
+/// The largest `gap_tolerance` (mm).
+pub const MAX_GAP_TOLERANCE: f64 = 1e6;
+
+/// `gap_tolerance` as the handler reads it (`null` as left out).
+fn gap_tolerance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        v => v
+            .as_f64()
+            .filter(|x| (MIN_GAP_TOLERANCE..=MAX_GAP_TOLERANCE).contains(x))
+            .map(Some)
+            .ok_or_else(|| D::Error::custom(format!("`gap_tolerance` must be a number from {MIN_GAP_TOLERANCE} to {MAX_GAP_TOLERANCE}"))),
+    }
+}
+
+fn gap_tolerance_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "minimum": MIN_GAP_TOLERANCE, "maximum": MAX_GAP_TOLERANCE})
+}
+
 /// Slide an occurrence along a direction, or drive one of its joints, in steps, and report at
 /// each step which bodies it overlaps or comes closer to than `clearance`. The design is not
 /// changed: every position is tried on a copy. Give `direction` or `joint`, not both.
@@ -120,6 +141,14 @@ pub struct SweepClearanceParams {
     /// contact: such a pair is not tried again once it touched.
     #[serde(default)]
     pub ignore_after_contact: Option<IgnoreList>,
+    /// Follow every pair between the positions too, until its least gap over the whole sweep, and
+    /// every stretch where it is closer than `clearance`, are known to this, in mm. More positions
+    /// are measured where the gaps at two of them and the travel between do not rule a closer pass
+    /// out, so `step` may be coarse. Mesh bodies are then checked too, on their triangles. Left
+    /// out: only the positions `step` names are measured.
+    #[serde(default, deserialize_with = "gap_tolerance")]
+    #[schemars(schema_with = "gap_tolerance_schema")]
+    pub gap_tolerance: Option<f64>,
 }
 
 /// `ignore_after_contact`: names, and `[a, b]` pairs of names, at most [`MAX_IGNORED`].
@@ -202,9 +231,18 @@ pub struct SweepClearance {
     pub refinement_truncated: bool,
     /// How long it took (ms).
     pub elapsed_ms: f64,
-    /// What was measured, always the same in kind: only the positions tried (how many, at most
-    /// how far apart), so a closer pass between two positions is not ruled out.
+    /// What was measured: only the positions tried (how many, at most how far apart), so a closer
+    /// pass between two positions is not ruled out; with `gap_tolerance`, also between them.
     pub sampling: String,
+    /// With `gap_tolerance`: whether every pair's least gap and stretches too close are known to
+    /// it. False as soon as one pair's are not, or one is in `unchecked`: the sweep is then not
+    /// shown to be clear, whatever the pairs say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certain: Option<bool>,
+    /// With `gap_tolerance`: the pairs that could not be measured at some position. They are not
+    /// known to be clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<Vec<UncheckedPair>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -237,4 +275,33 @@ pub struct SweepPair {
     pub first_contact: Option<f64>,
     /// How many positions could not be measured for this pair.
     pub unchecked_steps: usize,
+    /// With `gap_tolerance`: nowhere on the sweep are they closer than this, in mm. Within
+    /// `gap_tolerance` of `min_clearance` when `certain`; else the least gap lies between the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_clearance_at_least: Option<f64>,
+    /// With `gap_tolerance`: every stretch of the sweep where they overlap or are closer than
+    /// `clearance`, `[first, last]` in sweep order. Each end is the clear position next to it, at
+    /// most `gap_tolerance` of travel outside the true one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub too_close: Option<Vec<[f64; 2]>>,
+    /// With `gap_tolerance`: whether the least gap and the stretches are known to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certain: Option<bool>,
+    /// Why `certain` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertain: Option<String>,
+    /// False when the gaps were measured on triangles: a mesh body's own, a solid's display mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
+}
+
+/// A pair that could not be measured everywhere.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UncheckedPair {
+    /// The body of the moving occurrence.
+    pub a: String,
+    /// The other body.
+    pub b: String,
+    /// What could not be measured.
+    pub reason: String,
 }

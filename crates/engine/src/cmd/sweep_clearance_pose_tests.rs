@@ -21,6 +21,58 @@ fn joint(s: &Session, name: &str) -> u64 {
     s.doc.assembly.joints.iter().find(|j| j.name == name).unwrap().id
 }
 
+/// #39282: when the measurements run out before the least gap is settled, the reply gives the range
+/// it lies in and is not certain, and nothing is said to be clear. A 10 mm cube slid 100 mm along
+/// x past a post of radius 5 about (53, 18) comes within 3 mm of it. The six positions of a step of
+/// 20 mm leave six of the twelve measurements for the stretches between them.
+#[test]
+fn measurements_that_run_out_leave_a_range() {
+    let mut s = Session::default();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Column"}));
+    run(&mut s, "solid.cylinder", json!({"base": [53, 18, 0], "radius": 5, "height": 10, "body_name": "Post"}));
+    let o = occurrence(&s, "Carriage");
+    let p = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 20, "clearance": 4, "gap_tolerance": 1e-4});
+    let limit = pose_counts::MeasurementLimitGuard::set(12);
+    let r = run(&mut s, SWEEP, p.clone());
+    let pair = &r["pairs"][0];
+    let (least, floor) = (pair["min_clearance"].as_f64().unwrap(), pair["min_clearance_at_least"].as_f64().unwrap());
+    assert_eq!((&r["certain"], &pair["certain"]), (&json!(false), &json!(false)), "{r}");
+    assert!(floor <= 3.0 && 3.0 <= least + 1e-6 && least - floor > 1e-4, "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("ran out"), "{r}");
+    assert!(r["sampling"].as_str().unwrap().contains("not every pair is settled"), "{r}");
+    assert!(r["measurements"].as_u64().unwrap() <= 13, "{r}");
+    drop(limit);
+    let r = run(&mut s, SWEEP, p);
+    assert_eq!((&r["certain"], &r["pairs"][0]["certain"]), (&json!(true), &json!(true)), "with enough of them: {r}");
+}
+
+/// Stopped at any point, a sweep followed between its positions is refused whole and leaves the
+/// design as it was.
+#[test]
+fn a_cancelled_search_between_the_positions_changes_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct After(AtomicUsize);
+    impl solidcraft_kernel::watch::Watch for After {
+        fn cancelled(&self) -> bool {
+            self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    let p = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 40, "step": 20, "clearance": 1, "gap_tolerance": 0.01});
+    let before = s.doc.to_json();
+    for checks in [0, 1, 3, 10, 30] {
+        let r = solidcraft_kernel::watch::watching(Arc::new(After(AtomicUsize::new(checks))), || s.execute(SWEEP, &p));
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "after {checks} checks: {r:?}");
+        assert_eq!(before, s.doc.to_json(), "after {checks} checks");
+    }
+    assert_eq!(run(&mut s, SWEEP, p)["certain"], true);
+    assert_eq!(before, s.doc.to_json());
+}
+
 /// A component with one 10 mm cube, `body` named, its corner at `x`.
 fn block(s: &mut Session, component: &str, body: &str, x: f64) {
     run(s, "component.activate", json!({"component": 0}));
@@ -1304,6 +1356,11 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             overlap_intervals: st.intervals,
             first_contact,
             unchecked_steps: st.unchecked,
+            min_clearance_at_least: None,
+            too_close: None,
+            certain: None,
+            uncertain: None,
+            exact: None,
         });
     }
     pairs.sort_by(|x, y| match (x.min_clearance, y.min_clearance) {
@@ -1322,6 +1379,8 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         sampling: String::new(),
+        certain: None,
+        unchecked: None,
         not_checked: Vec::new(),
         param_warnings: Vec::new(),
     };
