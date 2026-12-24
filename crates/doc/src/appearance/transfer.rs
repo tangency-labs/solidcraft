@@ -8,7 +8,7 @@ use solidcraft_kernel::history::FaceOrigin;
 use super::Look;
 use crate::lineage::{Lineage, Operand};
 use crate::naming::NamingOrigin;
-use crate::{Document, FeatureKind, ModelBody, ProfileSel};
+use crate::{Document, FeatureKind, ModelBody, ModelState, ProfileSel};
 
 /// No colour is preferable to picking the first of several incompatible sources.
 fn agreed<'a>(mut looks: impl Iterator<Item = &'a Look>) -> Option<&'a Look> {
