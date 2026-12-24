@@ -915,6 +915,17 @@ place of a body whose faces cross. "About the same axis" holds to the body's tol
 extent; a shell of another kind, or one holding a face the same call drafts, is left to the local
 operation's check.
 
+A bore's wall can be cut into arcs by round holes that stand on its rim, parallel to it. While the
+moved wall still crosses the holes, the local operation trims them to it. Moved past them, it meets
+them nowhere: the edges between them vanish, and the local operation, which keeps every edge, is
+refused. The arcs, all moved together, then move by one ring between the two radii
+(`local_operation::cut_cylinder_wall`). The ring is taken away where the move removes material. Where
+it adds material, the holes are first cut from the ring, so they go on through what is added. The
+same holds for a boss with such holes on its rim. Where the wall's seam stands in an arc, the arc is
+two faces, and both have to be picked. The general move is always tried first. Tests:
+`offset/tests.rs` `a_wall_cut_by_holes_on_its_rim_moves_past_them` and
+`a_wall_cut_by_holes_and_split_by_its_seam_moves_past_the_holes`.
+
 ## 7. Shell and thicken
 
 A shell is the solid offset [5] combined with the original by a boolean [6].
