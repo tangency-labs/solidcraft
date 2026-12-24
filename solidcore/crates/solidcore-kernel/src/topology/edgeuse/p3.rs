@@ -3143,6 +3143,14 @@ fn sampled_trim_raise_distance(
         seen
     } else if seen < upstream && covers(tol.max(need))? {
         seen
+    } else if let Some(zone) = rounded_up_zone(b, e, need, tol)?.filter(|_| seen < upstream) {
+        // (the tolerance an import gives an edge off its face is twice its gap, the same as
+        // `2 s` but for rounding: upstream's raise would double it, #38238)
+        if covers(zone)? {
+            0.5 * zone
+        } else {
+            upstream
+        }
     } else {
         upstream
     };
@@ -3561,20 +3569,45 @@ fn single_screw_wall_for_fit(k: &Kernel, b: &Brep, e: EdgeId, eu: EdgeuseId) -> 
 ///
 /// [`SolidError::NotFound`] for a dangling id.
 fn lowered_covers_rounding(b: &Brep, e: EdgeId, bound: f64, lowered: f64) -> Result<bool> {
+    Ok(with_curve_rounding(b, e, bound)?.is_some_and(|need| need <= lowered))
+}
+
+/// Not upstream (#38238): `need` with the edge curve's evaluation rounding added
+/// ([`with_curve_rounding`]), for an edge whose tolerance `tol` is `need` already but for
+/// rounding. `None` for any other edge.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn rounded_up_zone(b: &Brep, e: EdgeId, need: f64, tol: f64) -> Result<Option<f64>> {
+    const SAME: f64 = 1e-9;
+    if (tol - need).abs() > SAME * need {
+        return Ok(None);
+    }
+    Ok(with_curve_rounding(b, e, need)?.filter(|zone| *zone <= need * (1.0 + SAME)))
+}
+
+/// `bound` plus the evaluation rounding of `e`'s curve, rounded up; `None` without a curve or
+/// a bound of it, or where the sum is not finite.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn with_curve_rounding(b: &Brep, e: EdgeId, bound: f64) -> Result<Option<f64>> {
     let rec = b.edge(e)?;
     let Some(curve) = rec.curve.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Some(e0), Some(e1)) = (
         curve.point_error_bound(rec.interval.min()),
         curve.point_error_bound(rec.interval.max()),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     // (each of the sum's two roundings and the product's is at most one `EPSILON` relative:
     // `4 EPSILON` covers them, rounding the total up)
     let need = (bound + e0.max(e1) * 3.0_f64.sqrt()) * (1.0 + 4.0 * f64::EPSILON);
-    Ok(need.is_finite() && need <= lowered)
+    Ok(need.is_finite().then_some(need))
 }
 
 /// Not upstream (#19910): the UV trims of a B-rep's edges as they were before a rigid move

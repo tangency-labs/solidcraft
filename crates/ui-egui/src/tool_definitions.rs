@@ -63,7 +63,10 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
             Field::hint("wrap_note", tr!("ui.emboss_wrap_note")),
         ],
-        Kind::Draft { angle } => vec![Field::expr("angle", "Angle", angle, "")],
+        Kind::Draft { angle, tangent } => vec![
+            Field::expr("angle", "Angle", angle, ""),
+            Field::toggle("tangent", "ui.continuity_tangent", tangent).with_help(tr!("ui.draft_tangent_tip")),
+        ],
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::PathPlane { t, chain, lie_along, .. } => vec![
