@@ -31,7 +31,8 @@ pub struct Patch {
 pub struct ScanMesh {
     /// Components sharing only a vertex stay separate.
     pub patches: Vec<Patch>,
-    /// Number of candidate triangles discarded by the edge limit.
+    /// Number of candidate triangles discarded by the edge limit. A triangle that covers nothing in
+    /// the projection, of samples in one row, is no candidate.
     pub discarded: usize,
     /// Zero-based rows absent from all retained triangles, including duplicates.
     pub unused: Vec<u32>,
@@ -211,13 +212,25 @@ fn collect_patches(
         duplicates,
         ..ScanMesh::default()
     };
-    // The outer face and discarded triangles are both outside the mesh.
+    // A straight outer row can round to a line that isn't quite straight in an oblique projection.
+    // The triangles between that line and the hull cover nothing but rounding, and there is no
+    // surface there: they are left out before any patch or outline is followed. The projection and
+    // the products round by a few units of the largest coordinate times an edge.
+    let size = points
+        .iter()
+        .fold(0.0_f64, |size, p| size.max(p.max_dimension()));
+    // The outer face and the triangles left out are outside the mesh.
     let mut kept = vec![false; planar.num_all_faces()];
     for face in planar.inner_faces() {
         k.check_cancelled(OP)?;
         let [a, b, c] = face.vertices().map(|v| v.data().row);
         let (p, q, r) = (point(points, a)?, point(points, b)?, point(points, c)?);
-        if p.distance(q) <= limit && q.distance(r) <= limit && r.distance(p) <= limit {
+        let longest = p.distance(q).max(q.distance(r)).max(r.distance(p));
+        let covered = (q - p).cross(r - p).dot(normal);
+        if covered <= 16.0 * f64::EPSILON * size * longest {
+            continue;
+        }
+        if longest <= limit {
             *kept
                 .get_mut(face.index())
                 .ok_or_else(|| invalid("missing face"))? = true;
@@ -252,11 +265,7 @@ fn collect_patches(
             let [a, b, c] = rows;
             let p = point(points, a)?;
             let cross = (point(points, b)? - p).cross(point(points, c)? - p);
-            let area = 0.5 * cross.length();
-            if area == 0.0 || cross.dot(normal) <= 0.0 {
-                return Err(invalid("degenerate triangle in scan"));
-            }
-            patch.area += area;
+            patch.area += 0.5 * cross.length();
             patch.triangles.push(rows);
             for edge in face.adjacent_edges() {
                 let other = edge.rev().face();
@@ -415,6 +424,45 @@ mod tests {
                 rows: [0, 3] | [3, 0]
             })
         ));
+    }
+
+    /// Along (1, 2, 3) the straight outer rows of a grid round to lines that aren't quite straight,
+    /// and the triangulation has triangles of samples in one row there. They are no surface.
+    #[test]
+    fn straight_outer_rows_seen_at_an_angle_add_no_triangles() {
+        let axis = Vec3::new(1., 2., 3.);
+        let grid = |height: fn(i32) -> f64| -> Vec<Vec3> {
+            (0..20)
+                .flat_map(|x| (0..20).map(move |y| (x, y)))
+                .map(|(x, y)| Vec3::new(f64::from(x), f64::from(y), 0.) + axis * height(x + y))
+                .collect()
+        };
+        // Flat, and with every other sample raised along the direction: the rows are then upright
+        // zigzags, whose triangles have an area in space. 19 x 19 cells of two triangles each, and
+        // 4 x 19 edges around them.
+        for (points, limit) in [
+            (grid(|_| 0.), 2.5),
+            (grid(|n| f64::from(n.rem_euclid(2))), 100.),
+        ] {
+            let mesh = mesh_heights(&Kernel::default(), &points, axis, limit).unwrap();
+            assert_eq!((mesh.patches.len(), mesh.discarded), (1, 0));
+            assert!(mesh.unused.is_empty());
+            let patch = &mesh.patches[0];
+            assert_eq!(patch.triangles.len(), 722);
+            let outlines: Vec<_> = patch.boundaries.iter().map(Vec::len).collect();
+            assert_eq!(outlines, [76]);
+            if limit < 100. {
+                assert_eq!(patch.area, 361.);
+            }
+        }
+
+        // The middle one of three samples in a row is on the outline, not cut off from it.
+        let points = [Vec3::ZERO, Vec3::X, Vec3::X * 5.0, Vec3::Y];
+        let mesh = mesh_heights(&Kernel::default(), &points, axis, 6.).unwrap();
+        assert_eq!(mesh.patches.len(), 1);
+        assert_eq!(mesh.patches[0].triangles.len(), 2);
+        assert_eq!(mesh.patches[0].area, 2.5);
+        assert_eq!(mesh.patches[0].boundaries[0].len(), 4);
     }
 
     #[test]
