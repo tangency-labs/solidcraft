@@ -29,7 +29,7 @@ pub const OPFS: &str = disk::OPFS_PREFIX;
 /// Paths written here are handed to the user as downloads.
 pub const DOWNLOADS: &str = disk::DOWNLOADS_PREFIX;
 /// Files brought in from the computer.
-pub const UPLOAD: &str = "/upload/";
+pub const UPLOAD: &str = disk::UPLOAD_PREFIX;
 /// A kept copy includes both the document and its unfinished Form revision.
 pub type KeptRevision = (u64, Option<solidcraft_engine::recovery::FormRevision>);
 
@@ -104,6 +104,8 @@ pub struct Files {
     writing: Cell<bool>,
     /// The paths of the writes queued or under way.
     pending: RefCell<Vec<String>>,
+    /// Imports and exports still in the engine's files, oldest first ([`let_go_of_passing`]).
+    passing: RefCell<Vec<String>>,
 }
 
 pub type SaveOutcome = Result<(), String>;
@@ -505,6 +507,25 @@ pub fn flush(files: &Rc<Files>) {
             }
             disk::WriteTo::Memory => {}
         }
+    }
+}
+
+/// Let go of the oldest imports and exports once they fill more than [`disk::PASSING_BYTES`]: the
+/// engine's files are the page's memory, and nothing else removes these until it is reloaded.
+/// Only call this while no import reads or waits for its file.
+pub fn let_go_of_passing(files: &Files) {
+    let mut held = Vec::new();
+    for dir in [UPLOAD, DOWNLOADS] {
+        for path in vfs::files_in(dir, usize::MAX).unwrap_or_default() {
+            if disk::passes_through(&path)
+                && let Ok(bytes) = vfs::len(&path)
+            {
+                held.push((path, bytes));
+            }
+        }
+    }
+    for path in disk::passing_to_drop(&mut files.passing.borrow_mut(), &held, disk::PASSING_BYTES) {
+        let _ = vfs::remove(&path);
     }
 }
 

@@ -15,6 +15,7 @@ pub const PREFIX: &str = "/disk/";
 pub const OPFS_PREFIX: &str = "/opfs/";
 /// Paths written here are handed to the user as downloads.
 pub const DOWNLOADS_PREFIX: &str = "/downloads/";
+pub const UPLOAD_PREFIX: &str = "/upload/";
 
 /// The autosave of unsaved work (in OPFS: `recovery.sc` and `recovery.json`), named with
 /// `solidcraft_engine::io::DESIGN_EXT`.
@@ -235,6 +236,42 @@ pub fn picker_extensions() -> Vec<String> {
 /// touch screen tells them apart.
 pub fn apple_touch(user_agent: &str, touch_points: i32) -> bool {
     ["iPhone", "iPad", "iPod"].iter().any(|d| user_agent.contains(d)) || (user_agent.contains("Macintosh") && touch_points > 1)
+}
+
+/// How much of what only passes through the page (see [`passes_through`]) stays in its memory.
+pub const PASSING_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether the engine's file at `path` was only on its way: an export already handed to the
+/// browser as a download, or a mesh or STEP file (and a glTF file's buffers) that an import has
+/// read into the design. Images, environments, point clouds and designs (one saved as a download
+/// too) are read again by the commands that name them, so they are not counted.
+pub fn passes_through(path: &str) -> bool {
+    (path.starts_with(DOWNLOADS_PREFIX) && !solidcraft_engine::io::is_design_path(path))
+        || (path.starts_with(UPLOAD_PREFIX)
+            && (solidcraft_engine::io::is_step_path(path)
+                || solidcraft_engine::io::is_mesh_path(path)
+                || std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("bin"))))
+}
+
+/// Which files that only pass through to let go of, oldest first, so that those left hold at most
+/// `limit` bytes. The newest stays whatever its size. `seen` keeps their order from call to call:
+/// `held` (path, bytes) is what the page holds now, in any order.
+pub fn passing_to_drop(seen: &mut Vec<String>, held: &[(String, u64)], limit: u64) -> Vec<String> {
+    seen.retain(|path| held.iter().any(|(h, _)| h == path));
+    for (path, _) in held {
+        if !seen.contains(path) {
+            seen.push(path.clone());
+        }
+    }
+    let size = |path: &String| held.iter().find(|(h, _)| h == path).map_or(0, |(_, bytes)| *bytes);
+    let mut total = seen.iter().map(size).fold(0, u64::saturating_add);
+    let mut dropped = Vec::new();
+    while total > limit && seen.len() > 1 {
+        let oldest = seen.remove(0);
+        total = total.saturating_sub(size(&oldest));
+        dropped.push(oldest);
+    }
+    dropped
 }
 
 /// The largest file an upload for `extensions` reads: images go into a canvas, which has a size
@@ -783,6 +820,40 @@ mod web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_that_only_pass_through_are_let_go_oldest_first() {
+        let held = |files: &[(&str, u64)]| files.iter().map(|(p, n)| (p.to_string(), *n)).collect::<Vec<_>>();
+        let mut seen = Vec::new();
+        assert!(passing_to_drop(&mut seen, &held(&[("/upload/z.stl", 40)]), 100).is_empty());
+        assert!(passing_to_drop(&mut seen, &held(&[("/upload/a.stl", 40), ("/upload/z.stl", 40)]), 100).is_empty());
+        // 120 bytes: the first one in goes, not the first by name.
+        let three = held(&[("/downloads/b.stl", 40), ("/upload/a.stl", 40), ("/upload/z.stl", 40)]);
+        assert_eq!(passing_to_drop(&mut seen, &three, 100), ["/upload/z.stl"]);
+        // One larger than the limit stays while it is the newest, and takes the others' place.
+        let large = held(&[("/downloads/b.stl", 40), ("/upload/a.stl", 40), ("/upload/large.step", 500)]);
+        assert_eq!(passing_to_drop(&mut seen, &large, 100), ["/upload/a.stl", "/downloads/b.stl"]);
+        assert_eq!(seen, ["/upload/large.step"]);
+        assert!(passing_to_drop(&mut seen, &[], 100).is_empty() && seen.is_empty());
+    }
+
+    #[test]
+    fn only_exports_and_imported_geometry_pass_through() {
+        for path in ["/downloads/part.step", "/upload/part.stl", "/upload/part.STEP", "/upload/scene.bin"] {
+            assert!(passes_through(path), "{path}");
+        }
+        for path in [
+            "/upload/part.sc",
+            "/downloads/part.sc",
+            "/upload/sky.hdr",
+            "/upload/photo.png",
+            "/opfs/part.sc",
+            "/disk/18f-2a/part.sc",
+            "/linked/part.stl",
+        ] {
+            assert!(!passes_through(path), "{path}");
+        }
+    }
 
     /// A renamed design is refused a name the browser's storage can't hold or the app keeps for
     /// its own files, so the rename can't lose it.
