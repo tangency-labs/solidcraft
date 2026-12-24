@@ -152,7 +152,8 @@
 //! **No lean at a smooth vertex.** The same holds where two pieces of the chain meet with one
 //! tangent direction (their curves' tangents within the kernel's angle floor, `ANG_TOL_RAD`, and
 //! no kink's bisector given): a line running on into an arc, a curve cut in two. The curve is G1
-//! there but its second derivative jumps (and the pieces' parameter speeds may), so with the lean
+//! there but its second derivative jumps (and the pieces' parameter speeds may, at a vertex that keeps
+//! its place by arc length: [`super::chain`], Where the smooth vertices fall), so with the lean
 //! kept `β E^h'` would make `T_1` change slope at the vertex by `β ΔE^h''`, and `β^2 E^h''` jump
 //! `T_2`, which the strip's rows behind its own, a C2 cage, cannot follow. So such a vertex is
 //! solved as a joint: `β = γ = 0` with zero slopes. Its value is still each piece's own, and a
@@ -223,10 +224,11 @@
 //! One field is one `N_u` and one tangent *direction*. The curve's speed along the side is no part
 //! of it: with `E'` made `c E'` (`c > 0`), `n = E' × N_u` is made `c n`, so
 //! `α = |E' × D| / |n|` is the same number, and with no lean at a cut nothing else of `T_1` and
-//! `T_2` there holds `E'`. The speed does jump where a joint was put on a line of the grid
-//! ([`super::chain`], Places that are one). How many joints lie beside a line follows from how
-//! finely the curve was fitted to an absolute tolerance, so from the part's size: with the speeds
-//! compared, such joints ended the reach in one size of a part and not in another.
+//! `T_2` there holds `E'`. A joint lies where the speed is continuous ([`super::chain`], Where the
+//! joints fall), but the speed still jumps a little where a joint was put on a line of the grid (Places
+//! that are one there). How many joints lie beside a line follows from how finely the curve was fitted
+//! to an absolute tolerance, so from the part's size: with the speeds compared, such joints ended the
+//! reach in one size of a part and not in another.
 //!
 //! The row read at a cut is turned about the edge, `|E' × D| / |n|`, as at every line. Taken at its
 //! whole length `|D|` instead, a row leaning along the edge at an angle `φ` from the square pulled
@@ -426,8 +428,9 @@ pub struct Piece<'a> {
     /// Where the joints of the field that lie on the piece ([`joints`]) meet the side, each as
     /// `[s, u]`, the curve's parameter and the side's ([`super::chain`], Places that are one);
     /// joints beyond the piece are not read. A joint not listed lies where the affine map of
-    /// `range` onto `side_range` puts it; a place listed that is no joint of the field, a smooth
-    /// knot of it put on a line of the grid, is worked as one, the piece's speed changing there.
+    /// `range` onto `side_range` puts it; a place listed that is no joint of the field, a knot where
+    /// only the curve's speed jumps or a smooth one put on a line of the grid, is worked as one, the
+    /// map from the curve to the side changing there.
     pub joints: &'a [[f64; 2]],
 }
 
@@ -2026,8 +2029,8 @@ fn carried(
     let (fl, f) = (Frame::of(l)?, Frame::of(e)?);
     let sign = if at_end { -1.0 } else { 1.0 };
     let (a, beta, rho) = f.decompose(e, u.c1);
-    // `T_1'` jumps by `-α N_us + β E''` alone; a joint put on a line changes the curve's speed too,
-    // and the slope is one along the curve
+    // `T_1'` jumps by `-α N_us + β E''` alone; where the map to the side changes, the
+    // curve's speed in its own parameter does too, and the slope is one along the curve
     let speed = f.t.dot(fl.t) / fl.t.length_squared();
     let bends = |e: &End, alpha: f64, beta: f64| lin4(-alpha, e.nus, beta, e.e2);
     let jump = lin4(speed, bends(l, u.alpha, u.beta), -1.0, bends(e, -a, beta));
