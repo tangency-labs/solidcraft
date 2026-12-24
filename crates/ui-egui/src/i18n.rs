@@ -1007,6 +1007,23 @@ mod tests {
     }
 
     #[test]
+    fn the_loose_letters_of_a_text_are_named_in_the_interface_language() {
+        install();
+        let before = "Combine Join keeps the 3 separate pieces of `Body1` in one body; ";
+        for (bodies, text) in [("`Body1 (4)`, `Body1 (5)`", "\"KLMNO\""), ("`Body1 (4)`, \u{2026} (+3)", "\"A of the text B\", \u{2026}")] {
+            let english = format!(
+                "letters left as separate bodies: {bodies} of the text {text} (extrude the text with the operation Join, and new letters join too)"
+            );
+            assert_eq!(Locale::for_language("en").diagnostic(&english), english);
+            for language in ["de", "es", "fr"] {
+                let said = Locale::for_language(language).diagnostic(&format!("{before}{english}"));
+                assert!(said.starts_with(before) && !said.contains("letters left"), "{language}: {said}");
+                assert!(said.contains(bodies) && said.contains(text), "{language}: {said}");
+            }
+        }
+    }
+
+    #[test]
     fn boundary_fill_refusals_are_translated() {
         install();
         let _scope = scope("de");
