@@ -5720,6 +5720,31 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
     if (m == 1) != opts.multiple {
         set_hole_placement(d, m == 1);
     }
+    if let Some(text) = hole_sketches_note(session, d) {
+        host.show([crate::tool_form::Field::content("hole_sketches_note", crate::tool_form::Content::Note(&text))]);
+    }
+}
+
+/// What a Multiple hole says while its points come from more than one sketch: each gets a Hole
+/// feature of its own, and one of them may be drilled from another side of the part (#36538).
+pub(crate) fn hole_sketches_note(s: &Session, d: &Dialog) -> Option<String> {
+    if !matches!(&d.kind, Kind::Hole { opts, .. } if opts.multiple) {
+        return None;
+    }
+    let mut sketches: Vec<u64> = Vec::new();
+    for item in sels(d, 0) {
+        if let Sel::SketchPoint { id } = item
+            && let Some(sketch) = id.split_once(':').and_then(|(sketch, _)| sketch.parse().ok())
+            && !sketches.contains(&sketch)
+        {
+            sketches.push(sketch);
+        }
+    }
+    if sketches.len() < 2 {
+        return None;
+    }
+    let names: Vec<&str> = sketches.iter().filter_map(|id| s.doc.feature(*id)).map(|f| f.name.as_str()).collect();
+    Some(tr!("hole.points_from_sketches", count = &sketches.len().to_string(), sketches = &names.join(", ")))
 }
 
 fn path_pattern_inputs() -> Vec<SelInput> {
