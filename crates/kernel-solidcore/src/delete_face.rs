@@ -2541,13 +2541,13 @@ fn hold_end_vertices(asm: &mut Assembly) {
 
 /// Where gap vertex `v` (at `p`) of planar neighbour `f` goes when it ends a free straight edge
 /// of `f` (an edge of no other face, so only on a sheet): the nearest point near the gap where
-/// that edge's line meets the plane of another neighbour.
+/// that edge's line meets the plane of another of the faces `beside` its gap.
 #[allow(clippy::too_many_arguments)]
 fn free_end(
     asm: &Assembly,
     efaces: &HashMap<u32, Vec<usize>>,
     planes: &HashMap<usize, (Vec3, f64)>,
-    neighbours: &BTreeSet<usize>,
+    beside: &BTreeSet<usize>,
     f: usize,
     v: u32,
     p: Vec3,
@@ -2556,7 +2556,7 @@ fn free_end(
 ) -> Option<Vec3> {
     planes.get(&f)?;
     let face = asm.faces.get(f)?.as_ref()?;
-    let others: Vec<([f64; 3], f64)> = neighbours.iter().filter(|g| **g != f).filter_map(|g| planes.get(g)).map(|&(n, d)| (arr(n), d)).collect();
+    let others: Vec<([f64; 3], f64)> = beside.iter().filter(|g| **g != f).filter_map(|g| planes.get(g)).map(|&(n, d)| (arr(n), d)).collect();
     let mut best: Option<(f64, Vec3)> = None;
     for u in face.loops.iter().flatten() {
         let free = efaces.get(&u.edge).is_some_and(|fs| fs.len() == 1);
@@ -2586,6 +2586,29 @@ fn free_end(
 
 fn on_gap(efaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>, e: u32) -> bool {
     efaces.get(&e).is_some_and(|fs| fs.iter().any(|x| del.contains(x)))
+}
+
+/// Per vertex of a deleted face, the faces that stay beside its gap: the deleted faces of `del`
+/// that hang together at their corners make one gap, and every other face at one of those corners
+/// is beside it. `vfaces` are the faces at each vertex, `n` the number of faces.
+fn beside_gaps(n: usize, vfaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>) -> HashMap<u32, BTreeSet<usize>> {
+    let mut gaps: Vec<usize> = (0..n).collect();
+    let deleted = |fs: &[usize]| fs.iter().copied().filter(|f| del.contains(f)).collect::<Vec<_>>();
+    for fs in vfaces.values() {
+        for pair in deleted(fs).windows(2) {
+            let [a, b] = pair[..] else { continue };
+            let (a, b) = (crate::heal::find(&mut gaps, a), crate::heal::find(&mut gaps, b));
+            if let Some(root) = gaps.get_mut(a) {
+                *root = b;
+            }
+        }
+    }
+    let of: HashMap<u32, usize> = vfaces.iter().filter_map(|(v, fs)| Some((*v, crate::heal::find(&mut gaps, *deleted(fs).first()?)))).collect();
+    let mut beside: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for (v, gap) in &of {
+        beside.entry(*gap).or_default().extend(vfaces.get(v).into_iter().flatten().filter(|f| !del.contains(f)));
+    }
+    of.into_iter().filter_map(|(v, gap)| Some((v, beside.get(&gap)?.clone()))).collect()
 }
 
 /// The straight edges [`heal`] closes mover loop `l`'s gap stretches with, between the moved
@@ -2668,7 +2691,8 @@ struct Gap {
     /// round goes they stretch past the mitre to the planes it ran along, which cut them at a
     /// slant: their closing edges there are those planes' sections of them.
     mitred: BTreeMap<usize, Wrap>,
-    /// Where each gap vertex goes: the nearest corner on all of its remaining planes.
+    /// Where each gap vertex goes: the nearest corner on all of its remaining planes, of those the
+    /// faces beside its own gap make ([`beside_gaps`]).
     moved: HashMap<u32, Vec3>,
     /// For a gap corner that stays, where the corners at the other end of its gap edges along a
     /// stretching cone go: a plane's closing edge from it reaches up to them.
@@ -2822,15 +2846,16 @@ impl Gap {
                 || movers.get(&f).is_some_and(|w| w.on_wall(arr(p), size * 1e-6))
                 || cones.get(&f).is_some_and(|k| k.on_wall(p, size * 1e-6))
         };
-        let nb: Vec<(Vec3, f64)> = neighbours.iter().filter_map(|f| planes.get(f).copied()).collect();
-        let mut corners: Vec<Vec3> = Vec::new();
-        for (i, a) in nb.iter().enumerate() {
-            for (j, b) in nb.iter().enumerate().skip(i + 1) {
-                for c in nb.iter().skip(j + 1) {
+        let nb: Vec<(usize, (Vec3, f64))> = neighbours.iter().filter_map(|f| Some((*f, *planes.get(f)?))).collect();
+        // Each with the three faces that meet there.
+        let mut corners: Vec<(Vec3, [usize; 3])> = Vec::new();
+        for (i, (fa, a)) in nb.iter().enumerate() {
+            for (j, (fb, b)) in nb.iter().enumerate().skip(i + 1) {
+                for (fc, c) in nb.iter().skip(j + 1) {
                     if let Some(x) = corner_of(*a, *b, *c)
                         && near_gap.contains(x)
                     {
-                        corners.push(x);
+                        corners.push((x, [*fa, *fb, *fc]));
                     }
                 }
                 if movers.is_empty() && cones.is_empty() {
@@ -2841,17 +2866,17 @@ impl Gap {
                     continue;
                 };
                 let (p0, u) = (Vec3::from(p0), Vec3::from(u));
-                for w in movers.values() {
+                for (m, w) in &movers {
                     for x in w.line_hits(arr(p0), arr(u), size * 1e-6).into_iter().map(Vec3::from) {
                         if x.is_finite() && near_gap.contains(x) {
-                            corners.push(x);
+                            corners.push((x, [*fa, *fb, *m]));
                         }
                     }
                 }
-                for k in cones.values() {
+                for (m, k) in &cones {
                     for x in k.line_hits(p0, u, size * 1e-6) {
                         if near_gap.contains(x) {
-                            corners.push(x);
+                            corners.push((x, [*fa, *fb, *m]));
                         }
                     }
                 }
@@ -2859,20 +2884,31 @@ impl Gap {
             // Two cones stretching towards each other across a short gap (a short slot's
             // countersink, its ends wider than the slot is long) meet before the planes beyond
             // them: where each plane crosses the plane of their meeting.
-            for (i, (_, k)) in cones.iter().enumerate() {
-                for (_, o) in cones.iter().skip(i + 1) {
+            for (i, (fk, k)) in cones.iter().enumerate() {
+                for (fo, o) in cones.iter().skip(i + 1) {
                     let Some(mid) = k.meeting(o, size * 1e-6) else { continue };
                     let Some((p0, u)) = solidcore_ops::cylinder_circle::plane_pair_line(arr(a.0), a.1, arr(mid.0), mid.1, 1e-6) else {
                         continue;
                     };
                     for x in k.line_hits(Vec3::from(p0), Vec3::from(u), size * 1e-6) {
                         if near_gap.contains(x) && o.on_wall(x, size * 1e-6) {
-                            corners.push(x);
+                            corners.push((x, [*fa, *fk, *fo]));
                         }
                     }
                 }
             }
         }
+        // The corners (those `on_all` takes) of the gap vertex `v` is on. A pick can leave several
+        // gaps apart from each other (the floor rounds of two pockets, or of the four corners where
+        // walls cross). Each closes on its own, as when picked alone: a corner made by a face of
+        // another gap is no corner of this one, however near it lies (the next pocket's floor, 1 mm
+        // higher on the same wall planes, #38573; the next corner's wall, a wall's thickness away,
+        // or the end of a round on the same cylinder, #38574).
+        let beside = beside_gaps(rec.faces.len(), &vfaces, del);
+        let corners_at = |v: u32, on_all: &dyn Fn(Vec3) -> bool| -> Vec<Vec3> {
+            let Some(own) = beside.get(&v) else { return Vec::new() };
+            corners.iter().filter(|(c, by)| by.iter().all(|f| own.contains(f)) && on_all(*c)).map(|(c, _)| *c).collect()
+        };
         let mut moved: HashMap<u32, Vec3> = HashMap::new();
         let mut dropped: HashSet<u32> = HashSet::new();
         let mut untaken: HashSet<usize> = HashSet::new();
@@ -2906,8 +2942,8 @@ impl Gap {
                 }
                 let p = asm.point(*v).ok_or_else(|| fail("vertex"))?;
                 let on_all = |c: Vec3| kp.iter().all(|plane| on_plane(c, *plane, size * 1e-6));
-                if let Some(c) = corners.iter().filter(|c| on_all(**c)).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p))) {
-                    moved.insert(*v, *c);
+                if let Some(c) = corners_at(*v, &on_all).into_iter().min_by(|a, b| a.dist(p).total_cmp(&b.dist(p))) {
+                    moved.insert(*v, c);
                 }
                 continue;
             }
@@ -2937,12 +2973,12 @@ impl Gap {
             // two sheets, open at its ends, #26563): it slides along that edge to where the edge
             // meets another neighbour's plane, not to a corner elsewhere on its plane.
             if let [f] = keep[..]
-                && let Some(c) = free_end(&asm, &efaces, &planes, &neighbours, f, *v, p, near_gap, size)
+                && let Some(c) = beside.get(v).and_then(|own| free_end(&asm, &efaces, &planes, own, f, *v, p, near_gap, size))
             {
                 moved.insert(*v, c);
                 continue;
             }
-            let mut fits: Vec<Vec3> = corners.iter().copied().filter(|c| keep.iter().all(|x| on(*c, *x))).collect();
+            let mut fits = corners_at(*v, &|c| keep.iter().all(|x| on(c, *x)));
             // A line can cross a cone twice as far either way from a corner on it (a countersink's
             // corner between them): the corner goes the way the deleted face lay.
             if keep.iter().any(|x| cones.contains_key(x)) {
@@ -2998,7 +3034,7 @@ impl Gap {
                 let by = match met[..] {
                     [k, o] => corners
                         .iter()
-                        .copied()
+                        .map(|(x, _)| *x)
                         .filter(|x| {
                             x.dist(c) > tol && k.on_wall(*x, tol) && o.on_wall(*x, tol) && stay_planes.iter().any(|pl| on_plane(*x, *pl, tol))
                         })

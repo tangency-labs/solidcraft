@@ -79,6 +79,167 @@ fn delete_a_hole_through_the_selection() {
     assert!((volume(&mut s, "Plate") - 15000.0).abs() < 1e-3 * 15000.0, "{}", volume(&mut s, "Plate"));
 }
 
+/// The volume rounds of radius 3 along concave edges of length `length` (to the sharp corners) add:
+/// `(1 - pi/4) r^2` along each edge, less what `mitres` right-angled corners share, twice the
+/// first moment `(5/6 - pi/4) r^3` of the section about its wall.
+fn rounds_of_3(length: f64, mitres: f64) -> f64 {
+    let quarter = std::f64::consts::FRAC_PI_4;
+    (1.0 - quarter) * 9.0 * length - mitres * 2.0 * (5.0 / 6.0 - quarter) * 27.0
+}
+
+/// #38573: a block 120 x 74 x 22 with two pockets 40 x 54, one 20 deep and one 19, their floors
+/// 1 mm apart, each with a round of 3 along its floor. Both rounds go in one step, as they do one
+/// after the other: 120 x 74 x 22 - 40 x 54 x (20 + 19) = 111120. A foot of the deeper pocket's
+/// corner was taken up to the other pocket's floor, the nearer plane on the same walls.
+#[test]
+fn the_floor_rounds_of_two_pockets_of_different_depth_come_off_together() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 74, "height": 22, "corner": [-60, -37, -2], "body_name": "Part"}));
+    for (x, z) in [(-50.0, 0.0), (10.0, 1.0)] {
+        run(&mut s, "solid.box", json!({"length": 40, "width": 54, "height": 21, "corner": [x, -27, z], "operation": "cut", "targets": ["Part"]}));
+        let edges = [[x + 20.0, -27.0, z], [x + 20.0, 27.0, z], [x, 0.0, z], [x + 40.0, 0.0, z]];
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 3, "body": "Part"}));
+    }
+    let sharp = 120.0 * 74.0 * 22.0 - 40.0 * 54.0 * 39.0;
+    let before = volume(&mut s, "Part");
+    assert!((before - sharp - 2.0 * rounds_of_3(188.0, 4.0)).abs() < 1e-6 * sharp, "{before}");
+    // Halfway round each: 3 (1 - 1/sqrt 2) off the wall and off the floor.
+    let h = 3.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let picks: Vec<[f64; 3]> = [(-50.0, 0.0), (10.0, 1.0)]
+        .into_iter()
+        .flat_map(|(x, z)| [[x + 20.0, h - 27.0, z + h], [x + 20.0, 27.0 - h, z + h], [x + h, 0.0, z + h], [x + 40.0 - h, 0.0, z + h]])
+        .collect();
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "Part"}));
+    let v = volume(&mut s, "Part");
+    assert!((v - sharp).abs() < 1e-6 * sharp, "{v}, want {sharp}");
+}
+
+/// A plate 140 x 120 x 3 with four walls 2 thick and 20 high that meet at a crossing, one of them
+/// leaning 6 in 40 off square, and a round of 3 along each of the eight feet (#38574).
+fn crossing_with_a_slanted_wall() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 140, "width": 120, "height": 3, "corner": [-70, -60, -3], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 2, "height": 20, "corner": [-50, -1, 0], "operation": "join", "targets": ["Part"]}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 40, "height": 20, "corner": [-1, -40, 0], "operation": "join", "targets": ["Part"]}));
+    // From the origin to (6, 40), 1 to either side: (40, -6) / sqrt(6^2 + 40^2).
+    let long = 1636f64.sqrt();
+    let (nx, ny) = (40.0 / long, -6.0 / long);
+    let outline = [[-nx, -ny], [6.0 - nx, 40.0 - ny], [6.0 + nx, 40.0 + ny], [nx, ny]];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0, "name": "Slant Sketch"}));
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "join", "name": "Slant"}));
+    let edges = [
+        [25.0, 1.0, 0.0],
+        [-25.0, 1.0, 0.0],
+        [3.0 + nx, 20.0 + ny, 0.0],
+        [3.0 - nx, 20.0 - ny, 0.0],
+        [25.0, -1.0, 0.0],
+        [-25.0, -1.0, 0.0],
+        [1.0, -20.0, 0.0],
+        [-1.0, -20.0, 0.0],
+    ];
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 3, "body": "Part"}));
+    s
+}
+
+/// The crossing without its rounds: the plate 140 x 120 x 3, the long wall 100 x 2 x 20, the
+/// square one 2 x 39 x 20 below it, and the slanted one, sqrt(1636) long and 2 wide, less its part
+/// inside the long wall: its middle line reaches y = 1 after sqrt(1636) / 40.
+fn sharp_crossing() -> f64 {
+    let long = 1636f64.sqrt();
+    50400.0 + 4000.0 + 1560.0 + 20.0 * 2.0 * (long - long / 40.0)
+}
+
+/// #38574: all eight rounds in one step leave the crossing as it is without them. The feet of the
+/// rounds beside the slanted wall were taken to a corner of the walls across it, 2 mm away.
+#[test]
+fn the_floor_rounds_of_a_crossing_with_a_slanted_wall_come_off_together() {
+    let mut s = crossing_with_a_slanted_wall();
+    let picks = [
+        [4.080806257598544, 4.184341296790646, 0.057600100410701405],
+        [4.750285113872351, 3.417369094970643, 0.05712024905796165],
+        [-3.667223590017315, 3.4726678610863706, 0.04671017079786477],
+        [-2.891681184275883, 4.140306970104842, 0.04649690253515182],
+        [-3.0938086839334744, -2.4028685805174455, 0.46047814955223565],
+        [-2.4043715607464295, -3.0893225606201256, 0.45953353026551147],
+        [3.0938086839334815, -2.4028685805174455, 0.46047814955223565],
+        [2.4043715607464295, -3.0893225606201256, 0.4595335302655119],
+    ];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "Part"}));
+    let (v, sharp) = (volume(&mut s, "Part"), sharp_crossing());
+    assert!((v - sharp).abs() < 1e-7 * sharp, "{v}, want {sharp}");
+}
+
+/// #38574: the slanted wall's round on one side and the long wall's on its other side, in one
+/// step, leave the six other rounds, the two beside the gaps run on to the walls. It came out
+/// 0.107 too small. Below the long wall two pairs of rounds, 49 and 39 long, meet in a mitre each.
+/// Above it each of the two left ends on the other wall, leaning by t = 6/40: a round 3 out from
+/// its own wall ends t times that distance sooner (the long wall's, 50 - x0 at the wall) or later
+/// (the slanted wall's, its length less s0), the first moment of the section.
+#[test]
+fn two_rounds_beside_a_slanted_wall_come_off_with_the_right_volume() {
+    let mut s = crossing_with_a_slanted_wall();
+    let picks = [[4.080806257598544, 4.184341296790646, 0.057600100410701405], [-3.667223590017315, 3.4726678610863706, 0.04671017079786477]];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "Part"}));
+    let (long, t) = (1636f64.sqrt(), 6.0 / 40.0);
+    // The slanted wall's right side at y = 1, and its left side there, along the wall.
+    let (x0, s0) = (long / 40.0 + t, long / 40.0 - t);
+    let moment = (5.0 / 6.0 - std::f64::consts::FRAC_PI_4) * 27.0;
+    let above = rounds_of_3(50.0 - x0, 0.0) - t * moment + rounds_of_3(long - s0, 0.0) + t * moment;
+    let want = sharp_crossing() + 2.0 * rounds_of_3(88.0, 1.0) + above;
+    let v = volume(&mut s, "Part");
+    assert!((v - want).abs() < 1e-7 * want, "{v}, want {want}");
+}
+
+/// #38574: `delete-face-two-rounds-short-0.70.0.sc`, saved by the SolidCraft 0.70.0 release, is the
+/// part above with the same two rounds taken off, 0.107 too small. Opened now, the rebuild says that
+/// the part came out differently and keeps it, and Undo shows it with the volume worked out above.
+#[test]
+fn two_rounds_0_70_0_took_off_too_small_say_so_and_are_right_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-two-rounds-short-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (saved, want) = (58_042.883_418_794, 58_042.990_429_515);
+    let is = |s: &mut Session, want: f64, when: &str| {
+        let v = volume(s, "Part");
+        assert!((v - want).abs() < 1e-7 * want, "{when}: {v}, want {want}");
+    };
+    is(&mut opened, saved, "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    is(&mut opened, saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    is(&mut opened, want, "rebuilt");
+}
+
+/// Two V notches across a block 40 x 20 x 20, one in its top and one in its side at x = 40, go in
+/// one step: 16000. On the end faces they share, the tip of each notch has nowhere to go but the
+/// line across it; it was taken to the block's corner between the two notched faces.
+#[test]
+fn two_notches_in_different_faces_come_off_together() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Part"}));
+    // On XZ a sketch's second coordinate runs down: (x, -z).
+    for (name, outline) in
+        [("Top", [[7, -21], [7, -20], [10, -17], [13, -20], [13, -21]]), ("Side", [[41, -7], [40, -7], [37, -10], [40, -13], [41, -13]])]
+    {
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": -1, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": name, "distance": 22, "operation": "cut", "targets": ["Part"]}));
+    }
+    // Each notch takes a triangle 6 wide and 3 deep: 9 x 20.
+    let notched = volume(&mut s, "Part");
+    assert!((notched - (16000.0 - 360.0)).abs() < 1e-6, "{notched}");
+    let picks = [[8.5, 10.0, 18.5], [11.5, 10.0, 18.5], [38.5, 10.0, 8.5], [38.5, 10.0, 11.5]];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "Part"}));
+    let v = volume(&mut s, "Part");
+    assert!((v - 16000.0).abs() < 1e-6, "{v}");
+    assert_eq!(faces(&s, "Part"), 6);
+}
+
 /// A face whose neighbours can't close the gap is refused, and the design is unchanged.
 #[test]
 fn a_box_face_cannot_be_deleted() {
