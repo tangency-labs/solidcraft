@@ -10,7 +10,7 @@ use solidcraft_kernel_api::op_values::{
     Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
+use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
@@ -120,7 +120,7 @@ pub fn chamfer_sides(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn chamfer_sides_carrying_face(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<Body> {
+pub fn chamfer_sides_carrying_face(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _first: impl Into<FirstFace>) -> Result<Body> {
     refused("chamfer sides carrying face")
 }
 
@@ -2189,7 +2189,7 @@ pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Opt
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn chamfer_sides_max_why(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<FitSearch> {
+pub fn chamfer_sides_max_why(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _first: impl Into<FirstFace>) -> Result<FitSearch> {
     refused("chamfer sides max why")
 }
 
@@ -2639,7 +2639,7 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _flip: bool) -> Result<Option<usize>> {
+pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _first: impl Into<FirstFace>) -> Result<Option<usize>> {
     refused("chamfer sides")
 }
 
