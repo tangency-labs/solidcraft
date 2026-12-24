@@ -7809,6 +7809,162 @@ fn the_faces_a_round_is_carried_on_past_are_the_kernels() {
     ));
 }
 
+/// The plate 40 x 30 x 10 with `raised` joined on, then `cut` taken away.
+fn plate_with(raised: Vec<Body>, cut: Vec<Body>) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let mut b = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+    for r in raised {
+        b = boolean(b, r, BooleanOp::Union).unwrap().unwrap();
+    }
+    for c in cut {
+        b = boolean(b, c, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    b
+}
+
+/// The footprints of the bosses on the top z = 10 of [`plate_with`]'s plate, the top's front edge
+/// the one left out.
+fn footprints(b: &Body) -> Vec<[f64; 3]> {
+    let order = b.own_order();
+    let top = b.face_at(&order, [1.0, 1.0, 10.0], 1e-4).unwrap().unwrap();
+    let front = edge_at(b, [20.0, 0.0, 10.0]);
+    b.boss_footprints(&order, top, front).unwrap()
+}
+
+/// A boss of radius 4 and height 4 on the axis x = 20, y = 15 of a plate's top, and a bore of
+/// radius 2 down to 1 above the plate: a boss with a hole in its top, whose footprint is not
+/// given. The ring round the bore is one face of two loops; cut by the plane x = 20 it is two
+/// halves of one loop each, as the bore's wall (cut at its seam) and its floor are, and the answer
+/// is the same (tangency-labs/solidcraft#38278). So is a ball's dent, whose lowest point lies
+/// inside its one face, a hole right through the plate, and one drilled across the boss.
+///
+/// Bosses with no hole each give one point, 4 from the axis and in the plate's top: the plain one,
+/// its top whole or cut in two, the half of a ball, and one with a narrower step on it, whose
+/// shoulder is a ring of two loops round no hole. A bridge on two legs gives a point on each.
+#[test]
+fn a_boss_with_a_hole_in_it_has_no_footprint_however_its_faces_are_split() {
+    use solidcore_ops::split::{split_faces, Tool};
+    all_fixes();
+    let boss = || make_cylinder([20.0, 15.0, 9.0], 4.0, 5.0).unwrap();
+    let bore = || make_cylinder([20.0, 15.0, 11.0], 2.0, 5.0).unwrap();
+    // the ring's or the top's two halves, each of one loop
+    let halved = |b: &Body| {
+        let order = b.own_order();
+        let ring = b.face_at(&order, [23.0, 15.0, 14.0], 1e-4);
+        let middle = Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin: [20.0, 0.0, 0.0],
+                u_axis: [0.0, 1.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-50.0, 50.0], [-50.0, 50.0]],
+        };
+        let (split, _) = split_faces(b, &order, &[ring.unwrap().unwrap()], &[middle])
+            .unwrap()
+            .unwrap();
+        let (record, order) = split.to_record().unwrap();
+        let half = |x: f64| {
+            let at = split.face_at(&order, [x, 15.0, 14.0], 1e-4);
+            at.unwrap().unwrap()
+        };
+        assert_ne!(half(17.0), half(23.0));
+        for x in [17.0, 23.0] {
+            assert_eq!(record.faces[half(x)].loops.len(), 1);
+        }
+        split
+    };
+    let bored = plate_with(vec![boss()], vec![bore()]);
+    let ball = |z: f64, r: f64| solidcore_ops::make_sphere([20.0, 15.0, z], r).unwrap();
+    let across = extrude(
+        &[Curve::Arc {
+            center: [20.0, 5.0, 12.0],
+            axis: [0.0, 1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        }],
+        [0.0, 1.0, 0.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let through = make_cylinder([20.0, 15.0, -1.0], 2.0, 16.0).unwrap();
+    for (what, b) in [
+        ("bored, its ring in two", halved(&bored)),
+        ("bored", bored),
+        ("dented", plate_with(vec![boss()], vec![ball(14.0, 2.0)])),
+        ("bored through", plate_with(vec![boss()], vec![through])),
+        ("drilled across", plate_with(vec![boss()], vec![across])),
+    ] {
+        assert_eq!(footprints(&b), Vec::<[f64; 3]>::new(), "{what}");
+    }
+    let plain = plate_with(vec![boss()], vec![]);
+    let step = make_cylinder([20.0, 15.0, 13.0], 2.0, 4.0).unwrap();
+    for (what, b) in [
+        ("plain, its top in two", halved(&plain)),
+        ("plain", plain),
+        ("half a ball", plate_with(vec![ball(10.0, 4.0)], vec![])),
+        ("stepped", plate_with(vec![boss(), step], vec![])),
+    ] {
+        let found = footprints(&b);
+        let [[x, y, z]] = found[..] else {
+            panic!("{what}: {found:?}")
+        };
+        let from_axis = (x - 20.0) * (x - 20.0) + (y - 15.0) * (y - 15.0);
+        assert!(
+            (from_axis - 16.0).abs() < 1e-6 && (z - 10.0).abs() < 1e-6,
+            "{what}: {found:?}"
+        );
+    }
+    let leg = |x: f64| make_box([x, 13.0, 9.0], [3.0, 4.0, 5.0]).unwrap();
+    let lintel = make_box([10.0, 12.0, 13.0], [20.0, 6.0, 3.0]).unwrap();
+    let bridge = plate_with(vec![leg(12.0), leg(25.0), lintel], vec![]);
+    let mut found = footprints(&bridge);
+    found.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let [[left, ..], [right, ..]] = found[..] else {
+        panic!("a point on each leg: {found:?}")
+    };
+    assert!(
+        (12.0 - 1e-6..15.0 + 1e-6).contains(&left) && (25.0 - 1e-6..28.0 + 1e-6).contains(&right),
+        "{found:?}"
+    );
+}
+
+/// A boss of 70 sides has 71 faces beside the plate's 6, more than the 64 the walk over them once
+/// stopped at, which left its footprint out with no word. It is a boss like any other: one point,
+/// in the plate's top, on one of the sides, which stand 4 cos(pi / 70) = 3.99597 from the axis at
+/// their middles and 4 at their corners.
+#[test]
+fn a_boss_of_more_than_64_faces_has_its_footprint() {
+    all_fixes();
+    let corner = |i: u32| {
+        let (sin, cos) = det::sin_cos(2.0 * PI * f64::from(i % 70) / 70.0);
+        [20.0 + 4.0 * cos, 15.0 + 4.0 * sin, 9.0]
+    };
+    let sides: Vec<Curve> = (0..70)
+        .map(|i| Curve::Line {
+            start: corner(i),
+            end: corner(i + 1),
+        })
+        .collect();
+    let corners = DraftCorner::default();
+    let boss = extrude(&sides, [0.0, 0.0, 1.0], 5.0, 0.0, corners, true).unwrap();
+    let b = plate_with(vec![boss], vec![]);
+    assert_eq!(b.counts().unwrap()[0], 6 + 71);
+    let found = footprints(&b);
+    let [[x, y, z]] = found[..] else {
+        panic!("{found:?}")
+    };
+    let from_axis = ((x - 20.0) * (x - 20.0) + (y - 15.0) * (y - 15.0)).sqrt();
+    assert!(
+        (3.9959..4.000_001).contains(&from_axis) && (z - 10.0).abs() < 1e-6,
+        "{found:?}"
+    );
+}
+
 /// The L of legs 40 and width 20, `height` high, less what lies above the plane through
 /// (`x0`, `z0`) and (`x1`, `z1`) in the side view (x across, z up), from `x0` to `x1`.
 fn l_cut_by_a_slope(height: f64, [x0, z0]: [f64; 2], [x1, z1]: [f64; 2]) -> Body {
