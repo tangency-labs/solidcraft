@@ -3554,6 +3554,77 @@ fn booleans_found_by_the_survey() {
     assert!(vu > PI * 64.0 * 20.0 && vu < PI * 64.0 * 20.0 + 1620.0, "{vu}");
 }
 
+/// #27209: a pocket in a block's top whose corner stops 0.00002 mm, the bodies' tolerance, short
+/// of the block's side, its wall there turned from the side by a millionth of the block's depth
+/// over its length. With the block's top edge split at that corner the full check refuses these two
+/// in a design that does not certify its geometry, the default; the cut then runs again without the
+/// split, whether each step is checked or the feature's end is, and is the block less the pocket.
+/// With the wall parallel to the side the cut is right at once.
+#[test]
+fn a_pocket_a_tolerance_short_of_a_side_is_cut_where_the_split_edge_is_refused() {
+    use crate::validation::{Validation, check_kept, validating};
+    // the pocket from x0 to x1 and from y0 to the wall, at `far` at x0 and `near` at x1
+    for (block, [x0, x1, y0], [far, near], floor) in [
+        (Vec3::new(4.5, 6.0, 2.8), [0.45, 3.375, 1.8], [5.99998, 5.999974], 1.12),
+        (Vec3::new(0.6, 0.4, 0.25), [0.06, 0.45, 0.12], [0.39998, 0.3999796], 0.1),
+    ] {
+        let part = box_solid(Vec3::ZERO, block).unwrap();
+        for near in [near, far] {
+            let profile = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, near), Vec2::new(x0, far)];
+            let region = Region2 { outer: Loop2::polygon(&profile), holes: vec![] };
+            let pocket = extrude(&Plane::XY, &[region], floor, block.z).unwrap().pop().unwrap();
+            let area = (x1 - x0) * ((far + near) / 2.0 - y0);
+            let want = block.x * block.y * block.z - area * (block.z - floor);
+            for mode in [Validation::EachStep, Validation::EachFeature] {
+                let (cut, _) = crate::with_rigor(crate::rigor::Rigor::Fast, || validating(mode, || boolean(&part, &pocket, BoolOp::Cut)));
+                let cut = cut.unwrap().unwrap();
+                check_kept(&cut).unwrap();
+                assert_eq!(cut.face_count(), 11, "{mode:?} {near}");
+                let got = cut.volume_at(1e-9).unwrap();
+                assert!((got - want).abs() <= 1e-12 * want.max(1.0), "{mode:?} {near}: {got} is not {want}");
+            }
+        }
+    }
+}
+
+/// #27209: a pocket in a turned block's top that stops 0.00002 mm short of a side. With the top
+/// edge split at the pocket's corners the wall came off the block as a solid of its own, two
+/// faces that meet all round; the two together pass the full check and have the right volume, but
+/// a design keeps each as a body and the check refuses that sheet ("Bad Infinite Region"). The
+/// cut then runs again without the split, and is one solid that keeps its wall, whichever corner
+/// the outlines start at: the block less the pocket, by their own areas and heights.
+#[test]
+fn a_pocket_a_tolerance_short_of_a_turned_blocks_side_leaves_one_solid() {
+    use crate::validation::{Validation, check_kept, validating};
+    let block =
+        [[0.0, 0.0], [0.6062177826491071, 0.3499999999999999], [0.10621778264910714, 1.2160254037844387], [-0.49999999999999994, 0.8660254037844387]];
+    let pocket = [
+        [-0.028756443470178555, 0.3298076211353316],
+        [0.2137306695894643, 0.4698076211353316],
+        [-0.13625933041053567, 1.076008083276363],
+        [-0.3787464434701785, 0.936008083276363],
+    ];
+    let area = |p: [[f64; 2]; 4]| p.iter().zip(p.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.0;
+    let prism = |mut p: [[f64; 2]; 4], first: usize, start: f64, end: f64| {
+        p.rotate_left(first);
+        let region = Region2 { outer: Loop2::polygon(&p.map(|[x, y]| Vec2::new(x, y))), holes: vec![] };
+        extrude(&Plane::XY, &[region], start, end).unwrap().pop().unwrap()
+    };
+    let (floor, top) = (0.3196, 0.47);
+    let want = area(block) * top - area(pocket) * (top - floor);
+    for first in 0..16 {
+        let (part, tool) = (prism(block, first % 4, 0.0, top), prism(pocket, first / 4, floor, top));
+        for mode in [Validation::EachStep, Validation::EachFeature] {
+            let (cut, _) = crate::with_rigor(crate::rigor::Rigor::Fast, || validating(mode, || boolean(&part, &tool, BoolOp::Cut)));
+            let cut = cut.unwrap().unwrap();
+            check_kept(&cut).unwrap();
+            assert_eq!((cut.material_region_count(), cut.face_count()), (1, 11), "{mode:?} {first}");
+            let got = cut.volume_at(1e-9).unwrap();
+            assert!((got - want).abs() <= 1e-12, "{mode:?} {first}: {got} is not {want}");
+        }
+    }
+}
+
 #[test]
 fn fillet_two_edges_meeting_at_a_corner() {
     // Two top edges of a box meeting at a corner (the vertical edge there stays sharp): the
