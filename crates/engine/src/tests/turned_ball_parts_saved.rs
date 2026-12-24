@@ -71,8 +71,8 @@ fn turned_ball_parts_joined_by_0_70_0_reopen_as_saved() {
     reopens("whole-0.70.0", ball_without(0.0), 1);
 }
 
-/// Joins 0.70.0 makes with a pole kept off the merged face, which only the third try makes now
-/// (#38337): the first ball turned about z, y and z.
+/// Joins that build only with a pole kept off the merged face (#38337): the first ball turned
+/// about z, y and z.
 ///
 /// - By 120, 30 and 40 degrees, quarters from 45 and 135 degrees: they lie apart, so the whole
 ///   ball, one face.

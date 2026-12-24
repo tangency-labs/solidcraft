@@ -8227,14 +8227,22 @@ fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
 }
 
 /// Two balls with one centre, the first turned about z, y and z, a quarter cut out of each along z.
-/// Growing one ball's face over the other reaches a pole, and the pad cut back to a hair short of
-/// it counted as clear of the pole: these joins were refused, each with another message. The volume
-/// is the ball's, 4/3 pi r^3, less the part of the turn both cuts take: 0, 40/360 and 45/360 of it.
+/// Growing one ball's face over the other reaches a pole. The first three joins build only with the
+/// pole kept off the merged face (#38337); the others only with the pole on it (#35230), and were
+/// refused, each with another message. The volume is the ball's, 4/3 pi r^3, less the part of the
+/// turn both cuts take: 0, 40, 45 and 50 degrees of 360.
 #[test]
 fn ball_parts_whose_growth_reaches_a_pole_still_join() {
-    for (radius, [a, b, c], cuts, both) in
-        [(6.0, [120, 30, 40], [45, 135], 0.0), (6.0, [220, 200, 290], [130, 180], 40.0), (10.876, [180, 90, 45], [135, 90], 45.0)]
-    {
+    for (radius, [a, b, c], cuts, [into, other], both) in [
+        (6.0, [120, 30, 40], [45, 135], ["A", "B"], 0.0),
+        (6.0, [220, 200, 290], [130, 180], ["A", "B"], 40.0),
+        (10.876, [180, 90, 45], [135, 90], ["A", "B"], 45.0),
+        (6.0, [30, 50, 0], [0, 100], ["A", "B"], 0.0),
+        (6.0, [180, 90, 40], [0, 120], ["B", "A"], 0.0),
+        (6.0, [90, 50, 200], [60, 100], ["B", "A"], 50.0),
+        (6.0, [120, 50, 150], [45, 160], ["B", "A"], 0.0),
+        (6.0, [180, 30, 150], [60, 160], ["B", "A"], 0.0),
+    ] {
         let want = 4.0 / 3.0 * std::f64::consts::PI * radius * radius * radius * (1.0 - both / 360.0);
         let mut s = crate::session();
         let mut run = |command: &str, params: Value| {
@@ -8251,7 +8259,7 @@ fn ball_parts_whose_growth_reaches_a_pole_still_join() {
             run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
             run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
         }
-        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        run("solid.combine", json!({"target": into, "tools": [other], "operation": "join"}));
         let state = s.model.state();
         assert_eq!(state.bodies.len(), 1, "{a} {b} {c}, {cuts:?}");
         let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
