@@ -641,7 +641,7 @@ impl Encoded {
             }
             Ok(EncodedBody::new(bytes))
         });
-        LastEncoded::keep(&unique_bodies, &encoded);
+        LastEncoded::keep(&unique_bodies, &encoded, last_encoded_bytes());
         let mut slices = Vec::new();
         let mut by_digest = std::collections::HashMap::new();
         let mut unique_slices = Vec::with_capacity(encoded.len());
@@ -1033,9 +1033,9 @@ impl LastEncoded {
             .collect()
     }
 
-    /// Keep what this save encoded, for the next save, in place of what the last one did.
-    fn keep(bodies: &[&solidcraft_kernel::Body], encoded: &[Option<std::result::Result<EncodedBody, String>>]) {
-        let limit = last_encoded_bytes();
+    /// Keep what this save encoded, at most `limit` bytes of it, for the next save, in place of
+    /// what the last one did.
+    fn keep(bodies: &[&solidcraft_kernel::Body], encoded: &[Option<std::result::Result<EncodedBody, String>>], limit: usize) {
         let mut map = LastEncodedMap::new();
         let mut total = 0usize;
         for (b, res) in bodies.iter().zip(encoded) {
@@ -1231,3 +1231,34 @@ pub(super) fn geometry_preview(document: &[u8], model: &SavedModel) -> Result<De
 }
 
 pub(super) const ENTRIES: [&str; 2] = [MANIFEST, PAYLOAD];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_values::Vec3;
+
+    /// The next save finds the bodies that fit the limit, each with the bytes and the digest it
+    /// was encoded to, and the limit is the one set for design files.
+    #[test]
+    fn the_last_encoded_bodies_are_kept_up_to_the_design_file_limit() {
+        let cube = |x: f64| solidcraft_kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 1.0)).unwrap();
+        let (a, b) = (cube(0.0), cube(5.0));
+        let bodies = [&a, &b];
+        let encode = |body| Some(Ok(EncodedBody::new(solidcraft_kernel::encode_native_body(body).unwrap())));
+        let encoded: Vec<Option<std::result::Result<EncodedBody, String>>> = vec![encode(&a), encode(&b)];
+        let sizes: Vec<usize> = encoded.iter().flatten().flatten().map(|e| e.bytes.len()).collect();
+        let found = |limit| {
+            LastEncoded::keep(&bodies, &encoded, limit);
+            LastEncoded::bytes_for(&bodies)
+        };
+        let both = found(sizes[0] + sizes[1]);
+        for (kept, was) in both.iter().zip(encoded.iter().flatten().flatten()) {
+            let kept = kept.as_ref().expect("a body within the limit is kept");
+            assert!(std::sync::Arc::ptr_eq(&kept.bytes, &was.bytes), "shared, not copied");
+            assert_eq!(kept.digest, was.digest);
+        }
+        let one: Vec<bool> = found(sizes[0] + sizes[1] - 1).iter().map(Option::is_some).collect();
+        assert_eq!(one, [true, false]);
+        assert_eq!(last_encoded_bytes(), max_design());
+    }
+}
