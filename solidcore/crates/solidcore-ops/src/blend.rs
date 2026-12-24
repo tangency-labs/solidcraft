@@ -9058,7 +9058,8 @@ pub fn rolled_off_other_face(
 /// its own boundary, `rounds_cross`, and the result proved a solid as `body` is;
 /// [`Contract::Closed`]: the topology test). `body` takes the result only if nothing has opened
 /// it to change since the copy ([`Body::take_from_unchanged`]). The returned native face indices
-/// include each blend's band and the planar end faces of stopped runs.
+/// include each blend's band and the planar end faces of stopped runs and of runs the plan ends
+/// square.
 /// `None`, `body` untouched, where there is no plan or a step gives nothing.
 ///
 /// # Errors
@@ -9476,7 +9477,7 @@ impl Prism {
         let mut on = vec![p.face_point];
         for ((end, full), square) in [(self.from, p.from), (self.to, p.to)]
             .into_iter()
-            .zip(p.ends_square)
+            .zip(p.ends_square())
         {
             if end != full || square {
                 on.push(p.end_point(end));

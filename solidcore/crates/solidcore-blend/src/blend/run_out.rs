@@ -21,10 +21,11 @@
 //! A bore or a rib can also connect the piece to unpicked spans. Keep the extension
 //! on a side only if all of them remain sharp ([`RunLimits::preserves_stops`]).
 //!
-//! The prism is carried on past an end of its edge only where the part falls away there. Where
-//! a face of a convex edge goes on past the end under the blend's band (the edge's other face
-//! has left it and turned back beside it), the part stands solid past that end, and the blend
-//! ends at the vertex, in the plane square to the edge ([`RunOut::ends_square`]).
+//! The prism is not carried on past an end of a convex edge where a face of the edge goes on
+//! past that end across the edge's line (the edge's other face has left it and turned back
+//! beside it, the face's corner at the vertex a whole turn): the part stands solid past that
+//! end, and the blend ends at the vertex, in the plane square to the edge
+//! ([`RunOut::ends_square`]).
 //!
 //! [`plan_past_swallowed_edges`] plans a convex chain whose mitred bands swallow a short edge of
 //! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
@@ -192,10 +193,9 @@ pub struct RunOut {
     /// the section is turned a whole turn about it, not carried along the edge's line, and
     /// [`RunOut::from`] and [`RunOut::to`] are not read.
     pub about: Option<RevolveAxis>,
-    /// Whether the run ends at the edge's start, and at its end, in the plane square to the
-    /// edge there ([`RunOut::from`] or [`RunOut::to`] is that end): a face of the edge goes on
-    /// past it ([`faces_go_on_past_ends`]), so the prism's flat face there is the blend's end.
-    pub ends_square: [bool; 2],
+    /// Whether the run ends square at the edge's start, and at its end
+    /// ([`RunOut::ends_square`]).
+    ends_square: [bool; 2],
 }
 
 /// An axis a run-out's section is turned about ([`RunOut::about`]).
@@ -530,7 +530,7 @@ pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
 /// edge goes on ([`RunOut::ends_square`]).
 ///
 /// # Errors
-/// The kernel's errors from the wedges, the faces' regions and the bounding box.
+/// The kernel's errors from the wedges, the edges at their ends and the bounding box.
 pub fn plan(
     k: &Kernel,
     b: &mut Brep,
@@ -2083,6 +2083,14 @@ impl RunOut {
         self.picks = [from, to];
     }
 
+    /// Whether the run ends at the edge's start, and at its end, in the plane square to the
+    /// edge there ([`RunOut::from`] or [`RunOut::to`] is that end): a face of the edge goes on
+    /// past it ([`faces_go_on_past_ends`]), so the prism's flat face there is the blend's end.
+    #[must_use]
+    pub fn ends_square(&self) -> [bool; 2] {
+        self.ends_square
+    }
+
     /// Whether the prism over `[from, to]` takes every pick it is for. Which
     /// stops limit it depends on what the picked piece reaches
     /// ([`RunLimits::extent_for`]), so only the caller can tell.
@@ -2447,18 +2455,26 @@ fn fits(
 }
 
 /// For each end of the convex edge `w` (its start, its end), whether a face of the edge goes on
-/// under the blend past that end: the side of the blend's section on that face (from the edge's
-/// line to the contact line, `reach` in), carried `reach` past the end along the edge's line,
-/// lies wholly in the face, read in the face's own plane as [`holds_contact_line`] reads it
-/// ([`segment_in_region`]). The edge ends there although its face does not: its other face
-/// leaves it and turns back beside it (a post touching the wall along a line, the air between
-/// the two walls closing to a point at the end). No edge at such an end is concave to
-/// [`straight_wedge`], which reads that knife edge as tangent, yet the part does not fall away
-/// past it: it stands solid under the face, and the section carried on would cut a groove in
-/// it along the edge's line that no blend of the edge takes (tangency-labs/solidcore#3795).
-/// The blend ends at that vertex instead, in the plane square to its edge
-/// ([`RunOut::ends_square`]), as the blend corner's End does where a rail never reaches its
-/// side edge and that edge is nearest the rail at the vertex.
+/// past that end across the edge's line. It does where the face's other edge at that vertex
+/// leaves the vertex back along the edge (within [`TANGENT`] of the edge's own direction from
+/// the vertex: the two meet in a cusp) and bends off the edge's line to the side the face does
+/// not lie on beside the edge: by its curvature at the vertex ([`leaving_bend`]) it is more
+/// than `tolerance` off the line one `reach` on. Beside the edge the face lies on its own side
+/// of the edge's line alone, so the sliver between the two edges is not the face's and the
+/// face lies beyond the other edge: its corner at the vertex is a whole turn less that sliver,
+/// and it holds the edge's line past the vertex with both sides of it.
+///
+/// The edge ends there although its face does not: the edge's other face has left it and turned
+/// back beside it (a post touching the wall along a line, the air between the two walls closing
+/// to a point at the end). [`straight_wedge`] reads the knife edge between those two walls as
+/// tangent, not concave, yet the part does not fall away past such an end: it stands solid
+/// under the face, and the section carried on would cut a groove in it along the edge's line
+/// that no blend of the edge takes (tangency-labs/solidcore#3795). The blend ends at that
+/// vertex instead, in the plane square to its edge ([`RunOut::ends_square`]), as the blend
+/// corner's End does where a rail never reaches its side edge and that edge is nearest the rail
+/// at the vertex. It is the vertex's event: neither the blend's size nor what lies in the face
+/// past the vertex changes it. An other edge with no curvature there, or none within the
+/// tolerance, decides nothing, and the end is carried on as before.
 fn faces_go_on_past_ends(
     k: &Kernel,
     b: &Brep,
@@ -2466,28 +2482,61 @@ fn faces_go_on_past_ends(
     reach: f64,
     tolerance: f64,
 ) -> Result<[bool; 2]> {
-    let length = (w.end - w.start).length();
-    let band = (reach - tolerance).max(0.0);
     let mut goes_on = [false; 2];
-    for (&face, &into) in w.faces.iter().zip(&w.into) {
-        let frame = Frame {
-            origin: [w.start.x, w.start.y, w.start.z],
-            x_axis: [w.along.x, w.along.y, w.along.z],
-            y_axis: [into.x, into.y, into.z],
-        };
-        let regions = match planar_face_regions(k, b, &frame, tolerance, |f, _| Ok(f == face)) {
-            Ok(read) => read.regions,
-            Err(SolidError::Unsupported { .. }) => continue,
-            Err(e) => return Err(e),
-        };
-        for (held, past) in goes_on.iter_mut().zip([-reach, length + reach]) {
-            let (a, z) = (Vec2::new(past, 0.0), Vec2::new(past, band));
-            *held |= regions
-                .iter()
-                .any(|r| segment_in_region(r, a, z, tolerance / 2.0) == Some(true));
+    // the way the edge leaves its start and its end
+    let leaves = [w.along, w.along * -1.0];
+    for ((held, v), leave) in goes_on.iter_mut().zip(w.vertices).zip(leaves) {
+        for other in vertex::edges(b, v, None)? {
+            if other == w.edge {
+                continue;
+            }
+            let Some(out) = leaving_tangent(k, b, other, v)? else {
+                continue;
+            };
+            if out.dot(leave) < TANGENT {
+                continue;
+            }
+            let Some(bend) = leaving_bend(k, b, other, v)? else {
+                continue;
+            };
+            let faces = edge::faces(b, other, None)?;
+            for (face, into) in w.faces.iter().zip(&w.into) {
+                // how far into the face from the edge's line the other edge is, one reach on
+                let off = 0.5 * bend.dot(*into) * reach * reach;
+                if faces.contains(face) && off < -tolerance {
+                    *held = true;
+                }
+            }
         }
     }
     Ok(goes_on)
+}
+
+/// The curvature vector of `e` at its end on `v`: square to its tangent there, towards its
+/// centre of curvature, as long as its curvature. `None` where the edge has no curve or its
+/// derivative there vanishes.
+fn leaving_bend(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    let at_start = edge::start_vertex(b, e)? == Some(v);
+    let t = if at_start {
+        interval.min()
+    } else {
+        interval.max()
+    };
+    let derivatives = curve.evaluate(k, t, 2, !at_start, true)?;
+    let (Some(&d1), Some(&d2)) = (derivatives.get(1), derivatives.get(2)) else {
+        return Ok(None);
+    };
+    let len = d1.length();
+    if !(len > EFF_ZERO && len.is_finite()) {
+        return Ok(None);
+    }
+    let speed = len * len;
+    let across = d2 - d1 * (d2.dot(d1) / speed);
+    Ok(Some(across * (1.0 / speed)))
 }
 
 /// [`fits`]' first test: a face at one of `w`'s ends that is not one of its two faces is curved,
