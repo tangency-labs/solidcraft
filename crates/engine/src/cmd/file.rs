@@ -13606,30 +13606,57 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// `combine-cut-cones-0.69.0.sc`, saved by the 0.69.0 release with its model: a cone frustum
     /// `A` (radius 7.4167701846236325 at z = -6, 3.0472465482640554 at its top, 10.30351358956114
-    /// tall), less the same frustum `B` moved 0.001 along X. This version refuses that Combine. The
-    /// design opens with `A` alone, as saved, says that the Combine no longer builds, and Undo shows
-    /// the rebuild with `B` back.
+    /// tall), less the same frustum `B` moved 0.001 along X. 0.70.0 refused that Combine (#37636);
+    /// it builds again, so the design opens as saved with nothing to say, and rebuilds the same.
     ///
     /// What is left of `A` is the shift times the frustum's area seen along X, a trapezium:
     /// 0.001 (R + r) h = 0.001 × 10.4640167 × 10.3035136 = 0.10782 mm³, to terms in the shift
-    /// squared. The whole frustum is π h (R² + R r + r²) / 3 = 937.580 mm³.
+    /// squared.
     #[test]
-    fn a_refused_combine_saved_by_0_69_0_opens_without_the_tool_it_used_up() {
+    fn a_cut_of_two_cones_a_hair_apart_saved_by_0_69_0_opens_as_saved_and_rebuilds() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-cut-cones-0.69.0.sc");
         let mut opened = Session::default();
         let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
         let said = format!("{reply} {}", opened.settle_recheck(true).join(" "));
+        assert!(!said.contains("no longer builds") && !said.contains("came out differently"), "{said}");
+        assert!(opened.undo.is_empty(), "nothing to undo");
+        for rebuilt in [false, true] {
+            if rebuilt {
+                opened.execute("timeline.compute_all", &json!({})).unwrap();
+                assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+            }
+            let kept = volumes(&opened);
+            assert_eq!(kept.len(), 1, "{kept:?} {said}");
+            assert!(kept[0].0 == "A" && (kept[0].1 - 0.10782).abs() < 1e-5, "rebuilt {rebuilt}: {kept:?}");
+        }
+    }
+
+    /// `combine-join-spline-plate-0.69.0.sc`, saved by the 0.69.0 release with its model: a plate 2
+    /// high joined with a box whose flat top its spline side touches and crosses 0.0035 further on.
+    /// This version refuses that Combine. The design opens with `Plate` alone, as saved, says that
+    /// the Combine no longer builds, and Undo shows the rebuild with `Box` back.
+    ///
+    /// The side is the cubic Bezier of heights `Y` over `L` = 4.827359489137341. The plate goes up to
+    /// y = 3, so it is `2 L (3 - (Y0 + Y1 + Y2 + Y3) / 4)` = 27.535249 mm³, the box is
+    /// `4 × 5 (L + 2)` = 136.547190, and the two joined are the box and the plate above y = 0,
+    /// `2 L (3 - integral of max(y, 0))` more: 164.060018.
+    #[test]
+    fn a_refused_combine_saved_by_0_69_0_opens_without_the_tool_it_used_up() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-join-spline-plate-0.69.0.sc");
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = format!("{reply} {}", opened.settle_recheck(true).join(" "));
         assert!(said.contains("Combine1 built when this design was saved and no longer builds"), "{said}");
-        assert!(said.contains("B is left out"), "{said}");
+        assert!(said.contains("Box is left out"), "{said}");
         let kept = volumes(&opened);
         assert_eq!(kept.len(), 1, "{kept:?} {said}");
-        assert!(kept[0].0 == "A" && (kept[0].1 - 0.10782).abs() < 1e-4, "{kept:?}");
+        assert!(kept[0].0 == "Plate" && (kept[0].1 - 164.060018).abs() < 1e-5, "{kept:?}");
         assert_eq!(opened.undo.len(), 1, "one undo step");
 
         opened.execute("edit.undo", &json!({})).unwrap();
         let rebuilt = volumes(&opened);
-        assert_eq!(rebuilt.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
-        assert!(rebuilt.iter().all(|(_, volume)| (volume - 937.580).abs() < 1e-2), "{rebuilt:?}");
+        assert_eq!(rebuilt.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Plate", "Box"]);
+        assert!(rebuilt.iter().zip([27.535249, 136.547190]).all(|((_, volume), want)| (volume - want).abs() < 1e-5), "{rebuilt:?}");
     }
 
     /// #33627 / PR #33858 review: `step-1e-7-gap-2e-6-join-0.69.0.sc`, saved by the 0.69.0

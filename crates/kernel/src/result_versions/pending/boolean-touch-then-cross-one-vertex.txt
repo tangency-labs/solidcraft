@@ -1,0 +1,1 @@
+boolean: an edge that meets a face at two points a hair apart is tried with one vertex there where two fail (#37636)
