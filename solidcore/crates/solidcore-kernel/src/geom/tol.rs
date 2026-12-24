@@ -27,7 +27,7 @@
 //! | [`within_contact_tol`]                 | not upstream: the one reading of a contact at the tolerance, shared by every contact site |
 //! | [`coincidence_tol_3d`], [`coincidence_reach_3d`], [`within_coincidence_tol`] | not upstream: when two places are one, the larger of the contact tolerance and the two zone tolerances |
 //! | [`zone_reach_3d`]                      | not upstream: when two places are one within a body's own tolerance, no contact floor |
-//! | [`skin_reach_3d`]                      | not upstream: how far outside a union a place on an operand's boundary may lie with nothing lost but a skin |
+//! | [`skin_reach_3d`]                      | not upstream: the tolerance that tells a skin a union dropped from material it lost |
 //! | [`ang_tol_rad`]                        | `SmTol::GetAngTolRad()`                        |
 //! | [`lean_sine`], [`leans_within`]        | not upstream: when a face or direction counts as along (or square to) another, from a length tolerance over its reach, not a fixed angle |
 //! | [`model_size_estimate`]                | `SmTol::GetModelSizeEstimate()`                |
@@ -623,13 +623,14 @@ pub fn zone_reach_3d(zone: f64, size: f64) -> f64 {
     zone + rounding_of_copies(size)
 }
 
-/// How far outside a union's result a place on an operand's boundary, held to tolerance `zone`,
-/// may lie where the boolean took that boundary and another for one: they part by up to the
-/// intersection tolerance, the sum of their two zone tolerances, and the place lies within its
-/// own of the boundary it is on. Not upstream.
+/// The tolerance at which a place on an operand's boundary, held to tolerance `zone`, is located in
+/// a union's result to tell a skin the boolean dropped from material it lost: the intersection
+/// tolerance, twice the zone tolerance, up to which the boolean takes two boundaries for one. The
+/// location adds the tolerance of the result's own boundary, so a skin is up to three deep. Not
+/// upstream.
 #[must_use]
 pub fn skin_reach_3d(zone: f64) -> f64 {
-    3.0 * zone
+    2.0 * zone
 }
 
 /// Whether two places `distance` apart, on objects with zone tolerances `zone1` and
