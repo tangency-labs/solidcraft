@@ -4331,21 +4331,22 @@ fn a_loft_between_circles_that_neither_folds_nor_pinches_is_as_it_was() {
 }
 
 /// A square bore half as wide as the square block round it, both on the same three planes, the
-/// block's middle moving far sideways. Each wall alone is a sound one that leans as its
-/// neighbours have it, but they lean by different amounts there, and between the planes the bore
-/// ran out of the block by over a third of the block's size. Now both stand square to the middle
-/// plane: every slice is a mix `(1 - q) a + q b` of the two sections beside it, `q = t^2 (3 - 2 t)`,
-/// at the height that starts at 1 times the even rise at an outer plane and passes the inner one
-/// at 2.4 times (the root of the steepest slope there is more, for block and bore). The bore
-/// takes a quarter of the area of every slice, so the volume is 3/4 of the integral of
-/// `(2 h)^2 dz`, `h` the block's half side.
+/// block's middle moving far sideways. The skin spaced by the sections' motion or by the planes
+/// passes an end plane or turns inside out. Made to lean at the middle plane as the sections
+/// beside it have it, each wall alone is sound, but they lean by different amounts, and between
+/// the planes the bore ran out of the block by up to a tenth of its size. Now both stand square
+/// to the middle plane: every slice is a mix `(1 - q) a + q b` of the two sections beside it,
+/// `q = t^2 (3 - 2 t)`, at the height that starts at 1 times the even rise at an outer plane
+/// and passes the inner one at 2.4 times (the root of the steepest slope there is more, for
+/// block and bore). The bore takes a quarter of the area of every slice, so the volume is 3/4
+/// of the integral of `(2 h)^2 dz`, `h` the block's half side.
 #[test]
 fn a_loft_s_bore_stays_inside_its_block_between_sections() {
     rig_fixes();
     // Each plane's height, the block's middle along x there and its half side.
     for sections in [
-        [[0.0, 0.0, 12.0], [3.0, 9.0, 3.0], [6.0, -15.0, 3.0]],
-        [[0.0, 0.0, 20.0], [2.0, 10.0, 4.0], [4.0, -10.0, 3.0]],
+        [[0.0, 0.0, 12.0], [1.0, -10.0, 3.0], [11.0, 3.0, 3.0]],
+        [[0.0, 0.0, 15.0], [1.0, -12.0, 6.0], [16.0, 6.0, 3.0]],
     ] {
         let loops: Vec<Vec<Curve>> = sections
             .iter()
