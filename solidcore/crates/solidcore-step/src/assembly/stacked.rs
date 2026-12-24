@@ -7,9 +7,10 @@
 //! first keeps the edge with every other face that has a place round it, and each of the rest
 //! gets a copy of the edge. The two copies have the same curve, interval and vertices, so no
 //! point moves. Only a declared surface model is read so: a solid's shell with such an edge
-//! bounds no material that could be told, and stays refused.
+//! bounds no material that could be told, and stays refused. So does a surface model's shell that
+//! is closed without the faces lying on it: read as sheets, what it encloses would be lost.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::brep::Curve2;
 
@@ -30,8 +31,9 @@ impl Assembly<'_> {
     /// Gives each face that lies on another along an edge of three or more uses an edge of its
     /// own there ([`self`]). `pcs` and `forms` are the faces' pcurves and forms. Returns how many
     /// edges were added. An edge whose uses have an order is left as it is, and so is one that
-    /// has none for another reason: the read then refuses it by that reason.
-    pub(super) fn part_stacked_faces(&mut self, pcs: &[Vec<Vec<Curve2>>], forms: &[Option<BSurface>]) -> R<usize> {
+    /// has none for another reason, or one of a shell of `shells` that is closed without the faces
+    /// lying on it: the read then refuses it by that reason.
+    pub(super) fn part_stacked_faces(&mut self, shells: &[Vec<(u32, bool)>], pcs: &[Vec<Vec<Curve2>>], forms: &[Option<BSurface>]) -> R<usize> {
         let mut uses: BTreeMap<u32, Vec<Use>> = BTreeMap::new();
         for (face, f) in self.faces.iter().enumerate() {
             let mut curves = 0;
@@ -60,6 +62,13 @@ impl Assembly<'_> {
             // no use has a direction: nothing here lies on anything
             if !kept.is_empty() {
                 parted.extend(apart.into_iter().map(|u| (e, u)));
+            }
+        }
+        let apart: BTreeSet<usize> = parted.iter().map(|(_, u)| u.face).collect();
+        for shell in shells {
+            let rest: Vec<(u32, bool)> = shell.iter().filter(|(f, _)| !apart.contains(&(*f as usize))).copied().collect();
+            if rest.len() < shell.len() && !rest.is_empty() && self.closed(&rest) {
+                parted.retain(|(_, u)| !shell.iter().any(|(f, _)| *f as usize == u.face));
             }
         }
         let added = parted.len();

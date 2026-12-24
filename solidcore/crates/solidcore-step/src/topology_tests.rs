@@ -4512,6 +4512,23 @@ fn faces_of_a_surface_that_lie_on_each_other_are_separate_along_their_edge() {
     }
 }
 
+/// A closed box with its top face written twice, in a surface model: the second lies on the first
+/// along all four edges. With edges of its own the box would be read as open sheets and its inside
+/// lost without a word, so the faces are not parted.
+#[test]
+fn a_face_doubled_on_a_closed_surface_does_not_open_it() {
+    let mut w = W::default();
+    let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let top = format!("#{}=", faces[5]);
+    let body = w.s.lines().find_map(|l| l.strip_prefix(top.as_str())).unwrap().trim_end_matches(';').to_string();
+    faces.push(w.add(body));
+    let shell = closed_shell(&mut w, &faces);
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
+    let r = read_solids(&w.file(&[model]));
+    assert!(r.solids.iter().all(|s| !s.notes.iter().any(|n| n.contains("lie on each other"))), "the box was opened");
+    assert!(!r.solids.is_empty() || r.failures.len() == 1, "{:?}", r.failures);
+}
+
 /// Sixty faces left out for one reason are one note, naming ten of them; a face with a reason of its
 /// own and the other notes keep their text and order.
 #[test]

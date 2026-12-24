@@ -1584,7 +1584,7 @@ impl<'t> Assembly<'t> {
             ));
         }
         if matches!(kind, Kind::Surface | Kind::Model) {
-            let parted = self.part_stacked_faces(&pcs, &face_forms)?;
+            let parted = self.part_stacked_faces(&shells, &pcs, &face_forms)?;
             if parted > 0 {
                 notes.push(format!(
                     "{parted} edges shared by faces that lie on each other copied, so that each such face has its own there and the faces are separate sheets along it"
