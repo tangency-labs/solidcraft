@@ -99,7 +99,9 @@ use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::TemporaryMove;
 use crate::topology::face::p2 as face;
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
+use crate::topology::{
+    edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, RegionId, VertexId,
+};
 use crate::EntityRef;
 
 mod arena_pair;
