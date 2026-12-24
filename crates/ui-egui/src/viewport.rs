@@ -7777,6 +7777,21 @@ fn interaction_state(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::doc::M
     crate::open_meshing::shown_world(app)
 }
 
+/// The design leaves the view (another tab comes in): a drag held on it ends with it. Left running
+/// it would go on in the next design, with this design's picks and undo mark.
+pub(crate) fn leave_drags(app: &mut SolveApp) {
+    // A dimension arrow or plane handle has not changed the design yet: it is given up.
+    crate::feature_dims::cancel();
+    crate::plane_resize::cancel();
+    // A sketch drag has moved the sketch: it ends where it is, as when its release never comes.
+    if let Some((_, start, ..)) = app.viewport.point_drag.take() {
+        crate::drag_snap::reset_drag();
+        let _ = app.session.execute("sketch.drag_end", &json!({}));
+        start.fold(&mut app.session.undo);
+        crate::sketch_text_move::end_drag(app);
+    }
+}
+
 pub(crate) fn interaction_session(app: &SolveApp) -> Option<solidcraft_engine::Session> {
     if !(app.preview.active && !app.preview.rolled_back) {
         return None;
