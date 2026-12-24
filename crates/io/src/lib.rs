@@ -60,6 +60,7 @@ pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
+pub use design::import_store_identity;
 pub use design::inspect_design_links_and_content_sha256;
 pub use design::is_design_container;
 pub use design::large_file_text;
@@ -89,6 +90,7 @@ pub use design::read_design_with_stale_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
+pub use design::read_stale_model;
 pub use design::saved_model_level;
 pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
@@ -368,7 +370,7 @@ pub fn source_commit() -> &'static str {
 }
 
 /// The commit [`set_source_commit`] recorded, if the program set one.
-pub(crate) fn source_commit_set() -> Option<&'static str> {
+pub fn source_commit_set() -> Option<&'static str> {
     SOURCE_COMMIT.get().copied()
 }
 

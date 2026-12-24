@@ -19,7 +19,8 @@ use solidcore::geom::tol::{
 use solidcore::heal::gap::GapFunction;
 use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::mass::integrator::properties::{
-    brep_area_about, brep_area_about_prepared, brep_mass_properties_estimated,
+    brep_area_about, brep_area_about_prepared, brep_clearly_encloses_volume,
+    brep_clearly_encloses_volume_prepared, brep_mass_properties_estimated,
     brep_mass_properties_estimated_prepared, edge_length, face_area, face_area_prepared,
     face_centroid, face_centroid_prepared, face_centroids_prepared, region_material, AreaAbout,
     EstimatedMassProperties, MassPropertyRequest, PropertyAttributes,
@@ -240,6 +241,35 @@ pub enum PointClass {
     Inside,
     /// Within the body's tolerance of a face, an edge or a vertex.
     OnBoundary,
+}
+
+/// Whether a run supported just inside a curve leaves the part at its tip. Both starts
+/// must lie on the same solid's boundary. A curve approaching a wall through air thus
+/// keeps its run. A second solid supporting the full run at the tip always wins.
+/// `classify` asks the kernel holding each solid for its exact point classification.
+///
+/// # Errors
+/// Propagates a failed classification.
+pub fn leaves_support_edge<B: Copy, E>(
+    solids: impl IntoIterator<Item = B>,
+    probes: cad_geom::plane_geom::EdgeRunProbes,
+    classify: impl Fn(B, solidcore_record::Vec3) -> std::result::Result<PointClass, E>,
+) -> std::result::Result<bool, E> {
+    use PointClass::{OnBoundary, Outside};
+    let mut leaves = false;
+    for solid in solids {
+        if classify(solid, probes.tip_end)? != Outside {
+            return Ok(false);
+        }
+        if classify(solid, probes.tip)? == OnBoundary
+            && classify(solid, probes.inset)? == OnBoundary
+            && classify(solid, probes.inset_end)? != Outside
+            && classify(solid, probes.first_step)? == Outside
+        {
+            leaves = true;
+        }
+    }
+    Ok(leaves)
 }
 
 /// Where a point lies against a body ([`Body::locate_points`]), a region the kernel is unsure
@@ -1123,6 +1153,22 @@ impl Body {
             products: array(r.products),
             tensor: r.inertia_tensor(),
         })
+    }
+
+    /// Whether the body surely encloses a positive volume, decided at a fraction of
+    /// [`Body::mass_properties`]' work ([`brep_clearly_encloses_volume`]) and leaving on the body
+    /// what that leaves. `false` says nothing (a thin shell, a body turned inside out, one with
+    /// loose edges): [`Body::mass_properties`] then decides.
+    ///
+    /// # Errors
+    /// [`Error::UnsureRegion`] for a region the kernel is unsure is material; the kernel's error.
+    pub fn clearly_encloses_volume(&self) -> Result<bool> {
+        read_else_make(
+            "clearly_encloses_volume",
+            self,
+            |k, b| brep_clearly_encloses_volume_prepared(k, b),
+            |k, b| brep_clearly_encloses_volume(k, b),
+        )?
     }
 
     /// Every face's area, each counted once (sheets, open shells and partitions between two
@@ -4591,6 +4637,35 @@ pub(crate) mod tests {
     use super::*;
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
+
+    /// A diagonal starts at the top corner. Its perpendicular run goes toward
+    /// negative X, where a second plate can support the end of the run.
+    #[test]
+    fn a_run_leaves_a_plate_corner_unless_another_solid_supports_it() {
+        use cad_geom::plane_geom::EdgeRunProbes;
+        use solidcore_record::{Plane, Vec2, Vec3 as Point};
+
+        let plate = make_box([0.0; 3], [8.0, 8.0, 1.0]).unwrap();
+        let beside = make_box([-1.0, 0.0, 0.0], [1.0, 8.0, 1.0]).unwrap();
+        let plane = Plane {
+            origin: Point::Z,
+            x: Point::Y,
+            y: -Point::X,
+        };
+        let probes = EdgeRunProbes::new(
+            &plane,
+            Vec2::ZERO,
+            Vec2::new(3.0, -4.0),
+            Vec2::new(0.8, 0.6),
+            0.5,
+            0.125,
+        );
+        let class = |body: &Body, p: Point| body.classify_point(p.into());
+        assert!(leaves_support_edge([&plate], probes, class).unwrap());
+        for solids in [[&plate, &beside], [&beside, &plate]] {
+            assert!(!leaves_support_edge(solids, probes, class).unwrap());
+        }
+    }
 
     /// The points' farthest reach to the plane x = 2 (normal 3 long) and to the box [0, 1]³
     /// reaches the kernel: 5 each; a normal of no length or a coordinate not finite is refused.
