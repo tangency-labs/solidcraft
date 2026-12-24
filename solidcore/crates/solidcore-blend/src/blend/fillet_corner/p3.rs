@@ -323,6 +323,12 @@ pub struct FilletCorner {
     /// Such a cap has an edge for each piece, four or five in all
     /// ([`FilletCorner::turned_back_cap`]).
     pub(crate) turned_back_arcs: [Option<EdgeId>; 2],
+    /// Not upstream (#33644): the pieces of an Nx1 end's rib between a rail's end and the point
+    /// where the round passes the side edge's far vertex, where the end face stops
+    /// ([`PastEnd::short`](crate::blend::fillet_corner::topology::nx1_end::PastEnd)). The round
+    /// meets the face beyond that vertex there: they bound the round's face, not the cap, so
+    /// they are not among [`FilletCorner::edges`].
+    pub(crate) foot_ribs: Vec<EdgeId>,
     /// The cap follows this boundary of the continued end face, up to the rail crossing.
     pub(crate) continued_foot: Option<Box<(EdgeId, Curve)>>,
     /// Not upstream (#10876): the corner is made by the second pass of the blend corner's
@@ -742,6 +748,7 @@ impl FilletCorner {
             runs_into_end_face: None,
             met_at: None,
             turned_back_arcs: [None, None],
+            foot_ribs: Vec::new(),
             continued_foot: None,
             roll_over: false,
             split_at_notch: false,

@@ -1907,63 +1907,38 @@ fn a_corner_round_ending_just_past_w_builds_at_every_size() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Temporary, fails on purpose (#33644): what the check says of the rounds that
-/// [`a_corner_round_ending_just_past_w_builds_at_every_size`] asks for, built without the test
-/// for crossing rounds ([`Contract::Closed`]) and kept whatever the check says (the judge
-/// passes them), with the tolerances of the edges next to W and to the rail's end R.
+/// #33644: just past W = (-36, -90 + sqrt 205, 5) the arm's top ends at W, and one edge, between
+/// the corner round and the foot round, runs from there to the rail's end R = (-36, -65 - r4, 5).
+///
+/// The round's own end leaves R along the side and passes W at sqrt(r4^2 + d^2) - r4 (d from W to
+/// R): 1.2e-6 at 5e-3, 1.9e-5 at 2e-2 and 5.4e-5 at 3.4e-2, nearer the top's line from W to R
+/// than that edge's tolerance. So the top has no edge there. Three faces meet at W (the top and
+/// the two rounds) and three at R (the side and the two rounds), so three edges meet at each,
+/// and exactly one of them joins the two.
 #[test]
-fn probe_corner_round_just_past_w() {
-    use solidcore::query::api_queries::edge_closest_point;
-    use solidcore_ops::body::FinishJudge;
-    use std::fmt::Write as _;
-
-    // (it has the judge's signature, `fn(Body) -> Option<bool>`)
-    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
-    fn keeps(_: Body) -> Option<bool> {
-        Some(true)
-    }
-
-    let mut out = String::new();
-    for past in [1e-3, 1.5e-3, 3e-3, 1e-2, 2e-2, 3.4e-2, 3.5e-2, 5e-2] {
+fn a_corner_round_ending_just_past_w_meets_the_foot_round_in_one_edge() {
+    for past in [5e-3, 2e-2, 3.4e-2] {
         let r4 = CORNER_ROUND_REACHES_W + past;
         let b = arm_boss_foot_only();
-        let before = b.volume(1e-9).unwrap();
-        let options = BlendOptions {
-            contract: Contract::Closed,
-            judge: Some(FinishJudge(keeps)),
-            ..BlendOptions::default()
+        corner_round(&b, r4, true).unwrap_or_else(|e| panic!("{past} past W: {e:?}"));
+        let (_, brep) = common::kernel_copy(&b);
+        // (the ends of the edges joined there are up to 5.4e-5 apart)
+        let edges_at = |y: f64| {
+            let p = solidcore::Vec3::new(-36.0, y, 5.0);
+            let at: Vec<_> = brep
+                .vertex_list()
+                .iter()
+                .copied()
+                .filter(|&v| brep.vertex(v).unwrap().point.distance(p) < 1e-4)
+                .collect();
+            assert_eq!(at.len(), 1, "{past} past W: vertices at y = {y}");
+            solidcore::topology::vertex::edges(&brep, at[0], None).unwrap()
         };
-        let e = edge_at(&b, [-36.0, -65.0, 2.5]);
-        let made = blend_with(&b, Blend::Round, &[e], &[r4], &[], Corners::Filled, options);
-        if let Err(e) = made {
-            writeln!(out, "{past}: refused {e:?}").unwrap();
-            continue;
-        }
-        let expected = before + 5.0 * r4 * r4 * (1.0 - PI / 4.0);
-        let off = b.volume(1e-9).unwrap() - expected;
-        let report = b.check(CheckLevel::All).unwrap();
-        writeln!(out, "{past}: volume off by {off:e}, {report}").unwrap();
-        let (k, brep) = common::kernel_copy(&b);
-        for &e in brep.edge_list() {
-            let from = |y: f64| {
-                let p = solidcore::Vec3::new(-36.0, y, 5.0);
-                edge_closest_point(&k, &brep, e, p)
-                    .unwrap()
-                    .closest
-                    .distance
-            };
-            let (w, r) = (from(top_end_on_side()), from(-65.0 - r4));
-            if w.min(r) < 1e-3 {
-                let tolerance = brep.edge(e).unwrap().tolerance;
-                writeln!(
-                    out,
-                    "  {e:?}: {w:e} from W, {r:e} from R, tolerance {tolerance:e}"
-                )
-                .unwrap();
-            }
-        }
+        let (at_w, at_r) = (edges_at(top_end_on_side()), edges_at(-65.0 - r4));
+        assert_eq!((at_w.len(), at_r.len()), (3, 3), "{past} past W");
+        let shared = at_w.iter().filter(|&e| at_r.contains(e)).count();
+        assert_eq!(shared, 1, "{past} past W");
     }
-    panic!("{out}");
 }
 
 /// A real miss next to the accepted case: [`arm_boss_foot_only`] with a hole 1 x 1 through the
