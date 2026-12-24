@@ -7955,6 +7955,160 @@ fn a_block_top_lowered_past_its_chamfers_cuts_them_away() {
     moved_to(&b, &[[15.0, 10.0, 20.0]], -10.0, 6000.0, [6, 12, 8]);
 }
 
+/// A cylinder of radius 3 along x from `x0`, `long`, its axis through y = `y` and z = `z`.
+fn rod_along_x(x0: f64, long: f64, [y, z]: [f64; 2]) -> Body {
+    // (a quarter turn about y takes z to x and x to -z)
+    let rod = make_cylinder([-z, y, x0], 3.0, long).unwrap();
+    rod.transform(&crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 2.0).unwrap())
+        .unwrap();
+    rod
+}
+
+/// The 20 x 20 x 10 block with the rod of [`rod_along_x`] joined to it, through y = 2.5, z = 6: 0.5 of
+/// it stands out of the side y = 0, from z = 6 - sqrt(2.75) = 4.342 to z = 7.658.
+fn block_with_a_rod_in_its_side(x0: f64, long: f64) -> Body {
+    crate::boolean::boolean(
+        make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap(),
+        rod_along_x(x0, long, [2.5, 6.0]),
+        crate::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// solidcraft#39584: the top moved in to a height inside the rod leaves the whole strip of the rod
+/// that stands out of the side, a circle's segment of 1.12539 mm² times its length, also where the
+/// rod runs to the block's ends or past them and cuts the side in two faces. Moved to z = 5 it left
+/// 2002.384 of 2022.508: the side's upper face was taken for one the move closes for good, and the
+/// top went on along the rod and cut it at its own height.
+#[test]
+fn a_top_moved_in_leaves_a_rod_that_cuts_the_side_from_end_to_end() {
+    all_fixes();
+    let strip = disc_segment(3.0, 2.5);
+    for (x0, long) in [(0.0, 20.0), (-1.0, 22.0), (1.0, 18.0), (0.0, 19.0)] {
+        let within = (x0 + long).min(20.0) - x0.max(0.0);
+        let ends = (long - within) * PI * 9.0;
+        for top in [8.0, 7.0, 6.0, 5.0, 4.4] {
+            let b = block_with_a_rod_in_its_side(x0, long);
+            let o = order(&b);
+            let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+            offset_faces(&b, &o, &[picked], top - 10.0).unwrap();
+            let want = 400.0 * top + strip * within + ends;
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < 1e-9,
+                "rod {x0} + {long}, top {top}: {got} vs {want}"
+            );
+            b.check_solid().unwrap();
+            // the bottom, the far side, the two ends, the top, the side below the rod, and the rod's
+            // strip with its back on the side's plane
+            if long == 20.0 && top < 7.0 {
+                assert_eq!(b.counts().unwrap(), [8, 18, 12], "top {top}");
+            }
+        }
+    }
+}
+
+/// The same beside what else a top can have: a second rod in the other side, a chamfer the move
+/// takes away first, a boss that stays and whose walls run down as one face each, and a hole.
+#[test]
+fn a_top_moved_in_past_a_rod_keeps_what_stands_beside_it() {
+    use crate::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let strip = 20.0 * disc_segment(3.0, 2.5);
+    let with = |other: Body, op| {
+        crate::boolean::boolean(block_with_a_rod_in_its_side(0.0, 20.0), other, op)
+            .unwrap()
+            .unwrap()
+    };
+    let chamfered = block_with_a_rod_in_its_side(0.0, 20.0);
+    let far = edge_at(&chamfered, [10.0, 20.0, 10.0]);
+    blend(
+        &chamfered,
+        Blend::Chamfer,
+        &[far],
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let boss = make_box([12.0, 12.0, 0.0], [4.0, 4.0, 15.0]).unwrap();
+    let drill = make_cylinder([12.0, 12.0, -1.0], 2.0, 12.0).unwrap();
+    let cases = [
+        (
+            "two rods",
+            with(rod_along_x(0.0, 20.0, [17.5, 6.0]), Union),
+            2000.0 + 2.0 * strip,
+            10,
+        ),
+        ("a chamfer", chamfered, 2000.0 + strip, 8),
+        ("a boss", with(boss, Union), 2160.0 + strip, 13),
+        (
+            "a hole",
+            with(drill, Subtract),
+            2000.0 + strip - 20.0 * PI,
+            9,
+        ),
+    ];
+    for (what, b, want, faces) in cases {
+        let o = order(&b);
+        let picked = through(&b, &o, [5.0, 10.0, 10.0]);
+        offset_faces(&b, &o, &[picked], -5.0).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{what}: {got} vs {want}");
+        b.check_solid().unwrap();
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    }
+}
+
+/// Moved in past the whole rod, the top would leave the strip loose beside the block: refused, never
+/// another body, and the block stays as it was.
+#[test]
+fn a_top_moved_in_past_a_whole_rod_never_leaves_its_strip_loose() {
+    all_fixes();
+    for top in [4.3, 4.0, 3.0] {
+        let b = block_with_a_rod_in_its_side(0.0, 20.0);
+        let before = volume(&b);
+        let o = order(&b);
+        let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+        assert!(
+            offset_faces(&b, &o, &[picked], top - 10.0).is_err(),
+            "top {top}: {}",
+            volume(&b)
+        );
+        assert!(rel(volume(&b), before) < 1e-12, "top {top}");
+    }
+}
+
+/// The other way round: a slot 10 wide from z = 2 up, with a groove of radius 3 along its wall
+/// y = 5, 0.5 deep, from z = 3.342 to 6.658. The slot's floor raised to a height inside the groove
+/// leaves the groove whole; it filled it up to the floor's height, 2988.746 instead of 2977.492 at
+/// z = 5.
+#[test]
+fn a_slots_floor_raised_past_a_groove_in_its_wall_leaves_the_groove() {
+    all_fixes();
+    let groove = 20.0 * disc_segment(3.0, 2.5);
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for up in [1.0, 2.0, 3.0, 4.0] {
+        let slot = cut(
+            make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap(),
+            make_box([0.0, 5.0, 2.0], [20.0, 10.0, 8.0]).unwrap(),
+        );
+        let b = cut(slot, rod_along_x(0.0, 20.0, [7.5, 5.0]));
+        let o = order(&b);
+        let floor = through(&b, &o, [10.0, 10.0, 2.0]);
+        offset_faces(&b, &o, &[floor], up).unwrap();
+        let (got, want) = (volume(&b), 2400.0 + 200.0 * up - groove);
+        assert!(rel(got, want) < 1e-9, "floor up {up}: {got} vs {want}");
+        b.check_solid().unwrap();
+        assert_eq!(b.counts().unwrap()[0], 12, "floor up {up}");
+    }
+}
+
 /// The block 30 x 20 x 20 with its half x < 15 cut down to z = 10, and the lower top raised
 /// 15, past the upper top at z = 20. The step wall between them reaches the upper top's
 /// plane, a face that stays: that is not a face closing on the way, and moving to it first

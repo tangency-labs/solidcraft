@@ -72,3 +72,45 @@ fn a_flat_lowered_across_a_legs_round_moves_where_nothing_stands_over_it() {
         assert!(rel(got, want) < 1e-9, "{r}: {got} against {want}");
     }
 }
+
+/// The 0.5 mm strip of a rod of radius 3 along x that stands out of a 20 mm block's side, its axis 2.5
+/// inside it: a circle's segment times 20, 22.508.
+fn rods_strip() -> f64 {
+    20.0 * (9.0 * (2.5f64 / 3.0).det_acos() - 2.5 * 2.75f64.sqrt())
+}
+
+/// #39584: the top of a block moved in to a height inside a rod that stands out of the side from end to
+/// end leaves the rod's strip whole. It was cut at the top's new height: 2002.384 instead of 2022.508.
+/// The new top's edge takes a chamfer.
+#[test]
+fn a_top_moved_in_beside_a_rod_through_the_side_leaves_the_rod() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 2.5, 6], "axis": [1, 0, 0], "diameter": 6, "height": 20, "operation": "join"}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[10, 10, 10]], "distance": -5}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let want = 2000.0 + rods_strip();
+    assert!((want - 2_022.508).abs() < 1e-3);
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} against {want}", volume(&mut s));
+    run(&mut s, "solid.chamfer", json!({"edges": [[10, 20, 5]], "distance": 1}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), want - 10.0) < 1e-9, "chamfered: {} against {}", volume(&mut s), want - 10.0);
+}
+
+/// `offset-rod-in-the-side-0.71.0.sc`, saved by SolidCraft 0.71.0 (`solidcraft-cli run --save`): the
+/// same block, its rod cut at the new top, 2002.384, with no error. Opened, it is shown as saved; the
+/// rebuild leaves the rod whole, says it came out differently and keeps the saved one, and Undo shows
+/// the whole rod.
+#[test]
+fn a_block_0_71_0_cut_the_rod_of_has_it_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-rod-in-the-side-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 2_002.384).abs() < 1e-3, "shown as 0.71.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let want = 2000.0 + rods_strip();
+    assert!(rel(volume(&mut s), want) < 1e-9, "the rebuild: {} against {want}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}

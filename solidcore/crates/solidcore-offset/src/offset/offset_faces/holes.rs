@@ -73,6 +73,12 @@ impl Cylinder {
         (off - self.axis * off.dot(self.axis)).length()
     }
 
+    /// The vector to `p` from the axis, square to it.
+    pub(super) fn off_axis_vector(&self, p: Vec3) -> Vec3 {
+        let off = p - self.origin;
+        off - self.axis * off.dot(self.axis)
+    }
+
     /// Whether a plane with the unit normal `normal` is square to the axis.
     pub(super) fn is_square_to(&self, normal: Vec3) -> bool {
         parallel(self.axis, normal)
