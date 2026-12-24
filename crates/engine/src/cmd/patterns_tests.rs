@@ -4031,6 +4031,38 @@ fn a_blend_mirrored_to_a_shorter_edge_takes_that_edge() {
     }
 }
 
+/// #37045: rounds patterned 24 along to a slot 24.2 or 23.8 along take that slot's edges. The slots are
+/// drawn with ends of radius R = 2.5 and a straight part of 1, so the round edge at an end runs on
+/// smoothly from the straight one, and lies as near across from the copy's point. The plate
+/// 52 × 40 × 8 less two slots of (5 + 6.25π) × 8 is 16560 − 100π. A round of r = 0.5 takes
+/// 2 (r² − π r² / 4) off the straight edges and 2π (r² (R + r / 2) − (π r² / 4)(R + r − 4r / 3π)) off
+/// the round ones, by Pappus, at each slot. It leaves 16243.865.
+#[test]
+fn rounds_patterned_to_a_short_slot_off_its_spacing_take_its_edges() {
+    for centre in [24.2, 23.8] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-14, -20, 0], "length": 52, "width": 40, "height": 8, "body_name": "P"}));
+        for x in [0.0, centre] {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            for (side, y) in [(2.5, 0.5), (-2.5, -0.5)] {
+                run(&mut s, "sketch.line", json!({"points": [[x + side, -y], [x + side, y]]}));
+                run(&mut s, "sketch.arc.three_point", json!({"start": [x + side, y], "end": [x - side, y], "through": [x, 6.0 * y]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 8, "operation": "cut", "targets": ["P"]}));
+        }
+        let v = volume(&mut s);
+        assert!((v - (16560.0 - 100.0 * PI)).abs() < 1e-3, "the slots at {centre}: {v}");
+        run(&mut s, "solid.fillet", json!({"edges": [[2.5, 0, 8], [0, 3, 8], [-2.5, 0, 8], [0, -3, 8]], "radius": 0.5}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fillet1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 24}));
+        let straight = 2.0 * (0.25 - PI / 16.0);
+        let ends = 2.0 * PI * (0.25 * 2.75 - PI / 16.0 * (3.0 - 2.0 / (3.0 * PI)));
+        let want = 16560.0 - 100.0 * PI - 2.0 * (straight + ends);
+        let v = volume(&mut s);
+        assert!((v - want).abs() < 1e-3, "{centre}: {v} {want}");
+    }
+}
+
 /// #37045: the next edge along the same line is not the copy's. Grooves 3 deep and 0.5 high part
 /// the upright edges at x = ±20 into one 2 high and one from 2.5 up. The lower right one is rounded
 /// already, so a mirror of the lower left one's round is refused, though the upper right edge is
