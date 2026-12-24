@@ -183,7 +183,7 @@ use crate::geom::tol::{approx_tol3d, scaled_zero_of_curve, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_intersector::sphere_span;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, PoleReading};
 use crate::math::{max2, min2, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -207,7 +207,7 @@ use super::knot_lines::{derivative_jumps, KnotLine, KnotLines};
 use super::p1::{remove_duplicate_drop_point_solutions, DropFailRecord, DropPt, IsoDrop};
 use super::p2::{
     add_span_with_policy, add_to_curve_with_policy, flush_curve_with_policy, near_pole_polygon,
-    seam_uv_tols, BoundaryPolicy, DropOffset, PointOutcome, PoleReading, SS_NONE,
+    seam_uv_tols, BoundaryPolicy, DropOffset, PointOutcome, SS_NONE,
 };
 
 /// `SM_ERR_NOT_CONVERGING` (`SmMessages.h`).
@@ -2151,6 +2151,7 @@ impl Surface {
         mut context: Option<DropSolveContext<'_, O>>,
         split_at_seams: bool,
     ) -> Result<DropCurveOut> {
+        let reading = k.contact_readings().poles().reading();
         let (out, beside_pole) = self.drop_curve_base_read(
             k,
             uv_domain,
@@ -2171,8 +2172,11 @@ impl Surface {
                 handle: c.handle,
             }),
             split_at_seams,
-            PoleReading::ByDistance,
+            reading,
         )?;
+        if beside_pole {
+            k.contact_readings().poles().note_beside();
+        }
         if !beside_pole || trims_pass(k, self, &out.uv_curves)? {
             return Ok(out);
         }

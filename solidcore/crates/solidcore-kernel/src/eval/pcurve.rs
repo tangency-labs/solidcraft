@@ -1394,6 +1394,18 @@ struct On {
 /// box, whether it turns the right way, its moves beside the pole and at it, and the offsets.
 type Placed = (u64, bool, [usize; 2], Vec<f64>);
 
+/// Why the offset of a loop's junction is free ([`On::close`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Free {
+    /// The use after the junction starts at a pole.
+    AtPole,
+    /// Only the use before it ends at the pole; the next starts beside it.
+    Beside,
+    /// Neither end is at a pole, and they lie half a period apart, to rounding: either offset
+    /// is as near.
+    Halfway,
+}
+
 impl On {
     fn new(s: &Surface) -> Result<Self> {
         let flat = flat_patch(s);
@@ -1808,7 +1820,10 @@ impl On {
     /// normal) by more than rounding are taken, else the nearest. A seam used twice from pole to
     /// pole thus encloses its face, never nothing. Where only the use before a junction ends at
     /// the pole and the next starts beside it, the parameter of the next is known, so a move
-    /// there is taken only where the loop turns clockwise without one, to turn it round.
+    /// there is taken only where the loop turns clockwise without one, to turn it round. So it is
+    /// where the two ends lie half a period apart, just past `tol` from the pole: either offset is
+    /// as near. That one is moved only where the loop then spans the face's box, as the face's
+    /// outer loop does: a hole is to turn clockwise.
     fn close(&self, uses: &mut [(Curve2, bool)], tol: f64) -> Result<()> {
         let n = uses.len();
         let mut ends = Vec::new();
@@ -1851,21 +1866,31 @@ impl On {
                 .unwrap_or(0);
             let order: Vec<usize> = (first..n).chain(0..first).collect();
             let mut shift = vec![0.0; n];
-            // The junctions whose offset is free, each with whether its use starts at the pole.
-            let mut free: Vec<(usize, bool)> = Vec::new();
+            // The junctions whose offset is free, each with why.
+            let mut free: Vec<(usize, Free)> = Vec::new();
             let mut prev: Option<f64> = None;
             for (k, &i) in order.iter().enumerate() {
                 let (Some(&(s, e)), Some(slot)) = (ends.get(i), shift.get_mut(i)) else {
                     continue;
                 };
-                if k > 0 && at_pole.get(i).copied().unwrap_or(false) {
-                    free.push((k, starts.get(i).copied().unwrap_or(false)));
+                let turns = prev.map_or(0.0, |p| (p - at(s, d)) / period);
+                // (to a millionth of a period, as the box's fit below)
+                let halfway = ((turns - turns.round()).abs() - 0.5).abs() < 1e-6;
+                let why = if starts.get(i).copied().unwrap_or(false) {
+                    Some(Free::AtPole)
+                } else if at_pole.get(i).copied().unwrap_or(false) {
+                    Some(Free::Beside)
+                } else {
+                    halfway.then_some(Free::Halfway)
+                };
+                if let Some(why) = why.filter(|_| k > 0) {
+                    free.push((k, why));
                 }
-                *slot = prev.map_or(0.0, |p| ((p - at(s, d)) / period).round() * period);
+                *slot = turns.round() * period;
                 prev = Some(at(e, d) + *slot);
             }
             if free.len() > 6 {
-                free.retain(|&(_, starts_there)| starts_there);
+                free.retain(|&(_, why)| why == Free::AtPole);
             }
             // After each later pole one period less, none or more: the right turn, then the
             // fewest moves. A use that starts beside the pole has its own parameter: its offset
@@ -1914,13 +1939,16 @@ impl On {
                 let mut best: [Option<Placed>; 2] = [None, None];
                 for combo in 0..3usize.pow(free.len() as u32) {
                     let (mut code, mut moved, mut add) = (combo, [0, 0], 0.0);
+                    let mut halfway = false;
                     let mut extra = shift.clone();
                     for (k, &i) in order.iter().enumerate() {
-                        if let Some(&(_, starts_there)) = free.iter().find(|f| f.0 == k) {
+                        if let Some(&(_, why)) = free.iter().find(|f| f.0 == k) {
                             let step = (code % 3) as f64 - 1.0;
                             code /= 3;
                             let [beside, at] = &mut moved;
-                            *(if starts_there { at } else { beside }) += usize::from(step != 0.0);
+                            let count = if why == Free::AtPole { at } else { beside };
+                            *count += usize::from(step != 0.0);
+                            halfway |= why == Free::Halfway && step != 0.0;
                             add += step * period;
                         }
                         if let Some(slot) = extra.get_mut(i) {
@@ -1929,6 +1957,9 @@ impl On {
                     }
                     let right = area(uses, &extra, d) > flat;
                     let fit = misfit(&extra);
+                    if halfway && (width.is_none() || fit > 0) {
+                        continue;
+                    }
                     let [kept, turned] = &mut best;
                     let slot = if moved[0] == 0 {
                         kept

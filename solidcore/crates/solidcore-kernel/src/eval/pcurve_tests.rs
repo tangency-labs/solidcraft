@@ -4523,3 +4523,68 @@ fn a_rational_trim_beside_a_pole_keeps_its_place_though_its_hull_is_wide() {
         assert!(area > 0., "area {area}");
     }
 }
+
+/// Half a sphere between two meridians half a turn apart, with only one of the four ends on a
+/// pole and the others 7e-5 beside it (#29854: a box corner off the axis both ways). At the pole
+/// that no end is on, either whole turn joins the meridians as well: the one that turns the loop
+/// round the face is taken, whichever side of the seam the second meridian is given on. The body
+/// was right and its record ran that face backwards round the other half.
+#[test]
+fn a_loop_half_a_turn_open_beside_a_pole_turns_round_its_face() {
+    let radius = 10_000.;
+    let sphere = Surface::Sphere {
+        frame: about_z([0.; 3], false),
+        radius,
+    };
+    let line = |points: [[f64; 2]; 2]| Curve2::Spline {
+        knots: vec![0., 0., 1., 1.],
+        points: points.to_vec(),
+    };
+    // (the trims are given, so the edges' curves are never read)
+    let curve = Curve::Line {
+        start: [0., 0., -radius],
+        end: [0., 0., radius],
+    };
+    let on = FRAC_PI_2;
+    let off = FRAC_PI_2 - 7e-5 / radius;
+    let up = line([[PI, -off], [PI, 0.]]);
+    let on_up = line([[PI, 0.], [PI, on]]);
+    let face_box = [[0., PI], [-FRAC_PI_2, FRAC_PI_2]];
+    for seam in [0., TAU] {
+        let down = line([[seam, off], [seam, -off]]);
+        let part = |edge: u32, given| EdgeUse {
+            edge,
+            curve: &curve,
+            interval: [0., 1.],
+            forward: true,
+            tolerance: 2e-5,
+            given: Some(given),
+        };
+        let l = vec![part(0, &up), part(1, &on_up), part(2, &down)];
+        for turn in 0..l.len() {
+            let mut l = l.clone();
+            l.rotate_left(turn);
+            let loops = std::slice::from_ref(&l);
+            let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+            let (_, area) = walk(&l, pcs);
+            assert!(area > 0., "seam at {seam}, from use {turn}: area {area}");
+        }
+    }
+    // the same half as a hole in the whole sphere's face runs clockwise, and stays so
+    let far = line([[1.5 * PI, off], [1.5 * PI, -off]]);
+    let near = line([[FRAC_PI_2, -off], [FRAC_PI_2, off]]);
+    let part = |edge: u32, given| EdgeUse {
+        edge,
+        curve: &curve,
+        interval: [0., 1.],
+        forward: true,
+        tolerance: 2e-5,
+        given: Some(given),
+    };
+    let face_box = [[0., TAU], [-FRAC_PI_2, FRAC_PI_2]];
+    let l = vec![part(0, &near), part(1, &far)];
+    let loops = std::slice::from_ref(&l);
+    let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+    let (_, area) = walk(&l, pcs);
+    assert!(area < 0., "the hole: area {area}");
+}

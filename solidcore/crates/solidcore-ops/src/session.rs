@@ -49,7 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, NodeEnds, UpstreamFixes,
+    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, NodeEnds, PoleReading,
+    PoleReadings, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -223,9 +224,23 @@ pub fn certifies() -> bool {
     CERTIFY.with(Cell::get)
 }
 
-/// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]),
-/// putting back the thread's own after it, also when `f` panics.
+/// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
+/// points near poles as before, putting back the thread's own after it, also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
+    let poles = CONTACTS.with(|c| c.borrow().poles().clone());
+    with_readings(readings.with_poles(poles), f)
+}
+
+/// Runs `f` with this thread's calls reading points near a surface's poles by `poles`, and
+/// contacts as before, putting back the thread's own after it, also when `f` panics.
+fn reading_poles<R>(poles: PoleReadings, f: impl FnOnce() -> R) -> R {
+    let readings = CONTACTS.with(|c| c.borrow().clone());
+    with_readings(readings.with_poles(poles), f)
+}
+
+/// Runs `f` with this thread's calls on `readings`, putting back the thread's own after it, also
+/// when `f` panics.
+fn with_readings<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     struct Restore(ContactReadings);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -301,6 +316,23 @@ fn settling<T>(
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// `attempt`, an operation whose booleans may drop a curve that ends beside a pole of a surface
+/// ([`solidcore::kernel::PoleReading`], tangency-labs/solidcraft#29854). Where the first answer
+/// does not stand (`stands`) and a drop took a point near a pole as off it, the operation runs
+/// again with every such point taken as on the pole, as before that change, and that answer is
+/// the operation's, with its failure's words: what built then still builds, and what was refused
+/// then is not replaced by an answer that does not stand.
+pub fn settling_poles<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let poles = PoleReadings::default();
+    let first = reading_poles(poles.clone(), &mut attempt);
+    if poles.beside() == 0 || stands(&first) {
+        return first;
+    }
+    drop(first);
+    let _ = (take_failure_detail(), take_failure_code());
+    reading_poles(PoleReadings::by(PoleReading::ByDerivatives), attempt)
 }
 
 /// `attempt`, an operation on bodies with spherical faces, which may fail because of a rounding in

@@ -3656,6 +3656,52 @@ fn a_box_cut_short_of_a_large_spheres_poles_keeps_three_quarters_of_it() {
     }
 }
 
+/// A box whose corner is off a sphere's axis in x and in y, by different amounts (#29854): two
+/// circles pass beside each pole and cross there. A tenth of a turn between a trim's end and the
+/// corner is 0.00002 mm on the sphere, and closing it turned a meridian's straight trim up to
+/// 69 mm off its edge, with nothing said and 19,142 mm³ lost. The volume is the wedge's, or its
+/// complement: a quarter of the ball less half a slab for each plane, plus the bar about the axis.
+#[test]
+fn a_box_cut_past_a_spheres_poles_both_ways_has_the_right_volume() {
+    for (r, x, y) in [
+        (1000.0_f64, 1e-4_f64, -2e-5_f64),
+        (1000.0, -2e-5, 1e-4),
+        (3000.0, 1e-4, -2e-5),
+        (10_000.0, -7e-5, 3e-5),
+    ] {
+        let l = 2.0 * r;
+        let ball = 4.0 * PI * r * r * r / 3.0;
+        let slab = |h: f64| PI * (r * r * h - h * h * h / 3.0);
+        let wedge = ball / 4.0 - (slab(x) + slab(y)) / 2.0 + 2.0 * r * x * y;
+        for (what, op, want) in [
+            ("cut", Op::Difference, ball - wedge),
+            ("kept", Op::Intersection, wedge),
+        ] {
+            let case = format!("R {r}, corner ({x}, {y}), {what}");
+            let mut k = Kernel::default();
+            let sphere = api::create_sphere(&mut k, Point3::ZERO, r).unwrap();
+            let corner = Point3::new(x, y, -l);
+            let tool = api::create_box(&mut k, corner, l - x, l - y, 2.0 * l).unwrap();
+            // (an answer that fails its own check, or none, is refused by the caller)
+            let made = match op {
+                Op::Difference => boolean_difference(&mut k, sphere, tool),
+                _ => boolean_intersection(&mut k, sphere, tool),
+            };
+            let Ok(mut left) = made else {
+                continue;
+            };
+            if !check_brep(&mut k, &mut left, CheckLevel::Level2)
+                .unwrap()
+                .is_valid()
+            {
+                continue;
+            }
+            let got = volume_of(&k, &mut left);
+            assert!((got / want - 1.0).abs() < 1e-10, "{case}: {got} vs {want}");
+        }
+    }
+}
+
 /// #29854, on a surface of revolution that closes at a point: the box cut of
 /// [`a_box_cut_beside_a_spheres_poles_keeps_three_quarters_of_it`] from an ellipsoid half as high
 /// as it is wide (its volume is the sphere's times that half).

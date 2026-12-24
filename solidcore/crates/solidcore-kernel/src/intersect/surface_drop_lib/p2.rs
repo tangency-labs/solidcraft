@@ -90,7 +90,7 @@ use crate::geom::solution_array::SolutionArray;
 use crate::geom::tol::{scaled_zero2, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, PoleReading};
 use crate::math::{max2, max3, rad_to_deg, EFF_ZERO, EFF_ZERO_SQ, PI};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -166,16 +166,6 @@ pub struct DropOffset {
     /// Not upstream (#29854): whether a point the singularity test reads as singular was
     /// taken as off the pole ([`DropOffset::on_pole`]).
     beside_pole: bool,
-}
-
-/// Not upstream (#29854): which of the points the singularity test reads as singular a drop
-/// puts on the pole.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PoleReading {
-    /// Those within reach of the pole ([`only_at_a_pole`]).
-    ByDistance,
-    /// All of them, as upstream.
-    ByDerivatives,
 }
 
 impl DropOffset {

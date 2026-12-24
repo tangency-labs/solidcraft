@@ -988,6 +988,7 @@ fn uv_drop_key(
     d.f64(fit_tol);
     d.f64(accept);
     d.bool(want_deviation);
+    d.bool(k.contact_readings().poles().reading() == crate::kernel::PoleReading::ByDerivatives);
     surface.eval_content(&mut d)?;
     match face_zone_tol {
         Some(tol) => {
@@ -1424,6 +1425,8 @@ fn create_uv_trim_curve_fitted(
         }
         // whether the first `DropCurve` made one curve, the drop the memo keeps
         let mut one_first_drop = false;
+        // (a drop that read a point beside a pole is not kept: a hit would not count it)
+        let beside_poles = k.contact_readings().poles().beside();
 
         // (not upstream: the fit tolerance, [`fit_tolerance`], for the edge tolerance)
         let mut zone_tol = fit_tol;
@@ -1709,6 +1712,7 @@ fn create_uv_trim_curve_fitted(
                 // trim was proved at the tolerance its key names (the edge's, not raised since)
                 if let Some(key) = memo_key
                     .filter(|_| ii == 0 && one_first_drop && !attached && accept == memo_accept)
+                    .filter(|_| k.contact_readings().poles().beside() == beside_poles)
                 {
                     k.caches
                         .uv_drop_memo
