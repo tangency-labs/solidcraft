@@ -136,6 +136,7 @@ mod past_opening;
 mod past_voids;
 mod resize;
 mod rim_cone;
+mod rim_round;
 mod room;
 mod round_into_wall;
 mod taken_whole;
@@ -3933,6 +3934,33 @@ fn blend_impl_tried(
             })
         })
     };
+    // an equal chamfer whose two ends run into each other ([`rim_round`], #38749)
+    let round_the_rim = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
+        let &[size, ref others @ ..] = sizes else {
+            return Ok(None);
+        };
+        if kind != Blend::Chamfer
+            || corners != Corners::Filled
+            || !setbacks.is_empty()
+            || any_swept(options.turn, edge_turns)
+            || others.iter().any(|&s| s != size)
+        {
+            return Ok(None);
+        }
+        let made = rim_round::chamfer_round_the_rim(
+            body,
+            order,
+            edges,
+            apex_cone::Sizes::Equal(size),
+            options.contract,
+            options.judge,
+        )?;
+        Ok(made.map(|made| Blended {
+            dropped: vec![false; edges.len()],
+            holes: Vec::new(),
+            made,
+        }))
+    };
     // a round over a hole or boss inside its band: refused where it would lose it
     // ([`band_features`], solidcraft#33635-#33637, #36692)
     let over = || {
@@ -3959,7 +3987,11 @@ fn blend_impl_tried(
     let made = or_size_carried_past(|| match over() {
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
-        Ok(None) => held_or_one_offset(body, || build(body, order, sizes)),
+        Ok(None) => held_or_one_offset(
+            body,
+            || build(body, order, sizes),
+            || round_the_rim(body, order, sizes),
+        ),
     });
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
@@ -4161,7 +4193,11 @@ fn blend_impl_tried(
         // only so is one that builds. How narrow it came out is not noted: the copy is dropped
         let verified = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
-                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+                held_or_one_offset(
+                    &copy,
+                    || build(&copy, mapped.as_ref(), &each),
+                    || round_the_rim(&copy, mapped.as_ref(), &each),
+                )
             })
         });
         tried.end(&verified);
@@ -11753,7 +11789,15 @@ fn chamfer_sides_impl_in(
         )
     };
     match in_turn {
-        InTurn::No => held_or_one_offset(body, once),
+        InTurn::No => held_or_one_offset(body, once, || {
+            let sizes = apex_cone::Sizes::Sides {
+                along,
+                distance,
+                second,
+            };
+            let made = rim_round::chamfer_round_the_rim(body, order, edges, sizes, contract, None)?;
+            Ok(made.map(|_| ()))
+        }),
         InTurn::Yes => once(),
     }
 }
@@ -11772,9 +11816,15 @@ fn chamfer_sides_impl_in(
 ///
 /// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
-/// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too, the
-/// rest goes as if it had not run.
-fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
+/// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too,
+/// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
+/// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
+/// gives nothing or fails, the rest goes as if neither had run.
+fn held_or_one_offset<T>(
+    body: &Body,
+    attempt: impl Fn() -> Result<T>,
+    round_the_rim: impl Fn() -> Result<Option<T>>,
+) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
     };
@@ -11802,6 +11852,20 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
             return Err(e);
         }
         Err(_) => {}
+    }
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    match crate::attempts::run_opt("ops.blend.chamfer_round_the_rim", || {
+        crate::body::expecting_unchanged(body, edits, &round_the_rim)
+    }) {
+        Ok(Some(round)) => return Ok(round),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e);
+        }
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+        }
     }
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
