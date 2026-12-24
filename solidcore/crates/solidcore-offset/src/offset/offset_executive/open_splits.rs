@@ -57,6 +57,24 @@ pub(super) enum OpenSplits {
     Apart,
 }
 
+/// How a shell is tried: what it does with split open faces, and the angle its faces count as
+/// smooth within.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ShellTry {
+    pub(super) splits: OpenSplits,
+    /// The tangency tolerance in radians in place of the creator's half a degree
+    /// ([`super::shallow_edges::finer_tangency`]).
+    pub(super) tangency: Option<f64>,
+}
+
+impl ShellTry {
+    /// The first try of every shell.
+    pub(super) const FIRST: Self = Self {
+        splits: OpenSplits::Joined,
+        tangency: None,
+    };
+}
+
 /// An edge between two open faces on one surface, and the two faces.
 type Split = (EdgeId, [FaceId; 2]);
 
@@ -70,7 +88,7 @@ struct Met {
 
 /// Joins the faces of `open` (the faces an inward shell of `source` with the wall `wall` > 0
 /// keeps open) that the module's rule makes one, in `source`, and takes the faces that went out
-/// of `open`. Whether any did.
+/// of `open`. Whether any did. `tangency` is [`ShellTry::tangency`].
 ///
 /// # Errors
 ///
@@ -82,13 +100,14 @@ pub(super) fn join(
     source: &mut Brep,
     open: &mut Vec<FaceId>,
     wall: f64,
+    tangency: Option<f64>,
 ) -> Result<bool> {
     if splits(k, source, open)?.is_empty() {
         return Ok(false);
     }
     let mut tried: BTreeSet<FaceId> = BTreeSet::new();
     let mut changed = false;
-    let before = crossings(k, source, open, wall)?;
+    let before = crossings(k, source, open, wall, tangency)?;
     for met in &before {
         k.check_cancelled(OP)?;
         // a face tried with another wall or another piece is not tried again
@@ -122,7 +141,7 @@ pub(super) fn join(
                 .copied()
                 .filter(|&f| trial.face(f).is_ok())
                 .collect();
-            let after = crossings(k, &mut trial, &now, wall)?;
+            let after = crossings(k, &mut trial, &now, wall, tangency)?;
             if !improves(&before, &after, &pieces) {
                 continue;
             }
@@ -160,9 +179,17 @@ fn lacking(all: &[Met], pieces: &BTreeSet<FaceId>) -> BTreeSet<FaceId> {
 
 /// Each wall of `b` beside a face of `open` that it runs smoothly into, whose offset by `wall`
 /// is certified to cross that face's surface on the face's side ([`opening_crossing`]), edge by
-/// edge.
-fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<Met>> {
-    let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
+/// edge. `tangency` (radians) stands in for the creator's angle where given.
+fn crossings(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    tangency: Option<f64>,
+) -> Result<Vec<Met>> {
+    let tangency = tangency
+        .unwrap_or_else(OffsetGeometryCreation::default_tangency_tol_radians)
+        .to_degrees();
     let mut found = Vec::new();
     for at in smooth_openings(k, b, open, tangency)? {
         k.check_cancelled(OP)?;

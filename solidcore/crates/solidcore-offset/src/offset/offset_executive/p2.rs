@@ -76,7 +76,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::attributes;
 use super::meeting_index::MeetingIndex;
-use super::open_splits::OpenSplits;
+use super::open_splits::{OpenSplits, ShellTry};
 use super::p1::{
     EliminatedBand, OffsetExecutive, OffsetOperation, EDGE_NO_VERTEX, NO_NEW_FACE, NO_OFFSET,
     OFFSET_FACE_NO_SURFACE,
@@ -2067,18 +2067,18 @@ impl OffsetExecutive {
             options,
             faces,
             notifications,
-            OpenSplits::Joined,
+            ShellTry::FIRST,
         )
     }
 
-    /// [`Self::shell_brep`] with the pieces of one surface among `faces` as `splits` says.
+    /// [`Self::shell_brep`] tried as `how` says.
     fn shell_brep_as(
         kernel: &mut Kernel,
         original: Brep,
         options: ShellOptions,
         faces: &[FaceId],
         notifications: &mut OffsetNotifications<'_>,
-        splits: OpenSplits,
+        how: ShellTry,
     ) -> ShellOutcome {
         let original_key = original.key();
         // the input while the shell holds it: put in place first, so no step finds it gone
@@ -2141,8 +2141,7 @@ impl OffsetExecutive {
                 Some(copy) => copy,
                 None => &mut *original,
             };
-            let mut shell =
-                run_shell_offset(kernel, source, options, faces, notifications, splits)?;
+            let mut shell = run_shell_offset(kernel, source, options, faces, notifications, how)?;
             // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
             // where a neck narrower than two walls joins two heads (the neck's faces' insets
             // run back over the heads' faces): the cavity is made again from the body with
@@ -2153,9 +2152,14 @@ impl OffsetExecutive {
                 && bp1::num_faces(&shell) > 0
                 && !brep_is_manifold_solid(&shell)?
             {
-                if let Some(again) =
-                    shell_cutting_necks(kernel, source, options, faces, notifications)?
-                {
+                if let Some(again) = shell_cutting_necks(
+                    kernel,
+                    source,
+                    options,
+                    faces,
+                    notifications,
+                    how.tangency,
+                )? {
                     shell = again;
                 }
             }
@@ -5309,11 +5313,11 @@ pub fn api_shell_brep_full(
         faces,
         copy,
         notifications,
-        OpenSplits::Joined,
+        ShellTry::FIRST,
     )
 }
 
-/// [`api_shell_brep_full`] with the pieces of one surface among `faces` as `splits` says.
+/// [`api_shell_brep_full`] tried as `how` says.
 fn api_shell_brep_full_as(
     kernel: &mut Kernel,
     original: Option<BrepRef<'_, BrepId>>,
@@ -5321,7 +5325,7 @@ fn api_shell_brep_full_as(
     faces: &[Option<FaceKey>],
     copy: &ShellCopyIdentities<'_>,
     notifications: &mut OffsetNotifications<'_>,
-    splits: OpenSplits,
+    how: ShellTry,
 ) -> Result<Brep> {
     crate::profile::profile_scope!(kernel, "offset::shell");
     let original = given(original, OP_API_SHELL, SM_ERR_INVALID_INPUT)?;
@@ -5397,7 +5401,7 @@ fn api_shell_brep_full_as(
         options,
         &working_faces,
         &mut working_notifications,
-        splits,
+        how,
     );
     let mut result = outcome.result?;
     // `shell_brep` already rewrote the port's cached topology at its hand-back, after
@@ -5648,19 +5652,36 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
+    shell_brep_within(kernel, original, options, faces, None)
+}
+
+/// [`shell_brep_simple_reporting`] with faces counted as smooth within `tangency` radians, where
+/// given, in place of the creator's half a degree
+/// ([`super::shallow_edges::finer_tangency`]).
+///
+/// # Errors
+///
+/// Those of [`shell_brep_simple_reporting`].
+pub(in crate::offset) fn shell_brep_within(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    tangency: Option<f64>,
+) -> Result<SimpleShell> {
     use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
-        return shell_trying_splits(kernel, original, options, faces);
+        return shell_trying_splits(kernel, original, options, faces, tangency);
     }
     kernel.short_walls.leave_alone(false);
-    let first = shell_cutting_again(kernel, original, options, faces);
+    let first = shell_cutting_again(kernel, original, options, faces, tangency);
     let met = kernel.short_walls.leave_alone(false);
     let refused = match first {
         Err(e) if met && !e.is_cancelled() => e,
         r => return r,
     };
     kernel.short_walls.leave_alone(true);
-    let again = shell_trying_splits(kernel, original, options, faces);
+    let again = shell_trying_splits(kernel, original, options, faces, tangency);
     kernel.short_walls.leave_alone(false);
     let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
@@ -5683,10 +5704,11 @@ fn shell_cutting_again(
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
+    tangency: Option<f64>,
 ) -> Result<SimpleShell> {
     let wall = -options.offset.distance;
     kernel.inset_crossings.set_cut(true);
-    let first = shell_trying_splits(kernel, original, options, faces);
+    let first = shell_trying_splits(kernel, original, options, faces, tangency);
     let cut = kernel.inset_crossings.set_cut(false);
     let refused = match first {
         Ok(made)
@@ -5705,7 +5727,7 @@ fn shell_cutting_again(
         Err(e) => Some(e),
     };
     if cut {
-        let again = shell_trying_splits(kernel, original, options, faces);
+        let again = shell_trying_splits(kernel, original, options, faces, tangency);
         match again {
             Ok(made)
                 if !crate::offset::wall_room::opening_lost(
@@ -5734,13 +5756,17 @@ fn shell_trying_splits(
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
+    tangency: Option<f64>,
 ) -> Result<SimpleShell> {
     kernel.work_counters.add_shell();
-    let refused =
-        match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
-            Err(e) if !e.is_cancelled() => e,
-            r => return r,
-        };
+    let joined = ShellTry {
+        tangency,
+        ..ShellTry::FIRST
+    };
+    let refused = match shell_trying_clearances(kernel, original, options, faces, joined) {
+        Err(e) if !e.is_cancelled() => e,
+        r => return r,
+    };
     if options.offset.distance >= 0.0 {
         return Err(refused);
     }
@@ -5750,30 +5776,34 @@ fn shell_trying_splits(
         // where even finding them fails, it fails the join too
         Ok(true) | Err(_) => {}
     }
-    match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
+    let apart = ShellTry {
+        splits: OpenSplits::Apart,
+        tangency,
+    };
+    match shell_trying_clearances(kernel, original, options, faces, apart) {
         Err(e) if !e.is_cancelled() => Err(refused),
         r => r,
     }
 }
 
-/// [`shell_brep_simple_reporting`] with the open faces' pieces as `splits` says: the shell,
+/// [`shell_brep_simple_reporting`] tried as `how` says: the shell,
 /// and where it is refused the retries with the seams turned clear.
 fn shell_trying_clearances(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
-    splits: OpenSplits,
+    how: ShellTry,
 ) -> Result<SimpleShell> {
     use crate::offset::shell_seams::Clearance;
     let refused = {
         let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
-        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
+        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, how) {
             Err(e) if !e.is_unported_or_cancelled() => e,
             r => return r,
         }
     };
-    match shell_with_rim_clearance(kernel, original, options, faces, splits) {
+    match shell_with_rim_clearance(kernel, original, options, faces, how) {
         Ok(Ok(shell)) => Ok(shell),
         Err(e) if e.is_cancelled() => Err(e),
         Ok(Err(Some(retry))) => Err(refused.with_retry("with the seams turned clear", retry)),
@@ -5794,7 +5824,7 @@ fn shell_with_rim_clearance(
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
-    splits: OpenSplits,
+    how: ShellTry,
 ) -> Result<core::result::Result<SimpleShell, Option<SolidError>>> {
     use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
     let tori = Clearance::TorusRims(options.offset.distance);
@@ -5824,7 +5854,7 @@ fn shell_with_rim_clearance(
         if tried == 0 {
             continue;
         }
-        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
+        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, how) {
             // A ball whose rim another face breaks (at a block's corner) can close about its new
             // axis with a vertex off its faces: the first refusal says more than that body's.
             Ok(made) if clearance == Clearance::SpherePoles => {
@@ -5881,7 +5911,7 @@ fn shell_of_cleared(
     cleared: &mut crate::offset::shell_seams::SeamsCleared,
     options: ShellOptions,
     faces: &[FaceId],
-    splits: OpenSplits,
+    how: ShellTry,
 ) -> Result<SimpleShell> {
     let source_id = BrepId::from_index(0);
     source.set_key(attributes::original_key(EntityRef::Brep(source_id)).key);
@@ -5913,7 +5943,7 @@ fn shell_of_cleared(
             boolean_source_lists: &attributes::copy_source_lists,
         },
         &mut notifications,
-        splits,
+        how,
     )?;
     let not_restored = crate::offset::shell_seams::seams_back(kernel, &mut shell, &cleared.turned)?;
     Ok(SimpleShell {
@@ -6093,6 +6123,7 @@ fn shell_cutting_necks(
     options: ShellOptions,
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
+    tangency: Option<f64>,
 ) -> Result<Option<Brep>> {
     let t = -options.offset.distance;
     let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
@@ -6106,7 +6137,15 @@ fn shell_cutting_necks(
     else {
         return Ok(None);
     };
-    match super::isolated::shell_offset(kernel, &mut source, options, &open, false, notifications) {
+    match super::isolated::shell_offset(
+        kernel,
+        &mut source,
+        options,
+        &open,
+        false,
+        tangency,
+        notifications,
+    ) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Ok(None),
@@ -6119,7 +6158,7 @@ fn run_shell_offset(
     options: ShellOptions,
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
-    splits: OpenSplits,
+    how: ShellTry,
 ) -> Result<Brep> {
     // Both a consumed protrusion and a chart seam crossed by an expanding bore
     // change the cavity's boundary, not the skin shell_difference subtracts from.
@@ -6136,9 +6175,14 @@ fn run_shell_offset(
         )?;
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
-        if let Some(cavity) =
-            super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
-        {
+        if let Some(cavity) = super::past_opening::cavity(
+            kernel,
+            &attributed,
+            faces,
+            options,
+            how.tangency,
+            notifications,
+        )? {
             return Ok(cavity);
         }
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
@@ -6146,8 +6190,8 @@ fn run_shell_offset(
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
         // its surface, at a split from the next open face on that surface
-        let joined = splits == OpenSplits::Joined
-            && super::open_splits::join(kernel, &mut source, &mut open, t)?;
+        let joined = how.splits == OpenSplits::Joined
+            && super::open_splits::join(kernel, &mut source, &mut open, t, how.tangency)?;
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
@@ -6172,6 +6216,7 @@ fn run_shell_offset(
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
+        executive.use_finer_tangency(how.tangency);
         return executive.do_solid_offset(
             kernel,
             Some(original),
@@ -6185,6 +6230,7 @@ fn run_shell_offset(
         options,
         &open,
         triangles,
+        how.tangency,
         notifications,
     )
 }
@@ -7946,7 +7992,7 @@ mod tests {
                     },
                     &[],
                     &mut notifications.context(),
-                    OpenSplits::Joined,
+                    ShellTry::FIRST,
                 )
             },
             SM_ERR_NULL_POINTER,

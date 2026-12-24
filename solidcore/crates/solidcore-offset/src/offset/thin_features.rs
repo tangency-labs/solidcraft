@@ -49,18 +49,20 @@ use std::collections::BTreeSet;
 use crate::blend::feature_executive::{defeature_and_rebuild, remove_patch_rims, RebuildBrepType};
 use crate::boolean::api_brep::{boolean_difference, boolean_union};
 use crate::error::offset::OffsetFailure;
-use crate::error::{Reason, Result, SolidError};
+use crate::error::{ignored, Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{
-    inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
+    inset_face_collapses, inset_face_folds, shell_brep_within, ShellOptions,
 };
+use crate::offset::offset_executive::shallow_edges::finer_tangency;
 use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
 use crate::primitive::api_primitives::create_sphere;
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::brep::validation::standing;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
@@ -752,7 +754,7 @@ fn remove_cap_rims(k: &mut Kernel, b: &Brep, base: &mut Brep, faces: &[FaceId]) 
 /// refusal that allows it ([`Wide`]), more than [`MAX_FEATURES`] are refused, the shell of what
 /// is left is refused for another reason, or a join fails: the caller's refusal stands.
 /// `refused` is that refusal, `None` where the shell was not tried. With the shell, the walls
-/// left thicker than asked.
+/// left thicker than asked. `tangency` is [`shell_brep_within`]'s.
 ///
 /// # Errors
 ///
@@ -762,8 +764,9 @@ fn shell_taking_off_thin_features(
     b: &Brep,
     options: ShellOptions,
     refused: Option<&SolidError>,
+    tangency: Option<f64>,
 ) -> Result<Option<(Brep, Vec<ThickWall>)>> {
-    match taking_off(k, b, options, refused) {
+    match taking_off(k, b, options, refused, tangency) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
         ok => ok,
@@ -776,6 +779,7 @@ fn taking_off(
     b: &Brep,
     options: ShellOptions,
     refused: Option<&SolidError>,
+    tangency: Option<f64>,
 ) -> Result<Option<(Brep, Vec<ThickWall>)>> {
     let wall = -options.offset.distance;
     let usable = wall.is_finite() && wall > 0.0 && options.create_offset_solid;
@@ -828,9 +832,9 @@ fn taking_off(
         if !took {
             continue;
         }
-        match shell_brep_simple(k, &current, options, &[]) {
+        match shell_brep_within(k, &current, options, &[], tangency) {
             Ok(shelled) => {
-                let mut result = shelled;
+                let mut result = shelled.shell;
                 for f in taken {
                     let Some(joined) = passes(boolean_union(k, result, f).map(Some))? else {
                         return Ok(None);
@@ -861,14 +865,18 @@ fn taking_off(
     Ok(None)
 }
 
-/// `SmApiShellBrepFull` ([`shell_brep_simple`]) and, for an inward shell of a closed body
+/// `SmApiShellBrepFull` ([`shell_brep_within`]) and, for an inward shell of a closed body
 /// refused for a feature narrower than twice the wall ([`refused_for_a_thin_feature`]),
 /// [`shell_taking_off_thin_features`]: the shell every caller makes, so that each gets the
 /// same hollow. The first refusal stands where the second way builds nothing.
 ///
+/// Where flat faces of `b` side by side lie less than half a degree apart and all of that is
+/// refused, or gives a body that fails the validity check, it is made again with those taken for
+/// the corners they are ([`finer_tangency`], solidcraft#37984), and kept only if it passes the check.
+///
 /// # Errors
 ///
-/// Those of [`shell_brep_simple`]; a cancellation or an unported step of the second way.
+/// Those of [`shell_brep_within`]; a cancellation or an unported step of the second way.
 pub fn shell_brep(
     k: &mut Kernel,
     b: &Brep,
@@ -890,6 +898,45 @@ pub fn shell_brep_with_walls(
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<(Brep, Vec<ThickWall>)> {
+    let first = shell_within(k, b, options, open, None);
+    // (an offset whose walls touch is refused as an unported case: that is tried again too)
+    if first.as_ref().is_err_and(SolidError::is_cancelled) {
+        return first;
+    }
+    let Some(tangency) = ignored(finer_tangency(b))?.flatten() else {
+        return first;
+    };
+    if let Ok((made, _)) = &first {
+        if stands(k, made)? {
+            return first;
+        }
+    }
+    match shell_within(k, b, options, open, Some(tangency)) {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(made) if stands(k, &made.0)? => Ok(made),
+        _ => first,
+    }
+}
+
+/// Whether `made` passes the validity check.
+///
+/// # Errors
+///
+/// A cancellation, or an unported step, of the copy and the check.
+fn stands(k: &mut Kernel, made: &Brep) -> Result<bool> {
+    let mut copy = made.clone_standing_for_self()?;
+    let checked = ignored(standing(k, &mut copy))?;
+    Ok(checked.is_some_and(|s| s.check.failures().next().is_none()))
+}
+
+/// [`shell_brep_with_walls`]'s one try, with [`shell_brep_within`]'s `tangency`.
+fn shell_within(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+    tangency: Option<f64>,
+) -> Result<(Brep, Vec<ThickWall>)> {
     // (solidcraft#22788) a dome whose inset ball is a void of its own is decided up front from
     // the geometry: the shell's own construction keeps the dome's rim edge, which has no image
     // there, and refuses the body as no manifold solid
@@ -910,21 +957,21 @@ pub fn shell_brep_with_walls(
             .into_error());
         }
         if !found.is_empty() {
-            if let Some(made) = shell_taking_off_thin_features(k, b, options, None)? {
+            if let Some(made) = shell_taking_off_thin_features(k, b, options, None, tangency)? {
                 return Ok(made);
             }
         }
     }
     let closed_inward = options.offset.distance < 0.0 && open.is_empty();
-    let refused = match shell_brep_simple(k, b, options, open) {
+    let refused = match shell_brep_within(k, b, options, open, tangency) {
         Err(e) if closed_inward && refused_for_a_thin_feature(&e) => {
-            match shell_taking_off_thin_features(k, b, options, Some(&e))? {
+            match shell_taking_off_thin_features(k, b, options, Some(&e), tangency)? {
                 Some(made) => return Ok(made),
                 None => e,
             }
         }
         Err(e) => e,
-        Ok(made) => return Ok((made, Vec::new())),
+        Ok(made) => return Ok((made.shell, Vec::new())),
     };
     // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
     // that cause and the wall the shell must stay under, in place of what the unmated edge
