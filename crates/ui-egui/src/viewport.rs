@@ -1734,6 +1734,9 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
         if sketch_plane.is_none() && !has_failed && !lost_guide {
             let mut coarse = h.clone();
             coarse_view_key(proj, app.viewport.pixels_per_point()).hash(&mut coarse);
+            // A held scene is drawn again where the dashes change length, or a selected curve's
+            // dashes, drawn apart from it, would not lie on its own (#37053).
+            dash_unit(app.cam.half_height()).to_bits().hash(&mut coarse);
             held = Some(coarse.finish());
         }
         crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
@@ -5551,11 +5554,11 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 }
             }
         }
-        // Construction curves are dashed, centerlines dash-dot (lengths follow the grid).
+        // Construction curves are dashed, centerlines dash-dot (lengths follow the zoom).
         // When enabled, a finished sketch's own curves sit on a wider halo (#4862) to read on a
         // shaded face. Projected (reference) curves get none: they trace the face's own edges.
         // All the halos go first, so one curve's halo never cuts into another where they meet.
-        let unit = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0;
+        let unit = dash_unit(app.cam.half_height());
         let mut strokes = Vec::new();
         // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
         // sketch's state; the copies on other occurrences keep their plain look.
@@ -5616,7 +5619,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // A selected spline's tangent guides follow the selection, which this cached scene does
         // not: `overlays` draws them every frame (#6502).
     }
-    let guide_unit = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0;
+    let guide_unit = dash_unit(app.cam.half_height());
     let warning = sc.color(c4(tk.warning));
     for points in crate::sketch_attachment_ui::display_guide_lines(app, proj) {
         for (a, b) in dashes(&points, &[guide_unit * 0.25, guide_unit * 0.15], 0.0) {
@@ -6022,6 +6025,20 @@ fn shadow_ellipse(sc: &mut GpuScene, dark: u32, at: impl Fn(f64, f64) -> [f32; 3
             }
         }
     }
+}
+
+/// The length (mm) the dashes of sketch lines are fractions of, for a view of the given half height:
+/// 1, 2 or 5 times a power of ten near a tenth of it. A dash so keeps about the same length on
+/// screen at every zoom, whatever the grid's own steps are (#37053), and stays put on its line
+/// between two steps.
+pub(crate) fn dash_unit(half_height: f64) -> f64 {
+    let tenth = half_height / 10.0;
+    if !tenth.is_finite() || tenth <= 0.0 {
+        return 1.0;
+    }
+    let power = 10f64.det_powi(tenth.det_log10().floor() as i32);
+    let step = [5.0, 2.0].into_iter().find(|step| tenth >= step * power).unwrap_or(1.0);
+    (step * power).max(1e-9)
 }
 
 /// Sketch line types share the same world-space dash phase in the scene and overlays. `phase`
@@ -12002,7 +12019,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     }
     multi_sel_faces.retain(|_, faces| faces.len() > 1);
     let mut emitted_sel_face_bodies: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(multi_sel_faces.len());
-    let (unit, proj) = (crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0, display_proj(app));
+    let (unit, proj) = (dash_unit(app.cam.half_height()), display_proj(app));
     // Keep a picked profile visible through a body, including when Select Other closes.
     let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
     let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
@@ -12179,12 +12196,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 {
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
                         let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, pts);
-                        for (a, b) in sketch_segments(
-                            pts,
-                            mode,
-                            crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0,
-                            phase,
-                        ) {
+                        for (a, b) in sketch_segments(pts, mode, dash_unit(app.cam.half_height()), phase) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
                     }
@@ -12203,21 +12215,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
                         let pts = [ss.plane.to_world(a), ss.plane.to_world(b)];
                         let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, &pts);
-                        selected_curve_segments.extend(sketch_segments(
-                            &pts,
-                            mode,
-                            crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0,
-                            phase,
-                        ));
+                        selected_curve_segments.extend(sketch_segments(&pts, mode, dash_unit(app.cam.half_height()), phase));
                     } else {
                         for pts in &crate::sketch_display::curve_sample(app, ss.feature, ci, &ss.plane, &display_proj(app)).parts {
                             let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, ci, &ss.plane, pts);
-                            selected_curve_segments.extend(sketch_segments(
-                                pts,
-                                mode,
-                                crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0,
-                                phase,
-                            ));
+                            selected_curve_segments.extend(sketch_segments(pts, mode, dash_unit(app.cam.half_height()), phase));
                         }
                     }
                 }
@@ -16668,7 +16670,7 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             if let Some(ss) = st.sketch(*sketch)
                 && let Some(p) = proj.to_screen(ss.plane.to_world(*at))
             {
-                midpoint_marker(painter, p, col);
+                midpoint_marker(painter, p, col, Some((app, proj.rect)));
             }
         }
         Some(Hit::SketchPoint { sketch, at, .. }) => {
@@ -16916,10 +16918,17 @@ fn past_the_centre(st: &solidcraft_engine::doc::ModelState, sketch: u64, id: &st
 }
 
 /// A midpoint stays attached to its edge; hover and selection share the same marker.
-fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32) {
+/// `under_pointer`: the app and the view, for the marker of what the pointer is over, whose label
+/// keeps clear of the tool at the cursor.
+fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32, under_pointer: Option<(&SolveApp, Rect)>) {
     let triangle = vec![at + vec2(0.0, -6.0), at + vec2(6.0, 5.0), at + vec2(-6.0, 5.0)];
     painter.add(Shape::closed_line(triangle, Stroke::new(2.0, color)));
-    painter.text(at + vec2(10.0, -8.0), Align2::LEFT_BOTTOM, "MID", FontId::proportional(Tokens::get().font_button), color);
+    let galley = painter.layout_no_wrap("MID".to_owned(), FontId::proportional(Tokens::get().font_button), color);
+    let mut label = Align2::LEFT_BOTTOM.anchor_size(at + vec2(10.0, -8.0), galley.size());
+    if let Some((app, view)) = under_pointer {
+        label = crate::tool_cursor::clear_of_badge(app, painter, view, label);
+    }
+    painter.galley(label.min, galley, color);
 }
 
 /// The standalone points of the finished sketches shown (placed with Point, not a curve's
@@ -17191,7 +17200,7 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             && let Some(at) = crate::selection::line_midpoint(sk, line)
             && let Some(screen) = proj.to_screen(ss.plane.to_world(at))
         {
-            midpoint_marker(painter, screen, v.sel_edge);
+            midpoint_marker(painter, screen, v.sel_edge, None);
         }
     }
 }
@@ -31142,6 +31151,26 @@ mod grid_plane_tests {
             refresh_sketch_scene(&mut app, &proj);
         }
         assert_eq!(app.viewport.sketch_scenes_built, 3, "a change of what the scene shows builds it");
+    }
+
+    /// #37053: a held sketch scene is built again at the zoom where its dashes change length, as the
+    /// highlight's do, also within one step of the zoom it is held for.
+    #[test]
+    fn a_held_sketch_scene_goes_where_the_dashes_change_length() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        let mut held = |half_height: f64| {
+            app.cam.distance *= half_height / app.cam.half_height();
+            let proj = projection(&app, rect);
+            (coarse_view_key(&proj, 1.0), sketch_scene_keys(&app, &proj, 0).1.expect("only finished sketches"))
+        };
+        let [far, near, past] = [19.5, 19.9, 20.1].map(&mut held);
+        assert!(far.0 == near.0 && near.0 == past.0, "one zoom step");
+        assert_eq!(far.1, near.1, "the same dashes: the scene is kept");
+        assert_ne!(near.1, past.1, "longer dashes: it is built again");
     }
 
     /// #22709: a slow sketch scene is kept while only the camera moves, and built for the view
