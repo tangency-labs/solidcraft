@@ -2732,6 +2732,67 @@ mod tests {
         assert_eq!(on.uv_curves.len(), 1);
     }
 
+    /// A ring that starts on the seam drops once whichever way it runs, on a torus and on a
+    /// sphere, to the `v` line from the side of the seam it runs into. The seam's two sides both
+    /// drop its start; run backwards, the ring took the far side's first, moved it across, and
+    /// was traced from there a second time.
+    #[test]
+    fn a_ring_from_the_seam_drops_once_whichever_way_it_runs() {
+        let k = Kernel::default();
+        let at = |z: f64| {
+            Axis2Placement::new(
+                Vec3::new(0.0, 0.0, z),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+        };
+        let torus = |major: f64, minor: f64, z: f64| {
+            let t = crate::surface::torus::Torus::create_canonical(
+                &k,
+                &at(z),
+                major,
+                minor,
+                crate::surface::torus::TorusOptions::default(),
+                None,
+            );
+            Surface::from(t.expect("torus"))
+        };
+        let ball = sphere(&k);
+        let h = plane_z2();
+        let rings = [torus(13.0, 1.8, 0.0), torus(13.3, 1.8, 1.4)];
+        for (what, surface, other) in [
+            ("torus", &rings[0], &rings[1]),
+            ("other torus", &rings[1], &rings[0]),
+            ("sphere", &ball, &h),
+        ] {
+            let (ssi, d1, _) = intersect(&k, surface, other);
+            for circle in &ssi.curves_3d {
+                for backwards in [false, true] {
+                    let mut ring = circle.copy(&k).expect("copy");
+                    if backwards {
+                        let all = ring.natural_interval();
+                        ring.reverse_parameterization(&k, &all).expect("reversed");
+                    }
+                    let all = ring.natural_interval();
+                    let on = surface
+                        .drop_and_trim_curve::<NoObject>(
+                            &k, &d1, &ring, &all, 1e-6, true, true, None,
+                        )
+                        .expect("drop");
+                    assert_eq!(on.uv_curves.len(), 1, "{what}, backwards {backwards}");
+                    let uv = &on.uv_curves[0];
+                    for j in 0..=8 {
+                        let t = all.evaluate(f64::from(j) / 8.0);
+                        let q = uv.evaluate_point(&k, t).expect("uv");
+                        let p = surface.evaluate_point(&k, Vec2::new(q.x, q.y)).expect("p");
+                        let off = p.distance(ring.evaluate_point(&k, t).expect("ring"));
+                        assert!(off <= 1e-6, "{what}, backwards {backwards}: {off}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A full circular edge (a hemisphere's base circle `z = 2` when its base plane moves
     /// there) is covered by one piece: trimming that piece to the closed edge's whole span
     /// gives the circle, so the edge is mated.

@@ -17558,6 +17558,75 @@ fn coaxial_tori_cross_in_stored_circles() {
     }
 }
 
+/// solidcraft#29892: a shaft (radius r₁ to z 10, 8.1 to z 20) with two round grooves that overlap,
+/// shelled 0.5 inward with its top open. The grooves are tori about the shaft's axis, and so are
+/// their offsets, which cross in circles that start on the tori's seam and may run either way
+/// round. The volume is the shaft less its cavity, each turned about the axis: the integral of
+/// π rho², rho being the cylinder's radius or, where a groove (ring R, tube r, middle c) is
+/// nearer the axis, R - √(r² - (z - c)²). In the cavity the radius is 0.5 less and each tube
+/// 0.5 more. (No ring's middle is inside the shaft's wall, so no groove leaves a lip outside it.)
+/// The integral is a midpoint sum, whose error at the grooves' ends (a square root) is far below
+/// the tolerance.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_shaft_with_overlapping_round_grooves_shells() {
+    all_fixes();
+    let wall = 0.5;
+    for (r1, minor, rings) in [
+        (13.033, 1.3622, [(13.033, 4.0), (13.333, 5.3622)]),
+        (12.0, 1.5, [(12.0, 3.0), (12.2, 4.6)]),
+        (12.0, 1.0, [(12.0, 5.0), (12.0, 6.2)]),
+    ] {
+        let r2 = 8.1;
+        let cylinder = |z, r, h| solidcore_ops::make_cylinder([0.0, 0.0, z], r, h).unwrap();
+        let mut shaft = boolean(
+            cylinder(0.0, r1, 10.0),
+            cylinder(10.0, r2, 10.0),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        for (major, z) in rings {
+            let ring = solidcore_ops::make_torus([0.0, 0.0, z], major, minor).unwrap();
+            shaft = boolean(shaft, ring, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let order = shaft.to_record().unwrap().1;
+        let top = shaft
+            .face_at(&order, [0.0, 0.0, 20.0], 1e-6)
+            .unwrap()
+            .expect("the top");
+        solidcore_ops::offset::shell(&shaft, &order, &[top], -wall).unwrap();
+
+        let turned = |low: f64, high: f64, inset: f64| {
+            let steps = 200_000_u32;
+            let step = (high - low) / f64::from(steps);
+            let sum: f64 = (0..steps)
+                .map(|i| {
+                    let z = low + step * (f64::from(i) + 0.5);
+                    let tube = minor + inset;
+                    let mut rho = r1 - inset;
+                    for (major, c) in rings {
+                        let under = tube * tube - (z - c) * (z - c);
+                        if under > 0.0 {
+                            rho = rho.min(major - under.sqrt());
+                        }
+                    }
+                    rho * rho
+                })
+                .sum();
+            sum * step
+        };
+        let solid = turned(0.0, 10.0, 0.0) + 10.0 * r2 * r2;
+        let cavity = turned(wall, 10.0 - wall, wall) + (10.0 + wall) * (r2 - wall) * (r2 - wall);
+        let want = PI * (solid - cavity);
+        let what = format!("r {r1}, tube {minor}, rings {rings:?}");
+        assert_eq!(shaft.check(CheckLevel::All).unwrap().failures, 0, "{what}");
+        assert_eq!(shaft.solid_count().unwrap(), 1, "{what}");
+        let got = volume(&shaft);
+        assert!((got - want).abs() <= 1e-6 * want, "{what}: {got} {want}");
+    }
+}
+
 /// Stacked B-spline extrusions sharing the same generator domain must merge across their seam
 /// even when an end control leg is short enough that the 2% cover-domain pad would push the
 /// polynomial continuation past a fold (`cover_coincident_surface_deferring_trims`).

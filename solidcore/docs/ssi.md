@@ -325,7 +325,9 @@ straight to the general intersector. A sphere takes a cylinder as it takes a con
 cone, cylinder or surface of revolution first runs the torus's cases against a torus second, with
 the UV curves swapped, so these pairs take the same closed form in either order. Two tori about
 one axis meet in their circles too, except where they share a stretch of their tubes or where one
-of them reaches the axis (its tube then meets the other's across the axis too). A surface of
+of them reaches the axis (its tube then meets the other's across the axis too). Their circles keep
+the order and the direction of the general intersector's curves, which it still traces for that: the
+edges of a cut follow both, and a saved design names an edge by its place among them. A surface of
 revolution or an extrusion first still sends a cylinder to the general intersector, though the
 cylinder first takes the closed form.
 

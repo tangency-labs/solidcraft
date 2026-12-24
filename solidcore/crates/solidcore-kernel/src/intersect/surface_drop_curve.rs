@@ -588,6 +588,12 @@ pub fn add_break(breaks: &mut Vec<f64>, new_break: f64) {
     breaks.insert(insertion, new_break);
 }
 
+/// Whether two start points of a trace are one, as [`SurfaceTracer::add_start_point`] takes
+/// them.
+fn same_start(a: Point2, b: Point2) -> bool {
+    a.distance_squared(b) < EFF_ZERO
+}
+
 /// `sm_IsGrazingIntersection`: whether the tangents of `curve1` at `param1` and
 /// `curve2` at `param2` (evaluated from the right) are parallel within
 /// `SM_EFF_ZERO_DEG` (a failed evaluation gives a zero tangent, parallel to nothing).
@@ -1435,6 +1441,9 @@ impl<'s> SurfaceDropCurve<'s> {
 
             // process all StartPoint drop points - treat multiple drop points on a seam as two curves
             let mut uv_last = Vec2::ZERO;
+            // (not upstream: where this interval's iso curves start, each on the side of the
+            // seam the curve runs into)
+            let mut iso_starts: Vec<Point2> = Vec::new();
             let mut jj = 0usize;
             while jj < solutions.len() {
                 let mut uv = index2(&solutions, jj)?;
@@ -1578,6 +1587,12 @@ impl<'s> SurfaceDropCurve<'s> {
                             }
                         }
                     }
+
+                    // (not upstream: nor may its image across the seam, taken first, stay a
+                    // start point: it was moved to this side below, so it would trace this
+                    // curve a second time)
+                    self.drop_start_points_at(ivl.min(), uv)?;
+                    iso_starts.push(uv);
 
                     // add IsoLine drop Curve to output
                     out.uv_curves.push(iso_curve);
@@ -1726,6 +1741,12 @@ impl<'s> SurfaceDropCurve<'s> {
                     continue;
                 }
 
+                // (not upstream: a start moved across the seam onto an iso curve's own)
+                if iso_starts.iter().any(|&s| same_start(s, uv)) {
+                    jj += 1;
+                    continue;
+                }
+
                 // make intervalStartPoint a TracePoint
                 let mut tsp = TracePoint::zeroed();
                 tsp.curve_parameter = ivl.min();
@@ -1740,6 +1761,19 @@ impl<'s> SurfaceDropCurve<'s> {
             ii += 1;
         }
         self.curve_breaks = Some(breaks);
+        Ok(())
+    }
+
+    /// Not upstream: takes back the start points at curve parameter `t` that are at `uv`.
+    fn drop_start_points_at(&mut self, t: f64, uv: Point2) -> Result<()> {
+        let mut kept = Vec::new();
+        for &id in &self.base.start_points {
+            let p = self.base.point(id)?;
+            if p.curve_parameter.total_cmp(&t).is_ne() || !same_start(p.curve_uv[0], uv) {
+                kept.push(id);
+            }
+        }
+        self.base.start_points = kept;
         Ok(())
     }
 

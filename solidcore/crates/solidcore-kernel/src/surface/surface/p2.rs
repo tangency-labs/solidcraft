@@ -247,7 +247,7 @@ use super::p1::ignored_surface_result;
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::p7::PropertyAnalysisOptions;
 use crate::curve::curve::p8::CurveIntersectOptions;
-use crate::curve::curve::{Curve, CurvePropertyType};
+use crate::curve::curve::{Curve, CurveKind, CurvePropertyType};
 use crate::curve::line::Line;
 use crate::error::surface::SurfaceFailure;
 use crate::error::topology::DropStop;
@@ -282,7 +282,7 @@ use crate::intersect::surface_intersector::p1::{SrfIndex, TsectId, TsectPnt};
 use crate::intersect::surface_intersector::p4::PointIntersectionOptions;
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
+use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, LocationType, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::{
@@ -5192,6 +5192,32 @@ impl Surface {
                     approx_tol_3d,
                     out,
                 )?;
+                // (not upstream) two tori's circles keep the general intersection's order; where
+                // that one fails, as it can on tori that all but touch, they keep their own
+                if !more
+                    && matches!(other.kind(), SurfaceKind::Torus(_))
+                    && (out.curves_3d.len() > 1
+                        || out.curve_types.contains(&TsectCurveType::Crossing))
+                {
+                    let mut general = SurfaceIntersection::default();
+                    let found = base_global_surface_intersect_into(
+                        k,
+                        self,
+                        uv_domain,
+                        other,
+                        other_uv_domain,
+                        use_surface_edges,
+                        approx_tol_3d,
+                        ang_tol_rad,
+                        context,
+                        &mut general,
+                    );
+                    if native_failure(found)?.is_some() {
+                        let exact = core::mem::take(out);
+                        *out = in_general_order(k, exact, &general)?;
+                    }
+                    return Ok(());
+                }
                 if more {
                     base_global_surface_intersect_into(
                         k,
@@ -6281,87 +6307,77 @@ fn clear_of_axis(t: &Torus, approx_tol_3d: Option<f64>) -> bool {
     major - minor > tol
 }
 
-/// Puts `given` in `order`, which holds each entry's place in it (after the value sorted by).
-fn reordered<T: Clone>(given: &mut Vec<T>, order: &[(f64, usize)]) {
-    *given = order
-        .iter()
-        .filter_map(|&(_, i)| given.get(i).cloned())
-        .collect();
-}
-
-/// Runs the circles `out` in which `t` crosses `other`, a torus about its axis, the way the
-/// general intersector runs them: along the cross product of the two surfaces' normals, `t`'s
-/// first. The faces of a cut follow its curves, so a circle run the other way lists a body's
-/// edges in another order, and a saved design names an edge by its place in that list. Where the
-/// two only touch, the normals give no direction and the circle stays as it is. (The closed form
-/// gives no curves on the surfaces to turn with it.)
-fn along_the_normals_cross(
-    t: &Torus,
-    other: &Torus,
+/// Gives the exact circles `exact`, in which two tori about one axis cross, the order and the
+/// direction of the curves `general`, the general intersector's answer for the same pair. The
+/// faces of a cut follow its curves, so both settle the order of a body's edges, and a saved
+/// design names an edge by its place there. They follow from which side of a seam the general
+/// intersector's boundary solves land on, which no rule on the tori alone gives.
+///
+/// Each general curve takes the circle nearest to it, once (of a circle's arcs, the one whose
+/// middle is nearest to its own). A circle no general curve takes keeps its place among those
+/// left, after the others: the general intersector can miss one of two that all but touch.
+fn in_general_order(
     k: &Kernel,
-    out: &mut SurfaceIntersection,
-) -> Result<()> {
-    // the surface's normal at a point of `torus`, not to length
-    let normal = |torus: &Torus, point: Vec3| {
-        let position = &torus.base().position;
-        let from_origin = point - position.origin();
-        let up = position.z_axis().dot(from_origin) * position.z_axis();
-        let outward = from_origin - up;
-        let from_ring = outward - outward.unitize_or_z() * torus.major_radius();
-        (from_ring + up) * torus.offset_sign()
-    };
-    for (curve, ty) in out.curves_3d.iter_mut().zip(&out.curve_types) {
-        if *ty != TsectCurveType::Crossing {
-            continue;
-        }
+    exact: SurfaceIntersection,
+    general: &SurfaceIntersection,
+) -> Result<SurfaceIntersection> {
+    // (the closed form gives no UV curves, so there are none to reorder or turn)
+    let mut left: Vec<_> = exact
+        .curves_3d
+        .into_iter()
+        .zip(exact.curve_types)
+        .zip(exact.deviations)
+        .map(Some)
+        .collect();
+    let mut ordered = Vec::new();
+    for curve in &general.curves_3d {
         let interval = curve.natural_interval();
-        let at = curve.evaluate(k, interval.min(), 1, true, false)?;
-        let [point, along] = at[..] else {
+        let middle = curve.evaluate(k, interval.evaluate(0.5), 1, true, false)?;
+        let [at, along] = middle[..] else {
             continue;
         };
-        if along.dot(normal(t, point).cross(normal(other, point))) < 0.0 {
-            curve.reverse_parameterization(k, &interval)?;
+        let mut nearest: Option<([f64; 2], usize)> = None;
+        for (i, entry) in left.iter().enumerate() {
+            let Some(((circle, _), _)) = entry else {
+                continue;
+            };
+            let CurveKind::Ellipse(e) = circle.kind() else {
+                continue;
+            };
+            let position = e.position();
+            let from_centre = at - position.origin();
+            let up = position.z_axis().dot(from_centre);
+            let outward = (from_centre - up * position.z_axis()).length() - e.x_radius();
+            let own = circle.evaluate_point(k, circle.natural_interval().evaluate(0.5))?;
+            let off = [det::hypot(up, outward), own.distance(at)];
+            if nearest.is_none_or(|(least, _)| off < least) {
+                nearest = Some((off, i));
+            }
         }
+        let taken = nearest.and_then(|(_, i)| left.get_mut(i)?.take());
+        let Some(((mut circle, ty), deviation)) = taken else {
+            continue;
+        };
+        let interval = circle.natural_interval();
+        let start = circle.evaluate(k, interval.min(), 1, true, false)?;
+        if let (CurveKind::Ellipse(e), [from, runs]) = (circle.kind(), &start[..]) {
+            let centre = e.position().origin();
+            let turns = (*from - centre).cross(*runs);
+            if turns.dot((at - centre).cross(along)) < 0.0 {
+                circle.reverse_parameterization(k, &interval)?;
+            }
+        }
+        ordered.push(((circle, ty), deviation));
     }
-    Ok(())
-}
-
-/// Puts the circles `out` in which `t` meets a torus about its axis in the order the general
-/// intersector gives them: as they come along `t`'s tube from the start of `uv_domain`, in its
-/// NURB's direction. A saved design names an edge of a cut by its place among the edges, so
-/// circles in the generators' order would put its round on another circle.
-fn in_tube_order(
-    t: &Torus,
-    k: &Kernel,
-    uv_domain: &Extent2d,
-    out: &mut SurfaceIntersection,
-) -> Result<()> {
-    if out.curves_3d.len() < 2 {
-        return Ok(());
+    let mut out = SurfaceIntersection::default();
+    for ((circle, ty), deviation) in ordered.into_iter().chain(left.into_iter().flatten()) {
+        out.curves_3d.push(circle);
+        out.surface1_uv_curves.push(None);
+        out.surface2_uv_curves.push(None);
+        out.curve_types.push(ty);
+        out.deviations.push(deviation);
     }
-    let from = t.convert_uv_from_nurbs_to_step(k, uv_domain.min())?.y;
-    let to = t.convert_uv_from_nurbs_to_step(k, uv_domain.max())?.y;
-    let position = &t.base().position;
-    let (origin, axis) = (position.origin(), position.z_axis());
-    let mut order = Vec::new();
-    for (i, curve) in out.curves_3d.iter().enumerate() {
-        let from_origin = curve.evaluate_point(k, curve.natural_interval().min())? - origin;
-        let up = axis.dot(from_origin);
-        let outward = (from_origin - up * axis).length() - t.major_radius();
-        let at = det::atan2(up, outward).to_degrees();
-        let along = if from <= to { at - from } else { from - at };
-        // (a circle at the start, a rounding before it, is the first and not the last)
-        let along = (along + EFF_ZERO_DEG).rem_euclid(360.0);
-        order.push((along, i));
-    }
-    // (stable: the pieces of one circle keep their order)
-    order.sort_by(|a, b| a.0.total_cmp(&b.0));
-    reordered(&mut out.curves_3d, &order);
-    reordered(&mut out.surface1_uv_curves, &order);
-    reordered(&mut out.surface2_uv_curves, &order);
-    reordered(&mut out.curve_types, &order);
-    reordered(&mut out.deviations, &order);
-    Ok(())
+    Ok(out)
 }
 
 /// The special cases of the torus `t` (held by `this`, over `uv_domain`) against `other`,
@@ -6432,18 +6448,13 @@ fn torus_special_cases_into(
             true
         }
         SurfaceKind::Torus(o) => {
-            let more = revolved(o.as_ref(), out)?
+            revolved(o.as_ref(), out)?
                 || out.curve_types.iter().any(|ty| {
                     matches!(
                         ty,
                         TsectCurveType::RegionBoundary | TsectCurveType::Coincident
                     )
-                });
-            if !more {
-                along_the_normals_cross(t, o.as_ref(), k, out)?;
-                in_tube_order(t, k, uv_domain, out)?;
-            }
-            more
+                })
         }
         // (IntersectWithSurfOfRevolution checks the generator itself)
         SurfaceKind::SurfOfRevolution(o) => intersect_revolved_into(
