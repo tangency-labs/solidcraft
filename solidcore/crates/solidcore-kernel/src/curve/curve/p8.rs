@@ -61,6 +61,9 @@
 //!   fork (tangency-labs/smlib 8311f8e):`GlobalCurveIntersect`'s refinement, interval
 //!   trims, combine and cull evaluations and range classification, and the evaluations of
 //!   its consistency check (which the port otherwise leaves out: it only warns).
+//! - **Affine Bézier sides.** Curve intersection uses an analytic line when a polynomial
+//!   Bézier's controls certify the same affine curve to rounding. Its analytic intersector
+//!   classifies a tangent point before a tolerance-wide stretch can reach topology as an overlap.
 //! - **Contacts at curve ends (WR-455).** After the global solve's refinement, a point
 //!   solution whose contact runs on to an end of either curve's interval moves to that
 //!   end (`sm_MoveContactsToCurveEnds`, the fork's tangency-labs/smlib@51eefa5), so a
@@ -134,12 +137,14 @@
 //!   A touch at the ellipse's seam, whose flank points lie at the two ends of the
 //!   parameter range, is left as upstream.
 
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::p1::refine_cc_solutions;
 use crate::curve::curve::p2::{at, CciGlobalSolver, Curve, CurveKind};
 use crate::curve::curve::p3::local_curve_intersect;
 use crate::curve::curve::p4::{analytic_curve_intersect, AnalyticOperand};
 use crate::curve::curve::p5::{make_curve_cache_with_zone_tol, memoized_cache_top_box};
 use crate::curve::curve_cache::CurveCache;
+use crate::curve::line::Line;
 use crate::error::curve::CurveFailure;
 use crate::error::{native_failure, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
@@ -147,6 +152,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{
     Branch, GlobalSolve, SolutionRequested, SolveRequest, SolverOperation, MAX_SOLVER_TREES,
 };
+use crate::geom::interval_vector::norm;
 use crate::geom::solution_array::{
     OperandObject, Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType,
 };
@@ -157,7 +163,7 @@ use crate::kernel::Kernel;
 use crate::math::{max2, min2, min4, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::{BSplineCurve, ProjectionType};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
-use crate::nurbs::math::{gamma, NOZ};
+use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::nurbs::nurbs_crv::{crv_accel_bound, crv_point_error, crv_speed_bound};
 use crate::profile::profile_scope;
 
@@ -725,11 +731,74 @@ fn refine<O: SolutionObject>(
     refine_cc_solutions(k, sols, |o| named.curve_of(o))
 }
 
-/// The analytic curve of a cache (`GetAnalyticCurve`), copied out of the cache.
+/// A polynomial Bézier whose control points reproduce an affine line to rounding.
+/// For an affine line the degree-elevated controls are the points at uniform parameter
+/// fractions. The convex hull of the control differences bounds the distance from the
+/// constructed line at the same parameter over the entire span.
+fn affine_bezier_line(spline: &BSplineCurve, interval: &Extent1d, dist_tol: f64) -> Option<Line> {
+    let nurb = spline.nurb_ref().ok()?;
+    let degree = nurb.degree();
+    let controls = nurb.cpts();
+    let order = degree.checked_add(1)?;
+    if degree < 2 || controls.len() != order || controls.iter().any(|p| p.w != NOW) {
+        return None;
+    }
+
+    let domain = spline.natural_interval();
+    let (lo, hi) = (domain.min(), domain.max());
+    let (start_knots, end_knots) = nurb.knots().split_at_checked(order)?;
+    if !domain.length().is_finite()
+        || crate::geom::tol::is_zero(domain.length())
+        || !interval.is_contained_by(&domain, 0.0)
+        || end_knots.len() != order
+        || start_knots.iter().any(|&u| u != lo)
+        || end_knots.iter().any(|&u| u != hi)
+    {
+        return None;
+    }
+
+    let start = controls.first()?.to_euclid();
+    let end = controls.last()?.to_euclid();
+    let mut line = Line::create_line_segment(spline.dim(), start, end, None).ok()?;
+    line.edit_parameterization(&domain).ok()?;
+    let line_domain = line.natural_interval();
+    if line_domain.min() != lo || line_domain.max() != hi {
+        return None;
+    }
+
+    let canonical = line.canonical_unit();
+    let rounding = gamma(16) * start.max_dimension().max(end.max_dimension());
+    let limit = rounding.min(dist_tol);
+    let agrees = controls.iter().enumerate().all(|(i, point)| {
+        // The knot and control counts above make these indices exactly representable.
+        #[allow(clippy::cast_precision_loss)]
+        let fraction = Ivl::from(i as f64) / Ivl::from(degree as f64);
+        let point = point.to_euclid();
+        let residual = std::array::from_fn(|axis| {
+            Ivl::from(point.component(axis))
+                - (Ivl::from(canonical.point.component(axis))
+                    + fraction
+                        * Ivl::from(canonical.scale)
+                        * Ivl::from(canonical.vector.component(axis)))
+        });
+        norm(residual).hi <= limit
+    });
+    agrees.then_some(line)
+}
+
+/// The analytic curve for an intersection. An affine Bézier uses the same analytic
+/// intersectors as a native line, with the original curve's parameters.
 fn cache_analytic<O: SolutionObject>(
     k: &Kernel,
     cache: &mut CurveCache<O>,
+    interval: &Extent1d,
+    dist_tol: f64,
 ) -> Result<Option<Curve>> {
+    if let CurveKind::BSpline(spline) = cache.curve().kind() {
+        if let Some(line) = affine_bezier_line(spline, interval, dist_tol) {
+            return Ok(Some(Curve::from(line)));
+        }
+    }
     Ok(cache.analytic_curve(k)?.cloned())
 }
 
@@ -1242,13 +1311,13 @@ impl Curve {
         // special case: curves converted to Analytic/Analytic intersection by
         // SmCurve::CreateAnalyticCurve(). Note, GetAnalyticCurve() can be expensive,
         // so call it only as many times as necessary.
-        let analy1 = cache_analytic(k, cache1)?;
+        let analy1 = cache_analytic(k, cache1, interval, dist_tol)?;
         let mut analy2: Option<Curve> = None;
         if let Some(a1) = analy1.as_ref() {
             // (the same curve shares its cache, so its analytic curve is the same
             // object: a self intersection, which the line intersector skips)
             if let Some(c2) = cache2_own.as_deref_mut() {
-                analy2 = cache_analytic(k, c2)?;
+                analy2 = cache_analytic(k, c2, other_interval, dist_tol)?;
             }
             let a2_ref = if same_curve {
                 Some(a1)
