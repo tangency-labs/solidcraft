@@ -724,7 +724,7 @@ fn sheets_cut_along_a_bend(s: &mut Session) {
 /// 300 mm long. With G1 the surface is one cubic across, and the row of its net beside `Right` was
 /// the edge moved by 300 / 3 = 100 mm towards the centre of its bend, 30.8 mm away: there it ran
 /// backwards, at 1 - 100 / 30.8 = -2.3 of the edge's speed, and forwards again at the ends. With
-/// G2 (three spans) the second row was moved by 300 · 2/3 / 3 = 66.7 mm, at -1.2. Stitch refused
+/// G2 (three spans) the second row was moved by 300 (1/3 + 2/3) / 3 = 100 mm too. Stitch refused
 /// both ("Control Net doubles back on itself"). The tangent there is shorter now, the result says
 /// so, and the three sheets stitch into one. `Left`'s rows move away from the centre: its
 /// tangent stays.
