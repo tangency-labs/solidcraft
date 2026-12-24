@@ -238,7 +238,7 @@ fn warm_index(
 pub(crate) fn start(app: &mut SolveApp, remember: Option<String>) {
     app.open_meshing_next = false;
     let browser = crate::file_load::browser_preview(app);
-    let mut meshing = Meshing::start(drawn_world(&app.session), Caps::of(app), browser);
+    let mut meshing = Meshing::start(session_world(&app.session), Caps::of(app), browser);
     if browser {
         meshing.follow_browser();
     }
@@ -355,7 +355,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if !browser && app.open_meshing.is_none() {
         return;
     }
-    let world = drawn_world(&app.session);
+    let world = session_world(&app.session);
     let caps = Caps::of(app);
     if browser {
         // On returning to a preview the other tab may have finished or dropped
@@ -426,9 +426,9 @@ pub(crate) fn session_world(s: &solidcraft_engine::Session) -> Arc<ModelState> {
     s.world_state().unwrap_or_default()
 }
 
-/// What the viewport draws: [`session_world`] with the welds' beads after its bodies, display
-/// only ([`solidcraft_engine::Session::drawn_world_state`]); the panels read [`session_world`],
-/// where beads are not bodies.
+/// [`session_world`] with the welds' beads after its bodies, display only
+/// ([`solidcraft_engine::Session::drawn_world_state`]), as [`shown_world`] adds them in tests.
+#[cfg(test)]
 pub(crate) fn drawn_world(s: &solidcraft_engine::Session) -> Arc<ModelState> {
     s.drawn_world_state().unwrap_or_default()
 }
@@ -448,7 +448,7 @@ pub(crate) fn still_world(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::d
 
 /// The world the viewport draws: while an opened design is being meshed, the bodies meshed so
 /// far (the picture grows a few times a second), then all of them, in the order they came, until
-/// the design changes; otherwise the session's ([`session_world`]).
+/// the design changes; otherwise the session's ([`session_world`]) with the welds' beads.
 pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     // A joint drag drawn by moving its bodies shows the world it began on, they moved on the GPU.
     if let Some(w) = crate::viewport::joint_motions::world(app) {
@@ -457,12 +457,23 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     if let Some(w) = crate::dialogs_motion::preview_world(app) {
         return w;
     }
-    let world = drawn_world(&app.session);
+    let world = session_world(&app.session);
+    // beads that have to be built again (the model changed under them) are built off the window
+    // thread and drawn when they are ready; tests build them in place
+    app.session.set_standard_bead_colour(app.preferences.weld_bead_colour);
+    let beads = |w: Arc<ModelState>| if cfg!(test) { app.session.with_weld_beads(w) } else { app.session.with_weld_beads_soon(w) };
+    let welded = |w: Arc<ModelState>| crate::dialogs_weld::with_preview(app, beads(w));
     let Some(m) = app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&world, &m.world)) else {
         // A tab can switch before tick restores its filter.
-        return if crate::file_load::browser_preview(app) { Arc::new(ModelState::default()) } else { world };
+        return if crate::file_load::browser_preview(app) { Arc::new(ModelState::default()) } else { welded(world) };
     };
-    m.shown.as_ref().map(|(_, st)| st.clone()).unwrap_or_else(|| Arc::new(ModelState::default()))
+    // A weld changes no body, so an opened design keeps its picture: its beads are added to it
+    // once every body is shown.
+    match &m.shown {
+        Some((_, st)) if m.complete => welded(st.clone()),
+        Some((_, st)) => st.clone(),
+        None => Arc::new(ModelState::default()),
+    }
 }
 
 /// Remake the picture so far, at most every [`REFRESH`] seconds and no sooner than
@@ -566,7 +577,7 @@ fn warm_part(b: &ModelBody, parts: &crate::viewport::WarmedParts, edges: bool, q
 
 /// The parts the design being opened made ahead, while it is the one shown.
 pub(crate) fn warmed_parts(app: &SolveApp) -> Option<crate::viewport::WarmedParts> {
-    app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&m.world, &drawn_world(&app.session))).map(|m| m.parts.clone())
+    app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&m.world, &session_world(&app.session))).map(|m| m.parts.clone())
 }
 
 /// Whether the meshes may be made on a thread of their own. The web build cannot start one; a

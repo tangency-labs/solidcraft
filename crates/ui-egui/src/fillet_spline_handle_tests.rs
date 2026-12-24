@@ -254,3 +254,38 @@ fn a_spline_fillet_keeps_its_individual_handles_without_a_radius_arrow() {
     assert!(h.at(&json!({"handle":"fillet_r0"})).is_ok());
     assert!(h.at(&json!({"handle":"fillet_r2"})).is_ok());
 }
+
+/// #34073: a spline fillet on a picked face (no edge picked) shows its radius curve and
+/// handles from the start the dialog sends, as an edge pick does, and Swap Ends moves the
+/// start's handle to the other end of that edge.
+#[test]
+fn a_spline_fillet_on_a_face_shows_its_start_and_swap_ends_moves_it() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 20, "body_name": "Box"})).unwrap();
+    h.app
+        .run(
+            "solid.fillet",
+            json!({"faces": [[20, 15, 20]], "radius": 1, "type": "spline", "start": [0, 0, 20],
+                "knots": [0.0, 0.0, 1.0, 1.0], "radii": [2], "name": "Round"}),
+        )
+        .unwrap();
+    h.frames(4);
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Round"}})).unwrap();
+    let began = std::time::Instant::now();
+    while h.app.preview.busy && began.elapsed() < std::time::Duration::from_secs(60) {
+        h.frame();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.frames(4);
+    let before = h.at(&json!({"handle": "fillet_r0"})).expect("the start's handle shows for a face pick");
+    let d = h.app.dialog.as_mut().expect("the Fillet window is open");
+    let swapped = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
+    d.extra.insert("swap_ends".into(), json!(!swapped));
+    h.frames(4);
+    let after = h.at(&json!({"handle": "fillet_r0"})).expect("the start's handle shows after Swap Ends");
+    assert!((before[0] - after[0]).det_hypot(before[1] - after[1]) > 20.0, "Swap Ends moves the start's handle: {before:?} vs {after:?}");
+}

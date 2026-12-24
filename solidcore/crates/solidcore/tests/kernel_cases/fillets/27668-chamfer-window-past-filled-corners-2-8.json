@@ -1,0 +1,271 @@
+{
+ "area": "fillets",
+ "bodies": {},
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 60.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        3.0,
+        -30.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        -30.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        3.0,
+        30.0,
+        0.0
+       ],
+       "start": [
+        3.0,
+        -30.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        30.0,
+        0.0
+       ],
+       "start": [
+        3.0,
+        30.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        -30.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        30.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 30.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        2.6,
+        -15.52,
+        15.0
+       ],
+       "start": [
+        -1.0,
+        -14.8,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        3.5,
+        -14.575,
+        15.0
+       ],
+       "start": [
+        2.6,
+        -15.52,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        3.5,
+        14.575,
+        15.0
+       ],
+       "start": [
+        3.5,
+        -14.575,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        2.6,
+        15.52,
+        15.0
+       ],
+       "start": [
+        3.5,
+        14.575,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -1.0,
+        14.8,
+        15.0
+       ],
+       "start": [
+        2.6,
+        15.52,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -1.0,
+        -14.8,
+        15.0
+       ],
+       "start": [
+        -1.0,
+        14.8,
+        15.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b1",
+    "b2"
+   ],
+   "op": "boolean",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b3"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b4"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         0.0,
+         -15.0,
+         45.0
+        ],
+        [
+         0.0,
+         15.0,
+         45.0
+        ]
+       ],
+       "index": 9
+      }
+     ],
+     "points": [
+      [
+       0.0,
+       0.0,
+       45.0
+      ]
+     ],
+     "tolerance": 0.01
+    },
+    "kind": "chamfer",
+    "sizes": [
+     2.8
+    ],
+    "turn": "auto"
+   }
+  }
+ ],
+ "case": "27668-chamfer-window-past-filled-corners-2-8",
+ "expected": {
+  "body_count": 1,
+  "faces": 15,
+  "method": "Wall 3 x 60 x 60 = 10800. The window in plan over the wall's thickness: the integral of 2 (15 + 0.2 x) over x from 0 to 3 is 91.8, less the two filled corners, triangles between the side planes continued and the narrowing planes from x = 2.6 to 3, each 0.5 x 0.4 x 1.25 x 0.4 = 0.1: 91.6, so the window takes 30 x 91.6 = 2748. The chamfer d removes the wedge x + (45 - z) < d over the edge between the side planes continued upwards, |y| < 15 + 0.2 x, all of it above the ceiling (d under the wall's thickness): its section at x is d - x tall and 2 (15 + 0.2 x) long, so it removes 15 d^2 + 0.2 d^3 / 3 = 119.0634667 at d = 2.8. V = 10800 - 2748 - 119.0634667 = 7932.9365333. Faces: the 13 of a chamfer that stays on the ceiling (11 of the window part and the chamfer) and a shelf on each small wall's top.",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#27668"
+  ],
+  "tolerance": {
+   "abs_mm": 0.0001
+  },
+  "volume_mm3": 7932.9365333
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "result": [
+  {
+   "made": "b4"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#27668"
+ ],
+ "ungraded": [],
+ "what": "a wall 3 thick (x 0..3, y -30..30, z 0..60) with a window through it (z 15..45) whose sides are the planes |y| = 15 + 0.2 x down to x = 2.6, past which the window narrows by 1.05 per unit of x, so across each inner corner a small wall hangs from the window's ceiling (z = 45) and the ceiling stops short of the window's sides there; an equal chamfer 2.8 of the window's outer top edge (x = 0, z = 45). Past 2.6 its rail on the ceiling (x = d) reaches the top edges of the small walls before the window's sides, past the ends of the chamfered edge; the chamfer is built as if the ceiling went on, taking exactly what lies in the body and leaving the top of each small wall as a flat shelf at the ceiling's height (15 faces). It failed with \"Unable to Process Rollover\".",
+ "why_not": []
+}
