@@ -5050,6 +5050,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
         // the rails' rollover follows the corners' edges, not in a cliff overflow (#2406)
         let rolls_over = executive.options.classification && !cliff_overflow;
         let mut open_ends = Vec::new();
+        let mut end_not_found = false;
         let mut note_open_end = |eu, vertex, end_face, section| -> Result<()> {
             // GetFilletSolverOfEdgeuse(pFilEdgeuse), then NoteOpenEnd
             let solver = executive
@@ -5094,6 +5095,17 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 }
                 return Ok(());
             }
+            // Not the fork's (#38477): the rollover did not solve the rail's end this End
+            // waited for: the traced end that stood in for it is none, and the rib fails
+            for &(waiting, rail_end) in &executive.awaiting_rollover {
+                if executive.rollover_adjusting && waiting == FilletObject::Corner(id) {
+                    let end = pseudo.fillet_vertex_mut(rail_end)?;
+                    if end.stands_in || !end.is_processed() {
+                        end.set_status(crate::blend::fillet_geom::p1::FilStatus::NoIntRailEu);
+                        end_not_found = true;
+                    }
+                }
+            }
             // Not the fork's (#24779): the rims of the concave overflow trim (not the
             // Roll-over's pass), whose walls continued trim the blends over them
             let concave_rims: Vec<EdgeId> = if cliff_overflow
@@ -5124,6 +5136,24 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 crate::blend::blend_corner::end::EndEdges::Built => None,
                 crate::blend::blend_corner::end::EndEdges::GlobalMerge => {
                     executive.options.global_merge = true;
+                    None
+                }
+                // Not the fork's (#38477): built in the adjusted corner's pass, the rail's
+                // traced end standing in until the rollover finds its end. With no rollover
+                // to come the rib is computed now, and fails for its missing end
+                crate::blend::blend_corner::end::EndEdges::AwaitsRollover(rail_end) => {
+                    if rolls_over
+                        && !executive.rollover_adjusting
+                        && crate::blend::blend_corner::end::place_at_traced_end(
+                            k, target, pseudo, corner, rail_end,
+                        )?
+                    {
+                        pseudo.fillet_vertex_mut(rail_end)?.set_stands_in();
+                        executive
+                            .awaiting_rollover
+                            .push((FilletObject::Corner(id), rail_end));
+                        return Ok(());
+                    }
                     None
                 }
                 crate::blend::blend_corner::end::EndEdges::Refused(refusal) => Some(refusal),
@@ -5228,6 +5258,13 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             }
             built => {
                 if built.is_ok() {
+                    // (#38477) no rib is kept without the end it waited for
+                    if end_not_found {
+                        return Err(SolidError::blend(
+                            "SmBlendCorner::CalcEndEdgeGeom",
+                            crate::error::blend::BlendFailure::CornerRefused,
+                        ));
+                    }
                     if let Some(corner) = corners.get_mut(id.0 as usize) {
                         if corner.end_cap.is_some() {
                             corner.split_smooth_end_at_step_face(k, target, pseudo, id)?;

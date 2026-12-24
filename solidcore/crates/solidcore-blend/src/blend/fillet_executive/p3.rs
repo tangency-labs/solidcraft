@@ -804,6 +804,12 @@ pub struct FilletExecutive<O> {
     /// smooth vertex that waited for the rails' rollover is built in. An End that would wait
     /// again then has no later pass to build its edges, so it fails instead.
     pub rollover_adjusting: bool,
+    /// Not upstream (tangency-labs/solidcraft#38477): the corners whose end rib waits for the
+    /// rails' rollover to place a rail's end, with that end, where the rail's traced end stands
+    /// in until then. The rails' classification computes the edges of each, and fails a corner
+    /// whose end still stands in (`FilletVertex::stands_in`) or is not solved, so no corner
+    /// goes on without its rib and none is built to the stand-in.
+    pub awaiting_rollover: Vec<(O, crate::topology::VertexId)>,
     /// Not the fork's (#29989): a refusal of a rail below the solvers' resolution
     /// ([`NoRoomReason::RailBelowResolution`]) held back while the blend is built fitted at
     /// the part's own tolerance, with the refusal's record as it stood. The filleting puts
@@ -4746,6 +4752,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 "Fillet Error: a blend's contact line runs past the other side of the face the blend ends on (its end would take all of the turn that face leaves open: the blend is larger than the faces allow)",
             );
         }
+        // (#38477) a pass that failed before its rollover may have left some behind
+        self.awaiting_rollover.clear();
         let mut index = 0;
         while let Some(corner) = self.corners.get(index).copied() {
             k.check_cancelled(OP)?;
@@ -4767,29 +4775,36 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             let noted_before = self.error.code;
             if let Err(stage) = caught(access.edges_calculate(k, corner, self))? {
-                // SolidCraft change (the fork's, 41a39ec): a corner that noted why it refused,
-                // or one refused as one the blends cannot pass (SM_FILERR_NO_ROOM, noted by
-                // the corner), keeps that reason
-                if self.error.code != noted_before
-                    || self.error.code == FilletErrorType::NoRoom as i32
-                {
-                    return Err(failure_after(stage));
-                }
-                // (not upstream) noted as the other corner steps are, and failing as the step it
-                // is ([`BlendFailure::CornerEdgesNotComputed`]), so a caller tells it by its kind
-                let view = access.vertices_error_info(corner, self)?;
-                self.note_corner_failure(
-                    view,
-                    "Fillet Corner Error: Corner Edge Computation Failure",
-                );
-                return Err(keeping_cause(
-                    SolidError::blend(OP, BlendFailure::CornerEdgesNotComputed),
-                    stage,
-                ));
+                return self.corner_edges_failure(access, corner, noted_before, stage);
             }
             index += 1;
         }
         Ok(())
+    }
+
+    /// The failure of a corner's edges for `cause`, `noted_before` the error noted before they
+    /// were computed.
+    fn corner_edges_failure(
+        &mut self,
+        access: &impl CornerVertexAccess<O>,
+        corner: O,
+        noted_before: i32,
+        cause: SolidError,
+    ) -> Result<()> {
+        // SolidCraft change (the fork's, 41a39ec): a corner that noted why it refused,
+        // or one refused as one the blends cannot pass (SM_FILERR_NO_ROOM, noted by
+        // the corner), keeps that reason
+        if self.error.code != noted_before || self.error.code == FilletErrorType::NoRoom as i32 {
+            return Err(failure_after(cause));
+        }
+        // (not upstream) noted as the other corner steps are, and failing as the step it
+        // is ([`BlendFailure::CornerEdgesNotComputed`]), so a caller tells it by its kind
+        let view = access.vertices_error_info(corner, self)?;
+        self.note_corner_failure(view, "Fillet Corner Error: Corner Edge Computation Failure");
+        Err(keeping_cause(
+            SolidError::blend(OP, BlendFailure::CornerEdgesNotComputed),
+            cause,
+        ))
     }
 
     /// Trim every solver's rails after all corner boundary geometry is complete.
@@ -4928,8 +4943,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
                 index += 1;
             }
+            // (#38477) the corners that waited have no edges yet, whether or not the rollover
+            // adjusted them. All stay listed while the edges are computed: an adjusted corner
+            // does not say that its waiting end was solved
+            let waited: Vec<O> = self.awaiting_rollover.iter().map(|w| w.0).collect();
+            for &corner in &waited {
+                if !adjusted.contains(&corner) {
+                    adjusted.push(corner);
+                }
+            }
             for corner in adjusted.iter().copied() {
                 ignore(access.rails_reinitialize_corner(k, corner, self))?;
+                let noted_before = self.error.code;
                 self.rollover_adjusting = true;
                 let edges = caught(access.edges_calculate(k, corner, self));
                 self.rollover_adjusting = false;
@@ -4939,14 +4964,19 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     if self.error.no_room_reason() == Some(NoRoomReason::EndPassesOverEndFace) {
                         return Err(failure_after(stage));
                     }
-                    self.corner_vertex_failure(
-                        access,
-                        corner,
-                        "Fillet Corner Error: Edge Computation Failure After Rollover Adjustment",
-                        stage,
-                    )?;
+                    if waited.contains(&corner) {
+                        self.corner_edges_failure(access, corner, noted_before, stage)?;
+                    } else {
+                        self.corner_vertex_failure(
+                            access,
+                            corner,
+                            "Fillet Corner Error: Edge Computation Failure After Rollover Adjustment",
+                            stage,
+                        )?;
+                    }
                 }
             }
+            self.awaiting_rollover.clear();
         }
         Ok(adjusted)
     }
