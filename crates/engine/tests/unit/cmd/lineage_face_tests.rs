@@ -1623,20 +1623,26 @@ fn a_face_saved_as_a_piece_of_the_round_beside_it_is_found_at_its_saved_point() 
 }
 
 /// Fixture `file`, opened and rebuilt: shown at once as 0.70.0 saved it and rebuilt beside the window,
-/// and rebuilt before it is shown.
+/// and rebuilt before it is shown. A body that comes out otherwise now is kept as it was saved, with a
+/// step to undo: that is undone, so each has every body as rebuilt.
 fn both_opens(file: &str) -> [Session; 2] {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
     let mut window = crate::session();
     window.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut window, "doc.open", json!({"path": path.to_string_lossy()}));
-    let said = window.settle_recheck(true);
+    window.settle_recheck(true);
     let mut rebuilt = crate::session();
     run(&mut rebuilt, "doc.open", json!({"path": path.to_string_lossy()}));
-    for s in [&window, &rebuilt] {
-        no_errors(s);
-        assert!(!s.is_dirty() && s.undo.is_empty(), "unsaved: {}, to undo: {}, said: {said:?}", s.is_dirty(), s.undo.len());
-    }
-    [window, rebuilt]
+    [window, rebuilt].map(|mut s| {
+        if s.undo.is_empty() {
+            assert!(!s.is_dirty(), "a new name for a face is nothing unsaved");
+        } else {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert!(s.undo.is_empty(), "a new name for a face is nothing to undo");
+        no_errors(&s);
+        s
+    })
 }
 
 /// `post-side-named-after-its-rim-round-0.70.0.sc` was saved by SolidCraft 0.70.0: a 20 x 20 mm
