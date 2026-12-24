@@ -4069,7 +4069,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
 /// a ball's, a spline's) stays a row of short straight sides, and the sheet says so. So does the
 /// outline of a sheet that runs on under a wall that starts at its edge ([`surface_bodies`]),
 /// whose slit is taken out of a polygon only.
-fn exact_rounds(sheet: &mut Sheet, rounds: &Rounds, sides: Option<&[Option<usize>]>) -> Result<()> {
+fn exact_rounds(sheet: &mut Sheet, rounds: &RoundEdges, sides: Option<&[Option<usize>]>) -> Result<()> {
     let what = "a drafted sheet's round edges";
     let frame = frame_of(&sheet.frame);
     let mut corners = Vec::new();
