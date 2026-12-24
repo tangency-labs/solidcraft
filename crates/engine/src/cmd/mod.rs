@@ -237,6 +237,7 @@ pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;
 pub(crate) use features_more::coil_placed_edge;
+pub use features_more::coil_sizing_holds;
 pub(crate) use features_more::side_point;
 pub(crate) use features_more::sketch_frame_id;
 pub(crate) use file::GEOMETRY_MESSAGE;
@@ -372,6 +373,7 @@ pub(crate) mod open_saved_model;
 mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
+pub(crate) mod piece_names;
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;
