@@ -189,3 +189,39 @@ fn a_join_to_object_with_its_body_apart_gets_a_verdict() {
     )];
     assert_eq!(addition(&s, &cmds, false), Some(Addition::Apart));
 }
+
+/// #35111: a cut worked out ahead names the bodies it leaves a closed cavity in, those the feature's
+/// own warning names: both plates a slot is sealed in, one where it runs out of the other's side,
+/// and none where it is open at both. A refused cut names none.
+#[test]
+fn a_cut_worked_out_ahead_names_the_bodies_it_is_sealed_in() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0), ("Right", 40)] {
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+    }
+    // Two circles, one in each plate, 3 mm up; the second also at the right plate's end.
+    sketch(&mut s, 3.0, "Pockets", &[([15.0, 10.0], 3.0), ([55.0, 10.0], 3.0), ([69.0, 10.0], 3.0)], &[]);
+    let cut = |points: &[[f64; 2]], distance: f64| {
+        let profiles: Vec<Value> = points.iter().map(|p| json!({"point": p})).collect();
+        vec![(
+            "solid.extrude".to_string(),
+            json!({"sketch": "Pockets", "profiles": profiles, "distance": distance, "operation": "cut", "all_bodies_touched": true}),
+        )]
+    };
+    let (left, right, end) = ([15.0, 10.0], [55.0, 10.0], [69.0, 10.0]);
+    for (points, distance, want) in
+        [(&[left, right][..], 4.0, &["Left", "Right"][..]), (&[left, end], 4.0, &["Left"]), (&[left, right], 8.0, &[]), (&[end], 4.0, &[])]
+    {
+        let cmds = cut(points, distance);
+        let (_, sealed) = s.ahead().evaluate_cut(&cmds).unwrap();
+        assert_eq!(sealed, want, "{points:?} {distance}");
+        let mut made = s.scratch();
+        run(&mut made, &cmds[0].0, cmds[0].1.clone());
+        let id = made.doc.features.last().unwrap().id;
+        let warning = made.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        for name in ["Left", "Right"] {
+            assert_eq!(warning.contains(&format!("closed cavity inside `{name}`")), want.contains(&name), "{warning}");
+        }
+    }
+    assert!(s.ahead().evaluate_cut(&cut(&[left], 0.0)).is_err(), "a cut of no depth is refused");
+}

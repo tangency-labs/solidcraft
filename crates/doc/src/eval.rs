@@ -12145,6 +12145,26 @@ impl Model {
         self.results.get(..i).and_then(|s| s.iter().rev().find(|r| !r.skipped)).map(|r| r.state.clone()).unwrap_or_else(|| self.empty.clone())
     }
 
+    /// The bodies the cuts among the features `ids` leave a closed cavity in: those their warnings
+    /// name, for a window that says so while the cut is made (#35111). A feature that failed or did
+    /// not run leaves none.
+    pub fn sealed_by_cut(&self, doc: &Document, ids: impl IntoIterator<Item = u64>) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for id in ids {
+            let (Some(f), Some(r)) = (doc.feature(id), self.result(id)) else { continue };
+            if r.skipped || r.error.is_some() {
+                continue;
+            }
+            let before = self.state_before(id);
+            for (_, now) in sealed_by_cut(doc, &before, &r.state, f) {
+                if !names.contains(&now.name) {
+                    names.push(now.name.clone());
+                }
+            }
+        }
+        names
+    }
+
     pub fn result(&self, id: u64) -> Option<&FeatureResult> {
         self.results.iter().find(|r| r.id == id)
     }
@@ -15860,18 +15880,7 @@ fn copies_one(doc: &Document, f: &Feature, is: &dyn Fn(&Feature) -> bool, depth:
 /// voids than it had, and so does a Mirror or Pattern whose copy of such a cut does. A Combine that
 /// cuts with a tool body lying wholly inside its target is such a cut too.
 fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
-    let cuts =
-        |g: &Feature| feature_operation(g) == Some(Operation::Cut) || matches!(&g.kind, FeatureKind::Combine { operation: Operation::Cut, .. });
-    if !(cuts(f) || copies_one(doc, f, &cuts, 0)) || before.bodies.is_empty() || after.bodies.is_empty() {
-        return;
-    }
-    let after_by_name = after.bodies_by_name();
-    for was in &before.bodies {
-        let Some(now) = after_by_name.get(was.name.as_str()).copied() else { continue };
-        // Only a body with more shells can have gained a void, and it is the cheap test.
-        if now.body.shell_count() <= was.body.shell_count() || now.body.same_shape(&was.body) || voids(&now.body) <= voids(&was.body) {
-            continue;
-        }
+    for (was, now) in sealed_by_cut(doc, before, after, f) {
         // The exact volumes before and after: what the cut took, the cavity when it took nothing else.
         let removed = match (kernel::measure_mass(&was.body), kernel::measure_mass(&now.body)) {
             (Ok(a), Ok(b)) if (a.volume - b.volume).is_finite() && a.volume > b.volume => {
@@ -15887,6 +15896,24 @@ fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &
             ),
         );
     }
+}
+
+/// The bodies a Cut, Combine, Mirror or Pattern `f` leaves with more closed voids than they had
+/// ([`note_cut_cavity`]), each as it was and as it is now.
+fn sealed_by_cut<'a>(doc: &Document, before: &'a ModelState, after: &'a ModelState, f: &Feature) -> Vec<(&'a ModelBody, &'a ModelBody)> {
+    let cuts =
+        |g: &Feature| feature_operation(g) == Some(Operation::Cut) || matches!(&g.kind, FeatureKind::Combine { operation: Operation::Cut, .. });
+    if !(cuts(f) || copies_one(doc, f, &cuts, 0)) || before.bodies.is_empty() || after.bodies.is_empty() {
+        return Vec::new();
+    }
+    let after_by_name = after.bodies_by_name();
+    let sealed = |was: &'a ModelBody| {
+        let now = after_by_name.get(was.name.as_str()).copied()?;
+        // Only a body with more shells can have gained a void, and it is the cheap test.
+        let more = now.body.shell_count() > was.body.shell_count() && !now.body.same_shape(&was.body) && voids(&now.body) > voids(&was.body);
+        more.then_some((was, now))
+    };
+    before.bodies.iter().filter_map(sealed).collect()
 }
 
 /// The closed voids of a body: its shells beyond the one outside each of its pieces.

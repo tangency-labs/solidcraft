@@ -1151,3 +1151,167 @@ fn an_extrude_join_names_the_hidden_bodies_it_takes_in() {
         assert_eq!(bodies(&h).len(), if reaches { 1 } else { 2 }, "{distance}: {:?}", bodies(&h));
     }
 }
+
+/// The block of #35111, 60 x 60 x 20 mm, with a 6 mm circle for a magnet at (15, 15), half way up.
+fn magnet_block() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 20, "body_name": "Block"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 10, "name": "MagnetSketch"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [15, 15], "radius": 3})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h
+}
+
+/// Whether the window says that its cut leaves a closed cavity.
+fn says_sealed() -> bool {
+    crate::scenario::handle_at("dialog:sealed_cavity").is_some()
+}
+
+/// [`says_sealed`] once the window's cut and its preview are worked out for its current inputs.
+fn sealed_once_settled(h: &mut Harness) -> bool {
+    h.frames(1);
+    let began = Instant::now();
+    while (h.app.op_check.busy() || h.app.cut_check.busy() || h.app.preview.busy) && began.elapsed() < Duration::from_secs(60) {
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // A note under the fold scrolls into view over up to 0.3 s.
+    h.frames(24);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((&d.error, &h.app.preview.error), (&None, &None));
+    says_sealed()
+}
+
+fn set_distance(h: &mut Harness, to: &str) {
+    let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("an Extrude window") };
+    *distance = to.into();
+}
+
+/// #35111: the window of a new pocket says that it leaves a closed cavity while it can still be
+/// changed, which its preview (the tool alone) cannot know. The note goes when the pocket breaks
+/// through the top (12 mm up from half way in the 20 mm block) or cuts nothing (New Body), stays
+/// while a newer depth is worked out, and OK takes the cut already worked out for it. The pocket is
+/// 36 pi mm3, and its feature keeps its warning in the timeline.
+#[test]
+fn a_new_cut_says_that_it_leaves_a_closed_cavity() {
+    let mut h = magnet_block();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    pick_extrude(&mut h, CUT);
+    set_distance(&mut h, "4 mm");
+    assert!(sealed_once_settled(&mut h), "a pocket inside the block");
+    assert_eq!(h.app.cut_check.sealed(), ["Block"]);
+    set_distance(&mut h, "5 mm");
+    h.frames(1);
+    assert!(h.app.cut_check.busy() && says_sealed(), "the note stays while the new depth is worked out");
+    assert!(sealed_once_settled(&mut h));
+    set_distance(&mut h, "12 mm");
+    assert!(!sealed_once_settled(&mut h), "the pocket opens on the top face");
+    set_distance(&mut h, "4 mm");
+    assert!(sealed_once_settled(&mut h));
+    pick_extrude(&mut h, NEW);
+    assert!(!sealed_once_settled(&mut h), "a new body cuts nothing");
+    pick_extrude(&mut h, CUT);
+    assert!(sealed_once_settled(&mut h));
+    let d = h.app.dialog.as_ref().unwrap();
+    let cmds = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert!(h.app.evaluated_beside(d, &cmds).is_some(), "OK takes the cut worked out beside the window");
+    ok(&mut h);
+    let volume = h.app.session.model.state().body("Block").map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).unwrap();
+    assert!((volume - (72_000.0 - 36.0 * std::f64::consts::PI)).abs() < 1e-3, "{volume}");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let warning = h.app.session.model.result(id).unwrap().warning.clone().unwrap_or_default();
+    assert!(warning.contains("closed cavity inside `Block`"), "{warning}");
+}
+
+/// #35111: every window that can leave a closed cavity says so when its feature is edited, and none
+/// says it of a cut that opens on a face: an Extrude, a sphere and a Revolve, whose previews draw
+/// their tool alone, and a Combine, a Pattern and a Mirror, whose previews run the cut. More of the
+/// block is cut before each and after it, so the note is about the edited feature's own cut: the
+/// sealed slot made first is never named by an open one. The note counts only where the window
+/// shows it: a Pattern's rows reach below the fold, so its note has to scroll into view.
+#[test]
+fn every_window_with_a_cut_says_when_it_is_sealed_in() {
+    let pocket = |depth: i32| json!({"name": "Pocket", "sketch": "MagnetSketch", "operation": "cut", "distance": depth});
+    let sphere = |z: i32| json!({"name": "Ball", "radius": 3, "center": [30, 15, z], "operation": "cut"});
+    let ring = |z: i32| json!({"plane": {"origin": [30, 30, z], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Ring"});
+    let cases = |open: bool| {
+        let (depth, z) = if open { (12, 19) } else { (4, 10) };
+        [
+            ("Pocket", vec![("solid.extrude", pocket(depth))]),
+            ("Ball", vec![("solid.sphere", sphere(z))]),
+            (
+                "Groove",
+                vec![
+                    ("sketch.create", ring(z)),
+                    ("sketch.rectangle.two_point", json!({"p0": [4, -2], "p1": [8, 2]})),
+                    ("sketch.finish", json!({})),
+                    (
+                        "solid.revolve",
+                        json!({"name": "Groove", "sketch": "Ring", "axis": {"origin": [30, 30, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "operation": "cut"}),
+                    ),
+                ],
+            ),
+            (
+                "Take",
+                vec![
+                    ("solid.cylinder", json!({"radius": 4, "height": 4, "base": [45, 15, z - 2], "body_name": "Magnet"})),
+                    ("solid.combine", json!({"name": "Take", "target": "Block", "tools": ["Magnet"], "operation": "cut"})),
+                ],
+            ),
+            (
+                "Row",
+                vec![
+                    ("solid.extrude", pocket(depth)),
+                    ("solid.pattern.rectangular", json!({"name": "Row", "features": ["Pocket"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 12})),
+                ],
+            ),
+            (
+                "Other",
+                vec![
+                    ("solid.extrude", pocket(depth)),
+                    ("solid.mirror", json!({"name": "Other", "features": ["Pocket"], "plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}})),
+                ],
+            ),
+        ]
+    };
+    for open in [false, true] {
+        for (name, made) in cases(open) {
+            let mut h = magnet_block();
+            h.app
+                .run("solid.box", json!({"name": "Slot", "length": 40, "width": 3, "height": 3, "corner": [10, 52, 8], "operation": "cut"}))
+                .unwrap();
+            for (command, params) in made {
+                h.app.run(command, params.clone()).unwrap_or_else(|e| panic!("{name}: {command} {params}: {e}"));
+            }
+            h.app.run("solid.cylinder", json!({"name": "Bore", "radius": 2, "height": 20, "base": [55, 5, 0], "operation": "cut"})).unwrap();
+            h.app.run("select.clear", json!({})).unwrap();
+            h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+            assert_eq!(sealed_once_settled(&mut h), !open, "{name}, open: {open}");
+        }
+    }
+}
+
+/// #35111: an edited pocket follows its depth too, and its OK works the edit out itself, on the
+/// design as it was before the window opened. Made 4 mm deep and then 12 mm, it opens on the top
+/// and its feature no longer warns.
+#[test]
+fn an_edited_cut_says_so_until_it_opens() {
+    let mut h = magnet_block();
+    h.app.run("solid.extrude", json!({"name": "Pocket", "sketch": "MagnetSketch", "operation": "cut", "distance": 4})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "body_name": "Later"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Pocket"}})).unwrap();
+    assert!(sealed_once_settled(&mut h));
+    let d = h.app.dialog.as_ref().unwrap();
+    let cmds = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert!(h.app.cut_check.joined_for(&cmds, h.app.session.revision).is_some() && h.app.evaluated_beside(d, &cmds).is_none());
+    set_distance(&mut h, "12 mm");
+    assert!(!sealed_once_settled(&mut h));
+    ok(&mut h);
+    let pocket = h.app.session.doc.find_feature("Pocket").unwrap().id;
+    let result = h.app.session.model.result(pocket).unwrap();
+    assert_eq!((&result.warning, &result.error), (&None, &None));
+    let volume = h.app.session.model.state().body("Block").map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).unwrap();
+    assert!((volume - (72_000.0 - 90.0 * std::f64::consts::PI)).abs() < 1e-3, "{volume}");
+}

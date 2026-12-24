@@ -1228,6 +1228,8 @@ pub struct SolveApp {
     edit_anchor_hint: Option<(u64, cad_values::Vec3)>,
     /// The open feature window's check of what its material does (#6901).
     pub op_check: op_auto::OpCheck,
+    /// The open window's Cut, evaluated beside it to say when it leaves a closed cavity (#35111).
+    pub cut_check: op_auto::OpCheck,
     /// A command recomputing the history (the marker moved, undo) computing off the window
     /// thread, and those asked for meanwhile ([`deferred`]).
     pub deferred: Option<deferred::Deferred>,
@@ -1776,6 +1778,7 @@ impl SolveApp {
             pending_feature_edit: None,
             edit_anchor_hint: None,
             op_check: op_auto::OpCheck::default(),
+            cut_check: op_auto::OpCheck::default(),
             deferred: None,
             deferred_queue: Vec::new(),
             dim_waiting: Vec::new(),

@@ -1310,6 +1310,14 @@ impl Ahead {
         self.evaluate_with_document(commands, step, true).map(|(_, evaluated)| evaluated)
     }
 
+    /// [`Ahead::evaluate`], also giving the bodies the commands' cuts leave a closed cavity in
+    /// ([`solidcraft_doc::Model::sealed_by_cut`]), for the window that makes them to say so (#35111).
+    pub fn evaluate_cut(self, commands: &[(String, Value)]) -> Result<(Evaluated, Vec<String>)> {
+        let (doc, evaluated, replies) = self.evaluate_replying(commands, &std::sync::atomic::AtomicUsize::new(0), true)?;
+        let sealed = evaluated.0.sealed_by_cut(&doc, replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
+        Ok((evaluated, sealed))
+    }
+
     /// [`Ahead::evaluate_counting`], also giving the document the commands end with: what the
     /// evaluation is of, for writing it down ([`browser_ahead`]). `display`: also work out the
     /// bodies' display meshes, as a window shows them next; the web app's worker sends the B-rep
@@ -1320,24 +1328,37 @@ impl Ahead {
         step: &std::sync::atomic::AtomicUsize,
         display: bool,
     ) -> Result<(Arc<Document>, Evaluated)> {
+        self.evaluate_replying(commands, step, display).map(|(doc, evaluated, _)| (doc, evaluated))
+    }
+
+    /// [`Ahead::evaluate_with_document`], also giving each command's reply.
+    fn evaluate_replying(
+        self,
+        commands: &[(String, Value)],
+        step: &std::sync::atomic::AtomicUsize,
+        display: bool,
+    ) -> Result<(Arc<Document>, Evaluated, Vec<Value>)> {
         let Ahead(mut copy, rollback) = self;
         let stop = copy.stop.clone();
         stop.within(|| {
-            if let Err(e) = copy.run_in_place(commands, Some(step)) {
-                // A batch goes back to its checkpoint when a step fails: the copy too, so the
-                // design it goes back to is evaluated here and kept for that restore.
-                if let Some(id) = rollback
-                    && !solidcraft_doc::progress::cancelled()
-                {
-                    let _ = copy.restore_checkpoint(id);
+            let replies = match copy.run_in_place(commands, Some(step)) {
+                Ok(replies) => replies,
+                Err(e) => {
+                    // A batch goes back to its checkpoint when a step fails: the copy too, so the
+                    // design it goes back to is evaluated here and kept for that restore.
+                    if let Some(id) = rollback
+                        && !solidcraft_doc::progress::cancelled()
+                    {
+                        let _ = copy.restore_checkpoint(id);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
             // Stopped by its watcher: nothing it ends with will be shown.
             if display && !solidcraft_doc::progress::cancelled() {
                 copy.world_state()?.warm_display();
             }
-            Ok((copy.doc.clone(), Evaluated(copy.model)))
+            Ok((copy.doc.clone(), Evaluated(copy.model), replies))
         })
     }
 

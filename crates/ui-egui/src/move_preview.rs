@@ -454,6 +454,7 @@ impl MovePreview {
             error: None,
             refused: None,
             warning: None,
+            sealed: Vec::new(),
             bounds,
             layer,
             joints: Vec::new(),

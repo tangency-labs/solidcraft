@@ -176,6 +176,9 @@ pub struct Built {
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
+    /// The bodies a Combine that cuts, or a Pattern or Mirror of cuts, leaves a closed cavity in
+    /// ([`PreviewState::sealed`]).
+    pub sealed: Vec<String>,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
     /// The smallest and largest radius a fillet used when it reduced one too large for its edges
@@ -445,6 +448,10 @@ pub struct PreviewState {
     pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the previewed feature warns of while it builds (see [`Built::warning`]).
     pub warning: Option<String>,
+    /// The bodies the previewed feature leaves a closed cavity in, where the preview runs its cut
+    /// (#35111): a tool feature's preview shows its tool alone, and [`crate::op_auto`] runs its Cut.
+    /// They stay while the preview of newer inputs is worked out, as that check's do.
+    pub sealed: Vec<String>,
     /// A preview is being computed.
     pub busy: bool,
     /// Extent of the preview scene.
@@ -730,6 +737,7 @@ impl PreviewState {
         self.refused = None;
         self.plugin_view = None;
         self.warning = None;
+        self.sealed.clear();
         self.applied = None;
         self.stopped = None;
         self.placed = None;
@@ -860,6 +868,7 @@ impl PreviewState {
                 self.error = b.error;
                 self.refused = b.refused;
                 self.warning = b.warning;
+                self.sealed = b.sealed;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
@@ -915,6 +924,7 @@ impl PreviewState {
                 self.error = Some(e);
                 self.refused = None;
                 self.warning = None;
+                self.sealed.clear();
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
@@ -1859,6 +1869,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    b.sealed = p.model.sealed_by_cut(&p.doc, features());
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2157,6 +2168,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         error: None,
         refused: None,
         warning: None,
+        sealed: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2260,6 +2272,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         error: None,
         refused: None,
         warning: None,
+        sealed: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2283,6 +2296,11 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         routes: None,
         evaluated: None,
     }
+}
+
+/// Whether `cmds` cut with a tool of their own, which their preview draws without the cut.
+pub(crate) fn cuts_with_a_tool(cmds: &[(String, Value)]) -> bool {
+    as_new_body(cmds).is_some_and(|(_, op)| op == "cut")
 }
 
 /// The same commands making a new body instead of joining, cutting or intersecting, and the
@@ -2780,6 +2798,7 @@ fn build_scene(
         error: None,
         refused: None,
         warning: None,
+        sealed: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -3493,6 +3512,7 @@ mod tests {
             error: None,
             refused: None,
             warning: None,
+            sealed: Vec::new(),
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
