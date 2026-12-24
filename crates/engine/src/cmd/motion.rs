@@ -157,7 +157,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<StudyExported>)
-        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed)"),
+        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed), warnings?: [string] (samples a contact or a closed loop holds short of the keys, and keys beyond a joint's limits: a CSV file does not say)"),
     CommandSpec::new("motion.export_animation", "Export Motion Animation", crate::checked!("motion.export_animation", animation::export))
         .icon("export")
         .noundo()
@@ -2050,6 +2050,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rows = Vec::new();
     let mut unmoved = Vec::new();
     let mut left_out = false;
+    // The first sample a contact or a closed loop held short of the keys, with why, and how many
+    // were: a CSV file has no column that says it.
+    let mut held: Option<(f64, String)> = None;
+    let mut held_samples = 0;
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -2064,6 +2068,15 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             unmoved = unmoved_joints(&t, &sol, &keyed(&m));
         }
         let r = drive_report(cmd, r)?;
+        let why = match (&r.stopped_by_contact, &r.stopped_by_loop) {
+            (Some(c), _) => Some(format!("`{}` and `{}` touch", c.a, c.b)),
+            (None, Some(l)) => Some(format!("the closed loop of joint `{}` cannot close further", l.joint)),
+            (None, None) => None,
+        };
+        if let Some(why) = why {
+            held_samples += 1;
+            held.get_or_insert((step, why));
+        }
         rows.push(StudySample {
             step,
             stopped_by_contact: r.stopped_by_contact,
@@ -2075,10 +2088,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             },
         });
     }
-    let warnings: Vec<String> = left_out
+    let mut warnings: Vec<String> = left_out
         .then(|| "the assembly has too many placements to list: further placements of its repeated parts have no row".to_string())
         .into_iter()
         .collect();
+    if let Some((step, why)) = held {
+        warnings.push(format!(
+            "{held_samples} of {samples} samples stop short of the study's keys, the first at step {}: {why}",
+            (step * 1000.0).round() / 1000.0
+        ));
+    }
+    warnings.extend(study_limit_warnings(&t, &m.keys));
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096) {
         let count = rows.len();
         let text = if path.to_ascii_lowercase().ends_with(".csv") {
