@@ -4650,6 +4650,9 @@ pub struct SpanReuse<'a> {
     /// whose pieces would only prove a bound over the target. A caller that takes a proved
     /// bound over the target as the span's bound leaves this off.
     pub over_is_halved: bool,
+    /// In: how many levels past [`SPAN_MAX_LEVEL`] may be tried. They stop where the span's
+    /// least values are over the target: no level certifies it.
+    pub deeper: u32,
 }
 
 /// [`gn_certify_span`] taking from and giving to its neighbours ([`SpanReuse`]), not the
@@ -4820,8 +4823,11 @@ pub fn gn_certify_span_reusing(
     }
     // the last level whose end stations were all solved, and those stations
     let mut solved_ends: Option<(u32, Vec<GnStation>)> = None;
-    for level in start..=SPAN_MAX_LEVEL {
+    for level in start..=SPAN_MAX_LEVEL.saturating_add(reuse.deeper) {
         k.check_cancelled(OP_CERTIFY_SPAN)?;
+        if level > SPAN_MAX_LEVEL && lb > target {
+            break;
+        }
         let pieces = 1_usize << level;
         let coarser = match &solved_ends {
             Some((l, e)) if l + 1 == level => Some(e),

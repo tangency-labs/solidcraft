@@ -67,6 +67,35 @@ fn two_close_bosses_offset_by_0_69_0_rebuild_the_same() {
     assert_eq!(rebuilt.1, saved.1);
 }
 
+/// #11377: `spring-outer-wall-offset-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a spring
+/// (`Spring`) of a 2 x 2 section between radii 9 and 11, pitch 8, its outer wall moved out 1 (`Move
+/// wall`). The parameter Turns took it from 0.4 of a turn to a whole one, whose walls are each two
+/// faces that meet at the half turn; 0.69.0 then refused the move and saved the spring as swept.
+///
+/// A 2 high section between radii r and R sweeps `2 pi (R² - r²)` in one turn, whatever the pitch:
+/// `80 pi` as saved and `126 pi` with R = 12. The moved walls lie within 8e-4 mm of the exact ones, over
+/// less than 2000 mm² of boundary: 1.6 mm³. The design opens as saved, the note says the spring came
+/// out differently, and Undo shows its whole outer wall moved.
+#[test]
+fn a_springs_wall_offset_refused_by_0_69_0_builds_when_its_design_is_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spring-outer-wall-offset-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let refused = |s: &Session| s.model.results.iter().find(|r| r.name == "Move wall").unwrap().error.is_some();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!(rel(saved, 80.0 * PI) < 1e-6, "shown as saved: {saved}");
+    assert!(refused(&s), "0.69.0 refused it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!refused(&s), "it builds now: {:?}", s.model.results);
+    assert!(said.contains("Spring came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(s.model.state().bodies.len(), 1, "one body");
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 126.0 * PI).abs() < 1.6, "rebuilt: {rebuilt} against {}", 126.0 * PI);
+}
+
 /// `shell-short-side-by-a-hole-0.69.0.sc`, saved by SolidCraft 0.69.0: a 60 x 60 x 12 plate with a
 /// hole of radius 8 about (-0.3, 3.7) and a rectangular one, x 7.1 to 14.1 and y 0 to 13.1, that
 /// runs into it and leaves 0.66 of its left side below it; shelled 3.6 with the top open, then an
