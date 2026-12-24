@@ -25,10 +25,11 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Terminals", 
     .output(output_schema_for::<Terminals>)
     .params(
         "bodies?: [names] (default every solid body); max_area?: mm² (above 0, default 25: the largest flat face that counts); max_diameter?: mm (above 0, default 5: the widest round pin or socket that counts) \
-         → bodies: [{body, tips: [{face, center, normal, area_mm2}] (small plane faces bounded by convex edges only: a pad's top, a pin's end, a plug's tip; smallest first), \
+         → bodies: [{body, tips: [{face, center (the centroid of its area; can lie outside an L-shaped or ring-shaped face), point_inside (somewhere in the face), normal, area_mm2}] (small plane faces bounded by convex edges only: a pad's top, a pin's end, a plug's tip; smallest first), \
          floors: [same] (bounded by concave edges only: a socket's or a pocket's floor), pins: [{faces, origin, axis, radius_mm, length_mm}] (whole round bosses), \
          sockets: [same] (whole round holes)}] (each body with a terminal, world coordinates), max_area_mm2, max_diameter_mm, unchecked: [{body, reason}] (mesh bodies, bodies the kernel refused). \
-         Found on the exact faces; a pad joined flush to its trace is one face with it, larger than a pad, and is not listed",
+         Found on the exact faces; a pad joined flush to its trace is listed as one face with its trace, if the two together are within `max_area`; \
+         each sloped face of a chamfered end is a tip of its own, and the end is the one facing along the pin",
     )];
 
 fn terminals(s: &mut Session, p: &Value) -> Result<Value> {
@@ -54,7 +55,13 @@ fn terminals(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(n) = named.iter().flatten().find(|n| world.body(n).is_none()) {
         return Err(bad(CMD, format!("no body `{n}`")));
     }
-    let face = |t: &solidcraft_kernel::Terminal| TerminalFace { face: t.face, center: t.point, normal: t.normal, area_mm2: t.area };
+    let face = |t: &solidcraft_kernel::Terminal| TerminalFace {
+        face: t.face,
+        center: t.centroid,
+        point_inside: t.point,
+        normal: t.normal,
+        area_mm2: t.area,
+    };
     let mut bodies = Vec::new();
     let mut unchecked = Vec::new();
     // by default every solid body; a surface body only when named

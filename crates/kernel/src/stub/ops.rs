@@ -1356,6 +1356,8 @@ pub struct Terminal {
     pub face: usize,
     /// Tip or floor.
     pub kind: TerminalKind,
+    /// The centroid of the face's area: its centre.
+    pub centroid: [f64; 3],
     /// A point inside the face.
     pub point: [f64; 3],
     /// The face's outward unit normal at `point`.

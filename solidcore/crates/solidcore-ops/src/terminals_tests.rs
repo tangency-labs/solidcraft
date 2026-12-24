@@ -88,6 +88,8 @@ fn a_board_has_its_pad_pin_ends_and_pocket_floor() {
     let pad = at(&found, [2.0, 4.5], [2.0, 3.5], 2.1);
     assert_eq!(pad.kind, TerminalKind::Tip);
     assert!(near(pad.area, 3.75, 1e-6) && up(pad), "{pad:?}");
+    let centred = |t: &Terminal, c: [f64; 3]| (0..3).all(|k| near(t.centroid[k], c[k], 1e-6));
+    assert!(centred(pad, [3.25, 2.75, 2.1]), "{pad:?}");
 
     let square = at(&found, [10.0, 10.64], [10.0, 10.64], 6.0);
     assert_eq!(square.kind, TerminalKind::Tip);
@@ -106,6 +108,42 @@ fn a_board_has_its_pad_pin_ends_and_pocket_floor() {
     let floor = at(&found, [14.0, 17.0], [3.0, 6.0], 1.0);
     assert_eq!(floor.kind, TerminalKind::Floor);
     assert!(near(floor.area, 9.0, 1e-6) && up(floor), "{floor:?}");
+    assert!(centred(square, [10.32, 10.32, 6.0]), "{square:?}");
+    assert!(centred(round, [5.0, 15.0, 5.0]), "{round:?}");
+    assert!(centred(floor, [15.5, 4.5, 1.0]), "{floor:?}");
+}
+
+/// An L-shaped pad of two bars, 4 x 1 (centre 2, 0.5) and 1 x 3 (centre 0.5, 2.5), at (5, 5): its
+/// area is 7 and its centroid (4 (2, 0.5) + 3 (0.5, 2.5)) / 7 = (9.5, 9.5) / 7 from the corner,
+/// which is in neither bar. The centroid is given all the same, and the point is in the face.
+#[test]
+fn an_l_shaped_pad_has_its_centroid_and_a_point_inside() {
+    fixes();
+    let mut b = make_box([0.0; 3], [20.0, 20.0, 2.0]).unwrap();
+    let mut pad = make_box([5.0, 5.0, 1.0], [4.0, 1.0, 1.1]).unwrap();
+    pad = union(pad, make_box([5.0, 6.0, 1.0], [1.0, 3.0, 1.1]).unwrap());
+    b = union(b, pad);
+    let found = terminals_of(&b, 25.0).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let t = &found[0];
+    assert!(
+        t.kind == TerminalKind::Tip && near(t.area, 7.0, 1e-6),
+        "{t:?}"
+    );
+    let c = 5.0 + 9.5 / 7.0;
+    assert!(
+        near(t.centroid[0], c, 1e-6)
+            && near(t.centroid[1], c, 1e-6)
+            && near(t.centroid[2], 2.1, 1e-6),
+        "{t:?}"
+    );
+    let in_bar = |x: [f64; 2], y: [f64; 2]| {
+        (x[0]..=x[1]).contains(&t.point[0]) && (y[0]..=y[1]).contains(&t.point[1])
+    };
+    assert!(
+        in_bar([5.0, 9.0], [5.0, 6.0]) || in_bar([5.0, 6.0], [5.0, 9.0]),
+        "{t:?}"
+    );
 }
 
 /// The largest area decides which faces count: below the pad's area only the pin ends remain.

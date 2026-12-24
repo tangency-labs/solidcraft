@@ -74,9 +74,12 @@ pub struct TerminalsParams {
 pub struct TerminalFace {
     /// The face, by its index on the body (`model.faces`).
     pub face: usize,
-    /// A point inside the face, world mm.
+    /// The face's centre (the centroid of its area), world mm: where a wire or a probe goes. On an
+    /// L-shaped or ring-shaped face it can lie outside the face; `point_inside` never does.
     pub center: [f64; 3],
-    /// The face's outward unit normal at `center`: the way a wire or a plug comes to it.
+    /// A point inside the face, world mm: anywhere in it, often near an edge.
+    pub point_inside: [f64; 3],
+    /// The face's outward unit normal: the way a wire or a plug comes to it.
     pub normal: [f64; 3],
     /// The face's area, mm².
     pub area_mm2: f64,

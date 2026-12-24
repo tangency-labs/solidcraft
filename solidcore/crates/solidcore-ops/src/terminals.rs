@@ -12,19 +12,21 @@
 //! and the area keeps the part's own faces out. A face whose edges are mixed, one of whose edges
 //! is tangent to its neighbour (a pocket's floor rounded into its walls, a pad's top rounded
 //! into its sides: the edge alone does not say which), or one of whose edges cannot be read, is
-//! neither, and only that face is left out. Faces that share an edge with a coplanar neighbour (a pad
-//! joined flush to its trace) are one face of the record, larger than a pad, which is the known
-//! limit of the reading (features that interact, Han, Pratt and Regli, 2000).
+//! neither, and only that face is left out, as is one whose area, centroid, inside point or
+//! normal the kernel cannot give. A pad joined flush to its trace is one face of the record with
+//! it, listed as that one face where the two together are within the area, which is the known
+//! limit of the reading (features that interact, Han, Pratt and Regli, 2000). Each sloped face
+//! of a square pin's chamfered end is a tip of its own.
 //!
-//! Ops reads the record and asks the kernel for each edge's sense, each face's area, a point
-//! inside it and its outward normal there; it computes nothing.
+//! Ops reads the record and asks the kernel for each edge's sense, each face's area and centroid,
+//! a point inside it and its outward normal there; it computes nothing.
 use solidcore_record::brep::{Brep as Record, Loop, Surface};
 
 use crate::body::Body;
 use crate::edge_convexity::{edge_middle, face_sides, senses_at_middle, EdgeSense};
 use crate::{Error, Result};
 
-/// The relative accuracy a face's area is measured to.
+/// The relative accuracy a face's area and centroid are measured to.
 const AREA_ACCURACY: f64 = 1e-6;
 
 /// What a terminal face is.
@@ -43,7 +45,10 @@ pub struct Terminal {
     pub face: usize,
     /// Tip or floor.
     pub kind: TerminalKind,
-    /// A point inside the face.
+    /// The centroid of the face's area: its centre. On an L-shaped or ring-shaped face it can lie
+    /// outside the face.
+    pub centroid: [f64; 3],
+    /// A point inside the face, anywhere in it: often near an edge.
     pub point: [f64; 3],
     /// The face's outward unit normal at `point`.
     pub normal: [f64; 3],
@@ -57,7 +62,7 @@ pub struct Terminal {
 /// # Errors
 ///
 /// [`Error::Argument`] for a `max_area` that is not finite or is negative; those of the record's
-/// reading and of the kernel's area, interior point and normal.
+/// reading; a cancel, or the work budget spent. A face the kernel cannot measure is left out.
 pub fn terminals(
     body: &Body,
     record: &Record,
@@ -113,21 +118,36 @@ pub fn terminals(
             },
             _ => continue,
         };
-        let area = body.face_area(order, i, AREA_ACCURACY)?;
-        if area > max_area {
+        let Some(measured) = given(body.face_centroid(order, i, AREA_ACCURACY))? else {
+            continue;
+        };
+        if measured.area > max_area {
             continue;
         }
-        let point = body.face_internal_point(order, i)?;
-        let Some(normal) = body.face_normal_at_point(order, i, point)? else {
+        let Some(point) = given(body.face_internal_point(order, i))? else {
+            continue;
+        };
+        let Some(normal) = given(body.face_normal_at_point(order, i, point))?.flatten() else {
             continue;
         };
         out.push(Terminal {
             face: i,
             kind,
+            centroid: measured.centroid,
             point,
             normal: normal.value,
-            area,
+            area: measured.area,
         });
     }
     Ok(out)
+}
+
+/// What the kernel answers of one face: `None` where it refuses that face, which leaves only the
+/// face out; a cancel and a spent work budget still end the call.
+fn given<T>(answer: Result<T>) -> Result<Option<T>> {
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(None),
+    }
 }

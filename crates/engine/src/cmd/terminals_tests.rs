@@ -55,8 +55,14 @@ fn a_board_lists_its_pads_pins_and_sockets() {
     assert!(tips[3..5].iter().all(|t| near(&t["area_mm2"], std::f64::consts::PI * 0.25)), "{areas:?}");
     assert!(tips[5..].iter().all(|t| near(&t["area_mm2"], 3.75) && near(&t["center"][2], 1.7)), "{r}");
     assert!(tips.iter().all(|t| near(&t["normal"][2], 1.0)), "all face up: {r}");
+    // Each pad is listed at its centre: corner (4, 8 or 12, 4) plus half of 2.5 x 1.5.
+    for x in [5.25, 9.25, 13.25] {
+        assert!(tips[5..].iter().any(|t| near(&t["center"][0], x) && near(&t["center"][1], 4.75)), "pad at {x}: {r}");
+    }
+    assert!(tips[5..].iter().all(|t| near(&t["point_inside"][2], 1.7)), "{r}");
     let floors = b["floors"].as_array().unwrap();
     assert_eq!(floors.len(), 1, "{r}");
+    assert!(near(&floors[0]["center"][0], 34.5) && near(&floors[0]["center"][1], 5.5), "the pocket's middle: {r}");
     assert!(near(&floors[0]["area_mm2"], 9.0) && near(&floors[0]["center"][2], 0.6), "{r}");
     let pins = b["pins"].as_array().unwrap();
     assert_eq!(pins.len(), 2, "{r}");
