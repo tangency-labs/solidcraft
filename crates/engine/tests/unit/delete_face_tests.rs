@@ -439,9 +439,12 @@ fn some_or_all_corner_rounds_of_a_pocket_or_boss_come_off_before_a_later_round()
 }
 
 /// One corner round between two walls 6 thick and 20 high on a 100 x 80 x 3 plate, with a later R3
-/// round along the floor and another, R2, along the top edge of one wall, both ending in it. It
-/// came off with a ridge of the old round left in the corner (#38572). It is refused, or leaves
-/// the part as it is without it: never a body that still holds part of the round.
+/// round along the floor and another, R2, along the top edges of both walls (the pick follows the
+/// chain round the corner), both ending in it. It came off with a ridge of the old round left in
+/// the corner (#38572), and extending the neighbours leaves its top 2 mm. It is refused, or leaves
+/// the part as it is without it: never a body that still holds part of the round. Along the top
+/// the edges, 47 and 40 long, turn an inner corner of the walls, where the two rounds run on past
+/// each other's edge into the wall: what they share there is taken off once more, not once less.
 #[test]
 fn a_round_two_later_rounds_end_in_leaves_no_part_of_itself() {
     let mut s = crate::session();
@@ -455,8 +458,8 @@ fn a_round_two_later_rounds_end_in_leaves_no_part_of_itself() {
     assert_eq!(picks.len(), 1);
     match s.execute("face.delete", &json!({"body": "Part", "faces": picks})) {
         Ok(_) => {
-            let sharp = 100.0 * 80.0 * 3.0 + 100.0 * 6.0 * 20.0 + 6.0 * 40.0 * 20.0 + rounds(3.0, 87.0, 1.0) - rounds(2.0, 47.0, 0.0);
-            is_part(&mut s, sharp, 17, "healed");
+            let sharp = 100.0 * 80.0 * 3.0 + 100.0 * 6.0 * 20.0 + 6.0 * 40.0 * 20.0 + rounds(3.0, 87.0, 1.0) - rounds(2.0, 87.0, -1.0);
+            is_part(&mut s, sharp, 18, "healed");
         }
         Err(e) => assert!(e.to_string().contains("the corner of a round made after it"), "{e}"),
     }
