@@ -100,7 +100,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::consumed::{plane, Plane};
 use super::p1::OffsetExecutive;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::Result;
+use crate::error::offset::{LoopCrossing, OffsetFailure};
+use crate::error::{Failure, Result};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
@@ -324,7 +325,7 @@ fn clipped_plane_rails(
 
 /// The face beyond edge use `u` of face `p`, where its edge lies on `p` and that one other
 /// face only.
-fn neighbour(b: &Brep, p: FaceId, u: EdgeuseId) -> Result<Option<(EdgeId, FaceId)>> {
+pub(super) fn neighbour(b: &Brep, p: FaceId, u: EdgeuseId) -> Result<Option<(EdgeId, FaceId)>> {
     let Some(e) = eu::edge(b, u)? else {
         return Ok(None);
     };
@@ -698,6 +699,23 @@ pub(super) fn rails(
         };
         if e1 == e2 || f1 == f2 || unmoved.contains(&f1) || unmoved.contains(&f2) {
             continue;
+        }
+        // (solidcraft#37004) one of its corners is reentrant
+        if !k.short_walls.left_alone() && super::short_wall::closes(k, b, p, [ua, ub], d, parallel)?
+        {
+            k.short_walls.note();
+            return Ok(Some(Eliminated::Mated([e1, e2])));
+        }
+        // (solidcraft#37123) a piece of the hole's wall that no edge leads to
+        if let Some(side) = super::short_wall::cut_open(k, b, p, [ua, ub], d, parallel, unmoved)? {
+            return Err(Failure::new(
+                "offset::offset_executive::short_wall",
+                OffsetFailure::LoopsCross {
+                    face: Some(side),
+                    crossing: LoopCrossing::ComesApartAroundHole,
+                },
+            )
+            .into_error());
         }
         let (Some(strip), Some(n1), Some(n2)) = (plane(b, p)?, plane(b, f1)?, plane(b, f2)?) else {
             let Some(ridge) = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)? else {
