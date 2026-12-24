@@ -1146,10 +1146,11 @@ fn edge_has_single_face(b: &Brep, e: EdgeId) -> Result<bool> {
 
 /// Not upstream (tangency-labs/solidcraft#37410): whether `v`, left alone in a loop of its own
 /// when the slit it ended was removed, can be deleted with that loop: its face has an edge loop
-/// too. Where the vertex's loop is the face's outer one (the slit was the outer loop until the
-/// kept surface's own seam went in as another), the edge loop takes its place first: the only
-/// one, or of several the only one with the face on both sides of an edge of it, the seam. Where
-/// that names no loop the vertex stays.
+/// too, and the vertex's loop is the face's outer one (the slit was the outer loop until the kept
+/// surface's own seam went in as another), which bounds no area. The edge loop takes its place
+/// first: the only one, or of several the only one with the face on both sides of an edge of it,
+/// the seam. Where that names no loop the vertex stays. So does one in an inner loop: such a face
+/// is valid, and the bodies saved with one are rebuilt with it.
 fn lone_vertex_can_go(brep: &mut Brep, v: VertexId) -> Result<bool> {
     if !vertex::is_loop_vertex(brep, v)? {
         return Ok(false);
@@ -1163,6 +1164,9 @@ fn lone_vertex_can_go(brep: &mut Brep, v: VertexId) -> Result<bool> {
     let (Some(own), Some(fu)) = (loopuse::loop_(brep, lu)?, loopuse::faceuse(brep, lu)?) else {
         return Ok(false);
     };
+    if loopuse::orientation(brep, lu)? != OrientType::Same {
+        return Ok(false);
+    }
     let Some(face) = eu::faceuse_face(brep, fu)? else {
         return Ok(false);
     };
@@ -1172,12 +1176,6 @@ fn lone_vertex_can_go(brep: &mut Brep, v: VertexId) -> Result<bool> {
         if l != own && !loopuse::is_vertex_loopuse(brep, side)? {
             edge_loops.push((side, mate));
         }
-    }
-    if edge_loops.is_empty() {
-        return Ok(false);
-    }
-    if loopuse::orientation(brep, lu)? != OrientType::Same {
-        return Ok(true);
     }
     if edge_loops.len() > 1 {
         let mut with_seam = Vec::new();
@@ -1200,6 +1198,60 @@ fn lone_vertex_can_go(brep: &mut Brep, v: VertexId) -> Result<bool> {
         p4::move_loopuse_to_front(brep, x, OP)?;
     }
     Ok(true)
+}
+
+/// Not upstream (tangency-labs/solidcraft#37410): whether `brep`, a boolean's result, has the
+/// surface of one ball in more pieces than its shape asks for, and one of those pieces rests on a
+/// pole a merge placed ([`crate::surface::sphere::Sphere::set_pole_placed`]): an edge lies between
+/// two faces of one sphere, which run smoothly into each other there and are no single face with
+/// its seam. Such a body is sound, and the merges stopped where another way of taking the
+/// latitudes may not.
+///
+/// A ball in pieces no pole was placed in is not meant: there the merges go as they always went.
+///
+/// # Errors
+///
+/// Those of reading the B-rep's edges and faces.
+pub fn ball_left_in_pieces(brep: &Brep) -> Result<bool> {
+    let sphere_of = |f: FaceId| -> Result<Option<&crate::surface::sphere::Sphere>> {
+        Ok(
+            match brep
+                .face(f)?
+                .surface
+                .as_ref()
+                .map(crate::surface::surface::Surface::kind)
+            {
+                Some(crate::surface::surface::SurfaceKind::Sphere(s)) => Some(&**s),
+                _ => None,
+            },
+        )
+    };
+    let mut placed = false;
+    for &f in brep.face_list() {
+        placed |= sphere_of(f)?.is_some_and(|s| s.pole_placed);
+    }
+    if !placed {
+        return Ok(false);
+    }
+    let tol = crate::geom::tol::ZONE_TOL_3D;
+    for e in brep_edges(brep)? {
+        let between = edge::faces(brep, e, None)?;
+        let [f, g] = between[..] else {
+            continue;
+        };
+        let (Some(a), Some(b)) = (sphere_of(f)?, sphere_of(g)?) else {
+            continue;
+        };
+        let apart = a
+            .base()
+            .position()
+            .origin()
+            .distance(b.base().position().origin());
+        if (a.pole_placed || b.pole_placed) && apart + (a.radius() - b.radius()).abs() <= tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Remove topological intersection edges and redundant vertices. `check_all_edges`

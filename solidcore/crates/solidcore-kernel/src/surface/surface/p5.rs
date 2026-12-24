@@ -1632,6 +1632,9 @@ struct CoverCoincident {
     /// `pOptSTEPDomain`: the covered domain projected onto the covering surface, in STEP
     /// coordinates, when asked for.
     step_domain: Option<Extent2d>,
+    /// The poles that domain reaches only because they were placed in it
+    /// ([`super::p3::CoverCoincident::placed_poles`]).
+    placed_poles: Extent1d,
 }
 
 /// `cover->CoverCoincidentSurface(covered, tol, bSuccess, rdMaxDist, &covered_domain
@@ -1676,6 +1679,7 @@ fn cover_coincident_surface<O: SolutionObject>(
         } else {
             None
         },
+        placed_poles: r.placed_poles,
     })
 }
 
@@ -1813,6 +1817,19 @@ fn try_cover<O: SolutionObject>(
     // (upstream's sOtherSTEPDomain is default constructed when none is written)
     let other_step = r.step_domain.unwrap_or_else(Extent2d::new);
     let merged_step = this_step.union(&other_step);
+    // Not upstream (tangency-labs/solidcraft#37410): a pole placed in the covered domain that the
+    // covering face did not reach itself is what the merged face rests on: the sphere says so.
+    let own = this_step.v_interval();
+    let placed = r.placed_poles;
+    if !placed.has_negative_length()
+        && [placed.min(), placed.max()]
+            .into_iter()
+            .any(|pole| !own.contains_value(pole, EFF_ZERO_SQRT))
+    {
+        if let SurfaceKind::Sphere(sphere) = cover.kind_mut() {
+            sphere.set_pole_placed(true);
+        }
+    }
     match cover.convert_domain_from_step_to_nurbs(k, &merged_step) {
         Ok(d) => {
             st.merged = Some(d);

@@ -312,6 +312,12 @@ fn settling<T>(
 /// only where it stands, and else the first, with its failure's words and code for
 /// [`take_failure_detail`] and [`take_failure_code`].
 ///
+/// A first answer that stands is tried again too where its last boolean left the face of one ball
+/// in pieces and rests on a pole a merge had to place
+/// ([`solidcore::boolean::merge::p1::ball_left_in_pieces`], tangency-labs/solidcraft#37410): the
+/// merges stopped there for the same rounding. The second answer is then returned only where it
+/// stands and left none.
+///
 /// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     struct Restore(bool);
@@ -321,7 +327,11 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
         }
     }
     let first = attempt();
-    if latitude_from_axis() || stands(&first) {
+    if latitude_from_axis() {
+        return first;
+    }
+    let first_stands = stands(&first);
+    if first_stands && !ball_in_pieces() {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
@@ -329,12 +339,23 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
         let _restore = Restore(LATITUDE_FROM_AXIS.with(|l| l.replace(true)));
         attempt()
     };
-    if stands(&second) {
+    if !(first_stands && ball_in_pieces()) && stands(&second) {
         return second;
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// Says whether the boolean that ran last on this thread left a ball in pieces
+/// ([`settling_latitudes`]).
+pub(crate) fn note_ball_in_pieces(is: bool) {
+    BALL_IN_PIECES.with(|b| b.set(is));
+}
+
+/// What [`note_ball_in_pieces`] was told last.
+fn ball_in_pieces() -> bool {
+    BALL_IN_PIECES.with(Cell::get)
 }
 
 /// Whether this thread's booleans take every latitude on a sphere from the distance to its axis
@@ -757,6 +778,8 @@ thread_local! {
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// Whether this thread's booleans are a second try ([`settling_latitudes`]).
     static LATITUDE_FROM_AXIS: Cell<bool> = const { Cell::new(false) };
+    /// Whether the last boolean on this thread left a ball in pieces ([`note_ball_in_pieces`]).
+    static BALL_IN_PIECES: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());

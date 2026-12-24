@@ -268,10 +268,13 @@ pub struct Sphere {
     /// Not upstream (solidcraft#37283): whether [`Sphere::step_inversion`] takes every point's
     /// latitude from its distance to the axis ([`Sphere::set_latitude_from_axis`]).
     pub(crate) latitude_from_axis: bool,
+    /// Not upstream (solidcraft#37410): whether a face on this sphere reaches a pole only because
+    /// a merge placed the pole there ([`Sphere::set_pole_placed`]).
+    pub(crate) pole_placed: bool,
 }
 
-/// The derived form, with `latitude_from_axis` only where it is set: it says how an operation
-/// reads the sphere, not which sphere it is.
+/// The derived form, with `latitude_from_axis` and `pole_placed` only where they are set: they
+/// say what an operation does with the sphere, not which sphere it is.
 impl std::fmt::Debug for Sphere {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Sphere");
@@ -280,6 +283,9 @@ impl std::fmt::Debug for Sphere {
             .field("inside_out", &self.inside_out);
         if self.latitude_from_axis {
             s.field("latitude_from_axis", &true);
+        }
+        if self.pole_placed {
+            s.field("pole_placed", &true);
         }
         s.finish()
     }
@@ -330,6 +336,7 @@ impl Sphere {
             radius: UNDEF_DOUBLE,
             inside_out: false,
             latitude_from_axis: false,
+            pole_placed: false,
         }
     }
 
@@ -396,6 +403,7 @@ impl Sphere {
             radius,
             inside_out: opts.inside_out,
             latitude_from_axis: false,
+            pole_placed: false,
         })
     }
 
@@ -602,6 +610,7 @@ impl Sphere {
             radius,
             inside_out: read.inside_out,
             latitude_from_axis: false,
+            pole_placed: false,
         };
         sphere.rebuild_polar_converter(k)?;
         sphere.sync_domain_with_converters();
@@ -637,6 +646,21 @@ impl Sphere {
     /// on its own copies of the operands and takes it off the result.
     pub const fn set_latitude_from_axis(&mut self, on: bool) {
         self.latitude_from_axis = on;
+    }
+
+    /// Not upstream (solidcraft#37410): records with `on` that a face merged onto this sphere
+    /// reaches one of its poles only because the cover (`pole_reach`) placed the pole in the other
+    /// face's domain: neither the face the sphere came with nor the points dropped on it reached
+    /// that far. A boolean sets it on the sphere it keeps, for the operation to read
+    /// ([`crate::boolean::merge::p1::ball_left_in_pieces`]) and take off its result.
+    pub const fn set_pole_placed(&mut self, on: bool) {
+        self.pole_placed = on;
+    }
+
+    /// Whether a face on this sphere rests on a placed pole ([`Sphere::set_pole_placed`]).
+    #[must_use]
+    pub const fn pole_placed(&self) -> bool {
+        self.pole_placed
     }
 
     /// The `SmSurfOfRevolution` base object.
@@ -3674,6 +3698,8 @@ impl crate::geom::content::Content for Sphere {
             radius,
             inside_out,
             latitude_from_axis,
+            // (how a merge found the face's domain, which the domain itself says)
+            pole_placed: _,
         } = self;
         d.tag(0x5F);
         base.content(d)?;
