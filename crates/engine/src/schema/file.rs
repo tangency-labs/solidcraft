@@ -2038,7 +2038,8 @@ pub struct OpenedFile {
     pub errors: usize,
     /// The bodies the file made, by name.
     pub bodies: Vec<String>,
-    /// What the reading could not carry over.
+    /// What the reading could not carry over, then each part SMLib's check of the parts finds
+    /// needs repair (when the session waits for that check).
     pub warnings: Vec<String>,
     /// The component made for the file (its id); it is the one being worked in.
     pub component: u64,
