@@ -2848,7 +2848,8 @@ fn compact_refused_trim(
 ///
 /// It runs while a boolean's cleanup tests two faces for a cover that grows no tolerance
 /// (`Caches::refit_raising_trims`), and while a boolean runs on an edge whose tolerance is
-/// above [`LOOSE_EDGE`] (`Caches::refit_loose_trims`; tangency-labs/solidcraft#26422): a
+/// above [`LOOSE_EDGE`] (`Caches::refit_loose_trims`; tangency-labs/solidcraft#26422), and
+/// where the raise would take the edge past a limit ([`raise_leaves_a_limit`]): any other
 /// trim built outside a boolean (a read, a transform, an offset) is fitted once, as before.
 /// Fitted at the edge's own tolerance, a trim lies up to that tolerance from the edge, and
 /// `SetUVTrimCurve` raises the edge to twice its distance: each further trim of a loose edge,
@@ -2883,8 +2884,10 @@ fn refit_raising_trim(
     let Some(e) = edge(b, eu)? else {
         return Ok(created);
     };
-    let loose = k.caches.refit_loose_trims.get() && b.edge(e)?.tolerance > LOOSE_EDGE;
-    if !k.caches.refit_raising_trims.get() && !loose {
+    let tol = b.edge(e)?.tolerance;
+    let loose = k.caches.refit_loose_trims.get() && tol > LOOSE_EDGE;
+    let refused = raise_leaves_a_limit(b, tol, 2.0 * created.max_dist_to_surf);
+    if !k.caches.refit_raising_trims.get() && !loose && !refused {
         return Ok(created);
     }
     if b.edge(e)?.tolerance >= 2.0 * created.max_dist_to_surf {
@@ -3073,6 +3076,37 @@ pub fn trim_raise_distance(
         return Ok(distance);
     };
     Ok(if covers(bound, tol)? { 0.0 } else { distance })
+}
+
+/// Not upstream (#37063): `raise_by`, the distance the trim `trim` put on `eu` raises its edge to
+/// cover, or `0` where that raise takes the edge past a limit ([`raise_leaves_a_limit`]) and
+/// still does not cover the trim, seen farther from the edge's curve than the raised tolerance.
+/// An offset puts a face's trim from before the move on with the edge's new curve, and drops it
+/// again from the curve once the face has its new surface: the raise covers neither.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; the kernel's unported and cancelled statuses.
+pub fn raise_that_covers(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    raise_by: f64,
+) -> Result<f64> {
+    let Some(e) = edge(b, eu)? else {
+        return Ok(raise_by);
+    };
+    let raised = 2.0 * raise_by;
+    if !raise_leaves_a_limit(b, b.edge(e)?.tolerance, raised) {
+        return Ok(raise_by);
+    }
+    let seen = sampled_trim_gap(k, b, eu, trim)?;
+    Ok(if seen.is_some_and(|gap| gap > raised) {
+        0.0
+    } else {
+        raise_by
+    })
 }
 
 /// Not upstream: whether raising an edge of `b` from `tolerance` to `raised` takes it past a limit

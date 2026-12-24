@@ -1169,6 +1169,9 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
                         raise_by = max_dist;
                     }
                 }
+                // (#37063: nor is an edge raised past what the check accepts for a trim the
+                // raise does not cover)
+                raise_by = eu3::raise_that_covers(k, self.brep(arena), u, &c, raise_by)?;
                 eu::UvTrimCurveArg::New(Box::new(c))
             }
             None => eu::UvTrimCurveArg::Null,
