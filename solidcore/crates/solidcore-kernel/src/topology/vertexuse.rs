@@ -2383,9 +2383,8 @@ mod tests {
         assert!(surface.evaluate_point(&k, uv).unwrap().distance(beside) < 1e-12);
         let (near, direction) = is_singularity(&k, &surface, uv, APPROX_TOL_3D).unwrap();
         assert!(near && direction == SurfParamType::U, "{direction:?}");
-        let clear = |direction, point, tol| {
-            is_clear_of_pole(&k, &surface, direction, point, tol).unwrap()
-        };
+        let clear =
+            |direction, point, tol| is_clear_of_pole(&k, &surface, direction, point, tol).unwrap();
         assert!(clear(direction, beside, 1e-5));
         assert!(!clear(direction, beside, 3e-5));
         assert!(!clear(direction, apex, 1e-5));

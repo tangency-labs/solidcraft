@@ -1157,8 +1157,7 @@ mod tests {
         let q = c * c - m * m * s * s;
         let (e, f) = (Vec3::X, Vec3::new(0.0, c, -s));
         let apex = Point3::new(30.0, 20.0, 20.0);
-        let centre =
-            apex - Vec3::new(0.0, s, c) * depth + f * (depth * s * c * (1.0 + m * m) / q);
+        let centre = apex - Vec3::new(0.0, s, c) * depth + f * (depth * s * c * (1.0 + m * m) / q);
         let (major, minor) = (depth * m / q, depth * m / det::sqrt(q));
         for side in [1.0, -1.0] {
             let seam = e * side;
@@ -1194,9 +1193,8 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let exact = |tol: f64| {
-                exact_uv_curve(&k, &surface, &domain, &section, &whole, tol).unwrap()
-            };
+            let exact =
+                |tol: f64| exact_uv_curve(&k, &surface, &domain, &section, &whole, tol).unwrap();
             let uv = exact(ZONE_TOL_3D).unwrap_or_else(|| panic!("{side}: no exact UV curve"));
             let gap = lift_gap(&k, &surface, &section, &uv);
             assert!((1e-9..1e-7).contains(&gap), "{side}: {gap} off the curve");
@@ -1234,7 +1232,9 @@ mod tests {
         let k = Kernel::default();
         let whole = Extent1d::from_min_max(0.0, 1.0);
         for (s, d, c) in &cone_sections(&k, 0.01, 0.1) {
-            assert!(exact_uv_curve(&k, s, d, c, &whole, ZONE_TOL_3D).unwrap().is_none());
+            assert!(exact_uv_curve(&k, s, d, c, &whole, ZONE_TOL_3D)
+                .unwrap()
+                .is_none());
             // two lines down the cone in one plane with the axis, joined at the apex
             let apex = CPoint::new(30.0, 20.0, 20.0, 1.0);
             let foot = |x: f64| CPoint::new(30.0 + x, 20.0, 4.0, 1.0);
@@ -1245,7 +1245,9 @@ mod tests {
             )
             .unwrap();
             let over = Curve::from(BSplineCurve::from_nurb(n, 3, false));
-            assert!(exact_uv_curve(&k, s, d, &over, &whole, ZONE_TOL_3D).unwrap().is_none());
+            assert!(exact_uv_curve(&k, s, d, &over, &whole, ZONE_TOL_3D)
+                .unwrap()
+                .is_none());
         }
     }
 
@@ -1261,9 +1263,11 @@ mod tests {
         let (s, domain) = cylinder(&k);
         let curve = degree_zero_curve();
         let interval = Extent1d::from_min_max(0.0, 1.0);
-        assert!(exact_uv_curve(&k, &s, &domain, &curve, &interval, ZONE_TOL_3D)
-            .unwrap()
-            .is_none());
+        assert!(
+            exact_uv_curve(&k, &s, &domain, &curve, &interval, ZONE_TOL_3D)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

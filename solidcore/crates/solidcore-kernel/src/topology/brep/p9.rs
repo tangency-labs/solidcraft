@@ -24,8 +24,8 @@
 //! errors that have no upstream status (unported, stale id, pending preparation, any
 //! port invariant such as B-rep cache owner/handle resolution) instead of treating them
 //! as a missed ray; so does its `SmBrep::RayFire` fallback.
-//! Not upstream (#34987): where its rays at the edges all fail, it fires at a point inside
-//! each face before it gives up.
+//! Not upstream (#34987): a ray that meets a vertex answers only where no other does, and
+//! where the rays at the edges all fail, it fires at points inside the faces before it gives up.
 //! Part 1's `add_*_record` appends a face, edge or vertex to its owning list at
 //! allocation; native `PostInsert`s later, with no same-kind allocation in between,
 //! so the list order matches, but a record allocated before a dependency error stays
@@ -177,9 +177,9 @@ pub fn find_infinite_region(
     shell: Option<ShellId>,
     bbox: Option<&crate::geom::extent3d::Extent3d>,
 ) -> Result<Option<RegionId>> {
-    use crate::intersect::point_class::PointClassification;
+    use crate::intersect::point_class::{PointClassType, PointClassification};
     use crate::topology::brep_cache::CacheObject;
-    use crate::topology::face::p2::calculate_an_internal_point_snapshot;
+    use crate::topology::face::p2::interior_line_samples;
     use crate::topology::shell::{ShellRayInput, ShellRayState};
     let brep_id = query.identity().brep_id;
     let mut shell_to_test = shell;
@@ -389,10 +389,27 @@ pub fn find_infinite_region(
             }
             direction = ray_direction(direction)?;
             // (the rays solve on one cache: nothing edits the B-rep in between)
-            let mut fire = |b: &mut Brep, start: Point3, direction: Vec3| {
-                brep_ray_fire(k, query, b, start, direction, tolerance, &mut state)
+            // Not upstream (#34987): a ray that meets a vertex gives the region its edges vote
+            // for, each from its own two faces, and a ray passes the vertex by up to the
+            // tolerance. On a cone's tip 2e-5 high that is half the body, and the vote named
+            // its inside. The other rays answer first.
+            let mut at_vertex = None;
+            let mut fire = |b: &mut Brep, start: Point3, direction: Vec3, face_only: bool| {
+                let Some(hit) = brep_ray_fire(k, query, b, start, direction, tolerance)? else {
+                    return Ok(false);
+                };
+                let class = hit.intersection.point_class();
+                if class == PointClassType::Vertex {
+                    at_vertex.get_or_insert(hit.region);
+                    return Ok(false);
+                }
+                if face_only && class != PointClassType::Face {
+                    return Ok(false);
+                }
+                state.region = hit.region;
+                Ok::<bool, SolidError>(true)
             };
-            if !fire(b, ray_start, direction)? {
+            if !fire(b, ray_start, direction, false)? {
                 // Native retries use edges[0], not the closest sampled edge.
                 let edge_id = *required(edges.first(), "missing first ray edge")?;
                 let record = b.edge(edge_id)?;
@@ -401,29 +418,30 @@ pub fn find_infinite_region(
                     required(record.curve.as_ref(), "ray target edge without curve")?.clone();
                 let interval = record.interval;
                 let point = curve.evaluate_point(k, interval.evaluate(0.789))?;
-                if !fire(b, ray_start, point - ray_start)? {
+                if !fire(b, ray_start, point - ray_start, false)? {
                     let point = curve.evaluate_point(k, interval.evaluate(0.189))?;
                     let start = bounds.min() - (bounds.max() - bounds.min()) * 0.5;
-                    if !fire(b, start, point - start)? {
+                    if !fire(b, start, point - start, false)? {
                         // Not upstream (#34987): an edge that turns within a few tolerances,
-                        // the rim of a cone's tip 2e-5 high, is grazed by every ray at it
+                        // the rim of such a tip, is grazed by every ray at it
                         // (`ray_grazes_edge`). The rays at the faces' insides are left.
                         let faces = b.face_list().to_vec();
                         let mut found = false;
                         'faces: for face in faces {
-                            let inside = calculate_an_internal_point_snapshot(k, b, face);
-                            let Some(point) = crate::query::face::p1::probe(inside)? else {
-                                continue;
-                            };
-                            for start in [ray_start, start] {
-                                if fire(b, start, point - start)? {
-                                    found = true;
-                                    break 'faces;
+                            let inside = interior_line_samples(k, b, face, 0.45);
+                            let inside = crate::query::face::p1::probe(inside)?;
+                            for point in inside.unwrap_or_default() {
+                                for start in [ray_start, start] {
+                                    if fire(b, start, point - start, true)? {
+                                        found = true;
+                                        break 'faces;
+                                    }
                                 }
                             }
                         }
                         if !found {
-                            return Err(failure(TopologyFailure::RayFoundNoRegion));
+                            state.region = at_vertex
+                                .ok_or_else(|| failure(TopologyFailure::RayFoundNoRegion))?;
                         }
                     }
                 }
@@ -543,27 +561,19 @@ fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
 }
 
 /// `this->RayFire(start, direction, tolerance, pRegion, sPC)` (unit `topology.brep_p2`)
-/// on `query`'s cache: `Ok(true)` with the region in `state` on success, `Ok(false)` on
-/// an ordinary failure (the caller tries its next ray). Errors with no upstream status
-/// propagate, as for the shell ray fires. The intersection is not read
-/// after the ray fires, so `state.classification` stays as it was.
-fn brep_ray_fire<O>(
+/// on `query`'s cache: the hit with its region on success, `None` on an ordinary failure
+/// (the caller tries its next ray). Errors with no upstream status propagate, as for the
+/// shell ray fires.
+fn brep_ray_fire(
     k: &Kernel,
     query: &BrepQuery<'_>,
     b: &mut Brep,
     start: Point3,
     direction: Vec3,
     tolerance: f64,
-    state: &mut crate::topology::shell::ShellRayState<O>,
-) -> Result<bool> {
+) -> Result<Option<crate::topology::brep::p2::RayFireResult>> {
     let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
-    match crate::error::native_failure(fired)? {
-        Some(hit) => {
-            state.region = hit.region;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+    crate::error::native_failure(fired)
 }
 
 fn ray_direction(direction: Vec3) -> Result<Vec3> {
