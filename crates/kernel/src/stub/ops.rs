@@ -1496,6 +1496,14 @@ pub fn split_body_not_continued(_body: &Body, _sheet: &Body, _face: usize) -> Re
     Ok(None)
 }
 
+/// Where a plane crosses a place at which a body touches itself: never asked in the stub build.
+///
+/// # Errors
+/// None: `None` in the stub build.
+pub fn touch_on_plane(_body: &Body, _plane: &Plane) -> Result<Option<Vec3>> {
+    Ok(None)
+}
+
 /// A surface body split by the complete bounded surface body `sheet` into its connected regions,
 /// each region its own body: the faces are cut where the sheet's faces meet them, as they are
 /// and never extended, as `trim_sheet_keep` cuts them. Every region is kept, so together the
