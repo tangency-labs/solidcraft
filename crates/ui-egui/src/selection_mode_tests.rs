@@ -286,9 +286,15 @@ fn hovering_in_the_features_mode_does_not_name_a_body_nobody_named() {
         set_mode(&mut h, PickMode::Features);
         h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
         h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm"})).unwrap();
+        // Exact names of the cut can already be resolved when its evaluation is cached. An in-place
+        // Move keeps its naming history instead of detaching it for the cache, so the hover meets a
+        // genuinely unnamed body while the hole stays the wall's maker.
+        h.app.run("solid.move", json!({"bodies": ["Base"], "translate": [1, 0, 0]})).unwrap();
         let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
         crate::timeline::finish_naming();
-        (h, ids[0], ids[1])
+        // The body's own feature is the one that last changed it; the hole still made the wall.
+        let block = crate::open_meshing::session_world(&h.app.session).body("Base").unwrap().feature;
+        (h, block, ids[1])
     };
     // The hole's wall, found on another plate, so nobody asks these for their names.
     let (twin, _, made) = plate();
@@ -297,7 +303,7 @@ fn hovering_in_the_features_mode_does_not_name_a_body_nobody_named() {
         .iter()
         .position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(made))
         .expect("the hole's wall");
-    let wall = Hit::Face { body: "Base".into(), index, point: Vec3::new(34.0, 20.0, 5.0) };
+    let wall = Hit::Face { body: "Base".into(), index, point: Vec3::new(35.0, 20.0, 5.0) };
     let named = |h: &Harness| face_names_ready(crate::open_meshing::session_world(&h.app.session).body("Base").unwrap()).is_some();
 
     let (mut h, _, hole) = plate();

@@ -38,6 +38,7 @@ use crate::error::{Result, SolidError};
 use crate::eval::{Curve as Record, Curve2 as Record2, Frame};
 use crate::geom::axis2_placement::{axes_are_orthonormal, Axis2Placement};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
+use crate::geom::tol::scaled_zero2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
@@ -402,17 +403,8 @@ pub fn record_of(k: &Kernel, c: &Curve, interval: &Extent1d) -> Result<RecordCur
     match c.kind() {
         CurveKind::Line(l) => {
             let can = l.canonical();
-            let (mut s0, mut s1) = (
-                c.convert_t_from_nurbs_to_step(k, lo)?,
-                c.convert_t_from_nurbs_to_step(k, hi)?,
-            );
-            let mut v = can.vector;
-            // a line whose parameter runs against its vector over the edge: the vector
-            // reversed, the parameters negated, so the record's interval increases
-            if s0 > s1 {
-                (s0, s1) = (-s0, -s1);
-                v = -v;
-            }
+            let ([s0, s1], down) = line_record_interval(k, c, lo, hi)?;
+            let v = if down { -can.vector } else { can.vector };
             if !(s0.is_finite() && s1.is_finite() && s1 > s0) {
                 return Err(bad("a line's parameters over the edge are not increasing"));
             }
@@ -490,6 +482,72 @@ pub fn record_of(k: &Kernel, c: &Curve, interval: &Extent1d) -> Result<RecordCur
     })
 }
 
+/// A line's interval in the record over its kernel interval `[lo, hi]` ([`record_of`]): the
+/// STEP parameters of the ends (`ConvertTFromNURBSToSTEP`), negated where they run down (a line
+/// whose parameter runs against its vector over the edge, `true`), so the interval increases.
+fn line_record_interval(k: &Kernel, c: &Curve, lo: f64, hi: f64) -> Result<([f64; 2], bool)> {
+    let (s0, s1) = (
+        c.convert_t_from_nurbs_to_step(k, lo)?,
+        c.convert_t_from_nurbs_to_step(k, hi)?,
+    );
+    Ok(if s0 > s1 {
+        ([-s0, -s1], true)
+    } else {
+        ([s0, s1], false)
+    })
+}
+
+/// An edge's parameter as the record holds it ([`record_of`]) against the kernel's: the
+/// record's interval and the map from a record parameter to the kernel's.
+///
+/// Only a line's two differ: the record's is its STEP parameter (negated where it runs down the
+/// edge), the kernel's its NURB parameter, an affine map of it. A conic's record parameter is
+/// the kernel's (its NURBS form's), and a spline's is too, its interval's ends moved onto the
+/// knots within their rounding as [`record_of`] moves them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecordParameters {
+    /// The edge's interval in the record's parameter, as [`record_of`] writes it.
+    pub interval: [f64; 2],
+    /// On a line, whether the record's parameter is its STEP parameter negated; `None` on
+    /// every other curve.
+    line_down: Option<bool>,
+}
+
+impl RecordParameters {
+    /// The record's parameters of the edge curve `c` over `interval` (its kernel parameter).
+    ///
+    /// # Errors
+    /// Those of [`record_of`].
+    pub fn of(k: &Kernel, c: &Curve, interval: &Extent1d) -> Result<Self> {
+        let record = record_of(k, c, interval)?;
+        let line_down = match c.kind() {
+            crate::curve::curve::CurveKind::Line(_) => {
+                Some(line_record_interval(k, c, interval.min(), interval.max())?.1)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            interval: record.interval,
+            line_down,
+        })
+    }
+
+    /// The kernel parameter of record parameter `s` on `c` (the curve [`Self::of`] read): on a
+    /// line its NURB parameter (`ConvertTFromSTEPToNURBS` of `s`, or of `-s` where the record
+    /// negates it), elsewhere `s`. A line's map is affine and rounds: taken back to the record
+    /// (`ConvertTFromNURBSToSTEP`) it gives `s` to a few ulps of the interval, exactly where the
+    /// interval's ends and lengths are powers of two.
+    ///
+    /// # Errors
+    /// Those of the line's conversion.
+    pub fn kernel(&self, k: &Kernel, c: &Curve, s: f64) -> Result<f64> {
+        match self.line_down {
+            Some(down) => c.convert_t_from_step_to_nurbs(k, if down { -s } else { s }),
+            None => Ok(s),
+        }
+    }
+}
+
 /// The B-spline a curve is (every kernel line, conic and spline is one, its NURB made on a
 /// copy where it has none yet); `None` for the curves that are not.
 pub(crate) fn b_spline_part<'c>(k: &Kernel, c: &'c Curve) -> Result<Option<Cow<'c, BSplineCurve>>> {
@@ -557,7 +615,10 @@ fn spline_record(c: &BSplineCurve) -> Result<Record> {
 /// edge's record interval), so the knots are mapped affinely from one onto the other (copied
 /// as they are where the two are the same, the knots at the trim's ends set to `to`'s where
 /// they are `from`'s), without the control points whose basis function has no support (as
-/// [`spline_record`]); the points are scaled by `scale` in u and v (the record's parameters
+/// [`spline_record`]). Leaving those out can end the trim a hair inside its edge (a last span
+/// shorter than the scaled zero of its end knots is one knot to the kernel's fix-up): an end
+/// that close to the edge's is the edge's, so the pcurve covers the edge's whole interval, its
+/// points the same. The points are scaled by `scale` in u and v (the record's parameters
 /// of a plane face, distances along its unit axes, are its kernel parameters times its
 /// scales; `[1, 1]` elsewhere, copied).
 ///
@@ -584,13 +645,22 @@ pub fn record_trim(
     if !(f1 > f0 && t1 > t0) {
         return Err(bad("an interval has no length"));
     }
-    let knots: Vec<f64> = if (f0, f1) == (t0, t1) {
-        nurb.knots().to_vec()
-    } else {
+    let mut knots = nurb.knots().to_vec();
+    let one = scaled_zero2(&f0, &f1);
+    let (p, n) = (nurb.degree(), nurb.cpts().len());
+    if let (Some(&lo), Some(&hi)) = (knots.get(p), knots.get(n)) {
+        if lo > f0 && lo - f0 < one {
+            knots.iter_mut().take(p + 1).for_each(|t| *t = t.min(f0));
+        }
+        if hi < f1 && f1 - hi < one {
+            knots.iter_mut().skip(n).for_each(|t| *t = t.max(f1));
+        }
+    }
+    if (f0, f1) != (t0, t1) {
         let s = (t1 - t0) / (f1 - f0);
-        nurb.knots()
-            .iter()
-            .map(|&t| {
+        knots = knots
+            .into_iter()
+            .map(|t| {
                 if t == f0 {
                     t0
                 } else if t == f1 {
@@ -599,8 +669,8 @@ pub fn record_trim(
                     t0 + (t - f0) * s
                 }
             })
-            .collect()
-    };
+            .collect();
+    }
     let [su, sv] = scale;
     let same = su == 1.0 && sv == 1.0;
     let polynomial = nurb.cpts().iter().all(|p| p.w == NOW || p.w == 1.0);

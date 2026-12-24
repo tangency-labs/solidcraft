@@ -316,6 +316,8 @@ pub struct Panel<'a> {
     pub ok: &'a str,
     pub cancel: &'a str,
     pub reset_scroll: bool,
+    /// The body keeps its own bar at the top, so content isn't faded out there.
+    pub pinned_top: bool,
     pub joined: Option<super::DockEdges>,
     pub grow_key: Option<egui::Id>,
 }
@@ -494,6 +496,39 @@ impl<'a> Panel<'a> {
             .resizable(false)
             .frame(host.edge_frame(egui::Color32::TRANSPARENT))
             .show(ui, add)
+    }
+
+    /// A contextual environment's card (Sketch, Assemble, Form): its body rows above, and
+    /// Cancel and Finish as one wide pair pinned at the foot, or at the top where the person
+    /// keeps dialog buttons there. `body` draws the rows; returns the Cancel and Finish buttons
+    /// and the height the card's content takes.
+    pub fn environment_card(
+        ui: &mut Ui,
+        key: &'static str,
+        cancel: &str,
+        finish: &str,
+        body: impl FnOnce(&mut Ui),
+    ) -> (egui::Response, egui::Response, f32) {
+        let at_top = DialogButtons::current(ui.ctx()) == DialogButtons::Top;
+        let pair = |ui: &mut Ui| super::wide_secondary_and_primary(ui, cancel, finish);
+        let ((cancel_button, finish_button), footer) = if at_top {
+            (pair(ui), 0.0)
+        } else {
+            let footer = Self::pinned_footer(ui, key, 1, pair);
+            (footer.inner, footer.response.rect.height())
+        };
+        let options = egui::ScrollArea::vertical()
+            .id_salt((key, "options"))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| egui::Frame::NONE.inner_margin(Self::environment_inset()).show(ui, body));
+        (cancel_button, finish_button, options.content_size.y + footer)
+    }
+
+    /// The inner margin of an environment card's body, between the card's edge and its rows.
+    pub fn environment_inset() -> egui::Margin {
+        let t = Tokens::get();
+        egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8)
     }
 
     /// One-row editor footer, pinned inside the shared workspace card.
@@ -755,6 +790,7 @@ impl<'a> Panel<'a> {
             ok: "OK",
             cancel: "Cancel",
             reset_scroll: false,
+            pinned_top: false,
             joined: None,
             grow_key: None,
         }
@@ -764,6 +800,12 @@ impl<'a> Panel<'a> {
     /// in Compact, only its other corners round.
     pub fn joined(mut self, edges: super::DockEdges) -> Self {
         self.joined = Some(edges);
+        self
+    }
+
+    /// For a body that draws its own bar at the top: no fade over it while scrolled.
+    pub fn pinned_top(mut self) -> Self {
+        self.pinned_top = true;
         self
     }
 
@@ -845,6 +887,12 @@ impl<'a> Panel<'a> {
         ctx.data(|d| d.get_temp::<f32>(id.with("body_wants"))).filter(|h| h.is_finite()).unwrap_or(0.0)
     }
 
+    /// How far up from the bottom of a feature card's scrolling body its fade reaches while more
+    /// rows follow below (at most half the body). A row shown in full sits above it.
+    pub fn body_fade() -> f32 {
+        Tokens::get().space_24
+    }
+
     /// The scrolling body's height on the last frame, for a card the user resizes.
     pub fn last_body_height(&self, ctx: &egui::Context) -> Option<f32> {
         ctx.data(|d| d.get_temp(self.id.with("body_height")))
@@ -855,6 +903,15 @@ impl<'a> Panel<'a> {
     /// A resize grip on that edge must stay out of this rectangle (#13422 review).
     pub fn last_body_scrollbar(&self, ctx: &egui::Context) -> Option<egui::Rect> {
         ctx.data(|d| d.get_temp(self.id.with("body_scrollbar")))
+    }
+
+    /// The outer height the card `id` takes with its whole body shown, from the last frame: the
+    /// height egui kept for its window plus what its room cut off ([`Self::wanted_height`]).
+    /// `None` before the card's first frame. A card that stands on a bottom edge puts its top
+    /// this far above it.
+    pub fn last_full_height(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
+        let outer = ctx.memory(|m| m.area_rect(id))?.height();
+        Some(outer + Self::wanted_height(ctx, id)).filter(|h| h.is_finite())
     }
 
     /// The painted anchor also drives dragging, including the shell's edge clearance.
@@ -1123,9 +1180,9 @@ impl<'a> Panel<'a> {
                     // field cut by the header or the footer reads as "scroll for more" rather than as a
                     // clipped dialog.
                     let (view, offset) = (scroll.inner_rect, scroll.state.clamped_offset().y);
-                    let band = t.space_24.min(view.height() / 2.0);
+                    let band = Self::body_fade().min(view.height() / 2.0);
                     let edges = [
-                        (offset > 0.5, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
+                        (offset > 0.5 && !self.pinned_top, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
                         (
                             offset + view.height() < scroll.content_size.y - 0.5,
                             view.bottom() - band,
