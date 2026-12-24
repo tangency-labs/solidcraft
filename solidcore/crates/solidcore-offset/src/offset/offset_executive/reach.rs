@@ -492,7 +492,7 @@ fn arc_carried_on(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Re
     let mut margin = margin;
     for _ in 0..ARC_TRIES {
         let grown = arc_carried_by(k, base, arc, margin)?;
-        if stays_on(k, &grown, arc)? {
+        if stays_on(k, &grown, arc, margin)? {
             return Ok(grown);
         }
         margin *= 0.5;
@@ -539,18 +539,26 @@ fn arc_carried_by(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Re
 /// How many steps each way of a surface are held against its arc ([`stays_on`]).
 const ARC_STEPS: u32 = 12;
 
+/// How far a nearly straight arc may be left ([`stays_on`]): a quarter of a body's usual tolerance.
+const FLAT_ENOUGH: f64 = 2.5e-6;
+
 /// Whether every point of a grid of `surface` lies on the revolved `arc` to a tenth of [`ARC_TOL`],
 /// and more by the rounding of an arc so flat that its radius is far larger. The points are held,
-/// not the centre and radius read off them, which so flat an arc does not give to that size.
+/// not the centre and radius read off them, which so flat an arc does not give to that size. Where
+/// the arc is so flat that even running straight on by `margin` leaves it by no more than
+/// [`FLAT_ENOUGH`], the points may be that far off too.
 ///
 /// # Errors
 ///
 /// Those of the evaluations.
-fn stays_on(k: &Kernel, surface: &Surface, arc: &Implicit) -> Result<bool> {
+fn stays_on(k: &Kernel, surface: &Surface, arc: &Implicit, margin: f64) -> Result<bool> {
     let &Implicit::Torus { major, minor, .. } = arc else {
         return Ok(false);
     };
-    let tolerance = 0.1 * ARC_TOL + 16.0 * f64::EPSILON * (major.abs() + minor);
+    let mut tolerance = 0.1 * ARC_TOL + 16.0 * f64::EPSILON * (major.abs() + minor);
+    if margin * margin <= 2.0 * minor * FLAT_ENOUGH {
+        tolerance = tolerance.max(FLAT_ENOUGH);
+    }
     let mut carrier = surface;
     while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
         carrier = o.base_surface();
