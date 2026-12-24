@@ -764,8 +764,18 @@ impl FeatureKind {
     /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
     /// to the new component (re-expressed there), and stays as it is kept for one that does not.
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
-    /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`.
+    /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
+    /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if let FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } = self
+        {
+            for face in [a, b] {
+                if let Some(d) = moved(&face.body) {
+                    face.point.0 = apply_point(&d, face.point.0);
+                }
+            }
+            return;
+        }
         let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
             return self.transform_geometry(m);
         };

@@ -1,6 +1,7 @@
 //! A centerline through solid.loft (#20229): circles lofted along an arc make that part of a
 //! torus, checked against its closed-form volume; the centerline is saved with the feature; and
-//! what a centerline cannot be, or cannot yet be combined with, is refused.
+//! what a centerline cannot be, or cannot yet be combined with, is refused. surface.loft takes a
+//! centerline too (#7754): the walls of the same loft, checked against the torus's area.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -8,6 +9,7 @@ use std::f64::consts::PI;
 
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, SweepRail};
+use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
 
@@ -260,4 +262,212 @@ fn a_broken_centerline_curve_is_still_followed_whole() {
     }
     let built = volume(&s, "Elbow");
     assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+}
+
+fn area(s: &Session, body: &str) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().body(body).unwrap().body).unwrap().area
+}
+
+fn surface_loft(s: &mut Session, sections: [&str; 2], body: &str, extra: Value) -> Result<Value, String> {
+    let mut p = json!({"sections": [{"sketch": sections[0]}, {"sketch": sections[1]}], "body_name": body});
+    p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    s.execute("surface.loft", &p).map_err(|e| e.to_string())
+}
+
+/// A surface loft along the quarter circle of radius 20 between the circles of radius 5: the
+/// walls of a quarter torus, without ends. By Pappus their area is the circle's length times the
+/// length of the path its middle runs, `2 pi 5 * (pi 20 / 2) = 100 pi^2` (to the accuracy of the
+/// loft's fitted circles): no end faces, which would add `2 * 25 pi`. The centerline is saved with the feature and
+/// builds the same walls when the design is opened again.
+#[test]
+fn a_surface_loft_along_a_quarter_circle_makes_the_walls_of_a_quarter_torus() {
+    let mut s = setup();
+    surface_loft(&mut s, ["Start", "End"], "Duct", json!({"centerline": {"sketch": "Path", "curves": ["quarter"]}, "name": "Bent"})).unwrap();
+    let want = 100.0 * PI * PI;
+    let built = area(&s, "Duct");
+    assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
+    let path = s.doc.find_feature("Path").unwrap().id;
+    match &s.doc.find_feature("Bent").unwrap().kind {
+        FeatureKind::SurfaceLoft { centerline, rails, .. } => {
+            assert_eq!(centerline, &Some(SweepRail { sketch: solidcraft_doc::SketchId(path), curves: vec!["quarter".into()] }));
+            assert!(rails.is_empty());
+        }
+        k => panic!("{k:?}"),
+    }
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((area(&reopened, "Duct") - built).abs() < 1e-9 * want);
+}
+
+/// `Start` and `Far` on one plane: along the half circle between their middles the surface loft is
+/// the walls of half the torus, `2 pi 5 * pi 20 = 200 pi^2`.
+#[test]
+fn a_surface_loft_between_sections_on_one_plane_follows_a_half_circle() {
+    let mut s = setup();
+    surface_loft(&mut s, ["Start", "Far"], "Bend", json!({"centerline": {"sketch": "Path", "curves": ["quarter", "rest"]}})).unwrap();
+    let want = 200.0 * PI * PI;
+    let built = area(&s, "Bend");
+    assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
+}
+
+/// What a surface loft's centerline cannot yet be combined with is refused, saying so, and the
+/// design stays as it was: guide rails, an end above g0, and connectors.
+#[test]
+fn a_surface_loft_centerline_with_what_it_cannot_take_is_refused() {
+    let mut s = setup();
+    let before = s.doc.features.len();
+    let line = json!({"sketch": "Path", "curves": ["quarter"]});
+    let said = |s: &mut Session, extra: Value| surface_loft(s, ["Start", "End"], "Bad", extra.clone()).expect_err(&extra.to_string());
+    let railed = said(&mut s, json!({"centerline": line, "rails": [{"sketch": "Side", "curves": ["rail"]}]}));
+    assert!(railed.contains("both a centerline and guide rails"), "{railed}");
+    let smooth = said(&mut s, json!({"centerline": line, "continuity": ["g1", "g0"]}));
+    assert!(smooth.contains("whose ends are above g0"), "{smooth}");
+    let joined = said(&mut s, json!({"centerline": line, "connectors": [[{"curve": "c", "at": 0}, {"curve": "c", "at": 1}]]}));
+    assert!(joined.contains("takes no connectors"), "{joined}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
+/// A file edited by hand can hold both a centerline and a connector, which the command refuses.
+/// Such a loft is refused when it is built too, saying which to remove, not built without the
+/// connector.
+#[test]
+fn a_saved_surface_loft_with_a_centerline_and_a_connector_is_not_built_without_the_connector() {
+    fn add_centerline(v: &mut Value, line: &Value) -> usize {
+        match v {
+            Value::Object(o) => {
+                let here = usize::from(o.contains_key("connectors"));
+                if here == 1 {
+                    o.insert("centerline".into(), line.clone());
+                }
+                here + o.values_mut().map(|v| add_centerline(v, line)).sum::<usize>()
+            }
+            Value::Array(a) => a.iter_mut().map(|v| add_centerline(v, line)).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = setup();
+    surface_loft(&mut s, ["Start", "End"], "Duct", json!({"connectors": [[{"curve": "c", "at": 0.25}, {"curve": "c", "at": 0.25}]]})).unwrap();
+    let path = s.doc.find_feature("Path").unwrap().id;
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(add_centerline(&mut saved, &json!({"sketch": path, "curves": ["quarter"]})), 1);
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reopened.world_state().unwrap().body("Duct").is_none(), "nothing is built in its place");
+    let said: Vec<&str> = reopened.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    let said = said.join("; ");
+    assert!(said.contains("takes no connectors"), "{said}");
+}
+
+/// The same for a loft between two open lines in 3D sketches, which take a connector too (#34055).
+#[test]
+fn a_saved_surface_loft_of_3d_lines_with_a_centerline_and_a_connector_is_not_built_without_the_connector() {
+    fn add_centerline(v: &mut Value, line: &Value) -> usize {
+        match v {
+            Value::Object(o) if o.contains_key("connectors") => {
+                o.insert("centerline".into(), line.clone());
+                1
+            }
+            Value::Object(o) => o.values_mut().map(|v| add_centerline(v, line)).sum(),
+            Value::Array(a) => a.iter_mut().map(|v| add_centerline(v, line)).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = setup();
+    let mut lines = vec![];
+    for (name, x) in [("Low", 0), ("High", 10)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        lines.push(run(&mut s, "sketch.line3d", json!({"points": [[x, 0, 0], [x, 5, 3]]}))["curves"][0].clone());
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let (low, high) = (&lines[0], &lines[1]);
+    let sections = json!([{"sketch": "Low", "curves": [low]}, {"sketch": "High", "curves": [high]}]);
+    let connectors = json!([[{"curve": low, "at": 0.5}, {"curve": high, "at": 0.5}]]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": "Duct"}));
+    assert!(s.world_state().unwrap().body("Duct").is_some(), "built with the connector alone");
+    let path = s.doc.find_feature("Path").unwrap().id;
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(add_centerline(&mut saved, &json!({"sketch": path, "curves": ["quarter"]})), 1);
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reopened.world_state().unwrap().body("Duct").is_none(), "nothing is built in its place");
+    let said: Vec<&str> = reopened.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    let said = said.join("; ");
+    assert!(said.contains("takes no connectors"), "{said}");
+}
+
+/// The quarter circle drawn instead as a 3D arc in a 3D sketch (`Space`), through the same three
+/// points: the surface loft follows the arc itself, as it follows the planar `quarter`, so its
+/// walls are the same quarter torus walls, `100 pi^2`, and agree with the planar centerline's to
+/// 1e-9 (a polyline through the arc's display points would be shorter, its walls off by more).
+#[test]
+fn a_surface_loft_follows_a_3d_sketch_arc_as_the_arc() {
+    let mut s = setup();
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create3d", json!({"name": "Space"}));
+    let arc =
+        run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, h, 0], "end": [0, 20, 0]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    surface_loft(&mut s, ["Start", "End"], "Planar", json!({"centerline": {"sketch": "Path", "curves": ["quarter"]}})).unwrap();
+    surface_loft(&mut s, ["Start", "End"], "Spatial", json!({"centerline": {"sketch": "Space", "curves": [arc]}})).unwrap();
+    let want = 100.0 * PI * PI;
+    let (planar, spatial) = (area(&s, "Planar"), area(&s, "Spatial"));
+    assert!((spatial - want).abs() < 1e-3 * want, "area {spatial} vs {want}");
+    assert!((spatial - planar).abs() < 1e-9 * want, "3D arc {spatial} vs planar arc {planar}");
+}
+
+/// The surface loft between equal circles along a planar fit-point spline square to both: the
+/// circle's length `2 pi` times the spline's (Pappus; the circles stay square to the spline,
+/// whose radius of curvature is above theirs).
+#[test]
+fn a_surface_loft_follows_a_planar_spline() {
+    let mut s = fit_point_centerline(1.0);
+    let of_the_solid = |f: &solidcraft_doc::Feature| match &f.kind {
+        FeatureKind::Loft { centerline: Some(line), .. } => Some(line.curves.clone()),
+        _ => None,
+    };
+    let curves = s.doc.features.iter().find_map(of_the_solid).unwrap();
+    surface_loft(&mut s, ["Start", "End"], "Duct", json!({"centerline": {"sketch": "Path", "curves": curves}})).unwrap();
+    let want = 2.0 * PI * fit_point_centerline_length();
+    let built = area(&s, "Duct");
+    assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
+}
+
+/// A 3D spline leaves one circle of radius 2 along z and meets the other along x, 5 to the side:
+/// the surface loft follows the spline itself, so its walls are `2 pi 2` times the spline's
+/// length (Pappus; its radius of curvature is above 6). The length is Simpson's rule on the
+/// spline's cubics. Then one whose curvature falls to zero on the way and rises again, which used
+/// to stop the loft, through circles it is not square to.
+#[test]
+fn a_surface_loft_follows_a_3d_spline() {
+    let mut s = setup();
+    for (name, origin, x_dir, y_dir) in [("Low", [0, 0, 0], [1, 0, 0], [0, 1, 0]), ("High", [20, 5, 20], [0, 1, 0], [0, 0, 1])] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let points = [[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [10.0, 5.0, 20.0], [20.0, 5.0, 20.0]];
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create3d", json!({"name": "Space"}));
+    let mut spline = |points: Value| run(&mut s, "sketch.spline3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    let square = spline(json!(points));
+    let bent_back = spline(json!([[20, 0, 0], [h, h, 0.5], [0, 20, 0]]));
+    run(&mut s, "sketch.finish", json!({}));
+    let fit = points.map(|[x, y, z]| solidcraft_kernel::api::record::Vec3::new(x, y, z));
+    let n = 1000;
+    let length: f64 = solidcraft_geom::catmull_rom::beziers(&fit)
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let speed = |i: usize| {
+                let (t, r) = (i as f64 / n as f64, 1.0 - i as f64 / n as f64);
+                let v = (c[1] - c[0]) * (3.0 * r * r) + (c[2] - c[1]) * (6.0 * r * t) + (c[3] - c[2]) * (3.0 * t * t);
+                v.dot(v).sqrt()
+            };
+            let inner: f64 = (1..n).map(|i| speed(i) * if i % 2 == 0 { 2.0 } else { 4.0 }).sum();
+            (speed(0) + inner + speed(n)) / (3.0 * n as f64)
+        })
+        .sum();
+    assert!((length - 35.52428264).abs() < 1e-7, "{length}");
+    surface_loft(&mut s, ["Low", "High"], "Duct", json!({"centerline": {"sketch": "Space", "curves": [square]}})).unwrap();
+    let want = 4.0 * PI * length;
+    let built = area(&s, "Duct");
+    assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
+    surface_loft(&mut s, ["Start", "End"], "Back", json!({"centerline": {"sketch": "Space", "curves": [bent_back]}})).unwrap();
 }

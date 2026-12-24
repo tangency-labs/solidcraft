@@ -31,6 +31,11 @@ macro_rules! unpaged_preferences {
             /// Agents the user added (the installed ones are found by themselves). API keys are never
             /// here: they live in the system keychain.
             agents: Vec<crate::agent_chat::agents::AgentConfig> = Vec::new();
+            /// Read with ambient occlusion on by default. Missing (false) only in preferences saved
+            /// before that, which all carry `ambient_occlusion: false` unless it was turned on:
+            /// [`migrate`] turns it on once and sets this, so turning it off again stays.
+            #[serde(default)]
+            ambient_occlusion_migrated: bool = true;
             /// The programs the user added to Send to App (RFC 0018): a name, a program, an argument
             /// template and the formats it takes. Added and removed in the Send to App window; no
             /// command adds one, so a script can start only what the user chose.

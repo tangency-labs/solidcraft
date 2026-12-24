@@ -1335,7 +1335,11 @@ fn timeline_steps(
                 let angle_b = jb.kind.is_angle(link.ib);
                 let scale = unit(angle_b) / unit(angle_a);
                 o.insert("ratio".into(), json!(link.ratio / scale));
-                if link.offset != 0.0 {
+                // An offset typed as an expression travels as it was typed, whatever it comes to
+                // now, so the replayed link follows its parameters too.
+                if let Some(e) = &link.offset_expr {
+                    o.insert("offset".into(), json!(e));
+                } else if link.offset != 0.0 {
                     if angle_b {
                         o.insert("offset".into(), json!(link.offset.to_degrees()));
                     } else {
@@ -1464,6 +1468,7 @@ fn config_steps(
             Column::ComponentAppearance(_) | Column::FaceAppearance(_) => return Err("component or face appearance columns".into()),
             Column::SuppressOccurrence(_) => return Err("occurrence suppression columns".into()),
             Column::SuppressFolder(_) => return Err("timeline folder suppression columns".into()),
+            Column::SuppressWeld(_) => return Err("weld suppression columns".into()),
         };
         out.push(step("config.column", params));
     }
