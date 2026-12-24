@@ -5355,6 +5355,10 @@ impl FilletStyle {
 /// Sketch curves a trim cuts with: chains of the curves `curves` (every curve of the sketch
 /// that is not construction geometry when empty) swept along `direction` (the sketch's normal
 /// when none) onto the surface, or with `face_normal` dropped square onto it.
+///
+/// `curves` may name the sketch's 3D curves instead of planar ones (#37083), and empty is every
+/// 3D curve of a sketch that has no planar curves. They are swept along `direction`, or without
+/// one, `face_normal` or not, along the surface's mean normal at each chain, as Split Face does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct TrimCurves {
     pub sketch: SketchId,

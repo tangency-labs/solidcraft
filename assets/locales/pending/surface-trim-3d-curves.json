@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.trim_mixed_curves": "اختر إما منحنيات ثلاثية الأبعاد وإما منحنيات مستوية أداةً للقص، لا الاثنين معًا."
+  },
+  "de": {
+    "ui.trim_mixed_curves": "Wählen Sie als Trimmwerkzeug entweder 3D-Kurven oder ebene Kurven, nicht beides."
+  },
+  "en": {
+    "ui.trim_mixed_curves": "Select either 3D curves or planar curves as the trimming tool, not both."
+  },
+  "he": {
+    "ui.trim_mixed_curves": "בחר ככלי החיתוך עקומות תלת־ממדיות או עקומות מישוריות, לא את שתיהן."
+  },
+  "ja": {
+    "ui.trim_mixed_curves": "トリムツールには 3D 曲線か平面の曲線のどちらかを選択してください (両方は不可)。"
+  },
+  "ko": {
+    "ui.trim_mixed_curves": "자르기 도구로 3D 곡선 또는 평면 곡선 중 하나만 선택하세요."
+  },
+  "vi": {
+    "ui.trim_mixed_curves": "Chọn làm công cụ cắt hoặc các đường cong 3D, hoặc các đường cong phẳng, không chọn cả hai."
+  },
+  "zh": {
+    "ui.trim_mixed_curves": "修剪工具请选择 3D 曲线或平面曲线之一，不能两者都选。"
+  }
+}

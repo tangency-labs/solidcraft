@@ -735,6 +735,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
 pub(crate) fn rows(
+    s: &solidcraft_engine::Session,
     host: &mut impl ToolBody,
     k: &mut Surf,
     inputs: &mut Vec<SelInput>,
@@ -973,9 +974,11 @@ pub(crate) fn rows(
         Surf::Trim { extend, stitch, face_normal, .. } => {
             let mut options = vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)];
             // Only sketch curves are projected; the row shows while some are picked as the
-            // tool, or while a saved trim already projects along the normal (Edit Feature).
-            let curves_picked = inputs.get(1).is_some_and(|t| t.items.iter().any(|x| matches!(x, Sel::SketchCurve { .. })));
-            if curves_picked || *face_normal {
+            // tool, or while a saved trim already projects along the normal (Edit Feature). 3D
+            // curves always cut along the surface's normal (#37083): there is nothing to choose.
+            let picks = inputs.get(1).map_or(&[][..], |t| &t.items);
+            let curves_picked = picks.iter().any(|x| matches!(x, Sel::SketchCurve { .. }));
+            if (curves_picked || *face_normal) && !split_tool_takes_several(s, picks) {
                 options.push(
                     Field::toggle("face_normal", "ui.trim_face_normal", face_normal)
                         .with_help(solidcraft_ui_text::tr_by_id("ui.trim_face_normal_tip")),
@@ -1223,6 +1226,18 @@ fn every_split_wire(app: &SolveApp, sketch: u64) -> Vec<String> {
         Some(ss) if ss.sketch.curves.iter().all(|c| c.construction) => ss.sketch.wires.iter().map(|w| w.id.clone()).collect(),
         _ => Vec::new(),
     }
+}
+
+/// The ids of every curve of `sketch` a trim with none named cuts with: its planar curves
+/// (construction geometry aside), or its 3D curves when it has no planar one (#37083).
+fn every_trim_curve(app: &SolveApp, sketch: u64) -> Vec<String> {
+    let wires = every_split_wire(app, sketch);
+    if !wires.is_empty() {
+        return wires;
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = st.sketch(sketch) else { return Vec::new() };
+    ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect()
 }
 
 /// One body and points on the picked faces of it (none: a whole body picked).
@@ -1937,7 +1952,18 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                         return Err(tr!(app, "ui.trim_one_tool").to_string());
                     }
                     let sketch = crate::dialogs::picks_sketch(app, picks, None).ok_or_else(|| tr!(app, "ui.trim_curve_sketch").to_string())?;
-                    let mut c = Map::from_iter([("sketch".into(), json!(sketch)), ("curves".into(), json!(curves))]);
+                    // Planar curves or 3D curves (#37083): each kind is swept its own way.
+                    let in_space = split_wires(app, sketch, picks).len();
+                    if in_space > 0 && in_space != picks.len() {
+                        return Err(tr!(app, "ui.trim_mixed_curves").to_string());
+                    }
+                    let mut c = Map::from_iter([("sketch".into(), json!(sketch))]);
+                    // A trim saved with every curve of its sketch (none named) keeps that while
+                    // the picks are those curves.
+                    let every = extra.get("curves").is_some_and(|c| c["sketch"] == json!(sketch));
+                    if !(every && same_set(&curves, &every_trim_curve(app, sketch))) {
+                        c.insert("curves".into(), json!(curves));
+                    }
                     // What the dialog does not show is kept as the feature was made (Edit Feature).
                     if *face_normal {
                         c.insert("direction".into(), json!("face_normal"));
@@ -2055,8 +2081,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
     if let Value::Object(m) = &mut p {
         // A ruled surface's kept direction is used above, or dropped with its mode.
         // The Component name goes with New Component only (`dialogs_new_component::apply`).
-        // A kept plane is sent above, and only while nothing else is picked in its place.
-        let replaced = |k: &str| k == "plane" && matches!(cmd, "solid.split_face" | "surface.trim");
+        // A kept plane, and a trim's kept curves, are sent above, and only while nothing else is
+        // picked in their place.
+        let replaced = |k: &str| match cmd {
+            "surface.trim" => matches!(k, "plane" | "curves"),
+            "solid.split_face" => k == "plane",
+            _ => false,
+        };
         for (k, v) in extra.iter().filter(|(k, _)| {
             !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME && !replaced(k)
         }) {
@@ -2620,17 +2651,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let tools: Vec<Sel> = match (with, curves) {
                 (Some(_), _) => Vec::new(),
                 (None, Some(c)) if c.curves.is_empty() => {
-                    let st = crate::open_meshing::session_world(s);
-                    st.sketch(c.sketch.0)
-                        .map(|ss| {
-                            ss.sketch
-                                .curves
-                                .iter()
-                                .filter(|k| !k.construction)
-                                .map(|k| crate::selection::curve_pick(&k.id, c.sketch.0, s.active_sketch))
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                    // Saved with every curve (none named): kept so while they stay picked.
+                    kept.insert("curves".into(), json!({"sketch": c.sketch.0}));
+                    let every = every_trim_curve(app, c.sketch.0);
+                    every.iter().map(|id| crate::selection::curve_pick(id, c.sketch.0, s.active_sketch)).collect()
                 }
                 (None, Some(c)) => c.curves.iter().map(|id| crate::selection::curve_pick(id, c.sketch.0, s.active_sketch)).collect(),
                 (None, None) => match tool_body {

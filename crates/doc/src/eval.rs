@@ -2929,7 +2929,12 @@ pub(crate) fn derive_feature_bodies(f: &Feature, before: &ModelState, after: &Mo
 /// no planar curves to split with (construction geometry aside) and has 3D curves. A sketch
 /// with planar curves splits with them, as it always has.
 fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
-    st.sketch(id).is_some_and(|ss| !ss.sketch.wires.is_empty() && ss.sketch.curves.iter().all(|c| c.construction))
+    st.sketch(id).is_some_and(only_wires)
+}
+
+/// Whether `ss` has 3D curves and no planar curves (construction geometry aside).
+fn only_wires(ss: &SolvedSketch) -> bool {
+    !ss.sketch.wires.is_empty() && ss.sketch.curves.iter().all(|c| c.construction)
 }
 
 /// The 3D sketch curve `w` as its exact segments end to end: a drawn arc as its arc, a drawn
@@ -2963,9 +2968,10 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
 }
 
 /// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
-/// Split Face ([`wire_path`]). A point, and a curve known only as points (projected onto a face,
-/// an iso curve), is refused: its sweep would not be the curve's.
-fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
+/// Split Face and Surface Trim ([`wire_path`]). A point, and a curve known only as points
+/// (projected onto a face, an iso curve), is refused: its sweep would not be the curve's.
+/// `verb` is what the curves are for, and doing it, as the refusals say it: `["split", "splitting"]`.
+fn split_wires(ss: &SolvedSketch, ids: &[String], [verb, doing]: [&str; 2]) -> Result<Vec<Vec<kernel::PathSeg>>> {
     let picked: Vec<&solidcraft_sketch::Wire> = if ids.is_empty() {
         ss.sketch.wires.iter().collect()
     } else {
@@ -2979,22 +2985,22 @@ fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::Path
             .collect::<Result<_>>()?
     };
     if picked.is_empty() {
-        return Err(DocError::Invalid(format!("sketch `{}` has no 3D curves to split with", ss.name)));
+        return Err(DocError::Invalid(format!("sketch `{}` has no 3D curves to {verb} with", ss.name)));
     }
     let mut out = Vec::with_capacity(picked.len());
     for w in picked {
         let segs = match wire_path(w)? {
             Some(segs) => segs,
-            None if w.fit.len() == 1 => return Err(DocError::Invalid(format!("3D point `{}` cannot split a face: pick a curve", w.id))),
+            None if w.fit.len() == 1 => return Err(DocError::Invalid(format!("3D point `{}` cannot {verb} a face: pick a curve", w.id))),
             None => {
                 return Err(DocError::Invalid(format!(
-                    "not supported yet: splitting along 3D curve `{}`, which is known only as points (a projected or iso curve)",
+                    "not supported yet: {doing} along 3D curve `{}`, which is known only as points (a projected or iso curve)",
                     w.id
                 )));
             }
         };
         if segs.is_empty() {
-            return Err(DocError::Invalid(format!("3D curve `{}` has no segments to split with", w.id)));
+            return Err(DocError::Invalid(format!("3D curve `{}` has no segments to {verb} with", w.id)));
         }
         out.push(segs);
     }
@@ -34156,6 +34162,7 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 mod surface;
 pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::surface_edge_names;
+pub use surface::trims_with_wires;
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
@@ -37756,7 +37763,7 @@ fn eval_feature_kind(
                         let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
                         let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
                         let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
-                        let picked_wires = split_wires(&ss, wires)?;
+                        let picked_wires = split_wires(&ss, wires, ["split", "splitting"])?;
                         let unit = split_face_direction(direction)?;
                         kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?
                     }
