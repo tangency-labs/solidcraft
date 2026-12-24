@@ -199,6 +199,31 @@ fn rims(face: &super::FaceB) -> Option<Vec<Vec<(u32, bool)>>> {
     loops.collect::<Option<Vec<_>>>().filter(|l| !l.is_empty())
 }
 
+/// The closed rings a loop is made of where edges it uses once each way join them, seams across the
+/// face from ring to ring, and the edges that join them. What the loop runs between a seam's two
+/// uses is a ring, or several, and it goes on after them with the ring the seam left. `None` for a
+/// loop of one ring, and for one whose seams end inside the face or cross.
+fn rings_joined(es: &[(u32, bool)]) -> Option<(Vec<Vec<(u32, bool)>>, Vec<u32>)> {
+    let ways: HashSet<(u32, bool)> = es.iter().copied().collect();
+    let (mut rings, mut seams) = (Vec::new(), Vec::new());
+    let mut ring = Vec::new();
+    // Each seam run once so far, and the ring it left.
+    let mut left: Vec<(u32, Vec<(u32, bool)>)> = Vec::new();
+    for &(e, forward) in es {
+        if !ways.contains(&(e, !forward)) {
+            ring.push((e, forward));
+        } else if left.last().is_none_or(|(seam, _)| *seam != e) {
+            left.push((e, std::mem::take(&mut ring)));
+        } else {
+            let (seam, outer) = left.pop()?;
+            seams.push(seam);
+            rings.push(std::mem::replace(&mut ring, outer));
+        }
+    }
+    rings.push(ring);
+    (left.is_empty() && rings.len() > 1 && rings.iter().all(|r| !r.is_empty())).then_some((rings, seams))
+}
+
 /// The path a slit runs out along: a loop that runs out along a chain of edges and straight back
 /// along it, each edge used once each way, started at one of its two turns; `None` for any
 /// other loop.
@@ -2416,6 +2441,9 @@ impl Assembly<'_> {
     /// the face, which gets the sphere's whole seam as its outer bound, clear of the loops
     /// ([`Self::sphere_seam_clear_of`]).
     ///
+    /// Rims joined by a seam into one loop are first taken for the loops they are
+    /// ([`Self::complete_sphere_between_rings`]).
+    ///
     /// Returns whether the face was completed. A face with a vertex loop among its bounds is
     /// [`Self::complete_sphere_round_holes`]'s: the vertex says which side of its loops the face is,
     /// so no neighbour has to. One with a slit among them is [`Self::complete_sphere_round_slit`]'s,
@@ -2433,6 +2461,9 @@ impl Assembly<'_> {
             return self.complete_sphere_round_holes(fi, frame, radius);
         }
         let Some(loops) = rims(face) else { return self.complete_sphere_round_slit(fi, frame, radius, users) };
+        if self.complete_sphere_between_rings(fi, frame, radius, &loops, users, sides)? {
+            return Ok(true);
+        }
         let o = Vec3::from(frame.origin);
         let (x, y) = (Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
         let z = x.cross(y) * radius;
@@ -2451,18 +2482,127 @@ impl Assembly<'_> {
             }
             patches.push(points);
         }
+        self.seat_sphere_outside(fi, frame, radius, &loops, &patches, &[], users, sides)
+    }
+
+    /// Complete face `fi`, on the sphere about `frame` of `radius`, when seams join rims of its
+    /// `loops` into one (#37949): the two rims of a hole right through a ball, as a writer that
+    /// gives every face one outer loop writes them. The same face lies on both sides of such a
+    /// seam, so it bounds nothing: it is left out, as a slit is ([`Self::drop_inner_slits`]), and
+    /// each ring it joined ([`rings_joined`]) is a loop like any other. The seam lies on the face, so
+    /// it says which side of every loop the face is ([`Self::beyond`]), and the face is seated as
+    /// one with several loops is. Kept, the seam stands across every angle that the sphere's
+    /// seam could take, and the loop, winding round the axis at one rim and back at the other,
+    /// was taken for a patch the file has the wrong way round.
+    ///
+    /// Left as read where the seams are the sphere's own already: they run along its meridians,
+    /// and a ring goes round its axis. Returns whether the face was completed; it keeps its loops
+    /// as they were if not.
+    fn complete_sphere_between_rings(
+        &mut self,
+        fi: usize,
+        frame: &Frame,
+        radius: f64,
+        loops: &[Vec<(u32, bool)>],
+        users: &HashMap<u32, Vec<(usize, bool)>>,
+        sides: &HashMap<usize, bool>,
+    ) -> R<bool> {
+        let (mut rings, mut seams) = (Vec::new(), Vec::new());
+        for l in loops {
+            match rings_joined(l) {
+                Some((of_loop, joined)) => {
+                    rings.extend(of_loop);
+                    seams.extend(joined);
+                }
+                None => rings.push(l.clone()),
+            }
+        }
+        if seams.is_empty() {
+            return Ok(false);
+        }
+        for ring in &rings {
+            for (&u, &(e, forward)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                // Each edge ends where the next one starts, now that the seam between is gone.
+                if self.start((u.0, !u.1))? != self.start((e, forward))? {
+                    return Ok(false);
+                }
+            }
+        }
+        let Some(ax) = axis(&BSurface::Sphere { frame: frame.clone(), radius }) else { return Ok(false) };
+        let about = Perpendicular::new(&ax);
+        let mut own = rings.iter().any(|r| self.sweep(r, &about).is_some_and(|s| s.turns != 0));
+        for &e in &seams {
+            own = own && self.along_a_meridian(e, &ax)?;
+        }
+        if own {
+            return Ok(false);
+        }
+        let patches = rings.iter().map(|r| self.loop_samples(r)).collect::<R<Vec<_>>>()?;
+        let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
+        let (as_read, outer) = (std::mem::replace(&mut face.loops, rings.iter().cloned().map(Bound::Edges).collect()), face.outer.take());
+        if self.seat_sphere_outside(fi, frame, radius, &rings, &patches, &seams, users, sides)? {
+            return Ok(true);
+        }
+        let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
+        (face.loops, face.outer) = (as_read, outer);
+        Ok(false)
+    }
+
+    /// Edge `e` runs along one meridian about `ax`, within the tolerance.
+    fn along_a_meridian(&self, e: u32, ax: &Axis) -> R<bool> {
+        let reach = self.tol.max(self.edges.get(e as usize).ok_or("edge reference")?.tolerance);
+        let out: Vec<Vec3> = self.loop_samples(&[(e, true)])?.iter().map(|p| *p - ax.origin).map(|d| d - ax.z * d.dot(ax.z)).collect();
+        // The angle is that of the point farthest from the axis.
+        let far = out.iter().max_by(|a, b| a.len().total_cmp(&b.len())).and_then(|d| d.normalized());
+        Ok(far.is_some_and(|u| out.iter().all(|d| d.cross(u).len() <= reach && d.dot(u) >= -reach)))
+    }
+
+    /// Points along loop `l`, [`SAMPLES`] of each edge from its start.
+    fn loop_samples(&self, l: &[(u32, bool)]) -> R<Vec<Vec3>> {
+        let mut points = Vec::new();
+        for &(e, forward) in l {
+            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+            let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+            let [lo, hi] = edge.interval;
+            for k in 0..SAMPLES {
+                let s = k as f64 / SAMPLES as f64;
+                points.push(c.point(if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s }).ok_or("edge point")?);
+            }
+        }
+        Ok(points)
+    }
+
+    /// Seat face `fi`, bounded by `loops` (points along each in `patches`), as the sphere about
+    /// `frame` of `radius` less what they enclose, where that is proved: the sphere turned to have
+    /// a pole in one of them, or else with its whole seam clear of them all, as
+    /// [`Self::complete_sphere_outside`] says. Edges known to run `inside` the face prove it where
+    /// every loop has one of them on its left. Returns whether it was seated.
+    #[allow(clippy::too_many_arguments)]
+    fn seat_sphere_outside(
+        &mut self,
+        fi: usize,
+        frame: &Frame,
+        radius: f64,
+        loops: &[Vec<(u32, bool)>],
+        patches: &[Vec<Vec3>],
+        inside: &[u32],
+        users: &HashMap<u32, Vec<(usize, bool)>>,
+        sides: &HashMap<usize, bool>,
+    ) -> R<bool> {
+        let o = Vec3::from(frame.origin);
         let tol = self.tol;
         let same =
             |s: &BSurface| matches!(s, BSurface::Sphere { frame: f, radius: r } if Vec3::from(f.origin).dist(o) <= tol && (r - radius).abs() <= tol);
-        let proved = |s: &Self| match loops.as_slice() {
-            [_] => s.patch_beside(fi, &loops, users, sides, same),
+        let proved = |s: &Self| match loops {
+            _ if !inside.is_empty() => loops.iter().all(|l| inside.iter().any(|&e| s.beyond(l, &[(e, true)], o))),
+            [_] => s.patch_beside(fi, loops, users, sides, same),
             _ => loops.iter().zip(loops.iter().cycle().skip(1)).all(|(l, other)| s.beyond(l, other, o)),
         };
         let sweeps = |s: &Self, ax: &Axis| -> Option<Vec<Sweep>> {
             let about = Perpendicular::new(ax);
             loops.iter().map(|l| s.sweep(l, &about)).collect()
         };
-        for (li, (l, points)) in loops.iter().zip(&patches).enumerate().take(MAX_SEATS) {
+        for (li, (l, points)) in loops.iter().zip(patches).enumerate().take(MAX_SEATS) {
             // The new axis, towards the loop's mean point, and the x axis through its first vertex. A
             // great circle's mean is the centre: it has no side that is the patch.
             let mean = points.iter().fold(Vec3::ZERO, |s, p| s + (*p - o)) * (1.0 / points.len() as f64);
@@ -2501,7 +2641,7 @@ impl Assembly<'_> {
         if !sweeps(self, &ax).is_some_and(|l| l.iter().all(|s| s.turns == 0 && s.area < -s.error)) || !proved(self) {
             return Ok(false);
         }
-        let Some((seam, frame)) = self.sphere_seam_clear_of(&loops, frame, ax.z, radius, &[])? else { return Ok(false) };
+        let Some((seam, frame)) = self.sphere_seam_clear_of(loops, frame, ax.z, radius, &[])? else { return Ok(false) };
         let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
         face.loops.splice(0..0, seam);
         face.outer = Some(0);
