@@ -131,8 +131,11 @@ mod smlib {
         Some(made)
     }
 
-    /// The kernel's work units ([`solidcore_ops::fuel`]) each call of a second try may spend.
-    const SECOND_WORK: u64 = 100_000;
+    /// The kernel's work units ([`solidcore_ops::fuel`]) each call of a second try may spend, 2 to 3
+    /// seconds' worth. Of 281 second tries at a disc's path along a groove, 11 gave the right cut:
+    /// nine spent 22,000 to 284,000, the other two 1.1 and 1.7 million. Those that ended in a
+    /// refusal spent up to 4 million, half a minute.
+    const SECOND_WORK: u64 = 300_000;
 
     /// Whether `made` is not `a` op `b`, though a valid body. The two met in the first try, and an
     /// answer that lost their crossings, all or some, still passes the check: a cut that takes
