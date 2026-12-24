@@ -5229,129 +5229,123 @@ pub fn local_extension_reach_across(
                     // two nets (the drafted walls of an extruded outline, each moved to its
                     // own certified net): the meeting is bounded in the normal sections,
                     // along the row they share where they are tangent, in the pair's id order
-                    let guess = std::cell::Cell::new(None);
-                    let rows = std::cell::Cell::new(None);
                     let (first, second) = if own_face <= other_face {
                         (a, c)
                     } else {
                         (c, a)
                     };
-                    // offsets of one distance whose walls turn tangent at one end of the
-                    // edge: the pieces next to it, where no crossing is proved, are
-                    // bounded as a tangent edge is wherever the walls are tangent over
-                    // them (#35649: a loft from a hexagon to a circle)
-                    let one_distance = match (first.offset_distance(), second.offset_distance()) {
-                        (Some(x), Some(y)) if x == y && x.is_finite() => Some(x),
-                        _ => None,
-                    };
-                    // (#35649 review) the tangent piece shortcut holds only for an edge
-                    // proved to run along a boundary row of each base: then each piece lies
-                    // along the row its middle's foot is on, within the radius the edge is
-                    // proved at, and the edge near both bases; worked out once for the edge
-                    let narrowest = first.tolerance().max(second.tolerance());
-                    let along_rows = std::cell::Cell::new(None);
-                    let edge_along_rows = || -> Result<Option<f64>> {
-                        if let Some(known) = along_rows.get() {
-                            return Ok(known);
-                        }
-                        let known = match edge::curve(b, e)? {
-                            Some(curve) => net::edge_along_rows(
-                                k,
-                                first,
-                                second,
-                                (curve, &edge::interval(b, e)?, narrowest),
-                            )?,
-                            None => None,
+                    // two offsets of nets tangent along the edge meet on its offset, where the
+                    // executive mates them (a tangent sector is not intersected): a double
+                    // root, which no box proves, at the offset distance (#35649). Asked before
+                    // the pieces: they would be halved down to [`MAX_INTERVALS`] first, ten
+                    // times the whole move on a loft's walls. Nets that share no stored row (a
+                    // spring's, #36761) are left to their joined rows there
+                    if let Some(d) = tangent_offsets(k, b, e, first, second, tangent_sine)? {
+                        (d, false, false)
+                    } else {
+                        let guess = std::cell::Cell::new(None);
+                        let rows = std::cell::Cell::new(None);
+                        // offsets of one distance whose walls turn tangent at one end of the
+                        // edge: the pieces next to it, where no crossing is proved, are
+                        // bounded as a tangent edge is wherever the walls are tangent over
+                        // them (#35649: a loft from a hexagon to a circle)
+                        let one_distance = match (first.offset_distance(), second.offset_distance())
+                        {
+                            (Some(x), Some(y)) if x == y && x.is_finite() => Some(x),
+                            _ => None,
                         };
-                        along_rows.set(Some(known));
-                        Ok(known)
-                    };
-                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        let found = net_pair_piece(over, mid, dt, first, second, &guess)?;
-                        if !matches!(found, PieceBound::Unknown) {
-                            return Ok(found);
-                        }
-                        // offset nets share no stored row (a helical wall in half-turn
-                        // pieces, every piece moved): the row they are proved to join along
-                        if first.is_offset() || second.is_offset() {
-                            let nets = (&**first, &**second);
-                            let joined =
-                                joined_nets_piece(k, over, mid, dt, nets, &rows, tolerance)?;
-                            if let Some(joined @ PieceBound::Value { .. }) = joined {
-                                return Ok(joined);
+                        // (#35649 review) the tangent piece shortcut holds only for an edge
+                        // proved to run along a boundary row of each base: then each piece lies
+                        // along the row its middle's foot is on, within the radius the edge is
+                        // proved at, and the edge near both bases; worked out once for the edge
+                        let narrowest = first.tolerance().max(second.tolerance());
+                        let along_rows = std::cell::Cell::new(None);
+                        let edge_along_rows = || -> Result<Option<f64>> {
+                            if let Some(known) = along_rows.get() {
+                                return Ok(known);
                             }
-                        }
-                        if let Some(d) = one_distance {
-                            // the window of the nets' tolerance first, the narrowest and the
-                            // one the gate is not needed for when no piece is tangent; an
-                            // edge proved along the rows only at a wider radius is taken
-                            // where the window of that radius is tangent too
-                            let tangent = |along: f64| {
-                                net::nets_tangent_over_piece(
+                            let known = match edge::curve(b, e)? {
+                                Some(curve) => net::edge_along_rows(
+                                    k,
                                     first,
                                     second,
-                                    &moving_of(over),
-                                    &moving_of(mid),
-                                    dt,
-                                    tangent_sine,
-                                    along,
-                                )
+                                    (curve, &edge::interval(b, e)?, narrowest),
+                                )?,
+                                None => None,
                             };
-                            if tangent_sine < 1.0 && tangent(narrowest)? {
-                                if let Some(along) = edge_along_rows()? {
-                                    if along <= narrowest || tangent(along)? {
-                                        // (#35649 review) the edge runs within its own
-                                        // tolerance and the radius it is proved at of the
-                                        // row the meeting is reached from, as
-                                        // `tangent_reach` covers for a whole tangent edge:
-                                        // that gap is added to the row's reach
-                                        let gap = edge::tolerance(b, e)?.max(along);
-                                        if let Some(upper) = tangent_reach(d, tangent_sine, gap) {
-                                            return Ok(PieceBound::Value {
-                                                upper,
-                                                lower: 0.0,
-                                                crosses: false,
-                                            });
+                            along_rows.set(Some(known));
+                            Ok(known)
+                        };
+                        let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                            let found = net_pair_piece(over, mid, dt, first, second, &guess)?;
+                            if !matches!(found, PieceBound::Unknown) {
+                                return Ok(found);
+                            }
+                            // offset nets share no stored row (a helical wall in half-turn
+                            // pieces, every piece moved): the row they are proved to join along
+                            if first.is_offset() || second.is_offset() {
+                                let nets = (&**first, &**second);
+                                let joined =
+                                    joined_nets_piece(k, over, mid, dt, nets, &rows, tolerance)?;
+                                if let Some(joined @ PieceBound::Value { .. }) = joined {
+                                    return Ok(joined);
+                                }
+                            }
+                            if let Some(d) = one_distance {
+                                // the window of the nets' tolerance first, the narrowest and the
+                                // one the gate is not needed for when no piece is tangent; an
+                                // edge proved along the rows only at a wider radius is taken
+                                // where the window of that radius is tangent too
+                                let tangent = |along: f64| {
+                                    net::nets_tangent_over_piece(
+                                        first,
+                                        second,
+                                        &moving_of(over),
+                                        &moving_of(mid),
+                                        dt,
+                                        tangent_sine,
+                                        along,
+                                    )
+                                };
+                                if tangent_sine < 1.0 && tangent(narrowest)? {
+                                    if let Some(along) = edge_along_rows()? {
+                                        if along <= narrowest || tangent(along)? {
+                                            // (#35649 review) the edge runs within its own
+                                            // tolerance and the radius it is proved at of the
+                                            // row the meeting is reached from, as
+                                            // `tangent_reach` covers for a whole tangent edge:
+                                            // that gap is added to the row's reach
+                                            let gap = edge::tolerance(b, e)?.max(along);
+                                            if let Some(upper) = tangent_reach(d, tangent_sine, gap)
+                                            {
+                                                return Ok(PieceBound::Value {
+                                                    upper,
+                                                    lower: 0.0,
+                                                    crosses: false,
+                                                });
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        Ok(found)
-                    };
-                    let pair =
-                        EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
-                    let mut surfaces = first.bits();
-                    surfaces.extend(second.bits());
-                    // a tangent piece's bound also takes the edge's tolerance and the angle
-                    // tangency is read at (`piece` above), so they are part of what the
-                    // bound is recorded on (#35649 review)
-                    surfaces.extend([edge::tolerance(b, e)?.to_bits(), tangent_sine.to_bits()]);
-                    let slack = if net_moved {
-                        Slack::Attained
-                    } else {
-                        Slack::Tolerance
-                    };
-                    let met = edge_interval_maximum_to(
-                        k,
-                        b,
-                        e,
-                        &piece,
-                        tolerance,
-                        slack,
-                        bounds,
-                        pair,
-                        Some(surfaces.as_slice()),
-                    )?;
-                    k.check_cancelled(LOCAL_OP)?;
-                    if let Some(met) = met {
-                        met
-                    } else {
-                        // two offsets of nets tangent along the edge meet on its offset, where
-                        // the executive mates them (a tangent sector is not intersected): a
-                        // double root, which no box proves, at the offset distance (#35649)
-                        let d = tangent_offsets(k, b, e, first, second, tangent_sine)?;
-                        (d.ok_or_else(uncertified)?, false, false)
+                            Ok(found)
+                        };
+                        let pair = EdgeQuantity::Meeting(
+                            own_face.min(other_face),
+                            own_face.max(other_face),
+                        );
+                        let mut surfaces = first.bits();
+                        surfaces.extend(second.bits());
+                        // a tangent piece's bound also takes the edge's tolerance and the angle
+                        // tangency is read at (`piece` above), so they are part of what the
+                        // bound is recorded on (#35649 review)
+                        surfaces.extend([edge::tolerance(b, e)?.to_bits(), tangent_sine.to_bits()]);
+                        let slack = if net_moved {
+                            Slack::Attained
+                        } else {
+                            Slack::Tolerance
+                        };
+                        pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
                     }
                 }
                 (Exact::Torus(_), Exact::Net(_)) | (Exact::Net(_), Exact::Torus(_)) => {
