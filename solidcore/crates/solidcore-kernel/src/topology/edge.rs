@@ -70,6 +70,15 @@
 //!   and steps the faces off the edge, as upstream, only where the edge has no such point.
 //!   Where the first point decides at the edge, as it does unless the faces are within 10
 //!   degrees of each other there, the answer is upstream's.
+//! - **A reading that crossed back comes last** (not upstream). Where the faces part by less than
+//!   the tolerance beside the edge and cross again, the stepped reading is the side beyond that
+//!   crossing (`query::edge::radial_sector_classify_stepped`). It is the answer unless another of
+//!   the ten points shows the faces more than the tolerance apart on the side they leave the edge
+//!   on, which faces that only touch never are. Where a
+//!   cylinder of radius 4.5 leaves a plane at 0.0061 degrees along its axis, the middle of their
+//!   crossing line can lie 0.013 mm from its other branch, the two within 2e-5 between them: read
+//!   there, the cylinder's outside wall was taken for the inside one, and an Intersect kept the
+//!   whole cylinder (solidcraft#38174). Along the rest of the line they part by up to 3e-4.
 //! - **Surface identity.** Upstream compares `SmSurface*` pointers (the target of
 //!   `GetUVTrimCurveOfSurface`, `IsSeam(const SmSurface&)`, `IsTopological`'s two
 //!   surfaces). A port face owns its surface, so a surface is named by the face holding
@@ -153,7 +162,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::edge::{
     lamina_side_classify_at_edge, radial_sector_classify_at_edge, radial_sector_of_curve_classify,
-    CurveSectorClass, RadialSectorClass,
+    CurveSectorClass, RadialSectorClass, SideRead,
 };
 use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::Surface;
@@ -862,11 +871,6 @@ pub fn find_radial_sector_between(
         return Ok(out);
     }
 
-    let faceuse_of = |b: &Brep, eu: Option<EdgeuseId>| -> Result<Option<FaceuseId>> {
-        let eu = eu.ok_or_else(|| null("FindRadialSector: null radial edge use"))?;
-        eu1::faceuse(b, eu)
-    };
-
     // (not upstream) First a point where every candidate's faces leave the edge at a clear
     // angle, read at the edge alone; only where the edge has none are the faces stepped off
     // it. Near tangent, the steps read the faces where they part, and a stretch of face that
@@ -880,14 +884,17 @@ pub fn find_radial_sector_between(
         return Ok(out);
     }
 
-    // for 10 points along the edge until one classifies uniquely
+    // for 10 points along the edge until one classifies uniquely; (not upstream) an answer read
+    // past a crossing back is kept in `beyond`, and gives way only to one read where the faces
+    // have parted on the side they leave the edge on
+    let mut beyond = None;
     for ii in 0u32..10 {
         let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
 
         // for every candidate edgeuse
         for &eu in &cands {
             // classify given edgeuse against current candidate edgeuse
-            let class = match crate::query::edge::radial_sector_classify_between(
+            let (class, side) = match crate::query::edge::radial_sector_classify_stepped(
                 k,
                 b,
                 e,
@@ -898,6 +905,8 @@ pub fn find_radial_sector_between(
             ) {
                 Ok(c) => c,
                 Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                // an answer is in hand: this point has none to put in its place
+                Err(_) if beyond.is_some() => break,
                 Err(err) => {
                     return Err(Failure::new(OP, TopologyFailure::EdgeUseNotClassified)
                         .caused_by(err)
@@ -905,59 +914,65 @@ pub fn find_radial_sector_between(
                 }
             };
 
-            // branch on classification = in/out/coincident
-            match class {
-                RadialSectorClass::Outside => {}
-                RadialSectorClass::Inside => {
-                    out.radial_edgeuse = Some(eu);
-                    return Ok(out);
-                }
-                RadialSectorClass::CoincidentSector => {
-                    out.radial_edgeuse = Some(eu);
-                    out.coincident_faceuse = faceuse_of(b, out.radial_edgeuse)?;
-                    return Ok(out);
-                }
-                RadialSectorClass::CoincidentSectorMate => {
-                    out.radial_edgeuse = eu1::mate(b, eu)?;
-                    out.coincident_faceuse = faceuse_of(b, out.radial_edgeuse)?;
-                    return Ok(out);
-                }
-                RadialSectorClass::CoincidentRadial => {
-                    out.radial_edgeuse = eu1::radial(b, eu)?;
-                    out.coincident_faceuse = faceuse_of(b, out.radial_edgeuse)?;
-                    return Ok(out);
-                }
-                RadialSectorClass::CoincidentRadialMate => {
-                    let r =
-                        eu1::radial(b, eu)?.ok_or_else(|| null("FindRadialSector: no radial"))?;
-                    out.radial_edgeuse = eu1::mate(b, r)?;
-                    out.coincident_faceuse = faceuse_of(b, out.radial_edgeuse)?;
-                    return Ok(out);
-                }
-                RadialSectorClass::ZeroSector | RadialSectorClass::ZeroSectorMate => {
-                    // Zero sector: the faces of pEU and its radial partner are parallel
-                    // (coincident); with more than two faces try a different EU.
-                    if faces(b, e, None)?.len() > 2 {
-                        continue;
-                    }
-                    out.radial_edgeuse = if class == RadialSectorClass::ZeroSector {
-                        Some(eu)
-                    } else {
-                        eu1::radial(b, eu)?
-                    };
-                    out.coincident_faceuse = faceuse_of(b, out.radial_edgeuse)?;
-                    out.zero_sector = true;
-                    return Ok(out);
-                }
+            let Some(sector) = sector_of_class(b, e, eu, class)? else {
+                continue;
+            };
+            if beyond.is_none() && side == SideRead::CrossedBack {
+                beyond = Some(sector);
+            } else if beyond.is_none() || side == SideRead::Parted {
+                return Ok(sector);
             }
+            break;
         }
     }
 
     // No valid answers found is a valid case.
-    Err(SolidError::topology(
-        OP,
-        TopologyFailure::NoRadialSectorBetween,
-    ))
+    beyond.ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoRadialSectorBetween))
+}
+
+/// The answer of [`find_radial_sector_between`] where the candidate `eu` of the edge `e`
+/// classifies as `class`, or `None` where the next candidate is to be asked.
+fn sector_of_class(
+    b: &Brep,
+    e: EdgeId,
+    eu: EdgeuseId,
+    class: RadialSectorClass,
+) -> Result<Option<RadialSector>> {
+    // branch on classification = in/out/coincident
+    let radial = match class {
+        RadialSectorClass::Outside => return Ok(None),
+        RadialSectorClass::Inside => {
+            return Ok(Some(RadialSector {
+                radial_edgeuse: Some(eu),
+                ..RadialSector::default()
+            }));
+        }
+        // Zero sector: the faces of pEU and its radial partner are parallel (coincident);
+        // with more than two faces try a different EU.
+        RadialSectorClass::ZeroSector | RadialSectorClass::ZeroSectorMate
+            if faces(b, e, None)?.len() > 2 =>
+        {
+            return Ok(None);
+        }
+        RadialSectorClass::CoincidentSector | RadialSectorClass::ZeroSector => Some(eu),
+        RadialSectorClass::CoincidentSectorMate => eu1::mate(b, eu)?,
+        RadialSectorClass::CoincidentRadial | RadialSectorClass::ZeroSectorMate => {
+            eu1::radial(b, eu)?
+        }
+        RadialSectorClass::CoincidentRadialMate => {
+            let r = eu1::radial(b, eu)?.ok_or_else(|| null("FindRadialSector: no radial"))?;
+            eu1::mate(b, r)?
+        }
+    };
+    let coincident = radial.ok_or_else(|| null("FindRadialSector: null radial edge use"))?;
+    Ok(Some(RadialSector {
+        radial_edgeuse: radial,
+        coincident_faceuse: eu1::faceuse(b, coincident)?,
+        zero_sector: matches!(
+            class,
+            RadialSectorClass::ZeroSector | RadialSectorClass::ZeroSectorMate
+        ),
+    }))
 }
 
 /// Not upstream: the edge use of `cands` whose sector holds the face of `classify_eu`, read at
@@ -1787,6 +1802,22 @@ pub fn start_end_vertices(b: &Brep, e: EdgeId) -> Result<(Option<VertexId>, Opti
     } else {
         let end = eu_vertex(b, prim)?;
         Ok((eu_vertex(b, mate_deref(b, prim)?)?, end))
+    }
+}
+
+/// Not upstream: the middle of the closed edge `e`, by its curve's parameter; `None` for an edge
+/// that is not closed or has no curve.
+///
+/// # Errors
+/// Those of [`start_end_vertices`] and of the curve's evaluation.
+pub fn closed_edge_middle(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Point3>> {
+    let (start, end) = start_end_vertices(b, e)?;
+    let rec = b.edge(e)?;
+    match rec.curve.as_ref() {
+        Some(curve) if start.is_some() && start == end => curve
+            .evaluate_point(k, rec.interval.evaluate(0.5))
+            .map(Some),
+        _ => Ok(None),
     }
 }
 
