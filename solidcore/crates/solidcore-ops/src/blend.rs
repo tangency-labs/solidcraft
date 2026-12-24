@@ -3984,9 +3984,15 @@ fn blend_impl_tried(
                         Error::BlendFailed { .. } | Error::NotSolidBecause(_) | Error::NotSolid
                     )) =>
         {
+            // the refusal stands as it was, its failure code too, where the question itself failed
+            let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
             match ball_radii(body, order, edges, sizes)? {
                 Some(radii) => chords_as_balls(body, order, edges, &radii, options, refused),
-                None => Err(refused),
+                None => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
             }
         }
         made => made,
