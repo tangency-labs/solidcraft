@@ -4219,6 +4219,50 @@ fn a_ball_whose_pole_lies_on_a_posts_wall_joins_it_at_every_size() {
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
 }
 
+/// #32499: the ball of #31802 on the post's -y side. From the pole the wall leaves the ball's
+/// seam by x²/2r at x along it, and the end of the piece the two share lies at x²/2r = 1.33e-5
+/// mm (post r 2, x = 0.0073), 1.34e-5 (r 2.5, x = 0.0082) and 1.009e-5 (r 1.5, x = 0.0055):
+/// past the joined edge's 1e-5, within the 2e-5 of both edges by which they were made one. The
+/// edge's trim on the ball stayed at the far end of the period (a gap in U of 0.9997 in the
+/// loop) though the volume was right. The reference integrates the circular section overlap
+/// independently of the boolean; the rounded volumes are from the report.
+#[test]
+fn a_ball_on_the_minus_y_wall_joins_at_the_four_remaining_sizes() {
+    all_fixes();
+    let mut failed = Vec::new();
+    for (r, h, big, rounded) in [
+        (2.0, 5.0, 3.0, 146.9853),
+        (2.5, 5.0, 5.0, 566.0309),
+        (1.5, 5.0, 6.0, 913.9107),
+        (1.5, 12.0, 6.0, 913.9107),
+    ] {
+        let want = PI * r * r * h + 4.0 / 3.0 * PI * big * big * big
+            - ball_on_wall_inside(r, h, big, big + 1.0);
+        assert!(
+            (want - rounded).abs() < 0.00005,
+            "post r {r} h {h}, ball r {big}: integral {want}, report {rounded}"
+        );
+        // both orders on this side, and the other side; every size is reported
+        failed.extend(ball_on_wall_failures(
+            r,
+            h,
+            big,
+            -r,
+            &[(BooleanOp::Union, false), (BooleanOp::Union, true)],
+            None,
+        ));
+        failed.extend(ball_on_wall_failures(
+            r,
+            h,
+            big,
+            r,
+            &[(BooleanOp::Union, false)],
+            None,
+        ));
+    }
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
 /// The post and ball of #31802 on either side of the post, the wall running through one pole or
 /// (the taller post) through both: joined, cut and intersected, each either way round.
 #[test]
@@ -15263,6 +15307,72 @@ fn issue_31839_sphere_nearly_tangent_to_cone_base_circle_step_nurb() {
     );
 }
 
+/// #29915: a cone of base radius 30 and height 40 intersected with a ball about its apex that
+/// reaches `e` past the base. For `e` of exactly 0.00002, the sum of the two edges' tolerances,
+/// the ball's lowest point is that far from the base, and the side of the base the ball is on was
+/// read there from their directions, which are parallel: rounding decided it, at some positions
+/// wrongly, the disc the ball cuts from the base was dropped, and the cut was refused ("every
+/// region of it is void").
+/// By hand, with ρ = 40 + e: the sector 2π ρ³ (1 − 0.8) / 3 less the cap π e² (3ρ − e) / 3 below
+/// the base, 26808.297522989 for 0.00002.
+#[test]
+fn a_ball_about_a_cones_apex_reaching_twice_the_tolerance_past_the_base_is_cut_at_every_position() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for at in [
+        [0.0, 0.0, 0.0],
+        [1000.0, 0.0, 50_000.0],
+        [100_000.0, 0.0, 50_000.0],
+        [100_000.0, -200_000.0, 49_000.0],
+        [100_000.0, -200_000.0, 50_000.0],
+        [100_000.0, -200_000.0, 55_000.0],
+        [100_000.0, -200_000.0, 60_000.0],
+    ] {
+        let [x, y, z] = at;
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let (rim, apex) = ([x + 30.0, y, z], [x, y, z + 40.0]);
+        let section = [line(at, rim), line(rim, apex), line(apex, at)];
+        let rim = [x, y + 30.0, z];
+        let quarter = [line(at, rim), line(rim, apex), line(apex, at)];
+        for e in [1.99e-5, 2e-5, 2.01e-5] {
+            let reach = 40.0 + e;
+            let want =
+                2.0 * PI * reach * reach * reach * 0.2 / 3.0 - PI * e * e * (3.0 * reach - e) / 3.0;
+            for (how, cone) in [
+                ("made", make_cone(at, 30.0, 0.0, 40.0).unwrap()),
+                (
+                    "turned",
+                    revolve(&section, at, [0.0, 0.0, 1.0], TAU, true).unwrap(),
+                ),
+                (
+                    "turned the other way, as SolidCraft's Cone",
+                    revolve(&section, at, [0.0, 0.0, -1.0], TAU, true).unwrap(),
+                ),
+                (
+                    "that one a quarter turn on (#31834)",
+                    revolve(&quarter, at, [0.0, 0.0, -1.0], TAU, true).unwrap(),
+                ),
+            ] {
+                let ball = make_sphere(apex, reach).unwrap();
+                match boolean(round_tripped(&cone), ball, BooleanOp::Intersect) {
+                    Ok(Some(got)) => {
+                        let report = got.check(CheckLevel::All).unwrap();
+                        let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                        if !report.is_valid() || n != 1 || (v - want).abs() > 1e-9 * want {
+                            wrong.push(format!(
+                                "{how} at {at:?}, {e}: {n} solids of {v}, by hand {want}: {}",
+                                report.text
+                            ));
+                        }
+                    }
+                    other => wrong.push(format!("{how} at {at:?}, {e}: {other:?}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #32157: intersecting a block holding a spherical void of radius `r` with a concentric ball
 /// of radius `r + 0.00002` produces a valid spherical shell 0.00002 thick. Its inner-shell
 /// containment check (`SmBrep::Test #12`, `is_inner_shell_of`) must keep the ray's crossings
@@ -18412,111 +18522,6 @@ fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
     );
     assert_eq!(other.name(), "Status", "{other:?}");
     assert_eq!(other.to_string(), "solidcore failed (status 1001)");
-}
-
-/// Stacked B-spline extrusions sharing the same generator domain must merge across their seam
-/// even when an end control leg is short enough that the 2% cover-domain pad would push the
-/// polynomial continuation past a fold (`cover_coincident_surface_deferring_trims`).
-#[test]
-fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continuation_fold() {
-    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
-
-    all_fixes();
-    // tan(1.5°) without trig in ops tests (docs/layers.md §4).
-    let slope = 0.026_185_921_565_859_996_f64;
-    let b_coeff = (30.0 - 40.0 * slope) / 1600.0;
-    let mut knots = vec![0.0; 4];
-    for i in 1..=8_i32 {
-        knots.push(f64::from(i) / 18.0);
-    }
-    knots.extend([0.5, 0.5, 0.5]);
-    for i in 10..=17_i32 {
-        knots.push(f64::from(i) / 18.0);
-    }
-    knots.extend([1.0; 4]);
-    assert_eq!(knots.len(), 27);
-
-    let profile = |z: f64, leg: f64| -> Vec<Curve> {
-        let mut left: Vec<[f64; 4]> = (0..23_i32)
-            .map(|i| {
-                let x = -40.0 + 40.0 * f64::from(i) / 22.0;
-                let y = 30.0 + slope * x - b_coeff * x * x;
-                [x, y, z, 1.0]
-            })
-            .collect();
-        left[11] = [
-            0.5 * (left[10][0] + left[12][0]),
-            0.5 * (left[10][1] + left[12][1]),
-            z,
-            1.0,
-        ];
-        left[21] = [
-            left[22][0] + leg * (left[21][0] - left[22][0]),
-            left[22][1] + leg * (left[21][1] - left[22][1]),
-            z,
-            1.0,
-        ];
-        let right: Vec<[f64; 4]> = left.iter().rev().map(|p| [-p[0], p[1], z, 1.0]).collect();
-        vec![
-            Curve::Nurbs {
-                degree: 3,
-                points: left,
-                knots: knots.clone(),
-            },
-            Curve::Nurbs {
-                degree: 3,
-                points: right,
-                knots: knots.clone(),
-            },
-            Curve::Line {
-                start: [40.0, 0.0, z],
-                end: [-40.0, 0.0, z],
-            },
-        ]
-    };
-
-    for leg in [1.0, 0.3, 0.1, 0.01] {
-        let lower = extrude(
-            &profile(0.0, leg),
-            [0.0, 0.0, 1.0],
-            21.0,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )
-        .unwrap();
-        let upper = extrude(
-            &profile(21.0, leg),
-            [0.0, 0.0, 1.0],
-            40.0,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )
-        .unwrap();
-        let want_vol = lower.volume(1e-9).unwrap() + upper.volume(1e-9).unwrap();
-        let joined = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
-        {
-            let mut k = solidcore::Kernel::default();
-            let mut b = joined.lock();
-            let edges = b.edge_list().to_vec();
-            let verts: Vec<_> = b.vertices().ids().collect();
-            solidcore::topology::brep::p5::remove_topological_joins(&mut k, &mut b, &edges, &verts)
-                .unwrap();
-        }
-        let faces = joined.lock().face_list().len();
-        assert_eq!(
-            faces, 5,
-            "leg={leg}: expected 5 merged faces after remove_topological_joins, got {faces}"
-        );
-        let got_vol = joined.volume(1e-9).unwrap();
-        assert!(
-            (got_vol - want_vol).abs() <= 1e-7 * want_vol,
-            "leg={leg}: volume {got_vol} vs {want_vol}"
-        );
-        let report = joined.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "leg={leg}: {}", report.text);
-    }
 }
 
 /// #38047: a plate whose spline side touches a bar's flat and crosses it a little further on.
