@@ -30,7 +30,9 @@
 //! overlap past touching by less than [`contact_tol_3d`] touch at one point (WR-787,
 //! #15429), and so do a line and a circle, either one the edge's (#14599). A blend's rail
 //! along an edge meets the vertices it passes or does not run along the edge
-//! ([`super::refused_vertex_run`], #32350). Ignored native
+//! ([`super::refused_vertex_run`], #32350). A curve that only comes near an edge meets it,
+//! or not, by one decision for all the curves that come near each other there
+//! ([`super::near_miss`], #37653). Ignored native
 //! evaluation and drop statuses preserve initialized outputs; unported errors propagate. The
 //! native checked-drop guess aliases its output and is reset to zero before solving;
 //! the Rust call explicitly uses that zero guess. A 3D trim-boundary source returns
@@ -269,11 +271,11 @@ fn named<O: Copy>(s: &Solution<Side>, source: O, target: O) -> Solution<O> {
 
 /// A run's end gaps must reach this share of the tolerance for the run to be a touch: a
 /// run whose curves stay closer than that is an overlap, whatever its gap profile.
-const TOUCH_END_SHARE: f64 = 0.1;
+pub(super) const TOUCH_END_SHARE: f64 = 0.1;
 /// A touch's closest approach is at most this share of the smaller end gap.
 const TOUCH_DIP_SHARE: f64 = 0.25;
 /// A touch's closest approach is at most this share of the tolerance: the curves meet.
-const TOUCH_FLOOR_SHARE: f64 = 0.01;
+pub(super) const TOUCH_FLOOR_SHARE: f64 = 0.01;
 /// How far (as a ratio) a touch's end gaps may be from the ones its tangents and
 /// curvatures predict.
 const TOUCH_FIT: f64 = 1.25;
@@ -283,7 +285,7 @@ const TOUCH_SECTION_STEPS: usize = 80;
 /// The distance from the source point at `t` to `target` over `target_interval`, and the
 /// target parameter of its foot, from a local drop near `guess`; `None` where the drop
 /// reports no foot. A foot within `snap` of an end of the interval is snapped to it.
-fn touch_gap(
+pub(super) fn touch_gap(
     k: &Kernel,
     source: &Curve,
     target: &Curve,
@@ -371,13 +373,9 @@ fn collapse_tangent_touch<S>(
     let (start, guess) = if g0 <= g1 { (t0, u0) } else { (t1, u1) };
     let mut best = (start, ends, guess);
     golden_touch(
-        k,
-        source,
-        target,
-        target_interval,
+        &mut |t, guess| touch_gap(k, source, target, target_interval, t, guess, snap),
         min2(t0, t1),
         max2(t0, t1),
-        snap,
         &mut best,
     )?;
     let (t, gap, u) = best;
@@ -535,31 +533,26 @@ fn fits_a_touch(
     Ok(true)
 }
 
-/// Golden-section search of the gap over `[a, b]`, keeping the best point in `best`.
-#[allow(clippy::too_many_arguments)]
-fn golden_touch(
-    k: &Kernel,
-    source: &Curve,
-    target: &Curve,
-    target_interval: &Extent1d,
+/// Golden-section search over `[a, b]` of the gap `touch` reads (as [`touch_gap`], from a
+/// source parameter and a guess of its foot), keeping the best point, its gap and its foot in
+/// `best`.
+pub(super) fn golden_touch(
+    touch: &mut impl FnMut(f64, f64) -> Result<Option<(f64, f64)>>,
     mut a: f64,
     mut b: f64,
-    snap: f64,
     best: &mut (f64, f64, f64),
 ) -> Result<()> {
     const PHI: f64 = 0.618_033_988_749_895;
-    let gap_at = |t: f64, guess: f64, best: &mut (f64, f64, f64)| -> Result<f64> {
-        Ok(
-            match touch_gap(k, source, target, target_interval, t, guess, snap)? {
-                Some((g, f)) => {
-                    if g < best.1 {
-                        *best = (t, g, f);
-                    }
-                    g
+    let mut gap_at = |t: f64, guess: f64, best: &mut (f64, f64, f64)| -> Result<f64> {
+        Ok(match touch(t, guess)? {
+            Some((g, f)) => {
+                if g < best.1 {
+                    *best = (t, g, f);
                 }
-                None => BIG_DOUBLE,
-            },
-        )
+                g
+            }
+            None => BIG_DOUBLE,
+        })
     };
     let mut c = b - PHI * (b - a);
     let mut d = a + PHI * (b - a);
@@ -728,6 +721,18 @@ impl<O: ClassObject> CurveClassification<O> {
             if !had_cache && source_cache.is_some() {
                 k.work_counters.add_edge_source_cache_built();
             }
+            // not upstream (#37653): curves that only come near each other meet, or not, by one
+            // decision for all of them
+            super::near_miss::settle_grazes(
+                k,
+                geometry,
+                self,
+                working,
+                source_handle,
+                edge,
+                &mut solutions,
+                tolerance,
+            )?;
             if !solutions.is_empty() {
                 // (the source curve's cache and native support stay: this insertion reads
                 // the geometry only, its edits deferred, so the curve and the interval they
@@ -818,6 +823,18 @@ impl<O: ClassObject> CurveClassification<O> {
                 if !had_cache && source_cache.is_some() {
                     k.work_counters.add_edge_source_cache_built();
                 }
+                // not upstream (#37653): curves that only come near each other meet, or not, by
+                // one decision for all of them
+                super::near_miss::settle_grazes(
+                    k,
+                    &*geometry,
+                    self,
+                    working,
+                    source_handle,
+                    edge,
+                    &mut solutions,
+                    tolerance,
+                )?;
                 // not upstream (WR-647, #18064): a face/face curve's tangency range at an
                 // end vertex of the edge is the one contact at that vertex
                 if self.tangency_partner().is_some() {

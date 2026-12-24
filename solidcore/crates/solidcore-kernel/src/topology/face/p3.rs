@@ -3490,6 +3490,7 @@ pub fn face_intersect_breps_cached(
         let ivl = curve.natural_interval();
         let mut cc1 = curve_classification(k, IntersectObject::Curve(ii), &ivl, uv1, zone_tol)?;
         let mut cc2 = curve_classification(k, IntersectObject::Curve(ii), &ivl, uv2, zone_tol)?;
+        let copied_edge = curve_own_edges.get(ii).copied().flatten();
         // (not upstream, #13645) a tolerant edge copied from one face lies off the other
         // face's surface as far as its tolerance allows: it meets that face's edges within
         // both edges' tolerances, as two edges do, or its crossings there are missed
@@ -3560,16 +3561,20 @@ pub fn face_intersect_breps_cached(
             other_side,
         )));
         cc2.set_tangency_partner(Some(IntersectObject::Topology(EntityRef::Face(f), false)));
-        let own_edge_0 = curve_own_edges
-            .get(ii)
-            .copied()
-            .flatten()
-            .and_then(|(s, e)| (s == 0).then_some(e));
-        let own_edge_1 = curve_own_edges
-            .get(ii)
-            .copied()
-            .flatten()
-            .and_then(|(s, e)| (s == 1).then_some(e));
+        // (#37653) so does each classification of an edge copied from the other face, that edge
+        match copied_edge {
+            Some((0, e)) => cc2.set_source_edge(Some(IntersectObject::Topology(
+                EntityRef::Edge(e),
+                false,
+            ))),
+            Some((_, e)) => cc1.set_source_edge(Some(IntersectObject::Topology(
+                EntityRef::Edge(e),
+                other_side,
+            ))),
+            None => {}
+        }
+        let own_edge_0 = copied_edge.and_then(|(s, e)| (s == 0).then_some(e));
+        let own_edge_1 = copied_edge.and_then(|(s, e)| (s == 1).then_some(e));
         qf2::curve_on_classify_mut_with_seams_and_own_edge(
             k,
             f,
@@ -3629,6 +3634,8 @@ pub fn face_intersect_breps_cached(
         };
         cc1.set_tangency_partner(None);
         cc2.set_tangency_partner(None);
+        cc1.set_source_edge(None);
+        cc2.set_source_edge(None);
         let found = !ex.curves_3d.is_empty();
         out.curves_3d.extend(ex.curves_3d);
         if let Some(v) = out.this_uv_curves.as_mut() {

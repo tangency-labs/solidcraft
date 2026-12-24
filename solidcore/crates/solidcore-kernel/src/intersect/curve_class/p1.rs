@@ -618,6 +618,12 @@ pub struct CurveClassification<O> {
     /// it is one (a coincident face pair's edge copy). A curve meets an edge of the face
     /// within the sum of both edges' tolerances.
     pub(super) source_edge_zone: Option<f64>,
+    /// Not upstream (#37653): that edge, as a topology handle of the other face's B-rep. It
+    /// is set only by [`crate::topology::face::p3::face_intersect_breps_cached`], for its
+    /// run. The surface past the edge decides, with the ones at an edge of the classifying
+    /// face, whether the two edges meet where they only come near each other
+    /// ([`super::near_miss`]).
+    pub(super) source_edge: Option<O>,
     /// Not upstream: whether the face named here has a seam edge (an edge with the face
     /// on both sides, [`crate::topology::edge::face_on_both_sides`]), as found once by
     /// [`crate::query::face::p2::curve_on_classify_mut_with_seams`] for its run. Read only
@@ -791,6 +797,7 @@ impl<O: ClassObject> CurveClassification<O> {
             ok_to_set_tolerance: true,
             source_reach: None,
             source_edge_zone: None,
+            source_edge: None,
             seam_hint: None,
             tangency_partner: None,
             own_edge: None,
@@ -862,6 +869,7 @@ impl<O: ClassObject> CurveClassification<O> {
             ok_to_set_tolerance: self.ok_to_set_tolerance,
             source_reach: self.source_reach,
             source_edge_zone: self.source_edge_zone,
+            source_edge: self.source_edge.map(&mut *f).transpose()?,
             native_material_face: self.native_material_face.map(&mut *f).transpose()?,
             native_foreign_support: self
                 .native_foreign_support
@@ -1233,6 +1241,11 @@ impl<O: ClassObject> CurveClassification<O> {
     /// Not upstream (#13645): sets the tolerance of the edge the classified curve copies.
     pub fn set_source_edge_zone(&mut self, zone: Option<f64>) {
         self.source_edge_zone = zone;
+    }
+
+    /// Not upstream (#37653): sets the edge the classified curve copies (see the field).
+    pub(crate) fn set_source_edge(&mut self, edge: Option<O>) {
+        self.source_edge = edge;
     }
 
     /// Not upstream: sets how far across itself the classified curve is known.
