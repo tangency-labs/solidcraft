@@ -299,6 +299,56 @@ fn sketches_with_later_bodies() -> (Harness, Vec<u64>) {
     (h, sketches)
 }
 
+#[test]
+fn palette_plane_finish_waits_behind_another_job_and_opens_the_picker() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    let sketch = sketches[0];
+    h.app.edit_sketch(sketch);
+    let owner = (h.app.session.uid, sketch);
+    let (job, _hold) = crate::deferred::Deferred::held("parameters.change");
+    let first = job.serial;
+    h.app.deferred = Some(job);
+    h.app.leave_sketch("sketch.finish", Some(owner));
+    assert_eq!(h.app.deferred_queue[0].0, "sketch.finish");
+    assert!(h.app.tree.redefine.is_none());
+
+    // Cancelling the job ahead of Finish must keep the queued plane request.
+    crate::operations::cancel(&mut h.app, &format!("history:{first}")).unwrap();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(h.app.tree.redefine, Some(sketch));
+    assert!(h.app.redefine_after_finish.is_none());
+}
+
+#[test]
+fn palette_plane_finish_does_not_survive_cancellation() {
+    for (queued, toast) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut h, sketches) = sketches_with_later_bodies();
+        let sketch = sketches[0];
+        h.app.edit_sketch(sketch);
+        let owner = (h.app.session.uid, sketch);
+        let (job, _hold) = crate::deferred::Deferred::held("parameters.change");
+        if queued {
+            h.app.deferred = Some(job);
+        }
+        h.app.leave_sketch("sketch.finish", Some(owner));
+        let serial = h.app.redefine_after_finish.unwrap().0;
+        assert!(h.app.heavy_waiting(serial));
+        if toast {
+            h.app.cancel_computing();
+        } else {
+            crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+        }
+        assert!(h.app.redefine_after_finish.is_none());
+        assert_eq!(h.app.session.active_sketch, Some(sketch));
+        h.app.cancel_computing();
+        h.app.finish_sketch();
+        until_settled(&mut h);
+        assert!(h.app.session.active_sketch.is_none());
+        assert!(h.app.tree.redefine.is_none(), "an ordinary Finish must leave the picker closed");
+    }
+}
+
 /// #5435: switching editors must not leave a background restore from the first sketch that
 /// moves the second editor's marker, or make Finish restore to the first sketch's rollback.
 #[test]
@@ -323,6 +373,56 @@ fn switching_sketches_keeps_the_original_marker_with_background_rebuilds() {
             assert_eq!(h.app.session.model.state().bodies.len(), bodies, "all later bodies return");
         }
     }
+}
+
+/// #35580: Edit Feature from its key while a Cancel Sketch is still rebuilding the history waits
+/// and says so, rather than opening the editor on the sketch as it was: the sketch's changes stay
+/// cancelled.
+#[test]
+fn an_edit_feature_key_waits_for_a_pending_sketch_cancel() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    let curves = h.app.session.doc.sketch(sketches[0]).unwrap().curves.len();
+    let last = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_sketch(sketches[0]);
+    h.app.run("sketch.line", json!({"points": [[0, 2], [10, 2]]})).unwrap();
+    h.app.cancel_sketch();
+    assert!(h.app.deferred.is_some());
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: last }];
+    h.app.start("timeline.edit");
+    assert!(h.app.dialog.is_none(), "no editor opens while the cancel is pending");
+    let (text, _, error) = h.app.status.clone().expect("a status line says to wait");
+    assert!(error && text == h.app.tr_by_id("ui.edit_in_place_wait"), "{text}");
+    until_settled(&mut h);
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap().curves.len(), curves, "the cancelled line is gone");
+    // the rebuild ends the selection; picking the feature again opens it
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: last }];
+    h.app.start("timeline.edit");
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.editing).map(|(f, _)| f), Some(last), "once settled, the key edits it");
+}
+
+/// #35580: Edit Feature from the History bar (or any caller of `edit_feature`) while a Cancel
+/// Sketch is still rebuilding waits too, so the cancelled line never comes back.
+#[test]
+fn a_history_bar_edit_waits_for_a_pending_sketch_cancel() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    let curves = h.app.session.doc.sketch(sketches[0]).unwrap().curves.len();
+    let last = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_sketch(sketches[0]);
+    h.app.run("sketch.line", json!({"points": [[0, 2], [10, 2]]})).unwrap();
+    h.app.cancel_sketch();
+    assert!(h.app.deferred.is_some());
+    h.app.edit_feature(last);
+    assert!(h.app.dialog.is_none(), "no editor opens while the cancel is pending");
+    let (text, _, error) = h.app.status.clone().expect("a status line says to wait");
+    assert!(error && text == h.app.tr_by_id("ui.edit_in_place_wait"), "{text}");
+    until_settled(&mut h);
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap().curves.len(), curves, "the cancelled line is gone");
+    h.app.edit_feature(last);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.editing).map(|(f, _)| f), Some(last), "once settled, it edits");
 }
 
 #[test]
@@ -863,6 +963,50 @@ fn closing_a_design_stops_what_it_has_computing_and_a_tab_switch_does_not() {
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
     crate::documents::close(&mut h.app, 0, true);
     assert!(!h.app.session.stop_token().is_stopped(), "the blank design that took the last tab's place");
+}
+
+/// #37271: every tab opened from a sample is a design of its own. Closing one stops its own work
+/// only, so the sample opened again still rebuilds off the window thread after a sketch edit, as
+/// does a second tab of it left open.
+#[test]
+fn a_sample_opened_again_after_its_tab_closed_rebuilds_after_a_sketch_edit() {
+    let mut h = Harness::new();
+    // The start page builds the sample on its own thread, then opens it.
+    crate::home::open_sample(&mut h.app, 0);
+    for _ in 0..3000 {
+        if !h.app.home.open {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.app.session.doc.name, "Sample Plate");
+    let (first, first_uid) = (h.app.session.stop_token(), h.app.session.uid);
+    crate::home::open_sample(&mut h.app, 0);
+    let second = h.app.session.stop_token();
+    assert_eq!(h.app.docs.count(), 2);
+    assert_ne!(h.app.session.uid, first_uid, "two designs");
+    crate::documents::close(&mut h.app, 0, true);
+    assert!(first.is_stopped(), "the closed tab's own work");
+    assert!(!second.is_stopped(), "the other tab goes on");
+    crate::documents::close(&mut h.app, 0, true);
+    crate::home::open_sample(&mut h.app, 0);
+    assert!(!h.app.session.stop_token().is_stopped(), "opened again");
+
+    let holes = h.app.session.doc.features.iter().find(|f| f.name == "Holes").unwrap().id;
+    h.app.edit_sketch(holes);
+    h.app.run("sketch.move_point", json!({"point": "c1.center", "to": [14, 25]})).unwrap();
+    h.app.run("sketch.move_point", json!({"point": "c2.center", "to": [66, 25]})).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.finish_sketch();
+    assert!(h.app.computing_since().is_some(), "the features after the sketch compute off the window thread");
+    until_settled(&mut h);
+    // `until_settled` gives up after a while: the sketch is finished and nothing computes.
+    assert!(h.app.computing_since().is_none(), "the rebuild ended");
+    assert_eq!((h.app.session.active_sketch, marker(&h)), (None, None), "the sketch is finished and the history is at its end");
+    let failed: Vec<_> = h.app.session.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(!h.app.session.model.is_stale());
 }
 
 /// A design's history command stays with its tab: another tab doesn't wait for it and doesn't get
@@ -2877,6 +3021,35 @@ fn many_waiting_agent_commands_keep_the_panel_and_fold_into_one_row() {
     }
     until_settled(&mut h);
     assert_eq!(h.app.session.doc.features.len(), features + 1 + MAX_WAITING_SHOWN, "none of the cancelled ones ran");
+}
+
+/// The summary row's X cancels the commands it stood for when it was drawn: a queue that moved
+/// before the click does not pull in one that had a row of its own.
+#[test]
+fn the_summary_row_cancels_the_commands_it_was_drawn_for() {
+    use crate::operations::MAX_WAITING_SHOWN;
+    let (mut h, tx) = agent_harness();
+    let hole = ask(&tx, "engine.execute", second_hole());
+    let waiting: Vec<_> = (0..MAX_WAITING_SHOWN + 2).map(|_| ask(&tx, "engine.execute", boss_step())).collect();
+    h.frames(1);
+    // The first waiting one goes, with no frame between that and the click on the summary row.
+    let rows = agent_rows(&mut h);
+    let first = rows.iter().rfind(|r| r["queued"] == true).unwrap()["key"].as_str().unwrap().to_string();
+    crate::operations::cancel(&mut h.app, &first).unwrap();
+    crate::operations::cancel(&mut h.app, "agent:held:more").unwrap();
+    let status = h.app.status.as_ref().map(|s| s.0.clone());
+    assert_eq!(status.as_deref(), Some("2 waiting commands canceled"), "the two the row stood for");
+    for (i, w) in waiting.iter().enumerate() {
+        match w.try_recv() {
+            Ok(r) => assert!((i == 0 || i >= MAX_WAITING_SHOWN) && r["cancelled"] == true, "{i}: {r}"),
+            Err(_) => assert!((1..MAX_WAITING_SHOWN).contains(&i), "{i} was not answered"),
+        }
+    }
+    assert_eq!(reply_to(&mut h, &hole)["ok"], true);
+    for w in &waiting[1..MAX_WAITING_SHOWN] {
+        assert_eq!(reply_to(&mut h, w)["ok"], true);
+    }
+    until_settled(&mut h);
 }
 
 /// Waiting rows stay in queue order with the summary row above them all, also when the queue
