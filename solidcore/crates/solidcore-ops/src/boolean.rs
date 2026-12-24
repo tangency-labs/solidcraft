@@ -27,11 +27,12 @@ use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{
-    brep_zone_tol_3d, clear_of_brep, longest_side, skin_reach_3d, zone_tol3d, SmallTopoType,
+    brep_zone_tol_3d, clear_of_brep, skin_reach_3d, zone_tol3d, SmallTopoType,
 };
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::api_queries::longest_side;
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
