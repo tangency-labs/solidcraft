@@ -36,6 +36,9 @@ pub struct Draft {
     pub picked: Option<Sel>,
     /// The text as typed.
     pub text: String,
+    /// Part of the requirements (#36559): an instruction for whoever makes the part. Off for a
+    /// new note, which is personal.
+    pub requirement: bool,
 }
 
 /// The notes in the view between frames: the callout selected (in the design open when it was
@@ -72,14 +75,14 @@ pub(crate) fn start_at(app: &mut SolveApp, at: [f64; 3]) {
 /// Edit a note's text in place, in the box at its callout (a double-click on it, or Edit Note).
 pub(crate) fn edit(app: &mut SolveApp, note: ObjectId) {
     let Some(n) = app.session.doc.notes.iter().find(|n| n.id == note) else { return };
-    let (anchor, text) = ([n.anchor.x, n.anchor.y, n.anchor.z], n.text.clone());
+    let (anchor, text, requirement) = ([n.anchor.x, n.anchor.y, n.anchor.z], n.text.clone(), n.requirement);
     select(app, Some(note));
     app.start(ADD);
     if let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Note(_))) {
-        // The point stays where it is: only the text is edited.
+        // The point stays where it is: only the text and the requirement switch are edited.
         d.inputs.clear();
         d.active = 0;
-        d.kind = Kind::Note(Draft { note: Some(note), anchor: Some(anchor), picked: None, text });
+        d.kind = Kind::Note(Draft { note: Some(note), anchor: Some(anchor), picked: None, text, requirement });
     }
 }
 
@@ -134,21 +137,31 @@ pub(crate) fn picked(d: &mut crate::dialogs::Dialog, hit: &Hit) {
     }
 }
 
-/// The tool's panel: what to do next.
-pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &Draft, inputs: &[SelInput]) -> bool {
+/// The tool's panel: what to do next, and whether the note is part of the requirements.
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Draft, inputs: &[SelInput]) -> bool {
     let hint = if k.note.is_none() && anchor(app, k, inputs).is_none() { tr!(app, "ui.note_pick_hint") } else { tr!(app, "ui.note_type_hint") };
-    host.show([Field::hint("note_hint", hint)]);
+    host.show([
+        Field::hint("note_hint", hint),
+        Field::toggle("note_requirement", tr!(app, "ui.note_requirement"), &mut k.requirement)
+            .with_help(tr!(app, "ui.note_requirement_tip"))
+            .target("dialog:note_requirement"),
+    ]);
     false
 }
 
-/// The command OK runs: `note.add` at the anchor, or `note.update` with the new text.
+/// The command OK runs: `note.add` at the anchor, or `note.update` with the new text and, when
+/// it was switched, the requirement flag.
 pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let text = k.text.trim();
     if let Some(note) = k.note {
         if text.is_empty() {
             return Err(tr!(app, "ui.note_type_first").into());
         }
-        return Ok(vec![("note.update".into(), json!({"note": note, "text": text}))]);
+        let mut params = json!({"note": note, "text": text});
+        if app.session.doc.notes.iter().any(|n| n.id == note && n.requirement != k.requirement) {
+            params["requirement"] = json!(k.requirement);
+        }
+        return Ok(vec![("note.update".into(), params)]);
     }
     let Some(at) = anchor(app, k, inputs) else { return Err(tr!(app, "ui.note_pick_first").into()) };
     if text.is_empty() {
@@ -158,6 +171,9 @@ pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(S
     // In Annotate mode, the note lies on the mode's plane, and is its component's.
     if let Some(plane) = app.session.annotation_plane_active() {
         params["plane"] = json!(plane);
+    }
+    if k.requirement {
+        params["requirement"] = json!(true);
     }
     Ok(vec![(ADD.into(), params)])
 }
@@ -338,7 +354,7 @@ mod tests {
         let h = crate::scenario::Harness::new();
         let app = &h.app;
         let inputs = start(app, ADD).map(|(_, inputs)| inputs).unwrap_or_default();
-        let draft = |text: &str, anchor: Option<[f64; 3]>| Draft { note: None, anchor, picked: None, text: text.into() };
+        let draft = |text: &str, anchor: Option<[f64; 3]>| Draft { note: None, anchor, picked: None, text: text.into(), requirement: false };
         assert!(commands(app, &draft("Check this", None), &inputs).is_err(), "no point picked yet");
         assert!(commands(app, &draft("  \n", Some([1.0, 2.0, 3.0])), &inputs).is_err(), "no text typed yet");
         let ok = commands(app, &draft("Check this\n", Some([1.0, 2.0, 3.0])), &inputs).unwrap_or_default();
@@ -351,14 +367,14 @@ mod tests {
             }
             sel
         };
-        let clicked = Draft { note: None, anchor: Some([1.0, 0.0, 10.0]), picked: Some(face(1.0)), text: "Here".into() };
+        let clicked = Draft { note: None, anchor: Some([1.0, 0.0, 10.0]), picked: Some(face(1.0)), text: "Here".into(), requirement: false };
         let mut inputs = inputs;
         assert!(commands(app, &clicked, &inputs).is_err(), "a cleared Point leaves no anchor");
         inputs[0].items = vec![face(5.0)];
         assert_eq!(commands(app, &clicked, &inputs).unwrap_or_default()[0].1["anchor"], json!([5.0, 0.0, 10.0]), "a new pick, its own point");
         inputs[0].items = vec![face(1.0)];
         assert_eq!(commands(app, &clicked, &inputs).unwrap_or_default()[0].1["anchor"], json!([1.0, 0.0, 10.0]));
-        let edit = Draft { note: Some(ObjectId::numbered(7)), anchor: Some([0.0; 3]), picked: None, text: "New text".into() };
+        let edit = Draft { note: Some(ObjectId::numbered(7)), anchor: Some([0.0; 3]), picked: None, text: "New text".into(), requirement: false };
         assert_eq!(commands(app, &edit, &[]).unwrap_or_default(), vec![("note.update".to_string(), json!({"note": 7, "text": "New text"}))]);
     }
 }

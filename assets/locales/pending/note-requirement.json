@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.note_requirement": "Part of the requirements",
+    "ui.note_requirement_tip": "Marks the note as an instruction for whoever makes or checks the part. Off, it is a personal note."
+  },
+  "ar": {
+    "ui.note_requirement": "جزء من المتطلبات",
+    "ui.note_requirement_tip": "يميّز الملاحظة كتعليمات لمن يصنع القطعة أو يفحصها. عند إيقافه تكون ملاحظة شخصية."
+  },
+  "de": {
+    "ui.note_requirement": "Teil der Anforderungen",
+    "ui.note_requirement_tip": "Kennzeichnet die Notiz als Anweisung für alle, die das Teil fertigen oder prüfen. Ausgeschaltet ist sie eine persönliche Notiz."
+  },
+  "he": {
+    "ui.note_requirement": "חלק מהדרישות",
+    "ui.note_requirement_tip": "מסמן את ההערה כהוראה למי שמייצר או בודק את החלק. כשהאפשרות כבויה, זו הערה אישית."
+  },
+  "ja": {
+    "ui.note_requirement": "要求事項に含める",
+    "ui.note_requirement_tip": "このメモを、部品を製作または検査する人への指示として扱います。オフの場合は個人用のメモです。"
+  },
+  "ko": {
+    "ui.note_requirement": "요구 사항에 포함",
+    "ui.note_requirement_tip": "이 메모를 부품을 제작하거나 검사하는 사람을 위한 지시로 표시합니다. 끄면 개인 메모입니다."
+  },
+  "vi": {
+    "ui.note_requirement": "Thuộc các yêu cầu",
+    "ui.note_requirement_tip": "Đánh dấu ghi chú là chỉ dẫn cho người chế tạo hoặc kiểm tra chi tiết. Khi tắt, đây là ghi chú cá nhân."
+  },
+  "zh": {
+    "ui.note_requirement": "属于要求",
+    "ui.note_requirement_tip": "将此备注标记为给零件制造或检验人员的说明。关闭时为个人备注。"
+  }
+}

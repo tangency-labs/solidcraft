@@ -11,7 +11,7 @@ In the app, tick **Include GD&T and dimensions** under **File > Export > CAD & 2
 }
 ```
 
-The reply's `pmi` says how many datums, tolerances and dimensions were written and lists each datum, frame or dimension that was not, with the reason. Notes are not written (they are personal documentation, not PMI); `not_written` has one line saying how many the design has, such as `1 note: notes are not written to STEP`. Nothing is dropped without a line in `not_written`.
+The reply's `pmi` says how many datums, tolerances and dimensions were written and lists each datum, frame or dimension that was not, with the reason. Notes are not written (they are personal documentation, not PMI); `not_written` has one line saying how many the design has, such as `1 note: notes are not written to STEP`. Notes that are part of the requirements (`requirement: true`) are not written yet either, and have their own line, such as `1 requirement note: requirement notes are not written to STEP`. Nothing is dropped without a line in `not_written`.
 
 What is written:
 
