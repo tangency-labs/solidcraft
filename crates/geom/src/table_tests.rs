@@ -160,42 +160,51 @@ fn with_the_heading_at_the_bottom_item_1_sits_just_above_it() {
 }
 
 /// A heading's word longer in the drawing's language than in English gets its room from the widest column (#22084): it
-/// stays in its own cell, and the table keeps its size. A typed heading's column stays as it was set, and so does
-/// every column whose heading fits.
+/// stays in its own cell, and the table keeps its size. Words that fit, a typed heading and a column someone gave
+/// another width change nothing.
 #[test]
 fn a_long_built_in_heading_has_room_and_the_table_keeps_its_size() {
-    let set = |heading: PaperText| {
+    let made = |heading: PaperText| {
         let mut table = table();
         for (column, width) in table.columns.iter_mut().zip([12.0, 100.0, 12.0]) {
             column.width_mm = Some(width);
         }
+        table.columns[1].heading = PaperText::built_in("drawing.paper.heading.description");
         table.columns[2].heading = heading;
         table
     };
-    fn long(text: &PaperText) -> Cow<'_, str> {
-        text.typed_text().unwrap_or("Gecontroleerd").into()
-    }
-    let laid = |heading: PaperText| set(heading).layout(&rows(), Vec2::new(400.0, 50.0), &fixed, &long).unwrap();
+    let own = || PaperText::built_in("drawing.paper.heading.checked");
+    let laid = |table: &Table, made: &Table, checked: &'static str| {
+        let words = move |text: &PaperText| -> Cow<'static, str> {
+            let word = if text.message() == Some("drawing.paper.heading.checked") { checked } else { "Description" };
+            text.typed_text().map_or(Cow::Borrowed(word), |typed| Cow::Owned(typed.to_owned()))
+        };
+        table.with_room_for_headings(made, &fixed, &|text| words(text)).layout(&rows(), Vec2::new(400.0, 50.0), &fixed, &|text| words(text)).unwrap()
+    };
     let widths = |laid: &TableLayout| laid.heading.cells.iter().map(|cell| cell.rect.max.x - cell.rect.min.x).collect::<Vec<_>>();
-    let (typed, own) = (laid(PaperText::typed("Gecontroleerd")), laid(PaperText::built_in("drawing.paper.heading.checked")));
-    assert!(widths(&typed).iter().zip([12.0, 100.0, 12.0]).all(|(is, was)| (is - was).abs() < 1e-9), "{:?}", widths(&typed));
-    let now = widths(&own);
-    assert!(now[2] >= fixed("Gecontroleerd", 2.5) + 2.0 && (now[0] - 12.0).abs() < 1e-9, "{now:?}");
-    assert!((now.iter().sum::<f64>() - 124.0).abs() < 1e-9 && near(own.outline, typed.outline), "{now:?}");
-    assert_eq!((texts(&own.heading.cells[2]), own.heading.cells[2].warning), (vec!["Gecontroleerd"], None));
+    let near_to = |widths: Vec<f64>, want: [f64; 3]| widths.iter().zip(want).all(|(is, want)| (is - want).abs() < 1e-6);
+    let long = "Gecontroleerd";
+    let need = fixed(long, 2.5) + 2.0 * PADDING_MM + 0.35 / 2.0 + 0.7 / 2.0;
+
+    let grown = laid(&made(own()), &made(own()), long);
+    assert!(near_to(widths(&grown), [12.0, 100.0 - (need - 12.0), need]), "{:?}", widths(&grown));
+    assert_eq!((texts(&grown.heading.cells[2]), grown.heading.cells[2].warning), (vec![long], None));
+    let typed = laid(&made(PaperText::typed(long)), &made(own()), long);
+    assert!(near_to(widths(&typed), [12.0, 100.0, 12.0]), "{:?}", widths(&typed));
+    let two = laid(&made(own()), &made(own()), "Looked over");
+    assert!(near_to(widths(&two), [12.0, 100.0, 12.0]), "{:?}", widths(&two));
+    assert_eq!((texts(&two.heading.cells[2]), two.heading.cells[2].warning), (vec!["Looked", "over"], None));
+    // A width someone chose is the width it has, and the note says that the word is too wide for it.
+    let mut set = made(own());
+    set.columns[2].width_mm = Some(15.0);
+    let set = laid(&set, &made(own()), long);
+    assert!(near_to(widths(&set), [12.0, 100.0, 15.0]), "{:?}", widths(&set));
+    assert_eq!(set.heading.cells[2].warning, Some(Warning::Width));
     // With no wide column to give it, the table grows.
-    let mut narrow = set(PaperText::built_in("drawing.paper.heading.checked"));
+    let mut narrow = made(own());
     narrow.columns[1].width_mm = Some(20.0);
-    let grown = widths(&narrow.layout(&rows(), Vec2::new(400.0, 50.0), &fixed, &long).unwrap());
-    assert!(grown[2] >= fixed("Gecontroleerd", 2.5) + 2.0 && grown[1] >= fixed("number", 2.5) + 2.0, "{grown:?}");
-    assert!(grown.iter().sum::<f64>() > 44.0 + 1.0, "{grown:?}");
-    // Words that fit keep the width the column was given: it wraps between them.
-    fn two(text: &PaperText) -> Cow<'_, str> {
-        text.typed_text().unwrap_or("Part number").into()
-    }
-    let two = set(PaperText::built_in("drawing.paper.heading.part_number")).layout(&rows(), Vec2::new(400.0, 50.0), &fixed, &two).unwrap();
-    assert!(widths(&two).iter().zip([12.0, 100.0, 12.0]).all(|(is, was)| (is - was).abs() < 1e-9), "{:?}", widths(&two));
-    assert_eq!((texts(&two.heading.cells[2]), two.heading.cells[2].warning), (vec!["Part", "number"], None));
+    let narrow = laid(&narrow, &narrow, long);
+    assert!(widths(&narrow)[2] > need - 1e-6 && widths(&narrow).iter().sum::<f64>() > 45.0, "{:?}", widths(&narrow));
 }
 
 #[test]

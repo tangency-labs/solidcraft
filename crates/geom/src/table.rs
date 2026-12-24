@@ -362,22 +362,11 @@ impl Table {
         };
         // Each column's left and right edge, from the left.
         let insets = self.insets(columns.len());
-        // The width a column needs for its heading's longest word, and the widths the columns have.
-        let needs = |i: usize| -> Result<f64> {
-            let (left, right) = insets.get(i).copied().unwrap_or_default();
-            let mut widest = 0.0f64;
-            for word in words_of(headings.get(i).map_or("", |heading| &**heading)) {
-                widest = widest.max(width(word)?);
-            }
-            // A hair more, so that rounding doesn't make the word too wide for the room it gets.
-            Ok(widest + 2.0 * PADDING_MM + left + right + 1e-9)
-        };
-        let set = with_room(&columns, &needs)?;
         let mut edges = Vec::with_capacity(columns.len());
         let mut x = 0.0;
-        for i in 0..columns.len() {
+        for (i, column) in columns.iter().enumerate() {
             let (left, right) = insets.get(i).copied().unwrap_or_default();
-            let w = match set.get(i).copied().flatten() {
+            let w = match column.width_mm {
                 Some(w) => w,
                 None => {
                     let heading = headings.get(i).map(|h| &**h);
@@ -456,6 +445,46 @@ impl Table {
         Ok(TableLayout { outline, outline_line_mm: self.outline_line_mm, cell_line_mm: self.cell_line_mm, heading, rows: placed.collect() })
     }
 
+    /// This table with room for its built-in headings, whose words the drawing's language decides (#22084): what a
+    /// heading's longest word needs more than its column has, the widest column gives, down to half its width and no less
+    /// than its own heading needs, so the table keeps its size as long as it can. Words that fit wrap in the width there
+    /// is. Only a column that still has the width it has in `made`, the table as it was made, grows or gives: one set to
+    /// another width, or with a typed heading, stays as it is.
+    pub fn with_room_for_headings(
+        &self,
+        made: &Table,
+        measure: &dyn Fn(&str, f64) -> f64,
+        words: &dyn Fn(&PaperText) -> Cow<'_, str>,
+    ) -> Cow<'_, Table> {
+        let printed: Vec<usize> = self.columns.iter().enumerate().filter(|(_, c)| c.printed).map(|(i, _)| i).collect();
+        let as_made = |column: &Column| made.columns.iter().any(|own| own.name == column.name && own.width_mm == column.width_mm);
+        // Each printed column that may change: which it is, its width, and what its heading needs. A hair more than
+        // that, so that rounding doesn't make a word too wide for the room it gets.
+        let own: Vec<(usize, f64, f64)> = printed
+            .iter()
+            .zip(self.insets(printed.len()))
+            .filter_map(|(&i, (left, right))| {
+                let column = self.columns.get(i).filter(|column| as_made(column) && column.heading.typed_text().is_none())?;
+                let heading = words(&column.heading);
+                let widest = words_of(&heading).map(|word| measure(word, self.cap_mm)).filter(|w| w.is_finite()).fold(0.0, f64::max);
+                Some((i, column.width_mm?, widest + 2.0 * PADDING_MM + left + right + 1e-9))
+            })
+            .collect();
+        let more: f64 = own.iter().map(|(_, width, need)| (need - width).max(0.0)).sum();
+        if more <= 0.0 {
+            return Cow::Borrowed(self);
+        }
+        let mut table = self.clone();
+        let widest = own.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, ..)| *i);
+        for (i, width, need) in own {
+            let gives = if widest == Some(i) { more.min((width - need.max(width / 2.0)).max(0.0)) } else { 0.0 };
+            if let Some(column) = table.columns.get_mut(i) {
+                column.width_mm = Some(width.max(need) - gives);
+            }
+        }
+        Cow::Owned(table)
+    }
+
     /// The rows the filter lets through, in order, each with its printed cells' text (the filters
     /// read every column), counted against the budget before it is built.
     fn shown<'r>(&self, rows: &'r [Row], budget: &mut Budget) -> Result<Vec<(&'r Row, Vec<Shown>)>> {
@@ -503,31 +532,6 @@ impl Table {
         let half = |outline: bool| if outline { self.outline_line_mm } else { self.cell_line_mm } / 2.0;
         (0..columns).map(|i| (half(i == 0), half(i + 1 == columns))).collect()
     }
-}
-
-/// The set widths of `columns`, each with room for the longest word of its built-in heading, as the drawing's language
-/// decides its words and no word is broken ([`wrap`]) (#22084): what a word `needs` more than its column has, the widest
-/// column gives, down to half its width and no less than its own heading needs, so the table keeps its size as long as
-/// it can. A heading of short words takes more lines, as before, and a column with a typed heading has the width it was
-/// given.
-fn with_room(columns: &[&Column], needs: &dyn Fn(usize) -> Result<f64>) -> Result<Vec<Option<f64>>> {
-    let mut set: Vec<Option<f64>> = columns.iter().map(|column| column.width_mm).collect();
-    let mut more = 0.0;
-    for (i, column) in columns.iter().enumerate() {
-        if let (Some(Some(width)), None) = (set.get_mut(i), column.heading.typed_text()) {
-            let need = needs(i)?;
-            more += (need - *width).max(0.0);
-            *width = width.max(need);
-        }
-    }
-    let widest = set.iter().enumerate().filter_map(|(i, width)| Some((i, (*width)?))).max_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((i, width)) = widest.filter(|_| more > 0.0) {
-        let least = needs(i)?.max(width / 2.0);
-        if let Some(slot) = set.get_mut(i) {
-            *slot = Some(width - more.min((width - least).max(0.0)));
-        }
-    }
-    Ok(set)
 }
 
 impl TableLayout {
