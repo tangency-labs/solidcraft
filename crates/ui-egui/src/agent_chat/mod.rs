@@ -5582,6 +5582,19 @@ impl LockContext {
         &self.tabs.open
     }
 
+    /// The open design on whose word `path` may be looked up on disk: one on the same server. A
+    /// path never vouches for itself, as asking about it is what signs in to its server.
+    fn vouching_design(&self, path: &str) -> Option<&str> {
+        let paths = self.own_path.iter().chain(self.open_tabs().iter().filter_map(|t| t.path.as_ref()));
+        paths.map(String::as_str).find(|design| solidcraft_engine::io::vfs::design_path_refusal(path, Some(design)).is_none())
+    }
+
+    /// Whether the disk may be asked about `path` before anybody has allowed it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn may_look_at(&self, path: &str) -> bool {
+        solidcraft_engine::io::vfs::design_path_refusal(path, self.vouching_design(path)).is_none()
+    }
+
     fn subtrees(&self) -> &[DedicatedSubtree] {
         self.tabs.subtrees()
     }
@@ -5817,7 +5830,10 @@ fn check_dedicated_confinement(
                     return Some(dedicated_confinement_refusal("assembly.propagate"));
                 }
                 if let Some(root) = cmd_params.get("root").and_then(Value::as_str)
-                    && ctx.open_tabs().iter().any(|t| !tab_in_subtree(t.tab) && t.path.as_deref().is_some_and(|tp| path_is_within_root(tp, root)))
+                    && ctx
+                        .open_tabs()
+                        .iter()
+                        .any(|t| !tab_in_subtree(t.tab) && t.path.as_deref().is_some_and(|tp| path_is_within_root(ctx, tp, root)))
                 {
                     return Some(dedicated_confinement_refusal("assembly.propagate"));
                 }
@@ -5848,16 +5864,21 @@ fn check_dedicated_confinement(
     dedicated_writes::write_targets(ctx, working_session, req).iter().find_map(|target| ctx.write_refusal(turn, target))
 }
 
-fn path_is_within_root(candidate: &str, root: &str) -> bool {
-    let c = std::path::Path::new(candidate);
-    let r = std::path::Path::new(root);
-    if c.starts_with(r) {
+/// Whether the design at `candidate` lies under the folder `root`, which an agent names. This runs
+/// before anybody is asked, so a path on a server nobody has allowed is compared as text.
+fn path_is_within_root(ctx: &LockContext, candidate: &str, root: &str) -> bool {
+    if std::path::Path::new(candidate).starts_with(root) {
         return true;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let (Ok(cc), Ok(rr)) = (std::fs::canonicalize(c), std::fs::canonicalize(r)) {
-        return cc.starts_with(rr);
+    if ctx.may_look_at(root)
+        && ctx.may_look_at(candidate)
+        && let (Ok(candidate), Ok(root)) = (std::fs::canonicalize(candidate), std::fs::canonicalize(root))
+    {
+        return candidate.starts_with(root);
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
     false
 }
 
@@ -5969,8 +5990,8 @@ fn check_main_subtree_lock(ctx: &LockContext, chat: &AgentChat, session: &mut so
             }
             if let Some(root) = cmd_params.get("root").and_then(Value::as_str)
                 && let Some(locked) = subtrees.iter().find(|s| {
-                    s.owner_path.as_deref().is_some_and(|p| path_is_within_root(p, root))
-                        || s.descendant_paths.iter().any(|p| path_is_within_root(p, root))
+                    s.owner_path.as_deref().is_some_and(|p| path_is_within_root(ctx, p, root))
+                        || s.descendant_paths.iter().any(|p| path_is_within_root(ctx, p, root))
                 })
             {
                 return Some(dedicated_write_lock_refusal(Some(&locked.owner_name)));
