@@ -335,7 +335,7 @@ fn a_low_step_0_69_0_filled_a_hole_in_says_so_when_opened() {
 #[test]
 fn a_leaning_wall_s_foot_is_rounded_over_a_bore_through_the_wall() {
     let turn = 130.0_f64.to_radians();
-    let (cos, sin) = (turn.cos(), turn.sin());
+    let (cos, sin) = (turn.det_cos(), turn.det_sin());
     for (r, bore, d) in [(6.0_f64, 0.5_f64, 1.5_f64), (6.0, 0.5, 2.0), (6.0, 1.0, 1.5), (10.0, 0.5, 1.5), (10.0, 0.5, 2.0), (10.0, 1.0, 1.5)] {
         let top = [-22.0 * cos, 22.0 * sin];
         let far = top[0] + 12.0;
@@ -354,13 +354,13 @@ fn a_leaning_wall_s_foot_is_rounded_over_a_bore_through_the_wall() {
         );
         let before = volume(&mut s);
         run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 0]], "radius": r}));
-        let reach = r / (turn / 2.0).tan();
+        let reach = r / (turn / 2.0).det_tan();
         let steps = 20_000_u32;
         let column: f64 = (0..steps)
             .map(|i| {
                 let a = PI * (f64::from(i) + 0.5) / f64::from(steps);
-                let short = (reach - (d - bore * a.cos())).max(0.0);
-                (r - (r * r - short * short).sqrt()) * 2.0 * (bore * a.sin()).powi(2) * PI / f64::from(steps)
+                let short = (reach - (d - bore * a.det_cos())).max(0.0);
+                (r - (r * r - short * short).sqrt()) * 2.0 * (bore * a.det_sin()).det_powi(2) * PI / f64::from(steps)
             })
             .sum();
         let expected = before + 30.0 * (reach * r - r * r * (PI - turn) / 2.0) - column;
