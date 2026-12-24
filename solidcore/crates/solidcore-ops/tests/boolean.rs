@@ -18542,11 +18542,6 @@ fn issue_32208_cone_apex_a_hair_inside_a_block_face_joins_and_intersects() {
                     (BooleanOp::Intersect, "intersect"),
                 ] {
                     for (pose, xform) in poses {
-                        // (the issue's intersects are 0.00002 deep; turned, the tip 0.00005 deep
-                        // fails the check's Brep test 8, its infinite region, another defect)
-                        if op == BooleanOp::Intersect && depth > 0.00002 && pose != "origin" {
-                            continue;
-                        }
                         let label =
                             format!("{name} scale {scale} depth {depth} {pose} all_on={all_on}");
                         let (r0, h) = (15.0 * scale, 20.0 * scale);

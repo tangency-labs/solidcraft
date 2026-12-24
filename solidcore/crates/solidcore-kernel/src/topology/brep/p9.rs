@@ -25,7 +25,7 @@
 //! port invariant such as B-rep cache owner/handle resolution) instead of treating them
 //! as a missed ray; so does its `SmBrep::RayFire` fallback.
 //! Not upstream (#34987): a body under about 0.01 across, too small for upstream's tie of ray
-//! hits, is asked by rays at points inside its faces first ([`exterior_of_a_tiny_body`]).
+//! hits, is asked by rays at points inside its planar faces first ([`exterior_of_a_tiny_body`]).
 //! Part 1's `add_*_record` appends a face, edge or vertex to its owning list at
 //! allocation; native `PostInsert`s later, with no same-kind allocation in between,
 //! so the list order matches, but a record allocated before a dependency error stays
@@ -522,12 +522,18 @@ fn exterior_from_planar_face(
         .filter(|region| regions.contains(region)))
 }
 
-/// The region outside a body a few tolerances wide (#34987: a cone's tip 2e-5 high), by the
-/// first ray from beside its box to a point inside a face that meets a face first. The rays of
-/// [`find_infinite_region`] aim at edges, and to the tolerance of 1e-5 every ray at a rim of
-/// radius 1.5e-5 grazes it (`ray_grazes_edge`). A ray that meets a vertex there can pass half
-/// the body away from it, and the vertex's edges voted for the inside. `None` where no ray
-/// meets a face first, and the original search decides.
+/// The region outside a body a few tolerances wide (#34987: a cone's tip 2e-5 high), from a
+/// point inside one of its planar faces: of the two rays along the normal to it, from either
+/// side of the body, the one from outside meets the face there first, and the other meets the
+/// body's far side before it. `None` where no point tells the two apart, and the original
+/// search decides.
+///
+/// The rays of [`find_infinite_region`] aim at edges, and to the tolerance of 1e-5 every ray
+/// at a rim of radius 1.5e-5 grazes it (`ray_grazes_edge`). A ray that meets a vertex there can
+/// pass half the body away from it, and the vertex's edges voted for the inside. One ray at a
+/// face is not enough either: two crossings of a curved face within the tolerance are found as
+/// one, or not at all, so a ray can leave the body where it seems to enter. Both rays along one
+/// line seem to meet the point first then, which decides nothing.
 ///
 /// # Errors
 ///
@@ -538,26 +544,42 @@ fn exterior_of_a_tiny_body(
     query: &BrepQuery<'_>,
     bounds: &crate::geom::extent3d::Extent3d,
 ) -> Result<Option<RegionId>> {
-    use crate::intersect::point_class::PointClassType;
     use crate::query::face::p1::probe;
-    use crate::topology::face::p2::interior_line_samples;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p2::{interior_line_samples, surface};
     let tolerance = b.tolerance();
-    let beside = (bounds.max() - bounds.min()) * 0.5;
-    let starts = [bounds.max() + beside, bounds.min() - beside];
+    let size = (bounds.max() - bounds.min()).length();
     // (the points come from a copy: finding them can make UV trim curves)
     let mut copy = b.clone_sharing_surface_caches();
     for face in b.face_list().to_vec() {
         k.check_cancelled(OP)?;
+        let Some(SurfaceKind::Plane(plane)) = surface(b, face)?.map(Surface::kind) else {
+            continue;
+        };
+        let normal = ray_direction(plane.position().z_axis())?;
         let inside = interior_line_samples(k, &mut copy, face, 0.45);
         for point in probe(inside)?.unwrap_or_default() {
-            for start in starts {
-                let direction = ray_direction(point - start)?;
-                let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
-                let hit = probe(fired)?
-                    .filter(|hit| hit.intersection.point_class() == PointClassType::Face);
-                if let Some(region) = hit.and_then(|hit| hit.region) {
-                    return Ok(Some(region));
+            // the region a ray from that side starts in, where it meets the face at `point` first
+            let mut region_beside = |outward: Vec3| -> Result<Option<RegionId>> {
+                let start = point + 2.0 * size * outward;
+                let fired = query.ray_fire_live(k, b, start, -outward, tolerance, None);
+                let Some(hit) = probe(fired)? else {
+                    return Ok(None);
+                };
+                if hit.intersection.object() != Some(EntityRef::Face(face)) {
+                    return Ok(None);
                 }
+                let Some(surface) = surface(&copy, face)? else {
+                    return Ok(None);
+                };
+                let met = probe(surface.evaluate_point(k, hit.intersection.uv_param()))?;
+                Ok(hit
+                    .region
+                    .filter(|_| met.is_some_and(|met| met.distance(point) < 0.01 * size)))
+            };
+            match (region_beside(normal)?, region_beside(-normal)?) {
+                (Some(region), None) | (None, Some(region)) => return Ok(Some(region)),
+                _ => {}
             }
         }
     }
@@ -3963,7 +3985,7 @@ mod tests {
 
     /// #34987: every ray at a rim of radius 1.5e-5 grazes it to the tolerance 1e-5, as the
     /// rim of a cone's tip 2e-5 high, and a hit on the far side of so low a body is no tie with
-    /// the nearest: rays at the faces' insides find the outside, wherever the body lies.
+    /// the nearest: rays at its planar faces' insides find the outside, wherever it lies.
     #[test]
     fn a_body_a_few_tolerances_wide_has_its_exterior() {
         let mut k = Kernel::default();
