@@ -245,7 +245,17 @@ fn section(w: &Wall, f: f64) -> (Point3, Vec3, f64) {
 /// meets an arc at 0 degrees, come out a hair apart or crossing by rounding: they are apart
 /// only where the rounding bound proves it ([`touch_bound`], [`circles_may_meet`]), and touch at
 /// one point otherwise.
-fn crossing(a: &Wall, b: &Wall, f: f64, n: Vec3, near: Point3) -> Option<Point3> {
+///
+/// Two walls that first touched partway up cross on both sides of that point, as far from it on
+/// the one as on the other: `toward` says which of the two is meant ([`Piece::toward`]).
+fn crossing(
+    a: &Wall,
+    b: &Wall,
+    f: f64,
+    n: Vec3,
+    near: Point3,
+    toward: Option<Vec3>,
+) -> Option<Point3> {
     let (pa, da, ra) = section(a, f);
     let (pb, db, rb) = section(b, f);
     let mut cand: Vec<Point3> = Vec::with_capacity(2);
@@ -313,7 +323,11 @@ fn crossing(a: &Wall, b: &Wall, f: f64, n: Vec3, near: Point3) -> Option<Point3>
     let mut it = cand.into_iter();
     let mut x = it.next()?;
     for c in it {
-        if c.distance_squared(near) < x.distance_squared(near) {
+        let better = match toward {
+            Some(t) => (c - x).dot(t) > 0.0,
+            None => c.distance_squared(near) < x.distance_squared(near),
+        };
+        if better {
             x = c;
         }
     }
@@ -1314,13 +1328,14 @@ fn sharp_seam(
     h: Vec3,
     tol: f64,
     seam: &mut Seam,
+    toward: Option<Vec3>,
 ) -> Result<core::result::Result<(), CornerRefusal>> {
     let height = h.dot(n);
     let p2 = seam.p - seam.f0 * h;
     let x2 = seam.x - seam.f1 * h;
     let f_mid = 0.5 * (seam.f0 + seam.f1);
     let refusal = |reason| Ok(Err(CornerRefusal { reason, corner: p2 }));
-    let Some(mut mid) = crossing(a, b, f_mid, n, p2) else {
+    let Some(mut mid) = crossing(a, b, f_mid, n, p2, toward) else {
         return refusal(TaperCornerRefusal::Apart);
     };
     mid += f_mid * h;
@@ -1331,15 +1346,16 @@ fn sharp_seam(
     let nb1 = wall_normal(b, x2, h)?;
     let mut t0 = na.cross(nb);
     let mut t1 = na1.cross(nb1);
-    if t0.dot(h) < 0.0 {
-        t0 = -t0;
-    }
     if t1.dot(h) < 0.0 {
         t1 = -t1;
     }
     let p = seam.p;
     let chord = seam.x - p;
     let scale = chord.length();
+    // (where the walls first touched partway up the seam starts level: it goes to its far end)
+    if t0.dot(if toward.is_some() { chord } else { h }) < 0.0 {
+        t0 = -t0;
+    }
     let t0 = t0.unitize()?;
     let t1 = t1.unitize()?;
     let off_mid = (mid - p) - ((mid - p).dot(chord) / chord.dot(chord)) * chord;
@@ -1413,6 +1429,9 @@ struct Piece {
     seam: Seam,
     /// Of no length: left out.
     none: bool,
+    /// (not in the fork, solidcraft#38852) For walls that first touched partway up, side by
+    /// side ([`Split::round`]): the way along them this seam goes from there.
+    toward: Option<Vec3>,
 }
 
 /// Where the piece's seam is at fraction `f` of the height, in the profile's plane;
@@ -1426,6 +1445,7 @@ fn piece_at(walls: &[Wall], piece: &Piece, n: Vec3, h: Vec3, f: f64) -> Result<O
             f,
             n,
             base,
+            piece.toward,
         )),
         PieceKind::Ridge => Ok(Some(base)),
         PieceKind::Ruling => {
@@ -1451,6 +1471,8 @@ struct Sections<'a> {
     /// A live stretch's open pieces: the one it starts from and the one it ends at.
     ins: Vec<usize>,
     outs: Vec<usize>,
+    /// Each stretch of an arc: about where its angles start, and their extent.
+    spans: Vec<(f64, f64)>,
     n: Vec3,
     h: Vec3,
 }
@@ -1577,10 +1599,8 @@ impl Sections<'_> {
             if radius <= reach {
                 continue;
             }
-            let mut start = wall.start_ang;
-            let Some(mut len) =
-                self.length(w, f_from, &mut start, wall.end_ang - wall.start_ang)?
-            else {
+            let (mut start, hint) = at(&self.spans, w)?;
+            let Some(mut len) = self.length(w, f_from, &mut start, hint)? else {
                 return Ok(Closure::Open);
             };
             for k in 1..=SECTION_STEPS {
@@ -1636,9 +1656,16 @@ impl Sections<'_> {
             corner: wb,
             hit: s,
             point,
+            round,
         } = *split;
-        let wa = at(prev, wb)?;
-        self.end(at(&self.ins, wb)?, f, point)?;
+        let (wa, wb) = if round.is_some() {
+            // the round is cut there in two: its first part is the corner's wall before, its
+            // second, a stretch of its own, the wall after
+            (wb, self.cut_round(live, prev, next, wb, point)?)
+        } else {
+            self.end(at(&self.ins, wb)?, f, point)?;
+            (at(prev, wb)?, wb)
+        };
         let crossing = |sections: &Self, x: usize, y: usize| -> Result<PieceKind> {
             let turn = n.ccw_angle_between(
                 tangent_at(sections.wall(x)?, point)?,
@@ -1661,6 +1688,16 @@ impl Sections<'_> {
         self.wall_of.push(wall);
         self.ins.push(0);
         self.outs.push(at(&self.outs, s)?);
+        let (from, len) = at(&self.spans, s)?;
+        let cut = if at_ref(self.walls, wall)?.arc {
+            angle(at_ref(self.walls, wall)?, point, from + 0.5 * len)
+        } else {
+            0.0
+        };
+        self.spans.push((cut, from + len - cut));
+        if let Some(span) = self.spans.get_mut(s) {
+            *span = (from, cut - from);
+        }
         live.push(true);
         prev.push(wa);
         next.push(at(next, s)?);
@@ -1671,6 +1708,7 @@ impl Sections<'_> {
             kind,
             seam,
             none: false,
+            toward: round.map(|t| -t),
         });
         let q1 = self.pieces.len() - 1;
         // the first part, on to the corner's wall after
@@ -1681,6 +1719,7 @@ impl Sections<'_> {
             kind,
             seam,
             none: false,
+            toward: round,
         });
         let q2 = self.pieces.len() - 1;
         let set = |v: &mut Vec<usize>, i: usize, x: usize| -> Result<()> {
@@ -1697,6 +1736,51 @@ impl Sections<'_> {
         set(next, wa, s2)?;
         set(prev, after, s2)?;
         Ok(())
+    }
+
+    /// (not in the fork, solidcraft#38852) Stretch `c`, a round, cut in two at `point`: it keeps
+    /// the part before, and the new stretch returned, of the same wall, has the part after. The
+    /// piece between the two is the caller's to make ([`Self::split`]).
+    fn cut_round(
+        &mut self,
+        live: &mut Vec<bool>,
+        prev: &mut Vec<usize>,
+        next: &mut Vec<usize>,
+        c: usize,
+        point: Point3,
+    ) -> Result<usize> {
+        let (from, len) = at(&self.spans, c)?;
+        let cut = angle(self.wall(c)?, point, from + 0.5 * len);
+        let after = at(next, c)?;
+        let c2 = self.wall_of.len();
+        self.wall_of.push(at(&self.wall_of, c)?);
+        self.ins.push(0);
+        self.outs.push(at(&self.outs, c)?);
+        self.spans.push((cut, from + len - cut));
+        live.push(true);
+        prev.push(c);
+        next.push(after);
+        *self.spans.get_mut(c).ok_or_else(|| defect(WALL_INDEX))? = (from, cut - from);
+        *next.get_mut(c).ok_or_else(|| defect(WALL_INDEX))? = c2;
+        *prev.get_mut(after).ok_or_else(|| defect(WALL_INDEX))? = c2;
+        Ok(c2)
+    }
+
+    /// Whether `point`, on stretch `s`'s section at `f`, lies between its crossings with the
+    /// stretches beside it, over `tol` from either.
+    fn within(&self, s: usize, f: f64, point: Point3, tol: f64) -> Result<bool> {
+        let wall = self.wall(s)?;
+        let (mut start, hint) = at(&self.spans, s)?;
+        let Some(len) = self.length(s, f, &mut start, hint)? else {
+            return Ok(false);
+        };
+        let (t, margin) = if wall.arc {
+            let radius = wall.radius - f * wall.shrink;
+            (angle(wall, point, start + 0.5 * len), tol / radius)
+        } else {
+            ((point - wall.start - f * wall.offset).dot(wall.dir), tol)
+        };
+        Ok(t > start + margin && t < start + len - margin)
     }
 
     /// A refusal of `reason` at piece `p`'s low end, in the profile's plane.
@@ -1854,32 +1938,21 @@ fn close_loop(live: &mut [bool], next: &[usize], w: usize) -> Result<()> {
 const LOOP_OPEN: &str = "following the section's stretches from one, each to the next, does \
      not come back to it, though each event links the stretches it changes into loops";
 
-/// The way the profile `walls` (one closed loop) winds about `n`: `1` counterclockwise, `-1`
-/// clockwise, `0` when its area is not shown to be either (no reflex corner is then taken
-/// for one). Its signed area: the chords' (the shoelace sum) and each arc's segment beyond
-/// its chord, `r^2 (t - sin t) / 2` for its angle `t`, on the side its axis turns.
-fn profile_winding(walls: &[Wall], n: Vec3) -> f64 {
-    // (the chords' cross products taken about the first point, a fan: the same sum, without
-    // the cancellation of coordinates far from the origin)
-    let Some(o) = walls.first().map(|w| w.start) else {
-        return 0.0;
-    };
-    let mut area = 0.0;
+/// The side of the profile its walls move to as the height grows, looking along `n`: `1` the
+/// left of its direction of travel, `-1` the right, `0` where no wall moves. All walls move to
+/// one side.
+fn moving_side(walls: &[Wall], n: Vec3) -> f64 {
     for w in walls {
-        area += 0.5 * n.dot((w.start - o).cross(w.end - o));
-        if w.arc {
-            let t = w.end_ang - w.start_ang;
-            let turn = if w.axis.dot(n) >= 0.0 { 1.0 } else { -1.0 };
-            area += turn * 0.5 * w.radius * w.radius * (t - det::sin(t));
+        let moved = if w.arc {
+            w.shrink * w.axis.dot(n)
+        } else {
+            w.offset.dot(n.cross(w.dir))
+        };
+        if moved != 0.0 {
+            return if moved > 0.0 { 1.0 } else { -1.0 };
         }
     }
-    if area > 0.0 {
-        1.0
-    } else if area < 0.0 {
-        -1.0
-    } else {
-        0.0
-    }
+    0.0
 }
 
 /// An edge of a split wall's face ([`walls_closing_at_apexes`]): its `j`th end or start
@@ -1893,60 +1966,179 @@ enum WallStep {
 
 /// A split of the section ([`split_event`]): at the fraction `f` of the height, the corner
 /// where stretch `corner` starts (its piece in) reaches stretch `hit` at `point`, in the
-/// profile's plane.
+/// profile's plane. With `round`, it is the round `corner` itself that touches `hit` there, side
+/// by side, `round` its unit direction of travel at the point (solidcraft#38852).
 #[derive(Debug, Clone, Copy)]
 struct Split {
     f: f64,
     corner: usize,
     hit: usize,
     point: Point3,
+    round: Option<Vec3>,
 }
 
-/// The signed distance of `q` from line wall `w`'s section at `f`, along the normal `n x d`
-/// of its direction `d` in the profile's plane.
-fn across_line(w: &Wall, f: f64, q: Point3, n: Vec3) -> f64 {
-    let (p, d, _) = section(w, f);
+/// The signed distance of `q` from wall `w`'s section at `f`: a line's along the normal `n x d`
+/// of its direction `d` in the profile's plane, an arc's outward.
+fn across(w: &Wall, f: f64, q: Point3, n: Vec3) -> f64 {
+    let (p, d, r) = section(w, f);
+    if w.arc {
+        return q.distance(p) - r;
+    }
     (q - p).dot(n.cross(d))
 }
 
-/// (not in the fork, solidcraft#33619) The lowest fraction of the height in `(from, below)`
-/// at which a reflex corner of the section reaches a live line stretch of its loop that is
-/// not beside it, within that stretch's extent: there the section touches itself and splits
-/// into two loops. This is the straight skeleton's split event (Aichholzer and Aurenhammer
-/// 1995; Felkel and Obdrzalek 1998), the walls moving in at their own speeds. A corner is
-/// reflex where its walls turn against the profile's `winding`. A corner of two lines moves
-/// straight, and the stretch's line moves at a constant speed, so the corner's signed distance
-/// from it is affine in the height: its sign at the top of the range decides whether they meet
-/// there, two evaluations a pair (an ordinary drafted extrude, with no split, pays only these).
-/// A corner with an arc is followed up in [`SECTION_STEPS`] steps. Where the corner's side of
-/// the stretch's section changes, the height is halved to the root, and taken where the point
-/// lies within the stretch's extent there (its crossings with the stretches beside it), to
-/// `tol`. `None` for no split below `below`.
-/// Arc stretches are not reached this way: a corner meeting an arc across the section is
-/// left to the walk as before.
+/// (not in the fork, solidcraft#38852) Where the round `c`, growing toward the side the walls
+/// move to, and the wall `s` across the section from it first touch, both moving in: the
+/// distance left between them at a height fraction, and the point they touch at there. The
+/// round's centre stays, a line's distance from it and an arc's radius change by the height, so
+/// the distance left is affine in it. `None` for a wall that faces away from the round.
+fn round_contact(c: &Wall, s: &Wall, moves: f64, f: f64, n: Vec3) -> Option<(f64, Point3)> {
+    let (center, _, r) = section(c, f);
+    let (p, d, rs) = section(s, f);
+    if !s.arc {
+        let m = moves * n.cross(d);
+        let left = (center - p).dot(m);
+        return (left > 0.0).then(|| (left - r, center - r * m));
+    }
+    let between = center.distance(p);
+    if !(between > EFF_ZERO) {
+        return None;
+    }
+    let u = (p - center) / between;
+    Some(if s.shrink < 0.0 {
+        // the two grow toward each other
+        (between - r - rs, center + r * u)
+    } else {
+        // the round lies in the other's circle, which closes in on it
+        (rs - between - r, center - r * u)
+    })
+}
+
+/// (not in the fork, solidcraft#38852) The lowest fraction of the height in `[from, below)` at
+/// which a round that grows as the walls move in touches a stretch of its loop across the
+/// section, between the ends of both ([`round_contact`]).
 #[allow(clippy::too_many_arguments)] // the walk's state, read only
-fn split_event(
+fn round_event(
     sections: &Sections<'_>,
     live: &[bool],
     prev: &[usize],
     next: &[usize],
-    winding: f64,
+    moves: f64,
     from: f64,
     below: f64,
     tol: f64,
 ) -> Result<Option<Split>> {
-    if winding == 0.0 || !(from < below) {
-        return Ok(None);
-    }
     let n = sections.n;
     let mut best: Option<Split> = None;
     for c in 0..sections.wall_of.len() {
         if !at(live, c)? {
             continue;
         }
+        let round = sections.wall(c)?;
+        if !(round.arc && round.shrink < 0.0) {
+            continue;
+        }
+        let in_loop = loop_of(live, next, c)?;
+        for (s, &member) in in_loop.iter().enumerate() {
+            if !member
+                || s == c
+                || s == at(prev, c)?
+                || s == at(next, c)?
+                || at(&sections.wall_of, s)? == at(&sections.wall_of, c)?
+            {
+                continue;
+            }
+            let wall = sections.wall(s)?;
+            if wall.point {
+                continue;
+            }
+            let Some((g0, _)) = round_contact(round, wall, moves, from, n) else {
+                continue;
+            };
+            let f = if g0.abs() <= tol {
+                // touching at the height of the event just taken
+                if !(from > 0.0) {
+                    continue;
+                }
+                from
+            } else if g0 < 0.0 {
+                // past it already, beyond the ends of one of them
+                continue;
+            } else {
+                let Some((g1, _)) = round_contact(round, wall, moves, below, n) else {
+                    continue;
+                };
+                if !(g1 <= 0.0) {
+                    continue;
+                }
+                from + (below - from) * (g0 / (g0 - g1))
+            };
+            let Some((_, point)) = round_contact(round, wall, moves, f, n) else {
+                continue;
+            };
+            if best.is_none_or(|b| f < b.f)
+                && sections.within(c, f, point, tol)?
+                && sections.within(s, f, point, tol)?
+            {
+                best = Some(Split {
+                    f,
+                    corner: c,
+                    hit: s,
+                    point,
+                    round: Some(tangent_at(round, point)?),
+                });
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// (not in the fork, solidcraft#33619) The lowest fraction of the height in `(from, below)`
+/// at which a reflex corner of the section reaches a live stretch of its loop that is
+/// not beside it, within that stretch's extent: there the section touches itself and splits
+/// into two loops. This is the straight skeleton's split event (Aichholzer and Aurenhammer
+/// 1995; Felkel and Obdrzalek 1998), the walls moving in at their own speeds. A corner is
+/// reflex where its walls turn away from the `side` they move to ([`moving_side`]): a corner of
+/// the profile's material as the draft leans in, of the space about it as it leans out (a U whose
+/// slot closes, solidcraft#38852). A corner of two lines moves
+/// straight, and the stretch's line moves at a constant speed, so the corner's signed distance
+/// from it is affine in the height: its sign at the top of the range decides whether they meet
+/// there, two evaluations a pair (an ordinary drafted extrude, with no split, pays only these).
+/// A corner with an arc, or one reaching an arc, is followed up in
+/// [`SECTION_STEPS`] steps. Where the corner's side of
+/// the stretch's section changes, the height is halved to the root, and taken where the point
+/// lies within the stretch's extent there (its crossings with the stretches beside it), to
+/// `tol`. `None` for no split below `below`.
+///
+/// (solidcraft#38852) A round at a reflex corner has no such corner: it reaches the stretch
+/// across the section itself, side by side ([`round_contact`]), and the section splits there the
+/// same way.
+#[allow(clippy::too_many_arguments)] // the walk's state, read only
+fn split_event(
+    sections: &Sections<'_>,
+    live: &[bool],
+    prev: &[usize],
+    next: &[usize],
+    moves: f64,
+    from: f64,
+    below: f64,
+    tol: f64,
+) -> Result<Option<Split>> {
+    if moves == 0.0 || !(from < below) {
+        return Ok(None);
+    }
+    let n = sections.n;
+    let mut best = round_event(sections, live, prev, next, moves, from, below, tol)?;
+    for c in 0..sections.wall_of.len() {
+        if !at(live, c)? {
+            continue;
+        }
         let before = at(prev, c)?;
         let corner = at(&sections.ins, c)?;
-        if at_ref(&sections.pieces, corner)?.kind != PieceKind::Crossing {
+        let piece = at_ref(&sections.pieces, corner)?;
+        // (the corner two walls that touched make from there up is no reflex one: at the touch
+        // they turn half a turn, which has no sign)
+        if piece.kind != PieceKind::Crossing || piece.toward.is_some() {
             continue;
         }
         let Some(q0) = sections.at(corner, from)? else {
@@ -1956,12 +2148,11 @@ fn split_event(
             tangent_at(sections.wall(before)?, q0)?,
             tangent_at(sections.wall(c)?, q0)?,
         )?;
-        if !(turn * winding < -EFF_ZERO_SQRT) {
+        if !(turn * moves < -EFF_ZERO_SQRT) {
             continue;
         }
         // a corner of two lines moves on a straight line as the height grows (two lines
         // moving in at constant speeds cross at a point moving at constant velocity)
-        let piece = at_ref(&sections.pieces, corner)?;
         let lines = |w: usize| at_ref(sections.walls, w).map(|w| !w.arc && !w.point);
         let straight_corner = lines(piece.a)? && lines(piece.b)?;
         let in_loop = loop_of(live, next, c)?;
@@ -1970,27 +2161,14 @@ fn split_event(
                 continue;
             }
             let wall = sections.wall(s)?;
-            if wall.arc || wall.point {
+            if wall.point {
                 continue;
             }
             let side = |f: f64| -> Result<Option<f64>> {
-                Ok(sections.at(corner, f)?.map(|q| across_line(wall, f, q, n)))
+                Ok(sections.at(corner, f)?.map(|q| across(wall, f, q, n)))
             };
             let Some(g0) = side(from)? else {
                 continue;
-            };
-            // within the stretch's extent at `f`: between its crossings with the stretches
-            // beside it
-            let inside = |f: f64, point: Point3| -> Result<bool> {
-                let (Some(xa), Some(xb)) = (
-                    sections.at(at(&sections.ins, s)?, f)?,
-                    sections.at(at(&sections.outs, s)?, f)?,
-                ) else {
-                    return Ok(false);
-                };
-                let (p, d, _) = section(wall, f);
-                let (ta, tb, t) = ((xa - p).dot(d), (xb - p).dot(d), (point - p).dot(d));
-                Ok(t > ta + tol && t < tb - tol)
             };
             if !(g0.abs() > tol) {
                 // (#33901 review) a corner already on the stretch where the search starts,
@@ -1999,12 +2177,16 @@ fn split_event(
                 // other's tip on a stretch of the base). It splits there too. The corner
                 // just split is not found again: its walls now cross the stretch's two parts
                 // at convex corners.
-                if from > 0.0 && inside(from, q0)? && best.is_none_or(|b| from < b.f) {
+                if from > 0.0
+                    && sections.within(s, from, q0, tol)?
+                    && best.is_none_or(|b| from < b.f)
+                {
                     best = Some(Split {
                         f: from,
                         corner: c,
                         hit: s,
                         point: q0,
+                        round: None,
                     });
                 }
                 continue;
@@ -2012,7 +2194,7 @@ fn split_event(
             let top = best.map_or(below, |b| b.f);
             let (mut f_lo, mut f_hi) = (from, from);
             let mut crosses = false;
-            if straight_corner {
+            if straight_corner && !wall.arc {
                 // the corner and the stretch's line both move straight: the side is affine in
                 // the height, so its sign at `top` decides, and the root is bracketed by the
                 // whole range
@@ -2055,7 +2237,7 @@ fn split_event(
             let Some(point) = sections.at(corner, f)? else {
                 continue;
             };
-            if !inside(f, point)? {
+            if !sections.within(s, f, point, tol)? {
                 continue;
             }
             if best.is_none_or(|b| f < b.f) {
@@ -2064,6 +2246,7 @@ fn split_event(
                     corner: c,
                     hit: s,
                     point,
+                    round: None,
                 });
             }
         }
@@ -2115,15 +2298,25 @@ fn walls_closing_at_apexes(
         wall_of: (0..count).collect(),
         ins: vec![0; count],
         outs: vec![0; count],
+        spans: walls
+            .iter()
+            .map(|w| {
+                if w.arc {
+                    (w.start_ang, w.end_ang - w.start_ang)
+                } else {
+                    (0.0, 0.0)
+                }
+            })
+            .collect(),
         n,
         h,
     };
     let mut prev = vec![0; count];
     let mut next = vec![0; count];
     let mut live = vec![true; count];
-    // (not in the fork, solidcraft#33619) the way the profile winds about `n`: a corner
-    // turning against it is a reflex corner, which can split the section ([`split_event`])
-    let winding = profile_winding(&walls, n);
+    // (not in the fork, solidcraft#33619) the side the walls move to: a corner turning away
+    // from it is a reflex corner, which can split the section ([`split_event`])
+    let moves = moving_side(&walls, n);
     for i in 0..count {
         let before = (i + count - 1) % count;
         let wa = at_ref(&walls, before)?;
@@ -2145,6 +2338,7 @@ fn walls_closing_at_apexes(
                 ..Seam::default()
             },
             none: false,
+            toward: None,
         });
         *sections.ins.get_mut(i).ok_or_else(|| defect(WALL_INDEX))? = i;
         *sections
@@ -2189,12 +2383,7 @@ fn walls_closing_at_apexes(
                 continue;
             }
             let wall = sections.wall(w)?;
-            let mut start = if wall.arc { wall.start_ang } else { 0.0 };
-            let hint = if wall.arc {
-                wall.end_ang - wall.start_ang
-            } else {
-                0.0
-            };
+            let (mut start, hint) = at(&sections.spans, w)?;
             let Some(mut len) = sections.length(w, f_cur, &mut start, hint)? else {
                 return sections.refuse_apart(w, f_cur);
             };
@@ -2263,8 +2452,7 @@ fn walls_closing_at_apexes(
         // (not in the fork, solidcraft#33619) a reflex corner reaching another stretch of its
         // section below that: the section splits there, into two loops
         let below = min2(f_event, top);
-        if let Some(split) =
-            split_event(&sections, &live, &prev, &next, winding, f_cur, below, tol)?
+        if let Some(split) = split_event(&sections, &live, &prev, &next, moves, f_cur, below, tol)?
         {
             sections.split(&mut live, &mut prev, &mut next, &split, n)?;
             f_cur = split.f;
@@ -2380,6 +2568,7 @@ fn walls_closing_at_apexes(
                         ..Seam::default()
                     },
                     none: false,
+                    toward: None,
                 });
                 sections.end(sections.pieces.len() - 1, f, end)?;
                 sections.end(at(&sections.ins, wa)?, f, end)?;
@@ -2430,6 +2619,7 @@ fn walls_closing_at_apexes(
                     ..Seam::default()
                 },
                 none: false,
+                toward: None,
             });
             let p = sections.pieces.len() - 1;
             set(&mut sections.outs, wa, p)?;
@@ -2485,7 +2675,7 @@ fn walls_closing_at_apexes(
         if piece.kind == PieceKind::Crossing {
             let wa = at_ref(&walls, piece.a)?;
             let wb = at_ref(&walls, piece.b)?;
-            if let Err(refusal) = sharp_seam(wa, wb, n, h, tol, seam)? {
+            if let Err(refusal) = sharp_seam(wa, wb, n, h, tol, seam, piece.toward)? {
                 return Ok(Err(refusal));
             }
         } else {

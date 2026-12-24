@@ -762,3 +762,120 @@ fn a_slot_closing_above_its_used_up_rounds_closes_or_is_refused_at_its_depth() {
     let at = Vec3::new(2.0, 18.0, 1.5 / t);
     assert!(at.distance(refusal.corner) <= 1e-6, "{refusal:?}");
 }
+
+/// Simpson's rule for `f` over `a` to `b` in `n` pairs of steps.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: u32) -> f64 {
+    let step = (b - a) / f64::from(2 * n);
+    let mut sum = f(a) + f(b);
+    for i in 1..2 * n {
+        sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + f64::from(i) * step);
+    }
+    sum * step / 3.0
+}
+
+/// The part of a disc of radius `r` on one side of its centre line, up to `h` from that line.
+fn disc_strip(r: f64, h: f64) -> f64 {
+    let h = h.min(r);
+    h * (r * r - h * h).max(0.0).sqrt() + r * r * det::asin((h / r).min(1.0))
+}
+
+/// The closed outline of lines through `points`, the side from point `i` to the next an arc
+/// through `mid` for each `(i, mid)` in `arcs`.
+fn outline(k: &Kernel, points: &[Vec3], arcs: &[(usize, Vec3)]) -> Vec<Curve> {
+    let n = points.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            match arcs.iter().find(|(j, _)| *j == i) {
+                Some((_, mid)) => {
+                    Curve::from(Ellipse::circle_from_3_points(k, a, *mid, b, 3, false).unwrap())
+                }
+                None => Curve::from(Line::create_line_segment(3, a, b, None).unwrap()),
+            }
+        })
+        .collect()
+}
+
+/// #38852: a 30 x 10 block with a half round of radius 6 cut into its long side, drafted in 20
+/// degrees over 10. The round grows to 6 + d while the far side comes in to 10 - d from its
+/// centre, so they touch at d = 2, where nothing but the round's side reaches the wall: the
+/// section falls into two pieces there and both go on.
+///
+/// The section at d is the rectangle (30 - 2d)(10 - 2d) less the round's disc between the
+/// lines d and 10 - d from its centre line.
+#[test]
+fn a_round_growing_into_the_wall_across_splits_the_section() {
+    let mut k = kernel();
+    let points = [
+        p(0.0, 0.0),
+        p(30.0, 0.0),
+        p(30.0, 10.0),
+        p(21.0, 10.0),
+        p(9.0, 10.0),
+        p(0.0, 10.0),
+    ];
+    let curves = outline(&k, &points, &[(3, p(15.0, 4.0))]);
+    let t = det::tan(20.0_f64.to_radians());
+    let area = |d: f64| {
+        let r = 6.0 + d;
+        (30.0 - 2.0 * d) * (10.0 - 2.0 * d) - disc_strip(r, 10.0 - d) + disc_strip(r, d)
+    };
+    let top = 10.0 * t;
+    let want = (simpson(area, 0.0, 2.0, 2000) + simpson(area, 2.0, top, 20000)) / t;
+    for corner in [
+        OffsetCornerType::LinearExtension,
+        OffsetCornerType::CurveExtension,
+    ] {
+        let result = taper(&mut k, &curves, 20.0, corner);
+        let (faces, v) = solid(&k, result);
+        assert_eq!(faces, 9);
+        assert_rel(v, want, 1e-6);
+    }
+}
+
+/// #38852: a U drafted out over 10 whose slot is narrower at its mouth, 4, than at
+/// its floor, 8. The mouth closes at d = 2 or a little before, and what is left of the slot is a
+/// hole in the section: in the far end's cap too at 15 degrees, and closed at a point before the
+/// far end at 20.
+///
+/// The block about the slot is 30 + 2d by 20 + 2d. The slot's sides lean by 2 over its depth of
+/// 12, so moved in by d each is d sec(lean) further in along x, and at the depth y the slot is
+/// w(y) = 4 + y / 3 - 2 d sec(lean) wide, from its mouth at -d to its floor at 12 - d, where that
+/// is over 0. The hole closes where the depth the sides meet at reaches the floor.
+#[test]
+fn a_slot_closing_at_its_mouth_leaves_a_hole() {
+    let mut k = kernel();
+    let points = [
+        p(0.0, 0.0),
+        p(30.0, 0.0),
+        p(30.0, 20.0),
+        p(17.0, 20.0),
+        p(19.0, 8.0),
+        p(11.0, 8.0),
+        p(13.0, 20.0),
+        p(0.0, 20.0),
+    ];
+    let curves = outline(&k, &points, &[]);
+    let sec = (1.0_f64 + 1.0 / 36.0).sqrt();
+    let area = |d: f64| {
+        let w = |y: f64| 4.0 + y / 3.0 - 2.0 * d * sec;
+        // from the mouth, or from the depth the sides meet at
+        let y0 = (-d).max(6.0 * d * sec - 12.0);
+        let y1 = 12.0 - d;
+        (30.0 + 2.0 * d) * (20.0 + 2.0 * d) - 0.5 * (w(y0) + w(y1)) * (y1 - y0)
+    };
+    let mouth = 12.0 / (6.0 * sec + 1.0);
+    let gone = 24.0 / (6.0 * sec + 1.0);
+    let block = |d: f64| (30.0 + 2.0 * d) * (20.0 + 2.0 * d);
+    for degrees in [15.0_f64, 20.0] {
+        let t = det::tan(degrees.to_radians());
+        let top = 10.0 * t;
+        let mut want = simpson(area, 0.0, mouth, 1) + simpson(area, mouth, top.min(gone), 1);
+        if top > gone {
+            want += simpson(block, gone, top, 1);
+        }
+        let (faces, v) = built(&mut k, &curves, -degrees, OffsetCornerType::CurveExtension);
+        assert_eq!(faces, 10, "{degrees}");
+        assert_rel(v, want / t, 1e-9);
+    }
+}
