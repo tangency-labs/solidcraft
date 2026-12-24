@@ -683,7 +683,7 @@ pub(super) fn rails(
     };
     let uses = eu::loopuse_edgeuses(b, *lu)?;
     if matches!(
-        face2::surface(b, p)?.map(crate::surface::surface::Surface::kind),
+        face2::surface(b, p)?.map(Surface::kind),
         Some(crate::surface::surface::SurfaceKind::Sphere(_))
     ) {
         return spherical_strip_rails(k, b, p, fu, &uses, d, tan_tol_deg, unmoved);
