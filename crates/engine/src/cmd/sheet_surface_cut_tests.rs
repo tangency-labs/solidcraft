@@ -3044,6 +3044,40 @@ fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
     }
 }
 
+/// #39336: a second hole beside another through a bend, sharing its edge in the flat, was left out
+/// without a message, in 0.71.0 too. Both are cut, at the volumes worked out apart from the kernel,
+/// and as before where the holes are drawn the other way round (the second part refuses that).
+/// `sheet-cut-second-hole-lost-0.71.0.sc` is the first part saved by the 0.71.0 release without its
+/// second hole: it opens as saved, says that it came out differently, and Undo shows it with both.
+#[test]
+fn a_second_hole_beside_another_through_a_bend_is_cut_too() {
+    let hole = |[x, y, r]: [f64; 3]| json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": "Z", "operation": "cut"});
+    let parts = [
+        ([1.0, 0.5, 2.0], [[8.677, 0.657, 1.446], [13.785, 0.429, 5.67]], 8394.1189, true),
+        ([2.0, 0.44, 3.0], [[22.367, 1.593, 0.709], [24.361, 1.897, 2.592]], 16934.9565, false),
+        ([0.8, 0.44, 5.0], [[38.315, -0.139, 3.556], [44.362, 0.688, 5.485]], 6572.5128, true),
+    ];
+    for ([t, k, radius], holes, want, either) in parts {
+        for order in [holes, [holes[1], holes[0]]].into_iter().take(if either { 2 } else { 1 }) {
+            let mut s = bend_of(t, k, radius);
+            for h in order {
+                run(&mut s, "solid.cylinder", hole(h));
+            }
+            assert!((exact_volume(&s) - want).abs() < 0.05, "{order:?}: {} vs {want}", exact_volume(&s));
+        }
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-second-hole-lost-0.71.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 8706.2799;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 8394.1189).abs() < 0.05, "rebuilt: {}", exact_volume(&old));
+}
+
 /// #38758: two holes inside a bend of radius 10, whose outlines are right but which lost the whole
 /// bend as they were cut from the flat, in 0.70.0 too. Refused, or cut right, at 8319.935 mm³
 /// (integrated apart from the kernel). `sheet-cut-loses-a-bend-0.70.0.sc` is that part saved by the

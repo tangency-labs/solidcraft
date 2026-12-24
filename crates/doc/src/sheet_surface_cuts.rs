@@ -2004,6 +2004,7 @@ pub(crate) fn cut(
     }
     let built = out.build().map_err(|e| e.to_string())?;
     kept_bends(&read.stretches, now, &built, &out.regions)?;
+    left_out(&read.across, &out.regions)?;
     if weigh {
         weighed(sk, &out, &built, now, read.shadowed)?;
     }
@@ -2130,6 +2131,8 @@ struct Read {
     claimed: BTreeSet<usize>,
     /// The stretches of bends its cuts across joints reach.
     stretches: Vec<Stretch>,
+    /// The regions of the flat its cuts across joints take.
+    across: Vec<Region2>,
 }
 
 /// A piece of a panel a cut parted from it, holding none of its joints: it stays where it was, in
@@ -2485,6 +2488,24 @@ fn kept_bends(stretches: &[Stretch], now: &Body, built: &Body, regions: &[Region
     Ok(())
 }
 
+/// Refuses a cut whose regions `across` of the flat are still in `regions`, the flat of the sheet
+/// built again: joining them with the cuts beside them can lose them (#39336).
+fn left_out(across: &[Region2], regions: &[Region2]) -> std::result::Result<(), String> {
+    // Looked at on a grid over each region, clear of its outline by a hundredth of its width.
+    const GRID: (u32, u32) = (32, 8);
+    let left = across.iter().any(|g| {
+        let b = loop_box(&g.outer);
+        let clear = (b.max.x - b.min.x).min(b.max.y - b.min.y) * 0.01;
+        cad_geom::sketch::points_over(b.min, b.max, GRID)
+            .into_iter()
+            .any(|p| region_holds(g, p) && regions.iter().any(|r| region_holds(r, p)) && outline_gap(g, p) > clear)
+    });
+    if left {
+        return Err("can't be kept in the sheet yet: the sheet built again still has some of what the cut took".into());
+    }
+    Ok(())
+}
+
 fn took(bend: &str) -> String {
     format!("would take {bend} away where the cut left it standing: not supported yet")
 }
@@ -2607,6 +2628,7 @@ fn onto_panels(
         drop(folded);
         taken.stretches = stretches(sk, &dev, fold.as_ref(), &pieces, &across, t);
         keeps_bends(&taken.stretches, now, &across)?;
+        taken.across.clone_from(&across);
         match fold {
             Some(f) => whole = Some((f, pieces)),
             None => laid = pieces,

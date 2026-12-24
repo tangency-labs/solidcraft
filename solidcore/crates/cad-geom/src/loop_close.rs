@@ -24,6 +24,12 @@ use crate::vec_geom::Vec2Geom as _;
 /// one is no piece: rounding only.
 const FLUSH: f64 = 1e-12;
 
+/// How far off the boundary (mm) a cubic's end is moved onto it: as near as the planar booleans
+/// take two corners for one. A line that short they can't tell from a point, and where it runs
+/// back beside the segment it goes on from, the outline crosses itself there and a join of it
+/// with the outline beside it can lose either (solidcraft#39336).
+const HAIR: f64 = 2e-5;
+
 /// An open chain of segments to close along a region's boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenChain {
@@ -149,8 +155,9 @@ fn project(loops: &[Vec<Seg2>], pt: Vec2, max_snap: f64) -> Result<Foot, ChainsR
     Ok(Foot { seg, t, ..foot })
 }
 
-/// Move the start (`start`) or the end of `segs` onto `proj`: a line's end is moved, any other
-/// segment keeps its own and gets a line to `proj`.
+/// Move the start (`start`) or the end of `segs` onto `proj`: a line's end is moved, and a
+/// cubic's that is a hair from it ([`HAIR`]), with the control point beside it, so that it keeps
+/// its direction there; any other segment keeps its own end and gets a line to `proj`.
 fn snap_chain_end(segs: &mut Vec<Seg2>, proj: Vec2, start: bool) {
     let cur = if start {
         segs.first().map(Seg2::start)
@@ -158,19 +165,23 @@ fn snap_chain_end(segs: &mut Vec<Seg2>, proj: Vec2, start: bool) {
         segs.last().map(Seg2::end)
     };
     let Some(cur) = cur else { return };
-    if cur.dist(proj) <= FLUSH {
+    let gap = cur.dist(proj);
+    if gap <= FLUSH {
         return;
     }
+    let by = proj - cur;
     if start {
-        if let Some(Seg2::Line { a, .. }) = segs.first_mut() {
-            *a = proj;
-        } else {
-            segs.insert(0, Seg2::Line { a: proj, b: cur });
+        match segs.first_mut() {
+            Some(Seg2::Line { a, .. }) => *a = proj,
+            Some(Seg2::Cubic { p0, p1, .. }) if gap <= HAIR => (*p0, *p1) = (proj, *p1 + by),
+            _ => segs.insert(0, Seg2::Line { a: proj, b: cur }),
         }
-    } else if let Some(Seg2::Line { b, .. }) = segs.last_mut() {
-        *b = proj;
     } else {
-        segs.push(Seg2::Line { a: cur, b: proj });
+        match segs.last_mut() {
+            Some(Seg2::Line { b, .. }) => *b = proj,
+            Some(Seg2::Cubic { p2, p3, .. }) if gap <= HAIR => (*p2, *p3) = (*p2 + by, proj),
+            _ => segs.push(Seg2::Line { a: cur, b: proj }),
+        }
     }
 }
 
@@ -208,8 +219,8 @@ fn boundary_arc(loop_segs: &[Seg2], (si, t0): (usize, f64), (ei, t1): (usize, f6
 /// Close `chains` along the boundary loops of `outline` (a region's outer loops and their holes).
 ///
 /// Each chain's start and end is put onto the nearest boundary loop, no further than `max_snap`
-/// from it (the chain's own end is moved there: a line's end is moved, another kind of segment
-/// gets a line on). Each loop's chain ends, in the order the loop runs, must alternate an end and
+/// from it (the chain's own end is moved there: a line's end is moved, and a cubic's from a hair
+/// away; any other segment gets a line on). Each loop's chain ends, in the order the loop runs, must alternate an end and
 /// the start of the next chain: from each end the boundary is followed forward (an outer loop
 /// anticlockwise, a hole clockwise) to that start, and the chains and the stretches of boundary
 /// between them make the closed loops. Each loop must hold the probe point ([`OpenChain::probe`])
@@ -710,6 +721,33 @@ mod tests {
             Err(OrientRefused::NoProbe)
         );
         assert_eq!(line, lines(&[(0.0, 0.0), (10.0, 0.0)]));
+    }
+
+    /// #39336 of solidcraft: a cubic's ends 2e-7 off the boundary are moved onto it, and the loop
+    /// has no segment that short; 1e-3 off it they get a line, the curve kept.
+    #[test]
+    fn a_cubic_end_a_hair_off_the_boundary_is_moved_onto_it() {
+        let bump = |off: f64| OpenChain {
+            segs: vec![Seg2::Cubic {
+                p0: pt(6.0, off),
+                p1: pt(6.0, 4.0),
+                p2: pt(4.0, 4.0),
+                p3: pt(4.0, -off),
+            }],
+            probe: pt(5.0, 1.5),
+        };
+        let closed = close_chains(&[bump(2e-7)], &sheet(false), 1e-2).unwrap();
+        assert_ends(&closed.ends, &[[(6.0, 0.0), (4.0, 0.0)]]);
+        let l = &closed.loops[0];
+        assert_eq!(l.segs.len(), 2, "{l:?}");
+        assert!(l.segs.iter().all(|s| s.length() > 1.0));
+        for k in 0..2 {
+            assert!(l.segs[k].end().dist(l.segs[1 - k].start()) < 1e-12);
+        }
+        // The area under a cubic with its handles straight up, 4 high on a base of 2: 24 / 5.
+        assert!((area(l) - 4.8).abs() < 1e-6, "{}", area(l));
+        let far = close_chains(&[bump(1e-3)], &sheet(false), 1e-2).unwrap();
+        assert_eq!(far.loops[0].segs.len(), 4);
     }
 
     /// An end of a curved chain off the boundary gets a line onto it, the curve kept: a quarter
