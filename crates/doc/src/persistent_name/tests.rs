@@ -225,6 +225,10 @@ fn features_in_text_order() {
     assert_eq!(ids("F2:top#[F2:side:l2,F4:side:l2]"), vec![2, 2, 4]);
     assert_eq!(ids("F1:side:曲線F10"), vec![1]);
     assert!(ids("Body1:face:3").is_empty());
+    // A sheet's roles name an edge or a rim; a face a role is only written after is not counted.
+    assert_eq!(ids("F4:relief(F2:side:l1|F3:side:l2)#1"), vec![4, 2, 3]);
+    assert_eq!(ids("F4:top#[F4:edge:F3:side(F2:side:l2|F2:top)]"), vec![4, 4, 3, 2, 2]);
+    assert_eq!(ids("F13:bottom:F2:top"), vec![13]);
 }
 
 #[test]

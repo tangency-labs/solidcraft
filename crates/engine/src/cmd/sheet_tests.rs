@@ -10944,7 +10944,7 @@ fn a_copy_of_a_recognized_plate_keeps_the_sketches_on_its_wings() {
     assert_eq!(copies.len(), 2, "both sketches on wings are attached in the copy");
     for (original, copy) in originals.into_iter().zip(copies) {
         let ((from, way), (to, copy_way)) = (attached_at(&s, original).unwrap(), attached_at(&s, copy).unwrap());
-        assert!((to - from).cross(cad_values::Vec3::Y).len() < 1e-9 && copy_way.dot(way) > 1.0 - 1e-9, "{from:?} to {to:?}");
+        assert!(to.dist(from + cad_values::Vec3::Y * 200.0) < 1e-9 && copy_way.dot(way) > 1.0 - 1e-9, "{from:?} to {to:?}");
     }
 }
 

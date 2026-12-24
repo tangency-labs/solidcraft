@@ -302,7 +302,9 @@ impl FaceName {
         }
     }
 
-    /// Every feature id in the name, in the order the text gives them.
+    /// Every feature id in the name, in the order the text gives them: in the edge or rim a sheet's
+    /// role is named after too, but not in a face a role is only written after (`bottom:F2:top`),
+    /// which a copy may leave as it is (see [`Self::map`]).
     pub fn features(&self) -> Vec<FeatureId> {
         let mut out = Vec::new();
         self.push_features(&mut out);
@@ -311,7 +313,15 @@ impl FaceName {
 
     fn push_features(&self, out: &mut Vec<FeatureId>) {
         match &self.base {
-            Base::Made { feature, .. } | Base::Blend { feature, rounds: Rounds::Index(_) } => out.push(*feature),
+            Base::Made { feature, role } => {
+                out.push(*feature);
+                match role.nested() {
+                    Some((_, NestedRole::Edge(edge))) => edge.faces.iter().for_each(|f| f.push_features(out)),
+                    Some((_, NestedRole::Rim(rim))) => rim.push_features(out),
+                    None => {}
+                }
+            }
+            Base::Blend { feature, rounds: Rounds::Index(_) } => out.push(*feature),
             Base::Blend { feature, rounds: Rounds::Edge(e) } => {
                 out.push(*feature);
                 e.faces.iter().for_each(|f| f.push_features(out));
@@ -401,7 +411,29 @@ fn nested_edge_role(role: &str) -> Option<(&str, &str)> {
     ["relief(", "side("].iter().find(|opening| role.starts_with(**opening)).map(|opening| role.split_at(opening.len()))
 }
 
+/// What a sheet's role is named after ([`Role::nested`]).
+enum NestedRole {
+    /// The edge between two faces in parentheses.
+    Edge(EdgeName),
+    /// The rim a panel was bent up from.
+    Rim(FaceName),
+}
+
 impl Role {
+    /// The edge or rim the role is named after, with the text before it: the edge of a sheet's
+    /// relief wall or converted rim (`relief(F2:side:l1|F2:side:l2)`), or the rim a panel was bent
+    /// up from (`edge:F2:side:l1`).
+    fn nested(&self) -> Option<(&str, NestedRole)> {
+        let Role::Other(text) = self else { return None };
+        if let Some((opening, rest)) = nested_edge_role(text)
+            && let Some(Ok(edge)) = rest.strip_suffix(')').map(EdgeName::parse)
+        {
+            return Some((opening, NestedRole::Edge(edge)));
+        }
+        let rim = FaceName::parse(text.strip_prefix("edge:")?).ok()?;
+        rim.made_by().is_some().then_some(("edge:", NestedRole::Rim(rim)))
+    }
+
     /// The role with the names inside it mapped as [`FaceName::map`] does: the edge a sheet's relief
     /// wall or converted rim is named after, the rim a panel was bent up from, and the face a role
     /// is written after (`bottom:F2:top`, a converted sheet's side opposite the face it was).
@@ -412,15 +444,10 @@ impl Role {
         body: &mut impl FnMut(&str) -> Option<String>,
     ) -> Option<Role> {
         let Role::Other(text) = self else { return Some(self.clone()) };
-        if let Some((opening, rest)) = nested_edge_role(text)
-            && let Some(Ok(edge)) = rest.strip_suffix(')').map(EdgeName::parse)
-        {
-            return Some(Role::Other(format!("{opening}{})", edge.map_in(place, &mut *f, &mut *body)?)));
-        }
-        if let Some(Ok(rim)) = text.strip_prefix("edge:").map(FaceName::parse)
-            && rim.made_by().is_some()
-        {
-            return Some(Role::Other(format!("edge:{}", rim.map_in(place, &mut *f, &mut *body)?)));
+        match self.nested() {
+            Some((opening, NestedRole::Edge(edge))) => return Some(Role::Other(format!("{opening}{})", edge.map_in(place, f, body)?))),
+            Some((opening, NestedRole::Rim(rim))) => return Some(Role::Other(format!("{opening}{}", rim.map_in(place, f, body)?))),
+            None => {}
         }
         // Faces written one after the other (`bottom:F2:top`): the features in them, unless one has no
         // copy, which leaves the role as it was written. One pass, however many a file holds.
