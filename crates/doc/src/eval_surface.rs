@@ -348,7 +348,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section } => {
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section, picks_on_bodies } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
@@ -366,9 +366,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
                 })
             };
-            round_seam(doc, st, f, [a, b], *trim, *extend, &round)
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round)
         }
-        FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
+        FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend, picks_on_bodies } => {
             let d = val(vals, distance, Kind::Length)?;
             if !(d.is_finite() && d > 0.0) {
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
@@ -380,7 +380,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, *flip)
             };
-            round_seam(doc, st, f, [a, b], *trim, *extend, &bevel)
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &bevel)
         }
         FeatureKind::SurfaceTrim {
             body,
@@ -713,10 +713,75 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             push_sheet(st, f, numbered(body));
             Ok(())
         }
-        FeatureKind::SurfaceTspline { definition } => {
-            // The saved T-spline is checked as it is read (the file is untrusted), then built
-            // exactly as one face: its grid lines carried across give one tensor B-spline.
-            push_sheet(st, f, numbered(definition.sheet()?));
+        FeatureKind::SurfaceTspline { definition, attached, sewn, start: Some(start) } => {
+            // A fill: its sides follow its rim, so it saves no attached sides of its own.
+            if !attached.is_empty() {
+                return Err(DocError::Invalid(format!("{}: a fill's sides follow its rim, so it saves no attached sides", f.name)));
+            }
+            // The start worked out again from the rim, each free point moved by its saved offset,
+            // the locked points fitted to the rim; with Join, sewn into the rim's body.
+            let made = crate::tspline_surface::build_fill(doc, st, f.component, &f.name, definition, start, sewn.as_ref())?;
+            if let Some(note) = crate::tspline_surface::fill_note(&made, start) {
+                *warning = Some(note);
+            }
+            if !made.joined {
+                push_sheet(st, f, numbered(made.form));
+                return Ok(());
+            }
+            // Joined: the sewn body takes the rim's body's place under its name, its faces named
+            // through the fill's history (the body's kept, the fill's made by this feature). It was
+            // built where the body is shown from the feature's component, so that must be where
+            // the body is.
+            let target = start
+                .target(sewn.as_ref())
+                .ok_or_else(|| DocError::Invalid(format!("{}: the saved start names no body: it is malformed", f.name)))?;
+            let i = st.bodies.iter().position(|b| &b.name == target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            let frame = doc.component_transform(f.component);
+            let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+            if !crate::is_identity(&super::body_frame_in(doc, f.component, &frame, &inv, &[], &mb)) {
+                return Err(DocError::Invalid(format!(
+                    "{}: the fill is in another component than `{target}`, so it can't be joined to it. Tip: set Join off, or fill the opening in the component that holds `{target}`.",
+                    f.name
+                )));
+            }
+            let closed = made.closed;
+            let nb = crate::lineage::Traced::step(made.form, &[&mb.traced()]);
+            if let Some(slot) = st.bodies.get_mut(i) {
+                *slot = mb.remade(nb);
+                // A fill that closes a sheet makes it a solid, as a stitch that closes one does.
+                if closed {
+                    slot.sheet = false;
+                }
+            }
+            Ok(())
+        }
+        FeatureKind::SurfaceTspline { definition, attached, sewn, .. } => {
+            // Only a fill is sewn into a body: `sewn` without its `start` is malformed.
+            if sewn.is_some() {
+                return Err(DocError::Invalid(format!("{}: the saved T-spline is sewn into a body but has no fill start: it is malformed", f.name)));
+            }
+            if attached.is_empty() {
+                // The saved T-spline is checked as it is read (the file is untrusted), then built
+                // exactly as one face: its grid lines carried across give one tensor B-spline.
+                // A star point whose ring is degenerate has no certified tangent plane: the sheet
+                // builds, and the feature's note says so, from the same build.
+                let (sheet, note) = definition.sheet_noted()?;
+                push_sheet(st, f, numbered(sheet));
+                if let Some(note) = note {
+                    *warning = Some(note);
+                }
+            } else {
+                // Attached sides meet their chains, found where their bodies are shown from this
+                // feature's component; the locked rows are fitted again, so the sheet follows a
+                // chain that moved. A side met only as measured, or whose thin
+                // band has no room, says so in the feature's note.
+                let made = crate::tspline_surface::build_attached(doc, st, f.component, definition, attached)?;
+                if let Some(note) = crate::tspline_surface::attached_note(attached, &made.seams) {
+                    *warning = Some(note);
+                }
+                push_sheet(st, f, numbered(made.form));
+            }
             Ok(())
         }
         FeatureKind::SurfaceNetwork { u, v, operation } => {
@@ -2050,6 +2115,50 @@ fn boundary_frames(
         out.push(Boundary { frames, order: orders.get(side).copied().unwrap_or(solidcraft_kernel::Continuity::G1) });
     }
     Ok(out)
+}
+
+/// [`round_seam`] for bodies placed apart. The two are cut and rounded in the frame of the surface
+/// that comes first (the only one, where the other body is a solid), so with `picks_on_bodies` the
+/// other's point, kept in its own body's frame, is taken there as that body is. The rounds alone
+/// (`trim` none) are new bodies of the feature's component, and are moved from that frame into its.
+fn round_seam_where_shown(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    [a, b]: [&FaceAt; 2],
+    picks_on_bodies: bool,
+    trim: FilletTrim,
+    extend: bool,
+    round: SeamBlend<'_>,
+) -> Result<()> {
+    let body = |x: &FaceAt| st.body(&x.body).cloned().ok_or_else(|| DocError::Unknown(format!("body `{}`", x.body)));
+    let (body_a, body_b) = (body(a)?, body(b)?);
+    let b_first = !body_a.body.is_surface();
+    let (first, second) = if b_first { (&body_b, &body_a) } else { (&body_a, &body_b) };
+    let taken = |x: &FaceAt| -> Result<FaceAt> {
+        let placed = if picks_on_bodies { shown_from(doc, first, second, false)? } else { None };
+        Ok(FaceAt { body: x.body.clone(), point: crate::Position(placed.map_or(x.point.0, |m| crate::apply_point(&m, x.point.0))) })
+    };
+    let made = st.bodies.len();
+    if b_first {
+        round_seam(doc, st, f, [&taken(a)?, b], trim, extend, round)?;
+    } else {
+        round_seam(doc, st, f, [a, &taken(b)?], trim, extend, round)?;
+    }
+    if trim != FilletTrim::None {
+        return Ok(());
+    }
+    let frame = doc.component_transform(f.component);
+    let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+    let placed = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], first);
+    if !crate::is_identity(&placed) {
+        for slot in st.bodies.iter_mut().skip(made) {
+            let round = slot.traced();
+            let moved = Traced::step(kernel::transform_matrix(&round.body, placed)?, &[&round]);
+            *slot = ModelBody::traced_new(slot.name.clone(), moved, slot.feature);
+        }
+    }
+    Ok(())
 }
 
 /// Surface Fillet and Surface Chamfer: the two surfaces of `a` and `b` cut each other (each keeping

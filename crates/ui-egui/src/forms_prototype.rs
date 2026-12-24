@@ -3236,6 +3236,27 @@ mod tests {
         assert!(handle("forms_check_cad").is_none());
     }
     #[test]
+    fn finish_form_takes_a_click_held_while_the_card_gains_rows() {
+        // A background answer can add rows between a press and its release. The card takes its
+        // column's whole height, so its foot, and the button under the pointer, stay put.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+        settle(&mut h);
+        let finish = crate::scenario::handle_at("forms_finish").unwrap();
+        let pointer =
+            |pressed| egui::Event::PointerButton { pos: finish, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![egui::Event::PointerMoved(finish)]);
+        h.frame_with(vec![pointer(true)]);
+        // An error status is shown as two more rows of the card.
+        h.app.set_status("An exact-fit diagnostic changed the height of the status block", true);
+        h.frames(2);
+        assert_eq!(crate::scenario::handle_at("forms_finish"), Some(finish), "new rows must not move Finish Form");
+        h.frame_with(vec![pointer(false)]);
+        settle(&mut h);
+        assert!(h.app.session.forms_prototype.is_none(), "the held click finished the Form: {:?}", h.app.status);
+    }
+    #[test]
     fn the_card_takes_clicks_over_cage_points_drawn_under_it() {
         // Form mode edits in the main view, as a sketch does: the view runs under the options
         // card, and the card, drawn over it, keeps its clicks.
