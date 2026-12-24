@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::construct::GeoRef;
-use solidcraft_doc::{AxisRef, FeatureKind, PlaneRef};
+use solidcraft_doc::{AxisRef, Feature, FeatureKind, PART_SCOPE, PlaneRef};
 
 use super::CommandSpec;
 use crate::params::{bad, move3, name_or_id_values};
@@ -32,7 +33,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "translate?: [x,y,z] (moves the copies' geometry); component?: where the copies go (default: the active one), \
          component_path?: its placement (default: the active one, else its only one); the copies go at the marker, each where \
-         its original is in the world (copies into their own component keep its coordinates); body transfers are left out; \
+         its original is in the world (copies into their own component keep its coordinates), and in its original's component each \
+         changes the bodies its original does (a body copied with it: the copy); body transfers are left out; \
          from_design?: true to paste sketch features from the host's cross-design clipboard snapshot",
         ),
 ];
@@ -165,6 +167,39 @@ pub(in crate::cmd) fn explicit_planes(p: &mut PlaneRef) {
     }
 }
 
+/// The bodies the copy of `f` pasted into component `comp` takes part in (#39383), and those of
+/// them that were not copied with it. In its original's component they are the original's: a body
+/// copied before it (`bodies`) as its copy, any other as it is, an entry for every body too. In
+/// another component they are only those copied with it: with none it takes part in that
+/// component's bodies, as a feature made there does.
+fn pasted_participants(s: &Session, f: &Feature, comp: u64, bodies: &BTreeMap<String, String>) -> (Vec<String>, Vec<String>) {
+    // The original's own list where it is still there: a body renamed since the copy has its new
+    // name in it.
+    let listed = s.doc.feature(f.id).map_or(&f.participants, |now| &now.participants);
+    let here = f.component == comp;
+    let mut left = Vec::new();
+    let taken = listed
+        .iter()
+        .filter_map(|name| match bodies.get(name) {
+            Some(copy) => Some(copy.clone()),
+            None if here => {
+                if name != "*" && !name.starts_with(PART_SCOPE) {
+                    left.push(name.clone());
+                }
+                Some(name.clone())
+            }
+            None => None,
+        })
+        .collect();
+    (taken, left)
+}
+
+/// `names` in one line, the first five by name.
+fn short_list(names: &[String]) -> String {
+    let shown = names.iter().take(5).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if names.len() > 5 { format!("{shown} and {} more", names.len() - 5) } else { shown }
+}
+
 fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.paste";
     match p.get("from_design") {
@@ -260,6 +295,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
+        let (participants, left) = pasted_participants(s, &f, comp, &bodies);
         // A Surface Chamfer's up turns with the copy of the surface whose frame it is in (#38421).
         if let Some((maker, back)) = s.clipboard_ups.get(&f.id)
             && let Some(copied) = copied_frames.get(maker)
@@ -455,6 +491,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.face_names = face_names;
             nf.plain_face_names = false;
             nf.piece_face_names = false;
+            nf.participants = participants;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
@@ -477,6 +514,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let new_name = doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
+        // Moved away from the bodies it is held to, it may lie over others it leaves alone.
+        if translate.is_some_and(|t| t != Vec3::ZERO) && !left.is_empty() {
+            notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
+        }
         sketches.insert(f.id, id);
         names.insert(f.name.clone(), new_name.clone());
         made.push(Pasted { id, name: new_name, from: f.name.clone() });
