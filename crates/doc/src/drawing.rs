@@ -944,8 +944,9 @@ impl Drawing {
     }
 
     /// Whether `id` names an object a sheet shows that can be selected. A sketch that is part of its
-    /// sheet's format isn't one: it changes with the template.
+    /// sheet's format isn't one, nor are its fills: they change with the template.
     pub fn has_object(&self, id: u64) -> bool {
+        let own_sketch = |id: u64| self.sheet_sketch(id).is_some_and(|sketch| !sketch.format);
         self.view(id).is_some()
             || self.dimension(id).is_some()
             || self.balloons.by_id(id).is_some()
@@ -959,7 +960,8 @@ impl Drawing {
             || self.feature_frames.by_id(id).is_some()
             || self.datum_features.by_id(id).is_some()
             || self.tables.by_id(id).is_some()
-            || self.sheet_sketch(id).is_some_and(|sketch| !sketch.format)
+            || own_sketch(id)
+            || self.sheet_fill(id).is_some_and(|fill| own_sketch(fill.sketch))
     }
 
     /// Revision tag `id`. The drawing's record keeps its tags in the order they were added.

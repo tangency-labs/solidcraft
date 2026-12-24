@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, sketches, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations, sketches and placed symbols with it, and a sketch its fills; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, sketches, fills, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations, sketches and placed symbols with it, and a sketch its fills; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -94,8 +94,8 @@ fn keep_shared_ends(sk: &solidcraft_sketch::Sketch, entities: &mut Vec<String>) 
     entities.retain(|id| sk.curve_index(id).is_some() || sk.point_index(id).is_none_or(|q| !(ends_picked(q) && used_elsewhere(q))));
 }
 
-/// Deletes the views, annotations, tables, sketches, placed symbols and placed images `items` name in the
-/// drawing open, as one change through the record's removal
+/// Deletes the views, annotations, tables, sketches, fills, placed symbols and placed images `items` name
+/// in the drawing open, as one change through the record's removal
 /// ([`solidcraft_doc::drawing::Drawing::remove_objects`]), with no model evaluated. A view takes its
 /// sketches and their fills with it; the reply lists them too.
 fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value> {
@@ -161,7 +161,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut centre_circles, mut tags, mut placed) =
         (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut images, mut frames, mut datums) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut tables, mut sketches) = (Vec::new(), Vec::new());
+    let (mut tables, mut sketches, mut fills) = (Vec::new(), Vec::new(), Vec::new());
     for item in items {
         let Sel::Drawing { drawing, object } = item else { return Err(model()) };
         if *drawing != open.id {
@@ -196,6 +196,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             tables.push(*object);
         } else if open.has_object(*object) && open.sheet_sketch(*object).is_some() {
             sketches.push(*object);
+        } else if open.has_object(*object) && open.sheet_fill(*object).is_some() {
+            fills.push(*object);
         } else {
             return Err(bad(cmd, format!("the drawing open has no selectable object {}", ids::encode(*object))));
         }
@@ -214,6 +216,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         && datums.is_empty()
         && tables.is_empty()
         && sketches.is_empty()
+        && fills.is_empty()
     {
         return Err(bad(cmd, "nothing to delete"));
     }
@@ -283,8 +286,10 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     gone.sketches.sort_unstable();
     gone.sketches.dedup();
     // A sketch takes its fills, whether it was asked for or goes with its view.
-    gone.fills = open.fills.iter().filter(|fill| gone.sketches.binary_search(&fill.sketch).is_ok()).map(|fill| fill.id).collect();
+    fills.extend(open.fills.iter().filter(|fill| gone.sketches.binary_search(&fill.sketch).is_ok()).map(|fill| fill.id));
+    gone.fills.extend(fills);
     gone.fills.sort_unstable();
+    gone.fills.dedup();
     if s.active_sheet_sketch.as_ref().is_some_and(|entry| entry.goes_with(open.id, &gone)) {
         return Err(bad(cmd, "finish or cancel the sketch being edited before deleting it or its view"));
     }
@@ -1750,6 +1755,27 @@ mod tests {
         assert!(d.sheet_sketch(sketch).is_none() && d.fills.is_empty() && d.sheet_sketch(kept).is_some() && d.view(front).is_some());
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.drawing("test").unwrap(), &record);
+
+        // The fill alone: its sketch stays. Named beside its sketch, it goes once.
+        let fill = ids::decode(fill.as_str().unwrap()).unwrap();
+        run(&mut s, "select.set", json!({"items": [item(drawing, fill)]}));
+        let reply = run(&mut s, "selection.delete", json!({"items": [item(drawing, fill)]}));
+        assert_eq!((&reply["sketches"], &reply["fills"]), (&json!([]), &listed(&[fill])), "{reply}");
+        assert_eq!(s.undo.len(), steps + 1);
+        let d = s.drawing("test").unwrap();
+        assert!(d.fills.is_empty() && d.sheet_sketch(sketch).is_some());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.drawing("test").unwrap(), &record);
+        let reply = run(&mut s, "selection.delete", json!({"items": [item(drawing, fill), item(drawing, sketch)]}));
+        assert_eq!((&reply["sketches"], &reply["fills"]), (&listed(&[sketch]), &listed(&[fill])), "{reply}");
+
+        // A template's own sketch and its fill change with the template: neither is picked.
+        let mut template = (*record).clone();
+        assert!(template.has_object(sketch) && template.has_object(fill));
+        for record in template.sketches.iter_mut().filter(|record| record.id == sketch) {
+            std::sync::Arc::make_mut(record).format = true;
+        }
+        assert!(!template.has_object(sketch) && !template.has_object(fill));
     }
 
     /// A revision tag is selected and deleted like a note: Select All on its sheet takes it, and it

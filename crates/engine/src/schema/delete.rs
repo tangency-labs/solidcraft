@@ -294,7 +294,7 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: the ids of the sketches that went, those asked for and those of the views that went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketches: Option<Vec<String>>,
-    /// A drawing's delete: the ids of the fills that went with their sketches.
+    /// A drawing's delete: the ids of the fills that went, on their own or with their sketches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fills: Option<Vec<String>>,
     /// A drawing's delete: ids of placed images that went, when any were selected.
