@@ -5,7 +5,7 @@ use solidcore_ops::Error;
 use solidcore_ops::mesh_fit;
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::MeshFit;
-use solidcraft_kernel_api::mesh_fit::{MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind};
+use solidcraft_kernel_api::mesh_fit::{MeshFitError, MeshPart, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind};
 
 use super::Solidcore;
 
@@ -28,6 +28,11 @@ impl MeshFit for Solidcore {
             mesh_fit::ReconstructionKind::Faceted => ReconstructionKind::Faceted,
         };
         Ok(MeshReconstruction { body: fitted.body, kind, overlapping: fitted.overlapping })
+    }
+
+    fn separate_mesh_parts(&self, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<MeshPart>, MeshFitError> {
+        let parts = mesh_fit::separate_mesh_parts(positions, triangles).map_err(failed)?;
+        Ok(parts.into_iter().map(|part| MeshPart { positions: part.positions, shells: part.shells }).collect())
     }
 
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<MeshRepair, MeshFitError> {

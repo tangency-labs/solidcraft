@@ -5,7 +5,7 @@
 //! kernel's.
 
 use solidcore::mesh_reconstruction::{
-    reconstruct_with_diagnostics, ReconstructionError, MAX_TRIANGLES,
+    reconstruct_with_diagnostics, separate_parts, ReconstructionError, MAX_TRIANGLES,
 };
 pub use solidcore::mesh_reconstruction::{ReconstructionKind, FACE_ORDER_VERSION};
 use solidcore::SolidError;
@@ -61,21 +61,9 @@ pub fn reconstruct_mesh(
     }
     let native = positions.iter().copied().map(vec3).collect::<Vec<_>>();
     let body = run("reconstruct mesh", |k| {
-        match reconstruct_with_diagnostics(k, &native, triangles, tolerance) {
-            Err(ReconstructionError::FacetedValidity { check, detail }) => {
-                let reason = detail.map_or_else(
-                    || check.into(),
-                    |detail| format!("{check}: {detail}").into(),
-                );
-                Ok(Err(Error::Mesh(reason)))
-            }
-            Err(ReconstructionError::Kernel(SolidError::InvalidInput {
-                operation: "reconstruct mesh",
-                reason,
-            })) => Ok(Err(Error::Mesh(reason.into()))),
-            Err(ReconstructionError::Kernel(error)) => Err(error),
-            Ok(body) => Ok(Ok(body)),
-        }
+        worded(reconstruct_with_diagnostics(
+            k, &native, triangles, tolerance,
+        ))
     })??;
     let (kind, overlapping) = (body.kind, body.overlapping);
     let (body, _) = Body::new(body.body).to_record()?;
@@ -84,6 +72,60 @@ pub fn reconstruct_mesh(
         kind,
         overlapping,
     })
+}
+
+/// An answer of the mesh reconstruction, a refusal of the mesh in its own words and any other
+/// failure as the kernel's.
+fn worded<T>(answer: std::result::Result<T, ReconstructionError>) -> solidcore::Result<Result<T>> {
+    match answer {
+        Err(ReconstructionError::FacetedValidity { check, detail }) => {
+            let reason = detail.map_or_else(
+                || check.into(),
+                |detail| format!("{check}: {detail}").into(),
+            );
+            Ok(Err(Error::Mesh(reason)))
+        }
+        Err(ReconstructionError::Kernel(SolidError::InvalidInput {
+            operation: "reconstruct mesh",
+            reason,
+        })) => Ok(Err(Error::Mesh(reason.into()))),
+        Err(ReconstructionError::Kernel(error)) => Err(error),
+        Ok(value) => Ok(Ok(value)),
+    }
+}
+
+/// A separate part of a mesh, over corners of its own ([`separate_mesh_parts`]).
+#[derive(Clone, Debug)]
+pub struct MeshPart {
+    /// The corners the part's shells use, in the mesh's order (mm).
+    pub positions: Vec<Vec3>,
+    /// The part's outside first, wound outward, then each hollow in it, wound into the hollow.
+    pub shells: Vec<Vec<[u32; 3]>>,
+}
+
+/// The separate parts of a closed mesh, each with the hollows in it, in the order of their first
+/// facets: [`separate_parts`]. Empty for a mesh that is one closed surface, or whose surfaces are
+/// not all closed.
+///
+/// # Errors
+/// A hollow that crosses the outside of a part, a shell wound as a hollow that lies in no part,
+/// and cancellation.
+pub fn separate_mesh_parts(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<MeshPart>> {
+    let native = positions.iter().copied().map(vec3).collect::<Vec<_>>();
+    let parts = run("reconstruct mesh", |k| {
+        worded(separate_parts(k, &native, triangles))
+    })??;
+    Ok(parts
+        .into_iter()
+        .map(|part| MeshPart {
+            positions: part
+                .positions
+                .iter()
+                .map(|p| Vec3::new(p.x, p.y, p.z))
+                .collect(),
+            shells: part.shells,
+        })
+        .collect())
 }
 
 /// A source mesh repaired toward the closed boundary of a solid, with what was done to it.

@@ -3,6 +3,9 @@
 //! solidcore-step's writer and read back with SolidCraft's own STEP import, so the body is made and
 //! checked like any imported part; the kernel layer's own builder will replace that round trip.
 
+use std::collections::HashMap;
+
+use cad_geom::rim_starts::{Band, Rim, line_up_starts};
 use solidcore_step::geom::{BSplineCurve, Curve, CurveForm, KnotSpec, Logical, Placement, Surface};
 use solidcore_step::p21::Param;
 use solidcore_step::topology::MAX_FACES;
@@ -19,7 +22,7 @@ use crate::{KernelError, Result};
 /// not close, is too large for the round trip ([`few_enough`], [`fits_the_reader`]), that the STEP import does
 /// not accept as one body, or that SMLib's check fails beyond its warnings ([`usable`]).
 pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
-    few_enough(solid.faces.len())?;
+    few_enough(solid.faces.len() + solid.voids.iter().map(|v| v.faces.len()).sum::<usize>())?;
     let step = crate::guard("building a solid from its faces", || step_text(solid))?;
     fits_the_reader(step.len(), crate::step_max_bytes())?;
     let read = crate::step_in::step_import(&step)?;
@@ -139,11 +142,17 @@ fn surface(f: &faces::Surface) -> Surface {
     }
 }
 
-/// The solid as an AP214 exchange file: one MANIFOLD_SOLID_BREP, every face an ADVANCED_FACE on
-/// its surface, every edge an EDGE_CURVE on its line, circle or B-spline, in millimetres and
-/// radians, with the solid's tolerance as the context's accuracy.
+/// What is wrong with a solid's faces.
+fn broken(what: &str) -> KernelError {
+    KernelError::Invalid(format!("the solid's faces {what}"))
+}
+
+/// The solid as an AP214 exchange file: one MANIFOLD_SOLID_BREP (a BREP_WITH_VOIDS when it has
+/// hollows, each an ORIENTED_CLOSED_SHELL turned round), every face an ADVANCED_FACE on its
+/// surface, every edge an EDGE_CURVE on its line, circle or B-spline, in millimetres and radians,
+/// with the coarsest tolerance of its shells as the context's accuracy.
 fn step_text(b: &faces::Solid) -> Result<String> {
-    let broken = |what: &str| KernelError::Invalid(format!("the solid's faces {what}"));
+    let tolerance = b.voids.iter().fold(b.tolerance, |t, v| t.max(v.tolerance));
     let mut w = Writer::new();
     let app = w.add_distinct("APPLICATION_CONTEXT", &[s("automotive design")]);
     w.add_distinct("APPLICATION_PROTOCOL_DEFINITION", &[s("international standard"), s("automotive_design"), Param::Int(2000), r(app)]);
@@ -170,7 +179,7 @@ fn step_text(b: &faces::Solid) -> Result<String> {
     ]);
     let unc = w.add_distinct(
         "UNCERTAINTY_MEASURE_WITH_UNIT",
-        &[Param::Typed("LENGTH_MEASURE".into(), vec![Param::Real(b.tolerance)]), r(mm), s("distance_accuracy_value"), s("confusion accuracy")],
+        &[Param::Typed("LENGTH_MEASURE".into(), vec![Param::Real(tolerance)]), r(mm), s("distance_accuracy_value"), s("confusion accuracy")],
     );
     let ctx = w.add_complex(&[
         ("GEOMETRIC_REPRESENTATION_CONTEXT", vec![Param::Int(3)]),
@@ -178,31 +187,107 @@ fn step_text(b: &faces::Solid) -> Result<String> {
         ("GLOBAL_UNIT_ASSIGNED_CONTEXT", vec![refs(&[mm, rad, sr])]),
         ("REPRESENTATION_CONTEXT", vec![s("3D"), s("3D")]),
     ]);
+    let outside = closed_shell(&mut w, b)?;
+    let solid = if b.voids.is_empty() {
+        w.add_distinct("MANIFOLD_SOLID_BREP", &[s(""), r(outside)])
+    } else {
+        let mut hollows = Vec::with_capacity(b.voids.len());
+        for v in &b.voids {
+            let shell = closed_shell(&mut w, v)?;
+            hollows.push(w.add_distinct("ORIENTED_CLOSED_SHELL", &[s(""), Param::Derived, r(shell), logical(false)]));
+        }
+        w.add_distinct("BREP_WITH_VOIDS", &[s(""), r(outside), refs(&hollows)])
+    };
+    let origin = GeomWriter::new(&mut w).placement(&Placement { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], ref_direction: [1.0, 0.0, 0.0] });
+    let rep = w.add_distinct("ADVANCED_BREP_SHAPE_REPRESENTATION", &[s(""), refs(&[solid, origin]), r(ctx)]);
+    w.add_distinct("SHAPE_DEFINITION_REPRESENTATION", &[r(pds), r(rep)]);
+    if w.non_finite() > 0 {
+        return Err(broken("have a coordinate that is not a finite number"));
+    }
+    Ok(w.file("Solid.step", "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }"))
+}
 
+/// How many times the solid's tolerance the start of a closed circle may move along it
+/// ([`lined_up`]): past the fit's own error, so that no seam ends beside a start it just missed.
+const START_ROOM: f64 = 10.0;
+
+/// The closed circular edges of `b` that start elsewhere on their circles than given, so that the
+/// seam of every cylinder, cone and torus lies in its face ([`line_up_starts`]). A fit puts the
+/// circles and the surfaces of a turned part a little beside each other, and a seam from one given
+/// start to the next then fails SMLib's check ("Face Near missing Seam", #36008). Only a start
+/// that nothing but its own circle uses may move.
+/// Pinned by `a_disc_whose_rims_the_fit_put_beside_its_axis_is_built`.
+fn lined_up(b: &faces::Solid) -> HashMap<usize, Rim> {
+    let mut ends = vec![0_usize; b.vertices.len()];
+    for v in b.edges.iter().flat_map(|e| [e.start, e.end]) {
+        if let Some(n) = ends.get_mut(v) {
+            *n += 1;
+        }
+    }
+    let mut rims = Vec::new();
+    // The edge each rim is, and the rim each edge is.
+    let (mut edge_of, mut rim_of) = (Vec::new(), HashMap::new());
+    for (i, e) in b.edges.iter().enumerate() {
+        if let faces::Curve::Circle { frame, radius } = &e.curve
+            && e.start == e.end
+            && ends.get(e.start) == Some(&2)
+        {
+            rim_of.insert(i, rims.len());
+            edge_of.push(i);
+            rims.push(Rim { centre: frame.origin, axis: frame.axis, radius: *radius, start: frame.ref_dir });
+        }
+    }
+    let bands: Vec<Band> = b
+        .faces
+        .iter()
+        .filter_map(|f| {
+            let (faces::Surface::Cylinder { frame, .. } | faces::Surface::Cone { frame, .. } | faces::Surface::Torus { frame, .. }) = &f.surface
+            else {
+                return None;
+            };
+            let on = |l: &Vec<(usize, bool)>| if let [(e, _)] = l.as_slice() { rim_of.get(e).copied() } else { None };
+            let rims: Vec<usize> = f.loops.iter().filter_map(on).collect();
+            (rims.len() > 1).then_some(Band { origin: frame.origin, axis: frame.axis, rims })
+        })
+        .collect();
+    let given = rims.clone();
+    line_up_starts(&mut rims, &bands, START_ROOM * b.tolerance);
+    edge_of.into_iter().zip(rims.into_iter().zip(given)).filter(|(_, (now, was))| now != was).map(|(i, (now, _))| (i, now)).collect()
+}
+
+/// The faces of `b` as a CLOSED_SHELL, normals out of it: its entity.
+fn closed_shell(w: &mut Writer, b: &faces::Solid) -> Result<u64> {
+    let moved = lined_up(b);
     // Each vertex's entity, written when an edge first reaches it.
     let mut vertex = vec![None; b.vertices.len()];
     let mut edges = Vec::with_capacity(b.edges.len());
-    for e in &b.edges {
+    for (i, e) in b.edges.iter().enumerate() {
+        let rim = moved.get(&i);
         let mut ends = [0; 2];
         for (end, v) in ends.iter_mut().zip([e.start, e.end]) {
             let slot = vertex.get_mut(v).ok_or_else(|| broken("name a vertex they do not have"))?;
             *end = match *slot {
                 Some(id) => id,
                 None => {
-                    let p = b.vertices.get(v).copied().ok_or_else(|| broken("name a vertex they do not have"))?;
-                    let pt = GeomWriter::new(&mut w).point(p);
+                    let given = b.vertices.get(v).copied().ok_or_else(|| broken("name a vertex they do not have"))?;
+                    let p = rim.map_or(given, Rim::point);
+                    let pt = GeomWriter::new(w).point(p);
                     let id = w.add_distinct("VERTEX_POINT", &[s(""), r(pt)]);
                     *slot = Some(id);
                     id
                 }
             };
         }
-        let c = GeomWriter::new(&mut w).curve(&curve(&e.curve));
+        let mut on = curve(&e.curve);
+        if let (Some(rim), Curve::Circle { position, .. }) = (rim, &mut on) {
+            position.ref_direction = rim.start;
+        }
+        let c = GeomWriter::new(w).curve(&on);
         edges.push(w.add_distinct("EDGE_CURVE", &[s(""), r(ends[0]), r(ends[1]), r(c), logical(true)]));
     }
     let mut shell = Vec::with_capacity(b.faces.len());
     for f in &b.faces {
-        let sf = GeomWriter::new(&mut w).surface(&surface(&f.surface));
+        let sf = GeomWriter::new(w).surface(&surface(&f.surface));
         let mut bounds = Vec::with_capacity(f.loops.len());
         for lp in &f.loops {
             let mut oriented = Vec::with_capacity(lp.len());
@@ -215,15 +300,7 @@ fn step_text(b: &faces::Solid) -> Result<String> {
         }
         shell.push(w.add_distinct("ADVANCED_FACE", &[s(""), refs(&bounds), r(sf), logical(f.same_sense)]));
     }
-    let closed = w.add_distinct("CLOSED_SHELL", &[s(""), refs(&shell)]);
-    let solid = w.add_distinct("MANIFOLD_SOLID_BREP", &[s(""), r(closed)]);
-    let origin = GeomWriter::new(&mut w).placement(&Placement { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], ref_direction: [1.0, 0.0, 0.0] });
-    let rep = w.add_distinct("ADVANCED_BREP_SHAPE_REPRESENTATION", &[s(""), refs(&[solid, origin]), r(ctx)]);
-    w.add_distinct("SHAPE_DEFINITION_REPRESENTATION", &[r(pds), r(rep)]);
-    if w.non_finite() > 0 {
-        return Err(broken("have a coordinate that is not a finite number"));
-    }
-    Ok(w.file("Solid.step", "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }"))
+    Ok(w.add_distinct("CLOSED_SHELL", &[s(""), refs(&shell)]))
 }
 
 #[cfg(test)]

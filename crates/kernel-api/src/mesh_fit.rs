@@ -36,6 +36,15 @@ pub struct MeshReconstruction {
     pub overlapping: bool,
 }
 
+/// A separate part of a mesh, over corners of its own ([`MeshFit::separate_mesh_parts`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshPart {
+    /// The corners the part's shells use (mm).
+    pub positions: Vec<Vec3>,
+    /// The part's outside first, wound outward, then each hollow in it, wound into the hollow.
+    pub shells: Vec<Vec<[u32; 3]>>,
+}
+
 /// What a mesh repair did, and what it could not put right ([`MeshFit::repair_mesh`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshRepairReport {
@@ -122,6 +131,15 @@ pub trait MeshFit: Backend {
     /// [`MeshFitError`]: a malformed or too large mesh, an invalid tolerance, a failure while
     /// building or exporting the solid, and cancellation.
     fn reconstruct_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshReconstruction, MeshFitError>;
+
+    /// The separate parts of the closed source mesh `triangles` over `positions`, each with the
+    /// hollows in it, in the order of their first facets. Empty for a mesh that is one closed
+    /// surface, or whose surfaces are not all closed: it stays whole.
+    ///
+    /// # Errors
+    /// [`MeshFitError`]: a hollow that crosses the outside of a part, a shell wound as a hollow
+    /// that lies in no part, and cancellation.
+    fn separate_mesh_parts(&self, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<MeshPart>, MeshFitError>;
 
     /// The damaged source mesh `triangles` over `positions` repaired keeping its shape, under the
     /// kernel's cancellation and `stop`, the stop of the work it runs under. A mesh it cannot

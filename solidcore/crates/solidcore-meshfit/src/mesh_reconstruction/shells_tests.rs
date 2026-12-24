@@ -1,0 +1,177 @@
+//! Tests of telling a mesh's separate parts and their hollows apart ([`super`]).
+
+use super::*;
+
+/// The box from `lo` to `hi`, wound outward, or into it (a hollow) when `hollow`, added to
+/// `mesh` with every facet's corners written on their own, as an STL file has them.
+fn add_box(mesh: &mut TriMesh, lo: [f64; 3], hi: [f64; 3], hollow: bool) {
+    let corner = |i: usize| {
+        let of = |axis: usize| {
+            if i >> axis & 1 == 0 {
+                lo[axis]
+            } else {
+                hi[axis]
+            }
+        };
+        Vec3::new(of(0), of(1), of(2))
+    };
+    let sides = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ];
+    for [a, b, c, d] in sides {
+        for [a, b, c] in [[a, b, c], [a, c, d]] {
+            let [b, c] = if hollow { [c, b] } else { [b, c] };
+            let n = mesh.positions.len() as u32;
+            mesh.positions.extend([a, b, c].map(corner));
+            mesh.triangles.push([n, n + 1, n + 2]);
+        }
+    }
+}
+
+/// A mesh of boxes, each `(lowest corner, highest corner, whether it is a hollow)`.
+fn boxes(of: &[([f64; 3], [f64; 3], bool)]) -> TriMesh {
+    let mut mesh = TriMesh::default();
+    for &(lo, hi, hollow) in of {
+        add_box(&mut mesh, lo, hi, hollow);
+    }
+    mesh
+}
+
+fn parts_of(mesh: &TriMesh) -> std::result::Result<Vec<MeshPart>, ReconstructionError> {
+    separate_parts(&Kernel::new(), &mesh.positions, &mesh.triangles)
+}
+
+/// The volume each shell of each part encloses, negative for a hollow.
+fn volumes(parts: &[MeshPart]) -> Vec<Vec<f64>> {
+    let of = |part: &MeshPart, triangles: &Vec<[u32; 3]>| {
+        let mesh = TriMesh {
+            positions: part.positions.clone(),
+            triangles: triangles.clone(),
+        };
+        let all: Vec<usize> = (0..triangles.len()).collect();
+        volume(&mesh, &all).round()
+    };
+    parts
+        .iter()
+        .map(|part| part.shells.iter().map(|s| of(part, s)).collect())
+        .collect()
+}
+
+/// Parts are told apart by the sides their facets share: also where they stand in one line, touch
+/// along a whole edge (four facets on it), touch at a corner, or pass through each other. They
+/// come in the file's order, each over its own eight corners.
+#[test]
+fn parts_apart_touching_and_crossing_are_each_one_part_in_file_order() {
+    let mesh = boxes(&[
+        ([0., 0., 0.], [10., 10., 10.], false),
+        // along the first one's edge at x = 10, y = 10
+        ([10., 10., 0.], [30., 20., 10.], false),
+        // at the second one's corner (30, 20, 10)
+        ([30., 20., 10.], [31., 21., 11.], false),
+        // through the first one's wall
+        ([-5., 2., 2.], [5., 4., 4.], false),
+        ([200., 0., 0.], [203., 1., 1.], false),
+    ]);
+    let parts = parts_of(&mesh).unwrap();
+    assert_eq!(
+        volumes(&parts),
+        [vec![1000.], vec![2000.], vec![1.], vec![40.], vec![3.]]
+    );
+    assert!(parts.iter().all(|part| part.positions.len() == 8));
+}
+
+/// A hollow belongs to the smallest part around it, and a part inside a hollow is a part: a box
+/// with a hollow, in it a smaller box with a hollow of its own, beside a box with two hollows,
+/// whichever comes first in the file.
+#[test]
+fn a_hollow_goes_with_the_smallest_part_around_it() {
+    let nested = [
+        ([0., 0., 0.], [100., 100., 100.], false),
+        ([10., 10., 10.], [90., 90., 90.], true),
+        ([20., 20., 20.], [80., 80., 80.], false),
+        ([30., 30., 30.], [70., 70., 70.], true),
+        ([200., 0., 0.], [230., 10., 10.], false),
+        ([202., 2., 2.], [204., 4., 4.], true),
+        ([210., 2., 2.], [213., 5., 5.], true),
+    ];
+    let expected = [
+        vec![1e6, -512e3],
+        vec![216e3, -64e3],
+        vec![3000., -8., -27.],
+    ];
+    assert_eq!(volumes(&parts_of(&boxes(&nested)).unwrap()), expected);
+    let mut turned = nested;
+    turned.reverse();
+    let expected = [
+        vec![3000., -27., -8.],
+        vec![216e3, -64e3],
+        vec![1e6, -512e3],
+    ];
+    assert_eq!(volumes(&parts_of(&boxes(&turned)).unwrap()), expected);
+}
+
+/// A mesh written inside out, every facet the wrong way round, reads as the one it was made from.
+#[test]
+fn a_mesh_written_inside_out_reads_the_same() {
+    let mesh = boxes(&[
+        ([0., 0., 0.], [20., 20., 20.], true),
+        ([5., 5., 5.], [15., 15., 15.], false),
+        ([40., 0., 0.], [50., 10., 10.], true),
+    ]);
+    assert_eq!(
+        volumes(&parts_of(&mesh).unwrap()),
+        [vec![8000., -1000.], vec![1000.]]
+    );
+}
+
+/// One closed surface stays as it is, and so does a mesh with an open or a wrongly wound part:
+/// the fitter reads those, and refuses them in its own words.
+#[test]
+fn one_surface_and_a_mesh_that_is_not_closed_stay_whole() {
+    let one = ([0., 0., 0.], [10., 10., 10.], false);
+    let two = ([20., 0., 0.], [30., 10., 10.], false);
+    assert!(parts_of(&boxes(&[one])).unwrap().is_empty());
+    assert!(parts_of(&TriMesh::default()).unwrap().is_empty());
+    let mut open = boxes(&[one, two]);
+    open.triangles.pop();
+    assert!(parts_of(&open).unwrap().is_empty());
+    let mut wrong = boxes(&[one, two]);
+    wrong.triangles[13].swap(0, 1);
+    assert!(parts_of(&wrong).unwrap().is_empty());
+    let mut hostile = boxes(&[one, two]);
+    hostile.triangles[3][1] = 9999;
+    assert!(parts_of(&hostile).unwrap().is_empty());
+    let mut endless = boxes(&[one, two]);
+    endless.positions[4].y = f64::NAN;
+    assert!(parts_of(&endless).unwrap().is_empty());
+}
+
+/// A hollow that lies in no part, or crosses the outside of the only part it meets, is refused:
+/// guessing would add or take away material.
+#[test]
+fn a_hollow_in_no_part_or_across_its_wall_is_refused() {
+    let block = ([0., 0., 0.], [10., 10., 10.], false);
+    let refused = |hollow: ([f64; 3], [f64; 3], bool)| {
+        format!("{:?}", parts_of(&boxes(&[block, hollow])).unwrap_err())
+    };
+    let beside = refused(([20., 0., 0.], [22., 2., 2.], true));
+    assert!(beside.contains("lies in no part"), "{beside}");
+    let across = refused(([8., 4., 4.], [12., 6., 6.], true));
+    assert!(across.contains("cross"), "{across}");
+}
+
+/// Far from the origin the hollow is still found in its part, and a stopped kernel stops.
+#[test]
+fn far_from_the_origin_a_hollow_keeps_its_part_and_cancelling_stops() {
+    let far = |x: f64| [1e6 + x, -2e6 + x, 3e6 + x];
+    let mesh = boxes(&[(far(0.), far(10.), false), (far(2.), far(4.), true)]);
+    assert_eq!(volumes(&parts_of(&mesh).unwrap()), [vec![1000., -8.]]);
+    let k = Kernel::new();
+    k.cancel();
+    assert!(separate_parts(&k, &mesh.positions, &mesh.triangles).is_err());
+}

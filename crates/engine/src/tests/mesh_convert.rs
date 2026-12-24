@@ -850,6 +850,173 @@ fn a_reconstruct_0_70_0_saved_as_the_small_part_says_so_when_opened() {
     assert!((got - 3159.47).abs() < 0.01, "rebuilt: {got}");
 }
 
+/// The mesh body "Mesh" of `parts`, each a body's mesh or, where `true`, that mesh turned round: a
+/// hollow of its shape. The parts are written one after another, as an STL of a whole plate is.
+#[cfg(feature = "mesh-convert")]
+fn mesh_of_parts(parts: &[(solidcraft_kernel::Body, bool)]) -> Session {
+    let (mut positions, mut triangles) = (Vec::new(), Vec::new());
+    for (body, hollow) in parts {
+        let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.002)).unwrap();
+        let from = (positions.len() / 3) as u32;
+        positions.extend(mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]));
+        triangles.extend(mesh.triangles.iter().flat_map(|&[a, b, c]| if *hollow { [a, c, b] } else { [a, b, c] }).map(|i| i + from));
+    }
+    mesh_named("Mesh", positions, triangles)
+}
+
+/// A design with one mesh body `name` of `triangles` over `positions`.
+#[cfg(feature = "mesh-convert")]
+fn mesh_named(name: &str, positions: Vec<f64>, triangles: Vec<u32>) -> Session {
+    let mesh = MeshData {
+        name: name.into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: Some([0.2, 0.5, 0.8]),
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "public-safe-plate.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    Session::new(doc)
+}
+
+/// #36008: Reconstruct makes a body of every separate part of a mesh, each on its own fitted
+/// surfaces, where it refused the mesh before. The plate holds a block with a closed cylindrical
+/// hollow, a block standing loose in that hollow, a leaning cone, a box that touches the first
+/// block along a whole edge, and a rod through that box's wall, which stay five bodies: nothing
+/// is joined, filled or left out. The bodies keep the mesh's name and colour, undo gives the mesh
+/// back, and a new name of a part past the first survives a cold reopen.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn reconstruct_makes_a_body_of_every_separate_part_of_a_mesh() {
+    use std::f64::consts::PI;
+    let block = |lo: [f64; 3], hi: [f64; 3]| solidcraft_kernel::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+    let rod = |base: [f64; 3], axis: Vec3, r, h| solidcraft_kernel::cylinder(Vec3::from(base), axis, r, h).unwrap();
+    let mut cone = Session::default();
+    run(&mut cone, "solid.cone", json!({"base":[80,0,0],"axis":[1,2,3],"radius":10,"top_radius":5,"height":12,"operation":"new"}));
+    let cone = cone.model.state().bodies[0].body.clone();
+    let mut s = mesh_of_parts(&[
+        (block([0., 0., 0.], [40., 30., 20.]), false),
+        (rod([12., 15., 6.], Vec3::Z, 5., 8.), true),
+        (block([11., 14., 9.], [13., 16., 11.]), false),
+        (cone, false),
+        (block([40., 30., 0.], [50., 40., 20.]), false),
+        (rod([45., 35., 10.], Vec3::X, 3., 25.), false),
+    ]);
+    let tolerance = json!({"body":"Mesh","tolerance":"0.01 mm","method":"reconstruct"});
+    run(&mut s, "mesh.convert", tolerance);
+    // Name, volume, faces by kind: worked out from the shapes above.
+    let expected = [
+        ("Mesh", 40. * 30. * 20. - PI * 25. * 8., vec![("cylinder", 1), ("plane", 8)]),
+        ("Mesh (2)", 8., vec![("plane", 6)]),
+        ("Mesh (3)", PI * 12. / 3. * (100. + 50. + 25.), vec![("cone", 1), ("plane", 2)]),
+        ("Mesh (4)", 2000., vec![("plane", 6)]),
+        ("Mesh (5)", PI * 9. * 25., vec![("cylinder", 1), ("plane", 2)]),
+    ];
+    let check = |s: &Session, names: &[&str]| {
+        assert_no_errors(s);
+        assert_eq!(body_names(s), names);
+        for (body, (_, exact, kinds)) in s.model.state().bodies.iter().zip(&expected) {
+            assert!(!body.body.is_mesh());
+            assert!(body.body.validity().is_empty(), "{}", body.name);
+            assert_eq!(body.body.color(), Some([0.2, 0.5, 0.8]));
+            let m = solidcraft_kernel::measure(&body.body).unwrap();
+            let found: Vec<(&str, usize)> = m.merged.face_types.iter().map(|(kind, n)| (kind.as_str(), *n)).collect();
+            assert_eq!(&found, kinds, "{}", body.name);
+            assert!((m.volume - exact).abs() < 1e-3 * exact, "{}: volume {}, exactly {exact}", body.name, m.volume);
+        }
+    };
+    let names = expected.each_ref().map(|e| e.0);
+    check(&s, &names);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(body_names(&s), ["Mesh"]);
+    assert!(s.model.state().bodies[0].body.is_mesh());
+    run(&mut s, "edit.redo", json!({}));
+    check(&s, &names);
+    run(&mut s, "body.rename", json!({"body":"Mesh (3)","name":"Funnel"}));
+    let names = ["Mesh", "Mesh (2)", "Funnel", "Mesh (4)", "Mesh (5)"];
+    check(&s, &names);
+    let mut cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&cold, &names);
+    // A part past the first is a body like any other: a later feature finds its edges.
+    run(&mut cold, "solid.fillet", json!({"body":"Mesh (4)","edges":[[50,40,10]],"radius":2}));
+    assert_no_errors(&cold);
+}
+
+/// #36008: a part that cannot be rebuilt refuses the whole conversion, naming the part and where
+/// it stands, and the design stays as it was: a part left out would be lost without a word. The
+/// second part here is two blocks made one surface by a tunnel between them, turned into each
+/// other round the edge they share.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn reconstruct_names_the_part_it_cannot_rebuild_and_changes_nothing() {
+    let good = mesh_of_parts(&[(solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap(), false)]);
+    let FeatureKind::MeshImport { meshes, .. } = &good.doc.features[0].kind else { panic!("mesh") };
+    let (mut positions, mut triangles) = (meshes[0].positions.to_vec(), meshes[0].triangles.to_vec());
+    // Two upright blocks on the outlines `a` and `b`, which share their first corner.
+    let (a, b) = ([[0., 0.], [10., 0.], [10., 10.], [0., 10.]], [[0., 0.], [7., 7.], [0., 14.], [-7., 7.]]);
+    let mut walls = Vec::new();
+    for outline in [a, b] {
+        let from = (positions.len() / 3) as u32;
+        for z in [0., 10.] {
+            positions.extend(outline.iter().flat_map(|[x, y]| [x + 100., *y, z]));
+        }
+        let v = |k: u32, top: u32| from + k % 4 + 4 * top;
+        triangles.extend([v(0, 0), v(2, 0), v(1, 0), v(0, 0), v(3, 0), v(2, 0), v(0, 1), v(1, 1), v(2, 1), v(0, 1), v(2, 1), v(3, 1)]);
+        for k in 0..4 {
+            let lower = [v(k, 0), v(k + 1, 0), v(k + 1, 1)];
+            // The wall away from the shared edge opens into the tunnel.
+            if k == 1 {
+                walls.push(lower)
+            } else {
+                triangles.extend(lower)
+            }
+            triangles.extend([v(k, 0), v(k + 1, 1), v(k, 1)]);
+        }
+    }
+    // The tunnel's three sides, from the first opening round to the second.
+    let [[a0, a1, a2], [b0, b1, b2]] = walls[..] else { panic!("two openings") };
+    let (from, to) = ([a0, a1, a2], [b0, b2, b1]);
+    for k in 0..3 {
+        let next = (k + 1) % 3;
+        triangles.extend([from[k], from[next], to[next], from[k], to[next], to[k]]);
+    }
+    let mut s = mesh_named("Mesh", positions, triangles);
+    let before = s.doc.to_json();
+    let error = s.execute("mesh.convert", &json!({"body":"Mesh","method":"reconstruct"})).unwrap_err().to_string();
+    assert!(error.contains("part 2 of 2, around (101.5, 7.0, 5.0) mm: "), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// #36008: every part stands where the mesh showed it. A mesh moved into its component the older
+/// way is shown through an offset saved under its name: the first part keeps that name and its
+/// offset, the others take the offset into their shape, and moving the offset moves them all.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_moved_mesh_stand_where_the_mesh_was_shown() {
+    let block = |x: f64| solidcraft_kernel::box_solid(Vec3::new(x, 0., 0.), Vec3::new(x + 10., 10., 10.)).unwrap();
+    let mut s = mesh_of_parts(&[(block(0.), false), (block(30.), false)]);
+    for by in [5., 9.] {
+        s.doc_mut().body_offsets.insert("Mesh".into(), solidcraft_doc::rigid(Vec3::new(0., 0., by), Vec3::ZERO, Vec3::Z, 0.));
+        s.refresh();
+        if by == 5. {
+            run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        }
+        assert_no_errors(&s);
+        let state = s.model.state();
+        let lowest: Vec<_> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                let min = solidcraft_kernel::measure(&b.body).unwrap().bbox.min;
+                let shown = s.doc.model_body_offset(b).map_or(0., |m| m[3][2]);
+                (b.name.as_str(), (min.x * 1e6).round() / 1e6, ((min.z + shown) * 1e6).round() / 1e6)
+            })
+            .collect();
+        assert_eq!(lowest, [("Mesh", 0., by), ("Mesh (2)", 30., by)]);
+    }
+}
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
 /// file, keyed by its exact f32 ends, is shared by exactly two triangles, as in 3MF.
 #[test]

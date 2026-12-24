@@ -41,7 +41,7 @@ fn box_solid(size: f64) -> faces::Solid {
         let frame = Frame { origin: a, axis: unit(cross(sub(b, a), sub(d, b))), ref_dir: unit(sub(b, a)) };
         faces_out.push(faces::Face { surface: faces::Surface::Plane { frame }, same_sense: true, loops: vec![lp] });
     }
-    faces::Solid { tolerance: 1e-6, vertices, edges, faces: faces_out }
+    faces::Solid { tolerance: 1e-6, vertices, edges, faces: faces_out, voids: Vec::new() }
 }
 
 #[test]
@@ -52,6 +52,86 @@ fn a_box_given_as_its_faces_is_a_closed_body_of_its_volume() {
     assert!(record.faces.iter().all(|f| matches!(f.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })));
     let volume = body.volume_at(1e-6).unwrap();
     assert!((volume - 1000.0).abs() < 1e-6, "volume {volume}");
+}
+
+/// `solid` moved by `by`.
+fn moved(mut solid: faces::Solid, by: [f64; 3]) -> faces::Solid {
+    let to = |p: &mut [f64; 3]| (0..3).for_each(|i| p[i] += by[i]);
+    solid.vertices.iter_mut().for_each(to);
+    for edge in &mut solid.edges {
+        if let faces::Curve::Line { origin, .. } = &mut edge.curve {
+            to(origin);
+        }
+    }
+    for face in &mut solid.faces {
+        if let faces::Surface::Plane { frame } = &mut face.surface {
+            to(&mut frame.origin);
+        }
+    }
+    solid
+}
+
+/// #36008: the hollows of a solid are cut out of it, each given as the solid that fills it: one
+/// body of the outside's volume less theirs, with every shell's faces.
+#[test]
+fn the_voids_of_a_solid_are_hollows_in_one_body() {
+    let mut solid = box_solid(10.0);
+    solid.voids = vec![moved(box_solid(2.0), [1.0, 1.0, 1.0]), moved(box_solid(3.0), [5.0, 5.0, 5.0])];
+    let body = solid_from_faces(&solid).unwrap();
+    assert_eq!(body.record().faces.len(), 18);
+    let volume = body.volume_at(1e-6).unwrap();
+    assert!((volume - (1000.0 - 8.0 - 27.0)).abs() < 1e-6, "volume {volume}");
+    // An open hollow is refused like an open outside.
+    solid.voids[1].faces.pop();
+    assert!(solid_from_faces(&solid).is_err());
+}
+
+/// A disc 60 mm across and 8 mm thick as its three faces: a wall round the z axis between two
+/// closed circles whose centres lie `off` it (below, above), each starting at `angle`.
+fn disc(angle: f64, off: [[f64; 2]; 2], tolerance: f64) -> faces::Solid {
+    let (up, start) = ([0.0, 0.0, 1.0], [cad_geom::det::cos(angle), cad_geom::det::sin(angle), 0.0]);
+    let level = |z: f64| Frame { origin: [0.0, 0.0, z], axis: up, ref_dir: [1.0, 0.0, 0.0] };
+    let centres = [[off[0][0], off[0][1], 0.0], [off[1][0], off[1][1], 8.0]];
+    let edge = |i: usize| faces::Edge {
+        start: i,
+        end: i,
+        curve: faces::Curve::Circle { frame: Frame { origin: centres[i], axis: up, ref_dir: start }, radius: 30.0 },
+    };
+    let cap =
+        |z: f64, i: usize, up: bool| faces::Face { surface: faces::Surface::Plane { frame: level(z) }, same_sense: up, loops: vec![vec![(i, up)]] };
+    let wall = faces::Surface::Cylinder { frame: level(0.0), radius: 30.0 };
+    faces::Solid {
+        tolerance,
+        vertices: centres.iter().map(|c| [c[0] + 30.0 * start[0], c[1] + 30.0 * start[1], c[2]]).collect(),
+        edges: vec![edge(0), edge(1)],
+        faces: vec![
+            cap(0.0, 0, false),
+            faces::Face { surface: wall, same_sense: true, loops: vec![vec![(0, true)], vec![(1, false)]] },
+            cap(8.0, 1, true),
+        ],
+        voids: Vec::new(),
+    }
+}
+
+/// #36008: a fit to a mesh puts the rims of a turned part beside its axis, within its tolerance.
+/// The seam between their starts then lay beside the wall's own ruling, and SMLib's check refused
+/// the disc: the first two for the seam, the third for its edges. The volume is that of the disc
+/// between its surfaces; an exact disc is built as it is given.
+#[test]
+fn a_disc_whose_rims_the_fit_put_beside_its_axis_is_built() {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    for (angle, off) in [
+        (quarter, [[0.0034, -0.0067], [0.0093, 0.0081]]),
+        (quarter, [[-0.0064, -0.0085], [0.0029, -0.0009]]),
+        (1.0, [[-0.0099, 0.0045], [0.0013, -0.0091]]),
+        (0.3, [[0.0, 0.0], [0.0, 0.0]]),
+    ] {
+        let body = solid_from_faces(&disc(angle, off, 0.01)).unwrap_or_else(|e| panic!("{off:?}: {e}"));
+        let record = body.record();
+        assert_eq!((record.faces.len(), record.edges.len()), (3, 3), "{off:?}");
+        let volume = body.volume_at(1e-6).unwrap();
+        assert!((volume - std::f64::consts::PI * 900.0 * 8.0).abs() < 1e-3, "{off:?}: volume {volume}");
+    }
 }
 
 #[test]
@@ -135,7 +215,7 @@ fn planar_solid(vertices: Vec<[f64; 3]>, polygons: &[&[usize]], tolerance: f64) 
         let frame = Frame { origin: a, axis: unit(normal), ref_dir: unit(sub(b, a)) };
         faces_out.push(faces::Face { surface: faces::Surface::Plane { frame }, same_sense: true, loops: vec![lp] });
     }
-    faces::Solid { tolerance, vertices, edges, faces: faces_out }
+    faces::Solid { tolerance, vertices, edges, faces: faces_out, voids: Vec::new() }
 }
 
 /// A 10 mm box whose front face (y = 0) has a spike at its bottom right corner, as a
