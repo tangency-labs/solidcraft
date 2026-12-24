@@ -71,7 +71,6 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
 use crate::nurbs::srf_tool::p1::insert_knots;
 use crate::offset::construction::sheets::{certified_offset, certify_regular, Regularity};
-#[cfg(test)]
 use crate::surface::cone::Cone;
 #[cfg(test)]
 use crate::surface::implicit::lies_on;
@@ -543,7 +542,7 @@ fn drops_what_it_carries(
     b: &Brep,
     f: FaceId,
     faces: &[FaceId],
-    cone: &crate::surface::cone::Cone,
+    cone: &Cone,
     outward: bool,
     draft: &Draft,
 ) -> Result<bool> {
