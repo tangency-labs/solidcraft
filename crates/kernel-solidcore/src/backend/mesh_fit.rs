@@ -27,7 +27,7 @@ impl MeshFit for Solidcore {
             mesh_fit::ReconstructionKind::Analytic => ReconstructionKind::Analytic,
             mesh_fit::ReconstructionKind::Faceted => ReconstructionKind::Faceted,
         };
-        Ok(MeshReconstruction { body: fitted.body, kind })
+        Ok(MeshReconstruction { body: fitted.body, kind, overlapping: fitted.overlapping })
     }
 
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<MeshRepair, MeshFitError> {
