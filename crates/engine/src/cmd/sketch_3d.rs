@@ -1081,8 +1081,9 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
 
 /// `sketch.constraint.parallel`, `.perpendicular`, `.collinear`, `.equal` and `.tangent` on 3D
 /// refs: two drawn 3D lines (equal: or two drawn 3D arcs; tangent: a line and an arc that meet;
-/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`; parallel, perpendicular and
-/// collinear: or a line and a model edge `{edge: [x,y,z], body?}`, which is included first).
+/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`; parallel and perpendicular: or a
+/// line and an origin axis `{axis: X|Y|Z}`; parallel, perpendicular and collinear: or a line and a
+/// model edge `{edge: [x,y,z], body?}`, which is included first).
 /// `None` when neither operand is 3D, for the planar command.
 pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Constrained>> {
     if s.sheet_sketching() {
@@ -1099,6 +1100,30 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     // The side that is not 3D geometry may be a plane (an origin or construction plane, or a
     // planar model face).
     let (line_key, plane_key) = if three("a") { ("a", "b") } else { ("b", "a") };
+    // An origin axis: along it, or square to it, which is parallel to the origin plane it is the
+    // normal of.
+    if matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+        && let Some(axis) = p.get(plane_key).and_then(|v| v.get("axis"))
+        && let Ok(axis) = serde_json::from_value::<AxisName>(axis.clone())
+    {
+        let line = text(line_key).unwrap_or_default();
+        if !sk.is_drawn_line(&line) {
+            return Err(bad(cmd, "with an origin axis, this takes a drawn 3D line"));
+        }
+        let (axis, square) = match axis {
+            AxisName::X => (Axis::X, OriginPlane::Yz),
+            AxisName::Y => (Axis::Y, OriginPlane::Xz),
+            AxisName::Z => (Axis::Z, OriginPlane::Xy),
+        };
+        let kind = if cmd == "sketch.constraint.parallel" {
+            WireConstraintKind::AlongAxis { line, axis }
+        } else {
+            WireConstraintKind::ParallelToPlane { line, plane: square.into() }
+        };
+        let (ids, info) = add_3d(s, p, cmd, vec![kind])?;
+        let constraint = ids.into_iter().next().ok_or_else(|| bad(cmd, "no 3D constraint was added"))?;
+        return Ok(Some(Constrained { constraint, sketch: info, redundant: None, determined_by: None }));
+    }
     let plane = match p.get(plane_key) {
         Some(v) if !three(plane_key) => plane_target(s, id, v, cmd)?,
         _ => None,

@@ -3698,7 +3698,7 @@ fn wire_glyph_kind(k: &solidcraft_engine::sketch::WireConstraintKind) -> Option<
         W::Coincident { .. } => C::Coincident { p: 0, q: 0 },
         W::Fix { .. } => C::Fix { p: 0 },
         W::Parallel { .. } | W::ParallelToPlane { .. } => C::Parallel { a: 0, b: 0 },
-        W::Perpendicular { .. } => C::Perpendicular { a: 0, b: 0 },
+        W::Perpendicular { .. } | W::PerpendicularToPlane { .. } => C::Perpendicular { a: 0, b: 0 },
         W::Collinear { .. } => C::Collinear { a: 0, b: 0 },
         W::Equal { .. } => C::Equal { a: 0, b: 0 },
         W::Tangent { .. } => C::Tangent { a: 0, b: 0 },

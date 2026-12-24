@@ -28,6 +28,30 @@ fn second_frame() -> (Session, u64, u64, u64) {
     (s, component, first, second)
 }
 
+/// Parallel to an origin axis runs along it, and Perpendicular to it runs square to it, in the
+/// axes of the component the sketch is in, whichever of the two is picked first (#39709).
+#[test]
+fn a_3d_line_is_parallel_or_square_to_an_origin_axis() {
+    for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+        for axis_first in [false, true] {
+            for cmd in ["sketch.constraint.parallel", "sketch.constraint.perpendicular"] {
+                let (mut s, ..) = second_frame();
+                let sketch = s.active_sketch.unwrap();
+                let line = run(&mut s, "sketch.line3d", json!({"points":[[17,32,45],[21,37,52]]}))["curves"][0].as_str().unwrap().to_string();
+                let (a, b) = (json!(line), json!({"axis": axis}));
+                let (a, b) = if axis_first { (b, a) } else { (a, b) };
+                run(&mut s, cmd, json!({"a": a, "b": b}));
+                let sk = s.doc.sketch(sketch).unwrap();
+                let fit = &sk.wires[sk.wire_index(&line).unwrap()].fit;
+                let d = fit[1] - fit[0];
+                let along = [d.x, d.y, d.z][i].abs() / d.dist(Vec3::ZERO);
+                let expected = if cmd == "sketch.constraint.parallel" { 1.0 } else { 0.0 };
+                assert!((along - expected).abs() < 1e-7, "{cmd} {axis}: {d:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn wire_frame_second_occurrence_world_inputs_move_and_reopen() {
     let (mut s, component, first, second) = second_frame();
