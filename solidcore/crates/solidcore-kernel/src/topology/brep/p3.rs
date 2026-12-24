@@ -6403,6 +6403,8 @@ fn collapse_closed_edge_in(
             if b.edgeuse(eu).is_ok() {
                 let _ = b.remove_edgeuse_record(eu);
             }
+            let eu_key = (env.key_of)(EntityRef::Edgeuse(eu)).key;
+            let _ = env.attributes.clear_attributes(eu_key);
             if destroy_err.is_none() {
                 destroy_err = Some(err);
             }
@@ -9695,5 +9697,88 @@ pub(crate) mod test_support {
             err.topology_failure(),
             Some(&TopologyFailure::VertexNotOnEdge)
         );
+    }
+
+    /// Regression test for PR #39301 review: when an edge-use destruction observer returns
+    /// `Cancelled`, `collapse_closed_edge` still removes the edge-use records and clears all of
+    /// their attribute associations in `env.attributes`.
+    #[test]
+    fn collapse_closed_edge_clears_edgeuse_attributes_on_cancelled_destruction() {
+        use crate::error::{EntityRef, Result as KernelResult, SolidError};
+        use crate::geom::attribute::{
+            ids, Attribute, AttributeHandlers, AttributeView, Behavior, ObjectKey, Placement,
+        };
+        use crate::kernel::Kernel;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::edge;
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::loopuse::notify_ref;
+        use crate::topology::vertexuse;
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct CancelEdgeuseDestruction;
+        impl AttributeHandlers for CancelEdgeuseDestruction {
+            fn destruction(
+                &self,
+                _view: &AttributeView<'_>,
+                _deleted: ObjectKey,
+            ) -> KernelResult<Vec<Placement>> {
+                Err(SolidError::cancelled("test::cancel_edgeuse_destruction"))
+            }
+        }
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        b.set_editing_enabled(true);
+        let e = b.edge_list()[0];
+        let edgeuses = edge::edgeuses(&b, e, None, None).unwrap();
+        assert!(!edgeuses.is_empty());
+        let (v0, v1) = edge::start_end_vertices(&b, e).unwrap();
+        let (v0, v1) = (v0.unwrap(), v1.unwrap());
+        assert_ne!(v0, v1);
+        // Retarget every vertex use of `e` that points to `v1` onto `v0` so `e` is a closed
+        // pinch edge sitting between distinct neighbors in every face loop.
+        for &eu in &edgeuses {
+            let vu = eu1::vertexuse(&b, eu).unwrap().unwrap();
+            if vertexuse::vertex(&b, vu).unwrap() == Some(v1) {
+                b.vertex_mut(v1).unwrap().vertexuses.retain(|&u| u != vu);
+                b.vertex_mut(v0).unwrap().vertexuses.push(vu);
+                b.vertexuse_mut(vu).unwrap().vertex = Some(v0);
+            }
+        }
+
+        let mut state = ArenaNotifyState::new(&b);
+        let attr = state
+            .attributes
+            .insert(Attribute::application(
+                ids::USER_1,
+                Behavior::Reference,
+                CancelEdgeuseDestruction,
+            ))
+            .unwrap();
+        let eu_keys: Vec<ObjectKey> = edgeuses
+            .iter()
+            .map(|&eu| notify_ref(EntityRef::Edgeuse(eu)).key)
+            .collect();
+        for &key in &eu_keys {
+            state.attributes.add_attribute(key, attr).unwrap();
+        }
+
+        let err = {
+            let mut env = state.env(None);
+            super::collapse_closed_edge(&mut k, &mut b, &mut env, e)
+        }
+        .unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
+        assert!(b.edge(e).is_err());
+        for (&eu, &key) in edgeuses.iter().zip(&eu_keys) {
+            assert!(b.edgeuse(eu).is_err());
+            assert!(
+                state.attributes.find_attribute(key, ids::USER_1).is_none(),
+                "edgeuse {eu:?} attribute association must be cleared on cancelled destruction"
+            );
+        }
     }
 }

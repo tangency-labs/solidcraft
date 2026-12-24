@@ -19226,6 +19226,7 @@ fn crossing_rounds_surface_distance(p: [f64; 3], c: f64, r: f64, include_fillets
 /// Checks exact Euler topology, expected face/edge/vertex counts, face surface kinds, and
 /// independent distances from every vertex of `out` to the intended analytic surfaces of the
 /// #37090 geometry.
+#[allow(clippy::disallowed_methods)] // independent exact surface oracle in test
 fn assert_crossing_rounds_topology_and_surfaces(
     label: &str,
     out: &Body,
@@ -19250,12 +19251,15 @@ fn assert_crossing_rounds_topology_and_surfaces(
         .filter(|f| matches!(f.surface, Surface::Plane { .. }))
         .count();
     let curved_faces = faces - planar_faces;
+    let delta = 2.0 * r - c;
+    let exact_tangent = delta.abs() < 1e-12;
+    // Across the tested chamfer offsets, delta > 1.1e-4 (c = 3.99985, 3.99988) resolves the two
+    // distinct chamfer endpoints (r, 0, c-r) and (c-r, 0, r), whereas delta <= 1.1e-4 (including
+    // c = 2r) collapses the crossing to the single tangent point (r, 0, r).
+    let resolved_chamfer_pair = delta > 1.1e-4;
 
     match op {
         BooleanOp::Union => {
-            // At c = 2r the two removed rounds are disjoint, so Union is the exact 7-face planar
-            // chamfered cube [7, 15, 10]. For c < 2r the two removed rounds overlap on a tiny
-            // notch along y = 0 of width 2r - c, leaving at most 2 fillet/split faces.
             assert!(
                 curved_faces <= 2,
                 "{label}: union must have at most 2 curved overlap-notch faces, got {curved_faces}"
@@ -19267,7 +19271,7 @@ fn assert_crossing_rounds_topology_and_surfaces(
                 ),
                 "{label}: unexpected union topology [F={faces}, E={edges}, V={vertices}]"
             );
-            if (c - 2.0 * r).abs() < 1e-12 {
+            if exact_tangent {
                 assert_eq!(
                     (planar_faces, curved_faces),
                     (7, 0),
@@ -19281,30 +19285,37 @@ fn assert_crossing_rounds_topology_and_surfaces(
             }
         }
         BooleanOp::Intersect => {
-            // Exactly 9 faces (7 box+chamfer planes + 2 fillet cylinders): [9, 20, 13] when the
-            // crossing meets at the single tangent point (r, 0, r), or [9, 22, 15] when c < 2r
-            // leaves the two distinct chamfer endpoints (r, 0, c-r) and (c-r, 0, r).
             assert_eq!(
                 (planar_faces, curved_faces),
                 (7, 2),
                 "{label}: intersect must have 7 planar and 2 fillet faces"
             );
-            assert!(
-                matches!([faces, edges, vertices], [9, 20, 13] | [9, 22, 15]),
-                "{label}: unexpected intersect topology [F={faces}, E={edges}, V={vertices}]"
+            let want = if resolved_chamfer_pair {
+                [9, 22, 15]
+            } else {
+                [9, 20, 13]
+            };
+            assert_eq!(
+                [faces, edges, vertices],
+                want,
+                "{label}: unexpected intersect topology for delta={delta:.2e}"
             );
         }
         BooleanOp::Subtract => {
-            // Exactly 5 faces (4 planes y=0, z=0, x=10, chamfer + 1 fillet cylinder): [5, 9, 6]
-            // at the single tangent vertex or [5, 10, 7] with the extra chamfer-corner split.
             assert_eq!(
                 (planar_faces, curved_faces),
                 (4, 1),
                 "{label}: subtract must have 4 planar and 1 fillet face"
             );
-            assert!(
-                matches!([faces, edges, vertices], [5, 9, 6] | [5, 10, 7]),
-                "{label}: unexpected subtract topology [F={faces}, E={edges}, V={vertices}]"
+            let want = if resolved_chamfer_pair {
+                [5, 10, 7]
+            } else {
+                [5, 9, 6]
+            };
+            assert_eq!(
+                [faces, edges, vertices],
+                want,
+                "{label}: unexpected subtract topology for delta={delta:.2e}"
             );
         }
     }
@@ -19316,6 +19327,91 @@ fn assert_crossing_rounds_topology_and_surfaces(
             "{label}: vertex {vi} at {:?} is {dist:.3e} from intended surfaces",
             v.point
         );
+    }
+
+    // Verify key multi-surface intersection vertices lie simultaneously on all intended surfaces
+    // (not merely on one infinite plane such as y = 0).
+    let d_chamfer = |p: [f64; 3]| (p[0] + p[2] - c).abs() * std::f64::consts::FRAC_1_SQRT_2;
+    let d_ca = |p: [f64; 3]| ((p[0] - r).hypot(p[1] - r) - r).abs();
+    let d_cb = |p: [f64; 3]| ((p[1] - r).hypot(p[2] - r) - r).abs();
+    let has_vertex_where =
+        |pred: &dyn Fn([f64; 3]) -> bool| -> bool { rec.vertices.iter().any(|v| pred(v.point)) };
+    match op {
+        BooleanOp::Intersect => {
+            assert!(
+                has_vertex_where(&|p| p[1].abs() <= 1e-8
+                    && (p[2] - 10.0).abs() <= 1e-8
+                    && d_ca(p) <= 1e-8),
+                "{label}: missing vertex on y=0 ∩ z=10 ∩ C_A"
+            );
+            assert!(
+                has_vertex_where(&|p| p[1].abs() <= 1e-8
+                    && (p[0] - 10.0).abs() <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on y=0 ∩ x=10 ∩ C_B"
+            );
+            assert!(
+                has_vertex_where(&|p| p[0].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8
+                    && d_ca(p) <= 1e-8),
+                "{label}: missing vertex on x=0 ∩ chamfer ∩ C_A"
+            );
+            assert!(
+                has_vertex_where(&|p| p[2].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on z=0 ∩ chamfer ∩ C_B"
+            );
+            // Crossing vertex at (r, 0, r) on y=0 ∩ C_A ∩ C_B (and on chamfer at c = 2r).
+            let chamfer_tol = if exact_tangent { 1e-8 } else { delta + 1e-8 };
+            assert!(
+                has_vertex_where(&|p| p[1].abs() <= 1e-8
+                    && d_ca(p) <= 1e-8
+                    && d_cb(p) <= 1e-8
+                    && d_chamfer(p) <= chamfer_tol),
+                "{label}: missing crossing vertex on y=0 ∩ C_A ∩ C_B"
+            );
+        }
+        BooleanOp::Subtract => {
+            assert!(
+                has_vertex_where(&|p| (p[0] - 10.0).abs() <= 1e-8
+                    && p[1].abs() <= 1e-8
+                    && p[2].abs() <= 1e-8),
+                "{label}: missing vertex at (10, 0, 0)"
+            );
+            assert!(
+                has_vertex_where(&|p| (p[0] - 10.0).abs() <= 1e-8
+                    && p[1].abs() <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on x=10 ∩ y=0 ∩ C_B"
+            );
+            assert!(
+                has_vertex_where(&|p| (p[0] - 10.0).abs() <= 1e-8
+                    && p[2].abs() <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on x=10 ∩ z=0 ∩ C_B"
+            );
+            assert!(
+                has_vertex_where(&|p| p[2].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on z=0 ∩ chamfer ∩ C_B"
+            );
+        }
+        BooleanOp::Union => {
+            assert!(
+                has_vertex_where(&|p| p[0].abs() <= 1e-8
+                    && p[1].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8),
+                "{label}: missing chamfer corner on x=0 ∩ y=0 ∩ chamfer"
+            );
+            assert!(
+                has_vertex_where(&|p| p[2].abs() <= 1e-8
+                    && p[1].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8),
+                "{label}: missing chamfer corner on z=0 ∩ y=0 ∩ chamfer"
+            );
+        }
     }
 }
 

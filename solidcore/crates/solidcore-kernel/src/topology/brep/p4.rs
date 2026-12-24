@@ -599,11 +599,96 @@ fn surface_of(b: &Brep, f: FaceId) -> Result<Option<FaceId>> {
     Ok(b.face(f)?.surface.is_some().then_some(f))
 }
 
+/// Bit-exact float equality (normalizing `-0.0` to `+0.0`, rejecting `NaN`).
+fn f64_identical(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a + 0.0).to_bits() == (b + 0.0).to_bits()
+}
+
+fn vec3_identical(a: Vec3, b: Vec3) -> bool {
+    f64_identical(a.x, b.x) && f64_identical(a.y, b.y) && f64_identical(a.z, b.z)
+}
+
+fn vec2_identical(a: crate::math::Vec2, b: crate::math::Vec2) -> bool {
+    f64_identical(a.x, b.x) && f64_identical(a.y, b.y)
+}
+
+fn extent2d_identical(a: &Extent2d, b: &Extent2d) -> bool {
+    f64_identical(a.u_interval().min(), b.u_interval().min())
+        && f64_identical(a.u_interval().max(), b.u_interval().max())
+        && f64_identical(a.v_interval().min(), b.v_interval().min())
+        && f64_identical(a.v_interval().max(), b.v_interval().max())
+}
+
+fn axis2_identical(
+    a: &crate::geom::axis2_placement::Axis2Placement,
+    b: &crate::geom::axis2_placement::Axis2Placement,
+) -> bool {
+    vec3_identical(a.origin(), b.origin())
+        && vec3_identical(a.x_axis(), b.x_axis())
+        && vec3_identical(a.y_axis(), b.y_axis())
+        && vec3_identical(a.z_axis(), b.z_axis())
+}
+
+/// Bit-exact equality of two NURB surfaces (degrees, sizes, knot vectors, and every control point).
+fn nurb_surfaces_identical(
+    a: &crate::nurbs::srf_basic::Surface,
+    b: &crate::nurbs::srf_basic::Surface,
+) -> bool {
+    if a.degrees() != b.degrees() || a.array_sizes() != b.array_sizes() {
+        return false;
+    }
+    let (au, bu) = (a.u_knots(), b.u_knots());
+    let (av, bv) = (a.v_knots(), b.v_knots());
+    if au.len() != bu.len()
+        || av.len() != bv.len()
+        || !au.iter().zip(bu).all(|(&x, &y)| f64_identical(x, y))
+        || !av.iter().zip(bv).all(|(&x, &y)| f64_identical(x, y))
+    {
+        return false;
+    }
+    for (ra, rb) in a.rows().zip(b.rows()) {
+        if ra.len() != rb.len() {
+            return false;
+        }
+        for (pa, pb) in ra.iter().zip(rb) {
+            if !(f64_identical(pa.x, pb.x)
+                && f64_identical(pa.y, pb.y)
+                && f64_identical(pa.z, pb.z)
+                && f64_identical(pa.w, pb.w))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn bspline_surfaces_identical(
+    a: &crate::nurbs::b_spline_surface::BSplineSurface,
+    b: &crate::nurbs::b_spline_surface::BSplineSurface,
+) -> bool {
+    match (a.gw_nurb(), b.gw_nurb()) {
+        (Some(na), Some(nb)) => nurb_surfaces_identical(na, nb),
+        _ => false,
+    }
+}
+
+fn optional_bspline_identical(
+    a: &crate::nurbs::b_spline_surface::BSplineSurface,
+    b: &crate::nurbs::b_spline_surface::BSplineSurface,
+) -> bool {
+    match (a.gw_nurb(), b.gw_nurb()) {
+        (None, None) => true,
+        (Some(na), Some(nb)) => nurb_surfaces_identical(na, nb),
+        _ => false,
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#37090): whether two distinct faces hold the
-/// same surface parameterisation (e.g. two pieces split from one face, where upstream's
-/// `pDelF->GetSurface() == pSurvF->GetSurface()` held by pointer identity). Proves identity
-/// from the defining surface data (never by point sampling), plus equal natural UV domains
-/// and containment of `del_dom` inside `surv_nat`.
+/// exact same surface parameterisation (e.g. two pieces cloned from one split face, where
+/// upstream's `pDelF->GetSurface() == pSurvF->GetSurface()` held by pointer identity).
+/// Uses bit-exact defining-data comparison (zero tolerance, zero point sampling), plus equal
+/// natural UV domains and containment of `del_dom` inside `surv_nat`.
 fn faces_share_parameterization(
     k: &Kernel,
     b: &Brep,
@@ -624,7 +709,7 @@ fn faces_share_parameterization(
     }
     let del_nat = del_s.natural_uv_domain_with_nurb(k)?;
     let surv_nat = surv_s.natural_uv_domain_with_nurb(k)?;
-    if !del_nat.are_equal(&surv_nat, EFF_ZERO_PARAM) {
+    if !extent2d_identical(&del_nat, &surv_nat) {
         return Ok(false);
     }
     let u = del_dom.u_interval();
@@ -645,35 +730,44 @@ fn faces_share_parameterization(
         return Ok(false);
     }
     match (del_s.kind(), surv_s.kind()) {
-        (SurfaceKind::Plane(a), SurfaceKind::Plane(b)) => Ok(a.position().approx_eq(b.position())
-            && a.step_uv_domain().are_same(&b.step_uv_domain())
-            && a.uv_scale().approx_eq(b.uv_scale())
-            && a.base_for_query().approx_eq(&b.base_for_query())),
-        (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) => {
-            Ok(a.approx_eq(b) && a.rev().approx_eq(k, b.rev())?)
+        (SurfaceKind::Plane(a), SurfaceKind::Plane(b)) => {
+            Ok(axis2_identical(a.position(), b.position())
+                && extent2d_identical(&a.step_uv_domain(), &b.step_uv_domain())
+                && vec2_identical(a.uv_scale(), b.uv_scale())
+                && bspline_surfaces_identical(&a.base_for_query(), &b.base_for_query()))
         }
-        (SurfaceKind::Sphere(a), SurfaceKind::Sphere(b)) => {
-            Ok(a.approx_eq(b) && a.base().approx_eq(k, b.base())?)
-        }
+        (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) => Ok(a.type_code() == b.type_code()
+            && f64_identical(a.base_radius, b.base_radius)
+            && f64_identical(a.semi_angle_deg, b.semi_angle_deg)
+            && a.inside_out == b.inside_out
+            && axis2_identical(&a.rev().position, &b.rev().position)
+            && extent2d_identical(&a.rev().anal_uv_domain, &b.rev().anal_uv_domain)
+            && a.rev().swap_uv == b.rev().swap_uv
+            && optional_bspline_identical(&a.rev().base, &b.rev().base)),
+        (SurfaceKind::Sphere(a), SurfaceKind::Sphere(b)) => Ok(f64_identical(a.radius, b.radius)
+            && a.inside_out == b.inside_out
+            && axis2_identical(&a.base().position, &b.base().position)
+            && extent2d_identical(&a.base().anal_uv_domain, &b.base().anal_uv_domain)
+            && a.base().swap_uv == b.base().swap_uv
+            && optional_bspline_identical(&a.base().base, &b.base().base)),
         (SurfaceKind::Torus(a), SurfaceKind::Torus(b)) => {
-            Ok(a.approx_eq(b) && a.base().approx_eq(k, b.base())?)
+            Ok(f64_identical(a.major_radius, b.major_radius)
+                && f64_identical(a.minor_radius, b.minor_radius)
+                && a.inside_out == b.inside_out
+                && axis2_identical(&a.base().position, &b.base().position)
+                && extent2d_identical(&a.base().anal_uv_domain, &b.base().anal_uv_domain)
+                && a.base().swap_uv == b.base().swap_uv
+                && optional_bspline_identical(&a.base().base, &b.base().base))
         }
-        (SurfaceKind::BSpline(a), SurfaceKind::BSpline(b)) => {
-            Ok(a.gw_nurb().is_some() && a.approx_eq(b))
-        }
+        (SurfaceKind::BSpline(a), SurfaceKind::BSpline(b)) => Ok(bspline_surfaces_identical(a, b)),
         (SurfaceKind::ProceduralBlend(a), SurfaceKind::ProceduralBlend(b)) => {
-            Ok(a.net().gw_nurb().is_some()
-                && a.net().approx_eq(b.net())
-                && a.same_definition(k, b)?)
+            Ok(bspline_surfaces_identical(a.net(), b.net()) && a.same_definition(k, b)?)
         }
         (SurfaceKind::BallPatch(a), SurfaceKind::BallPatch(b)) => {
-            Ok(a.net().gw_nurb().is_some() && a.approx_eq(b))
+            Ok(bspline_surfaces_identical(a.net(), b.net())
+                && vec3_identical(a.centre(), b.centre())
+                && f64_identical(a.radius(), b.radius()))
         }
-        (SurfaceKind::SurfOfRevolution(a), SurfaceKind::SurfOfRevolution(b)) => a.approx_eq(k, b),
-        (SurfaceKind::SurfOfExtrusion(a), SurfaceKind::SurfOfExtrusion(b)) => a.approx_eq(k, b),
-        (SurfaceKind::OffsetSurface(a), SurfaceKind::OffsetSurface(_)) => a.approx_eq(k, surv_s),
-        (SurfaceKind::Step(a), SurfaceKind::Step(_)) => a.approx_eq(k, surv_s),
-        (SurfaceKind::SrfInVolume(a), SurfaceKind::SrfInVolume(b)) => a.approx_eq(k, b),
         _ => Ok(false),
     }
 }
@@ -3613,5 +3707,47 @@ mod tests {
         b.face_mut(f1).unwrap().surface = Some(surf1);
         let del_dom = Extent2d::from_bounds(0.5, 0.0, 1.0, 1.0);
         assert!(!faces_share_parameterization(&k, &b, f0, f1, &del_dom).unwrap());
+
+        // Near-but-distinct B-splines differing by 1e-13 on one control point (inside
+        // `approx_eq`'s 1e-12 tolerance) must also be rejected, while an exact clone is accepted.
+        let s_near_pw = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 1.0, 0.0, NOW),
+            ],
+            vec![
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 1.0, 1e-13, NOW),
+            ],
+        ];
+        let s_near = BSplineSurface::from_data(
+            1,
+            1,
+            1,
+            1,
+            3,
+            3,
+            &s_near_pw,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s_exact = BSplineSurface::from_data(
+            1,
+            1,
+            1,
+            1,
+            3,
+            3,
+            &s0_pw,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        assert!(s_exact.approx_eq(&s_near));
+        b.face_mut(f1).unwrap().surface = Some(Surface::from(s_near));
+        assert!(!faces_share_parameterization(&k, &b, f0, f1, &del_dom).unwrap());
+        b.face_mut(f1).unwrap().surface = Some(Surface::from(s_exact));
+        assert!(faces_share_parameterization(&k, &b, f0, f1, &del_dom).unwrap());
     }
 }
