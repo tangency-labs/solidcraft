@@ -249,7 +249,7 @@ use crate::query::api_queries::point_distance;
 pub mod sources;
 mod turns;
 
-pub use turns::SideNote;
+pub use turns::{FoldTests, SideNote};
 
 const OP: &str = "nurbs::network";
 
@@ -2585,7 +2585,8 @@ pub fn network_surface(
 
 /// [`network_surface_with_sides`] with what a caller may want to say of its conditioned sides
 /// ([`SideNote`]): a tangent that was shortened because the full one turned the surface back over
-/// itself, or a surface that turns back whatever its length.
+/// itself, or a surface that turns back whatever its length, as `folds` reads its net. Without
+/// them ([`network_surface`]) every tangent keeps its length.
 ///
 /// # Errors
 ///
@@ -2596,9 +2597,10 @@ pub fn network_surface_noted(
     u: Vec<NetworkCurve>,
     v: Vec<NetworkCurve>,
     tol: Tolerances,
+    folds: &FoldTests,
 ) -> Result<std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>>
 {
-    surface_within(k, u, v, tol, FOLD_EXTRA_CELLS)
+    surface_told(k, u, v, tol, FOLD_EXTRA_CELLS, Some(folds))
 }
 
 /// [`network_surface`] with the curves at the surface's sides, as the network placed them
@@ -2614,7 +2616,7 @@ pub fn network_surface_with_sides(
     v: Vec<NetworkCurve>,
     tol: Tolerances,
 ) -> Result<std::result::Result<(BSplineSurface, NetworkSides), NetworkSurfaceRefusal>> {
-    Ok(network_surface_noted(k, u, v, tol)?.map(|(s, sides, _)| (s, sides)))
+    Ok(surface_within(k, u, v, tol, FOLD_EXTRA_CELLS)?.map(|(s, sides, _)| (s, sides)))
 }
 
 /// The curves at the sides of a network surface, after the network has ordered, oriented and
@@ -2643,7 +2645,7 @@ pub struct NetworkSides {
     pub v_ends: Option<[CurveId; 2]>,
 }
 
-/// [`network_surface_noted`] with `extra` cells of the fold check's work ([`check_folds`]).
+/// [`network_surface_with_sides`] with `extra` cells of the fold check's work ([`check_folds`]).
 #[allow(clippy::type_complexity)] // the surface, its sides and its notes, or a refusal
 fn surface_within(
     k: &Kernel,
@@ -2653,7 +2655,21 @@ fn surface_within(
     extra: usize,
 ) -> Result<std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>>
 {
-    match build(k, u, v, tol, extra).map_err(|e| fit_failed(e, None)) {
+    surface_told(k, u, v, tol, extra, None)
+}
+
+/// [`surface_within`], with the notes where the caller hands in `folds`.
+#[allow(clippy::type_complexity)] // the surface, its sides and its notes, or a refusal
+fn surface_told(
+    k: &Kernel,
+    u: Vec<NetworkCurve>,
+    v: Vec<NetworkCurve>,
+    tol: Tolerances,
+    extra: usize,
+    folds: Option<&FoldTests>,
+) -> Result<std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>>
+{
+    match build(k, u, v, tol, extra, folds).map_err(|e| fit_failed(e, None)) {
         Ok(s) => Ok(Ok(s)),
         Err(Stop::Refused(r)) => Ok(Err(r)),
         Err(Stop::Failed(e)) => Err(e),
@@ -2666,6 +2682,7 @@ fn build(
     v: Vec<NetworkCurve>,
     tol: Tolerances,
     extra: usize,
+    folds: Option<&FoldTests>,
 ) -> Step<(BSplineSurface, NetworkSides, Vec<SideNote>)> {
     if !(tol.cross > 0.0 && tol.cross.is_finite() && tol.fit > 0.0 && tol.fit.is_finite()) {
         return Err(Stop::Failed(bad("the tolerances must be positive")));
@@ -3070,7 +3087,7 @@ fn build(
         let mut at_one = || at_strengths(k, &mut us, &mut vs, &network, tol, &|_, _| 1.0);
         check_folds(k, &made, &mut at_one, extra)?;
     }
-    let (made, notes) = turns::settle(k, &made, &mut us, &mut vs, &network, tol, extra)?;
+    let (made, notes) = turns::settle(k, folds, &made, &mut us, &mut vs, &network, tol, extra)?;
     Ok((made, sides, notes))
 }
 
@@ -10285,9 +10302,11 @@ mod tests {
     }
 
     fn noted(u: Vec<NetworkCurve>) -> (BSplineSurface, Vec<SideNote>) {
-        let (s, _, notes) = network_surface_noted(&Kernel::default(), u, vec![], TOL)
-            .unwrap()
-            .unwrap();
+        use crate::surface::surface::assert_valid::NET_FOLD_TESTS;
+        let (s, _, notes) =
+            network_surface_noted(&Kernel::default(), u, vec![], TOL, &NET_FOLD_TESTS)
+                .unwrap()
+                .unwrap();
         (s, notes)
     }
 

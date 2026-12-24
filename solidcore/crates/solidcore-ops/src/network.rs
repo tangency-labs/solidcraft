@@ -18,6 +18,7 @@ use solidcore::math::Vec3;
 use solidcore::nurbs::gordon::{gordon as kernel_gordon, NetworkRefusal, MAX_CURVES, MIN_CURVES};
 use solidcore::nurbs::network::{self as net, sources};
 use solidcore::surface::face_surface::spline_record;
+use solidcore::surface::surface::assert_valid::NET_FOLD_TESTS;
 use solidcore_convert::record_surface;
 use solidcore_record::brep::{Brep as Record, Curve, Surface};
 
@@ -296,7 +297,13 @@ pub fn boundary_surface_noted(
             }
         }
         let [nu, nv] = nets;
-        match net::network_surface_noted(k, nu, nv, net::Tolerances { cross, fit })? {
+        match net::network_surface_noted(
+            k,
+            nu,
+            nv,
+            net::Tolerances { cross, fit },
+            &NET_FOLD_TESTS,
+        )? {
             Ok((s, sides, notes)) => Ok(record_surface(spline_record(&s)?)
                 .map(|record| (record, sides, notes))
                 .map_err(|e| Error::Record(e.0.to_owned()))),

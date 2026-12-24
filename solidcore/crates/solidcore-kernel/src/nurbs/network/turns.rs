@@ -68,14 +68,23 @@ use super::{
     at_strengths, check_folds, collapse_sides, gt, skinned, surface, Across, Continuity, CurveId,
     Made, Network, Step, Stop, Tolerances, Track, MIN_STRENGTH, OP,
 };
+use crate::error::Result;
 use crate::geom::spline_space::Linear;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface::BSplineSurface;
-use crate::surface::surface::assert_valid::{
-    fails_net_fold_test, grid_has_non_monotonic_points_to_rounding,
-};
-use crate::surface::surface::Surface as KernelSurface;
+
+/// Stitch's own readings of a control net that doubles back on itself. They belong to the surfaces,
+/// a layer above the network, so whoever asks for the notes hands them in
+/// (`NET_FOLD_TESTS` in `crate::surface::surface::assert_valid`).
+#[derive(Clone, Copy, Debug)]
+pub struct FoldTests {
+    /// Whether the control net of a surface doubles back on itself.
+    pub net: fn(&Kernel, &BSplineSurface) -> Result<bool>,
+    /// Whether a line of a net's points turns back: the points, how many to a row, and whether
+    /// its columns and its rows are closed.
+    pub lines: fn(&[Vec3], usize, bool, bool) -> Result<bool>,
+}
 
 /// The factor between two lengths tried for a tangent. A choice: the length found is within a
 /// quarter of the longest that passes, which also keeps the net off the 170° limit itself.
@@ -179,22 +188,22 @@ fn advances(net: &[Vec<Vec3>], side: &Side) -> bool {
 
 /// Whether the strip of the net of `rows` rows from `side` inward turns back, by the test's own
 /// turn.
-fn strip_turns(net: &[Vec<Vec3>], side: &Side, rows: usize) -> bool {
+fn strip_turns(folds: &FoldTests, net: &[Vec<Vec3>], side: &Side, rows: usize) -> bool {
     let strip: Vec<Vec<Vec3>> = (0..rows).map_while(|r| row(net, side, r)).collect();
     let across = strip.first().map_or(0, Vec::len);
     let points: Vec<Vec3> = strip.into_iter().flatten().collect();
-    grid_has_non_monotonic_points_to_rounding(&points, across, false, false).unwrap_or(false)
+    (folds.lines)(&points, across, false, false).unwrap_or(false)
 }
 
 /// The side a net that doubles back does so beside: the first whose own strip turns back, else the
 /// first that does with the next row in (a turn across, where the tangent ends), else the first.
-fn at_fault(net: &[Vec<Vec3>], sides: &[Side]) -> Option<CurveId> {
+fn at_fault(folds: &FoldTests, net: &[Vec<Vec3>], sides: &[Side]) -> Option<CurveId> {
     [1, 2]
         .into_iter()
         .find_map(|more| {
             sides
                 .iter()
-                .find(|s| strip_turns(net, s, s.order + more))
+                .find(|s| strip_turns(folds, net, s, s.order + more))
                 .map(|s| s.curve)
         })
         .or_else(|| sides.first().map(|s| s.curve))
@@ -203,8 +212,8 @@ fn at_fault(net: &[Vec<Vec3>], sides: &[Side]) -> Option<CurveId> {
 /// Whether the control net of `s` doubles back on itself: Stitch's own test. A surface the test
 /// cannot read is taken as one that does not, so that it is built as it always was; a cancel stops
 /// the construction.
-fn doubles_back(k: &Kernel, s: &BSplineSurface) -> Step<bool> {
-    if let Ok(back) = fails_net_fold_test(k, &KernelSurface::from(s.clone())) {
+fn doubles_back(k: &Kernel, folds: &FoldTests, s: &BSplineSurface) -> Step<bool> {
+    if let Ok(back) = (folds.net)(k, s) {
         Ok(back)
     } else {
         k.check_cancelled(OP)?;
@@ -263,6 +272,7 @@ enum Fits {
 #[allow(clippy::too_many_arguments)]
 fn tried<'a>(
     k: &Kernel,
+    folds: &FoldTests,
     made: &Made,
     us: &mut [Track<'a>],
     vs: &mut [Track<'a>],
@@ -301,7 +311,7 @@ fn tried<'a>(
             at_strengths(k, us, vs, network, tol, &strength)?
         };
         let s = surface(&other.su, &other.sv, &other.net)?;
-        if doubles_back(k, &s)? {
+        if doubles_back(k, folds, &s)? {
             return Ok((s, Fits::No));
         }
         if !other.checks.is_empty() {
@@ -333,9 +343,11 @@ fn tried<'a>(
 
 /// The surface of `made`, with the tangents that turn it back over itself shortened (the module
 /// documentation), and what was done: nothing to say, and `made`'s own net to the bit, where it
-/// does not double back.
+/// does not double back, or the caller hands in no tests to tell.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn settle<'a>(
     k: &Kernel,
+    folds: Option<&FoldTests>,
     made: &Made,
     us: &mut [Track<'a>],
     vs: &mut [Track<'a>],
@@ -345,11 +357,14 @@ pub(super) fn settle<'a>(
 ) -> Step<(BSplineSurface, Vec<SideNote>)> {
     let full = surface(&made.su, &made.sv, &made.net)?;
     let sides = sides(us, vs);
-    if sides.is_empty() || !doubles_back(k, &full)? {
+    let Some(folds) = folds.filter(|_| !sides.is_empty()) else {
+        return Ok((full, Vec::new()));
+    };
+    if !doubles_back(k, folds, &full)? {
         return Ok((full, Vec::new()));
     }
     let turns = || -> Vec<SideNote> {
-        at_fault(&made.net, &sides)
+        at_fault(folds, &made.net, &sides)
             .map(|curve| SideNote::TurnsBack { curve })
             .into_iter()
             .collect()
@@ -363,8 +378,11 @@ pub(super) fn settle<'a>(
             .map(|s| if s.free() { length } else { s.strength })
             .collect()
     };
-    let mut attempt =
-        |strengths: &[f64]| tried(k, made, us, vs, network, tol, extra, &sides, strengths);
+    let mut attempt = |strengths: &[f64]| {
+        tried(
+            k, folds, made, us, vs, network, tol, extra, &sides, strengths,
+        )
+    };
     // The gentlest first: it says at once whether shorter tangents cure this net, and how well a
     // length can serve.
     let mut strengths = at(MIN_STRENGTH);
