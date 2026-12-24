@@ -137,6 +137,8 @@ impl From<Refusal> for DevelopError {
             Refusal::Rule(RuleRefusal::Thickness) => DevelopError::Rule("the thickness must be more than 0"),
             Refusal::Rule(RuleRefusal::KFactor) => DevelopError::Rule("the K-factor must be between 0 and 1"),
             Refusal::Roots(n) => DevelopError::Roots(n),
+            #[cfg(feature = "test-support")]
+            Refusal::SwitchedOff => DevelopError::Rule("this test has switched the flat off"),
         }
     }
 }
@@ -183,23 +185,9 @@ pub fn joint_words(why: JointRefusal) -> &'static str {
     }
 }
 
-#[cfg(feature = "test-support")]
-static THE_FLAT_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Makes [`develop`] fail at every call, for the rest of the process: the test that builds every sheet
-/// part without a flat (#6748, check 8 of `docs/design/sheet-kinds.md`) runs in a process of its own.
-#[cfg(feature = "test-support")]
-pub fn the_flat_fails_from_now_on() {
-    THE_FLAT_FAILS.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// Lays the sheet out flat (solidcore's `develop`): `anchors` says where some panels' neutral
 /// charts lie in the flat frame.
 pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development, DevelopError> {
-    #[cfg(feature = "test-support")]
-    if THE_FLAT_FAILS.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err(DevelopError::Rule("this test has switched the flat off"));
-    }
     crate::route::develop(sheet, anchors).map_err(DevelopError::from)
 }
 
@@ -215,5 +203,7 @@ pub const SHEETMETAL_REFERENCE: &str = include_str!(concat!(env!("OUT_DIR"), "/p
 pub const SHEETMETAL_REFERENCE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills/solidcraft-sheetmetal/reference.md");
 pub mod data;
 pub mod flat;
+#[cfg(feature = "test-support")]
+pub use flat::the_flat_fails_from_now_on;
 pub mod ops;
 pub mod route;

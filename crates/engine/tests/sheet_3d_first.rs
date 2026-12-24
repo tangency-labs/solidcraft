@@ -1,7 +1,7 @@
-//! The eight checks of the sheet metal plan (`docs/design/sheet-kinds.md`, "3D first"), which deliver
-//! #6748: the masters are surfaces in space, and the solid and the flat are each built from them.
-//! They were written before the engine that passes them, and `tests/KNOWN_FAILING_TESTS` lists each one
-//! until its step is done. An engine that makes the solid from the flat can't pass them.
+//! The eight checks of the sheet metal plan (#34174, "3D first"), which deliver #6748: the masters are
+//! surfaces in space, and the solid and the flat are each built from them. They were written before the
+//! engine that passes them, and `tests/KNOWN_FAILING_TESTS` lists each one until its step is done. An engine
+//! that makes the solid from the flat can't pass check 8; the others are parts it gets wrong or refuses.
 //!
 //! Every number here is worked out by hand in the comment beside it. None is read from a build. They change
 //! only in a change that does nothing else.
@@ -9,6 +9,7 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_kernel::Body;
@@ -82,6 +83,27 @@ fn panel_under(b: &Body, surface: &Body, t: f64) -> usize {
     panels[0]
 }
 
+/// Every point of face `panel` of `surface` more than 5 mm from its other face has metal of `b` on it: only the
+/// rip between the two takes any of the panel away.
+fn covered(b: &Body, surface: &Body, panel: usize) {
+    let mesh = surface.mesh(&solidcraft_kernel::MeshTolerance::chord(0.1)).unwrap_or_else(|e| panic!("{e}"));
+    let corners: std::collections::BTreeSet<u32> =
+        mesh.triangles.iter().zip(&mesh.tri_face).filter(|(_, face)| **face as usize == panel).flat_map(|(t, _)| t.iter().copied()).collect();
+    let points: Vec<[f64; 3]> = corners.iter().map(|c| mesh.positions[*c as usize].into()).collect();
+    let off = |body: &Body, faces: &[usize]| -> Vec<f64> {
+        let pairs: Vec<(usize, [f64; 3])> = points.iter().flat_map(|p| faces.iter().map(|f| (*f, *p))).collect();
+        let off = body.closest_on_faces(&pairs).unwrap_or_else(|e| panic!("{e}"));
+        let off: Vec<f64> = off.into_iter().map(|c| c.map_or(f64::INFINITY, |c| c.distance)).collect();
+        off.chunks(faces.len()).map(|each| each.iter().copied().fold(f64::INFINITY, f64::min)).collect()
+    };
+    let rip = off(surface, &[1 - panel]);
+    let metal = off(b, &(0..b.face_count()).collect::<Vec<_>>());
+    let away: Vec<f64> = rip.iter().zip(&metal).filter(|(rip, _)| **rip > 5.0).map(|(_, metal)| *metal).collect();
+    assert!(away.len() > 100, "points of the panel away from the rip: {}", away.len());
+    let bare = away.iter().filter(|off| **off > 1e-3).count();
+    assert_eq!(bare, 0, "of {} points of the panel, this many have no metal on them", away.len());
+}
+
 /// What the design's features warn of now, one text.
 fn warnings(s: &Session) -> String {
     s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join("\n")
@@ -115,13 +137,14 @@ fn check_1_two_panels_curved_both_ways_build_and_part_along_their_curved_edge() 
     assert!(warnings(&s).contains("flat"), "a panel curved both ways has no exact flat, and says so: {}", warnings(&s));
 }
 
-/// Check 1 again, on panels no formula describes, so a route for spheres can't pass it: two lofts between
-/// 3D splines that share the middle one, bulged along their length and across it. The surfaces stay beside
-/// the sheet (`keep_body`), and the metal is measured from them.
+/// Check 1 again, on panels no formula describes, so a route for spheres can't pass it: two lofts, each
+/// through three 3D splines, that share the first one. They are bulged along their length and across it, so a
+/// route for ruled surfaces can't pass it either. The surfaces stay beside the sheet (`keep_body`), and the
+/// metal is measured from them.
 #[test]
 fn check_1_two_free_form_panels_build_and_part_along_their_curved_edge() {
     let mut s = sheet_session(0.44);
-    // Seven points of a bulged rib, its ends 80 below and above the plane z = 0.
+    // Seven points of a bulged rib, its ends 80 sin 60° = 69.3 below and above the plane z = 0.
     let rib = |y: f64, bulge: f64, x: f64| -> Vec<[f64; 3]> {
         (0..7)
             .map(|i| {
@@ -130,14 +153,22 @@ fn check_1_two_free_form_panels_build_and_part_along_their_curved_edge() {
             })
             .collect()
     };
-    for (name, points) in [("C0", rib(0.0, 40.0, 0.0)), ("C1", rib(60.0, 25.0, -35.0)), ("C2", rib(-60.0, 25.0, -35.0))] {
+    let ribs = [
+        ("C0", rib(0.0, 40.0, 0.0)),
+        // Straight between C0 and C1 or C2 the middle would be at 32.5 and -17.5: these stand 4.5 and 5.5 out of that.
+        ("M1", rib(30.0, 37.0, -12.0)),
+        ("C1", rib(60.0, 25.0, -35.0)),
+        ("M2", rib(-30.0, 37.0, -12.0)),
+        ("C2", rib(-60.0, 25.0, -35.0)),
+    ];
+    for (name, points) in ribs {
         run(&mut s, "sketch.create3d", json!({"name": name}));
         run(&mut s, "sketch.spline3d", json!({"points": points}));
         run(&mut s, "sketch.finish", json!({}));
     }
     let section = |n: &str| json!({"sketch": n, "curves": ["w1"]});
-    run(&mut s, "surface.loft", json!({"sections": [section("C0"), section("C1")], "body_name": "A"}));
-    run(&mut s, "surface.loft", json!({"sections": [section("C0"), section("C2")], "body_name": "B"}));
+    run(&mut s, "surface.loft", json!({"sections": [section("C0"), section("M1"), section("C1")], "body_name": "A"}));
+    run(&mut s, "surface.loft", json!({"sections": [section("C0"), section("M2"), section("C2")], "body_name": "B"}));
     run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
     let surfaces = s.model.state().bodies.clone();
     assert_eq!(surfaces.len(), 1, "one surface body of two faces");
@@ -147,12 +178,16 @@ fn check_1_two_free_form_panels_build_and_part_along_their_curved_edge() {
     assert_eq!(made.len(), 2, "two panels with a rip between them");
     near(apart(&made[0], &made[1]), 1.0, 1e-3, "the gap, metal to metal");
     // The metal runs from the surface to 2 mm off it: a panel's volume is its area's 2 mm, but for the
-    // curvature (these ribs' tightest radius is over 40 mm, so under 2/40 of it) and the strip the rip takes.
+    // curvature (the tightest radii are over 40 mm along the ribs and about 45 mm across them, so under
+    // 1/40 + 1/45 of it) and the strip the rip takes.
     let area: f64 = surface.faces(1e-3).unwrap_or_else(|e| panic!("{e}")).iter().map(|f| f.area).sum();
     let metal: f64 = made.iter().map(volume).sum();
     near(metal, 2.0 * area, 2.0 * area * 0.06, "the metal of both panels");
     let under = [0, 1].map(|i| panel_under(&made[i], &surface, 2.0));
     assert_ne!(under[0], under[1], "each panel is made from a surface of its own");
+    for (b, panel) in made.iter().zip(under) {
+        covered(b, &surface, panel);
+    }
     assert!(warnings(&s).contains("flat"), "{}", warnings(&s));
 }
 
@@ -161,8 +196,9 @@ fn check_1_two_free_form_panels_build_and_part_along_their_curved_edge() {
 ///
 /// The slit is cut square to the sheet, so it takes each fiber (a radius from 28 to 30) that meets the tool.
 /// The tool reaches 0.5 mm either side of the x axis, so those are the fibers within asin(0.5/28) of it. The
-/// tube is rolled, not bent, so its neutral fiber is in the middle, at 29 mm (DIN 6935: K 0.5, not the rule's
-/// 0.44 for bends), and the flat is 29 (2π - 2 asin(0.5/28)) = 181.177 mm wide.
+/// slit tube is one part of (30² - 28²)/2 (2π - 2 asin(0.5/28)) 100 = 36,235.32 mm³. The tube is rolled, not
+/// bent, so its neutral fiber is in the middle, at 29 mm (DIN 6935: K 0.5, not the rule's 0.44 for bends), and
+/// the flat is 29 (2π - 2 asin(0.5/28)) = 181.177 mm wide.
 #[test]
 fn check_2_a_closed_tube_is_whole_with_a_warning_and_unfolds_once_slit() {
     let mut s = sheet_session(0.44);
@@ -177,12 +213,21 @@ fn check_2_a_closed_tube_is_whole_with_a_warning_and_unfolds_once_slit() {
     assert!(warnings(&s).contains("flat"), "a closed tube says it has no flat: {:?}", warnings(&s));
     let slit = json!({"corner": [20, -0.5, -10], "length": "20", "width": "1", "height": "120", "operation": "cut"});
     run(&mut s, "solid.box", slit);
+    let turn = 2.0 * PI - 2.0 * (0.5f64 / 28.0).det_asin();
+    let p = parts(&s);
+    assert_eq!(p.len(), 1, "slit, it is still one part");
+    near(volume(&p[0]), (900.0 - 784.0) / 2.0 * turn * 100.0, 1e-3, "the slit tube's volume");
     assert_eq!(warnings(&s), "", "slit, it unfolds");
     let flat = run(&mut s, "sheet.flat_pattern", json!({}));
-    let wide = 29.0 * (2.0 * PI - 2.0 * (0.5f64 / 28.0).det_asin());
     let size = [0, 1].map(|i| flat["flat_size_mm"][i].as_f64().unwrap_or(f64::NAN));
-    near(size[0].max(size[1]), wide, 1e-3, "the flat's width");
+    near(size[0].max(size[1]), 29.0 * turn, 1e-3, "the flat's width");
     near(size[0].min(size[1]), 100.0, 1e-6, "the flat's length");
+}
+
+/// The design's volume and area. With its corners they say whether a hole's edge moved between two of them.
+fn size(s: &Session) -> [f64; 2] {
+    let all: Vec<_> = parts(s).iter().map(|b| solidcraft_kernel::measure_mass(b).unwrap_or_else(|e| panic!("{e}"))).collect();
+    [all.iter().map(|m| m.volume).sum(), all.iter().map(|m| m.area).sum()]
 }
 
 /// The corners of the design's parts, in one order.
@@ -202,7 +247,7 @@ fn check_3_the_k_factor_moves_no_panel_bend_cut_or_corner() {
         let mut s = sheet_session(k);
         base(&mut s, &rect);
         run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 0], [100, 30, 0], [50, 60, 0], [0, 30, 0]], "height": "30"}));
-        corners(&s)
+        (corners(&s), size(&s))
     };
     let drilled = |k: f64| {
         let mut s = sheet_session(k);
@@ -211,9 +256,13 @@ fn check_3_the_k_factor_moves_no_panel_bend_cut_or_corner() {
         // Square to the bend, through its middle: the bend's axis is at y = 5, z = -3.
         let hole = json!({"base": [50, -20, 22], "axis": [0, 1, -1], "diameter": "4", "height": "60", "operation": "cut"});
         run(&mut s, "solid.cylinder", hole);
-        corners(&s)
+        (corners(&s), size(&s))
     };
-    for (what, a, b) in [("the tray", tray(0.25), tray(0.5)), ("the drilled wall", drilled(0.25), drilled(0.5))] {
+    let built = [("the tray", tray(0.25), tray(0.5)), ("the drilled wall", drilled(0.25), drilled(0.5))];
+    for (what, (a, size), (b, size_after)) in built {
+        for (is, was) in size_after.iter().zip(size) {
+            near(*is, was, was * 1e-9, &format!("{what}: its volume and area"));
+        }
         assert_eq!(a.len(), b.len(), "{what}");
         for (p, q) in a.iter().zip(&b) {
             let moved = p.iter().zip(q).map(|(x, y)| (x - y).det_powi(2)).sum::<f64>().sqrt();
@@ -288,9 +337,14 @@ fn check_4_a_rip_against_a_curved_wall_leaves_the_gap_metal_to_metal() {
         run(&mut s, "sheet.convert", json!({"body": "B", "skip": [[0, 1, 0], [0, 1, 100]], "direction": direction}));
         let p = parts(&s);
         assert_eq!(p.len(), 2, "rise {rise}, {direction}: a flat panel and a curved one");
-        let gap = apart(&p[0], &p[1]);
-        if (gap - 1.0).abs() > 1e-4 {
-            wrong.push(format!("rise {rise}, metal {direction}: {gap:.4} mm"));
+        // Each of the two rips by itself: the half of both panels on its side of the middle.
+        for (side, x) in [("left", [-100.0, 0.0]), ("right", [0.0, 100.0])] {
+            let half = solidcraft_kernel::box_solid(Vec3::new(x[0], -100.0, -10.0), Vec3::new(x[1], 100.0, 110.0)).unwrap();
+            let on = |b: &Body| solidcraft_kernel::boolean(b, &half, solidcraft_kernel::BoolOp::Intersect).unwrap().unwrap();
+            let gap = apart(&on(&p[0]), &on(&p[1]));
+            if (gap - 1.0).abs() > 1e-4 {
+                wrong.push(format!("rise {rise}, metal {direction}, {side}: {gap:.4} mm"));
+            }
         }
     }
     assert!(wrong.is_empty(), "a rip of 1 mm leaves {wrong:?}");
@@ -331,7 +385,7 @@ fn check_6_a_flat_that_runs_over_itself_is_a_note_that_goes_once_it_does_not() {
     base(&mut s, &[[0.0, 0.0], [100.0, 0.0], [100.0, 40.0], [20.0, 40.0], [20.0, 60.0], [100.0, 60.0], [100.0, 100.0], [0.0, 100.0]]);
     run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[60, 40, 0], [60, 60, 0]], "height": "16"}));
     assert_eq!(parts(&s).len(), 1);
-    assert!(warnings(&s).contains("overlap"), "the flat runs over itself, and says where: {:?}", warnings(&s));
+    assert!(warnings(&s).contains("overlap"), "the flat runs over itself, and says so: {:?}", warnings(&s));
     // 1 mm across the wall at y = 40, just under its bend (the bend ends 5 mm below the plate's top).
     let slit = json!({"corner": [10, 35, -5], "length": "100", "width": "8", "height": "1", "operation": "cut"});
     run(&mut s, "solid.box", slit);
