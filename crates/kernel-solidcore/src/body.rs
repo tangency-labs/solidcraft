@@ -6286,6 +6286,18 @@ impl Body {
         out
     }
 
+    /// Whether a solid is inside out: its volume, integrated, is not positive. Asked only where a
+    /// ray first says that its faces face into what they enclose ([`Body::validity_facing_out`]),
+    /// so it costs little on any other: a ray alone says so of some solids of positive volume too.
+    pub(crate) fn is_inside_out(&self) -> bool {
+        self.shell_faces_out_consistently() && self.ray_tells_faces_out() == Some(false) && !self.has_positive_volume()
+    }
+
+    /// Whether a solid's volume, integrated, is positive.
+    pub(crate) fn has_positive_volume(&self) -> bool {
+        self.volume_fault().is_none()
+    }
+
     /// Whether the record has one face shell and each of its edges is used by its faces exactly
     /// twice, once each way round as the faces face in the shell (a loop runs about its face's
     /// natural normal, so a face used against its natural normal runs its loops the other way).
@@ -6317,9 +6329,14 @@ impl Body {
     /// exact box would first build the body's SMLib form, most of this check's time. `false`
     /// where no ray tells, or the kernel refuses.
     fn faces_out_by_ray(&self) -> bool {
-        let Some(form) = self.ops_body() else { return false };
+        self.ray_tells_faces_out() == Some(true)
+    }
+
+    /// [`Body::faces_out_by_ray`], `None` where no ray tells or the kernel refuses.
+    fn ray_tells_faces_out(&self) -> Option<bool> {
+        let form = self.ops_body()?;
         let (ops, order) = &*form;
-        matches!(ops.faces_out_by_ray(order), Ok(Some(true)))
+        ops.faces_out_by_ray(order).ok().flatten()
     }
 
     /// [`Body::validity`]'s faults of closure: shells that aren't closed, faces that don't mesh.

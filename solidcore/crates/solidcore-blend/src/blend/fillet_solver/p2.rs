@@ -1457,7 +1457,15 @@ impl FilletSolver {
         let offsets = signed.map(f64::abs);
         let chamfer = match ops.solver().chamfer {
             Some(c) if c.holds(offsets) => c,
-            _ => ChamferDefinition::of_offsets(offsets, wedge)?,
+            // (the offset of the face an angle is measured from is 0 or negative where the wall
+            // leans as far as the angle or further, so its side is the wedge's, not the centre's)
+            _ => {
+                let mut directed = [0.0; 2];
+                for ((d, n), foot) in directed.iter_mut().zip(inward).zip(feet) {
+                    *d = (c0 - foot).dot(n);
+                }
+                ChamferDefinition::of_offsets(directed, wedge)?
+            }
         };
         let mut leader = BSplineCurve::create_line_segment(3, c0, c1)?;
         leader.set_out_of_bounds_enabled(true);
@@ -2900,7 +2908,7 @@ impl FilletSolver {
                     .ok_or_else(|| invalid("more solution values than user doubles"))?;
                 *slot = sol_at(x, i)?;
             }
-            ops.solver_mut().stamp_station_ratio(k, tsect)?;
+            ops.solver_mut().stamp_station_weights(k, tsect)?;
         }
         Ok(sol.found)
     }
@@ -3161,7 +3169,7 @@ impl FilletSolver {
                 *slot = sol_at(x, i)?;
             }
         }
-        ops.solver_mut().stamp_station_ratio(k, tsect)?;
+        ops.solver_mut().stamp_station_weights(k, tsect)?;
         Ok(Some(edgeuse_parameter))
     }
 

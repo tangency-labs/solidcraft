@@ -39,8 +39,8 @@ use solidcore::offset::offset_executive::closed_thicken::{
 };
 use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
 use solidcore::offset::offset_executive::p2::{
-    inset_cutting_necks, local_operation_simple, offset_brep_simple, shell_brep_simple,
-    OffsetOptions, ShellOptions,
+    cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
+    shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -1488,7 +1488,8 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
 ///
 /// # Errors
 /// [`Error::Argument`] for a thickness not finite, zero or past 1e6, or a body that is a
-/// manifold solid; the kernel's refusals; those of [`finish_closed`].
+/// manifold solid; [`Error::NotSolid`] for a symmetric wall on a sheet with a cone's tip on its
+/// rim, or that half the thickness back folds onto one; the kernel's refusals; those of [`finish_closed`].
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
@@ -1505,9 +1506,22 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         )]
         let back = -0.5 * thickness;
         if symmetric {
+            // (solidcraft#36969) half of the wall lies on the side where the offset folds at a
+            // cone's tip, so a sheet with such a tip on its rim is refused before it is moved
+            for f in b.face_list().to_vec() {
+                if cone_tip_on_rim(k, b, f)?.is_some() {
+                    return Ok(Err(Error::NotSolid));
+                }
+            }
             match offset_brep_simple(k, b, offset_options(back)) {
                 Ok(moved) => *b = moved,
                 Err(e) => return Ok(Err(status(e, &in_list(b)))),
+            }
+            // the move can also fold a sheet cut short of a tip onto one
+            for f in b.face_list().to_vec() {
+                if cone_tip_on_rim(k, b, f)?.is_some() {
+                    return Ok(Err(Error::NotSolid));
+                }
             }
         }
         match shell_brep_full(k, b, thickness, &[]) {
