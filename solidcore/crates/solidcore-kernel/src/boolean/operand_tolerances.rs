@@ -354,7 +354,7 @@ fn distinct_sunk_cylinders(k: &Kernel, flats: &Brep, rounds: &Brep) -> Result<f6
             let [wall_from, wall_to] = wall_box.span_along(foot, axis);
             let from = along[0].max(flat_from).max(wall_from);
             let to = along[1].min(flat_to).min(wall_to);
-            if !(from < to) {
+            if from.partial_cmp(&to) != Some(core::cmp::Ordering::Less) {
                 continue;
             }
             let ends = [from, to].map(|h| foot + h * axis);
@@ -410,7 +410,7 @@ fn apart(a: &Support, b: &Support, within: &Extent3d) -> Option<[f64; 2]> {
             },
         ) => {
             let sine = normal.cross(other_normal).length();
-            if !(sine < PARALLEL_SINE) {
+            if sine.partial_cmp(&PARALLEL_SINE) != Some(core::cmp::Ordering::Less) {
                 return None;
             }
             let mid = within.mid();
