@@ -2491,6 +2491,7 @@ pub(crate) mod large_step_import;
 mod leaning_loft_shell_saved;
 mod loft_ring;
 mod loft_spacing;
+mod lofted_bend_arc_on_a_loft_row_saved;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
 mod mirror_placed;

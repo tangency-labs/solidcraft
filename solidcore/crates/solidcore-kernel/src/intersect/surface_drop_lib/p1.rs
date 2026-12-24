@@ -87,6 +87,18 @@
 //!   ends exactly there (`exact_iso_ends`), and the drop quality (`max_approx_dev`,
 //!   `max_drop_to_surf`) is measured at stations on that exact line, `(f, t)`, rather than
 //!   on the extrapolated one. Other curves are unchanged.
+//! - **Iso-line pace.** `DropIsoCurve` checks the curve against its line at as many
+//!   evenly spaced parameters as the curve has knots: the middle and the end of a curve of
+//!   one span. A curve that runs along the iso line at a pace of its own can meet the line
+//!   at each of them and leave it between them: a circle's rational quadratic quarter along
+//!   the quartic boundary row of a loft (the same arc, at another pace) is on the line at
+//!   both stations and 0.041 mm from it at equal parameter a third of the way along. The
+//!   line was taken all the same, with no gap reported, and the trim's gap then raised its
+//!   edge's tolerance. Now a line whose same-parameter gap the kernel's bisection shows
+//!   past the curve's distance from the surface at the stations plus the tolerance
+//!   (`query::curve_surface_gap::same_parameter_gap_shown_past`) is no iso drop, and the
+//!   trace drops the curve at its own pace. Where the kernel has no exact data for the pair,
+//!   or does not enclose its gap, the stations decide as upstream's do.
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks, `Dump`, `Draw`,
 //!   `my_AssertAndDrawDropCurve` (graphics) and the `SM_ASSERT`s.
 
@@ -113,6 +125,7 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, ControlPointForm};
 use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOZ;
+use crate::query::curve_surface_gap::same_parameter_gap_shown_past;
 use crate::surface::surface::p2::{
     CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, DropOutcome, UNSURE,
 };
@@ -1505,12 +1518,17 @@ impl Surface {
     /// first derivative, and the curve points at evenly spaced parameters must lie
     /// within `approx_tol_3d` of the surface normal lines along that line. A curve that is
     /// the surface's iso curve at a side of `uv_domain` drops to its exact line, and its
-    /// stations are taken on that line (not upstream, #18325: see `exact_iso_ends`).
+    /// stations are taken on that line (not upstream, #18325: see `exact_iso_ends`). Not
+    /// upstream either: a line whose image the kernel shows farther from the curve at equal
+    /// parameter than the stations' largest distance from the surface and `approx_tol_3d`
+    /// together is none (`iso_line_off_its_curve`): the curve runs along it at a pace of its
+    /// own.
     ///
     /// # Errors
     ///
     /// Those of the curve and surface evaluations, `AngleBetween` (a curve tangent
-    /// normal to the surface) and `CreateLineSegment`.
+    /// normal to the surface), `CreateLineSegment`, and the bisection's unported and
+    /// cancelled statuses.
     pub fn drop_iso_curve(
         &self,
         k: &Kernel,
@@ -1709,6 +1727,13 @@ impl Surface {
             }
         }
         line.edit_parameterization(interval)?;
+
+        // not upstream: the stations see the curve at a few parameters only, the middle and
+        // the end of a curve of one span; one that runs along the line at a pace of its own
+        // can meet it there and leave it between them (module docs, "Iso-line pace")
+        if iso_line_off_its_curve(k, self, curve, &line, interval, approx_tol_3d + max_drop)? {
+            return Ok(IsoDrop::none());
+        }
         Ok(IsoDrop {
             successful: true,
             max_drop_to_surf: max_drop,
@@ -1807,6 +1832,35 @@ impl Surface {
             t1,
         }))
     }
+}
+
+/// Not upstream: whether the kernel's bisection of the same-parameter gap between `curve` and the
+/// image of the UV line `line` on `surface` over `interval` shows it past `allowed` (mm)
+/// ([`same_parameter_gap_shown_past`]): a gap the drop's stations did not see. `false` where the
+/// gap is bounded within `allowed`, and where the kernel has no exact data for the pair or does
+/// not enclose its gap: the stations then decide, as upstream's do. A line declined is the safe
+/// side: the trace drops the curve then, at its own pace.
+///
+/// # Errors
+///
+/// The bisection's unported and cancelled statuses.
+fn iso_line_off_its_curve(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    line: &BSplineCurve,
+    interval: &Extent1d,
+    allowed: f64,
+) -> Result<bool> {
+    let uv = Curve::from(line.clone());
+    same_parameter_gap_shown_past(
+        k,
+        surface,
+        curve,
+        &uv,
+        [interval.min(), interval.max()],
+        allowed,
+    )
 }
 
 /// Not upstream (#18325): the exact UV line of an iso-curve drop,
@@ -2184,6 +2238,159 @@ mod tests {
             .expect("iso");
         assert!(r.successful);
         assert!(r.iso_uv_curve.is_some());
+    }
+
+    /// The loft face of a bent bracket (a SolidCraft part, exported to STEP and read back): a
+    /// rational patch of degree 1 in u and 4 in v whose rows are quarter circles of radius 5
+    /// (z = 57) and 6.5 (z = 87) about the axis x = y = 10, each a rational quartic of two
+    /// spans (knots 4, 4.5, 5), the file's numbers; its row u = 0 as a curve; and the edge on
+    /// that row as the importer makes it, the circle's rational quadratic quarter from
+    /// (10, 5, 57) through the corner (5, 5, 57), weight √½, to (5, 10, 57), on [3, 4].
+    fn loft_row_and_its_circle() -> (Surface, Curve, Curve) {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        let at = |p: [f64; 3], w: f64| CPoint::new(w * p[0], w * p[1], w * p[2], w);
+        let rows = [
+            (
+                [
+                    [10.0, 5.000000000000003, 57.0],
+                    [9.116116523516814, 5.000000000000001, 57.000000000000014],
+                    [8.176046595539253, 5.209833405026026, 57.00000000000001],
+                    [7.2466575451737825, 5.682274642960738, 57.0],
+                    [5.682274642960738, 7.246657545173786, 57.0],
+                    [5.209833405026025, 8.176046595539253, 57.00000000000001],
+                    [5.000000000000001, 9.116116523516816, 57.000000000000014],
+                    [5.0, 9.999999999999998, 57.0],
+                ],
+                [
+                    1.0,
+                    0.9999999999999999,
+                    0.9928511301977577,
+                    0.9831298471372338,
+                    0.9831298471372338,
+                    0.9928511301977578,
+                    0.9999999999999999,
+                    1.0,
+                ],
+            ),
+            (
+                [
+                    [10.0, 3.499999999999999, 87.0],
+                    [9.116116523516812, 3.5, 87.0],
+                    [7.9707863636896725, 3.6636041569259445, 87.0],
+                    [6.614423083589393, 4.193188760985488, 87.00000000000001],
+                    [4.193188760985486, 6.614423083589398, 87.00000000000001],
+                    [3.6636041569259428, 7.970786363689675, 87.0],
+                    [3.5, 9.116116523516814, 87.0],
+                    [3.5, 9.999999999999998, 87.0],
+                ],
+                [
+                    1.0,
+                    1.0,
+                    0.9795375207303021,
+                    0.9524151991991672,
+                    0.9524151991991672,
+                    0.9795375207303023,
+                    1.0,
+                    1.0,
+                ],
+            ),
+        ];
+        let net: Vec<Vec<CPoint>> = rows
+            .iter()
+            .map(|(points, weights)| {
+                points
+                    .iter()
+                    .zip(weights)
+                    .map(|(p, w)| at(*p, *w))
+                    .collect()
+            })
+            .collect();
+        let v = vec![
+            4.0, 4.0, 4.0, 4.0, 4.0, 4.5, 4.5, 4.5, 5.0, 5.0, 5.0, 5.0, 5.0,
+        ];
+        let row = NlCurve::new(net[0].clone(), 4, v.clone()).unwrap();
+        let n =
+            crate::nurbs::srf_basic::Surface::new(net, 1, 4, vec![0.0, 0.0, 1.0, 1.0], v).unwrap();
+        let s = Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(
+            n, false,
+        ));
+        let quarter = NlCurve::new(
+            vec![
+                at([10.0, 5.0, 57.0], 1.0),
+                at([5.0, 5.0, 57.0], 0.5_f64.sqrt()),
+                at([5.0, 10.0, 57.0], 1.0),
+            ],
+            2,
+            vec![3.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+        )
+        .unwrap();
+        let curve = |c: NlCurve| Curve::from(BSplineCurve::from_nurb(c, 3, false));
+        (s, curve(row), curve(quarter))
+    }
+
+    /// The circle on the loft's row is the same arc as the row, at another pace. Both start
+    /// at the same speed, 7.0711 mm per unit (the quarter's `2 w₁ |P₁ − P₀| = 2 √½ · 5`, the
+    /// row's `4 / 0.5 · |P₁ − P₀| = 8 · 0.88388`), and both are on the bisector at 45° in the
+    /// middle (the net and its weights are symmetric about it) and at 90° at the end, so the
+    /// iso drop's stations, the middle and the end of the circle's one span, find the line
+    /// `(0, t + 1)` on them. Between them the paces differ: the quarter is at the angle `φ`
+    /// from the bisector with `tan(φ / 2) = tan(π / 8) (2 s − 1)` (`s = t − 3`), and the row,
+    /// evaluated by de Boor's algorithm outside the kernel, is 0.0414 mm from it at equal
+    /// parameter at `s` = 0.66, 4000 times the tolerance. That line is no drop of the circle;
+    /// the drop traces the circle instead, and its UV curve lifts onto the closed form within
+    /// the tolerance at every parameter looked at. The row itself drops to its line.
+    #[test]
+    fn an_arc_along_a_loft_row_at_another_pace_is_no_iso_drop() {
+        use crate::math::det;
+        let k = &Kernel::default();
+        let (s, row, circle) = loft_row_and_its_circle();
+        let domain = Extent2d::from_bounds(0.0, 4.0, 1.0, 5.0);
+        let tol = 1e-5;
+        let on = Extent1d::from_min_max(3.0, 4.0);
+        let iso = s
+            .drop_iso_curve(k, &domain, &circle, &on, Point2::new(0.0, 4.0), tol)
+            .expect("iso");
+        assert!(
+            !iso.successful,
+            "the line along the row is not the circle's drop"
+        );
+
+        // The drop traces the circle: its image at each parameter is the closed form's point.
+        let out = s
+            .drop_curve_base::<crate::topology::ObjectHandle>(
+                k, &domain, &circle, &on, tol, false, None,
+            )
+            .expect("drop");
+        assert_eq!(out.uv_curves.len(), 1);
+        let uv = &out.uv_curves[0];
+        let mut widest = 0.0_f64;
+        for i in 0..=64 {
+            let t = 3.0 + f64::from(i) / 64.0;
+            let phi = 2.0 * det::atan(det::tan(PI / 8.0) * (2.0 * (t - 3.0) - 1.0));
+            let a = -0.75 * PI - phi;
+            let exact = Vec3::new(10.0 + 5.0 * det::cos(a), 10.0 + 5.0 * det::sin(a), 57.0);
+            let w = uv.evaluate_point(t).expect("uv");
+            let lifted = s.evaluate_point(k, Point2::new(w.x, w.y)).expect("lift");
+            widest = widest.max(lifted.distance(exact));
+        }
+        assert!(
+            widest <= tol,
+            "the drop is {widest} mm from the circle at equal parameter"
+        );
+
+        // The row as a curve is the iso curve at its own pace: the line, as before.
+        let iso = s
+            .drop_iso_curve(
+                k,
+                &domain,
+                &row,
+                &Extent1d::from_min_max(4.0, 5.0),
+                Point2::new(0.0, 4.0),
+                tol,
+            )
+            .expect("iso");
+        assert!(iso.successful, "the row drops to its own line");
     }
 
     #[test]

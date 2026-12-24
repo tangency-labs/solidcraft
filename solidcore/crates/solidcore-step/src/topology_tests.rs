@@ -8880,6 +8880,32 @@ fn an_edge_refitted_at_its_own_pace_along_a_patch_boundary_is_read_without_the_p
     assert!(report.is_valid(), "refitted patch boundary: {report}");
 }
 
+/// A bracket bent through a loft, as SolidCraft 0.71.0 writes it: the loft's face is a rational
+/// patch whose end rows are quarter circles, quartics of two spans, and its edge at z = 57 is the
+/// extrusion's circle, the same arc at another pace (the rational quadratic of the circle's form
+/// is 0.0414 mm from the row at equal parameter a third of the way along, and on it at both ends
+/// and in the middle). Every edge lies on its faces to rounding: the circle on the row (the row's
+/// points are all 5 mm from the axis, to 4.4e-15), the lines and the far row on their faces' own
+/// boundaries. So the read raises no tolerance past the file's 2e-5 mm and names no edge off its
+/// faces. The kernel's trim of the circle had been the row's straight line in (u, v), which the
+/// iso drop took from its two stations, and the read raised the circle's tolerance to 0.122 mm
+/// to cover that line's gap, which the check refused.
+#[test]
+fn a_circle_along_a_loft_row_at_another_pace_reads_on_its_face() {
+    let ex = p21::parse(include_str!("../tests/fixtures/lofted-bend-arc-on-a-loft-row.step")).unwrap();
+    let read = read_solids_with(&ex, &solidcore_ops::pcurve::KernelTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let s = &read.solids[0];
+    assert!(!s.notes.iter().any(|n| n.contains("lie off their faces")), "{:?}", s.notes);
+    let stated = 2.0000000019860275e-5;
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
+    assert!(widest <= stated * (1.0 + 1e-9), "an edge tolerance of {widest} mm");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+}
+
 /// `text` with the reference direction of every conical surface's placement turned about its axis by `angle`.
 fn cone_frames_turned(text: &str, angle: f64) -> String {
     let refs = |s: &str| -> Vec<u64> {

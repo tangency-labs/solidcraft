@@ -1,0 +1,1 @@
+exchange: an arc along a spline face's side at a pace of its own, such as a loft's end circle written by SolidCraft, gets a trim that follows it, not the side's straight line, and its edge keeps the file's tolerance (#38593)
