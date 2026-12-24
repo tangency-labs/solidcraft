@@ -424,6 +424,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "LLMTR", base_url: "https://llmtr.com/v1" },
     ApiPreset { name: "LM Studio", base_url: "http://localhost:1234/v1" },
     ApiPreset { name: "Mammouth AI", base_url: "https://api.mammouth.ai/v1" },
+    ApiPreset { name: "MartLLM", base_url: "https://api.martllm.com/v1" },
     ApiPreset { name: "Mistral AI", base_url: "https://api.mistral.ai/v1" },
     ApiPreset { name: "Morse", base_url: "https://inference.trymorse.ai/v1" },
     ApiPreset { name: "OpenAI", base_url: OPENAI_API_BASE },
@@ -442,6 +443,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
 pub const ANTHROPIC_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "Anthropic", base_url: "https://api.anthropic.com/v1" },
     ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com/anthropic" },
+    ApiPreset { name: "MartLLM", base_url: "https://api.martllm.com" },
     ApiPreset { name: "Qwen", base_url: "https://dashscope-intl.aliyuncs.com/apps/anthropic" },
 ];
 
@@ -644,6 +646,13 @@ mod tests {
             presets(Protocol::OpenAi).iter().any(|p| p.name == "Verda" && p.base_url == "https://inference.verda.com/v1" && key_safe_for(p.base_url))
         );
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "Verda"));
+        // MartLLM serves Chat Completions at /v1 and the Messages API at the bare host (its ANTHROPIC_BASE_URL).
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "MartLLM" && p.base_url == "https://api.martllm.com/v1" && key_safe_for(p.base_url))
+        );
+        assert!(
+            presets(Protocol::Anthropic).iter().any(|p| p.name == "MartLLM" && p.base_url == "https://api.martllm.com" && key_safe_for(p.base_url))
+        );
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
