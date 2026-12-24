@@ -12203,6 +12203,81 @@ mod tests {
         }
     }
 
+    /// Thicken of a part turn of a cone that reaches its tip, the tip on the sheet's rim
+    /// (#36969). The tip's normals sweep out an arc, and one face ruled from that arc to the tip
+    /// closes the wall there. By Pappus, a slant `L` thickened by 1 and turned through `a` about
+    /// the axis has volume `L × r × a`, with `r` the radius of the middle of the `L × 1`
+    /// section: `(L / 2) sin h + cos h / 2` for a cone of half angle `h`.
+    ///
+    /// The line from (0, 0) to (5, 5√3) about y has L = 10 and h = 30°: r = 2.5 + √3 / 4, so a
+    /// quarter turn is 5π (2.5 + √3 / 4) = 46.0716. The whole turn has no rim at its tip and
+    /// keeps its round cap: four of those quarters' 184.2866, and the part of the unit ball
+    /// within 60° of the axis, 2π / 3 × (1 − cos 60°) = π / 3, together 185.3338.
+    ///
+    /// The strip ruled round a corner of a 20 mm square at 60° is two 20 × 10 flats (200 each)
+    /// and a quarter cone with h = 60°: r = 5 sin 60° + 1/4, so 5π × 4.580127 = 71.944,
+    /// together 471.944.
+    #[test]
+    fn thicken_closes_the_wall_at_a_cone_tip_on_the_rim() {
+        use std::f64::consts::PI;
+        let cone = |angle: &str| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [5.0, 5.0 * 3.0_f64.sqrt()]], "ids": ["slant"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["slant"], "axis": "y", "angle": angle, "body_name": "Cone"}));
+            s
+        };
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-2, "{got} vs {want}");
+        let quarter = 5.0 * PI * (2.5 + 3.0_f64.sqrt() / 4.0);
+
+        let mut s = cone("90 deg");
+        run(&mut s, "surface.thicken", json!({"bodies": ["Cone"], "thickness": 1, "body_name": "T"}));
+        close(volume(&s, "T"), quarter);
+        assert_eq!(s.world_state().unwrap().body("T").unwrap().body.face_count(), 6);
+        // the other way the offset folds at the tip: still refused
+        let mut s = cone("90 deg");
+        let e = s.execute("surface.thicken", &json!({"bodies": ["Cone"], "thickness": -1, "body_name": "T"})).unwrap_err().to_string();
+        assert!(e.contains("not a closed solid"), "{e}");
+        // and so is half each way, where one half folds
+        for (angle, thickness) in [("90 deg", 1.0), ("90 deg", -1.0), ("59.1244 deg", 1.5168)] {
+            let mut s = cone(angle);
+            let e = s
+                .execute("surface.thicken", &json!({"bodies": ["Cone"], "thickness": thickness, "symmetric": true, "body_name": "T"}))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not a closed solid"), "{angle} {thickness}: {e}");
+        }
+        // A cone cut 0.05 short of the axis, 7 along the slant at 15 degrees to it: half of 1 back
+        // reaches past the axis (0.5 cos 15 = 0.48), so that move folds the sheet onto a new tip.
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0.05, 0], [1.861733, 6.761481]], "ids": ["c0"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["c0"], "axis": "y", "angle": "90 deg", "body_name": "Cone"}));
+        let e =
+            s.execute("surface.thicken", &json!({"bodies": ["Cone"], "thickness": 1, "symmetric": true, "body_name": "T"})).unwrap_err().to_string();
+        assert!(e.contains("not a closed solid"), "cut short of the tip: {e}");
+
+        let mut s = cone("360 deg");
+        run(&mut s, "surface.thicken", json!({"bodies": ["Cone"], "thickness": 1, "body_name": "T"}));
+        close(volume(&s, "T"), 4.0 * quarter + PI / 3.0);
+
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+        run(
+            &mut s,
+            "surface.ruled",
+            json!({"body": "Sheet", "edges": [[20, 10.0, 0], [10.0, 20, 0]], "distance": 10, "mode": "angle", "angle": 60,
+                "corners": "round", "body_name": "Strip"}),
+        );
+        run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 1, "body_name": "T"}));
+        close(volume(&s, "T"), 400.0 + 5.0 * PI * (5.0 * 3.0_f64.sqrt() / 2.0 + 0.25));
+    }
+
     /// A Thicken that cuts or joins a solid in another component meets it where it is shown, as
     /// an extrude's tool does. The block is modelled at x -7…3 (10 × 10 × 5, z -5…0) in a part
     /// moved 7 mm along x, so it is shown under the root's 10 × 10 sheet. Thickened 2 mm down

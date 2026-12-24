@@ -8725,6 +8725,30 @@ fn intersect_freeform_hull_by_face_and_body_reaches_its_source_profiles() {
     }
 }
 
+/// The volumes of `Lid` and `Plug` in a design of `src/tests/fixtures`, computed again.
+fn lid_and_plug(file: &str) -> [f64; 2] {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    s.execute("timeline.compute_all", &json!({})).unwrap();
+    let failed: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect();
+    assert_eq!(failed, Vec::<String>::new());
+    let measured = s.execute("inspect.measure", &json!({})).unwrap();
+    ["Lid", "Plug"].map(|name| {
+        let bodies = measured["bodies"].as_array().unwrap();
+        bodies.iter().find(|b| b["name"] == name).unwrap()["volume_mm3"].as_f64().unwrap()
+    })
+}
+
+/// The area of a circle of radius `r` less a 6 mm slot from its middle out.
+fn slotted_circle(r: f64) -> f64 {
+    r * r * (std::f64::consts::PI - (3.0 / r).det_asin()) - 3.0 * (r * r - 9.0).sqrt()
+}
+
+fn assert_volumes(got: [f64; 2], want: [f64; 2]) {
+    assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6 * want), "{got:?} mm³, not {want:?}");
+}
+
 /// #37119: `slotted-ring-outline-0.18.2.sc` holds a ring (radii 30 and 20) with a 6 mm slot through
 /// one side, its top outline projected into a sketch with a circle drawn on the inner edge, and two
 /// 4 mm lids made there: `Lid` on the ring, `Plug` on the hole. 0.18.2 cut both edges in three
@@ -8732,21 +8756,14 @@ fn intersect_freeform_hull_by_face_and_body_reaches_its_source_profiles() {
 /// profile of K is bounded by exactly the curves".
 #[test]
 fn lids_on_a_slotted_rings_projected_outline_build_in_a_0_18_2_design() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slotted-ring-outline-0.18.2.sc");
-    let mut s = Session::default();
-    s.execute("doc.open", &json!({"path": path})).unwrap();
-    s.execute("timeline.compute_all", &json!({})).unwrap();
-    let failed: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect();
-    assert_eq!(failed, Vec::<String>::new());
-    let measured = s.execute("inspect.measure", &json!({})).unwrap();
-    let volume = |name: &str| {
-        let bodies = measured["bodies"].as_array().unwrap();
-        bodies.iter().find(|b| b["name"] == name).unwrap()["volume_mm3"].as_f64().unwrap()
-    };
-    // A circle of radius r less the slot from its middle out.
-    let area = |r: f64| r * r * (std::f64::consts::PI - (3.0 / r).det_asin()) - 3.0 * (r * r - 9.0).sqrt();
-    for (body, want) in [("Lid", 4.0 * (area(30.0) - area(20.0))), ("Plug", 4.0 * 400.0 * std::f64::consts::PI)] {
-        let got = volume(body);
-        assert!((got - want).abs() < 1e-6 * want, "{body}: {got} mm³, not {want}");
-    }
+    let ring = slotted_circle(30.0) - slotted_circle(20.0);
+    assert_volumes(lid_and_plug("slotted-ring-outline-0.18.2.sc"), [4.0 * ring, 1600.0 * std::f64::consts::PI]);
+}
+
+/// #38882: the same ring with a round hole of radius 2 through it, away from the slot. 0.18.2 saved
+/// the hole as two halves, which are kept, and then the slotted edges' pieces were not looked for.
+#[test]
+fn lids_on_a_slotted_ring_with_a_round_hole_build_in_a_0_18_2_design() {
+    let ring = slotted_circle(30.0) - slotted_circle(20.0) - 4.0 * std::f64::consts::PI;
+    assert_volumes(lid_and_plug("slotted-ring-hole-outline-0.18.2.sc"), [4.0 * ring, 1600.0 * std::f64::consts::PI]);
 }

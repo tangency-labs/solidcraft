@@ -236,11 +236,13 @@ use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::query::brep::BrepFaceServices;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::normal_cone::{crossing_line_in_ball, CrossingLine};
 use crate::surface::plane::p2::stop_on_warning;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::p1::SurfaceSolveContext;
+use crate::surface::surface::p11::extract_iso_curve;
 use crate::surface::surface::p2::SurfaceIntersection;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -1976,6 +1978,103 @@ fn on_closed_seam(
     Ok(false)
 }
 
+/// Not upstream (solidcore-native, #37198): the piece from the first of `ends` to the second of
+/// a side of one surface's domain, where it lies on the other surface: both ends are within
+/// `tol` of it, and its UV curves on the two surfaces are proved to follow it within `tol`
+/// ([`trim_same_parameter_gap_bound_within`]). `None` where no side is.
+///
+/// # Errors
+/// Those of the drops, the evaluations and the curves.
+fn curve_along_a_side(
+    k: &Kernel,
+    surfaces: [(&Surface, &Extent2d); 2],
+    ends: [Point3; 2],
+    tol: f64,
+) -> Result<Option<SrfSrfCurves>> {
+    let [start, end] = ends;
+    let length = start.distance(end);
+    if length <= tol {
+        return Ok(None);
+    }
+    let span = Extent1d::from_min_max(0.0, length);
+    let [first, second] = surfaces;
+    for (own_first, (own, own_domain), (other, other_domain)) in
+        [(true, first, second), (false, second, first)]
+    {
+        let mut uvs = [Point2::new(0.0, 0.0); 2];
+        for (uv, p) in uvs.iter_mut().zip(ends) {
+            let d = own.drop_point::<NoObject>(k, p, own_domain, &DropPointOptions::default())?;
+            if !d.success {
+                return Ok(None);
+            }
+            *uv = d.result_uv;
+        }
+        let (min, max) = (own_domain.min(), own_domain.max());
+        for (along_u, side) in [(true, min.y), (true, max.y), (false, min.x), (false, max.x)] {
+            let [from, to] = uvs.map(|uv| {
+                if along_u {
+                    Point2::new(uv.x, side)
+                } else {
+                    Point2::new(side, uv.y)
+                }
+            });
+            if own.evaluate_point(k, from)?.distance(start) > tol
+                || own.evaluate_point(k, to)?.distance(end) > tol
+            {
+                continue;
+            }
+            let mut on_own = BSplineCurve::create_line_segment(
+                2,
+                Point3::new(from.x, from.y, 0.0),
+                Point3::new(to.x, to.y, 0.0),
+            )?;
+            on_own.scale_knot_vector(span.min(), span.max())?;
+            let on_own = Curve::from(on_own);
+            let Some((curve, _)) = extract_iso_curve(k, own, own_domain, &on_own, &span, tol)?
+            else {
+                continue;
+            };
+            let Some(on_other) = surface_drop_curve(k, other, other_domain, &curve, &span, tol)?
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
+            let follows = |surface: &Surface, uv: &Curve| -> Result<bool> {
+                Ok(trim_same_parameter_gap_bound_within(
+                    k,
+                    surface,
+                    &curve,
+                    uv,
+                    [span.min(), span.max()],
+                    0.0,
+                    [tol, tol],
+                    None,
+                )?
+                .is_some_and(|gap| gap <= tol))
+            };
+            if !is_b_spline_kind(&curve)
+                || !is_b_spline_kind(&on_other)
+                || !follows(own, &on_own)?
+                || !follows(other, &on_other)?
+            {
+                continue;
+            }
+            let (uv1, uv2) = if own_first {
+                (on_own, on_other)
+            } else {
+                (on_other, on_own)
+            };
+            return Ok(Some(SrfSrfCurves {
+                curve_3d: Some(curve),
+                uv_curve1: Some(uv1),
+                uv_curve2: Some(uv2),
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Not upstream (solidcore-native, #21416): the intersection curve `traced` from the start,
 /// which stopped at `stop` on the seam of a surface closed there (a trace runs within its
 /// surfaces' domains, and a closed surface's domain ends at its seam), run on across that seam
@@ -3121,6 +3220,29 @@ pub fn srf_srf_intersection_with_context(
                 OP_SRF_SRF,
                 BlendFailure::SrfSrfHeadingNotFollowed,
             ));
+        }
+        // Not upstream (#37198): surfaces that touch along a side of one of them, as a round and
+        // the face its rail runs on do. A trace from an end where they are tangent has no way to
+        // set out, but the side between the ends is the curve
+        if let (Some(start_pnt), Some(end_pnt)) = (start, end) {
+            // (a failure leaves the search empty, as it was)
+            if let Some(along) = ignore_status(curve_along_a_side(
+                k,
+                [(surf1, &domain1), (surf2, &domain2)],
+                [start_pnt, end_pnt],
+                approx_tol,
+            ))?
+            .flatten()
+            {
+                let headed = match (wanted_heading, along.curve_3d.as_ref()) {
+                    (Some(h), Some(c)) => leaves_along(k, c, h)?,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if headed {
+                    return Ok(along);
+                }
+            }
         }
         return Err(SolidError::blend(
             OP_SRF_SRF,

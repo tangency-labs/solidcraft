@@ -2474,6 +2474,12 @@ pub enum FeatureKind {
         /// splits leave it off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drawn_polylines: bool,
+        /// With 3D curves and no `direction`: a closed curve lying on the faces cuts them
+        /// everywhere its sweep meets them (the far side of a cylinder too), not along itself
+        /// only. Only designs saved before that set it, so they rebuild as they were saved; new
+        /// splits leave it off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        swept_through: bool,
     },
     /// Scale bodies about a point (uniform, or per axis).
     Scale {
@@ -5786,6 +5792,13 @@ pub struct SheetSection {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoftConnector {
     pub points: Vec<LoftConnectorPoint>,
+    /// Each point is taken at the place of the section nearest it, whichever curve that is on, as
+    /// designs saved before #36244 took it: where a section crosses itself that can be another
+    /// curve than the one named, and a loft saved then keeps its shape
+    /// (`format/pending/loft-connector-curve.rs`). An edit that leaves the connector and the
+    /// sections as they were keeps it. Off for a connector given now, which is on the curve it names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nearest: bool,
 }
 
 /// A loft connector's point on one section, following the design: on the sketch curve `curve` of
@@ -7306,6 +7319,11 @@ pub struct Feature {
     /// own name means the one piece it found before, not every piece the face has now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
+    /// The names this feature still has from before format 52 of the caps of two-sided extrudes, which
+    /// those builds named otherwise ([`crate::old_cap_names`]). Given their name of today when the
+    /// design opens; one that could not be stays here and is read the old way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_cap_names: Vec<String>,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10600,6 +10618,7 @@ impl Document {
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,
+            old_cap_names: Vec::new(),
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,
