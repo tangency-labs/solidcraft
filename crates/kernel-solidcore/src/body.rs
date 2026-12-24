@@ -2647,8 +2647,8 @@ impl Body {
     }
 
     /// The distance from each of `points` to the nearest face, at most `slack` more than the exact
-    /// least ([`solidcore_ops::Body::surface_distances`]), `None` where the nearest face is not
-    /// known: for the many points of another body's surface ([`Body::area_samples`]), wherever they
+    /// least, and whether the point lies in the material where that face tells it
+    /// ([`solidcore_ops::Body::surface_distances`]); `None` where the nearest face is not known: for the many points of another body's surface ([`Body::area_samples`]), wherever they
     /// lie, where [`Body::nearest_distances`] is for a few and gives up far off. In parts on several
     /// threads, each on a copy of the body, as the kernel holds a body for a whole call; the parts
     /// depend on the points alone, never on the threads. Stops with the work over this thread.
@@ -2657,7 +2657,7 @@ impl Body {
     /// [`KernelError::Invalid`] for a point or `slack` that is not finite or a `slack` below zero;
     /// [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body and the
     /// kernel's failure.
-    pub fn surface_distances(&self, points: &[Vec3], slack: f64) -> Result<Vec<Option<f64>>> {
+    pub fn surface_distances(&self, points: &[Vec3], slack: f64) -> Result<Vec<Option<(f64, Option<bool>)>>> {
         self.on_copies("surface distances", points, |own, order, _, xyz| own.surface_distances(order, xyz, slack))
     }
 

@@ -429,7 +429,7 @@ impl Body {
     ///
     /// # Errors
     /// Always: the stub's refusal.
-    pub fn surface_distances(&self, _points: &[Vec3], _slack: f64) -> Result<Vec<Option<f64>>> {
+    pub fn surface_distances(&self, _points: &[Vec3], _slack: f64) -> Result<Vec<Option<(f64, Option<bool>)>>> {
         refused("Body::surface_distances")
     }
 

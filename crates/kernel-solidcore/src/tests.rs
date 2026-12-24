@@ -4092,7 +4092,8 @@ fn surface_distances_of_many_points_keep_their_order() {
     let got = block.surface_distances(&points, 1e-6).unwrap();
     assert_eq!(got.len(), points.len());
     for (i, d) in got.iter().enumerate() {
-        assert!((d.unwrap() - up(i)).abs() < 1e-5, "{i}: {d:?}, not {}", up(i));
+        let (d, material) = d.unwrap();
+        assert!((d - up(i)).abs() < 1e-5 && material == Some(false), "{i}: {d} ({material:?}), not {}", up(i));
     }
     assert!(block.surface_distances(&points, -1.0).is_err());
     assert!(block.surface_distances(&[], 0.0).unwrap().is_empty());

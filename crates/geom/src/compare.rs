@@ -532,6 +532,8 @@ struct Off {
     d: f64,
     w: f64,
     face: u32,
+    /// Whether it lies in the other body, where a sample's measure told it ([`Sample::inside`]).
+    inside: Option<bool>,
 }
 
 #[derive(Default)]
@@ -602,7 +604,7 @@ fn deviate(from: &Mesh, to: &(dyn Fn(Vec3) -> f64 + Sync), h: f64, tol: f64, cap
                 }
                 if d > tol {
                     part.beyond += w;
-                    part.off.push(Off { p, d, w, face });
+                    part.off.push(Off { p, d, w, face, inside: None });
                 }
             });
         }
@@ -1157,13 +1159,15 @@ fn regions_of(
 }
 
 /// A point of one body's surface for [`compare_samples`]: where it lies, the area of the
-/// surface it stands for (mm²), its face, and its distance to the other body's surface (mm).
+/// surface it stands for (mm²), its face, its distance to the other body's surface (mm), and
+/// whether it lies in that body where the distance's measure told it.
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
     pub point: Vec3,
     pub area: f64,
     pub face: u32,
     pub distance: f64,
+    pub inside: Option<bool>,
 }
 
 /// The samples of a closed mesh's surface as [`compare`] takes them, for [`compare_samples`] (a
@@ -1175,7 +1179,7 @@ pub fn mesh_samples(mesh: &Mesh, spacing: f64, max_points: usize, stop: Stop) ->
     let h = spacing_for(mesh, spacing, max_points.max(1), Some(stop))?;
     // Every sample as far off as can be: all of them are kept, each once.
     let part = deviate(mesh, &|_| f64::INFINITY, h, f64::NEG_INFINITY, f64::INFINITY, &serial, Some(stop))?;
-    Some((h, part.off.into_iter().map(|o| Sample { point: o.p, area: o.w, face: o.face, distance: f64::NAN }).collect()))
+    Some((h, part.off.into_iter().map(|o| Sample { point: o.p, area: o.w, face: o.face, distance: f64::NAN, inside: None }).collect()))
 }
 
 /// Whether points lie in the other body, for [`compare_samples`]: given `true` for points of `a`
@@ -1187,8 +1191,9 @@ pub type Inside<'a> = &'a (dyn Fn(bool, &[Vec3], &[f64]) -> Option<Vec<Option<bo
 /// Compare two bodies from points of their surfaces: `a` and `b` are each body's samples, about
 /// `spacing` apart, each with the area it stands for and its distance to the other body, measured
 /// by the caller (on the exact surfaces). Samples further than the tolerance from the other body
-/// are the deviating surface; `inside` tells which of those lie in the other body, and so which
-/// body has the material there, as [`compare`] does with a mesh; they make the regions as there.
+/// are the deviating surface; `inside` tells which of those lie in the other body, where their
+/// measure did not, and so which body has the material there, as [`compare`] does with a mesh;
+/// they make the regions as there.
 /// The regions' volumes are not measured here (NaN, with their surfaces' box and its centre): the
 /// caller measures them, exactly or with [`line_volume`]. `None` once `stop` fires or `inside`
 /// gives none.
@@ -1208,7 +1213,7 @@ pub fn compare_samples(a: &[Sample], b: &[Sample], spacing: f64, o: &CompareOpti
             }
             if d > tol {
                 part.beyond += s.area;
-                part.off.push(Off { p: s.point, d, w: s.area, face: s.face });
+                part.off.push(Off { p: s.point, d, w: s.area, face: s.face, inside: s.inside });
             }
         }
         part
@@ -1226,15 +1231,16 @@ pub fn compare_samples(a: &[Sample], b: &[Sample], spacing: f64, o: &CompareOpti
             let k = off.len().div_ceil(MAX_OFF);
             off = off.into_iter().step_by(k).map(|o| Off { w: o.w * k as f64, ..o }).collect();
         }
-        let at: Vec<Vec3> = off.iter().map(|o| o.p).collect();
-        let far: Vec<f64> = off.iter().map(|o| o.d).collect();
-        let within = if at.is_empty() { Vec::new() } else { inside(from_a, &at, &far)? };
-        unplaced += within.iter().filter(|w| w.is_none()).count();
+        // The points whose measure did not tell their side are asked about.
+        let (at, far): (Vec<Vec3>, Vec<f64>) = off.iter().filter(|o| o.inside.is_none()).map(|o| (o.p, o.d)).unzip();
+        if !at.is_empty() {
+            let told = inside(from_a, &at, &far)?;
+            off.iter_mut().filter(|o| o.inside.is_none()).zip(told).for_each(|(o, w)| o.inside = w);
+        }
+        unplaced += off.iter().filter(|o| o.inside.is_none()).count();
         // A sample in the other body bounds material only the other has; outside it, its own.
         pts.extend(
-            off.into_iter()
-                .zip(within)
-                .filter_map(|(o, w)| w.map(|w| Pt { off: o, from_a, side: if w == from_a { Side::OnlyInB } else { Side::OnlyInA } })),
+            off.into_iter().filter_map(|o| o.inside.map(|w| Pt { off: o, from_a, side: if w == from_a { Side::OnlyInB } else { Side::OnlyInA } })),
         );
     }
     let h = if spacing.is_finite() && spacing > 0.0 { spacing } else { o.spacing };

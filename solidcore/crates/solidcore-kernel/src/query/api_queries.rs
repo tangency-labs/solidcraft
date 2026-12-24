@@ -80,6 +80,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec2, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::MODEL_TOL;
 use crate::query::brep::BrepClassifier;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
@@ -1355,19 +1356,21 @@ fn face_point_solution<O: SolutionObject>(
 }
 
 /// The distance from `point` to a point of face `face` and that point's parameters, by a local
-/// solve from `start` (not upstream): `Some` only inside the face's trims, away from its edges,
-/// so the face comes at least that near, though it may come nearer elsewhere. `None` says nothing
-/// about the face.
+/// solve from `start` (not upstream): `Some` only for a point of the face, so the face comes at
+/// least that near, though it may come nearer elsewhere. That is a point in `rectangle`, for a
+/// face trimmed to a rectangle of its parameters, else one inside its trims, away from its
+/// edges. `None` says nothing about the face.
 fn face_point_near<O: SolutionObject>(
     k: &Kernel,
     objects: &dyn TopologyObjects<O>,
     face: FaceKey,
+    rectangle: Option<Extent2d>,
     point: Point3,
     start: Point2,
 ) -> Result<Option<(f64, Point2)>> {
     let face = objects.shape_member_object(ShapeMember::Face(face))?;
     let surface = objects.surface(objects.face_surface(face)?)?;
-    let domain = objects.face_uv_domain(face)?;
+    let domain = rectangle.map_or_else(|| objects.face_uv_domain(face), Ok)?;
     let op = SolverOperation::Minimize;
     let solved = surface.local_point_solve::<NoObject>(k, &domain, op, point, start)?;
     if !solved.found {
@@ -1378,6 +1381,9 @@ fn face_point_near<O: SolutionObject>(
     let distance = point.distance(surface.evaluate_point(k, uv)?);
     if !(distance.is_finite() && domain.contains_point(uv, 0.0)) {
         return Ok(None);
+    }
+    if rectangle.is_some() {
+        return Ok(Some((distance, uv)));
     }
     let tol = crate::geom::tol::ZONE_TOL_3D;
     let class = objects
@@ -1964,6 +1970,57 @@ pub fn faces_closest_distances_within(
     Ok(out)
 }
 
+/// A face as [`nearest_face_distances`] asks it.
+struct NearFace {
+    face: FaceId,
+    /// `None` where it cannot be made: the face never answers.
+    shape: Option<Shape>,
+    /// A box that holds whatever a solve on the face answers; `None` where there is none: the
+    /// face is never ruled out.
+    held: Option<Extent3d>,
+    /// The rectangle of its parameters the face is trimmed to, where it is one.
+    rectangle: Option<Extent2d>,
+    /// Whether the side its surface's normal points to and the other one are material.
+    sides: [Option<bool>; 2],
+}
+
+/// A point's nearest face ([`nearest_face_distances`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearestFace {
+    /// The distance to it.
+    pub distance: f64,
+    /// Whether the point lies in the material, where the face tells: `None` for a point nearest
+    /// to an edge or a vertex, or no further from the face than the zone tolerance.
+    pub material: Option<bool>,
+}
+
+/// Whether `point`, whose nearest point of the B-rep is that of face `n` at `uv`, lies in the
+/// material (not upstream). No face lies between the two, so it is on the side of the face it
+/// stands off from. `None` where it does not stand along the face's normal there, as off an edge.
+fn material_beside<O: SolutionObject>(
+    k: &Kernel,
+    objects: &dyn TopologyObjects<O>,
+    id: BrepId,
+    n: &NearFace,
+    uv: Point2,
+    point: Point3,
+) -> Result<Option<bool>> {
+    /// The cosine of the widest angle to the normal (about 2.5°): a point's nearest point inside
+    /// a face has it at 1 to the solve's rounding, and an edge's spreads over the whole wedge.
+    const ALONG: f64 = 0.999;
+    let face = objects.shape_member_object(ShapeMember::Face((id, n.face)))?;
+    let surface = objects.surface(objects.face_surface(face)?)?;
+    let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    let off = point - surface.evaluate_point(k, uv)?;
+    let along = off.dot(normal) / (off.length() * normal.length());
+    let [up, down] = n.sides;
+    Ok(match along {
+        a if a >= ALONG => up,
+        a if a <= -ALONG => down,
+        _ => None,
+    })
+}
+
 /// What a solve over a whole face answers in [`nearest_face_distances`].
 enum FaceAnswer {
     /// Its least distance, and the parameters there where that is inside the face.
@@ -1982,7 +2039,8 @@ type Nearest = Option<(f64, usize, Option<Point2>)>;
 /// more than the least distance [`face_closest_point_in_shape`] measures to any of them. `None`
 /// for a point whose nearest face is not known: no face answers, or one that gives no answer (its
 /// shape or the solve fails) has a box nearer than the least distance found, so it may be the
-/// nearest. A cancellation fails the whole call.
+/// nearest. With each distance comes the point's side of the B-rep, where its nearest face tells
+/// it and `slack` is at most the zone tolerance. A cancellation fails the whole call.
 ///
 /// Not upstream. For many points, given so that neighbours follow each other (a face's samples):
 /// each point starts on the face nearest the point before it, with a local solve from that
@@ -2006,28 +2064,40 @@ pub fn nearest_face_distances(
     faces: &[FaceId],
     points: &[Point3],
     slack: f64,
-) -> Result<Vec<Option<f64>>> {
+) -> Result<Vec<Option<NearestFace>>> {
+    use crate::mass::integrator::properties::region_material;
     use crate::query::face::p1::{probe, widest_tolerance};
+    use crate::topology::face::p1::find_if_rectangular_trim;
     if !slack.is_finite() || slack < 0.0 {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
     }
-    // The boxes and shapes while the B-rep is still readable, as above. A face without a box
-    // is never ruled out; one without a shape never answers.
+    // The boxes and shapes while the B-rep is still readable, as above.
     let mut near = Vec::new();
-    for face in faces {
+    for &face in faces {
         k.check_cancelled(OP)?;
-        let made = Shape::new(k, &(id, &*brep), &[], &[(id, *face)], &[], &[]);
+        let key_of = |entity| crate::topology::brep::p3::topology_ref(0, entity);
+        let trim = probe(find_if_rectangular_trim(k, brep, face, &key_of))?;
+        let [up, down] = probe(crate::topology::face::p2::face_side_regions(brep, face))?
+            .unwrap_or_default()
+            .map(|r| r.and_then(|r| region_material(brep, r).ok()));
+        let made = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[]);
         #[cfg(test)]
         let made = forced::on_shape(near.len(), made);
-        let held = probe(whole_face_box(k, brep, *face))?.filter(Extent3d::is_defined);
-        let held = match (held, probe(widest_tolerance(brep, *face))?) {
+        let held = probe(whole_face_box(k, brep, face))?.filter(Extent3d::is_defined);
+        let held = match (held, probe(widest_tolerance(brep, face))?) {
             (Some(mut held), Some(tol)) => {
                 held.expand_absolute(tol);
                 Some(held)
             }
             _ => None,
         };
-        near.push((*face, probe(made)?, held));
+        near.push(NearFace {
+            face,
+            shape: probe(made)?,
+            held,
+            rectangle: trim.filter(|t| t.rectangular).map(|t| t.uv_domain),
+            sides: [up, down],
+        });
     }
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
@@ -2037,10 +2107,10 @@ pub fn nearest_face_distances(
         // the index only names the pair for a forced failure in this module's tests
         #[cfg(not(test))]
         let _ = j;
-        let Some((face, Some(shape), _)) = near.get(at) else {
+        let Some((n, shape)) = near.get(at).and_then(|n| Some((n, n.shape.as_ref()?))) else {
             return Ok(FaceAnswer::Missing);
         };
-        let solved = face_point_solution(k, shape, &objects, (id, *face), p, known);
+        let solved = face_point_solution(k, shape, &objects, (id, n.face), p, known);
         #[cfg(test)]
         let solved = forced::on_solve(at, j, solved);
         let found = match probe(solved)? {
@@ -2062,15 +2132,15 @@ pub fn nearest_face_distances(
     for (j, &p) in points.iter().enumerate() {
         k.check_cancelled(OP)?;
         let mut best: Nearest = None;
-        if let (Some(uv), Some((face, _, _))) = (start, near.get(last)) {
-            let found = face_point_near(k, &objects, (id, *face), p, uv);
+        if let (Some(uv), Some(n)) = (start, near.get(last)) {
+            let found = face_point_near(k, &objects, (id, n.face), n.rectangle, p, uv);
             if let Some((d, uv)) = probe(found)?.flatten() {
                 best = Some((d, last, Some(uv)));
             }
         }
         let at_box = Extent3d::from_point(p);
         let to_box = |at: usize| {
-            let held = near.get(at).and_then(|(_, _, held)| held.as_ref());
+            let held = near.get(at).and_then(|n| n.held.as_ref());
             held.map_or(0.0, |x| at_box.min_distance(x))
         };
         let least = |best: Nearest| best.map_or(f64::INFINITY, |(d, _, _)| d);
@@ -2104,13 +2174,21 @@ pub fn nearest_face_distances(
                 ask(at, gap, &mut best)?;
             }
         }
+        let zone = crate::geom::tol::ZONE_TOL_3D;
+        let mut material = None;
         // (a point on an edge has no parameters of its own: the face's last ones stay near)
-        if let Some((_, at, uv)) = best {
+        if let Some((d, at, uv)) = best {
+            if let (Some(uv), Some(n), true) = (uv, near.get(at), d > zone && slack <= zone) {
+                material = probe(material_beside(k, &objects, id, n, uv, p))?.flatten();
+            }
             start = uv.or(start.filter(|_| at == last));
             last = at;
         }
         let known = unanswered >= least(best) - slack;
-        out.push(best.filter(|_| known).map(|(d, _, _)| d));
+        out.push(
+            best.filter(|_| known)
+                .map(|(distance, _, _)| NearestFace { distance, material }),
+        );
     }
     Ok(out)
 }
@@ -4003,15 +4081,19 @@ mod tests {
         ];
         let got = nearest_face_distances(&mut k, &mut b, id, &faces, &points, 0.0).unwrap();
         for (p, d) in points.iter().zip(&got) {
-            let (d, want) = (d.unwrap(), exact(*p));
+            let (d, want) = (d.unwrap().distance, exact(*p));
             assert!(
                 (d - want).abs() < 1e-9 * want.max(1.0),
                 "{p:?}: {d}, not {want}"
             );
         }
+        // in the box or not, but for the points off its edges and corners and the one on its corner
+        let told: Vec<Option<bool>> = got.iter().map(|d| d.unwrap().material).collect();
+        let (out, within) = (Some(false), Some(true));
+        assert_eq!(told, [out, None, None, within, within, out, None]);
         let loose = nearest_face_distances(&mut k, &mut b, id, &faces, &points, 1.0).unwrap();
         for (p, d) in points.iter().zip(&loose) {
-            let (d, want) = (d.unwrap(), exact(*p));
+            let (d, want) = (d.unwrap().distance, exact(*p));
             assert!(
                 (want - 1e-9..=want + 1.0 + 1e-9).contains(&d),
                 "{p:?}: {d}, not {want}"
@@ -4023,7 +4105,10 @@ mod tests {
         forced::take_solves();
         let on = nearest_face_distances(&mut k, &mut b, id, &faces, &top, 1e-6).unwrap();
         let solves = forced::take_solves();
-        assert!(on.iter().all(|d| d.is_some_and(|d| d < 1e-9)), "{on:?}");
+        assert!(
+            on.iter().all(|d| d.is_some_and(|d| d.distance < 1e-9)),
+            "{on:?}"
+        );
         assert!(
             (1..=6).contains(&solves),
             "{solves} solves of 100 points on one face"
@@ -4034,7 +4119,10 @@ mod tests {
             let first = forced::take_solves();
             let got = nearest_face_distances(&mut k, &mut b, id, &faces, &by_front, slack).unwrap();
             let second = forced::take_solves() - first;
-            assert!((got[1].unwrap() - want).abs() < 1e-9, "{slack}: {got:?}");
+            assert!(
+                (got[1].unwrap().distance - want).abs() < 1e-9,
+                "{slack}: {got:?}"
+            );
             assert_eq!(second <= 1, slack == 1.0, "{slack}: {second} solves");
         }
         for slack in [-1.0, f64::NAN, f64::INFINITY] {
@@ -4063,7 +4151,8 @@ mod tests {
         let points = [over, under];
         let mut ask =
             |faces: &[FaceId]| nearest_face_distances(&mut k, &mut b, id, faces, &points, 0.0);
-        let near = |d: Option<f64>, want: f64| d.is_some_and(|d| (d - want).abs() < 1e-9);
+        let near =
+            |d: Option<NearestFace>, want: f64| d.is_some_and(|d| (d.distance - want).abs() < 1e-9);
         let all = ask(&faces).unwrap();
         assert!(near(all[0], 3.0) && near(all[1], 2.0), "{all:?}");
         let failed = || SolidError::sm_err("forced");
@@ -4151,7 +4240,7 @@ mod tests {
         assert!(gap(face_reach_box(&k, &b, faces[1]).unwrap()) > 0.5);
         let id = BrepId::from_index(0);
         let got = nearest_face_distances(&mut k, &mut b, id, &faces, &[top], 0.0).unwrap();
-        assert!(got[0].is_some_and(|d| d < 1e-6), "{got:?}");
+        assert!(got[0].is_some_and(|d| d.distance < 1e-6), "{got:?}");
     }
 
     /// Each pair of [`faces_closest_distances_within`] answers as

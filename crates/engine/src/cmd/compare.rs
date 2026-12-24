@@ -251,6 +251,7 @@ impl Surface<'_> {
                         area: p.area,
                         face: u32::try_from(p.face).unwrap_or(u32::MAX),
                         distance: f64::NAN,
+                        inside: None,
                     })
                     .collect();
                 Ok(Some((made.spacing, samples, made.unsampled.len())))
@@ -260,9 +261,9 @@ impl Surface<'_> {
     }
 
     /// The distance from each of `points` to this surface (on a mesh body, at most `cap`; on a
-    /// B-rep, exact to [`DISTANCE_SLACK`]), NaN where the kernel cannot measure it; `None` once
-    /// cancelled.
-    fn distances(&self, points: &[Vec3], cap: f64) -> Result<Option<Vec<f64>>> {
+    /// B-rep, exact to [`DISTANCE_SLACK`]), NaN where the kernel cannot measure it, and whether it
+    /// lies in the body, where a B-rep's nearest face tells that; `None` once cancelled.
+    fn distances(&self, points: &[Vec3], cap: f64) -> Result<Option<Vec<(f64, Option<bool>)>>> {
         if let Some(m) = &self.mesh_body {
             let tree = m.tree();
             let mut out = Vec::with_capacity(points.len());
@@ -270,14 +271,15 @@ impl Surface<'_> {
                 if caller_cancelled() {
                     return Ok(None);
                 }
-                out.extend(chunk.iter().map(|p| tree.nearest(*p).map_or(cap, |(d, _)| d.min(cap))));
+                out.extend(chunk.iter().map(|p| (tree.nearest(*p).map_or(cap, |(d, _)| d.min(cap)), None)));
             }
             return Ok(Some(out));
         }
         match self.body.surface_distances(points, DISTANCE_SLACK) {
             // A query a cancel stopped is the cancel, not a failure of the body.
             _ if caller_cancelled() => Ok(None),
-            Ok(found) => Ok(Some(found.into_iter().map(|d| d.unwrap_or(f64::NAN)).collect())),
+            // (a B-rep that is not closed encloses nothing, as [`Surface::inside`] says)
+            Ok(found) => Ok(Some(found.into_iter().map(|d| d.map_or((f64::NAN, None), |(d, side)| (d, side.filter(|_| self.closed)))).collect())),
             Err(e) => Err(e.into()),
         }
     }
@@ -766,7 +768,7 @@ fn compare_surfaces(cmd: &str, bodies: [(&String, &Surface<'_>); 2], o: &Compare
     for (((samples, d), lost), (name, _)) in [&mut sa, &mut sb].into_iter().zip(measured).zip(&mut unmeasured).zip([b, a]) {
         let d = d.ok_or_else(|| bad(cmd, format!("`{name}`: measuring distances to it failed")))?;
         let Some(d) = d.map_err(|e| bad(cmd, format!("`{name}`: measuring distances to it failed: {e}")))? else { return Ok(None) };
-        samples.iter_mut().zip(d).for_each(|(s, d)| s.distance = d);
+        samples.iter_mut().zip(d).for_each(|(s, (d, side))| (s.distance, s.inside) = (d, side));
         let read = samples.len();
         samples.retain(|s| !s.distance.is_nan());
         *lost = read - samples.len();

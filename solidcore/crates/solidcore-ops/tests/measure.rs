@@ -507,7 +507,8 @@ fn a_batch_of_face_distances_matches_one_face_at_a_time_within_its_reach() {
 
 /// `surface_distances` on a cylinder of radius 6 from z = 0 to 4, at 15° steps: a point at radius
 /// r and height z beside its wall is |r - 6| away (inside, unless an end is nearer), one over an
-/// end within its disc |z| or |z - 4|, and one past both the root of the two squares. A stop ends
+/// end within its disc |z| or |z - 4|, and one past both the root of the two squares. Each knows
+/// its side, but the points on the wall and those off the rim. A stop ends
 /// the call as one, and an argument that is no length or point is refused.
 #[test]
 fn surface_distances_to_a_cylinder_are_its_closed_form() {
@@ -535,11 +536,14 @@ fn surface_distances_to_a_cylinder_are_its_closed_form() {
     let got = b.surface_distances(&order, &points, 0.0).unwrap();
     assert_eq!(got.len(), points.len());
     for ((p, d), want) in points.iter().zip(&got).zip(&want) {
-        let d = d.unwrap();
+        let (d, material) = d.unwrap();
         assert!(
             (d - want).abs() < 1e-9 * want.max(1.0),
             "{p:?}: {d}, not {want}"
         );
+        let (r, over) = (p[0].hypot(p[1]), !(0.0..=4.0).contains(&p[2]));
+        let told = !(d < 1e-6 || (r > 6.0 && over));
+        assert_eq!(material, told.then_some(r < 6.0 && !over), "{p:?}");
     }
     // with a slack, points along a face are followed from one to the next: across the top end and
     // off it past its round edge, still over the square its plane is made on
@@ -549,14 +553,14 @@ fn surface_distances_to_a_cylinder_are_its_closed_form() {
     for (p, d) in points.iter().zip(&got) {
         let past = (p[0].hypot(p[1]) - 6.0).max(0.0);
         let want = past.hypot(p[2] - 4.0);
-        let d = d.unwrap();
+        let (d, _) = d.unwrap();
         assert!(
             (-1e-9..=1e-6).contains(&(d - want)),
             "{p:?}: {d}, not {want}"
         );
     }
     assert!(b.surface_distances(&order, &[], 0.0).unwrap().is_empty());
-    let argument = |r: Result<Vec<Option<f64>>, Error>| matches!(r, Err(Error::Argument));
+    let argument = |r: Result<Vec<_>, Error>| matches!(r, Err(Error::Argument));
     for slack in [-1.0, f64::NAN, f64::INFINITY] {
         assert!(
             argument(b.surface_distances(&order, &points, slack)),

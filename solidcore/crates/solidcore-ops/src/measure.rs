@@ -71,6 +71,7 @@ impl Answer for [f64; 3] {}
 impl Answer for Vec<[f64; 3]> {}
 impl Answer for Vec<Option<f64>> {}
 impl Answer for Vec<Option<bool>> {}
+impl Answer for Vec<Option<(f64, Option<bool>)>> {}
 impl Answer for Vec<Option<Result<FaceCentroid>>> {}
 impl Answer for Vec<Vec<Option<f64>>> {}
 impl Answer for Vec<Result<PointClass>> {}
@@ -2242,7 +2243,8 @@ impl Body {
     /// for many points at once, neighbours one after the other (a face's samples,
     /// [`Body::area_samples`]), each solved on the few faces that can be the nearest. `None` for a
     /// point whose nearest face is not known, as no face answers or one that may be nearer does
-    /// not. One kernel call.
+    /// not. With each distance, whether the point lies in the material, where its nearest face
+    /// tells it (not off an edge, say). One kernel call.
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a `slack` that is not finite and
@@ -2253,7 +2255,7 @@ impl Body {
         order: &Order,
         points: &[[f64; 3]],
         slack: f64,
-    ) -> Result<Vec<Option<f64>>> {
+    ) -> Result<Vec<Option<(f64, Option<bool>)>>> {
         if !(slack.is_finite() && slack >= 0.0) {
             return Err(Error::Argument);
         }
@@ -2265,7 +2267,12 @@ impl Body {
             .map(|p| point(*p))
             .collect::<Result<Vec<_>>>()?;
         with_body("surface_distances", self, |k, b| {
-            q::nearest_face_distances(k, b, BrepId::from_index(0), &faces, &points, slack)
+            let id = BrepId::from_index(0);
+            let near = q::nearest_face_distances(k, b, id, &faces, &points, slack)?;
+            Ok(near
+                .into_iter()
+                .map(|n| n.map(|n| (n.distance, n.material)))
+                .collect())
         })
     }
 

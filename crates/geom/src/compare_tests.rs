@@ -202,7 +202,7 @@ fn compare_samples_find_the_material_only_one_body_has() {
         for i in 0..n[0] {
             for j in 0..n[1] {
                 let point = from + u * ((i as f64 + 0.5) * 0.25) + v * ((j as f64 + 0.5) * 0.25);
-                out.push(Sample { point, area: 0.0625, face, distance: distance(point) });
+                out.push(Sample { point, area: 0.0625, face, distance: distance(point), inside: None });
             }
         }
         out
@@ -241,6 +241,10 @@ fn compare_samples_find_the_material_only_one_body_has() {
     let untold = |_: bool, at: &[Vec3], _: &[f64]| Some(vec![None; at.len()]);
     let c = compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &untold).unwrap();
     assert_eq!((c.regions.len(), c.unlisted, c.unplaced, c.a_to_b.max), (0, 0, 64 + 64 + 256, 2.0));
+    // Points whose measure told their side are not asked about: with `a`'s told, `b`'s 320 are.
+    let told: Vec<Sample> = a.iter().map(|s| Sample { inside: Some(false), ..*s }).collect();
+    let c = compare_samples(&told, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &untold).unwrap();
+    assert_eq!((c.regions.len(), c.regions[0].side, c.unplaced), (1, Side::OnlyInA, 64 + 256));
     // A classification that gives up stops the comparison.
     assert!(compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &|_, _, _| None).is_none());
 }
