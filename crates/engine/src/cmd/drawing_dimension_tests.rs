@@ -1727,7 +1727,7 @@ fn a_cylinders_diameter_is_read_between_its_silhouettes() {
         (cylinder(json!(on_fillet)), "isn't a whole cylinder in this view"),
         (cylinder(json!([23, 20, 15])), "the cylinder is seen end-on in this view"),
         (cylinder(json!([200, 200, 200])), "no face at [200, 200, 200]"),
-        (cylinder(json!({"body": "Box", "index": 9999})), "body `Box` has no face 9999"),
+        (cylinder(json!({"body": "Box", "index": 9999})), "body `Box` has no face 10000 (index 9999)"),
         (cylinder(json!({"body": "Box"})), "a face is a point on it"),
         (cylinder(json!({"body": 7, "index": 0})), "a face's `body` is its name"),
     ];
@@ -1940,7 +1940,10 @@ fn an_outline_on_the_sheet_reads_its_cylinder_and_side() {
     assert_eq!(left.sides(&right), Some([Far, Far]));
     assert_eq!(right.sides(&left), Some([Far, Far]));
     assert_eq!(left.sides(&boss), Some([Far, Near]));
-    assert_eq!(left.sides(&left), None, "one cylinder's axis is one line with itself");
+    // On one axis the sides are named by the way across it (as two walls of a bore are), so an outline
+    // with itself is near one way and far the other: one line, no distance apart.
+    let [a, b] = left.sides(&left).expect("an outline with itself names its sides");
+    assert_ne!(a, b, "one silhouette with itself");
 
     let at = Vec2::new(160.0, 143.0);
     for (body, face, path, at) in [
@@ -2671,6 +2674,75 @@ fn a_dimension_to_a_rims_outermost_point_keeps_its_direction() {
     assert_eq!(read["record"]["kind"]["baseline"]["targets"][2]["extreme"], json!("low"), "{read}");
 }
 
+/// A dimension to a disc's outermost point keeps its number when its view is reversed (#36404).
+/// A disc of radius 50 at the origin, and a plate from x = 100: the gap is 100 - 50 = 50, and it is
+/// 50 from behind, and from above with the paper turned half round, where the dimension runs the
+/// other way over the same point. Two discs, radius 20 at x = 0 and radius 10 at x = 100, are
+/// 100 - 20 - 10 = 70 apart, and 100 + 20 - 10 = 110 from the far side of the first to the near side
+/// of the second, from either way. Seen from the right the measure is square to the one picked, and
+/// neither side of the rim is the point: it says so.
+#[test]
+fn a_dimension_to_an_outermost_point_keeps_its_number_when_its_view_is_reversed() {
+    let turn = |s: &mut Session, view: u64, to: Value| run(s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"view": to}}));
+    let half_round = json!({"direction": [0, 0, -1], "up": [0, -1, 0]});
+    for (from, reversed) in [(NamedView::Front, json!("back")), (NamedView::Top, half_round)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [100, -30, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "operation": "new", "body_name": "Disc", "name": "Disc1"}));
+        let (mut s, view) = drawn_from(s, from);
+        let gap = add(&mut s, view, json!({"linear": {"a": [50, 0, 10], "b": [100, -30, 10], "direction": "horizontal"}}));
+        reads(&gap, 50.0, "50.00");
+        turn(&mut s, view, reversed);
+        reads(&run(&mut s, INSPECT, json!({"dimension": gap["dimension"]})), 50.0, "50.00");
+        turn(&mut s, view, json!("right"));
+        let read = run(&mut s, INSPECT, json!({"dimension": gap["dimension"]}));
+        assert_eq!(read["status"].as_str(), Some("unmeasurable"), "{read}");
+        assert!(read["why"].as_str().is_some_and(|why| why.contains("square to the one measured now")), "{read}");
+        // With the disc gone the reference is lost, whichever way the view stands, so it can be repaired.
+        let drawing = ids::encode(s.drawing("test").unwrap().id);
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "timeline.delete", json!({"feature": "Disc1"}));
+        run(&mut s, "drawing.open", json!({"drawing": drawing}));
+        assert_eq!(run(&mut s, INSPECT, json!({"dimension": gap["dimension"]}))["status"].as_str(), Some("lost"));
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Large"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "base": [100, 0, 0], "operation": "new", "body_name": "Small"}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+    let across = |s: &mut Session, a: f64| add(s, view, json!({"linear": {"a": [a, 0, 10], "b": [90, 0, 10], "direction": "horizontal"}}));
+    let (near, far) = (across(&mut s, 20.0), across(&mut s, -20.0));
+    for way in ["front", "back"] {
+        turn(&mut s, view, json!(way));
+        reads(&run(&mut s, INSPECT, json!({"dimension": near["dimension"]})), 70.0, "70.00");
+        reads(&run(&mut s, INSPECT, json!({"dimension": far["dimension"]})), 110.0, "110.00");
+    }
+}
+
+/// In a tilted view the direction measured also runs along the disc's axis; that part says nothing
+/// about the side of the circle (#36404). A disc of radius 50 at the origin, seen from a corner:
+/// upwards on the paper is (1, 1, 2)/sqrt(6), whose point of the rim is 50 (1, 1, 0)/sqrt(2). From
+/// the opposite corner upwards is (-1, -1, 2)/sqrt(6), and the same point is measured to the
+/// plate's corner (100, -30, 10): |(100 - 35.355) (-1) + (-30 - 35.355) (-1)|/sqrt(6) = 0.290.
+#[test]
+fn an_outermost_point_keeps_its_side_when_a_tilted_view_is_turned_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [100, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "operation": "new", "body_name": "Disc"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let turn = |s: &mut Session, x: f64| {
+        run(s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"view": {"direction": [x, x, -1.0], "up": [x / 2.0, x / 2.0, 1.0]}}}));
+    };
+    turn(&mut s, 1.0);
+    let r = 50.0 / 2.0_f64.sqrt();
+    let up = add(&mut s, view, json!({"linear": {"a": [r, r, 10], "b": [100, -30, 10], "direction": "vertical"}}));
+    let away = ((100.0 - r) + (-30.0 - r)).abs() / 6.0_f64.sqrt();
+    let value = |s: &mut Session| run(s, INSPECT, json!({"dimension": up["dimension"]}))["value"].as_f64().unwrap();
+    assert!((value(&mut s) - away).abs() < 1e-6);
+    turn(&mut s, -1.0);
+    assert!((value(&mut s) - away).abs() < 1e-6, "{} is not {away}", value(&mut s));
+}
+
 /// When the rim no longer reaches its outermost point the dimension says so (#28247): a ring's
 /// outer rim saved at its left, x = -50, then a 15 x 10 notch cut through the ring's left side
 /// from x = -60 to -45, so the rim stops short of x = -50. The dimension reads as unmeasurable.
@@ -3397,6 +3469,7 @@ fn each_slot_reaches_its_own_reference() {
             centre: false,
             end_of_first: None,
             extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         })
     };
@@ -7361,6 +7434,172 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
     }
 }
 
+/// A flanged bush cut through its axis (#33758): a shaft Ø30 x 40 on a flange Ø60 x 8, a Ø12 bore
+/// through both, and four Ø9 bolt holes on a Ø45 circle at 45°, so the cut misses them. Its top view
+/// is at 1:1 and the full section A-A through the axis is placed with its centre at (280, 145): the
+/// cut half spans x -30..30 and z 0..40, so paper x is 280 + x and paper y is 125 + z. The session,
+/// the section's id and the sheet's id.
+fn sectioned_bush() -> (Session, u64, u64) {
+    sectioned_bush_at(0.0)
+}
+
+/// [`sectioned_bush`] with its cutting line at `y` (0: through the axis), across the top view.
+fn sectioned_bush_at(y: f64) -> (Session, u64, u64) {
+    let mut s = Session::default();
+    let cylinder = |s: &mut Session, radius: f64, height: f64, base: [f64; 3], operation: &str| {
+        let mut p = json!({"radius": radius, "height": height, "base": base, "axis": "Z", "operation": operation});
+        if operation == "new" {
+            p["body_name"] = json!("Bush");
+        } else {
+            p["targets"] = json!(["Bush"]);
+        }
+        run(s, "solid.cylinder", p);
+    };
+    cylinder(&mut s, 15.0, 40.0, [0.0, 0.0, 0.0], "new");
+    cylinder(&mut s, 30.0, 8.0, [0.0, 0.0, 0.0], "join");
+    cylinder(&mut s, 6.0, 42.0, [0.0, 0.0, -1.0], "cut");
+    let on_circle = 22.5 * std::f64::consts::FRAC_1_SQRT_2;
+    for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+        cylinder(&mut s, 4.5, 10.0, [x * on_circle, y * on_circle, -1.0], "cut");
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [100.0, 230.0]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": top["view"], "line": {"kind": "full", "points": [[-40.0, y], [40.0, y]], "arrows": "left"}, "place": {"at": [280.0, 145.0]}}),
+    );
+    (s, ids::decode(section["view"].as_str().unwrap()).unwrap(), sheet)
+}
+
+/// A line clicked on a section view names the part's own face or edge, the one drawn under the
+/// pointer, as the Dimension tool sends it (#33758): the view draws the cut half, whose edges and
+/// faces are numbered afresh, but every command reads a pick on the whole part. The bore's two
+/// walls are the bore's outline (Ø12), the shaft's and the flange's are theirs (Ø30, Ø60), and the
+/// flange's top, seen edge-on, is the flange's rim, 60 long on paper. Before the fix the cut half's
+/// numbers named other edges of the part: a bolt hole the section doesn't show (Ø9.00), or a line
+/// not clicked.
+#[test]
+fn a_section_views_lines_name_the_parts_own_faces_and_edges() {
+    let (mut s, section, sheet) = sectioned_bush();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        let hit = crate::drawing_scene::line_at(s, sheet, Vec2::new(x, y), 0.5).unwrap().unwrap_or_else(|| panic!("nothing at ({x}, {y})"));
+        assert_eq!((hit.view, hit.body.body.as_str()), (section, "Bush"), "({x}, {y})");
+        hit.source
+    };
+    let named = |index: usize| json!({"body": "Bush", "index": index, "path": []});
+    for (walls, value, text) in [([274.0, 286.0], 12.0, "Ø12.00"), ([265.0, 295.0], 30.0, "Ø30.00")] {
+        for x in walls {
+            let solidcraft_kernel::hlr::Source::Silhouette { face } = pick(&mut s, x, 155.0) else {
+                panic!("the wall at x = {x} isn't its surface's outline: {:?}", pick(&mut s, x, 155.0))
+            };
+            reads(&add(&mut s, section, json!({"cylinder": {"face": named(face)}})), value, text);
+        }
+    }
+    for x in [250.0, 310.0] {
+        let solidcraft_kernel::hlr::Source::Silhouette { face } = pick(&mut s, x, 129.0) else { panic!("the flange's wall at x = {x}") };
+        reads(&add(&mut s, section, json!({"cylinder": {"face": named(face)}})), 60.0, "Ø60.00");
+    }
+    let solidcraft_kernel::hlr::Source::Edge { edge, .. } = pick(&mut s, 302.0, 133.0) else { panic!("the flange's top isn't an edge") };
+    reads(&add(&mut s, section, json!({"length": {"edge": named(edge)}})), 60.0, "60.00");
+}
+
+/// An edge the cut leaves whole, behind it, names the part's edge whole (#33758; adapted from
+/// @anonymouze's test in 45f5d81650): a 10 mm boss on the back of a plate, off the cut, its top edge
+/// seen 10 above the section's centre, is the plate's edge at z = 20 from end to end.
+#[test]
+fn an_edge_the_cut_leaves_whole_names_the_parts_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [-20, -10, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 10, "corner": [-5, 5, 10], "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let top =
+        run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [80.0, 150.0]}))["view"]
+            .clone();
+    // Its arrows keep the side the boss is on.
+    let line = json!({"kind": "full", "points": [[-40.0, 0.0], [40.0, 0.0]], "arrows": "left"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": top, "line": line}))["view"].clone();
+    let view = ids::decode(section.as_str().unwrap()).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let centre = crate::drawing_scene::views_on(&s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == view).map(|(.., c)| c).unwrap();
+    let hit = crate::drawing_scene::line_at(&mut s, sheet, centre + Vec2::new(0.0, 10.0), 0.3).unwrap().unwrap();
+    let solidcraft_kernel::hlr::Source::Edge { edge, .. } = hit.source else { panic!("an edge: {hit:?}") };
+    let model = EdgePick::Index { body: "Plate".into(), index: edge };
+    let ends = s.doc.edge_line(&s.model, &model, &[]).unwrap();
+    assert!(ends.iter().all(|p| (p.z - 20.0).abs() < 1e-9) && (ends[0].x - ends[1].x).abs() > 9.0, "{ends:?}");
+}
+
+/// Every line a click finds on the section names an edge of the part that is drawn there, or the
+/// outline of a cylinder of the part that is drawn there (#33758). A grid of clicks 1 mm apart over
+/// the whole view: each edge picked, and each cylinder's silhouette picked, passes within the click's
+/// reach once projected on the section's plane. Cut through the axis, and 4 mm off it, where the cut
+/// crosses the bore and the shaft inside their outlines: there a cut line is no outline. The holes
+/// the cut misses are never named away from where they are drawn.
+#[test]
+fn every_line_clicked_on_a_section_is_drawn_where_it_was_clicked() {
+    for y in [0.0, 4.0] {
+        lines_clicked_on_a_section_are_drawn_there(y);
+    }
+}
+
+fn lines_clicked_on_a_section_are_drawn_there(y: f64) {
+    use cad_geom::vec_geom::Vec3Geom;
+    let (mut s, section, sheet) = sectioned_bush_at(y);
+    assert!(crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(302.0, 133.0), 0.5).unwrap().is_some(), "the flange's top isn't picked");
+    let state = s.model.state();
+    let edges = state.body("Bush").unwrap().mesh().edges.clone();
+    let (mut on_edges, mut on_outlines) = (0, 0);
+    for i in 0..=60 {
+        for j in 0..=40 {
+            let at = Vec2::new(250.0 + f64::from(i), 125.0 + f64::from(j));
+            let Some(hit) = crate::drawing_scene::line_shown_at(&mut s, sheet, at, 0.5).unwrap() else { continue };
+            // On the section's plane: x across, z up, the cut at y = 0.
+            let model = Vec3::new(at.x - 280.0, 0.0, at.y - 125.0);
+            match hit.source {
+                solidcraft_kernel::hlr::Source::Edge { edge, .. } => {
+                    let line = edges.get(edge).unwrap_or_else(|| panic!("{at:?}: the part has no edge {edge}"));
+                    let off = line
+                        .windows(2)
+                        .map(|w| model.dist_to_segment(Vec3::new(w[0].x, 0.0, w[0].z), Vec3::new(w[1].x, 0.0, w[1].z)))
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(off < 0.6, "{at:?} names edge {edge}, {off} mm away on the section's plane (cut at y = {y})");
+                    on_edges += 1;
+                }
+                solidcraft_kernel::hlr::Source::Silhouette { face } => {
+                    let read =
+                        outline(&s, section, "Bush", face, &[], at).unwrap_or_else(|| panic!("{at:?} names face {face}, no cylinder of the part"));
+                    let c = read.seen.cylinder;
+                    let on = c.origin + read.way * c.radius;
+                    let (on, along) = (Vec3::new(on.x, 0.0, on.z), Vec3::new(c.axis.x, 0.0, c.axis.z) * 100.0);
+                    let off = model.dist_to_segment(on - along, on + along);
+                    assert!(off < 0.6, "{at:?} names the outline of face {face}, {off} mm away on the section's plane (cut at y = {y})");
+                    on_outlines += 1;
+                }
+            }
+        }
+    }
+    // Off the axis every outline is behind the cut face: only the cut through the axis shows them.
+    assert!(on_edges > 20 && (y != 0.0 || on_outlines > 20), "cut at y = {y}: {on_edges} edges and {on_outlines} outlines clicked");
+}
+
+/// A section's lines are named on the part once per cut, as the cut is made, never per pick
+/// (#33758): once the view is drawn, a hundred picks over it, with and without drawing, read the
+/// cut's history no more.
+#[test]
+fn a_sections_part_names_are_read_once_per_cut_not_per_pick() {
+    let (mut s, _, sheet) = sectioned_bush();
+    assert!(crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(274.0, 155.0), 0.5).unwrap().is_some());
+    assert!(crate::drawing_view::part_names_made::take() >= 1, "the cut was named");
+    for i in 0..50 {
+        let at = Vec2::new(250.0 + 1.2 * f64::from(i), 155.0);
+        crate::drawing_scene::line_at(&mut s, sheet, at, 0.5).unwrap();
+        crate::drawing_scene::line_shown_at(&mut s, sheet, at, 0.5).unwrap();
+    }
+    assert_eq!(crate::drawing_view::part_names_made::take(), 0, "no pick read it again");
+}
+
 /// A step: the 80 x 40 x 30 box with a 40 x 40 x 30 block joined on top of its left half, as in
 /// `an_l_shapes_inner_edges_take_the_open_side`. From the front at 1:1 its outline (x 0 to 80, z 0 to
 /// 60) has its middle on the view's centre (200, 150), so a point (x, z) is at (160 + x, 120 + z): the
@@ -8288,4 +8527,216 @@ fn a_crossing_the_section_draws_wins_over_a_corner_hidden_bodies_share() {
     let wall = wall_past_hidden_boxes(&[[15.0, 0.0, 0.0], [10.0, -5.0, -5.0]]);
     assert_eq!(wall["record"]["kind"]["linear"]["b"]["crossing"]["edge"]["body"], json!("Tube"), "{wall}");
     assert!((wall["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{wall}");
+}
+
+/// A doorstop seen from the front: a block 40 wide and 30 high with a half-round top of radius 20,
+/// centred 30 up at x = 20, and a hole of radius `R` = 5 through it at that centre.
+fn doorstop() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "R", "expression": "5", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 30, "body_name": "Stop"}));
+    let top = json!({"radius": 20, "height": 10, "base": [20, 0, 30], "axis": "Y", "operation": "join", "targets": ["Stop"]});
+    run(&mut s, "solid.cylinder", top);
+    let hole = json!({"radius": "R", "height": 12, "base": [20, -1, 30], "axis": "Y", "operation": "cut", "targets": ["Stop"]});
+    run(&mut s, "solid.cylinder", hole);
+    drawn_from_the_front(s)
+}
+
+/// The index of the doorstop's edge on its front face whose every point passes `on`.
+fn stop_edge(s: &Session, on: impl Fn(Vec3) -> bool) -> usize {
+    let state = s.model.state();
+    let mesh = state.body("Stop").unwrap().mesh();
+    mesh.edges.iter().position(|line| line.iter().all(|p| p.y.abs() < 1e-9 && on(*p))).unwrap()
+}
+
+/// The sides of a round edge a dimension can end on (#35223), found from the picked edge: from the
+/// bottom edge to the half-round top the centre reads 30 and the far side 30 + 20 = 50, and the near
+/// side, z = 10, isn't on the arc. To the hole the near side reads 30 - 5 = 25, the centre 30 and the
+/// far side 30 + 5 = 35; with `R` changed to 8 they read 22, 30 and 38.
+#[test]
+fn a_round_edges_near_and_far_sides_are_dimensioned_to() {
+    let (mut s, front) = doorstop();
+    let up = Vec2::new(0.0, 1.0);
+    let from_top_centre = |p: Vec3, radius: f64| (p.dist(Vec3::new(20.0, 0.0, 30.0)) - radius).abs() < 1e-6;
+    // The half-round top is two edges, met where the cylinder's halves join, at (3.6, 41.5) from
+    // the front: the one to the right of there is the one that reaches the top, x = 20.
+    let arc = stop_edge(&s, |p| from_top_centre(p, 20.0) && p.z > 30.0 - 1e-9 && p.x > 3.0);
+    let hole = stop_edge(&s, |p| from_top_centre(p, 5.0));
+    let bottom = stop_edge(&s, |p| p.z.abs() < 1e-9);
+    let side = |s: &Session, edge: usize, high: bool| picked_extreme(s, front, "Stop", edge, &[], up, high);
+    assert!(side(&s, arc, true).unwrap().dist(Vec3::new(20.0, 0.0, 50.0)) < 1e-9);
+    assert_eq!(side(&s, arc, false), None, "the arc doesn't reach its circle's lowest point");
+    assert!(side(&s, hole, false).unwrap().dist(Vec3::new(20.0, 0.0, 25.0)) < 1e-9);
+    assert!(side(&s, hole, true).unwrap().dist(Vec3::new(20.0, 0.0, 35.0)) < 1e-9);
+    assert!(picked_face_across(&s, front, "Stop", bottom, &[], up).is_some(), "the bottom face");
+    assert_eq!(picked_face_across(&s, front, "Stop", bottom, &[], Vec2::new(1.0, 0.0)), None, "no face beside it is square to x");
+
+    let to = |s: &mut Session, a: Value| add(s, front, json!({"linear": {"a": a, "b": [0, 0, 0], "direction": "vertical"}}));
+    let point = |p: Vec3| json!([p.x, p.y, p.z]);
+    let centre = |edge: usize| json!({"centre": {"body": "Stop", "index": edge}});
+    let top_centre = to(&mut s, centre(arc));
+    reads_about(&top_centre, 30.0);
+    let overall = point(side(&s, arc, true).unwrap());
+    let overall = to(&mut s, overall);
+    reads_about(&overall, 50.0);
+    let near = point(side(&s, hole, false).unwrap());
+    let near = to(&mut s, near);
+    reads_about(&near, 25.0);
+    let middle = to(&mut s, centre(hole));
+    reads_about(&middle, 30.0);
+    let far = point(side(&s, hole, true).unwrap());
+    let far = to(&mut s, far);
+    reads_about(&far, 35.0);
+
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "R", "expression": "8"}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    for (added, value) in [(&near, 22.0), (&middle, 30.0), (&far, 38.0), (&overall, 50.0), (&top_centre, 30.0)] {
+        reads_about(&run(&mut s, INSPECT, json!({"dimension": added["dimension"]})), value);
+    }
+}
+
+/// The indices of `Stop`'s edges on its front face along the circle of radius 20 about (20, 0, 30),
+/// above that centre.
+fn top_arcs(s: &Session) -> Vec<usize> {
+    let state = s.model.state();
+    let mesh = state.body("Stop").unwrap().mesh();
+    let on = |p: &Vec3| p.y.abs() < 1e-9 && p.z > 30.0 - 1e-9 && (p.dist(Vec3::new(20.0, 0.0, 30.0)) - 20.0).abs() < 1e-6;
+    (0..mesh.edges.len()).filter(|&i| mesh.edges[i].iter().all(on)).collect()
+}
+
+/// The least and the greatest x of edge `edge` of `Stop`.
+fn x_range(s: &Session, edge: usize) -> [f64; 2] {
+    let state = s.model.state();
+    let mesh = state.body("Stop").unwrap().mesh();
+    mesh.edges[edge].iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], p| [lo.min(p.x), hi.max(p.x)])
+}
+
+/// A half-round top the model splits into two edges is one arc in the drawing, so its far side is
+/// found from either piece (#35223). A block 2 `T` = 40 wide and `H` = 30 high with a round top of
+/// radius `T` = 20 made by joining a cylinder: the arc is split where the cylinder's wall starts and
+/// ends, left of the top. From the bottom edge the far side reads `H` + `T`: 30 + 20 = 50 from each
+/// piece, 35 + 20 = 55 with `H` at 35, and 35 + 25 = 60 with `T` at 25 too.
+#[test]
+fn a_split_arcs_far_side_is_dimensioned_to_from_either_piece() {
+    let mut s = Session::default();
+    for (name, value) in [("T", "20"), ("H", "30")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value, "unit": "mm"}));
+    }
+    run(&mut s, "solid.box", json!({"length": "2*T", "width": 10, "height": "H", "body_name": "Stop"}));
+    let top = json!({"radius": "T", "height": 10, "base": ["T", 0, "H"], "axis": "Y", "operation": "join", "targets": ["Stop"]});
+    run(&mut s, "solid.cylinder", top);
+    let (mut s, front) = drawn_from_the_front(s);
+
+    let arcs = top_arcs(&s);
+    assert!(arcs.len() > 1, "the model splits the arc: {arcs:?}");
+    let short = arcs.iter().filter(|&&e| x_range(&s, e)[1] < 19.0 || x_range(&s, e)[0] > 21.0).count();
+    assert_eq!(short, arcs.len() - 1, "one piece reaches the top, x = 20, and the others stop short of it");
+    let up = Vec2::new(0.0, 1.0);
+    let mut added = Vec::new();
+    for &arc in &arcs {
+        let far = picked_extreme(&s, front, "Stop", arc, &[], up, true).unwrap();
+        assert!(far.dist(Vec3::new(20.0, 0.0, 50.0)) < 1e-9, "edge {arc}: {far:?}");
+        assert_eq!(picked_extreme(&s, front, "Stop", arc, &[], up, false), None, "no piece reaches the circle's lowest point");
+        let reply = add(&mut s, front, json!({"linear": {"a": [far.x, far.y, far.z], "b": [0, 0, 0], "direction": "vertical"}}));
+        reads_about(&reply, 50.0);
+        assert_eq!(reply["record"]["kind"]["linear"]["a"]["extreme"], json!("high"), "{reply}");
+        added.push(reply["dimension"].clone());
+    }
+
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    for (name, value, height) in [("H", "35", 55.0), ("T", "25", 60.0)] {
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
+        run(&mut s, "drawing.open", json!({"drawing": drawing}));
+        for dimension in &added {
+            reads_about(&run(&mut s, INSPECT, json!({"dimension": dimension})), height);
+        }
+    }
+}
+
+/// A side named by its edge keeps the arc picked where a point can't (#35223). A Ø10 pin in the
+/// doorstop's Ø10 hole puts two arcs at each side of the hole, about (20, 30): from the bottom edge
+/// the near side reads 30 - 5 = 25 and the far side 30 + 5 = 35, and with `R` at 8 they read 22 and
+/// 38. A section view takes no outermost point.
+#[test]
+fn a_holes_side_is_dimensioned_to_with_a_pin_in_it() {
+    let (mut s, front) = doorstop();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    let pin = json!({"radius": "R", "height": 10, "base": [20, 0, 30], "axis": "Y", "operation": "new", "body_name": "Pin"});
+    run(&mut s, "solid.cylinder", pin);
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let hole = stop_edge(&s, |p| (p.dist(Vec3::new(20.0, 0.0, 30.0)) - 5.0).abs() < 1e-6);
+    let side = |side: &str| json!({"extreme": {"body": "Stop", "index": hole}, "side": side});
+    let kind = |a: Value| json!({"linear": {"a": a, "b": [0, 0, 0], "direction": "vertical"}});
+    let near = add(&mut s, front, kind(side("low")));
+    reads_about(&near, 25.0);
+    let far = add(&mut s, front, kind(side("high")));
+    reads_about(&far, 35.0);
+    assert_eq!(far["record"]["kind"]["linear"]["a"]["body"], json!("Stop"), "{far}");
+    assert_eq!(far["record"]["kind"]["linear"]["a"]["extreme"], json!("high"), "{far}");
+
+    let line = json!({"kind": "full", "points": [[-5, 30], [45, 30]], "arrows": "left"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [200, 60]}}));
+    let refused = s.execute(ADD, &json!({"view": section["view"], "kind": kind(side("high"))})).unwrap_err().to_string();
+    assert!(refused.contains("section view"), "{refused}");
+
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "R", "expression": "8"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    for (added, value) in [(&near, 22.0), (&far, 38.0)] {
+        reads_about(&run(&mut s, INSPECT, json!({"dimension": added["dimension"]})), value);
+    }
+}
+
+/// The arc picked keeps its dimension where another body's corner is exactly at its highest point
+/// (#35223): a block 40 wide and 30 high with a round top of radius `T` = 20, and a small block of
+/// its own with a corner at (20, 0, 50). The far side of the arc reads 30 + 20 = 50, and with `T`
+/// at 22 it reads 30 + 22 = 52, where the other body's corner stays at 50.
+#[test]
+fn an_arcs_far_side_isnt_taken_for_another_bodys_corner_there() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "T", "expression": "20", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": "2*T", "width": 10, "height": 30, "body_name": "Stop"}));
+    let top = json!({"radius": "T", "height": 10, "base": ["T", 0, 30], "axis": "Y", "operation": "join", "targets": ["Stop"]});
+    run(&mut s, "solid.cylinder", top);
+    let tag = json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 50], "operation": "new", "body_name": "Tag"});
+    run(&mut s, "solid.box", tag);
+    let (mut s, front) = drawn_from_the_front(s);
+    let arc = top_arcs(&s).into_iter().find(|&e| x_range(&s, e)[0] < 20.0 + 1e-6 && x_range(&s, e)[1] > 20.0 - 1e-6).unwrap();
+    let a = json!({"extreme": {"body": "Stop", "index": arc}, "side": "high"});
+    let added = add(&mut s, front, json!({"linear": {"a": a, "b": [0, 0, 0], "direction": "vertical"}}));
+    reads_about(&added, 50.0);
+    assert_eq!(added["record"]["kind"]["linear"]["a"]["body"], json!("Stop"), "{added}");
+
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "T", "expression": "22"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    reads_about(&run(&mut s, INSPECT, json!({"dimension": added["dimension"]})), 52.0);
+}
+
+/// An arc of the same circle across a gap isn't the arc picked (#35223): a slot 4 wide from x = 26
+/// to 30, cut down through the doorstop's round top, leaves an arc on its right from x = 30, where
+/// the circle is 30 + sqrt(400 - 100) = 47.3 high, down to x = 40. It doesn't reach the top at
+/// (20, 50), so it has no far side; every piece left of the slot has it.
+#[test]
+fn an_arc_across_a_gap_doesnt_lend_its_far_side() {
+    let (mut s, front) = doorstop();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    let slot = json!({"length": 4, "width": 12, "height": 20, "corner": [26, -1, 40], "operation": "cut", "targets": ["Stop"]});
+    run(&mut s, "solid.box", slot);
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let (right, left): (Vec<usize>, Vec<usize>) = top_arcs(&s).into_iter().partition(|&e| x_range(&s, e)[0] > 28.0);
+    assert!(!right.is_empty() && !left.is_empty(), "the slot leaves an arc on each side: {left:?}, {right:?}");
+    let far = |edge: usize| picked_extreme(&s, front, "Stop", edge, &[], Vec2::new(0.0, 1.0), true);
+    for edge in right {
+        assert_eq!(far(edge), None, "edge {edge}, right of the slot");
+    }
+    for edge in left {
+        assert!(far(edge).unwrap().dist(Vec3::new(20.0, 0.0, 50.0)) < 1e-9, "edge {edge}, left of the slot");
+    }
 }
