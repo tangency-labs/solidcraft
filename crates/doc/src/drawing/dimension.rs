@@ -2740,19 +2740,12 @@ impl<'a> Lookup<'a> {
         let b = self.state.bodies.get(body)?;
         let (named, _) = faces_named(b, &face.name);
         let &[index] = named.as_slice() else { return None };
-        let nearest = |near: Vec3| {
-            // Most faces are where they were: whether the point is still on one is read from that face
-            // alone, where the search for the closest point reads the whole body.
-            if let Ok(Some(on)) = b.body.point_lies_on_face(index, near, point_tolerance(near)) {
-                return Some(on);
-            }
-            solidcraft_kernel::point_closest(near, &b.body, solidcraft_kernel::Members::Faces(&named)).ok().flatten().map(|found| found.to)
-        };
-        let Some(at) = mat_inverse(&frame).and_then(|back| nearest(apply_point(&back, near))) else {
-            return Some(LeaderEnd { at: near, normal: None, face: Some(index) });
-        };
-        let normal = b.body.face_normal_at(index, at).ok().flatten();
-        Some(LeaderEnd { at: apply_point(&frame, at), normal: normal.map(|n| apply_vector(&frame, n)), face: Some(index) })
+        let found = mat_inverse(&frame)
+            .and_then(|back| solidcraft_kernel::point_closest(apply_point(&back, near), &b.body, solidcraft_kernel::Members::Faces(&named)).ok())
+            .flatten();
+        let Some(found) = found else { return Some(LeaderEnd { at: near, normal: None, face: Some(index) }) };
+        let normal = b.body.face_normal_at(index, found.to).ok().flatten();
+        Some(LeaderEnd { at: apply_point(&frame, found.to), normal: normal.map(|n| apply_vector(&frame, n)), face: Some(index) })
     }
 
     /// [`Document::whole_round`]: the faces or edges `reference` finds, on its body, are walls of one
