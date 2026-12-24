@@ -7,7 +7,7 @@
 //! adjacent extended faces leak through it and the overhanging flare on the base is never
 //! trimmed away. [`has_shrinking_neighbour`] detects that geometric condition upfront (an exact
 //! 3-plane corner of three planar neighbours lying strictly inside a shared side edge incident to
-//! the feature loop), so [`remove`] is selected directly from the geometry instead of falling back
+//! the feature loop, or past that edge's end on the loop in a face's material), so [`remove`] is selected directly from the geometry instead of falling back
 //! after patch failure. Merging each neighbour's full extended surface with its original face
 //! (`piecewise_merge`), merging the neighbours together, peeling faces with lamina edges off the
 //! untouched outer rim, and stitching the surviving neighbour shell back onto the untouched base
@@ -42,9 +42,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A planar neighbour `p3` must shrink when two planar neighbours `(p1, p3)` share a side edge
 /// `e_side` incident to a vertex of `feature`'s loop and a third planar neighbour `p2` meets them
 /// at an exact 3-plane corner `C = plane(p1) ∩ plane(p2) ∩ plane(p3)` lying strictly in the
-/// interior of `e_side` (away from both endpoints by more than tolerance). Every neighbour must
-/// also border the feature on its outer loop and have a supported planar or ruled conical surface.
-pub(super) fn has_shrinking_neighbour(k: &Kernel, base: &Brep, feature: &Feature) -> Result<bool> {
+/// interior of `e_side` (away from both endpoints by more than tolerance). It must also shrink
+/// where that corner lies on `e_side`'s line past its end on the loop and the line runs on from
+/// there through `p1`'s material, as the end walls of a groove do when its floor is taken out
+/// and its sides meet below it. Every neighbour must also border the feature on its outer loop
+/// and have a supported planar or ruled conical surface.
+pub(super) fn has_shrinking_neighbour(
+    k: &mut Kernel,
+    base: &mut Brep,
+    feature: &Feature,
+) -> Result<bool> {
     let [the_loop] = feature.loops.as_slice() else {
         return Ok(false);
     };
@@ -151,7 +158,22 @@ pub(super) fn has_shrinking_neighbour(k: &Kernel, base: &Brep, feature: &Feature
                 let rel = c - pa;
                 let line_dist = rel.cross(seg).length() / len;
                 let s = rel.dot(seg) / len;
-                if line_dist <= margin && s > margin && (len - s) > margin {
+                if line_dist > margin {
+                    continue;
+                }
+                if s > margin && (len - s) > margin {
+                    return Ok(true);
+                }
+                let end = if s < -margin && loop_verts.contains(&va) {
+                    pa
+                } else if s > len + margin && loop_verts.contains(&vb) {
+                    pb
+                } else {
+                    continue;
+                };
+                // half way from the edge's end to the corner: inside `p1`, the face covers
+                // ground its neighbour's extension takes
+                if point_in_face(k, base, p1, end + (c - end) * 0.5, tol, None)? {
                     return Ok(true);
                 }
             }
@@ -389,7 +411,7 @@ pub(super) fn remove(
             };
             let mut in_original = false;
             for &n in &neighbours {
-                if point_in_face(k, base, n, pt, tol, uv)? {
+                if point_in_face(k, base, n, pt, tol, Some(uv))? {
                     in_original = true;
                     break;
                 }

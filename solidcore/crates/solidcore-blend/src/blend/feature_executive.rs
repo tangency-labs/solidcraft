@@ -2860,7 +2860,7 @@ fn trim_patches(
             // Compare with every face that should be done already
             for &this_face in faces {
                 // Classify point from patch against face in pBrep
-                if point_in_face(k, source, this_face, ppt, tol, puv)? {
+                if point_in_face(k, source, this_face, ppt, tol, Some(puv))? {
                     delete_face = true;
                     break;
                 }
@@ -2874,7 +2874,7 @@ fn trim_patches(
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => continue,
                     };
-                if point_in_face(k, patch, pf, tpt, tol, tuv)? {
+                if point_in_face(k, patch, pf, tpt, tol, Some(tuv))? {
                     delete_face = true;
                     break;
                 }
@@ -2898,11 +2898,11 @@ fn point_in_face(
     f: FaceId,
     pt: Point3,
     tol: f64,
-    uv: crate::geom::vector2d::Point2,
+    uv: Option<crate::geom::vector2d::Point2>,
 ) -> Result<bool> {
     let mut pc = PointClassification::new(tol);
     let opts = crate::query::face::p1::Point3dClassifyOptions {
-        guess_uv: Some(uv),
+        guess_uv: uv,
         ..Default::default()
     };
     ignore_status(crate::query::face::p1::point_3d_classify(

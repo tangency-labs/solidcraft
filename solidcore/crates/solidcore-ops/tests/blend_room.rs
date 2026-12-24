@@ -2543,6 +2543,11 @@ fn both_edges_of_a_strip_blended_wider_than_it_swallow_it() {
 /// The block x in [-30, 30], y in [-10, 10], z in [0, 20] with a groove along z in its top: the
 /// floor y = 0 from x = -1 to 1, both sides rising at 45 degrees to y = 10.
 fn vee_groove() -> Body {
+    vee_groove_of(20.0)
+}
+
+/// [`vee_groove`] `length` long.
+fn vee_groove_of(length: f64) -> Body {
     prism(
         &[
             (-30.0, -10.0),
@@ -2554,7 +2559,7 @@ fn vee_groove() -> Body {
             (-11.0, 10.0),
             (-30.0, 10.0),
         ],
-        20.0,
+        length,
     )
 }
 
@@ -2617,6 +2622,34 @@ fn a_round_over_a_groove_floor_stops_at_an_opening_near_the_groove_s_end() {
         edge_at(&b, [1.0, 0.0, 10.0]),
         edge_at(&b, [-1.0, 0.0, 10.0]),
     ];
+    let built = blend(&b, Blend::Round, &edges, &[3.0, 3.0], &[], Corners::Filled);
+    assert!(built.is_err(), "{built:?}");
+    assert!(rel(b.volume(1e-12).unwrap(), before) < 1e-12, "kept");
+}
+
+/// [`vee_groove`] only 3 long, shorter than twice the reach of an r = 3 round (3 - sqrt 2 =
+/// 1.586 up each side from the floor's edge, so 3.172), with a 0.6 mm hole along y through its
+/// right side at z = 0.6, off the groove's middle z = 1.5. The round's contact line on that side
+/// is at x = 1 + 1.586 / sqrt 2 = 2.121 along the whole of z = 0 to 3, so it crosses the hole's
+/// mouth (z = 0.3 to 0.9): one ball cannot touch that side along the groove. Refused, the part
+/// kept: a check of the groove's middle alone would miss the hole.
+#[test]
+fn a_round_over_a_short_groove_floor_stops_at_an_opening_off_its_middle() {
+    all_fixes();
+    let hole = make_cylinder([0.0; 3], 0.3, 24.0).unwrap();
+    // rows: the images of x, y and z, then the move
+    hole.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [2.12, -12.0, 0.6, 1.0],
+    ])
+    .unwrap();
+    let b = boolean::boolean(vee_groove_of(3.0), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-12).unwrap();
+    let edges = [edge_at(&b, [1.0, 0.0, 1.5]), edge_at(&b, [-1.0, 0.0, 1.5])];
     let built = blend(&b, Blend::Round, &edges, &[3.0, 3.0], &[], Corners::Filled);
     assert!(built.is_err(), "{built:?}");
     assert!(rel(b.volume(1e-12).unwrap(), before) < 1e-12, "kept");
