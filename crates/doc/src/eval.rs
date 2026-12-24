@@ -1454,14 +1454,16 @@ pub struct SketchCopy {
 /// without searching by retrying builds (#10849), after the two rounds of a step that use up its
 /// riser were tried as a pair ([`kernel::paired_riser_rounds`]): the other fits take a smaller
 /// radius there.
-/// Also the picks whose edges a round overflowing its faces removed whole ([`kernel::fillet_removing`]).
+/// Also the picks whose edges a round overflowing its faces removed whole, and, where the
+/// fillet rolls past (`overflow: roll_past`), those whose rounds stay on a low wall's top edge
+/// because the wall can't be carried on ([`kernel::fillet_removing_rolled`]).
 fn fillet_fitted(
     body: &kernel::Body,
     edges: &[Vec3],
     r: f64,
     fit: crate::FilletFit,
     turn: kernel::FilletTurn,
-) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
+) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>, Vec<Vec3>), kernel::KernelError> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
     // A radius asked exactly may open a cavity into its round. A reduced round stops short of the
@@ -1480,14 +1482,15 @@ fn fillet_as_fitted(
     r: f64,
     fit: crate::FilletFit,
     turn: kernel::FilletTurn,
-) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
-    match kernel::fillet_removing(body, edges, r, turn) {
-        Ok((b, gone)) => Ok((b, None, gone)),
+) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>, Vec<Vec3>), kernel::KernelError> {
+    match kernel::fillet_removing_rolled(body, edges, r, turn) {
+        Ok((b, gone, rolled)) => Ok((b, None, gone, rolled)),
         Err(e @ (kernel::KernelError::TooLarge(_) | kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))
             if fit == crate::FilletFit::Exact && edges.len() > 1 =>
         {
             match kernel::paired_riser_rounds(e, body, edges, r, turn) {
-                Ok((b, gone)) => Ok((b, None, gone)),
+                // The pair turns the whole riser into one curve: no round is left on its top edge.
+                Ok((b, gone)) => Ok((b, None, gone, Vec::new())),
                 Err(kernel::KernelError::TooLarge(why)) => Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r))),
                 Err(e) => Err(e),
             }
@@ -1501,15 +1504,20 @@ fn fillet_as_fitted(
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
             match kernel::fillet_max_each(body, edges, r, turn, kernel::named_fit(&why))? {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
-                Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
+                Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new(), Vec::new())),
                 None => Err(kernel::KernelError::TooLarge(why)),
             }
         }
         Err(kernel::KernelError::TooLarge(_)) if fit == crate::FilletFit::Taper => {
-            kernel::fillet_tapered(body, edges, r).map(|(b, _)| (b, None, Vec::new()))
+            kernel::fillet_tapered(body, edges, r).map(|(b, _)| (b, None, Vec::new(), Vec::new()))
         }
         Err(e) => Err(e),
     }
+}
+
+/// The points `points` as a warning names them.
+fn shown_points(points: &[Vec3]) -> String {
+    points.iter().map(|p| format!("({}, {}, {})", show_mm(p.x), show_mm(p.y), show_mm(p.z))).collect::<Vec<_>>().join(", ")
 }
 
 /// Resolve one ordered face reference against the current solid, using its persistent
@@ -1537,10 +1545,25 @@ fn fillet_face(st: &ModelState, f: &Feature, body: &Option<crate::BodyName>, slo
 /// The warning of a fillet some of whose edges a larger round, overflowing its faces, removed
 /// whole: they are gone, so they are not rounded.
 fn removed_note(gone: &[Vec3]) -> String {
-    let at = |p: &Vec3| format!("({}, {}, {})", show_mm(p.x), show_mm(p.y), show_mm(p.z));
     match gone {
-        [one] => format!("the edge at {} was removed by the larger round, so it is not rounded", at(one)),
-        _ => format!("the edges at {} were removed by the larger round, so they are not rounded", gone.iter().map(at).collect::<Vec<_>>().join(", ")),
+        [_] => format!("the edge at {} was removed by the larger round, so it is not rounded", shown_points(gone)),
+        _ => format!("the edges at {} were removed by the larger round, so they are not rounded", shown_points(gone)),
+    }
+}
+
+/// The warning of a fillet rolling past (`overflow: roll_past`) whose rounds at `rolled` end on
+/// the top edge of a wall lower than their contact line, tangent to the other face only, as with
+/// `keep_edges`, because the wall can't be carried on.
+fn rolled_note(rolled: &[Vec3]) -> String {
+    match rolled {
+        [_] => format!(
+            "the round of the edge at {} ends on the top edge of the wall beside it, tangent to the other face only: the wall can't be carried on there to roll past it",
+            shown_points(rolled)
+        ),
+        _ => format!(
+            "the rounds of the edges at {} end on the top edges of the walls beside them, tangent to the other faces only: those walls can't be carried on there to roll past them",
+            shown_points(rolled)
+        ),
     }
 }
 
@@ -20115,6 +20138,12 @@ fn blend_raw(
     // And what it does at the far edge of a face it is bigger than (#36390), for the same reason.
     let _overflow_scope = match &f.kind {
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
+        // A fillet's only where it rolls past and carries a low wall on (#27370). One keeping the
+        // edges is left to the scope around the feature: its retry holds another choice there. Its
+        // copies, and those of the other choices, build the same with none held.
+        FeatureKind::Fillet { overflow: crate::FilletOverflow::RollPast, .. } => {
+            Some(kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast))
+        }
         _ => None,
     };
     #[cfg(test)]
@@ -20180,12 +20209,15 @@ fn blend_raw(
             (b, input)
         }
         FeatureKind::Fillet { fit, turn, .. } => {
-            let (b, u, gone) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
+            let (b, u, gone, rolled) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
             if let Some(u) = &u {
                 append_warning(warning, reduced_note(u, r));
             }
             if !gone.is_empty() {
                 append_warning(warning, removed_note(&gone));
+            }
+            if !rolled.is_empty() {
+                append_warning(warning, rolled_note(&rolled));
             }
             used = u;
             (b, input)
@@ -36185,12 +36217,13 @@ fn eval_feature(
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
-    // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
+    // reduced or tapered to fit rolls past, as before, carrying a low wall on only as `roll_past`
+    // asks); every other feature's blends roll past and keep a low wall's top edge.
     let overflow_scope = match &f.kind {
         FeatureKind::Fillet { overflow, fit, style, .. } => Some(kernel::fillet_overflow_scope(if fit.is_exact() && style.is_constant() {
             overflow.kernel()
         } else {
-            kernel::FilletOverflow::RollPast
+            overflow.rolling_past().kernel()
         })),
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
         _ => None,
@@ -36208,7 +36241,8 @@ fn eval_feature(
         _ => None,
     };
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
-    // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
+    // past, saying so: keeping the edge never refuses a fillet that built before (#30466), and a
+    // low wall keeps its top edge, as it does keeping the edges.
     let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant())
         || matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. });
     let pieces_before = matches!(&f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }).then(|| pieces_of_bodies(st));
@@ -36262,7 +36296,7 @@ fn eval_feature(
             }
             _ => KEEP_EDGES_ROLLED_PAST,
         };
-        if let Some((rolled_st, rolled_warning)) = kept.then(|| again(&past, kernel::FilletOverflow::RollPast)).flatten() {
+        if let Some((rolled_st, rolled_warning)) = kept.then(|| again(&past, kernel::FilletOverflow::RollPastKeepWallEdges)).flatten() {
             *st = rolled_st;
             *warning = rolled_warning;
             append_warning(warning, note.to_string());

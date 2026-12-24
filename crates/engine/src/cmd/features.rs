@@ -252,7 +252,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "corner?: rolling|g2 (rolling, the default: the corners where three blended edges meet are pieces of the rolling ball's sphere, tangent to each blend; a curvature round's corners are always g2 patches, between its own sections; g2: each corner where three or more rounded edges meet, and every edge there is rounded, is set back (1.5 × the radius along each edge unless `setbacks` names it) and filled with a patch meeting the rounds and the faces round it to the second order (curvature-continuous seams, clear of the points where a round's section ends on a face), constant-radius exact fillets only, refused where it cannot be built); ",
             "setbacks?: [{vertex: [x,y,z], distance: expr}, …] (corner setbacks: the corner at the vertex nearest `vertex`, where every edge meeting it is rounded, starts its patch `distance` along each of those edges from the vertex, past where the rounds would meet (past the radius at a square corner), so the rounds blend through a larger patch; one distance for all of a corner's edges; constant-radius exact fillets only; with `corner: g2`, the G2 patch's corners); ",
             "turn?: mitre|swept (where two rounds turn round a sharp, straight, convex side edge square to both on a plane, such as the rounds along a boss's base at its upright edges: mitre, the default, runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus; swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal or the side edge is concave, curved or tangent); ",
-            "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
+            "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit (beside a wall lower than its contact line, too), the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.chamfer", "Chamfer", crate::checked!("solid.chamfer", chamfer)).begins_edit()
@@ -4543,8 +4543,13 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(cmd, format!("unknown turn `{o}` (auto, mitre or swept)"))),
     };
     // What a round bigger than a face beside its edge does at that face's far edge: a new
-    // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
-    let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
+    // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before;
+    // `roll_past_keep_wall_edges`, which fillets saved before #27370 read as, rolls past it but
+    // keeps a low wall's top edge, so editing such a fillet keeps its round.
+    let overflow = match str_(p, "overflow") {
+        Some(o) if o.eq_ignore_ascii_case("roll_past_keep_wall_edges") => solidcraft_doc::FilletOverflow::RollPastKeepWallEdges,
+        _ => overflow_param(p, cmd, "keep_edges, roll_past or roll_past_keep_wall_edges")?.unwrap_or(solidcraft_doc::FilletOverflow::NEW),
+    };
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
@@ -4583,13 +4588,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The `overflow` a fillet or a chamfer asks for, `None` when it is not given.
-fn overflow_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FilletOverflow>> {
+/// The `overflow` a fillet or a chamfer asks for, of the two words both take, `None` when it is not
+/// given; a refusal names `words`, those `cmd` takes.
+fn overflow_param(p: &Value, cmd: &str, words: &str) -> Result<Option<solidcraft_doc::FilletOverflow>> {
     match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
         None => Ok(None),
         Some("keep_edges") => Ok(Some(solidcraft_doc::FilletOverflow::KeepEdges)),
         Some("roll_past") => Ok(Some(solidcraft_doc::FilletOverflow::RollPast)),
-        Some(o) => Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
+        Some(o) => Err(bad(cmd, format!("unknown overflow `{o}` ({words})"))),
     }
 }
 
@@ -4617,7 +4623,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(cmd, format!("unknown corner `{o}` (mitre or chamfer)"))),
     };
     // What a chamfer bigger than a face beside its edge does at that face's far edge (#36390).
-    let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW_CHAMFER);
+    let overflow = overflow_param(p, cmd, "keep_edges or roll_past")?.unwrap_or(solidcraft_doc::FilletOverflow::NEW_CHAMFER);
     if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
@@ -10857,8 +10863,9 @@ mod corner_tests {
     ///   xm = r - sqrt(r² - (r - 10)²); the section loses `10 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`.
     ///
     /// Each over the edge's 40. Every save writes the field, a new fillet's `keep_edges` too, and
-    /// a design saved without it (as every design before the option) rebuilds rolling past, the
-    /// same body bit for bit as `roll_past` asked; an unknown overflow is refused as a parameter.
+    /// a fillet without it (as in every design before the option) reads
+    /// `roll_past_keep_wall_edges`, which rolls past this edge, the same body bit for bit as
+    /// `roll_past` asked; an unknown overflow is refused as a parameter.
     #[test]
     fn a_new_fillet_keeps_the_edge_past_a_short_face_and_an_old_one_rolls_past() {
         let r: f64 = 15.0;
@@ -10897,7 +10904,7 @@ mod corner_tests {
         let saved = new.doc.to_json();
         assert!(saved.contains("\"overflow\": \"keep_edges\""), "{saved}");
         assert!(rolled.doc.to_json().contains("\"overflow\": \"roll_past\""));
-        // A design saved before the option, without the field: it rolls past, bit for bit.
+        // A fillet without the field, as before the option: it rolls past, bit for bit.
         fn without_overflow(v: &mut Value) {
             match v {
                 Value::Object(m) => {
@@ -10916,9 +10923,127 @@ mod corner_tests {
         let (legacy, legacy_body) = measured(&reopened);
         assert_eq!(legacy.volume.to_bits(), past.volume.to_bits());
         assert_eq!(legacy_body.record(), past_body.record());
-        assert!(reopened.doc.to_json().contains("\"overflow\": \"roll_past\""), "saved again, it states its choice");
+        assert!(reopened.doc.to_json().contains("\"overflow\": \"roll_past_keep_wall_edges\""), "saved again, it states its choice");
         let e = filleted(None).execute("solid.fillet", &json!({"edges": [[0, 15, 10]], "radius": 2, "overflow": "keep"})).unwrap_err().to_string();
-        assert!(e.contains("unknown overflow `keep` (keep_edges or roll_past)"), "{e}");
+        assert!(e.contains("unknown overflow `keep` (keep_edges, roll_past or roll_past_keep_wall_edges)"), "{e}");
+    }
+
+    /// `fit: keep_edge` on the box edge of
+    /// `a_new_fillet_keeps_the_edge_past_a_short_face_and_an_old_one_rolls_past`, r 15: kept for
+    /// older scripts and designs, it is the exact fit and takes the fillet's overflow. A script's
+    /// keeps the edge, as a new fillet does. A design saved with it and no `overflow`, as formats
+    /// 75 to 78 wrote it, reads `roll_past_keep_wall_edges`
+    /// (`format/pending/fillet-low-wall-edge-contact.rs`) and rolls past, as those releases built
+    /// it: 0.55.0 saved this box at 10,125.1038 mm3, the roll-past closed form, and 0.69.0 opens it
+    /// the same (`crates/engine/src/tests/fixtures/fillet-keep-edge-convex-0.55.0.sc`); one
+    /// stating `roll_past` reads `roll_past_keep_wall_edges` and rolls past too. Each is the closed
+    /// form of that test.
+    #[test]
+    fn a_keep_edge_fillet_keeps_the_edge_past_a_short_face() {
+        let r: f64 = 15.0;
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+        let xc = (r * r - (r - 10.0) * (r - 10.0)).sqrt();
+        let keep = 12000.0 - 40.0 * (r * xc - q(xc));
+        let xm = r - xc;
+        let roll = 12000.0 - 40.0 * (10.0 * xm + r * (r - xm) - q(r - xm));
+        let volume = |s: &Session| {
+            let body = s.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            solidcraft_kernel::measure(&body).unwrap().volume
+        };
+        let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+        run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": r, "fit": "keep_edge"}));
+        assert!(near(volume(&s), keep), "{} vs keep_edges {keep}", volume(&s));
+        // As an earlier release saved it: `fit: keep_edge`, with or without `overflow`, and an
+        // older format, so this build's pending steps run.
+        let saved = |overflow: Option<&str>| {
+            let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+            let file = v.as_object_mut().unwrap();
+            file.insert("format".into(), json!(format!("solidcraft/{}", solidcraft_doc::format::FORMAT - 1)));
+            file.remove("format_pending");
+            let fillet = v["features"].as_array_mut().unwrap().iter_mut().find(|f| f["type"] == "fillet").unwrap().as_object_mut().unwrap();
+            fillet.insert("fit".into(), json!("keep_edge"));
+            fillet.remove("overflow");
+            if let Some(o) = overflow {
+                fillet.insert("overflow".into(), json!(o));
+            }
+            Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap())
+        };
+        let earlier = saved(None);
+        assert!(near(volume(&earlier), roll), "{} vs roll_past {roll}", volume(&earlier));
+        assert!(earlier.doc.to_json().contains("\"overflow\": \"roll_past_keep_wall_edges\""), "{}", earlier.doc.to_json());
+        let rolled = saved(Some("roll_past"));
+        assert!(near(volume(&rolled), roll), "{} vs roll_past {roll}", volume(&rolled));
+        assert!(rolled.doc.to_json().contains("\"overflow\": \"roll_past_keep_wall_edges\""), "{}", rolled.doc.to_json());
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `solid.fillet overflow` on a concave round past a low wall (#27370): a 40 x 30 x 10 box with
+    /// a step 1 high on its top (y from 0 to 15), the step's foot (y = 15, z = 10) rounded r 2,
+    /// taller than the step. In the section (y, z), with c = sqrt(r² - (r - 1)²):
+    /// - keep_edges, a new fillet's default: the ball is tangent to the floor and passes through
+    ///   the step's top edge (15, 11), which stays where it is; the section gains
+    ///   `r c - (c (r - 1) + r² asin(c / r)) / 2`, 0.5036811;
+    /// - roll_past: the ball is tangent to the floor and to the step's wall carried on past its
+    ///   top, which grows to y = 15 + r - c to meet it; the section gains the strip `(r - c) · 1`
+    ///   more, 0.7716303;
+    /// - roll_past_keep_wall_edges, as a fillet saved before roll_past carried the wall on reads:
+    ///   the keep_edges round.
+    ///
+    /// Each over the edge's 40, with no warning. A design saved keeping the edge reopens the same
+    /// body bit for bit; a fillet without the field reads `roll_past_keep_wall_edges`, the body it
+    /// builds bit for bit.
+    #[test]
+    fn a_concave_round_past_a_low_step_keeps_its_top_edge_and_rolling_past_carries_the_wall_on() {
+        let (r, h) = (2.0_f64, 1.0_f64);
+        let c = (r * r - (r - h) * (r - h)).sqrt();
+        let contact = r * c - (c * (r - h) + r * r * (c / r).det_asin()) / 2.0;
+        let keep = 12600.0 + 40.0 * contact;
+        let roll = keep + 40.0 * (r - c) * h;
+        assert!((keep - 12620.1472).abs() < 1e-4 && (roll - 12630.8652).abs() < 1e-4, "{keep}, {roll}");
+        let filleted = |overflow: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 15, "height": 1, "corner": [0, 0, 10], "operation": "join", "targets": ["B"]}));
+            let mut p = json!({"edges": [[20, 15, 10]], "radius": r});
+            if let Some(o) = overflow {
+                p["overflow"] = json!(o);
+            }
+            run(&mut s, "solid.fillet", &p);
+            assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{overflow:?}: {:?}", s.model.results);
+            s
+        };
+        let measured = |s: &Session| {
+            let body = s.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            (solidcraft_kernel::measure(&body).unwrap(), body)
+        };
+        let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
+        let new = filleted(None);
+        let (kept, kept_body) = measured(&new);
+        assert!(near(kept.volume, keep), "{} vs keep_edges {keep}", kept.volume);
+        let rolled = filleted(Some("roll_past"));
+        let (past, past_body) = measured(&rolled);
+        assert!(near(past.volume, roll), "{} vs roll_past {roll}", past.volume);
+        let saved = new.doc.to_json();
+        assert!(saved.contains("\"overflow\": \"keep_edges\""), "{saved}");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        let (again, again_body) = measured(&reopened);
+        assert_eq!(again.volume.to_bits(), kept.volume.to_bits());
+        assert_eq!(again_body.record(), kept_body.record());
+        let mut old: Value = serde_json::from_str(&saved).unwrap();
+        for f in old["features"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("overflow");
+        }
+        let (stated, stated_body) = measured(&filleted(Some("roll_past_keep_wall_edges")));
+        assert!(near(stated.volume, keep), "{} vs roll_past_keep_wall_edges {keep}", stated.volume);
+        let legacy = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        let (legacy, legacy_body) = measured(&legacy);
+        assert_eq!(legacy.volume.to_bits(), stated.volume.to_bits());
+        assert_eq!(legacy_body.record(), stated_body.record());
+        assert_ne!(legacy_body.record(), past_body.record());
     }
 
     /// A design saved before `overflow` (no field) whose fillet is moved by an Offset Face: the

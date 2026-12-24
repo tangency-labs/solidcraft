@@ -60,16 +60,20 @@ impl Blend {
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far edge
 /// (#30466), for every blend made on this thread while an [`OverflowScope`] is held: with none
-/// held, [`Overflow::RollPast`], as blends were built before the choice.
+/// held, [`Overflow::RollPastKeepWallEdges`], as blends were built before the choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Overflow {
     /// The round keeps the far edge: the ball stays tangent to the other face and passes
     /// through the edge.
     KeepEdges,
     /// The round rolls past the far edge on the face continued and is trimmed at its crease
-    /// with the face beyond, swallowing the edge.
-    #[default]
+    /// with the face beyond, swallowing the edge. A concave round past a wall lower than its
+    /// contact line carries the wall on, where the caller builds that round (#27370).
     RollPast,
+    /// [`Self::RollPast`], but a concave round past a wall lower than its contact line keeps the
+    /// wall's top edge, as SMLib's round does.
+    #[default]
+    RollPastKeepWallEdges,
     /// As [`Overflow::KeepEdges`], and a concave round whose contact line leaves its face partway
     /// across a sharp edge and comes back across it rolls on that edge between the two
     /// ([`solidcore_ops::EdgeOverflow::RideEdges`], #16948).
@@ -77,7 +81,7 @@ pub enum Overflow {
 }
 
 thread_local! {
-    static OVERFLOW: std::cell::Cell<Overflow> = const { std::cell::Cell::new(Overflow::RollPast) };
+    static OVERFLOW: std::cell::Cell<Overflow> = const { std::cell::Cell::new(Overflow::RollPastKeepWallEdges) };
 }
 
 /// The [`Overflow`] this thread's blends take until it is dropped, when the one before it is
@@ -95,7 +99,7 @@ pub struct OverflowScope {
 impl OverflowScope {
     /// Whether a blend made on this thread since the scope was made kept edges
     /// ([`solidcore_ops::edges_kept`]). Where none did, every blend made meanwhile ran as it runs
-    /// with [`Overflow::RollPast`]: [`Overflow::KeepEdges`] changed nothing.
+    /// with [`Overflow::RollPastKeepWallEdges`]: [`Overflow::KeepEdges`] changed nothing.
     #[must_use]
     pub fn kept_edges(&self) -> bool {
         solidcore_ops::edges_kept() != self.kept_at

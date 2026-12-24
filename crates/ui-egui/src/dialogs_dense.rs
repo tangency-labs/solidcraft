@@ -1484,8 +1484,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
             // default for a new fillet; off, it rolls past it, as a fillet saved before the
-            // option does. Kept in `extra` as solid.fillet's `overflow`.
-            let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
+            // option does. Kept in `extra` as solid.fillet's `overflow`; a fillet saved before
+            // #27370 that rolls past (`roll_past_keep_wall_edges`) shows off and keeps its own
+            // until the toggle changes.
+            let kept_edges = d.extra.get("overflow").and_then(Value::as_str).is_none_or(|o| o == "keep_edges");
             let mut keep_edges = kept_edges;
             let mut sheet_corners = d.sheet_corners && !full_round && !between;
             let mut options = Vec::new();
@@ -4134,6 +4136,51 @@ mod tests {
             h.step(&json!({"widget":"Cancel"})).unwrap();
             h.frames(2);
         }
+    }
+
+    /// Editing a fillet saved before #27370 that rolls past (`roll_past_keep_wall_edges`, which
+    /// the format step gives it) keeps that overflow: Keep Edges shows off, and a new radius sends
+    /// the overflow again, so OK keeps it. Only Keep Edges changes it: on sends `keep_edges`, and
+    /// off again `roll_past`, as for any fillet.
+    #[test]
+    fn editing_a_fillet_saved_before_carried_on_walls_keeps_its_overflow_until_keep_edges_changes() {
+        use solidcraft_engine::doc::FilletOverflow;
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let fillet = json!({"edges": [[20, 0, 20]], "radius": "1", "tangent_chain": false, "overflow": "roll_past_keep_wall_edges"});
+        h.app.run("solid.fillet", fillet).unwrap();
+        let saved = h.app.session.doc.features.last().unwrap().id;
+        let held = |h: &Harness| match &h.app.session.doc.feature(saved).unwrap().kind {
+            kind @ FeatureKind::Fillet { overflow, .. } => (*overflow, serde_json::to_value(kind).unwrap()["radius"].clone()),
+            other => panic!("{other:?}"),
+        };
+        let toggle = |h: &mut Harness| {
+            h.step(&json!({"click":{"handle":"dialog:Keep Edges"}})).unwrap();
+            h.frames(2);
+        };
+        h.app.edit_feature(saved);
+        h.frames(4);
+        assert_eq!(redefined(&h)["overflow"], json!("roll_past_keep_wall_edges"));
+        if let Some(Dialog { kind: Kind::Fillet { radius, .. }, .. }) = h.app.dialog.as_mut() {
+            *radius = "2 mm".into();
+        }
+        h.frames(2);
+        assert_eq!(redefined(&h)["overflow"], json!("roll_past_keep_wall_edges"), "a new radius keeps it");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(2);
+        let (overflow, radius) = held(&h);
+        assert_eq!(overflow, FilletOverflow::RollPastKeepWallEdges);
+        assert_ne!(radius, json!("1"), "the radius was edited");
+        h.app.edit_feature(saved);
+        h.frames(4);
+        toggle(&mut h);
+        assert_eq!(redefined(&h)["overflow"], json!("keep_edges"), "shown off, a click turns it on");
+        toggle(&mut h);
+        assert_eq!(redefined(&h)["overflow"], json!("roll_past"));
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(held(&h).0, FilletOverflow::RollPast);
     }
 
     /// The dialog follows the option model (`fillet_option_applies`): through every type, fit and

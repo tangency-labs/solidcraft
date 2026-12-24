@@ -3002,8 +3002,9 @@ fn a_coil_follows_its_sketch() {
 
 /// A fillet keeping its edges (#30466) that fails where rolling past them builds rolls past and
 /// says so: forced to fail (`KEEP_EDGES_FAIL`), the plate's corner round r 3 builds exactly the
-/// body a `roll_past` fillet builds, with the warning [`crate::eval::KEEP_EDGES_ROLLED_PAST`];
-/// not forced, it builds with no warning.
+/// body a `roll_past` fillet builds (rolling past as `roll_past_keep_wall_edges` does, which keeps
+/// a low wall's top edge), with the warning [`crate::eval::KEEP_EDGES_ROLLED_PAST`]; not forced,
+/// it builds with no warning.
 #[test]
 fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
     let fillet = |overflow| {
@@ -3044,6 +3045,44 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
     crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(false));
     assert_eq!(fell_back_warning.as_deref(), Some(crate::eval::KEEP_EDGES_ROLLED_PAST));
     assert_eq!(fell_back, rolled, "the fallback is the roll_past body");
+}
+
+/// The same fallback past a wall lower than the round's contact line (#27370): a 40 x 24 x 5
+/// plate with a step 15 long and 1 high across it, the step's foot rounded r 2. Forced to fail,
+/// the fillet keeping its edges rolls past and keeps the step's top edge, the body
+/// `roll_past_keep_wall_edges` builds (5,172.0883 mm3, the edge-contact round), not the wall
+/// carried on that `roll_past` builds (5,178.5191 mm3).
+#[test]
+fn a_low_walls_round_that_cannot_keep_its_edges_keeps_the_walls_top_edge() {
+    let fillet = |overflow: &str| {
+        let mut doc = Document::new("step");
+        let features = [
+            serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "40", "width": "24", "height": "5", "operation": "new_body"}),
+            serde_json::json!({"type": "box", "corner": ["0", "0", "5"], "length": "15", "width": "24", "height": "1", "operation": "join"}),
+            serde_json::json!({"type": "fillet", "edges": [[15.0, 12.0, 5.0]], "radius": "2", "tangent_chain": false, "overflow": overflow}),
+        ];
+        let mut last = 0;
+        for f in features {
+            last = doc.add_feature(serde_json::from_value(f).unwrap(), None).unwrap();
+        }
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(last).and_then(|r| r.warning.clone());
+        let body = m.state().bodies.first().map(|b| b.body.clone()).unwrap();
+        (warning, measure(&body).unwrap().volume, body)
+    };
+    let (kept_warning, kept, kept_body) = fillet("roll_past_keep_wall_edges");
+    assert_eq!(kept_warning, None);
+    assert!((kept - 5172.0883).abs() < 1e-4, "{kept}");
+    let (_, carried, _) = fillet("roll_past");
+    assert!((carried - 5178.5191).abs() < 1e-4, "{carried}");
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(true));
+    let (fell_back_warning, fell_back, fell_back_body) = fillet("keep_edges");
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(false));
+    assert_eq!(fell_back_warning.as_deref(), Some(crate::eval::KEEP_EDGES_ROLLED_PAST));
+    assert_eq!(fell_back.to_bits(), kept.to_bits());
+    assert!(fell_back_body.same_content(&kept_body), "the fallback is the roll_past_keep_wall_edges body");
 }
 
 /// The same for a chamfer keeping its edges (#36390), in its own words.
@@ -5322,8 +5361,9 @@ fn fillet_turn_defaults_to_mitre_round_trips_and_refuses_unknown_turns() {
 }
 
 /// A fillet saved with `fit: keep_edge`, which an earlier release wrote, reads as the default exact
-/// fit (the exact round builds the same edge-contact round) and saves back without `fit`
-/// (`format/pending/fillet-keep-edge-reads-exact.rs`); the other fits keep their names.
+/// fit and saves back without `fit` (`format/v79/fillet-keep-edge-reads-exact.rs`; with no
+/// `overflow` it reads `roll_past_keep_wall_edges`, `format/pending/fillet-low-wall-edge-contact.rs`,
+/// which keeps a low wall's top edge and rolls past a short face); the other fits keep their names.
 #[test]
 fn fillet_fit_keep_edge_reads_as_exact_and_saves_without_fit() {
     let saved = serde_json::json!({"type": "fillet", "edges": [[20.0, 0.0, 10.0]], "radius": "1", "fit": "keep_edge"});

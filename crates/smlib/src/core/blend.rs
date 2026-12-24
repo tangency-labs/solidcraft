@@ -521,7 +521,7 @@ fn blend_call(
         square_wall_runs,
         edge_overflow: match crate::overflow() {
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
-            crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
+            crate::Overflow::RollPast | crate::Overflow::RollPastKeepWallEdges => solidcore_ops::EdgeOverflow::RollPast,
             crate::Overflow::RideEdges => solidcore_ops::EdgeOverflow::RideEdges,
         },
         paired_riser: crate::paired_riser(),
