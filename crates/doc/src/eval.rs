@@ -35886,6 +35886,19 @@ pub(crate) fn legacy_flange_plane(st: &ModelState, plane: &PlaneRef) -> Result<(
     Ok((*picked, Some(format!("sheet face `{name}` recovered from its single flange panel and verified saved point"))))
 }
 
+// An unavailable query must not hide another body's face; cancellation still stops replay.
+fn face_plane_query<T>(answer: kernel::Result<T>) -> Result<Option<T>> {
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled() =>
+        {
+            Err(error.into())
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 /// The plane of the body face a sketch sits on, found again: the face its stored `name` finds,
 /// which must still be planar and face the picked plane's way (else the sketch fails, asking for
 /// its face to be picked again); without a name, among planar faces with the picked plane's
@@ -35893,7 +35906,7 @@ pub(crate) fn legacy_flange_plane(st: &ModelState, plane: &PlaneRef) -> Result<(
 fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> Result<(Plane, Option<String>)> {
     let n = picked.normal();
     if let Some(name) = name {
-        let Some(hit) = crate::naming::locate_face(st, name, at) else {
+        let Some(hit) = crate::naming::locate_face(st, name, at).or_else(|| crate::name_lookup::locate_mesh_facet(st, name, at)) else {
             // A name worked out from geometry when the design was saved (an Align that kept no
             // history guessed the names of the faces it moved, #20308) finds nothing once the same
             // face has its exact name (#22919). When the saved point still lies on a flat face
@@ -35904,12 +35917,10 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
                 && at.is_finite()
                 && st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
                     let rounding = (b.body.size() * 1e-6).max(1e-6);
-                    let Ok(faces) = b.body.faces((b.body.size() * 1e-3).max(1e-3)) else { return false };
                     crate::name_lookup::faces_at_saved_point(b, at).into_iter().any(|(index, _)| {
-                        faces.iter().any(|f| {
-                            f.index == index
-                                && f.plane_normal.is_some_and(|fnrm| fnrm.dot(n) > 1.0 - 1e-9)
-                                && (f.centroid.dot(n) - picked.origin.dot(n)).abs() <= rounding
+                        b.body.planar_face(index).is_some_and(|plane| {
+                            cad_geom::plane_geom::normals_aligned(plane.normal(), n, 1e-9)
+                                && (plane.origin.dot(n) - picked.origin.dot(n)).abs() <= rounding
                         })
                     })
                 });
@@ -35924,38 +35935,51 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
         };
         let b = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
         let tol = (b.body.size() * 1e-3).max(1e-3);
-        let face = b.body.faces(tol)?.into_iter().find(|f| f.index == hit.face).ok_or_else(|| DocError::reselect(name))?;
-        if !face.plane_normal.is_some_and(|fnrm| fnrm.dot(n) > 1.0 - 1e-6) {
+        let face = if b.body.is_mesh() {
+            let facet = b.body.faces(tol)?.into_iter().find(|f| f.index == hit.face).ok_or_else(|| DocError::reselect(name))?;
+            let origin = b.body.mesh_facet_point(hit.face, tol)?.ok_or_else(|| DocError::reselect(name))?;
+            Plane::from_normal(origin, facet.plane_normal.ok_or_else(|| DocError::reselect(name))?).ok_or_else(|| DocError::reselect(name))?
+        } else {
+            b.body.planar_face(hit.face).ok_or_else(|| DocError::reselect(name))?
+        };
+        if face.normal().dot(n) <= 1.0 - 1e-6 {
             return Err(DocError::reselect(name));
         }
-        let note = if !crate::naming::face_name_exact(b, hit.face) && (face.centroid - at).dot(n).abs() > tol {
+        let note = if !crate::naming::face_name_exact(b, hit.face) && (face.origin - at).dot(n).abs() > tol {
             // Named from geometry and moved off the picked plane: geometry alone decided.
             Some(format!("face `{}` was found by geometry, not exact history; check it", crate::name_lookup::quoted(name)))
         } else {
             None
         };
-        return Ok((picked.offset(face.centroid.dot(n) - picked.origin.dot(n)), note));
+        return Ok((picked.offset(face.origin.dot(n) - picked.origin.dot(n)), note));
     }
     // (distance from `at`, plane offset along n, body, face)
     let mut best: Option<(f64, f64, usize, usize)> = None;
     for (bi, b) in st.bodies.iter().enumerate() {
-        let tol = (b.body.size() * 1e-3).max(1e-3);
-        let (Ok(faces), Ok(mesh)) = (b.body.faces(tol), b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tol))) else { continue };
-        for f in faces {
-            let Some(fnrm) = f.plane_normal else { continue };
-            if fnrm.dot(n) < 1.0 - 1e-6 {
+        if b.body.is_mesh() {
+            let tol = (b.body.size() * 1e-3).max(1e-3);
+            let Some(faces) = face_plane_query(b.body.faces(tol))? else { continue };
+            for f in faces {
+                if !f.plane_normal.is_some_and(|normal| cad_geom::plane_geom::normals_aligned(normal, n, 1e-6)) {
+                    continue;
+                }
+                let Some(d) = face_plane_query(b.body.mesh_facet_distance(f.index, at, tol))? else { continue };
+                if best.is_none_or(|x| d < x.0)
+                    && let Some(Some(origin)) = face_plane_query(b.body.mesh_facet_point(f.index, tol))?
+                {
+                    best = Some((d, origin.dot(n), bi, f.index));
+                }
+            }
+            continue;
+        }
+        for index in 0..b.body.face_count() {
+            let Some(plane) = b.body.planar_face(index) else { continue };
+            if !cad_geom::plane_geom::normals_aligned(plane.normal(), n, 1e-6) {
                 continue;
             }
-            let d = mesh
-                .triangles
-                .iter()
-                .zip(&mesh.tri_face)
-                .filter(|(_, tf)| **tf as usize == f.index)
-                .filter_map(|(t, _)| mesh.tri(t))
-                .map(|[a, bb, c]| crate::project::closest_on_triangle(at, a, bb, c).dist(at))
-                .fold(f64::INFINITY, f64::min);
-            if best.is_none_or(|x| d < x.0) {
-                best = Some((d, f.centroid.dot(n), bi, f.index));
+            let Some(Some(closest)) = face_plane_query(b.body.closest_to_point(&[index], &[], at.into()))? else { continue };
+            if best.is_none_or(|x| closest.distance < x.0) {
+                best = Some((closest.distance, plane.origin.dot(n), bi, index));
             }
         }
     }
@@ -43030,6 +43054,109 @@ fn sketch_line_plane_in(doc: &Document, st: &ModelState, sketch: u64, line: &str
 mod named_face_lookup_tests {
     use super::*;
     use crate::naming::FaceHit;
+
+    #[test]
+    fn sketch_attach_mesh_body_planar_face_named_and_unnamed() {
+        let mesh = kernel::mesh_body(
+            &[Vec3::new(0.0, 0.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0), Vec3::new(0.0, 10.0, 10.0)],
+            &[[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        let other = kernel::box_solid(Vec3::new(0.0, 0.0, 19.0), Vec3::new(10.0, 10.0, 20.0)).unwrap();
+        let facet = ModelBody::new("Mesh".into(), mesh, 1);
+        let names = crate::naming::face_names(&facet);
+        let name = names[0].clone();
+        let at = Vec3::new(3.0, 4.0, 10.0);
+        let picked = Plane::from_normal(at, Vec3::Z).unwrap();
+        for mesh_first in [false, true] {
+            let brep = ModelBody::new("Other".into(), other.clone(), 2);
+            let st = ModelState { bodies: if mesh_first { vec![facet.clone(), brep] } else { vec![brep, facet.clone()] }, ..ModelState::default() };
+            for name in [Some(name.as_str()), None] {
+                let (reopened, note) = face_plane(&st, &picked, at, name).unwrap();
+                assert_eq!(reopened, picked, "mesh first: {mesh_first}, name: {name:?}");
+                assert_eq!(note, None);
+            }
+        }
+    }
+
+    #[test]
+    fn face_plane_skips_body_with_failed_query() {
+        use kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldFace, HeldPlane, HeldRegion, HeldShell, HeldTopology};
+
+        #[derive(Debug)]
+        struct Unavailable;
+        impl HeldBody for Unavailable {
+            fn backend(&self) -> BackendId {
+                BackendId("unavailable face query")
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn export(&self) -> std::result::Result<Exported, BackendError> {
+                Err(BackendError::Unsupported("query unavailable".into()))
+            }
+            fn counts(&self) -> Option<(usize, usize)> {
+                Some((1, 0))
+            }
+            fn topology(&self) -> Option<std::result::Result<HeldTopology, BackendError>> {
+                Some(Ok(HeldTopology {
+                    regions: vec![HeldRegion { shells: vec![HeldShell::Faces { faces: vec![(0, true)], wires: vec![] }], void: false }],
+                    faces: vec![HeldFace { id: 0, loops: vec![] }],
+                    edges: vec![],
+                }))
+            }
+            fn face_plane(&self, _: u64) -> Option<std::result::Result<Option<HeldPlane>, BackendError>> {
+                Some(Ok(Some(HeldPlane { origin: [0.0; 3], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0] })))
+            }
+        }
+
+        let unavailable = Body::held(std::sync::Arc::new(Unavailable));
+        assert!(unavailable.planar_face(0).is_some());
+        assert!(unavailable.closest_to_point(&[0], &[], [3.0, 4.0, 10.0]).is_err());
+        let valid = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let picked = Plane::from_normal(Vec3::new(3.0, 4.0, 10.0), Vec3::Z).unwrap();
+        for failed_first in [true, false] {
+            let failed = ModelBody::new("Unavailable".into(), unavailable.clone(), 1);
+            let good = ModelBody::new("Support".into(), valid.clone(), 2);
+            let mut st = ModelState { bodies: if failed_first { vec![failed, good] } else { vec![good, failed] }, ..ModelState::default() };
+            let mut doc = Document::new("Unavailable support query");
+            let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: None, centred: false };
+            let sketch = solidcraft_sketch::Sketch::new();
+            let id = doc.add_feature(FeatureKind::Sketch { plane: plane.clone(), sketch: sketch.clone() }, Some("Attached")).unwrap();
+            let mut warning = None;
+            eval_sketch(&doc, &BTreeMap::new(), doc.feature(id).unwrap(), &plane, &sketch, &mut st, &mut warning, crate::project::LostNames::Fail)
+                .unwrap();
+            assert_eq!(st.sketch(id).unwrap().plane, picked);
+            assert_eq!(warning, None);
+        }
+    }
+
+    #[test]
+    fn face_plane_uses_exact_circular_cap_distance() {
+        let mut st = ModelState::default();
+        let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        // Keep the competing top at 10 + 1e-6 mm, but give the box a
+        // 1 + 1e-6 mm height: a 1e-6 mm solid is below the kernel minimum.
+        let above = kernel::box_solid(Vec3::new(2.0, 3.0, 9.0), Vec3::new(4.0, 5.0, 10.000001)).unwrap();
+        st.bodies.push(ModelBody::new("Pin".into(), pin, 1));
+        st.bodies.push(ModelBody::new("Above".into(), above, 2));
+        // 3² + 4² = 5²: the saved point is exactly on the circular cap at z=10.
+        // The other upward face is 0.000001 above it. An inscribed mesh whose rim
+        // has no vertex at (3,4) leaves a chord gap and can select that other face;
+        // adding a rim vertex there changes the old result. The exact cap wins.
+        let picked = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
+        let (found, note) = face_plane(&st, &picked, Vec3::new(3.0, 4.0, 10.0), None).unwrap();
+        // The cap is at z=10 analytically, but its kernel plane and the offset
+        // round-trip use floating point. Allow eight relative machine epsilons
+        // at this 10 mm scale (less than 1.8e-14 mm), over 50 million times
+        // smaller than the 1e-6 mm separation from the competing upward face.
+        // Bitwise equality incorrectly requires an exactly represented plane.
+        assert_eq!(found.origin.x, 0.0);
+        assert_eq!(found.origin.y, 0.0);
+        assert!((found.origin.z - 10.0).abs() <= 8.0 * f64::EPSILON * 10.0, "{:?}", found.origin);
+        assert_eq!(found.normal(), Vec3::Z);
+        assert_eq!(note, None);
+    }
 
     /// A row of `n` 10 mm cubes `Part0`, `Part1`… 20 mm apart along x, without history: their
     /// faces are named from geometry, which meshes them.

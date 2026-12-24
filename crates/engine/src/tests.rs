@@ -1233,6 +1233,8 @@ fn edge_picks_on_bodies_apart_keep_the_body_they_lie_on() {
     assert!((low - 11980.0).abs() < 0.02 && (high - 11980.0).abs() < 0.02, "{low} {high}");
 }
 
+mod sketch_face_plane_saved;
+
 /// The halves of a split box share the edges along the cut: a pick on one is refused naming both
 /// halves, and `body` cuts the half named.
 #[test]
