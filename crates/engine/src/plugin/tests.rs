@@ -4030,6 +4030,46 @@ mod native {
         host.rollback_transaction().unwrap();
     }
 
+    /// An interference check runs on its own threads for up to minutes, past the short deadline of
+    /// an entry that runs unasked: neither a listener nor a workspace hook starts one. An entry
+    /// the user runs still does.
+    #[test]
+    fn listeners_and_workspace_hooks_may_not_start_an_interference_check() {
+        let mut session = Session::default();
+        session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+        let mut host = SolidCraftHost {
+            forms: Vec::new(),
+            form_source: None,
+            input_folders: Vec::new(),
+            session,
+            transaction: None,
+            sketch_exits: Vec::new(),
+            view: None,
+            groups: BTreeSet::new(),
+            file_folders: Vec::new(),
+            file_read_folders: Vec::new(),
+            evaluation: None,
+            messages: Vec::new(),
+            usage: None,
+            user_data: None,
+        };
+        let refused = |result: craft_plugin::Result<Value>| {
+            matches!(result, Err(HostError::PermissionDenied { permission })
+                if permission.contains("inspect.interference") && permission.contains("read entry"))
+        };
+        host.begin_transaction().unwrap();
+        for params in [json!({}), json!({"budget_s":0.01}), json!({"exclude_pairs":[]})] {
+            host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
+            assert!(refused(host.run_command("inspect.interference", &params)), "listener, {params}");
+            host.session.plugin_state.listener_design = None;
+            host.session.plugin_state.workspace_hook = true;
+            assert!(refused(host.run_command("inspect.interference", &params)), "workspace hook, {params}");
+            host.session.plugin_state.workspace_hook = false;
+        }
+        host.run_command("inspect.interference", &json!({})).unwrap();
+        host.rollback_transaction().unwrap();
+    }
+
     #[test]
     fn design_listeners_are_read_only_and_never_fail_the_triggering_action() {
         let f = Fixture::new("call $box");
@@ -5468,9 +5508,12 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     assert_eq!(host.run_command("drawing.list", &json!({})).unwrap(), json!({"drawings": []}));
     assert_eq!(host.run_command("drawing.inspect", &json!({})).unwrap(), json!({"open": false}));
     let history = (host.session.undo.len(), host.session.redo.len());
+    // Any other read entry may check interference; a listener may not start that work.
+    let listener = host.session.plugin_state.listener_design.take();
     for params in [json!({}), json!({"exclude_pairs": []})] {
         host.run_command("inspect.interference", &params).unwrap();
     }
+    host.session.plugin_state.listener_design = listener;
     assert_eq!(host.transaction.as_ref().unwrap().doc, before);
     assert!(host.transaction.as_ref().unwrap().declared_overlaps.is_empty());
     assert!(host.transaction.as_ref().unwrap().undo.is_empty());
