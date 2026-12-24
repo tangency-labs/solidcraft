@@ -375,7 +375,7 @@ fn a_tolerance_with_a_condition_solidcraft_cannot_keep_is_listed_and_not_read_wi
 }
 
 /// #38934: each name STEP has for a zone reads as the zone it stands for. `within a cylinder` is
-/// a Ø zone (CAx-IF PMI practice 4.1, table 13), not one between two planes.
+/// a ⌀ zone (CAx-IF PMI practice 4.1, table 13), not one between two planes.
 #[test]
 fn a_zone_reads_as_the_zone_its_form_stands_for() {
     let zones = [
@@ -459,8 +459,20 @@ fn what_the_reader_has_no_kind_for_is_listed() {
     let records = records.join("\n");
     let read = edited(&[(END, &records)]);
     assert_eq!(read.pmi, edited(&[]).pmi);
-    // The same with each link on the annotation in the callout, not on the callout.
-    assert_eq!(edited(&[(END, &records.replace("#319,#312)", "#319,#313)").replace("#319,#315)", "#319,#316)"))]), read);
+    // The same with each link on the annotation in the callout, with a link written as one record
+    // of several, and with the note on F1's callout.
+    let on_annotations = records.replace("#319,#312)", "#319,#313)").replace("#319,#315)", "#319,#316)");
+    let combined = records.replace(
+        "DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#225,#319,#315);",
+        "(DRAUGHTING_MODEL_ITEM_ASSOCIATION()ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#225,#319,#315));",
+    );
+    let shared = records
+        .replace("#312=DRAUGHTING_CALLOUT('Note',(#313));", "")
+        .replace("#313=TESSELLATED_ANNOTATION_OCCURRENCE('Note',(),$);", "")
+        .replace("#319,#312)", "#319,#315)");
+    for records in [on_annotations, combined, shared] {
+        assert_eq!(edited(&[(END, &records)]), read, "{records}");
+    }
     assert_eq!(
         read.not_read,
         [

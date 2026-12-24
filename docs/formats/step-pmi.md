@@ -61,8 +61,8 @@ A tolerance comes in as the file has it or not at all: without one of its condit
 - a modifier other than Ⓜ and Ⓛ, on the tolerance or on one of its datums (free state, tangent plane, common zone);
 - a value for each unit of length or area, a maximum value, an unequally divided zone;
 - a projected zone, a zone of changing width, with a direction or with boundaries of its own;
-- a zone form the frame has no sign for. `cylindrical or circular`, `within a cylinder` and `within a circle` read as Ø, `spherical` and `within a sphere` as SØ, and `between two …`, `unknown` or no name as the value alone;
+- a zone form the frame has no sign for. `cylindrical or circular`, `within a cylinder` and `within a circle` read as ⌀, `spherical` and `within a sphere` as S⌀, and `between two …`, `unknown` or no name as the value alone;
 - the angle a runout is measured at;
 - a frame of several rows (each row is listed) or another link to a second tolerance.
 
-Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on a group of other features, spherical zones (SØ), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
+Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on a group of other features, spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
