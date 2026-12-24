@@ -3943,9 +3943,15 @@ fn blend_impl_tried(
         {
             // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
             // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
-            band_features::round_over(body, order, kind, edges, sizes, |copy, copy_order| {
-                build(copy, Some(copy_order), sizes)
-            })
+            band_features::round_over(
+                body,
+                order,
+                kind,
+                edges,
+                sizes,
+                options,
+                |copy, copy_order| build(copy, Some(copy_order), sizes),
+            )
         } else {
             Ok(None)
         }

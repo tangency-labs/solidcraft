@@ -36493,6 +36493,142 @@ fn chord_and_curvature_rounds_keep_what_they_do_not_lose() {
     }
 }
 
+/// #36825, #38335: a round of 3 at the step's foot of [`stepped_block`] over a boss of radius
+/// 0.5 whose axis is 1 from the wall. The round is `3 - sqrt(9 - (3 - t)^2)` high at `t` from the
+/// wall: 0.764 on the axis and 0.402 at the far side. A boss 0.6 high is covered on its axis and
+/// sticks out at the far side, and that piece was dropped with no error: kept, whichever the
+/// section. The round adds `(1 - pi/4) 9 * 40` less the part of the boss under it, the lower of
+/// the boss's height and the round's summed over its circle. A boss 0.42 high sticks out by 0.018
+/// at the very rim only: a twentieth of its height below that, at 0.399, the round covers it. Its
+/// sliver is `5.2e-5`. The faces told as the round's are the joined body's: those at three points
+/// halfway round it, the middle one between the wall and the boss's far side.
+#[test]
+fn a_round_keeps_the_far_side_of_a_short_boss() {
+    all_fixes();
+    // halfway round: this far from the wall and from the floor
+    let in_from = 3.0 - 3.0 / 2.0_f64.sqrt();
+    let on_round = [5.0, 20.0, 35.0].map(|x| [x, 10.0 + in_from, 20.0 + in_from]);
+    for (height, want) in [(0.6, 76.802_501_824), (0.42, 76.926_846_225)] {
+        let b = short_boss(height);
+        let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+        for (kind, size) in [(Blend::Round, 3.0), (Blend::Chord, 3.0 * 2.0_f64.sqrt())] {
+            let what = format!("{kind:?}, {height} high");
+            let rounded = b.copy().unwrap();
+            let before = volume(&rounded);
+            let made = blend(&rounded, kind, &[foot], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+                .made;
+            assert!(rounded.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let added = volume(&rounded) - before;
+            assert!((added - want).abs() < 1e-5, "{what}: {added}");
+            let mut round = solidcore_ops::pick::faces(&rounded, &on_round, 1e-6)
+                .unwrap()
+                .unwrap();
+            round.sort_unstable();
+            round.dedup();
+            assert_eq!(made, round, "{what}");
+        }
+    }
+}
+
+/// #38335: the part of the app's test `a_wide_round_that_gets_a_pins_piece_back_loses_nothing_of_itself`,
+/// 400 long, where a curvature-continuous round of 57.9 over a pin came back 1900 mm³ smaller than
+/// the round alone. It is refused, or it is the part made with the round first and the pin after,
+/// both as the kernel holds it and as its record reads back.
+#[test]
+fn a_wide_round_over_a_short_boss_loses_nothing_of_itself() {
+    all_fixes();
+    let union = |a: Body, b: Body| {
+        solidcore_ops::boolean::boolean(a, b, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let pin = || make_cylinder([200.0, -139.5536, 100.0], 14.8153, 20.50655).unwrap();
+    let step = || {
+        union(
+            make_box([0.0, -300.0, 0.0], [400.0, 300.0, 120.0]).unwrap(),
+            make_box([0.0, -100.0, 120.0], [400.0, 100.0, 140.0]).unwrap(),
+        )
+    };
+    let round = |b: &Body| {
+        let foot = edge_at(b, [70.0, -100.0, 120.0]);
+        blend(b, Blend::Curvature, &[foot], &[57.9], &[], Corners::Filled)
+    };
+    let alone = step();
+    round(&alone).unwrap();
+    let bare = volume(&alone);
+    let want = volume(&union(alone, pin()));
+    let b = union(step(), pin());
+    let before = volume(&b);
+    match round(&b) {
+        Ok(_) => {
+            let made = volume(&b);
+            let (record, _) = b.to_record().unwrap();
+            let read = volume(&Body::from_record(&record, true).unwrap().0);
+            assert!(
+                (made - want).abs() < 1e-7 * want && (read - want).abs() < 1e-7 * want,
+                "{made}, read back {read}, for {want}: before {before}, the round alone {bare}"
+            );
+        }
+        Err(Error::BandFeatureLost { .. }) => {
+            assert_eq!(volume(&b).to_bits(), before.to_bits());
+        }
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+/// [`stepped_block`] with a boss of radius 0.5 and `height` on its floor, its axis 1 from the
+/// wall.
+fn short_boss(height: f64) -> Body {
+    solidcore_ops::boolean::boolean(
+        stepped_block(),
+        make_cylinder([20.0, 11.0, 20.0], 0.5, height).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// The body a short boss's piece is joined back to is held to the blend's validity contract, as
+/// the round was before the join: the caller's judge ([`BlendOptions::judge`]) is asked last of
+/// the body kept, which has the piece's faces more than the round alone.
+#[test]
+fn a_round_that_gives_a_piece_back_judges_the_joined_body() {
+    use solidcore_ops::body::FinishJudge;
+    use std::sync::Mutex;
+
+    /// The faces of each copy the judge got.
+    static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn passes(copy: Body) -> Option<bool> {
+        SEEN.lock().unwrap().push(copy.counts().unwrap()[0]);
+        Some(true)
+    }
+    all_fixes();
+    let b = short_boss(0.6);
+    let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+    let options = BlendOptions {
+        judge: Some(FinishJudge(passes)),
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &b,
+        Blend::Round,
+        &[foot],
+        &[3.0],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .unwrap();
+    let seen = std::mem::take(&mut *SEEN.lock().unwrap());
+    assert_eq!(
+        seen.last().copied(),
+        Some(b.counts().unwrap()[0]),
+        "{seen:?}"
+    );
+}
+
 /// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
 /// body before its draft): a cylinder of radius 20 and height 60 with a hole of radius 0.5
 /// along x from (10, 0, 59) out through the side, the top rim rounded 2 (its band on the side
