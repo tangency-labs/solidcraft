@@ -15,6 +15,7 @@
 //! (`solidcraft_geom::linkage`).
 
 use cad_geom::det::DetMath;
+use cad_geom::flat_loop::{FlatLoop, LoopOutline, draw, holed_outlines};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::Vec3;
@@ -31,6 +32,7 @@ use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::{KernelError, Result};
+use solidcore_nurbs::loop_dome::dome_loop;
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
 mod rechart;
@@ -374,7 +376,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
     let projection = Projection { origin: fill.fill.origin, axes: fill.fill.axes };
     let surface = crate::surfaces::spline_surface(&fill.fill.surface);
     let facing = Facing { ccw: fill.fill.counter_clockwise, sheet: None };
-    let made = patch_body(body, &record, chain, surface, facing, &Pcurves::Projected(&projection), face_tolerance(body))?;
+    let made = patch_body(body, &record, chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), face_tolerance(body))?;
     Ok((made, fill))
 }
 
@@ -661,20 +663,20 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
 }
 
 /// A one-face sheet — the flat patch of a loop of three or four sketch curves (Surface › Boundary,
-/// #34060) — with its middle raised as [`patch_edges_crowned`] raises a fitted patch's: the face
-/// on the height field `solidcraft_geom::fill::fill_loop` fills the face's outer loop with, its
-/// middle moved along the loop plane's normal (its largest component positive) by `crown` times
-/// the loop's size (its projected box's diagonal), the bump vanishing along the loop. The face is
-/// bounded by the sheet's own edges, so they stay exactly where they were; and the fill is the
-/// loop's plane on the band where the bump does not reach, so the face leaves each edge in that
-/// plane: G0 with whatever the sheet met there, and any order of contact with the plane the flat
-/// sheet had. The face keeps the sheet's side (its normal points the way the flat face's did,
-/// whichever way the loop runs), and each edge and its ends keep at least the sheet's tolerance
-/// there (a side fitted to an arc carries the proved distance to it). `crown` 0 gives the sheet
-/// back as it is. Refused: a crown out of -0.9…3, a sheet of
-/// more than one face or with a hole. Its history is over `[sheet]`: the face is new, its edges
-/// the sheet's own.
-pub fn crown_loop_sheet(sheet: &Body, crown: f64) -> Result<Body> {
+/// #34060) — raised to a dome over its loop ([`dome_loop`]): its highest point is `crown` times
+/// the loop's size (the diagonal [`patch_edges_crowned`]'s crown is measured by) from the loop's
+/// plane, along the plane's normal (its largest component positive), and the dome has the loop's
+/// own shape, so it follows round and slanted sides as smoothly as straight ones (#37200). Along
+/// the loop it keeps the plane to the highest of `orders`, at least the tangent plane. The face
+/// is bounded by the sheet's own edges, so they stay exactly where they were. The face keeps the
+/// sheet's side (its normal points the way the flat face's did, whichever way the loop runs), and
+/// each edge and its ends keep at least the sheet's tolerance there (a side fitted to an arc
+/// carries the proved distance to it). `crown` 0 gives the sheet back as it is. Refused: a crown
+/// out of -0.9…3, a sheet of more than one face or with a hole. Its history is over `[sheet]`:
+/// the face is new, its edges the sheet's own.
+///
+/// A loop no dome is found for takes the bump Patch's crown gives it.
+pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Result<Body> {
     sheet.require_brep("crown")?;
     // A range test also throws out NaN.
     if !(solidcraft_geom::fill::MIN_CROWN..=solidcraft_geom::fill::MAX_CROWN).contains(&crown) {
@@ -698,27 +700,44 @@ pub fn crown_loop_sheet(sheet: &Body, crown: f64) -> Result<Body> {
         })
         .ok_or_else(not_a_loop)?;
     let chain: Vec<(usize, bool)> = edges.iter().map(|e| (e.edge as usize, e.forward)).collect();
-    fill_chain(sheet, &record, &chain, crown, Some(forward))
+    let contact = orders.iter().map(|g| g.order()).max().unwrap_or(1).max(1);
+    fill_chain(sheet, &record, &chain, crown, Some(SheetLoop { forward, contact }))
+}
+
+/// The loop of a sheet's one face, as [`crown_loop_sheet`] refills it.
+#[derive(Clone, Copy)]
+struct SheetLoop {
+    /// Whether the face's normal is its surface's natural one, about which the loop runs
+    /// counter-clockwise.
+    forward: bool,
+    /// The order the dome keeps the loop's plane to along the loop.
+    contact: usize,
 }
 
 /// The patch on the closed loop `chain` of `record`'s edges (of `body`). A patch's own loop
 /// (`sheet` none) is the loop's plane when it is certainly planar (within
 /// [`planarity_tolerance`]), otherwise the height field over the loop's plane crowned by `crown`
-/// ([`patch_loop`]). The outer loop of a sheet's one face (`sheet`: whether that face's normal is
-/// its surface's natural one, about which the loop runs counter-clockwise) is always the height
-/// field, facing the way the sheet's face did and keeping its edges' tolerances
-/// ([`crown_loop_sheet`]).
-fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64, sheet: Option<bool>) -> Result<Body> {
+/// ([`patch_loop`]). The outer loop of a sheet's one face (`sheet`) is always a height
+/// field, the dome over the loop ([`dome_loop`]), facing the way the sheet's face did and keeping
+/// its edges' tolerances ([`crown_loop_sheet`]).
+fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64, sheet: Option<SheetLoop>) -> Result<Body> {
     let mut sides = Vec::with_capacity(chain.len());
     for &(e, forward) in chain {
         sides.push(Side::new(record, e, forward)?);
     }
-    let plane = if sheet.is_none() { planar(record, chain, &mut sides, planarity_tolerance(body))? } else { None };
+    let plane = if sheet.is_none() { planar(record, chain, &mut sides, planarity_tolerance(body)) } else { None };
     let (surface, ccw, pcurve): (b::Surface, bool, Option<Projection>) = match plane {
         Some(plane) => (plane, true, None),
         None => {
             let tol = face_tolerance(body);
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
+            let dome = sheet.and_then(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact).ok());
+            if let Some(dome) = dome {
+                let projection = Projection { origin: dome.origin, axes: dome.axes };
+                let facing = Facing { ccw: dome.counter_clockwise, sheet: sheet.map(|s| s.forward) };
+                let surface = crate::surfaces::spline_surface(&dome.surface);
+                return patch_body(body, record, chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol);
+            }
             let fill = match solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown) {
                 Ok(fill) => fill,
                 // Not a height field over its plane: the general fill, when no crown asks for the
@@ -737,7 +756,7 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
         Some(p) => Pcurves::Projected(p),
         None => Pcurves::Computed,
     };
-    patch_body(body, record, chain, surface, Facing { ccw, sheet }, &pcurves, face_tolerance(body))
+    patch_body(body, record, chain, &[chain.len()], surface, Facing { ccw, sheet: sheet.map(|s| s.forward) }, &pcurves, face_tolerance(body))
 }
 
 /// The closed loop of `record`'s edges picked by points on them (the edge nearest each, within
@@ -754,6 +773,11 @@ fn picked_loop(record: &b::Brep, at: &[Vec3], reach: f64) -> Result<Vec<(usize, 
             picked.push(e);
         }
     }
+    closed_chain(record, picked)
+}
+
+/// The closed loop the edges `picked` of `record` form ([`picked_loop`]).
+fn closed_chain(record: &b::Brep, mut picked: Vec<usize>) -> Result<Vec<(usize, bool)>> {
     let ends = |e: usize| record.edges.get(e).map(|x| x.vertices);
     let mut uses: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for &e in &picked {
@@ -840,67 +864,87 @@ impl Side {
     }
 }
 
-/// The plane of the loop when its edges certainly lie in one within `tol`, `None` otherwise. The
-/// plane is fitted to points along the edges (through their mean, its normal the loop's area
-/// vector, so the loop runs counter-clockwise about it); each edge is then certified
-/// conservatively: a line by its ends, a polyline or spline by its control points (the curve lies
-/// in their convex hull, weights positive), a circle or ellipse by its centre and how far its
-/// axes tilt out of the plane, a traced intersection only when one of its two surfaces is a plane
-/// that the loop's points lie on. Samples alone are never trusted: a spline can bulge out of the
-/// plane between them.
-fn planar(record: &b::Brep, chain: &[(usize, bool)], sides: &mut [Side], tol: f64) -> Result<Option<b::Surface>> {
-    const SAMPLES: usize = 16;
-    let mut pts = Vec::with_capacity(sides.len() * SAMPLES);
-    for side in sides.iter_mut() {
-        for k in 0..SAMPLES {
-            let Some(p) = side.point(k as f64 / SAMPLES as f64) else { return Ok(None) };
-            pts.push(p);
-        }
-    }
-    let mean = pts.iter().fold(Vec3::ZERO, |s, p| s + *p) * (1.0 / pts.len().max(1) as f64);
-    let area = pts.iter().zip(pts.iter().cycle().skip(1)).fold(Vec3::ZERO, |n, (p, q)| n + (*p - mean).cross(*q - mean));
-    let Some(n) = area.normalized() else { return Ok(None) };
-    let off = |p: Vec3| (p - mean).dot(n).abs();
-    let on = |p: [f64; 3]| off(Vec3::new(p[0], p[1], p[2])) <= tol;
-    if !pts.iter().all(|p| off(*p) <= tol) {
-        return Ok(None);
-    }
-    let holds = |s: &b::Surface| -> bool {
-        let (o, normal) = match s {
-            b::Surface::Plane { origin, u_axis, v_axis } => {
-                let (u, v) = (Vec3::new(u_axis[0], u_axis[1], u_axis[2]), Vec3::new(v_axis[0], v_axis[1], v_axis[2]));
-                (Vec3::new(origin[0], origin[1], origin[2]), u.cross(v).normalized())
-            }
-            _ => return false,
-        };
-        let Some(q) = normal else { return false };
-        pts.iter().all(|p| (*p - o).dot(q).abs() <= tol && (*p - n * (*p - mean).dot(n) - o).dot(q).abs() <= tol)
-    };
-    for &(e, _) in chain {
-        let Some(edge) = record.edges.get(e) else { return Ok(None) };
-        let certified = match &edge.curve {
-            b::Curve::Line { start, end } => on(*start) && on(*end),
-            b::Curve::Polyline { points } | b::Curve::Spline { points, .. } => points.iter().all(|p| on(*p)),
-            b::Curve::RationalSpline { homogeneous, .. } => homogeneous.iter().all(|h| h[3] > 0.0 && on([h[0] / h[3], h[1] / h[3], h[2] / h[3]])),
-            b::Curve::Circle { frame, radius } => conic_on(frame, [*radius; 2], &on, n, tol),
-            b::Curve::Ellipse { frame, radii } => conic_on(frame, *radii, &on, n, tol),
-            b::Curve::SurfaceIntersection { surfaces, .. } => surfaces.iter().any(|s| holds(s)),
-        };
-        if !certified {
-            return Ok(None);
-        }
-    }
-    let t = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    let Some(u) = (t - n * t.dot(n)).normalized() else { return Ok(None) };
-    let arr = |p: Vec3| [p.x, p.y, p.z];
-    Ok(Some(b::Surface::Plane { origin: arr(mean), u_axis: arr(u), v_axis: arr(n.cross(u)) }))
+/// The plane of the loop when its edges certainly lie in one within `tol`, `None` otherwise
+/// ([`FlatLoop::through`]).
+fn planar(record: &b::Brep, chain: &[(usize, bool)], sides: &mut [Side], tol: f64) -> Option<b::Surface> {
+    flat_loop(record, chain, sides, tol)?.0.surface()
 }
 
-/// A conic lies within `tol` of the plane (normal `n`) when its centre does and its axes, scaled by
-/// its radii, tilt out of the plane by no more than that together.
-fn conic_on(frame: &b::Frame, radii: [f64; 2], on: &dyn Fn([f64; 3]) -> bool, n: Vec3, tol: f64) -> bool {
-    let axis = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]).dot(n).abs();
-    on(frame.origin) && radii[0] * axis(frame.x_axis) + radii[1] * axis(frame.y_axis) <= tol
+/// The loop `chain` as a flat one, with its edges' curves, when it certainly is within `tol`.
+fn flat_loop<'a>(record: &'a b::Brep, chain: &[(usize, bool)], sides: &mut [Side], tol: f64) -> Option<(FlatLoop, Vec<&'a b::Curve>)> {
+    const SAMPLES: usize = 16;
+    let mut points = Vec::with_capacity(sides.len() * SAMPLES);
+    for side in sides.iter_mut() {
+        for k in 0..SAMPLES {
+            points.push(side.point(k as f64 / SAMPLES as f64)?);
+        }
+    }
+    let curves = chain.iter().map(|&(e, _)| Some(&record.edges.get(e)?.curve)).collect::<Option<Vec<_>>>()?;
+    Some((FlatLoop::through(points, &curves, tol)?, curves))
+}
+
+/// Loops of free edges in one plane, one around the others: the edges of one missing flat face.
+pub(crate) struct HoledLoop {
+    /// The loops, by their place in the list given: the outline first, then its holes.
+    pub(crate) loops: Vec<usize>,
+    /// The outline's edges run counter-clockwise about the plane's normal, then each hole's
+    /// clockwise.
+    chain: Vec<(usize, bool)>,
+    /// How many edges of `chain` each loop has.
+    lengths: Vec<usize>,
+    surface: b::Surface,
+    /// How far the edges may lie from the plane.
+    tolerance: f64,
+}
+
+/// The loops of `loops` (each its edges in `body`'s record, in any order) that bound one flat
+/// face together ([`cad_geom::flat_loop::holed_outlines`]). One that does not close or is not
+/// flat is in no group: it is patched by itself.
+pub(crate) fn holed_loops(body: &Body, loops: &[Vec<usize>]) -> Result<Vec<HoledLoop>> {
+    if loops.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let record = crate::native::brep_record(body)?;
+    let mut chains = Vec::new();
+    let mut flats = Vec::new();
+    for (index, edges) in loops.iter().enumerate() {
+        // An imported edge may lie off its plane by the tolerance it states.
+        let tolerance = edges.iter().filter_map(|&e| record.edges.get(e)).map(|e| e.tolerance).fold(planarity_tolerance(body), f64::max);
+        let Ok(chain) = closed_chain(&record, edges.clone()) else { continue };
+        let Ok(mut sides) = chain.iter().map(|&(e, forward)| Side::new(&record, e, forward)).collect::<Result<Vec<_>>>() else { continue };
+        let Some((flat, curves)) = flat_loop(&record, &chain, &mut sides, tolerance) else { continue };
+        let Some(drawn) = sides.iter_mut().map(|side| draw(&mut |t| side.point(t))).collect::<Option<Vec<_>>>() else { continue };
+        chains.push((index, chain));
+        flats.push(LoopOutline { flat, curves, drawn: drawn.concat() });
+    }
+    let mut out = Vec::new();
+    for group in holed_outlines(&flats) {
+        let (Some((index, chain)), Some(outline)) = (chains.get(group.outline), flats.get(group.outline)) else { continue };
+        let Some(surface) = outline.flat.surface() else { continue };
+        let holes = group.holes.iter().filter_map(|&(hole, _)| flats.get(hole));
+        let tolerance = holes.map(|h| h.flat.tolerance()).fold(outline.flat.tolerance(), f64::max);
+        let mut made = HoledLoop { loops: vec![*index], chain: chain.clone(), lengths: vec![chain.len()], surface, tolerance };
+        for (hole, turn) in group.holes {
+            let Some((index, chain)) = chains.get(hole) else { continue };
+            made.loops.push(*index);
+            made.lengths.push(chain.len());
+            if turn {
+                made.chain.extend(chain.iter().rev().map(|&(e, forward)| (e, !forward)));
+            } else {
+                made.chain.extend_from_slice(chain);
+            }
+        }
+        out.push(made);
+    }
+    Ok(out)
+}
+
+/// The flat face with holes the loops of `group` bound, on `body`'s own edges ([`holed_loops`]).
+pub(crate) fn patch_holed_loop(body: &Body, group: &HoledLoop) -> Result<Body> {
+    let record = crate::native::brep_record(body)?;
+    let facing = Facing { ccw: true, sheet: None };
+    let tol = face_tolerance(body).max(group.tolerance);
+    patch_body(body, &record, &group.chain, &group.lengths, group.surface.clone(), facing, &Pcurves::Computed, tol)
 }
 
 /// Where a patch's pcurves come from: the record's routine (a plane), or the exact projection
@@ -985,14 +1029,17 @@ fn keep_tolerances(made: &mut crate::sew::Assembled, record: &b::Brep, chain: &[
     }
 }
 
-/// The one-face sheet on `surface` bounded by the loop `chain` of `record`'s own edges, facing
+/// The one-face sheet on `surface` bounded by the loops `chain` of `record`'s own edges (one after
+/// another, `lengths` edges each: the outer one, then any holes, clockwise), facing
 /// as `facing` says (a patch's face along the surface's natural normal), each edge's pcurve the
 /// exact projection where the surface is a height field. Its history is over
 /// `[body]`: the face is new, each edge the body's own.
+#[allow(clippy::too_many_arguments)]
 fn patch_body(
     body: &Body,
     record: &b::Brep,
     chain: &[(usize, bool)],
+    lengths: &[usize],
     surface: b::Surface,
     facing: Facing,
     pcurves: &Pcurves,
@@ -1028,10 +1075,17 @@ fn patch_body(
     // chain runs counter-clockwise about the sheet's natural normal, so the two agree when it
     // also does about the fill's). Its loop runs counter-clockwise about that normal.
     let forward = facing.sheet.is_none_or(|sheet| sheet == facing.ccw);
+    let mut uses = uses.into_iter();
+    let mut loops: Vec<Vec<PartUse>> = lengths.iter().map(|n| uses.by_ref().take(*n).collect()).collect();
     if facing.ccw != forward {
-        uses = uses.into_iter().rev().map(|u| PartUse { forward: !u.forward, ..u }).collect();
+        for uses in &mut loops {
+            uses.reverse();
+            for u in uses {
+                u.forward = !u.forward;
+            }
+        }
     }
-    let mut made = assemble(Parts { vertices, edges, faces: vec![PartFace { surface, forward, loops: vec![uses] }], tolerance: tol }, false)?;
+    let mut made = assemble(Parts { vertices, edges, faces: vec![PartFace { surface, forward, loops }], tolerance: tol }, false)?;
     hold_gap(&mut made.brep, tol);
     if facing.sheet.is_some() {
         keep_tolerances(&mut made, record, chain);
@@ -2002,67 +2056,83 @@ mod tests {
         su.cross(sv).z * if forward { 1.0 } else { -1.0 }
     }
 
-    /// The crowned sheet's height field: its point at the middle of its box (its surface's whole
-    /// knot domain, where the bubble is 1) and the box's diagonal (the loop's size).
-    fn crowned_middle(sheet: &Body) -> (Vec3, f64) {
+    /// The crowned sheet's point farthest from z = 0, looked for over the middle two fifths of its
+    /// surface's box each way (where the crest of every loop here is; past the loop the surface
+    /// goes on as it likes): a 21 × 21 lattice, narrowed about its best point.
+    fn crest(sheet: &Body) -> Vec3 {
         let r = record(sheet);
         let (b::Surface::Spline { u_knots, v_knots, .. } | b::Surface::RationalSpline { u_knots, v_knots, .. }) = r.faces[0].parameters() else {
             panic!("a height field is a spline")
         };
-        let ends = |k: &[f64]| [k[0], k[k.len() - 1]];
-        let ([u0, u1], [v0, v1]) = (ends(u_knots), ends(v_knots));
-        let middle = ExactSurface::new(r.faces[0].parameters()).unwrap().point([(u0 + u1) / 2.0, (v0 + v1) / 2.0]).unwrap();
-        (middle, (u1 - u0).det_hypot(v1 - v0))
+        let surface = ExactSurface::new(r.faces[0].parameters()).unwrap();
+        let middle = |k: &[f64]| (0.5 * (k[0] + k[k.len() - 1]), 0.2 * (k[k.len() - 1] - k[0]));
+        let ((mut u, mut du), (mut v, mut dv)) = (middle(u_knots), middle(v_knots));
+        let mut best = surface.point([u, v]).unwrap();
+        for _ in 0..14 {
+            let (u0, v0) = (u, v);
+            for i in -10..=10 {
+                for j in -10..=10 {
+                    let at = [u0 + du * f64::from(i) / 10.0, v0 + dv * f64::from(j) / 10.0];
+                    let p = surface.point(at).unwrap();
+                    if p.z.abs() > best.z.abs() {
+                        (best, u, v) = (p, at[0], at[1]);
+                    }
+                }
+            }
+            (du, dv) = (0.2 * du, 0.2 * dv);
+        }
+        best
     }
 
-    /// A crowned loop sheet (Boundary Surface through three or four curves, #34060) is Patch's
-    /// crown on the flat patch's own edges. The 20 × 20 square's fill stands on z = 0 (the loop's
+    /// A crowned loop sheet (Boundary Surface through three or four curves, #34060) is a
+    /// dome on the flat patch's own edges. The 20 × 20 square's stands on z = 0 (the loop's
     /// plane, normal +z: its largest component positive), its centre the mean of its samples,
     /// (10, 10) by the square's symmetry, and its first axis towards the corner (20, 20) (the four
     /// corners are the farthest fitted points; they tie and the largest coordinates win). Its box
     /// is the square seen along its diagonals, 20√2 each way, and 1% more on each side: 20√2 ·
-    /// 1.02. The loop's size is that box's diagonal, 20√2 · 1.02 · √2 = 40.8, and the box's middle
-    /// is (10, 10): it moves to z = crown × 40.8, 20.4 for crown 0.5 and -20.4 for -0.5. The edges
-    /// are the flat patch's own and lie on the face; crown 0 is the flat patch itself.
+    /// 1.02. The loop's size is that box's diagonal, 20√2 · 1.02 · √2 = 40.8. The dome's highest
+    /// point is over the square's centre (10, 10), by symmetry, at z = crown × 40.8: 20.4 for crown
+    /// 0.5 and -20.4 for -0.5. The edges are the flat patch's own and lie on the face; crown 0 is
+    /// the flat patch itself.
     ///
     /// The equilateral triangle of side 20 (three curves): its centre is its centroid (its
     /// samples have its threefold symmetry), its first axis towards the corner (20, 0) (the corners
     /// tie; the largest x wins). Seen that way it spans R/2 behind the centre to R ahead, R = 20/√3
     /// its corners' distance, so 1.5 R = 10√3 along and 20 across; with 1% on each side its size is
-    /// 1.02 · √(300 + 400) = 10.2 √7, and its box's middle rises by crown × that.
+    /// 1.02 · √(300 + 400) = 10.2 √7. The dome's highest point is over the centroid (10, 10/√3),
+    /// again by symmetry, crown × that high.
     #[test]
     fn a_crowned_loop_sheet_raises_its_middle_and_keeps_its_edges() {
         let square = flat_loop(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
-        let same = super::crown_loop_sheet(&square, 0.0).unwrap();
+        let same = super::crown_loop_sheet(&square, 0.0, &[]).unwrap();
         assert_eq!(measure(&same).unwrap().area, measure(&square).unwrap().area, "crown 0 is the flat patch");
         assert!((measure(&square).unwrap().area - 400.0).abs() < 1e-9);
         for crown in [0.5, -0.5] {
-            let full = super::crown_loop_sheet(&square, crown).unwrap();
+            let full = super::crown_loop_sheet(&square, crown, &[]).unwrap();
             assert_eq!(full.face_count(), 1, "one face");
             assert_eq!(full.edge_count(), square.edge_count(), "the flat patch's edges, no more");
             assert!(own_edges(&full, &square), "an edge that is not the flat patch's");
             let off = edges_off_surface(&full);
             assert!(off <= super::face_tolerance(&square), "an edge is {off} off the crowned face");
             mesh_is_clean(&full);
-            let (middle, size) = crowned_middle(&full);
-            assert!((size - 40.8).abs() < 1e-12 * 40.8, "size {size}");
-            let want = Vec3::new(10.0, 10.0, crown * 40.8);
-            assert!(middle.dist(want) < 1e-9 * size, "crown {crown}: the middle is at {middle}, wanted {want}");
+            let top = crest(&full);
+            assert!((top.z - crown * 40.8).abs() < 1e-9 * 40.8, "crown {crown}: the crest is at {top}");
+            assert!(top.dist(Vec3::new(10.0, 10.0, top.z)) < 1e-2, "crown {crown}: the crest is at {top}");
             assert!(measure(&full).unwrap().area > 400.0, "crown {crown}: a raised patch is larger than its plan");
         }
         let side = 20.0f64;
         let triangle = flat_loop(&[[0.0, 0.0], [side, 0.0], [side / 2.0, side / 2.0 * 3.0f64.sqrt()]]);
         let crown = 0.5;
-        let full = super::crown_loop_sheet(&triangle, crown).unwrap();
+        let full = super::crown_loop_sheet(&triangle, crown, &[]).unwrap();
         assert!(own_edges(&full, &triangle), "an edge that is not the flat patch's");
         assert!(edges_off_surface(&full) <= super::face_tolerance(&triangle));
-        let (middle, size) = crowned_middle(&full);
-        let want = 10.2 * 7.0f64.sqrt();
-        assert!((size - want).abs() < 1e-9 * want, "size {size}, wanted {want}");
-        assert!((middle.z - crown * want).abs() < 1e-9 * want, "the middle rose to {}, wanted {}", middle.z, crown * want);
+        let top = crest(&full);
+        let want = crown * 10.2 * 7.0f64.sqrt();
+        assert!((top.z - want).abs() < 1e-9 * want, "the crest is at {top}, wanted {want} high");
+        assert!(top.dist(Vec3::new(10.0, 10.0 / 3.0f64.sqrt(), top.z)) < 1e-2, "the crest is at {top}");
         // Hostile crowns are refused before anything is built.
         for crown in [f64::NAN, f64::INFINITY, 3.01, -0.91, 1e300] {
-            let e = super::crown_loop_sheet(&square, crown).unwrap_err();
+            let e = super::crown_loop_sheet(&square, crown, &[]).unwrap_err();
             assert!(e.to_string().contains("crown must be between -0.9 and 3"), "crown {crown}: {e}");
         }
     }
@@ -2070,7 +2140,7 @@ mod tests {
     /// A crowned loop sheet faces the way its flat sheet did, whichever way the loop runs: the
     /// square listed counter-clockwise and clockwise seen from +z gives flat faces facing
     /// opposite ways, and each crowned face faces as its flat one, while the bump goes up the
-    /// fill's normal (+z, its largest component positive) either way: the middle (10, 10) to
+    /// loop's normal (+z, its largest component positive) either way: the crest to
     /// z = 0.5 × 40.8 = 20.4, as in `a_crowned_loop_sheet_raises_its_middle_and_keeps_its_edges`.
     #[test]
     fn a_crowned_loop_sheet_faces_as_its_flat_sheet() {
@@ -2078,15 +2148,52 @@ mod tests {
         let cw = flat_loop(&[[0.0, 0.0], [0.0, 20.0], [20.0, 20.0], [20.0, 0.0]]);
         let mut seen = Vec::new();
         for flat in [&ccw, &cw] {
-            let full = super::crown_loop_sheet(flat, 0.5).unwrap();
+            let full = super::crown_loop_sheet(flat, 0.5, &[]).unwrap();
             let (was, is) = (facing_z(flat), facing_z(&full));
             assert!(was.abs() > 1e-9 && is.abs() > 1e-9 && was.signum() == is.signum(), "the flat face faced {was}, the crowned {is}");
             assert!(own_edges(&full, flat));
-            let (middle, _) = crowned_middle(&full);
-            assert!(middle.dist(Vec3::new(10.0, 10.0, 20.4)) < 1e-9 * 40.8, "the middle is at {middle}");
+            let top = crest(&full);
+            assert!((top.z - 20.4).abs() < 1e-9 * 40.8, "the crest is at {top}");
             seen.push(was.signum());
         }
         assert_ne!(seen[0], seen[1], "the two loops make flat faces facing opposite ways");
+    }
+
+    /// Four quarter arcs of radius 50 meeting tangent (#37200): the crowned sheet is the surface of
+    /// revolution H·(1 − r²/50²)², H = 0.12 · 1.02 · 100√2 (the circle's box is 100 each way), and
+    /// H·(1 − r²/50²)³ where a side asks for its curvature too; it had ripples of a fifth of H
+    /// round it.
+    #[test]
+    fn a_crowned_circle_of_arcs_is_a_surface_of_revolution() {
+        use super::Continuity;
+        use std::f64::consts::FRAC_PI_2;
+        let arc =
+            |k: u32| solidcore_record::Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 50.0, start: f64::from(k) * FRAC_PI_2, sweep: FRAC_PI_2 };
+        let flat = flat_sheet(&[arc(0), arc(1), arc(2), arc(3)]);
+        let h = 0.12 * 1.02 * 100.0 * 2.0f64.sqrt();
+        for (orders, power, close) in
+            [(vec![Continuity::G1; 4], 2, 1e-4), (vec![Continuity::G1, Continuity::G2, Continuity::G0, Continuity::G1], 3, 1e-3)]
+        {
+            let full = super::crown_loop_sheet(&flat, 0.12, &orders).unwrap();
+            assert!(own_edges(&full, &flat) && edges_off_surface(&full) <= super::face_tolerance(&flat));
+            mesh_is_clean(&full);
+            let r = record(&full);
+            let surface = ExactSurface::new(r.faces[0].parameters()).unwrap();
+            let [[u0, u1], [v0, v1]] = r.faces[0].domain;
+            let mut seen = 0;
+            for i in 0..=40 {
+                for j in 0..=40 {
+                    let p = surface.point([u0 + (u1 - u0) * f64::from(i) / 40.0, v0 + (v1 - v0) * f64::from(j) / 40.0]).unwrap();
+                    let inside = 1.0 - (p.x * p.x + p.y * p.y) / 2500.0;
+                    if inside > 0.0 {
+                        let want = h * (0..power).map(|_| inside).product::<f64>();
+                        assert!((p.z - want).abs() < close * h, "{p} should be {want} high");
+                        seen += 1;
+                    }
+                }
+            }
+            assert!(seen > 1000, "{seen} points inside the circle");
+        }
     }
 
     /// A loop with an arc side: the 20 × 20 square's top side bowed out to the arc about (10, 10)
@@ -2096,7 +2203,12 @@ mod tests {
     /// every edge is at least as loose as the flat sheet's: a body built on the arc is still sewn
     /// to it. The D of a 20 × 10 rectangle capped by a half circle about (10, 10) meets its sides
     /// tangent there, so its flat sheet is the exact plane on the circle's own edge; the crown
-    /// takes the circle's NURBS form for its pcurve and keeps that edge too.
+    /// takes the circle's NURBS form for its pcurve and keeps that edge too. Both loops are
+    /// symmetric about x = 10, so their crests are over it, and their boxes, seen from any side,
+    /// have a diagonal between the loop's diameter d and √2 d: with the box's 2%, the crest is
+    /// between 0.25 · 1.02 d and √2 times that. The bowed square's d is from a lower corner to the
+    /// arc along its radius: √200 + √200 = 20√2; the D's is from a lower corner to the arc through
+    /// its centre: √(10² + 10²) + 10.
     #[test]
     fn a_crowned_loop_sheet_with_an_arc_side_keeps_its_edge_and_tolerance() {
         use solidcore_record::Seg2;
@@ -2114,8 +2226,8 @@ mod tests {
             Seg2::Arc { center: Vec2::new(10.0, 10.0), radius: 10.0, start: 0.0, sweep: std::f64::consts::PI },
             line([0.0, 10.0], [0.0, 0.0]),
         ]);
-        for flat in [&bowed, &d] {
-            let full = super::crown_loop_sheet(flat, 0.25).unwrap();
+        for (flat, across) in [(&bowed, 800.0f64.sqrt()), (&d, 200.0f64.sqrt() + 10.0)] {
+            let full = super::crown_loop_sheet(flat, 0.25, &[]).unwrap();
             assert!(own_edges(&full, flat), "an edge that is not the flat sheet's");
             // Each edge as loose as the flat sheet's edge it is (its history's origin), and each
             // of its ends as loose as that edge and its ends.
@@ -2132,8 +2244,13 @@ mod tests {
                     assert!(t >= ends, "an end of edge {edge} holds {t} where the flat edge and its ends held {ends}");
                 }
             }
-            let (middle, size) = crowned_middle(&full);
-            assert!((middle.z - 0.25 * size).abs() < 1e-9 * size, "the middle rose to {}, wanted {}", middle.z, 0.25 * size);
+            let (top, least) = (crest(&full), 0.25 * 1.02 * across);
+            assert!((top.x - 10.0).abs() < 1e-2, "the crest is at {top}");
+            assert!(
+                top.z > 0.999 * least && top.z < 1.001 * 2.0f64.sqrt() * least,
+                "the crest is {} high, wanted {least} or up to √2 times it",
+                top.z
+            );
         }
     }
 

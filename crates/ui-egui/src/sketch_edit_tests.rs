@@ -2480,3 +2480,16 @@ fn a_refused_spline_keeps_the_sketch_open_with_its_points() {
     assert!(h.app.tool.is_none());
     assert!(h.app.session.doc.features.is_empty());
 }
+
+/// What a model change took from a sketch on a drawing's view is said in the window's language, by its
+/// kind; the engine's English detail shows only for a kind this window doesn't know.
+#[test]
+fn what_a_model_change_took_from_a_view_sketch_is_said_in_words() {
+    use serde_json::json;
+    let said = |kind: &str| crate::view_sketch_note(&json!({"sketch": "Outline", "kind": kind, "why": "detail"}));
+    for kind in ["constraints_removed", "not_solved"] {
+        assert!(said(kind).contains("Outline") && !said(kind).contains("detail"), "{kind}: {}", said(kind));
+    }
+    assert_ne!(said("constraints_removed"), said("not_solved"));
+    assert_eq!(said("a_later_kind"), "detail");
+}

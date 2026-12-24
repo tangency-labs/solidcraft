@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.view_sketch.constraints_removed": "Constraints in sketch “{sketch}” were removed, because the edge they used has a new shape. Undo brings them back.",
+    "ui.view_sketch.not_solved": "Sketch “{sketch}” stays as it was, because it can’t be solved with the part’s edges where they are now."
+  },
+  "ar": {
+    "ui.view_sketch.constraints_removed": "أُزيلت قيود من الرسم «{sketch}» لأن الحافة التي استخدمتها أصبح لها شكل جديد. يعيدها التراجع.",
+    "ui.view_sketch.not_solved": "يبقى الرسم «{sketch}» كما كان، لأنه لا يمكن حله مع حواف القطعة في مواضعها الحالية."
+  },
+  "de": {
+    "ui.view_sketch.constraints_removed": "Abhängigkeiten in der Skizze „{sketch}“ wurden entfernt, weil ihre Kante eine neue Form hat. Rückgängig stellt sie wieder her.",
+    "ui.view_sketch.not_solved": "Die Skizze „{sketch}“ bleibt, wie sie war, weil sie mit der jetzigen Lage der Bauteilkanten nicht gelöst werden kann."
+  },
+  "he": {
+    "ui.view_sketch.constraints_removed": "אילוצים בסקיצה \"{sketch}\" הוסרו, כי למקצוע שבו השתמשו יש צורה חדשה. ביטול הפעולה מחזיר אותם.",
+    "ui.view_sketch.not_solved": "הסקיצה \"{sketch}\" נשארת כפי שהייתה, כי אי אפשר לפתור אותה עם מקצועות החלק במיקומם הנוכחי."
+  },
+  "ja": {
+    "ui.view_sketch.constraints_removed": "スケッチ「{sketch}」の拘束を削除しました。拘束していたエッジの形状が変わったためです。元に戻すと復元されます。",
+    "ui.view_sketch.not_solved": "スケッチ「{sketch}」は以前のままです。部品のエッジの現在の位置では解決できません。"
+  },
+  "ko": {
+    "ui.view_sketch.constraints_removed": "스케치 \"{sketch}\"의 구속조건이 사용하던 모서리의 형상이 바뀌어 제거되었습니다. 실행 취소하면 복원됩니다.",
+    "ui.view_sketch.not_solved": "스케치 \"{sketch}\"은(는) 부품 모서리의 현재 위치로는 풀 수 없어 이전 상태로 유지됩니다."
+  },
+  "vi": {
+    "ui.view_sketch.constraints_removed": "Các ràng buộc trong phác thảo “{sketch}” đã bị xóa vì cạnh mà chúng dùng có hình dạng mới. Hoàn tác sẽ khôi phục chúng.",
+    "ui.view_sketch.not_solved": "Phác thảo “{sketch}” giữ nguyên như cũ vì không thể giải với vị trí hiện tại của các cạnh chi tiết."
+  },
+  "zh": {
+    "ui.view_sketch.constraints_removed": "草图“{sketch}”中的约束已被移除，因为它们所用的边形状已改变。撤销可恢复这些约束。",
+    "ui.view_sketch.not_solved": "草图“{sketch}”保持原样，因为按零件边的当前位置无法求解。"
+  }
+}

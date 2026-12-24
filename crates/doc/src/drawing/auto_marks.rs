@@ -119,7 +119,8 @@ pub struct CircularEdge {
 pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<Vec<CircularEdge>> {
     check_scan(body, path, basis)?;
     let named = BodyEdges::new(body);
-    let count = named.mesh.edges.len();
+    let mesh = body.mesh();
+    let count = mesh.edges.len();
     if count > MAX_SCANNED_EDGES {
         return Err(DocError::Invalid(format!("a body has more than {MAX_SCANNED_EDGES} edges to scan for centre marks")));
     }
@@ -166,7 +167,7 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
         if spans.is_empty() {
             continue;
         }
-        let Some(point) = named.mesh.edges.get(index).and_then(|line| line.first()) else { continue };
+        let Some(point) = mesh.edges.get(index).and_then(|line| line.first()) else { continue };
         let depth = basis.height(*point);
         if !depth.is_finite() {
             continue;
@@ -174,7 +175,7 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
         let Some(name) = named.name(index) else { continue };
         let edge = ModelEdge { body: body.definition_name().to_string(), origin_feature: body.feature, name: name.to_string(), path: path.to_vec() };
         check_edge(&edge)?;
-        let faces = named.mesh.edge_faces.get(index).cloned().unwrap_or_default();
+        let faces = mesh.edge_faces.get(index).cloned().unwrap_or_default();
         out.push(CircularEdge { edge, index, faces, center, radius, depth, spans, exact: named.verified(index), bore: bore_of.get(&index).copied() });
     }
     Ok(out)

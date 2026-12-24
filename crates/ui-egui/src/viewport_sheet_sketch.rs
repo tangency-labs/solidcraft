@@ -284,7 +284,7 @@ fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     let ppp = app.viewport.pixels_per_point();
     let mut uncached = Uncached::default();
-    let lines = sketch_line_marks(app, ss, true, None, |index| match &typed {
+    let lines = sketch_line_marks(app, ss, true, None, &[], |index| match &typed {
         Some(_) => uncached.curve(&ss.sketch, index, &ss.plane, proj, ppp),
         None => crate::sketch_display::curve_sample(app, id, index, &ss.plane, proj).parts.clone(),
     });

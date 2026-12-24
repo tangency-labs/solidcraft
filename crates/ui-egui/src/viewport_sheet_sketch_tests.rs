@@ -340,6 +340,24 @@ fn a_sheet_sketch_leaves_the_sheet_and_the_model_alone() {
     assert!(h.app.session.active_sketch.is_none());
 }
 
+/// With a sheet's sketch open, a key that a sketch tool shares with a model tool is the sketch tool's,
+/// "Keep model keys out of sketches" keeps the model's out, and the ring round the pointer is the
+/// sketch's. Finished, they are the model's again.
+#[test]
+fn keys_and_the_ring_are_the_sketchs_on_a_sheet() {
+    let mut h = sketching(Place::Sheet);
+    let key = |h: &Harness, key: &str| crate::keymap::command_for(&h.app, key);
+    let finish = |h: &Harness| crate::context_menu::radial_items(&h.app).iter().any(|item| item.id == "ui.finishSketch" && item.enabled);
+    assert_eq!(key(&h, "M"), Some("sketch.move"));
+    assert!(finish(&h), "Finish Sketch is in the ring");
+    h.app.preferences.sketch_keys_only = true;
+    assert_eq!((key(&h, "L"), key(&h, "E")), (Some("sketch.line"), None));
+    h.app.preferences.sketch_keys_only = false;
+    h.app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(key(&h, "M"), Some("solid.move"));
+    assert!(!finish(&h));
+}
+
 /// Every tool of the Sketch tab does something on a sheet, or is greyed with the reason.
 #[test]
 fn every_sketch_tool_works_on_a_sheet_or_says_why_not() {

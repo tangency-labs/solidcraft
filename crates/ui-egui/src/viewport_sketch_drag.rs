@@ -11,6 +11,7 @@ use super::{
     store_preview_handle,
 };
 use crate::sketch_view::{InHand, in_hand};
+use crate::undo_merge::GestureStart;
 
 /// Start, follow and end a drag of the open sketch's geometry on this frame's input. `drag_at` is
 /// where the pointer drags to, also over a panel inside the view; `hover` is `None` there.
@@ -43,7 +44,7 @@ pub(super) fn drag(
         .map(|a| (a, pick(app, proj, a).into_iter().next()));
     // A drag from a tangent handle a selected spline only shows stores its handles first,
     // in the drag's undo step (#6502).
-    let undo_before = app.session.undo.len();
+    let undo_before = grabbed.is_some().then(|| GestureStart::of(&app.session.undo));
     let mut stored_handle = false;
     let grabbed = grabbed.map(|(a, hit)| match preview_handle_at(app, proj, a) {
         Some((curve, k, mirrored)) => match store_preview_handle(app, &curve, k, mirrored) {
@@ -109,11 +110,11 @@ pub(super) fn drag(
                         st.sketch(sketch).map(|ss| point_drag_mapping(&ss.sketch, &id, at, pointer_at, &app.session.selection))
                     })
                     .unwrap_or((Vec2::ZERO, false));
-                let depth = if stored_handle { undo_before } else { app.session.undo.len() };
-                app.viewport.point_drag = Some((id, depth, grab, offset, mirrored))
+                let start = undo_before.filter(|_| stored_handle).unwrap_or_else(|| GestureStart::of(&app.session.undo));
+                app.viewport.point_drag = Some((id, start, grab, offset, mirrored))
             }
             Some(Hit::SketchCurve { sketch, id, ink_frame: None, .. } | Hit::SketchMidpoint { sketch, id, .. }) if Some(sketch) == active => {
-                app.viewport.point_drag = on_plane(app, a).map(|q| (id, app.session.undo.len(), Some(q), Vec2::ZERO, false));
+                app.viewport.point_drag = on_plane(app, a).map(|q| (id, GestureStart::of(&app.session.undo), Some(q), Vec2::ZERO, false));
             }
             _ => {}
         }
@@ -143,7 +144,7 @@ pub(super) fn drag(
             }
         }
     }
-    if let Some((id, depth, grab, offset, mirrored)) = app.viewport.point_drag.clone()
+    if let Some((id, start, grab, offset, mirrored)) = app.viewport.point_drag.clone()
         && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
         && let Some(mut q) = drag_at.and_then(|p| on_plane(app, p))
     {
@@ -183,7 +184,7 @@ pub(super) fn drag(
             let params = json!({"entity": id, "with": with, "from": [drag_from.x, drag_from.y], "to": [target.x, target.y], "live": true});
             match app.session.execute("sketch.drag", &params) {
                 Ok(r) => {
-                    app.session.undo.truncate(depth + 1);
+                    start.fold(&mut app.session.undo);
                     app.viewport.sheet_drag_live = app.session.sheet_sketch_drag().is_some();
                     // Budget-limited progress continues even when the mouse stops. A stalled
                     // search asks for no more frames; release gets one bounded final attempt.
@@ -219,7 +220,7 @@ pub(super) fn drag(
         // (or the handle mirror) to the pointer.
         if grab.is_some() {
             let pointer = if mirrored { offset - at } else { at - offset };
-            app.viewport.point_drag = Some((id, depth, Some(pointer), offset, mirrored));
+            app.viewport.point_drag = Some((id, start, Some(pointer), offset, mirrored));
         }
     }
     if resp.drag_stopped() {
