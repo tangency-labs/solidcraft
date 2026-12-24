@@ -294,6 +294,8 @@ thread_local! {
     pub(crate) static SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many points the comparison put to them.
     pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many features the last rebuild taken on this thread evaluated here (tests read it).
+    static TAKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An edge of either body held otherwise than the other's in its place, with a point off all the
@@ -1304,6 +1306,21 @@ struct Rebuilt {
     /// ([`super::piece_names`]).
     to_check: Vec<String>,
     kept: Option<KeptDesign>,
+    /// What the refresh that takes it evaluates again ([`taken_ahead`]).
+    ahead: Option<solidcraft_doc::Model>,
+}
+
+/// The refresh the window takes `model` with ([`Session::take_model`]), run first on the rebuild's
+/// thread: the model it leaves, whose results the window's own then takes instead of evaluating.
+/// The rebuild only evaluates the design; the refresh also puts the parts where the rebuilt
+/// geometry has their joints, patterns and mirrors, and a feature that reads where a part is
+/// placed is built again there, with those after it (#37961). `None` where it keeps every result.
+fn taken_ahead(doc: Arc<Document>, model: &solidcraft_doc::Model) -> Option<solidcraft_doc::Model> {
+    let mut on = Session::with_model(doc, solidcraft_doc::Visibility::default(), model.clone());
+    on.refresh();
+    let same =
+        on.model.results.len() == model.results.len() && on.model.results.iter().zip(&model.results).all(|(a, b)| Arc::ptr_eq(&a.state, &b.state));
+    (!same).then_some(on.model)
 }
 
 /// A design with its bodies kept as saved.
@@ -1400,7 +1417,9 @@ impl Recheck {
                     KeptDesign { doc: (*on.doc).clone(), model: on.model, said, first }
                 });
                 let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
-                Rebuilt { model, realigned, differs, refused, hardware, to_check, kept }
+                let (taken, of) = kept.as_ref().map_or_else(|| (design.clone(), &model), |kept| (Arc::new(kept.doc.clone()), &kept.model));
+                let ahead = solidcraft_doc::progress::watch(watched.clone(), || taken_ahead(taken, of));
+                Rebuilt { model, realigned, differs, refused, hardware, to_check, kept, ahead }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
             let state = rebuilt.as_ref().map(|r| r.kept.as_ref().map_or(&r.model, |kept| &kept.model).state());
@@ -1601,7 +1620,7 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let Rebuilt { model: rebuilt, realigned, differs, refused, hardware, to_check, kept } = match recheck.rebuilt(wait) {
+        let Rebuilt { model: rebuilt, realigned, differs, refused, hardware, to_check, kept, ahead } = match recheck.rebuilt(wait) {
             None => {
                 self.recheck = Some(recheck);
                 return Vec::new();
@@ -1661,7 +1680,7 @@ impl Session {
                 self.set_doc(doc);
                 self.commit_design_token();
             }
-            self.take_model(model);
+            self.take_model(model, ahead.as_ref());
             self.kept_watch.unedited(first);
             if self.read_only && clean {
                 self.saved = self.doc.clone();
@@ -1673,9 +1692,9 @@ impl Session {
             }
             return said.into_iter().chain(to_check).collect();
         }
-        // The rebuild's results become the model's (on the design as it is now: every result is
-        // reused).
-        self.take_model(rebuilt);
+        // The rebuild's results become the model's (on the design as it is now: nothing is
+        // evaluated here).
+        self.take_model(rebuilt, ahead.as_ref());
         if self.read_only && clean {
             self.saved = self.doc.clone();
             self.forget_dirty_answer();
@@ -1703,12 +1722,22 @@ impl Session {
     /// the refresh alone, waiting for the checks of any feature it builds as the rebuild did. An
     /// evaluation of its own before the refresh made two passes over the timeline on the
     /// window's thread when the rebuild kept no placement-only proof (a construction axis, say).
-    fn take_model(&mut self, mut model: solidcraft_doc::Model) {
+    /// What the refresh would evaluate, the rebuild's thread has (`ahead`, [`taken_ahead`]).
+    fn take_model(&mut self, mut model: solidcraft_doc::Model, ahead: Option<&solidcraft_doc::Model>) {
         model.set_validation(self.validation());
         self.model = model;
+        #[cfg(test)]
+        let before = self.model.recomputed;
+        let offered = self.model.primed_count();
+        if let Some(ahead) = ahead {
+            self.model.prime_also(ahead);
+        }
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
         self.background_checks = background;
+        self.model.unprime_after(offered);
+        #[cfg(test)]
+        TAKING.with(|n| n.set(self.model.recomputed - before));
     }
 }
 
@@ -1716,7 +1745,7 @@ impl Session {
 mod tests {
     use serde_json::json;
 
-    use super::{PROBES, SOLVES, difference};
+    use super::{PROBES, SOLVES, TAKING, difference};
     use crate::Session;
     use std::sync::Arc;
 
@@ -1829,6 +1858,80 @@ mod tests {
         let said = shown.settle_recheck(true);
         assert!(said.is_empty(), "the extrusion is the same: {said:?}");
         assert!((first_x(&shown) - here).abs() < 1e-9, "solved again by this build");
+    }
+
+    /// #37961: taking the rebuild evaluates nothing on the window's thread where a sketch no
+    /// longer builds: the features after it are taken as rebuilt, and so are they at the next
+    /// refresh, though the cache has no room for them (a design of many bodies).
+    #[test]
+    fn taking_the_rebuild_of_a_design_with_a_failed_sketch_evaluates_nothing() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let drawn = s
+            .execute(
+                "sketch.draw.dimensioned",
+                &json!({"command": "sketch.rectangle.center", "params": {"center": [0, 0], "corner": [20, 10]}, "dimensions": {"width": 40, "height": 20}}),
+            )
+            .unwrap();
+        let width = drawn["dimensions"]["width"]["param"].as_str().unwrap().to_string();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance": 5})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "Block", "corner": [100, 0, 0], "length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[110, 10, 30]], "radius": 2})).unwrap();
+        s.execute("parameters.change", &json!({"name": width, "expression": "-10"})).unwrap();
+        let failed = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).count();
+        assert_eq!(failed(&s), 2, "the sketch and its extrusion");
+        let mut shown = Session::with_model(s.doc.clone(), solidcraft_doc::Visibility::default(), s.model.clone());
+        shown.recheck = super::Recheck::start(shown.doc.clone(), None, shown.model.state(), shown.validation());
+        assert!(shown.settle_recheck(true).is_empty(), "the same bodies");
+        assert_eq!(TAKING.with(std::cell::Cell::get), 0, "every result is reused");
+        assert_eq!(failed(&shown), 2);
+        *shown.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let before = shown.model.recomputed;
+        shown.refresh();
+        assert_eq!((shown.model.recomputed - before, shown.model.last_restored), (0, 0), "nor at the next refresh");
+    }
+
+    /// #37961: a part whose joint puts it elsewhere on the rebuilt geometry than where the file
+    /// has it (an older version left it there) is moved as the rebuild is taken. The feature that
+    /// reads where it is placed is built there on the rebuild's thread, not on the window's.
+    #[test]
+    fn taking_a_rebuild_whose_joints_move_a_part_evaluates_nothing() {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            s.execute("component.create", &json!({"name": name, "grounded": name == "A"})).unwrap();
+            s.execute("solid.box", &json!({"body_name": name, "corner": [x, 0, 0], "length": 10, "width": 10, "height": 10})).unwrap();
+            s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        }
+        s.execute(
+            "joint.create",
+            &json!({"type": "rigid", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, 0]}}),
+        )
+        .unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join", "keep_tools": true})).unwrap();
+        let sizes = |s: &Session| -> Vec<(String, f64, [f64; 3])> {
+            s.model
+                .state()
+                .bodies
+                .iter()
+                .map(|b| solidcraft_kernel::measure(&b.body).map(|m| (b.name.clone(), m.volume, [m.bbox.max.x, m.bbox.max.y, m.bbox.max.z])).unwrap())
+                .collect()
+        };
+        let want = sizes(&s);
+        let mut doc = (*s.doc).clone();
+        doc.occurrences.iter_mut().find(|o| o.name.starts_with('B')).unwrap().transform[3][0] += 5.0;
+        // The model of the design as the file has it, evaluated and not refreshed: as an open shows it.
+        let mut shown = Session::opened(doc, None);
+        shown.mark_saved();
+        assert_ne!(format!("{:?}", sizes(&shown)), format!("{want:?}"), "the combine reads where B is");
+        shown.recheck = super::Recheck::start(shown.doc.clone(), None, shown.model.state(), shown.validation());
+        shown.settle_recheck(true);
+        assert_eq!(TAKING.with(std::cell::Cell::get), 0, "built on the rebuild's thread");
+        assert_eq!(shown.model.primed_count(), 0, "nothing is offered any more");
+        for (now, was) in sizes(&shown).iter().zip(&want) {
+            assert_eq!(now.0, was.0);
+            assert!((now.1 - was.1).abs() < 1e-6 && now.2.iter().zip(&was.2).all(|(a, b)| (a - b).abs() < 1e-6), "{now:?} {was:?}");
+        }
     }
 
     /// A Combine that built when the design was saved and fails now, where the saved body has the

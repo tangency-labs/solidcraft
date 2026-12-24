@@ -9168,7 +9168,17 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
         Some("solid.boundary_fill") => &["remove_tools"],
         Some("solid.thread") => &["modeled"],
         Some("solid.move") => &["copy"],
-        Some("solid.coil") => &["section", "section_position", "start_angle", "clockwise", "reversed"],
+        Some("solid.coil") => &[
+            "section",
+            "section_position",
+            "start_angle",
+            "clockwise",
+            "reversed",
+            // The Size by mode, the height and its measure carry to the next coil (#31021).
+            "size_by",
+            "coil_height",
+            "height_measure",
+        ],
         _ => &[],
     }
 }
@@ -11287,7 +11297,8 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                 }
             }
         }
-        let mut cmds = vec![("timeline.redefine".into(), json!({"feature": id, "command": cmd, "params": params}))];
+        // A dialog's values are world ones, also where they match the saved numbers (#37460).
+        let mut cmds = vec![("timeline.redefine".into(), json!({"feature": id, "command": cmd, "params": params, "world": true}))];
         if let Some(name) = rename {
             cmds.push(("timeline.rename".into(), json!({"feature": id, "name": name})));
         }
@@ -14101,6 +14112,12 @@ pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
     face_sel(s, p0)
 }
 
+/// [`face_sel_shown`], on the body called `body` only.
+pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    face_sel_on(s, Some(body), p0)
+}
+
 /// [`face_sel`], searching only the body called `only` when given (a pick saved on that body).
 pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<Sel> {
     use solidcraft_engine::kernel::{self, FaceSurface};
@@ -15879,6 +15896,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             start_angle,
             clockwise,
             end_cut,
+            sizing,
             operation,
             targets: _,
             target_features: _,
@@ -15979,6 +15997,23 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             if *end_cut == solidcraft_engine::doc::CoilEndCut::Square {
                 d.extra.insert("end_cut".into(), json!("square"));
+            }
+            // The way it was sized: the Size by mode, the height as typed and the measure, so
+            // editing reopens it as it was made (#31021). A record the coil has left since (its own
+            // turns or pitch parameter changed in the parameter table) is not shown: the dialog
+            // opens on the turns and pitch the coil has, so OK leaves it as it is.
+            if let Some(sizing) = sizing
+                && solidcraft_engine::cmd::coil_sizing_holds(s, &f.kind)
+            {
+                if let Some(by) = &sizing.size_by {
+                    d.extra.insert("size_by".into(), json!(by));
+                }
+                if let Some(h) = &sizing.height {
+                    d.extra.insert("coil_height".into(), json!(stored_length(s, h)));
+                }
+                if let Some(m) = &sizing.height_measure {
+                    d.extra.insert("height_measure".into(), json!(m));
+                }
             }
             d
         }
