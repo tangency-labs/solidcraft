@@ -825,7 +825,7 @@ fn extrude_target_bodies_follow_operation_in_the_form() {
             *op = operation;
             *auto_op = false;
         }
-        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation, true);
         for _ in 0..2 {
             scenario::clear_handles();
             let mut out = h.ctx.run_ui(
@@ -905,7 +905,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
             *operation = 1;
         }
         d.op_auto.manual = true;
-        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1, true);
     };
     let cases: [(&str, &str, &str, Set); 16] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
@@ -1140,7 +1140,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
         "Automatic size" | "Reverse" | "Other side" | "All Lines" | "Mirror" => Role::CheckBox,
         "Flip alternate cells" if command == "solid.cell_grid" => Role::CheckBox,
-        "Offset" if command == "frame.end_cap" => Role::CheckBox,
+        "Edge Offset" if command == "frame.end_cap" => Role::CheckBox,
         "Through all" if command == "solid.cell_grid" => Role::CheckBox,
         "Mode" | "Clip" | "Keep-out clip" | "Dot grid" if command == "solid.cell_grid" => Role::ComboBox,
         "Animate" => Role::Button,
@@ -1221,7 +1221,7 @@ fn living_hinge_cleared_anchor_drops_the_stored_anchor() {
     assert!(args(&h.app, &d).get("anchor").is_none(), "{:?}", d.extra);
 }
 form_case!(mirror, "solid.mirror", ["Operation"]);
-form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Offset", "Corner Chamfer"]);
+form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Edge Offset", "Corner Chamfer"]);
 form_case!(gusset, "frame.gusset", ["Outline", "First Leg", "Second Leg", "Thickness", "Corner Relief", "Joint Offset", "Thickness Placement"]);
 
 /// The Motion Study's and Motion Trace's hints read in the user's language: the dialogs drew them
@@ -1639,6 +1639,29 @@ fn a_new_rib_starts_with_extend_ends_off() {
         assert!(matches!(&d.kind, Kind::Rib { extend: false, .. }), "{command}");
     }
 }
+#[test]
+fn rib_and_web_default_to_join_and_can_keep_a_new_body() {
+    let h = Harness::new();
+    for command in ["solid.rib", "solid.web"] {
+        let d = Dialog::for_command(&h.app, command).unwrap();
+        assert!(matches!(d.kind, Kind::Rib { new_body: false, .. }));
+    }
+}
+
+#[test]
+fn rib_and_web_send_the_new_body_option() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = fixture();
+        let mut d = representative(&h, command);
+        if let Kind::Rib { new_body, .. } = &mut d.kind {
+            *new_body = true;
+        }
+        draw_form(&mut h, &mut d, command);
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        assert_eq!(p["operation"], "new");
+    }
+}
+
 form_case!(web, "solid.web", ["Direction", "Thickness", "Depth"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
@@ -2242,7 +2265,7 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
-form_case!(surface_fillet, "surface.fillet", ["Radius", "ui.trim"]);
+form_case!(surface_fillet, "surface.fillet", ["Type", "Radius", "ui.trim"]);
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
@@ -3734,8 +3757,8 @@ fn path_pattern_dialog_edit_keeps_an_older_designs_orientation() {
 }
 
 /// The Rectangular Pattern dialog shows each direction as its own group, with its pick, Quantity,
-/// Spacing and (for features) Alignment in the same order for both directions, under a heading
-/// that separates the two (#9634).
+/// Spacing and Alignment in the same order for both directions, for bodies and features alike
+/// (#36068), under a heading that separates the two (#9634).
 #[test]
 fn rectangular_pattern_groups_each_direction_in_the_same_order() {
     let mut h = Harness::new();
@@ -3751,9 +3774,7 @@ fn rectangular_pattern_groups_each_direction_in_the_same_order() {
         let group = |n: &str, rows: [&str; 3]| {
             let mut keys = vec![format!("dialog:section:Direction {n}")];
             keys.extend(rows.iter().map(|row| format!("dialog:row:{row}")));
-            if features {
-                keys.push(format!("dialog:row:{}", if n == "1" { "Alignment" } else { "Alignment 2" }));
-            }
+            keys.push(format!("dialog:row:{}", if n == "1" { "Alignment" } else { "Alignment 2" }));
             keys
         };
         let mut order = vec![format!("dialog:row:{objects}")];
@@ -5005,6 +5026,105 @@ fn a_square_ended_coil_edited_onto_a_profile_is_accepted() {
     }
     let kind = &h.app.session.doc.feature(feature).unwrap().kind;
     assert!(matches!(kind, FeatureKind::Coil { sketch: Some(_), .. }), "{kind:?}");
+}
+
+/// #31021: a coil made by Height reopens in the editor with the Size by mode, the height as typed
+/// and its measure, and OK rebuilds the coil the same way. A coil made by revolutions and pitch
+/// reopens as it always did.
+#[test]
+fn editing_a_height_sized_coil_reopens_as_it_was_made() {
+    let mut h = Harness::new();
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "height": "50", "pitch": 5, "section_size": 2, "height_measure": "overall"})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert_eq!(d.extra.get("size_by"), Some(&json!("height_pitch")), "the edit reopens as Height and pitch");
+    assert_eq!(d.extra.get("coil_height"), Some(&json!("50")), "the height as typed, not the worked-out turns");
+    assert_eq!(d.extra.get("height_measure"), Some(&json!("overall")));
+    // OK rebuilds the coil the way it was made. The edited feature is the last one, whether the
+    // edit keeps its id or replaces it.
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let kind = &h.app.session.doc.features.last().unwrap().kind;
+    let FeatureKind::Coil { sizing, .. } = kind else { panic!("{kind:?}") };
+    let sizing = sizing.as_ref().unwrap();
+    assert_eq!(sizing.size_by.as_deref(), Some("height_pitch"));
+    assert_eq!(sizing.height.as_ref().map(ToString::to_string).as_deref(), Some("50"));
+    assert_eq!(sizing.height_measure.as_deref(), Some("overall"));
+    // A coil made by revolutions and pitch: it reopens as it always did, with no sizing kept.
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "revolutions": 3, "pitch": 5, "section_size": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert!(d.extra.get("size_by").is_none() && d.extra.get("coil_height").is_none(), "{:?}", d.extra);
+    let kind = &h.app.session.doc.feature(feature).unwrap().kind;
+    let FeatureKind::Coil { sizing, .. } = kind else { panic!("{kind:?}") };
+    assert!(sizing.is_none());
+}
+
+/// #31143: a height-sized coil whose other given input is changed through the timeline, then
+/// opened in Edit and OK'd unchanged, keeps the turns and pitch it had before OK, in each Size by
+/// mode and for an overall height whose section size changed.
+#[test]
+fn ok_on_an_unchanged_coil_edit_after_a_timeline_edit_keeps_the_coil() {
+    use solidcraft_engine::doc::expr::Kind as ExprKind;
+    let numbers = |h: &Harness, kind: &FeatureKind| {
+        let doc = &h.app.session.doc;
+        let FeatureKind::Coil { turns, pitch, .. } = kind else { panic!("not a coil: {kind:?}") };
+        (doc.eval(turns, ExprKind::Unitless).unwrap(), doc.eval(pitch, ExprKind::Length).unwrap())
+    };
+    for (made, set) in [
+        (json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2}), json!({"pitch": 6})),
+        (json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2}), json!({"turns": 8})),
+        (json!({"diameter": 20, "height": 50, "pitch": 5, "section_size": 2, "height_measure": "overall"}), json!({"section_size": 3})),
+    ] {
+        let mut h = Harness::new();
+        let feature = h.app.run("solid.coil", made.clone()).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("timeline.edit", json!({"feature": feature, "set": set})).unwrap();
+        let (turns, pitch) = numbers(&h, &h.app.session.doc.feature(feature).unwrap().kind);
+        let d = for_feature(&h.app, feature, None).unwrap();
+        for (command, params) in apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        }
+        // The edited feature is the last one, whether the edit keeps its id or replaces it.
+        let (after_turns, after_pitch) = numbers(&h, &h.app.session.doc.features.last().unwrap().kind);
+        assert!(
+            (after_turns - turns).abs() < 1e-9 && (after_pitch - pitch).abs() < 1e-9,
+            "{made} then {set}: {turns} turns at {pitch} before OK, {after_turns} at {after_pitch} after"
+        );
+    }
+}
+
+/// #31143: a coil sized by height and pitch whose own turns parameter is changed in the parameter
+/// table no longer is that height: Edit opens on its turns and pitch, and OK keeps them.
+#[test]
+fn ok_on_an_unchanged_coil_edit_after_its_turns_parameter_changed_keeps_the_turns() {
+    use solidcraft_engine::doc::expr::Kind as ExprKind;
+    let mut h = Harness::new();
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "height": 40, "pitch": 4, "section_size": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let turns_of = |h: &Harness, id: u64| {
+        let doc = &h.app.session.doc;
+        let kind = &doc.feature(id).unwrap().kind;
+        let FeatureKind::Coil { turns, .. } = kind else { panic!("not a coil: {kind:?}") };
+        doc.eval(turns, ExprKind::Unitless).unwrap()
+    };
+    assert!((turns_of(&h, feature) - 10.0).abs() < 1e-9);
+    assert_eq!(for_feature(&h.app, feature, None).unwrap().extra.get("size_by"), Some(&json!("height_pitch")));
+    let name = {
+        let f = h.app.session.doc.feature(feature).unwrap();
+        let inputs = f.kind.inputs();
+        let at = inputs.iter().position(|(_, e, _)| e.to_string().contains('/')).unwrap_or_else(|| panic!("{inputs:?}"));
+        f.param_names[at].clone()
+    };
+    h.app.run("parameters.change", json!({"name": name, "expression": "12"})).unwrap();
+    assert!((turns_of(&h, feature) - 12.0).abs() < 1e-9);
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert!(d.extra.get("size_by").is_none() && d.extra.get("coil_height").is_none(), "{:?}", d.extra);
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let last = h.app.session.doc.features.last().unwrap().id;
+    assert!((turns_of(&h, last) - 12.0).abs() < 1e-9, "OK kept the 12 turns: {}", turns_of(&h, last));
 }
 
 /// The Revolutions field steps by whole turns like the other counts (#7481).
@@ -6261,6 +6381,59 @@ fn the_placed_once_note_follows_the_active_components_frame() {
     assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &both), "with a moved component active they are placed once");
     let first_only = [Sel::Occurrence { path: vec![first] }];
     assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &first_only), "a part's first placement is sent by name");
+}
+
+/// #35218: the Pattern window does not say a placement inside a subassembly's first placement is
+/// placed once, as the engine now keeps a pattern of it; in the subassembly's second placement it
+/// still is.
+#[test]
+fn the_placed_once_note_is_not_shown_for_a_placement_in_a_subassembly() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "InnerBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let nested = [Sel::Occurrence { path: vec![outer, inner] }];
+    assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &nested), "a pattern of it is kept");
+    let again = h.app.run("occurrence.copy", json!({"component": "Outer", "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let in_second = [Sel::Occurrence { path: vec![again, inner] }];
+    assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &in_second), "in the second placement it is placed once");
+}
+
+/// #35218: a pattern of a placement inside a subassembly, opened for editing, shows that placement
+/// by its whole path, so a Quantity change sends its component and places the copies again.
+/// Before, the window showed it by its own id alone, which names no placement from the root: OK
+/// sent `components: []`.
+#[test]
+fn editing_the_quantity_of_a_pattern_of_a_placement_in_a_subassembly_keeps_its_component() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({"name": "Outer", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "InnerBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let made = h
+        .app
+        .run("solid.pattern.rectangular", json!({"occurrences": [[outer, inner]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}))
+        .unwrap();
+    let id = made["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {made}"));
+    let listed = |h: &Harness| match h.app.session.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Pattern { components, occurrences, .. }) => (components.clone(), occurrences.len()),
+        _ => (Vec::new(), 0),
+    };
+    let (components, copies) = listed(&h);
+    assert_eq!((components.len(), copies), (1, 2), "{made}");
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![outer, inner] }]);
+    let Kind::PatternRect { count, .. } = &mut d.kind else { panic!("a rectangular pattern") };
+    *count = "4".into();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_ne!(params.get("components"), Some(&json!([])), "{params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(listed(&h), (components, 3), "the pattern keeps its component and places one more copy");
 }
 
 /// Editing a body pattern can switch it to a component: OK redefines the same feature, without

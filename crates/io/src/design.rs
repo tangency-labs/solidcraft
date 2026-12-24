@@ -16,7 +16,9 @@ mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
+pub use native_cache::{
+    CacheStanding, import_store_identity, max_model_records, read_design_geometry, take_last_cache_partial, take_last_cache_refusal,
+};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -36,7 +38,9 @@ const PREVIEW_VERSION: &str = "solidcraft-preview/2";
 const FORM_DRAFT_ENTRY: &str = "recovery/form.json";
 /// Maximum expanded size of the editor source in a recovery package.
 pub const MAX_FORM_DRAFT_BYTES: usize = 64 << 20;
-const MAX_ENTRIES: usize = 10_000;
+/// The most entries of a design file: what a ZIP without ZIP64 can say. Each different mesh is one,
+/// so a design of many small bodies has thousands. 0.70 and earlier read at most 10,000.
+const MAX_ENTRIES: usize = 65_534;
 /// The design file limit in force ([`crate::limits`]): the largest design file read or saved.
 fn max_design() -> usize {
     crate::limits::max_design_bytes()
@@ -475,7 +479,11 @@ fn write_container(
     if matches!(contents, ContainerContents::Signed(_)) {
         writer.track_parts(provenance::is_authoritative);
     }
-    let mut features = Vec::with_capacity(doc.features.len());
+    // Each feature's record goes to text as it is made: as JSON values the features of a large design
+    // take many times their text. A newer build's file is put back together from their values.
+    let whole = doc.newer_file.is_some();
+    let mut features = Vec::new();
+    let mut features_text = Vec::new();
     for feature in &doc.features {
         let replacements = match &feature.kind {
             FeatureKind::Import { step, records, .. } => {
@@ -518,7 +526,12 @@ fn write_container(
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
             }
         }
-        features.push(value);
+        if whole {
+            features.push(value);
+        } else {
+            features_text.push(if features_text.is_empty() { b'[' } else { b',' });
+            serde_json::to_writer(&mut features_text, &value).map_err(invalid)?;
+        }
     }
     let mut canvases = Vec::with_capacity(doc.canvases.len());
     for canvas in &doc.canvases {
@@ -600,7 +613,12 @@ fn write_container(
     }
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
     doc.plugin_data.write_omissions(&mut metadata);
-    let metadata = serde_json::to_vec(&metadata).map_err(invalid)?;
+    let features_text = (!whole && !doc.features.is_empty()).then(|| {
+        features_text.push(b']');
+        features_text
+    });
+    // The tree takes many times its text: not held while the model cache is made (#37011).
+    let metadata = design_json(metadata, features_text)?;
     writer.part("document.json", &metadata, true)?;
     // What a newer build's file holds beside the design goes back as it came.
     let mut container = doc.newer_file.as_ref().and_then(|file| file.container.clone()).unwrap_or_else(|| json!({"format": VERSION}));
@@ -675,6 +693,24 @@ fn write_container(
     }
     let bytes = writer.finish()?;
     Ok(bytes)
+}
+
+/// A design's record as text, with `features`, the text of its features, in place of the ones it has.
+fn design_json(record: Value, features: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    let (Value::Object(fields), Some(features)) = (&record, features) else { return serde_json::to_vec(&record).map_err(invalid) };
+    let mut out = Vec::with_capacity(features.len() + 4096);
+    for (key, value) in fields {
+        out.push(if out.is_empty() { b'{' } else { b',' });
+        serde_json::to_writer(&mut out, key).map_err(invalid)?;
+        out.push(b':');
+        if key == "features" {
+            out.extend_from_slice(&features);
+        } else {
+            serde_json::to_writer(&mut out, value).map_err(invalid)?;
+        }
+    }
+    out.push(b'}');
+    Ok(out)
 }
 
 fn validate_mesh(mesh: &MeshData) -> Result<()> {
@@ -4356,6 +4392,26 @@ mod tests {
 
     /// A model cache that does not fit the design file is left out: the save succeeds, and the
     /// design reads back as saved.
+    /// The features' text is put into the design's record as it is made: `document.json` is what
+    /// writing the whole record as one JSON value gives, its fields in the same order.
+    #[test]
+    fn a_design_is_written_a_feature_at_a_time_as_it_is_whole() {
+        let mut one = Document::new("One");
+        one.add_feature(
+            serde_json::from_value(json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "1", "width": "2", "height": "3"})).unwrap(),
+            Some("B"),
+        )
+        .unwrap();
+        for doc in [Document::new("Empty"), one, document()] {
+            let bytes = write_design_container(&doc).unwrap();
+            let text = parts(&bytes).remove("document.json").unwrap();
+            let whole: Value = serde_json::from_slice(&text).unwrap();
+            assert_eq!(whole["features"].as_array().map(Vec::len), Some(doc.features.len()), "{}", doc.name);
+            assert!(serde_json::to_vec(&whole).unwrap() == text, "{}", doc.name);
+            assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json(), "{}", doc.name);
+        }
+    }
+
     #[test]
     fn a_model_cache_too_big_for_the_file_is_left_out_not_a_failed_save() {
         let doc = document();
@@ -6838,6 +6894,25 @@ mod tests {
         assert_eq!(write_design_container(&source).unwrap(), bytes, "deterministic archive");
         let compact = write_design_container_with_compression(&source, DesignCompression::Compact).unwrap();
         assert_eq!(crate::read_design(&compact).unwrap(), source);
+    }
+
+    /// #37576: each different mesh is an entry of the file, and a design of 10,000 of them could
+    /// not be saved.
+    #[test]
+    fn a_design_of_more_than_ten_thousand_meshes_is_saved() {
+        let mut doc = document();
+        let FeatureKind::MeshImport { meshes, .. } = &mut doc.features[2].kind else { panic!() };
+        let mesh = |i: u32| {
+            let mut positions = meshes[0].positions.to_vec();
+            positions[0] = f64::from(i);
+            MeshData { positions: positions.into(), ..meshes[0].clone() }
+        };
+        let many: Vec<_> = (0..10_050).map(mesh).collect();
+        *meshes = many;
+        let source = Document::from_json(&doc.to_json()).unwrap();
+        let bytes = write_design_container(&source).unwrap();
+        assert!(zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().len() > 10_050);
+        assert!(crate::read_design(&bytes).unwrap() == source);
     }
 
     #[test]
