@@ -1073,6 +1073,41 @@ fn check_start(feature: &str, definition: &Definition, start: &Start, sewn: Opti
     Ok(())
 }
 
+/// How to pick again a reference a T-spline Surface lost: its form shows no field for its edges or
+/// its face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LostTip {
+    Side,
+    Fill,
+    Replace,
+}
+
+impl LostTip {
+    /// The tip for a lost reference, as this module names it in `DocError::reselect`. `None` for
+    /// any other feature's.
+    pub fn of(reference: &str) -> Option<Self> {
+        if reference.starts_with(RIM) {
+            return Some(Self::Fill);
+        }
+        if reference.starts_with(FACE) {
+            return Some(Self::Replace);
+        }
+        let side = reference.strip_prefix("side ")?;
+        ["s0", "s1", "t0", "t1"]
+            .iter()
+            .any(|name| side.strip_prefix(name).is_some_and(|rest| rest.starts_with("'s ") || rest.starts_with(" of chart ")))
+            .then_some(Self::Side)
+    }
+
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Side => "edit the T-spline, right-click the side, choose Detach Side, then Attach Side and pick again",
+            Self::Fill => "delete this fill and fill the opening again",
+            Self::Replace => "delete this feature and replace the face again",
+        }
+    }
+}
+
 /// How far apart, in mm, a mark and an edge are one place: the kernel's working tolerance.
 const SAME_POINT: f64 = 1e-5;
 
