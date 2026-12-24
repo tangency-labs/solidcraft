@@ -196,10 +196,12 @@ pub struct DatumUse {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DimensionResult {
     pub measures: Measures,
-    /// Read off the model now, in `unit`. While what it measures isn't found, what it was saved with.
+    /// Read off the model now, in `unit`. While what it measures isn't found, what it was saved with,
+    /// and nothing for one between two places.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nominal: Option<f64>,
-    /// The greatest and the least value its tolerance allows. None without one, and for a fit.
+    /// The greatest and the least value its tolerance allows. None without one, for a fit, and for a
+    /// deviation from a number that isn't known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upper: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

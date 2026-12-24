@@ -1286,14 +1286,33 @@ impl Document {
     /// `path`, or empty when it is the placement body `b` has without one (its component's first
     /// occurrence, through its parents' first ones), so that both ways to name it are one.
     fn own_path(&self, b: &ModelBody, path: &[u64]) -> Vec<u64> {
+        if self.in_own_place(b, path, 0) { Vec::new() } else { path.to_vec() }
+    }
+
+    /// Whether the placement `path` has body `b` where it is in component `within` without a path:
+    /// through its component's first occurrence and its parents' first ones, up to `within`, wherever
+    /// that is placed itself.
+    fn in_own_place(&self, b: &ModelBody, path: &[u64], within: u64) -> bool {
         let mut component = self.model_body_component(b);
         for id in path.iter().rev() {
+            if component == within {
+                return true;
+            }
             match self.occurrence_of(component) {
                 Some(first) if first.id == *id => component = first.parent,
-                _ => return path.to_vec(),
+                _ => return false,
             }
         }
-        if component == 0 { Vec::new() } else { path.to_vec() }
+        component == within
+    }
+
+    /// Whether `part`, found for a reference that component `saved_in` saved without a placement, is
+    /// the face or edge `asked` (#36555). What is saved in a part is on each placement of it. What an
+    /// assembly saves for a part it places is on that place alone, wherever the assembly is placed.
+    pub fn is_part_at(&self, model: &Model, part: &ReferencePart, saved_in: u64, asked: &ReferencePart) -> bool {
+        let state = model.state();
+        (part.body, part.edge, part.index) == (asked.body, asked.edge, asked.index)
+            && (asked.path.is_empty() || state.bodies.get(asked.body).is_some_and(|b| self.in_own_place(b, &asked.path, saved_in)))
     }
 
     /// Every face or edge `reference` finds on `model` (#36555): the one [`Document::reference_shape`]
@@ -2279,15 +2298,6 @@ pub struct ReferencePart {
     path: Vec<u64>,
     edge: bool,
     index: usize,
-}
-
-impl ReferencePart {
-    /// Whether this is the face or edge `asked` is: the same one, or the part's own where `asked` is
-    /// one of the part's placements. What is saved for a part holds wherever it is placed; what is
-    /// saved for one placement holds there only.
-    pub fn is_at(&self, asked: &ReferencePart) -> bool {
-        (self.body, self.edge, self.index) == (asked.body, asked.edge, asked.index) && (self.path == asked.path || self.path.is_empty())
-    }
 }
 
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.

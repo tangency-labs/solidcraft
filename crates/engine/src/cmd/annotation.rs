@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
 use serde_json::Value;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension, missing};
 use solidcraft_doc::drawing::dimension::{EdgePick, Status};
@@ -823,13 +824,24 @@ impl PlaneNow {
         self.links.get(link).cloned().unwrap_or(Status::Ok)
     }
 
-    /// What dimension `constraint` of `plane` measures now. One that is lost reads what it was saved
-    /// with: a lost link keeps its place while the others move, so between them there is no length
-    /// the model ever had.
+    /// What dimension `constraint` of `plane` measures now. One that is lost reads what its plane was
+    /// saved with, so changing the model alone doesn't change it. An edit of the plane does, when the
+    /// dimension runs between two places: see [`PlaneNow::known_reading`].
     pub fn reading(&self, plane: &AnnotationPlane, constraint: &str) -> Option<f64> {
         let sketch = if self.is_lost(constraint) { &plane.sketch } else { &self.sketch };
         let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
         solidcraft_sketch::measure_dimension(sketch, &c.kind)
+    }
+
+    /// [`PlaneNow::reading`], where the model is known to have had that length. A lost dimension
+    /// between two links has none: each edit of its plane saves the link still found where it is by
+    /// then and the lost one where it last was, and nothing saved tells such a plane from another.
+    pub fn known_reading(&self, plane: &AnnotationPlane, constraint: &str) -> Option<f64> {
+        let c = self.sketch.constraints.iter().find(|c| c.id == constraint)?;
+        if self.is_lost(constraint) && dimension_links(&self.sketch, c).len() > 1 {
+            return None;
+        }
+        self.reading(plane, constraint)
     }
 }
 
@@ -875,16 +887,16 @@ fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_ske
 }
 
 /// The model faces, edges and corners dimension `c` of `sketch` measures, by persistent name, each
-/// with the link that projects it. Of a face projected whole it is the edge that `c` measures: a
-/// hole's rim there is the hole's size, not the face's.
+/// with the link that projects it. Of a face projected whole it is the edges that `c` is taken from:
+/// a hole's rim there gives the hole's size and place, not the face's.
 pub(super) fn measured_references<'a>(
     sketch: &'a solidcraft_sketch::Sketch,
     c: &solidcraft_sketch::Constraint,
 ) -> Vec<(ReferenceResult, &'a solidcraft_sketch::Link)> {
-    let (_, curves) = c.kind.indices();
     let mut out = Vec::new();
     for link in dimension_links(sketch, c) {
-        let edges: Vec<ReferenceResult> = curves.iter().filter_map(|curve| outline_edge(sketch, link, *curve)).collect();
+        let edges: Vec<ReferenceResult> =
+            measured_curves(sketch, link, c).into_iter().filter_map(|curve| outline_edge(sketch, link, curve)).collect();
         if edges.is_empty() {
             out.extend(link_reference(link).map(|reference| (reference, link)));
         } else {
@@ -892,6 +904,33 @@ pub(super) fn measured_references<'a>(
         }
     }
     out
+}
+
+/// The curves of `link` that dimension `c` of `sketch` is taken from: those it names, and those with
+/// a point it names as their centre or an end. A corner is the end of two lines, and only one is
+/// meant where the dimension runs along it, or from it to a line parallel to it.
+fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, c: &solidcraft_sketch::Constraint) -> Vec<usize> {
+    let (points, named) = c.kind.indices();
+    let own = sketch.link_curves(&link.id);
+    let uses = |curve: usize, point: usize| sketch.curves.get(curve).is_some_and(|of| of.kind.uses(point));
+    if let [a, b] = *points.as_slice()
+        && let Some(along) = own.iter().copied().find(|curve| uses(*curve, a) && uses(*curve, b))
+    {
+        return vec![along];
+    }
+    let way = |curve: usize| {
+        let (a, b) = super::sketch::line_pts(sketch, curve)?;
+        let along = b - a;
+        Some([along.x, along.y, 0.0])
+    };
+    let level = |curve: usize| {
+        way(curve).is_some_and(|along| named.iter().filter_map(|line| way(*line)).any(|to| directions_parallel(along, to, PARALLEL_ANGLE)))
+    };
+    let mut at_points: Vec<usize> = own.iter().copied().filter(|curve| points.iter().any(|point| uses(*curve, *point))).collect();
+    if at_points.iter().any(|curve| level(*curve)) {
+        at_points.retain(|curve| level(*curve));
+    }
+    own.into_iter().filter(|curve| named.contains(curve) || at_points.contains(curve)).collect()
 }
 
 /// The edge curve `curve` of `sketch` was projected from, when `link` projects a whole face and the

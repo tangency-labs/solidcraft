@@ -212,29 +212,33 @@ impl Asked {
         Ok(Asked { parts, name, body, path })
     }
 
-    /// Whether `reference` is what is asked about: found there now, or saved under its name.
-    fn is(&self, s: &Session, reference: &ReferenceResult) -> bool {
-        let gone = self.parts.is_empty();
+    /// Whether `reference`, saved in component `saved_in`, is what is asked about: found there now,
+    /// or saved under its name when the model has nothing for one of the two any more.
+    fn is(&self, s: &Session, saved_in: u64, reference: &ReferenceResult) -> bool {
+        let (gone, found) = (self.parts.is_empty(), parts(s, reference));
+        if !gone && !found.is_empty() {
+            return found.iter().any(|part| self.has(s, saved_in, part, &reference.path));
+        }
         // What the model no longer has may be asked for without saying which placement it was on.
         let here = reference.path.is_empty() || reference.path == self.path || (gone && self.path.is_empty());
-        let named = here && same_edge(&reference.name, &self.name) && self.body.as_ref().is_none_or(|b| *b == reference.body);
-        named || (!gone && parts(s, reference).iter().any(|part| self.has(part, &reference.path)))
+        here && same_edge(&reference.name, &self.name) && self.body.as_ref().is_none_or(|b| *b == reference.body)
     }
 
-    /// Whether `part`, saved for the placement `path`, is asked about. One saved without a placement
-    /// is asked about on every one, and one saved for a placement only there.
-    fn has(&self, part: &ReferencePart, path: &[u64]) -> bool {
-        self.parts.iter().any(|asked| if path.is_empty() { part.is_at(asked) } else { part == asked })
+    /// Whether `part`, saved in component `saved_in` for the placement `path`, is asked about: there
+    /// only, or without a placement where that component has it ([`solidcraft_doc::Document::is_part_at`]).
+    fn has(&self, s: &Session, saved_in: u64, part: &ReferencePart, path: &[u64]) -> bool {
+        self.parts.iter().any(|asked| if path.is_empty() { s.doc.is_part_at(&s.model, part, saved_in, asked) } else { part == asked })
     }
 
     /// Whether a dimension measures it: by one of the faces and edges it is taken from, or as the
     /// distance between two flat faces.
     fn is_measured(&self, s: &Session, host: &Host<'_>, c: &Constraint) -> bool {
-        host.measured(c).iter().any(|(reference, _)| self.is(s, reference))
+        let saved_in = host.plane.component;
+        host.measured(c).iter().any(|(reference, _)| self.is(s, saved_in, reference))
             || (!self.parts.is_empty()
                 && faces_between(s, host.plane, &host.now, &c.id).iter().any(|face| {
                     let found = s.doc.reference_shape(&s.model, Reference::Face(face));
-                    found.is_some_and(|(part, _)| self.has(&part, &face.path))
+                    found.is_some_and(|(part, _)| self.has(s, saved_in, &part, &face.path))
                 }))
     }
 }
@@ -290,7 +294,7 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         rows = with_their_datums(rows, |row| match (row.record.constraint(), row.record.controls()) {
             (Some(constraint), _) => measured.contains(&(row.host.plane.id, constraint)),
-            (None, controls) => controls.is_some_and(|c| references(c).iter().any(|r| asked.is(s, r))),
+            (None, controls) => controls.is_some_and(|c| references(c).iter().any(|r| asked.is(s, row.host.plane.component, r))),
         });
         if rows.is_empty() && asked.parts.is_empty() {
             return Err(bad(QUERY, format!("no face or edge of the model is called `{}`, and no annotation is saved on one", asked.name)));
@@ -418,9 +422,13 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
     let (mut tolerance, mut dimension, mut letters, mut used_by) = (None, None, None, Vec::new());
     match row.record {
         Record::Dimension(c) => {
-            let value = row.host.now.reading(plane, &c.id);
+            let value = row.host.now.known_reading(plane, &c.id);
             text = value.map(|v| dimension_text(c, v, solidcraft_doc::display_units::unit_scale(&s.doc.units).0));
-            dimension = Some(measured(c, value));
+            let mut content = measured(c, value);
+            if value.is_none() && row.host.now.is_lost(&c.id) {
+                content.notes.push("it runs between two places and one of them isn't found, so what it measured isn't known".to_owned());
+            }
+            dimension = Some(content);
             used_by = (row.host.records())
                 .filter(|other| other.controls().is_some() && other.constraint() == Some(&c.id))
                 .map(|record| Row { host: row.host, record, through: Vec::new() }.id())
