@@ -65,6 +65,32 @@ use crate::topology::{vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "offset::offset_executive::step_gaps";
 
+/// Which gaps in an offset face's loops the gap search closes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LoopGaps {
+    /// Those past ten times the edges' tolerance, as the fork does: a narrower one stays, and
+    /// the edge's and its corner's tolerances grow over it.
+    #[default]
+    PastTenTolerances,
+    /// (not upstream, solidcraft#37182) Those past the edges' tolerance, for a shell whose faces
+    /// did not merge with the narrower ones left. Where a chamfer's edge turns slightly just as
+    /// the face beside it bends into a round, the two corners of the inset lie apart by
+    /// `wall tan(turn) tan(22.5 deg)` for a chamfer of 45 degrees, and the inset of the flat face
+    /// has the short edge between them. A corner grown over both of them on the round's inset
+    /// reaches that edge's other end, and the two faces do not merge.
+    PastTolerance,
+}
+
+impl LoopGaps {
+    /// The widest gap left open beside edges of tolerance `edge_tolerance`.
+    fn left_open(self, edge_tolerance: f64) -> f64 {
+        match self {
+            Self::PastTenTolerances => 10.0 * edge_tolerance,
+            Self::PastTolerance => edge_tolerance,
+        }
+    }
+}
+
 /// The gap search's passes per face (the fork's `lGuard`).
 const MAX_GAP_PASSES: usize = 64;
 
@@ -1235,7 +1261,9 @@ impl OffsetExecutive {
                         let tol_next = b
                             .edge(eu::edge(b, next)?.ok_or_else(|| null("edge use without edge"))?)?
                             .tolerance;
-                        let tol = 10.0 * max2(max2(tol_this, tol_next), approx_tol);
+                        let tol = self
+                            .loop_gaps
+                            .left_open(max2(max2(tol_this, tol_next), approx_tol));
                         let end = point_at(kernel, b, this, 1.0)?;
                         let start = point_at(kernel, b, next, 0.0)?;
                         if end.distance(start) <= tol {
@@ -1243,9 +1271,13 @@ impl OffsetExecutive {
                         }
                         let sv = b.vertex(v)?.point;
                         // both ends within the vertex's tolerance: the joint is covered, as a gap
-                        // of a few tolerances is closed in `close_loop_gap` (#34749)
+                        // of a few tolerances is closed in `close_loop_gap` (#34749). In the run
+                        // that closes the narrow gaps too (#37182), one with an end at the vertex
+                        // is bridged instead, as there
                         let vt = b.vertex(v)?.tolerance.min(tolerance_gap(b));
-                        if end.distance(sv) <= vt && start.distance(sv) <= vt {
+                        let bridged = self.loop_gaps == LoopGaps::PastTolerance
+                            && (end.distance(sv) <= tol) != (start.distance(sv) <= tol);
+                        if !bridged && end.distance(sv) <= vt && start.distance(sv) <= vt {
                             continue;
                         }
                         // the original vertex the gap is the offset of: where the
@@ -1958,9 +1990,12 @@ impl OffsetExecutive {
         // review): where another vertex or edge lies inside it, the gap is bridged as before.
         // It is twice the gap, so the gap lies within half the vertex's tolerance, as every
         // body's vertex/edge gaps must (docs/validity-and-tolerances.md, #34749 review).
+        // Not in the run that closes the narrow gaps too (#37182): it is made because a corner
+        // grown over both ends did not merge, so there every gap past the tolerance is bridged.
         let gap_length = vertex_point.distance(gap_end);
         let grown = max2(2.0 * gap_length, b.tolerance());
-        if gap_length <= tolerance_gap(b)
+        if self.loop_gaps == LoopGaps::PastTenTolerances
+            && gap_length <= tolerance_gap(b)
             && ball_is_clear(kernel, b, v, grown, |w| self.are_copies(original, b, v, w))?
         {
             crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
@@ -2122,9 +2157,10 @@ impl OffsetExecutive {
     /// A cancellation; those of the topology queries and the curves' evaluations.
     /// Whether a near trim of edge `e` to tolerance `value` leaves its far joint (at vertex
     /// `w`, where the edited curve ends at `far_end`) as the gap scan sees it: the scan skips a
-    /// joint within ten times the larger tolerance of its two edges (and the approximation's),
-    /// so a raised tolerance would hide a gap between the old threshold and the new one. Such a
-    /// trim is refused, and the far gap is closed on its own (#34749 review).
+    /// joint within ten times the larger tolerance of its two edges and the approximation's (or
+    /// within it, [`LoopGaps::left_open`]), so a raised tolerance would hide a gap between the old
+    /// threshold and the new one. Such a trim is refused, and the far gap is closed on its own
+    /// (#34749 review).
     #[allow(clippy::too_many_arguments)]
     fn far_joint_stays_seen(
         &self,
@@ -2163,8 +2199,8 @@ impl OffsetExecutive {
                     .into_iter()
                     .filter_map(|(at, t)| at.then_some(t));
                 let o_tol = b.edge(o)?.tolerance;
-                let before = 10.0 * max2(max2(own_tol, o_tol), approx_tol);
-                let after = 10.0 * max2(max2(value, o_tol), approx_tol);
+                let left_open = |own| self.loop_gaps.left_open(max2(max2(own, o_tol), approx_tol));
+                let (before, after) = (left_open(own_tol), left_open(value));
                 for t in at_w {
                     // each joint as the scan judges it, with this pair's own tolerances: a gap
                     // the scan sees now and would skip after the raise is hidden (#34749 review)
