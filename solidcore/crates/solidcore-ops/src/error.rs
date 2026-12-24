@@ -77,11 +77,11 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
-    /// A union of solids whose result leaves the vertex `at` of an operand outside its
-    /// material, though a union holds all of both: the result lost material of that operand,
-    /// and an intersection of the operands was missed (#35905).
+    /// A union of solids whose result leaves `at`, a vertex or a point of an edge of an operand,
+    /// outside its material, though a union holds all of both: the result lost material of that
+    /// operand, and an intersection of the operands was missed (#35905, #38554).
     UnionLostMaterial {
-        /// The operand's vertex the result must hold.
+        /// The operand's point the result must hold.
         at: [f64; 3],
     },
     /// A difference or intersection of solids that came back as its first operand whole, though
@@ -1955,7 +1955,7 @@ impl std::fmt::Display for Error {
             ),
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
-                "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+                "the union lost material: the operand's point ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
             ),
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,

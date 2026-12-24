@@ -87,6 +87,110 @@ fn volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0)
 }
 
+/// The cylinders of #38554: radius 1.43 and length 16.9 from (nearly) one base centre, their axes in
+/// the plane x = const and half a degree from one to the next. `x[i]` is the base's x.
+fn half_degree_fan(x: [f64; 5]) -> Session {
+    let axes = [
+        [0.0, -0.7162070334164202, -0.6978878744360377],
+        [0.0, -0.710089619137018, -0.7041113071055206],
+        [0.0, -0.7039181287838947, -0.7102811189728896],
+        [0.0, -0.6976930323399347, -0.7163968401830837],
+        [0.0, -0.6914148038703334, -0.722458005000255],
+    ];
+    let mut s = crate::session();
+    for (i, (x, axis)) in x.into_iter().zip(axes).enumerate() {
+        let params = json!({
+            "base": [x, 27.08400247631667, -29.689490570728772], "axis": axis, "radius": FAN_RADIUS, "height": FAN_LENGTH,
+            "operation": "new", "body_name": format!("B{i}"),
+        });
+        s.execute("solid.cylinder", &params).unwrap();
+    }
+    s
+}
+
+const FAN_RADIUS: f64 = 1.4345490630652464;
+const FAN_LENGTH: f64 = 16.896071059516633;
+
+/// The bases of #38554's cylinders: within 0.00001 mm of each other.
+const FAN_BASES: [f64; 5] = [-23.085008791395275, -23.085010660298607, -23.08500870833744, -23.085009741233268, -23.085018411510564];
+
+/// The volume of #38554's five cylinders. The plane `d` off the axes' plane cuts each in a rectangle
+/// `FAN_LENGTH` long and `2 w` wide, `w = sqrt(r² - d²)`, all from one middle of their base side. The
+/// area of the five rectangles' union, cut into trapezia at every corner and crossing of sides, is
+/// integrated over `d = r sin u` by Simpson's rule: 123.648395 at 800 steps and 123.648404 at 3200.
+/// With the bases where the issue has them it is 6e-10 less. [`two_of_the_fan`] checks the method.
+const FAN_VOLUME: f64 = 123.648404;
+
+/// Two of the fan's neighbours, `turn` apart, by one integral. Two rectangles `h` long and `2 w` wide,
+/// turned by `turn` about the shared middle of their base sides, have in common, by twice the area of
+/// one half beside their bisector, `(2 w h - h² tan(turn / 2) - w² sin turn) / cos turn` where
+/// `w >= h tan(turn / 2)`, and `w² / tan(turn / 2)` where they are narrower. The volume is
+/// `2 pi r² h` less the integral of that over `d = r sin u`: 112.839553 at half a degree.
+fn two_of_the_fan(turn: f64) -> f64 {
+    let (r, h) = (FAN_RADIUS, FAN_LENGTH);
+    let (sin, cos, half) = (turn.det_sin(), turn.det_cos(), (turn / 2.0).det_tan());
+    let n = 20_000;
+    let step = std::f64::consts::PI / f64::from(n);
+    let mut common = 0.0;
+    for i in 1..n {
+        // (the integrand is 0 at both ends)
+        let w = r * (f64::from(i) * step).det_sin();
+        let area = if w >= h * half { (2.0 * w * h - h * h * half - w * w * sin) / cos } else { w * w / half };
+        common += area * w * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    2.0 * std::f64::consts::PI * r * r * h - common * step / 3.0
+}
+
+/// #38554: joined onto the other four, the fifth of these cylinders lost the strip of its wall that
+/// stands out of them, 3.57 mm³ of 123.65, with no message: its only two vertices lie on the wall's
+/// other side, which was kept. In any order, at once or in turn, the join holds all of it or is
+/// refused.
+#[test]
+fn cylinders_fanned_out_by_half_a_degree_join_whole_or_are_refused() {
+    for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [1, 0, 2, 3, 4], [2, 0, 1, 3, 4]] {
+        let [target, tools @ ..] = order.map(|i| format!("B{i}"));
+        let mut s = half_degree_fan(FAN_BASES);
+        let joined = s.execute("solid.combine", &json!({"target": target, "tools": tools, "operation": "join"}));
+        if joined.is_ok() {
+            let got = volume(&s, &target);
+            assert!((got - FAN_VOLUME).abs() < 1e-6 * FAN_VOLUME, "{order:?} at once: {got}");
+        }
+        let mut s = half_degree_fan(FAN_BASES);
+        let in_turn = tools.iter().all(|tool| s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": "join"})).is_ok());
+        if in_turn {
+            let got = volume(&s, &target);
+            assert!((got - FAN_VOLUME).abs() < 1e-6 * FAN_VOLUME, "{order:?} in turn: {got}");
+        }
+    }
+}
+
+/// The first two of these cylinders join whole, as in 0.70.0. So do all five with their axes in one
+/// plane exactly, and a wider fan: radius 2, length 20, 5 degrees apart, 527.035953 mm³ by the sum
+/// over rectangles [`FAN_VOLUME`] is made by.
+#[test]
+fn fanned_out_cylinders_that_join_today_stay_whole() {
+    let mut s = half_degree_fan(FAN_BASES);
+    s.execute("solid.combine", &json!({"target": "B0", "tools": ["B1"], "operation": "join"})).unwrap();
+    let (got, want) = (volume(&s, "B0"), two_of_the_fan(0.5_f64.to_radians()));
+    assert!((got - want).abs() < 1e-7 * want, "two: {got} against {want}");
+
+    let mut s = half_degree_fan([FAN_BASES[0]; 5]);
+    s.execute("solid.combine", &json!({"target": "B0", "tools": ["B1", "B2", "B3", "B4"], "operation": "join"})).unwrap();
+    let got = volume(&s, "B0");
+    assert!((got - FAN_VOLUME).abs() < 1e-7 * FAN_VOLUME, "five: {got}");
+
+    let mut s = crate::session();
+    for i in 0..5_u32 {
+        let (sin, cos) = (40.0 + 5.0 * f64::from(i)).to_radians().det_sin_cos();
+        let params =
+            json!({"base": [0, 0, 0], "axis": [0.0, -sin, -cos], "radius": 2, "height": 20, "operation": "new", "body_name": format!("B{i}")});
+        s.execute("solid.cylinder", &params).unwrap();
+    }
+    s.execute("solid.combine", &json!({"target": "B0", "tools": ["B1", "B2", "B3", "B4"], "operation": "join"})).unwrap();
+    let got = volume(&s, "B0");
+    assert!((got - 527.035953).abs() < 1e-7 * 527.0, "wide: {got}");
+}
+
 /// #29879: a right triangle 15 wide and 20 high, its upright side `gap` from an axis, revolved
 /// a full turn, which leaves a hole of radius `gap` down the middle. By Pappus its volume is the
 /// triangle's area, 150, times the path of its centroid, `gap + 5` from the axis:
