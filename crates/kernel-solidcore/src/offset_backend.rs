@@ -649,7 +649,7 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
         (Err(e @ KernelError::Internal(_)), _) | (Err(e), None) => return Err(e),
         (Err(e), _) if stopped() => return Err(e),
         (Err(e), Some(want)) => exactly_lifted(b, thickness, symmetric, want)?.ok_or(e)?,
-        (Ok(made), Some(want)) if !has_volume(&made.0, want)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
+        (Ok(made), Some(want)) if !has_volume(&made.0, want, WALL_KEPT)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
         (Ok(made), _) => made,
     };
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
@@ -677,10 +677,18 @@ fn flat_volume(sheet: &Body, wall: f64) -> Result<Option<f64>> {
     Ok(measured(sheet)?.map(|m| m.area * wall))
 }
 
-/// Whether `body`'s volume is `want` to a millionth of it. A body that can't be measured passes:
-/// nothing shows it is wrong.
-fn has_volume(body: &Body, want: f64) -> Result<bool> {
-    Ok(measured(body)?.is_none_or(|m| (m.volume - want).abs() <= 1e-6 * want))
+/// How far off its volume a flat sheet's first wall may be and still be kept, as a part of that
+/// volume. Good walls are up to 4e-6 off, wrong ones 2.6e-5 and more. A good one stays: later
+/// steps and saved designs are built on its faces, and some of them fail on the exact wall.
+const WALL_KEPT: f64 = 1e-5;
+
+/// The same for the exact wall that takes its place.
+const WALL_LIFTED: f64 = 1e-6;
+
+/// Whether `body`'s volume is `want` to within `part` of it. A body that can't be measured
+/// passes: nothing shows it is wrong.
+fn has_volume(body: &Body, want: f64, part: f64) -> Result<bool> {
+    Ok(measured(body)?.is_none_or(|m| (m.volume - want).abs() <= part * want))
 }
 
 /// Whether the work on this thread was stopped.
@@ -701,7 +709,7 @@ fn measured(body: &Body) -> Result<Option<crate::BodyMeasure>> {
 /// body of the volume `want`; an error only for work that was stopped.
 fn exactly_lifted(b: &Body, thickness: f64, symmetric: bool, want: f64) -> Result<Option<(Body, Option<History>)>> {
     match run("thicken", b, Some(thickness.abs()), |s| s.thicken_lifting_exactly(thickness, symmetric)) {
-        Ok(made) => Ok(has_volume(&made.0, want)?.then_some(made)),
+        Ok(made) => Ok(has_volume(&made.0, want, WALL_LIFTED)?.then_some(made)),
         Err(e) if stopped() => Err(e),
         Err(_) => Ok(None),
     }
