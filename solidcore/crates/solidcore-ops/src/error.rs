@@ -3246,6 +3246,28 @@ mod no_answer_tests {
         assert_eq!(is_no_answer(&stage(mid.clone())), by_status(&stage(mid)));
     }
 
+    /// #13832: a corner no setback builds is a blend without room to every caller that goes on
+    /// from one, and says the corner and the cause.
+    #[test]
+    fn a_corner_no_setback_builds_is_no_room_and_names_its_cause() {
+        let e = |vertex, why| Error::SetbackUncertified {
+            vertex,
+            at: None,
+            why,
+        };
+        assert!(Error::NoRoom.is_no_room());
+        assert!(e(Some(2), UncertifiedWhy::ConvexFill).is_no_room());
+        assert!(!Error::Argument.is_no_room());
+        assert_eq!(
+            e(Some(2), UncertifiedWhy::ConvexFill).to_string(),
+            "no setback builds the corner at vertex 2: no patch tried is certified to be convex"
+        );
+        assert_eq!(
+            e(None, UncertifiedWhy::RailsReach { reach: 4.5 }).to_string(),
+            "no setback builds the corner: no patch is certified within the setbacks that the corner at the other end of an edge limits to 4.5"
+        );
+    }
+
     #[test]
     #[allow(deprecated)] // the predicate is tested on the variant it stands in for
     fn a_generic_kernel_failure_is_the_status_variant_and_nothing_else() {

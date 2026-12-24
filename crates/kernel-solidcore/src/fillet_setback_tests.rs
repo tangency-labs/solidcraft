@@ -149,6 +149,27 @@ fn a_corner_no_setback_builds_is_named_with_the_cause() {
     assert!(why.contains("the setback the patch needs does not fit on the corner's edges"), "{why}");
 }
 
+/// #13832: where a corner at the other end of an edge cuts its round before any patch builds, the
+/// refusal says how far the setbacks reach. The box from x = 13 to 40 less the cylinder of radius
+/// 20 about (40, 40), four edges rounded 2, set back 4 at (20, 40, 20): the round of the edge
+/// x = 13 has its contact line at x = 15, 5 from the corner; the reach is that less a margin of a
+/// thousand of the edge's tolerances.
+#[test]
+fn a_corner_whose_rounds_are_cut_before_a_patch_builds_names_that_reach() {
+    let block = box_solid(Vec3::new(13.0, 0.0, 0.0), Vec3::new(40.0, 40.0, 20.0)).unwrap();
+    let b = boolean(&block, &cylinder(Vec3::new(40.0, 40.0, -2.0), Vec3::Z, 20.0, 24.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let d = 200f64.sqrt();
+    let edges = [Vec3::new(16.5, 40.0, 20.0), Vec3::new(20.0, 40.0, 10.0), Vec3::new(40.0 - d, 40.0 - d, 20.0), Vec3::new(13.0, 20.0, 20.0)];
+    let why = match fillet_setback(&b, &edges, 2.0, &[(Vec3::new(20.0, 40.0, 20.0), 4.0)]) {
+        Err(KernelError::TooLarge(why)) => why,
+        other => panic!("{:?}", other.map(|b| b.face_count())),
+    };
+    assert!(why.contains("the corner at (20.000, 40.000, 20.000)"), "{why}");
+    let reach = why.split_once("the corner at the other end of an edge limits to ").and_then(|(_, rest)| rest.strip_suffix(" mm"));
+    let reach: f64 = reach.and_then(|r| r.parse().ok()).unwrap_or_else(|| panic!("no reach named: {why}"));
+    assert!(reach > 4.0 && reach < 5.0, "{why}");
+}
+
 /// The pyramid on the rectangle (±10, ±6, 0) with its apex at (0, 0, 12), all eight edges
 /// rounded r 3/2 (brep-bench `fillet/rectangular-pyramid-all-edges`, MIT/Apache). No ball
 /// touches the four faces at the apex (the rectangle has no inscribed circle), so the apex
