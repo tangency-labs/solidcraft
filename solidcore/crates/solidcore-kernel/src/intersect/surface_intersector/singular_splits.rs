@@ -714,6 +714,12 @@ fn leave_along_branch(
     if curve_move(t3, start, moved) > tol {
         return Ok(0.0);
     }
+    // a turn of the control point past the tolerance may part two pieces that run on into each
+    // other at the node: left as traced where the caller asks for that, noted where not
+    let past = moved > tol;
+    if past && k.contact_readings().node_ends() == crate::kernel::NodeEnds::Paired {
+        return Ok(0.0);
+    }
     let Some([du1, dv1, du2, dv2]) = tracer.drop_dir(k, &node.x, shift)? else {
         return Ok(0.0);
     };
@@ -750,6 +756,9 @@ fn leave_along_branch(
         || shift_end_leg(tuv2, start, du2, dv2, dom2).is_none()
     {
         return Ok(0.0);
+    }
+    if past {
+        k.contact_readings().note_pair_turned();
     }
     let [t3, tuv1, tuv2] = turned;
     *c3 = t3;
