@@ -1104,6 +1104,39 @@ fn lumps_and_solids_touching_along_an_edge_go_round() {
     round_trip(&mut k, "touching", &mut touching);
 }
 
+/// Two closed cavities in a block that share an edge, part of one, or only a corner: the
+/// material keeps one boundary round both where they share an edge, and the record gives each
+/// cavity its own shell and void, with its own copy of what they share. The block is
+/// 30 x 25 x 20 and each cavity 5 x 10 x 6: 15000 - 2 * 300 = 14400.
+#[test]
+fn cavities_touching_go_round() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let cut = |k: &mut Kernel, b: Brep, o: [f64; 3]| {
+        let tool = primitives::create_box(k, Vec3::new(o[0], o[1], o[2]), 5.0, 10.0, 6.0).unwrap();
+        boolean_difference(k, b, tool).unwrap()
+    };
+    // the whole edge, its far half shifted along it, and a corner alone
+    for (name, first_y, second_y) in [
+        ("edge", 5.0, 5.0),
+        ("part", 5.0, 11.0),
+        ("corner", 2.0, 12.0),
+    ] {
+        let mut k = kernel();
+        let block =
+            primitives::create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 30.0, 25.0, 20.0).unwrap();
+        let one = cut(&mut k, block, [5.0, first_y, 2.0]);
+        let mut two = cut(&mut k, one, [10.0, second_y, 8.0]);
+        assert!((volume(&k, &mut two) - 14_400.0).abs() < 1e-8, "{name}");
+        let (r, _) = round_trip(&mut k, name, &mut two);
+        assert_eq!(
+            (r.regions.len(), r.shells.len(), r.faces.len()),
+            (4, 3, 18),
+            "{name}"
+        );
+        assert_eq!(r.regions.iter().filter(|g| g.void).count(), 2, "{name}");
+    }
+}
+
 /// An analytic body's record: its curved faces are labels on their NURBS forms, its circles
 /// labels on theirs, its lines as the kernel holds them (its point and unit vector, over the
 /// height); each pcurve on its edge's interval.
