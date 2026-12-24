@@ -1110,7 +1110,7 @@ fn an_edit_before_the_rebuild_ended_leaves_one_body_of_the_two() {
 fn a_design_read_for_the_command_line_has_the_body_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
-    let file = solidcraft_io::read_design_file_to_open(path.to_str().unwrap(), None, false, false).unwrap();
+    let file = solidcraft_io::read_design_file_to_open(path.to_str().unwrap(), None::<fn(solidcraft_io::DesignPreview)>, false, false).unwrap();
     let saved = file.0.stale.or_else(|| file.1.and_then(|unread| unread.read())).unwrap();
     let mut s = Session::opened(file.0.doc, None);
     assert_eq!(volumes(&s).len(), 2);
@@ -1145,4 +1145,50 @@ fn what_an_older_version_did_to_its_copy_stays() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
     crate::wait_for_kept_designs();
+}
+
+/// Two designs made in 0.70.0 with a Form feature, which 0.69.2 can't read, opened, changed (the
+/// body moved up 5 mm; the body renamed) and saved in 0.69.2.
+#[test]
+fn a_design_that_went_through_0_69_2_has_its_form_body_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let designs: [(&str, &[u8], &str, f64); 2] = [
+        ("moved.sc", include_bytes!("../tests/fixtures/form-body-kept-by-0.69.2-then-moved.sc"), "Body1", 5.0),
+        ("renamed.sc", include_bytes!("../tests/fixtures/form-body-kept-by-0.69.2-then-renamed.sc"), "Post", 0.0),
+    ];
+    for (file, bytes, name, bottom) in designs {
+        let path = dir.path().join(file);
+        std::fs::write(&path, bytes).unwrap();
+        for (mut s, said) in opened_both_ways(&path) {
+            let now = volumes(&s);
+            assert!(now.len() == 1 && now[0].0 == name && (now[0].1 - 6282.547).abs() < 0.01, "{now:?}: {said}");
+            let low = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
+            assert!((low - bottom).abs() < 1e-6, "{file}: {low}");
+            assert!(s.doc.find_feature("Body1 Saved Model").is_none() && said.contains("Form1 builds Body1 again"), "{said}");
+            // Saved and opened again: still one, with nothing more to say.
+            let again = dir.path().join(format!("again-{file}"));
+            s.execute("file.save", &json!({"path": again})).unwrap();
+            for (other, said) in opened_both_ways(&again) {
+                assert!(volumes(&other).len() == 1 && !said.contains("again, which"), "{said}");
+            }
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// A model kept here by a build that showed both bodies is not taken for the design: the two are
+/// still found.
+#[test]
+fn a_kept_model_with_the_body_twice_is_not_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("body.rename", &json!({"bodies": ["Block"], "name": "Post"})).unwrap();
+    });
+    let file = solidcraft_io::read_design_file_to_open(path.to_str().unwrap(), None::<fn(solidcraft_io::DesignPreview)>, false, false).unwrap().0;
+    let both = Session::opened(file.doc.clone(), None);
+    assert_eq!(volumes(&both).len(), 2);
+    assert!(super::kept_body::holds_both(&both.doc, &both.model.saved(&both.doc).unwrap()));
+    let mut one = Session::default();
+    one.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(!super::kept_body::holds_both(&one.doc, &one.model.saved(&one.doc).unwrap()));
 }

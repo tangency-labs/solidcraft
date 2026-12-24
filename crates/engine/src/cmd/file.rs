@@ -2662,7 +2662,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
-    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
+    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed)
+        .map(|kept| kept.unless_doubled(&doc));
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2813,6 +2814,14 @@ impl OpenedEvaluation {
             _ => (None, false),
         };
         Some(OpenedEvaluation { cache, key, model, current })
+    }
+
+    /// This, without a model that shows a body of `doc` twice ([`super::kept_body::holds_both`]).
+    pub(super) fn unless_doubled(mut self, doc: &Document) -> Self {
+        if self.model.as_ref().is_some_and(|model| super::kept_body::holds_both(doc, model)) {
+            (self.model, self.current) = (None, false);
+        }
+        self
     }
 
     /// The model of `opened` to keep, when it was evaluated here (it took no kept model, nor

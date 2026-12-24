@@ -356,6 +356,21 @@ pub(super) fn built_again(doc: &Document, model: &solidcraft_doc::Model, saved: 
     kept
 }
 
+/// Whether `model`, one kept for the design `doc` when it was opened here before, holds a body kept
+/// as saved beside the same body built again. A build that did not leave one of them out may have
+/// kept it: the design is compared with its file's own model again ([`built_again`]).
+pub(super) fn holds_both(doc: &Document, model: &solidcraft_doc::SavedModel) -> bool {
+    let kept = kept_as_saved(doc);
+    if kept.iter().all(|k| k.remove.is_some()) {
+        return false;
+    }
+    let built = model.built_features();
+    kept.iter().filter(|k| k.remove.is_none() && built.contains(&k.base)).any(|k| {
+        let before = doc.features.iter().take_while(|f| f.id != k.base);
+        before.filter(|f| built.contains(&f.id)).any(|f| f.body_names.contains(&k.rebuilt))
+    })
+}
+
 /// What the saved body `k` was called when the design was saved. Opened with the rebuilt body in
 /// its place, it got another name (`Block (2)`), as the rebuilt one had taken its own.
 fn name_before_the_clash(k: &KeptBody, saved: &solidcraft_doc::SavedModel) -> String {
