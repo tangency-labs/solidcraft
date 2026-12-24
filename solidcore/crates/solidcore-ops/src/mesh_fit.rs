@@ -25,6 +25,9 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation certified by the kernel.
     pub kind: ReconstructionKind,
+    /// Parts of the mesh may still run through each other in `body`, their shared volume
+    /// counted twice.
+    pub overlapping: bool,
 }
 
 /// Convert a source triangle mesh within the length tolerance, retaining its facets when
@@ -74,9 +77,13 @@ pub fn reconstruct_mesh(
             Ok(body) => Ok(Ok(body)),
         }
     })??;
-    let kind = body.kind;
+    let (kind, overlapping) = (body.kind, body.overlapping);
     let (body, _) = Body::new(body.body).to_record()?;
-    Ok(MeshReconstruction { body, kind })
+    Ok(MeshReconstruction {
+        body,
+        kind,
+        overlapping,
+    })
 }
 
 /// A source mesh repaired toward the closed boundary of a solid, with what was done to it.
@@ -108,7 +115,8 @@ pub fn repair_mesh(
     let stopped = || crate::cancel::is_cancelled() || stop();
     let repaired = repair::repair(&points, triangles, &stopped).map_err(|error| match error {
         RepairError::Cancelled => Error::Cancelled,
-        other => Error::Mesh(other.to_string().into()),
+        RepairError::Limit => Error::Mesh(limit_refusal(triangles.len()).into()),
+        invalid @ RepairError::Invalid => Error::Mesh(invalid.to_string().into()),
     })?;
     let (points, triangles) = repaired.mesh.into_parts();
     Ok(MeshRepair {
@@ -119,6 +127,32 @@ pub fn repair_mesh(
         triangles,
         report: repaired.report,
     })
+}
+
+/// What the repair's [`RepairError::Limit`] means for a mesh of `triangles` (#36058): more
+/// triangles than [`repair::MOST_TRIANGLES`], with the size conversion takes after it (counted on
+/// the repaired mesh, which gains triangles where holes are filled, so the source must stay under
+/// it with room to spare: "fewer than", not "or fewer", #36110 review); under that
+/// size, more work than the repair allows in one of the stages that share its work limit
+/// (splitting edges where corners meet them part way, pairing the triangles of edges that more
+/// than two share, filling holes, turning each closed shell by the shells it lies inside), more
+/// points than a facet's index can number (2^32: indices 0 to `u32::MAX`, the points the repair
+/// adds included), or,
+/// at any size, memory it could not reserve (each failed reservation also ends in `Limit`). The
+/// repair does not say which stopped it, so under that size the words name the work's four
+/// stages, the point limit and the memory. The repair's own words say none of this.
+fn limit_refusal(triangles: usize) -> String {
+    if triangles > repair::MOST_TRIANGLES {
+        format!(
+            "the mesh has {triangles} triangles, more than the {} the repair can take; reduce the mesh to fewer than {MAX_TRIANGLES} triangles before converting: conversion takes at most {MAX_TRIANGLES} after the repair, which adds triangles where it fills holes",
+            repair::MOST_TRIANGLES
+        )
+    } else {
+        format!(
+            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows, more points than the repair can number ({}), or more memory than the repair could get: the work is to split edges where corners meet them part way, to sort out edges that more than two triangles share, to fill holes, or to turn each closed shell by the shells it lies inside; fix those in the program that made the mesh, or free some memory, before converting again",
+            u64::from(u32::MAX) + 1
+        )
+    }
 }
 
 #[cfg(test)]
@@ -285,5 +319,71 @@ mod tests {
                 Err(Error::Mesh(_))
             ));
         }
+    }
+
+    /// #36058: a mesh past the repair's size is refused with its count, the repair's limit and
+    /// the size to reduce it under (conversion's, the smaller), not "the mesh is too large to
+    /// repair". Conversion counts the repaired mesh, which gains triangles where holes are
+    /// filled, so the words ask for fewer than that size and say why (#36110 review): a source
+    /// of exactly that size could still be refused after the repair.
+    #[test]
+    fn a_mesh_too_large_to_repair_is_refused_with_its_size_the_limit_and_the_route() {
+        let most = repair::MOST_TRIANGLES;
+        let corners = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let refused = match repair_mesh(&corners, &vec![[0, 1, 2]; most + 1], &|| false) {
+            Err(Error::Mesh(why)) => why.to_string(),
+            other => panic!("expected a mesh refusal, got {other:?}"),
+        };
+        for words in [
+            format!("{} triangles", most + 1),
+            format!("more than the {most} the repair can take"),
+            format!("reduce the mesh to fewer than {MAX_TRIANGLES} triangles"),
+            format!("conversion takes at most {MAX_TRIANGLES} after the repair"),
+            "adds triangles where it fills holes".to_string(),
+        ] {
+            assert!(refused.contains(&words), "{refused}");
+        }
+    }
+
+    /// #36058 review: under the size limit, the repair's work limit is not only the holes': it is
+    /// shared by splitting edges, pairing the triangles of crowded edges, filling holes and turning
+    /// closed shells by their nesting, so the refusal names the work and the four stages, never
+    /// only the holes; and, since the repair ends a failed memory reservation the same way, it
+    /// names the memory and the advice to free some too. 25,000 closed
+    /// tetrahedra share one edge, each with one triangle running along it each way and no other
+    /// defect, so pairing that edge weighs 25,000 x 25,000 pairs, past the limit, before any hole
+    /// is looked at (there is none).
+    #[test]
+    fn a_work_limit_reached_before_any_hole_is_filled_names_the_work_not_the_holes() {
+        let mut points = vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)];
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        for i in 0..25_000_u32 {
+            let z = 0.5 + f64::from(i) * 0.1;
+            let (a, b) = (2 + 2 * i, 3 + 2 * i);
+            points.push(Vec3::new(5.0, 1.0, z));
+            points.push(Vec3::new(5.0, -1.0, z));
+            // a tetrahedron on the shared edge 0-1, every other edge shared by two of its faces
+            triangles.extend([[0, 1, a], [1, 0, b], [0, a, b], [1, b, a]]);
+        }
+        let refused = match repair_mesh(&points, &triangles, &|| false) {
+            Err(Error::Mesh(why)) => why.to_string(),
+            other => panic!("expected a mesh refusal, got {other:?}"),
+        };
+        for words in [
+            "100000 triangles",
+            "needs more repair work than the repair's limit allows",
+            "more points than the repair can number (4294967296)",
+            "to sort out edges that more than two triangles share",
+            "to turn each closed shell by the shells it lies inside",
+            "or more memory than the repair could get",
+            "or free some memory",
+        ] {
+            assert!(refused.contains(words), "{refused}");
+        }
+        assert!(!refused.contains("holes too large"), "{refused}");
     }
 }
