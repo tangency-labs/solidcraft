@@ -912,6 +912,8 @@ pub fn face_flux_resolved(
     let mut total = 0.0;
     for &(c, forward, pieces) in loops.iter().flatten() {
         let [t0, t1] = c.interval()?;
+        // Prepared once: a curve evaluated by itself copies all its points each time.
+        let c = c.evaluator()?;
         let count = pieces.max(1);
         let at = |k: f64| {
             let f = k / count as f64;
