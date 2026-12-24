@@ -304,6 +304,9 @@ mod tests {
         let changed = s.execute("design_notes.update", &json!({"id": id + 1, "text": "why", "features": []})).unwrap();
         assert_eq!((&changed["entry"]["text"], &changed["entry"]["added"]), (&json!("why"), &json!([4])), "what the turn changed stays");
         assert!(changed["entry"]["request"].as_str().unwrap().contains(WORDS), "what is left out stays: {changed}");
+        let changed = s.execute("design_notes.update", &json!({"id": id + 1, "features": [4, 2, 3, block]})).unwrap();
+        let only_block: Vec<u64> = [block].into_iter().filter(|b| ![4, 2, 3].contains(b)).collect();
+        assert_eq!(changed["entry"]["about"], json!(only_block), "what the turn changed is not listed twice");
         let changed = s.execute("design_notes.update", &json!({"id": id + 1, "request": ""})).unwrap();
         assert_eq!(changed["entry"]["request"], "", "a request can be taken out");
         let undo = s.undo.len();
