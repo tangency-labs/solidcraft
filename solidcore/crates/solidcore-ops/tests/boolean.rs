@@ -18754,13 +18754,6 @@ fn a_cone_tip_deeper_than_the_tolerance_is_kept_by_an_intersect_and_taken_by_a_c
                 (BooleanOp::Intersect, [2, 2, 2], tip),
                 (BooleanOp::Subtract, [3, 3, 2], PI / 3.0 * r0 * r0 * h - tip),
             ] {
-                // (turned, a tip about as deep as the two bodies' tolerances together fails the
-                // check's Brep test 8: the ray that finds its infinite region runs at its edge,
-                // another defect)
-                let ray_at_edge = (2.5e-5..=5e-5).contains(&depth);
-                if op == BooleanOp::Intersect && xform.is_some() && ray_at_edge {
-                    continue;
-                }
                 let label = format!("{pose}, {op:?}, depth {depth:e}");
                 let cone = make_cone([0.3 * size, 0.2 * size, 0.0], r0, 0.0, h).unwrap();
                 let block =
