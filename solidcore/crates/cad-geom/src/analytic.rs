@@ -119,11 +119,7 @@ impl Analytic {
             } => {
                 let v = sub(q, tube_centre(q, axis, center, major));
                 let vn = norm(v);
-                if vn > 1e-12 {
-                    scale(v, 1.0 / vn)
-                } else {
-                    axis
-                }
+                if vn > 1e-12 { scale(v, 1.0 / vn) } else { axis }
             }
         }
     }
