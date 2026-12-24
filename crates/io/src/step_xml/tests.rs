@@ -1,0 +1,408 @@
+//! The STEP XML reader on small files written here by hand, after the examples of the recommended
+//! practices.
+
+use super::*;
+
+const ED3: &str = "http://standards.iso.org/iso/ts/10303/-4442/ed-3/tech/xml-schema/domain_model";
+
+const MM: &str = r#"<Unit uid="u-mm"><Kind><ClassString>SI system</ClassString></Kind><Name><ClassString>metre</ClassString></Name><Prefix><ClassString>milli</ClassString></Prefix><Quantity><ClassString>length</ClassString></Quantity></Unit>
+<ExchangeContext uid="ec"><DefaultUnit uidRef="u-mm"/></ExchangeContext>"#;
+
+/// A file with these objects, in the schema `namespace`.
+fn file_in(namespace: &str, objects: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<n0:Uos xmlns:n0="{namespace}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="{namespace} DomainModel.xsd">
+<Header xmlns=""><Name>test.stpx</Name><TimeStamp>2026-12-24T10:00:00</TimeStamp><OriginatingSystem>by hand</OriginatingSystem></Header>
+<DataContainer xmlns="" xsi:type="n0:AP242DataContainer">
+{objects}
+</DataContainer>
+</n0:Uos>"#
+    )
+}
+
+fn file(objects: &str) -> String {
+    file_in(ED3, objects)
+}
+
+/// A part `id` with this inside its one view.
+fn part(id: &str, view: &str) -> String {
+    format!(
+        r#"<Part uid="p-{id}"><Id><Identifier uid="pid-{id}" id="{id}-01" idContextRef="o1"/></Id><Name><CharacterString>{id}</CharacterString></Name><PartTypes><ClassString>discrete</ClassString></PartTypes>
+<Versions><PartVersion uid="pv-{id}"><Id id="A"/><Views><PartView uid="v-{id}" xsi:type="n0:AssemblyDefinition">{view}</PartView></Views></PartVersion></Versions></Part>"#
+    )
+}
+
+/// The geometry of a view: a model in the file `f-<file>`.
+fn shape(file: &str) -> String {
+    format!(r#"<DefiningGeometry uidRef="m-{file}"/>"#)
+}
+
+/// The model and the `DigitalFile` that [`shape`] refers to.
+fn stored(file: &str) -> String {
+    format!(
+        r#"<RepresentationContext uid="c-{file}" xsi:type="n0:GeometricCoordinateSpace"><Id id="/NULL"/><Representations><Representation uid="m-{file}" xsi:type="n0:ExternalGeometricModel"><Id id="{file}"/><ExternalFile uidRef="f-{file}"/></Representation></Representations><DimensionCount>3</DimensionCount></RepresentationContext>
+<File uid="f-{file}" xsi:type="n0:DigitalFile"><Locations><ExternalItem uid="i-{file}"><Id id="{file}"/></ExternalItem></Locations></File>"#
+    )
+}
+
+fn occurrence(name: &str) -> String {
+    format!(r#"<Occurrence uid="occ-{name}" xsi:type="n0:SingleOccurrence"><Id id="{name}"/></Occurrence>"#)
+}
+
+fn usage(name: &str, placement: &str) -> String {
+    format!(
+        r#"<ViewOccurrenceRelationship uid="use-{name}" xsi:type="n0:NextAssemblyOccurrenceUsage"><Related uidRef="occ-{name}"/><RelationType><ClassString>next assembly occurrence</ClassString></RelationType><Placement>{placement}</Placement></ViewOccurrenceRelationship>"#
+    )
+}
+
+fn matrix(turn: &str, shift: &str) -> String {
+    format!(
+        r#"<CartesianTransformation uid="t-{}"><RotationMatrix>{turn}</RotationMatrix><TranslationVector>{shift}</TranslationVector></CartesianTransformation>"#,
+        shift.replace([' ', '.'], "_")
+    )
+}
+
+const NO_TURN: &str = "1 0 0 0 1 0 0 0 1";
+
+#[track_caller]
+fn read_ok(xml: &str) -> Read {
+    match read(xml.as_bytes()) {
+        Ok(read) => read,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Bracket with two bolts, one turned.
+fn bracket() -> String {
+    let plate = part("bracket", &(usage("bolt.1", &matrix(NO_TURN, "10 20 30")) + &usage("bolt.2", &matrix("0 1 0 -1 0 0 0 0 1", "1.5,-2,0"))));
+    let bolt = part("bolt", &(shape("bolt.stp") + &occurrence("bolt.1") + &occurrence("bolt.2")));
+    file(&[MM, &plate, &bolt, &stored("bolt.stp")].concat())
+}
+
+#[test]
+fn one_part_with_its_file() {
+    let read = read_ok(&file(&[MM, &part("plate", &shape("plate.stp")), &stored("plate.stp")].concat()));
+    let s = &read.structure;
+    assert_eq!((s.schema, s.tops.as_slice(), s.parts.len()), (Schema::Edition3, &[0][..], 1));
+    let plate = &s.parts[0];
+    assert_eq!((plate.number.as_deref(), plate.name.as_deref(), plate.version.as_deref()), (Some("plate-01"), Some("plate"), Some("A")));
+    assert_eq!((plate.geometry.as_slice(), plate.alternatives.len(), plate.children.len()), (&[0][..], 0, 0));
+    assert_eq!(s.files, [File { path: "plate.stp".into(), format: None }]);
+    assert_eq!(s.header.originating_system.as_deref(), Some("by hand"));
+    assert!(read.warnings.is_empty() && read.skipped.is_empty(), "{read:?}");
+}
+
+/// The part is one, its placements two, each with the numbers and the unit of the file.
+#[test]
+fn an_assembly_places_one_part_twice() {
+    let read = read_ok(&bracket());
+    let s = &read.structure;
+    assert_eq!((s.parts.len(), s.tops.as_slice(), s.files.len()), (2, &[0][..], 1));
+    let children = &s.parts[0].children;
+    assert_eq!(children.iter().map(|u| (u.part, u.name.as_deref())).collect::<Vec<_>>(), [(1, Some("bolt.1")), (1, Some("bolt.2"))]);
+    let unit = LengthUnit::MILLIMETRE;
+    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    assert_eq!(children[0].placement, Placement::Axes { axes, origin: [10.0, 20.0, 30.0], unit });
+    // The first three numbers are where the part's x axis points.
+    let axes = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    assert_eq!(children[1].placement, Placement::Axes { axes, origin: [1.5, -2.0, 0.0], unit });
+}
+
+#[test]
+fn a_subassembly_is_a_part_with_parts() {
+    let top = part("top", &(usage("left", &matrix(NO_TURN, "0 0 0")) + &usage("right", &matrix(NO_TURN, "100 0 0"))));
+    let sub = part("sub", &(occurrence("left") + &occurrence("right") + &usage("pin.1", &matrix(NO_TURN, "0 0 5"))));
+    let pin = part("pin", &(shape("pin.stp") + &occurrence("pin.1")));
+    let s = read_ok(&file(&[MM, &pin, &sub, &top, &stored("pin.stp")].concat())).structure;
+    assert_eq!(s.parts.iter().map(Part::label).collect::<Vec<_>>(), ["top", "sub", "pin"]);
+    assert_eq!(s.parts.iter().map(|p| p.children.len()).collect::<Vec<_>>(), [2, 1, 0]);
+    assert_eq!(s.tops, [0]);
+}
+
+/// 7.3.2: the relationship is written with the geometry of the assembly, the frames each in the
+/// coordinate space of their part, and each in the unit of that space.
+#[test]
+fn a_placement_by_two_frames_keeps_each_ones_unit() {
+    let top = part("top", &(shape("top") + &usage("bolt.1", r#"<RepresentationRelationship uidRef="r1"/>"#)));
+    let bolt = part("bolt", &(shape("bolt.stp") + &occurrence("bolt.1")));
+    let inch = r#"<Unit uid="u-in"><Name><ClassString>inch</ClassString></Name><Quantity><ClassString>length</ClassString></Quantity></Unit>"#;
+    let spaces = r#"<RepresentationContext uid="c-top" xsi:type="n0:GeometricCoordinateSpace"><Representations><Representation uid="m-top" xsi:type="n0:ComposedGeometricModel">
+<RepresentationRelationship uid="r1" xsi:type="n0:GeometricRepresentationRelationshipWithPlacementTransformation"><Definitional>true</Definitional><Related uidRef="m-bolt.stp"/><Origin uidRef="a1"/><Target uidRef="a2"/></RepresentationRelationship>
+</Representation></Representations><Items><RepresentationItem uid="a2" xsi:type="n0:AxisPlacement"><Axis>1,0.,0E+000</Axis><Position>7. 8 9</Position><RefDirection>0 0 0</RefDirection></RepresentationItem></Items></RepresentationContext>
+<RepresentationContext uid="c-bolt" xsi:type="n0:GeometricCoordinateSpace"><Units><Unit uidRef="u-in"/></Units><Items><RepresentationItem uid="a1" xsi:type="n0:AxisPlacement"><Position>1 0 0</Position></RepresentationItem></Items></RepresentationContext>"#;
+    let read = read_ok(&file(&[MM, inch, &top, &bolt, spaces, &stored("bolt.stp")].concat()));
+    let s = &read.structure;
+    let from = Frame { position: [1.0, 0.0, 0.0], axis: None, ref_direction: None, unit: LengthUnit::of("inch", None).unwrap() };
+    let to = Frame { position: [7.0, 8.0, 9.0], axis: Some([1.0, 0.0, 0.0]), ref_direction: None, unit: LengthUnit::MILLIMETRE };
+    assert_eq!(s.parts[0].children[0].placement, Placement::Frames { from, to });
+    assert!(s.parts[0].geometry.is_empty(), "the bolt is no shape of the assembly itself");
+    assert_eq!(read.warnings, ["1 axis placement gives a reference direction of no length: read as if none was given"]);
+}
+
+/// 7.3.1: the unit of the assembly's own coordinate space goes before the file's default.
+#[test]
+fn a_position_is_in_the_unit_of_its_assembly() {
+    let top = part("top", &(r#"<DefiningGeometry uidRef="m-dummy"/>"#.to_string() + &usage("bolt.1", &matrix(NO_TURN, "1 2 3"))));
+    let bolt = part("bolt", &(shape("bolt.stp") + &occurrence("bolt.1")));
+    let space = r#"<Unit uid="u-m"><Name><ClassString>metre</ClassString></Name></Unit><RepresentationContext uid="c-top" xsi:type="n0:GeometricCoordinateSpace"><Units><Unit uidRef="u-m"/></Units><Representations><Representation uid="m-dummy" xsi:type="n0:GeometricModel"/></Representations></RepresentationContext>"#;
+    let of = |objects: &[&str]| {
+        let read = read_ok(&file(&objects.concat()));
+        let Placement::Axes { unit, .. } = read.structure.parts[0].children[0].placement else { panic!("not a matrix") };
+        (unit.mm, read.warnings)
+    };
+    assert_eq!(of(&[MM, space, &top, &bolt, &stored("bolt.stp")]), (1000.0, vec![]));
+    assert_eq!(of(&[MM, &top, &bolt, &stored("bolt.stp")]), (1.0, vec![]));
+    let (mm, warnings) = of(&[&top, &bolt, &stored("bolt.stp")]);
+    assert_eq!((mm, warnings), (1.0, vec!["the file names no unit of length for 1 position: read as millimetres".to_string()]));
+}
+
+#[test]
+fn units_of_length_by_name() {
+    for (name, prefix, mm) in
+        [("metre", Some("milli"), 1.0), ("Metre", None, 1000.0), ("meter", Some("centi"), 10.0), ("inch", None, 25.4), ("foot", None, 304.8)]
+    {
+        assert_eq!(LengthUnit::of(name, prefix).map(|u| u.mm), Some(mm), "{prefix:?} {name}");
+    }
+    assert_eq!(LengthUnit::of("cubit", None), None);
+    let furlongs = MM.replace("metre", "furlong");
+    let error = read(file(&[&furlongs, &part("a", &shape("a.stp")), &stored("a.stp")].concat()).as_bytes());
+    assert_eq!(error, Err(Error::UnknownUnit("millifurlong".into())));
+}
+
+/// A placement with a scale or a mirrored one is no place for a part: the part is left out by name.
+#[test]
+fn a_placement_that_cannot_be_read_leaves_its_part_out() {
+    let scaled = matrix(NO_TURN, "0 0 0").replace("<Translation", "<Scale>2.0</Scale><Translation");
+    for placement in [scaled, matrix("1 0 0", "0 0 0"), matrix(NO_TURN, "0 nan 0"), matrix(NO_TURN, "0 1e999 0"), String::new()] {
+        let top = part("top", &(usage("bolt.1", &placement) + &usage("bolt.2", &matrix(NO_TURN, "0 0 0"))));
+        let bolt = part("bolt", &(shape("bolt.stp") + &occurrence("bolt.1") + &occurrence("bolt.2")));
+        let read = read_ok(&file(&[MM, &top, &bolt, &stored("bolt.stp")].concat()));
+        assert_eq!(read.structure.parts[0].children.len(), 1, "{placement}");
+        assert_eq!(read.warnings, ["`bolt.1` was left out of `top`: its position can't be read or is not a rigid one"], "{placement}");
+    }
+}
+
+#[test]
+fn files_by_every_way_the_practice_names_them() {
+    let path = |file: &str| {
+        let xml = [part("a", r#"<DefiningGeometry uidRef="m"/>"#).as_str(), r#"<RepresentationContext uid="c"><Representations><Representation uid="m" xsi:type="n0:ExternalGeometricModel"><ExternalFile uidRef="f"/></Representation></Representations></RepresentationContext>"#, file].concat();
+        read_ok(&super::tests::file(&xml)).structure.files.remove(0)
+    };
+    let item = |source: &str| path(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><Id id="other.stp"/><Locations><ExternalItem uid="i"><Id id="a b.stp"/><Source><IdentifierString>{source}</IdentifierString></Source></ExternalItem></Locations></File>"#)).path;
+    assert_eq!(item("parts/left"), "parts/left/a b.stp");
+    assert_eq!(item(r"parts\left\"), r"parts\left/a b.stp");
+    assert_eq!(item("parts/a b.stp"), "parts/a b.stp", "a source that is the whole path");
+    assert_eq!((item("."), item("/NULL")), ("a b.stp".to_string(), "a b.stp".to_string()));
+    assert_eq!(item("../secret"), "../secret/a b.stp", "judged by who opens it, not here");
+    let by_id = path(r#"<File uid="f" xsi:type="n0:DigitalFile"><FileFormat uidRef="ff"/><Id><Identifier uid="x" id="a.jt"/></Id></File><FormatProperty uid="ff"><DataFormat><ClassString>ISO 14306 JT</ClassString></DataFormat></FormatProperty>"#);
+    assert_eq!(by_id, File { path: "a.jt".into(), format: Some("ISO 14306 JT".into()) });
+    let by_location = |external: &str| path(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><FileLocations><FileLocationIdentification uid="l">{external}<SourceId>sub</SourceId><SourceType>URL</SourceType></FileLocationIdentification></FileLocations></File>"#)).path;
+    assert_eq!(by_location("<ExternalId>a.stp</ExternalId>"), "sub/a.stp");
+    assert_eq!(by_location(""), "sub");
+}
+
+/// 11.1 and 11.2: with the simplified placement a part names its files as documents, straight or
+/// by a version of a document. A drawing is a document too, and no shape.
+#[test]
+fn files_named_as_documents() {
+    let assigned = |to: &str, role: &str| {
+        format!(r#"<DocumentAssignment uid="da-{to}"><AssignedDocument uidRef="{to}"/><Role><ClassString>{role}</ClassString></Role></DocumentAssignment>"#)
+    };
+    let view = assigned("f1", "mandatory") + &assigned("dv", "mandatory") + &assigned("f4", "mandatory") + &assigned("f3", "informative");
+    let files = r#"<Document uid="d"><Versions><DocumentVersion uid="dv"><Views><DocumentDefinition uid="dd" xsi:type="n0:DigitalDocumentDefinition"><Files><DigitalFile uidRef="f2"/></Files></DocumentDefinition></Views></DocumentVersion></Versions></Document>
+<File uid="f1"><Id id="a.stp"/></File><File uid="f2"><Id id="a.jt"/></File><File uid="f3"><Id id="b.stp"/></File><File uid="f4"><FileType><ClassString>drawing</ClassString></FileType><Id id="a.pdf"/></File>"#;
+    let read = read_ok(&file(&[&part("a", &view), files].concat()));
+    let names: Vec<&str> = read.structure.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!((names, &read.structure.parts[0].geometry), (vec!["a.stp", "a.jt"], &vec![0, 1]));
+    let skipped: Vec<_> = read.skipped.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+    assert_eq!(skipped, [("DigitalFile of type drawing", 1), ("DocumentAssignment", 1)]);
+}
+
+/// Geometry at assembly level and a split model: a composed model names others in the same place.
+#[test]
+fn a_composed_model_brings_the_files_it_is_made_of() {
+    let context = r#"<RepresentationContext uid="c"><Representations><Representation uid="m" xsi:type="n0:ComposedGeometricModel"><RepresentationRelationship uid="r1" xsi:type="n0:GeometricRepresentationRelationshipWithSameCoordinateSpace"><Related uidRef="m-weld.stp"/></RepresentationRelationship><RepresentationRelationship uid="r2" xsi:type="n0:GeneralGeometricRepresentationRelationship"><Related uidRef="m-half.stp"/></RepresentationRelationship><RepresentationRelationship uid="r3" xsi:type="n0:GeneralGeometricRepresentationRelationship"><Related uidRef="m"/></RepresentationRelationship></Representation></Representations></RepresentationContext>"#;
+    let xml = [&part("a", r#"<DefiningGeometry uidRef="m"/>"#), context, &stored("weld.stp"), &stored("half.stp")].concat();
+    let s = read_ok(&file(&xml)).structure;
+    assert_eq!(s.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["weld.stp", "half.stp"]);
+}
+
+#[test]
+fn what_is_not_used_is_counted() {
+    let view = [
+        shape("a.stp"),
+        occurrence("a.1"),
+        r#"<Occurrence uid="q" xsi:type="n0:QuantifiedOccurrence"><Id id="q"/></Occurrence>"#.into(),
+        r#"<PartViewRelationship uid="nv" xsi:type="n0:NextAssemblyViewUsage"><Related uidRef="v-a"/></PartViewRelationship>"#.into(),
+        r#"<PropertyValueAssignment uid="x1"><DefinedValues uid="ignored"/></PropertyValueAssignment><PropertyValueAssignment uid="x2"/>"#.into(),
+    ]
+    .concat();
+    let xml = file(&[MM, &part("a", &view), &stored("a.stp"), r#"<Organization uid="o1"><Id id="x"/></Organization>"#, &part("empty", "")].concat());
+    let read = read_ok(&xml);
+    let skipped: Vec<_> = read.skipped.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+    assert_eq!(skipped, [("NextAssemblyViewUsage", 1), ("PropertyValueAssignment", 2)]);
+    assert_eq!(
+        read.warnings,
+        ["2 occurrences are placed in no assembly: left out", "1 part has no geometry and no place in an assembly: left out"]
+    );
+}
+
+/// An alternative part is not placed beside the one it may replace (7.5.3), and a position given to
+/// a part deep in a subassembly (7.2) is told.
+#[test]
+fn alternatives_and_positions_of_one_use_are_not_placed() {
+    let alternative = usage("b.1", &matrix(NO_TURN, "0 0 0"))
+        .replace("<Related", r#"<ClassifiedAs><Classification uidRef="alt"/></ClassifiedAs><Related"#);
+    let deep = usage("deep", &matrix(NO_TURN, "0 0 0"));
+    let top = part("top", &(usage("a.1", &matrix(NO_TURN, "0 0 0")) + &alternative + &deep));
+    let a = part("a", &(shape("a.stp") + r#"<Occurrence uid="occ-a.1" xsi:type="n0:SingleOccurrence"><Id id="a.1"/><Occurrence uid="occ-deep" xsi:type="n0:SpecifiedOccurrence"><Id id="deep"/><UpperUsage uidRef="use-a.1"/></Occurrence></Occurrence>"#));
+    let b = part("b", &(shape("a.stp") + &occurrence("b.1")));
+    let class = r#"<Classification uid="alt"><Class><ClassString>alternative</ClassString></Class><Role>alternative</Role></Classification>"#;
+    let read = read_ok(&file(&[MM, class, &top, &a, &b, &stored("a.stp")].concat()));
+    assert_eq!(read.structure.parts[0].children.iter().map(|u| u.name.as_deref()).collect::<Vec<_>>(), [Some("a.1")]);
+    assert_eq!(read.skipped.get("alternative NextAssemblyOccurrenceUsage"), Some(&1));
+    assert_eq!(read.warnings, ["1 position given for one use of a subassembly only: the parts are where the subassembly has them"]);
+}
+
+#[test]
+fn an_identifier_for_exchange_goes_before_others() {
+    let classes = r#"<Class uid="c1"><Id id="identification information"/></Class><Class uid="c2"><Id id="exchange identification information"/></Class>"#;
+    let several = part("a", &shape("a.stp")).replace(
+        r#"<Identifier uid="pid-a" id="a-01" idContextRef="o1"/>"#,
+        r#"<Identifier uid="i0" id="/NULL"/><Identifier uid="i1" id="internal" idRoleRef="c1"/><Identifier uid="i2" id="AB &amp; &#67;" idRoleRef="c2"/>"#,
+    );
+    let read = read_ok(&file(&[classes, &several, &stored("a.stp")].concat()));
+    assert_eq!(read.structure.parts[0].number.as_deref(), Some("AB & C"));
+}
+
+#[test]
+fn of_several_versions_the_newest_and_of_its_views_the_mechanical_one() {
+    let view = |uid: &str, context: &str, file: &str| format!(r#"<PartView uid="{uid}"><InitialContext uidRef="{context}"/>{}</PartView>"#, shape(file));
+    let contexts = r#"<ViewContext uid="e"><ApplicationDomain><ProxyString>electrical design</ProxyString></ApplicationDomain></ViewContext><ViewContext uid="m"><ApplicationDomain><ProxyString>mechanical design</ProxyString></ApplicationDomain></ViewContext>"#;
+    let versions = format!(
+        r#"<Part uid="p"><Id id="p"/><Versions><PartVersion uid="1"><Id id="1"/><Views>{}</Views></PartVersion><PartVersion uid="2"><Id id="2"/><Views>{}{}</Views></PartVersion></Versions></Part>"#,
+        view("v1", "m", "old.stp"),
+        view("v2", "e", "wires.stp"),
+        view("v3", "m", "new.stp")
+    );
+    let read = read_ok(&file(&[contexts, &versions, &stored("old.stp"), &stored("wires.stp"), &stored("new.stp")].concat()));
+    assert_eq!(read.structure.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["new.stp"]);
+    assert_eq!(read.structure.parts[0].version.as_deref(), Some("2"));
+    assert_eq!(read.warnings, ["2 more versions or views of parts not read"]);
+}
+
+#[test]
+fn a_cycle_is_told_by_its_names() {
+    let a = part("a", &(occurrence("a.1") + &usage("b.1", &matrix(NO_TURN, "0 0 0"))));
+    let b = part("b", &(occurrence("b.1") + &usage("a.1", &matrix(NO_TURN, "0 0 0"))));
+    let top = part("top", &usage("a.2", &matrix(NO_TURN, "0 0 0")));
+    let a = a.replace(r#"xsi:type="n0:AssemblyDefinition">"#, &(r#"xsi:type="n0:AssemblyDefinition">"#.to_string() + &occurrence("a.2")));
+    let error = read(file(&[MM, &top, &a, &b].concat()).as_bytes()).unwrap_err();
+    assert_eq!(error.to_string(), "the assembly contains itself: a › b › a");
+    let itself = part("a", &(occurrence("a.1") + &usage("a.1", &matrix(NO_TURN, "0 0 0"))));
+    assert_eq!(read(file(&[MM, &itself].concat()).as_bytes()), Err(Error::Cycle("a › a".into())));
+}
+
+/// Each level places the next one ten times: few elements, and more parts than there is room for.
+#[test]
+fn repeated_subassemblies_do_not_multiply_without_end() {
+    let level = |i: usize, next: Option<usize>| {
+        let own = (0..10).map(|k| occurrence(&format!("{i}-{k}"))).collect::<String>();
+        let placed = next.map(|n| (0..10).map(|k| usage(&format!("{n}-{k}"), &matrix(NO_TURN, "0 0 0"))).collect::<String>()).unwrap_or_default();
+        part(&format!("l{i}"), &(own + &placed))
+    };
+    let xml = (0..7).map(|i| level(i, (i < 6).then_some(i + 1))).collect::<String>();
+    assert_eq!(read(file(&(MM.to_string() + &xml)).as_bytes()), Err(Error::TooManyPlacements));
+    let deep = (0..=MAX_LEVELS + 1).map(|i| level(i, None).replace("</PartView>", &(usage(&format!("{}-0", i + 1), &matrix(NO_TURN, "0 0 0")) + "</PartView>")));
+    assert_eq!(read(file(&(MM.to_string() + &deep.collect::<String>())).as_bytes()), Err(Error::TooManyLevels));
+}
+
+#[test]
+fn other_schemas_are_named_and_refused() {
+    let refused = |namespace: &str| read(file_in(namespace, "").as_bytes()).unwrap_err();
+    let iso = "standards.iso.org/iso/ts/10303";
+    for (namespace, schema) in [
+        (format!("http://{iso}/-3001/-ed-2/tech/xml-schema/bo_model"), Schema::BusinessObjectModel),
+        (format!("http://{iso}/-3001/-ed-1/tech/xml-schema/bo_model"), Schema::BusinessObjectModel),
+        (format!("http://{iso}/-4442/-ed-1/tech/xml-schema/domain_model"), Schema::Edition2),
+        (format!("https://{iso}/-4442/ed-4/tech/xml-schema/domain_model"), Schema::Edition4Draft),
+        (format!("https://{iso}/-4442/ed-5/tech/xml-schema/domain_model/"), Schema::Edition4),
+    ] {
+        assert_eq!(refused(&namespace), Error::Edition(schema), "{namespace}");
+    }
+    assert!(refused(&format!("https://{iso}/-4442/ed-5/tech/xml-schema/domain_model")).to_string().contains("AP242 Edition 4"));
+    let unknown = format!("https://{iso}/-4442/ed-9/tech/xml-schema/domain_model");
+    assert_eq!(refused(&unknown), Error::UnknownSchema(unknown));
+    let part28 = r#"<iso_10303_28 xmlns="urn:iso:std:iso:10303:-28:ed-2:tech:XMLschema:document" version="2.0"/>"#;
+    assert_eq!(read(part28.as_bytes()), Err(Error::Part28));
+    assert_eq!(read(b"<?xml version='1.0'?><html><body/></html>"), Err(Error::NotStepXml("html".into())));
+    // The third edition's namespace written the other ways the registry has them.
+    for namespace in [ED3.replace("http:", "https:"), ED3.replace("/ed-3", "/-ed-3"), format!("{ED3}/")] {
+        read_ok(&file_in(&namespace, &[&part("a", &shape("a.stp")), &stored("a.stp")].concat()));
+    }
+}
+
+#[test]
+fn a_dtd_and_entities_are_refused() {
+    let dtd = bracket().replace("<n0:Uos", "<!DOCTYPE n0:Uos [<!ENTITY a \"aaaa\"><!ENTITY b \"&a;&a;\">]><n0:Uos");
+    assert_eq!(read(dtd.as_bytes()), Err(Error::DocType));
+    let in_text = bracket().replace("<CharacterString>bolt<", "<CharacterString>&secret;<");
+    assert_eq!(read(in_text.as_bytes()), Err(Error::Entity("secret".into())));
+    let in_attribute = bracket().replace(r#"id="bolt.stp""#, r#"id="&secret;""#);
+    assert_eq!(read(in_attribute.as_bytes()), Err(Error::Entity("secret".into())));
+    // Also where the reader looks at nothing.
+    let passed_over = bracket().replace("discrete", "&secret;");
+    assert_eq!(read(passed_over.as_bytes()), Err(Error::Entity("secret".into())));
+}
+
+/// Cut off anywhere, or with a byte changed anywhere, a file is an error or a structure, never a
+/// panic; cut off inside the root element, it is always an error.
+#[test]
+fn a_broken_file_is_an_error() {
+    let whole = bracket();
+    let end = whole.find("</n0:Uos>").unwrap();
+    let start = whole.find("<DataContainer").unwrap();
+    assert_eq!(read(&whole.as_bytes()[..start]), Err(Error::Truncated));
+    for cut in 0..end {
+        assert!(read(&whole.as_bytes()[..cut]).is_err(), "cut at {cut}");
+    }
+    for at in (0..whole.len()).step_by(3) {
+        for with in [b'<', b'"', b'&', 0, 0xFF, b'9'] {
+            let mut bytes = whole.clone().into_bytes();
+            bytes[at] = with;
+            let _ = read(&bytes);
+        }
+    }
+}
+
+#[test]
+fn elements_nested_too_deep_are_refused() {
+    for name in ["Name", "Unknown"] {
+        let deep = format!("{}{}", format!("<{name}>").repeat(300), format!("</{name}>").repeat(300));
+        assert_eq!(read(file(&deep).as_bytes()), Err(Error::TooDeep(256)), "{name}");
+    }
+}
+
+#[test]
+fn xml_is_told_from_step_text_by_its_start() {
+    for xml in ["<?xml version=\"1.0\"?><a/>", "  \n<a/>", "\u{feff}<a/>"] {
+        assert!(is_xml(xml.as_bytes()), "{xml}");
+    }
+    assert!(is_xml(&[0xFF, 0xFE, b'<', 0]) && is_xml(&[0xFE, 0xFF, 0, b'<']));
+    for other in ["ISO-10303-21;\nHEADER;", "", "PK\u{3}\u{4}", "/* <a/> */ ISO-10303-21;"] {
+        assert!(!is_xml(other.as_bytes()), "{other}");
+    }
+}
+
+/// The declared encoding is used, and a byte order mark goes before it.
+#[test]
+fn names_in_another_encoding() {
+    let xml = bracket().replace("<CharacterString>bolt<", "<CharacterString>Mutter ü<");
+    let latin = xml.replace("UTF-8", "ISO-8859-1");
+    let bytes: Vec<u8> = latin.chars().map(|c| u8::try_from(u32::from(c)).unwrap()).collect();
+    let utf16: Vec<u8> = "\u{feff}".chars().chain(xml.chars()).collect::<String>().encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for bytes in [xml.into_bytes(), bytes, utf16] {
+        assert_eq!(read(&bytes).unwrap().structure.parts[1].label(), "Mutter ü");
+    }
+}
