@@ -12,8 +12,8 @@
 
 use std::fmt::Write as _;
 
-use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
+use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg};
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_doc::drawing::dimension::{EdgePick, Reference, ReferencePart, ReferenceShape};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
@@ -21,7 +21,7 @@ use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, LinkSource, Sketch};
 
 use super::annotation::{PlaneNow, plane_now};
-use super::annotation_check::{linked_ends, not_a_size};
+use super::annotation_check::{linked_ends, not_a_size, other_component};
 use crate::Session;
 use crate::schema::annotation::{CheckKind, ShapeWord};
 
@@ -287,8 +287,12 @@ fn datum_is_another(asked: &Asked) -> Option<Answer> {
     if is_form(asked.characteristic) || asked.datums.is_empty() {
         return None;
     }
-    let own = asked.datums.iter().find(|d| d.element.is(asked.on));
-    Some(own.map_or(Answer::Fits, |d| Answer::Mismatch(format!("it is datum {} itself, and a feature can't be its own datum", d.letters))))
+    if let Some(own) = asked.datums.iter().find(|d| d.element.is(asked.on)) {
+        return Some(Answer::Mismatch(format!("it is datum {} itself, and a feature can't be its own datum", own.letters)));
+    }
+    // A datum that isn't found could be the feature itself.
+    let unknown = asked.datums.iter().find(|d| d.element.place.is_none() || asked.on.place.is_none());
+    Some(unknown.map_or(Answer::Fits, |d| Answer::Unchecked(format!("whether it is datum {} itself can't be told", d.letters))))
 }
 
 /// The datums of `asked` that aren't the feature itself.
@@ -323,9 +327,7 @@ fn datum_is_at_the_angle(asked: &Asked) -> Option<Answer> {
 /// are at the angle of their directions; a flat one and an axis are at the rest of a right angle.
 fn nominal_angle(on: &Element, datum: &Element) -> Option<f64> {
     let ((a, a_flat), (b, b_flat)) = (on.direction()?, datum.datum_direction()?);
-    let between = Some(solidcraft_kernel::angle_between_deg(a.into(), b.into())).filter(|deg| deg.is_finite())?;
-    let folded = between.min(180.0 - between);
-    Some(if a_flat == b_flat { folded } else { 90.0 - folded })
+    if a_flat == b_flat { lines_angle_deg(a.into(), b.into()) } else { line_plane_angle_deg(a.into(), b.into()) }
 }
 
 /// `no_datum_axis`: a runout is measured as the part turns about a datum axis.
@@ -392,7 +394,9 @@ pub(crate) fn element(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, cont
 }
 
 /// Every datum feature of `component`. Letters two of them share name neither: the second and
-/// later ones are left out, and the first reads as unknown.
+/// later ones are left out, and the first reads as unknown. One on a face or edge of another
+/// component, which `annotation.check` lists, is known for what it is and gives no direction or
+/// axis, so no tolerance fits or fails by it.
 pub(crate) fn datums_of(s: &Session, component: u64) -> Vec<Datum> {
     let mut out: Vec<Datum> = Vec::new();
     for plane in s.doc.annotations.planes.iter().filter(|p| p.component == component && !p.datums.is_empty()) {
@@ -400,7 +404,13 @@ pub(crate) fn datums_of(s: &Session, component: u64) -> Vec<Datum> {
         for datum in &plane.datums {
             match out.iter_mut().find(|d| d.letters == datum.letters) {
                 Some(twice) => twice.element = Element::UNKNOWN,
-                None => out.push(Datum { letters: datum.letters.clone(), element: element(s, plane, &now, &datum.controls) }),
+                None => {
+                    let mut element = element(s, plane, &now, &datum.controls);
+                    if other_component(s, plane, &datum.controls).is_some() {
+                        element.shape = Shape::Unknown;
+                    }
+                    out.push(Datum { letters: datum.letters.clone(), element });
+                }
             }
         }
     }
@@ -418,7 +428,8 @@ pub(crate) fn nameable(known: &[Datum], on: &Element) -> Vec<Datum> {
 }
 
 /// What plane dimension `constraint` measures: a round feature, or the distance between two flat
-/// faces. `None` where the model doesn't say, or it is no size at all ([`not_a_size`]).
+/// faces, with its direction in the design's frame, as [`solidcraft_doc::Document::reference_shape`]
+/// gives a face's. `None` where the model doesn't say, or it is no size at all ([`not_a_size`]).
 fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<Shape> {
     if now.is_lost(constraint) || not_a_size(s, plane, now, constraint).is_some() {
         return None;
@@ -426,13 +437,19 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
     let sketch = &now.sketch;
     let kind = &sketch.constraints.iter().find(|c| c.id == constraint)?.kind;
     let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).ok()?;
+    // A plane on a view or a construction plane is in its component's frame, and a face's is kept as
+    // found in the design's.
+    let placed = |direction: Vec3| match plane.on {
+        PlaneSource::Plane { .. } => solidcraft_doc::apply_vector(&s.doc.component_transform(plane.component), direction),
+        PlaneSource::Face { .. } => direction,
+    };
     match *kind {
         ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => {
             let curve = sketch.curves.get(c)?;
             // A model circle projects as a circle only where the plane is square to its axis.
             let round = matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. })
                 && matches!(curve.link.as_deref().and_then(|id| source(sketch, id)), Some(LinkSource::Edge { .. }));
-            Some(Shape::Diameter(round.then(|| frame.normal())))
+            Some(Shape::Diameter(round.then(|| placed(frame.normal()))))
         }
         ConstraintKind::LinearDiameter { .. } => Some(Shape::Diameter(None)),
         _ => {
@@ -440,7 +457,7 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
             let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
             let along = frame.dir_to_world(dir);
             let ends = if a == b { edge_ends(s, source(sketch, a)?)? } else { [end(source(sketch, a)?)?, end(source(sketch, b)?)?] };
-            ends.iter().all(|(body, at)| ends_on_a_flat_face(s, body, *at, along)).then_some(Shape::Width(along))
+            ends.iter().all(|(body, at)| ends_on_a_flat_face(s, body, *at, along)).then(|| Shape::Width(placed(along)))
         }
     }
 }

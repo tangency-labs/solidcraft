@@ -1250,7 +1250,7 @@ impl Document {
                     },
                     FaceSurfaceKind::Other => ReferenceShape::Unknown,
                 };
-                Some((ReferencePart { body, path: face.path.clone(), edge: false, index }, shape))
+                Some((ReferencePart { body, path: self.own_path(b, &face.path), edge: false, index }, shape))
             }
             Reference::Edge(edge) => {
                 let (body, frame) = lookup.body(&edge.body, edge.origin_feature, &edge.path).ok()?;
@@ -1270,10 +1270,23 @@ impl Document {
                     EdgeCurveKind::Circle { .. } => ReferenceShape::RoundEdge,
                     _ => ReferenceShape::Unknown,
                 };
-                Some((ReferencePart { body, path: edge.path.clone(), edge: true, index }, shape))
+                Some((ReferencePart { body, path: self.own_path(b, &edge.path), edge: true, index }, shape))
             }
             Reference::Point(_) => None,
         }
+    }
+
+    /// `path`, or empty when it is the placement body `b` has without one (its component's first
+    /// occurrence, through its parents' first ones), so that both ways to name it are one.
+    fn own_path(&self, b: &ModelBody, path: &[u64]) -> Vec<u64> {
+        let mut component = self.model_body_component(b);
+        for id in path.iter().rev() {
+            match self.occurrence_of(component) {
+                Some(first) if first.id == *id => component = first.parent,
+                _ => return path.to_vec(),
+            }
+        }
+        if component == 0 { Vec::new() } else { path.to_vec() }
     }
 
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its

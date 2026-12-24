@@ -192,25 +192,29 @@ fn reference_findings(
             ),
         ));
     }
-    let body = match controls {
-        ModelControls::Face { face, .. } if face.path.is_empty() => Some((&face.body, face.origin_feature)),
-        ModelControls::Edge { edge, .. } if edge.path.is_empty() => Some((&edge.body, edge.origin_feature)),
-        _ => None,
-    };
-    if let Some((body, feature)) = body {
-        let owner = s.doc.body_component(body, feature);
-        if owner != plane.component {
-            out.push((
-                CheckKind::OtherComponent,
-                format!("body `{body}` belongs to component {owner}, and its plane to component {}", plane.component),
-                format!(
-                    "pick a face or edge of component {} with annotation.{record}.edit {{{record}, set: {{controls}}}}, or add it again on a plane of component {owner}",
-                    plane.component
-                ),
-            ));
-        }
+    if let Some((body, owner)) = other_component(s, plane, controls) {
+        out.push((
+            CheckKind::OtherComponent,
+            format!("body `{body}` belongs to component {owner}, and its plane to component {}", plane.component),
+            format!(
+                "pick a face or edge of component {} with annotation.{record}.edit {{{record}, set: {{controls}}}}, or add it again on a plane of component {owner}",
+                plane.component
+            ),
+        ));
     }
     out
+}
+
+/// The body whose face or edge `controls` names, and its component, when that is another than
+/// `plane`'s.
+pub(super) fn other_component<'a>(s: &Session, plane: &AnnotationPlane, controls: &'a ModelControls) -> Option<(&'a str, u64)> {
+    let (body, feature) = match controls {
+        ModelControls::Face { face, .. } if face.path.is_empty() => (&face.body, face.origin_feature),
+        ModelControls::Edge { edge, .. } if edge.path.is_empty() => (&edge.body, edge.origin_feature),
+        _ => return None,
+    };
+    let owner = s.doc.body_component(body, feature);
+    (owner != plane.component).then_some((body.as_str(), owner))
 }
 
 /// The links to the model that the two ends of a distance are projected from, by the sketch point or
