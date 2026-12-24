@@ -4425,6 +4425,83 @@ mod tests {
         assert!(!radius_clears_on_surface(&k, &trim, &plane, 0.0, 1.0, 1.0).unwrap());
     }
 
+    /// A rational quadratic trim on the unit plane (`(u, v)` its point), as `create_canonical`
+    /// takes it: Euclidean control points and their weights.
+    fn uv_rational_quadratic(
+        pts: &[[f64; 2]],
+        weights: &[f64],
+        knots: &[f64],
+        mults: &[usize],
+    ) -> BSplineCurve {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let control: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], 0.0)).collect();
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 2,
+            control_points: &control,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: mults,
+            knots,
+            knot_type: KnotType::Unspecified,
+            weights: Some(weights),
+            trim: None,
+        })
+        .unwrap()
+    }
+
+    /// The plane spanning the unit square, `S(u, v) = (u, v, 0)`.
+    fn unit_plane() -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// [`radius_clears_on_surface`] composes a rational trim in homogeneous form: on the
+    /// unit plane, the rational quadratic quarter circle of radius 0.4 about `(0.5, 0.5)`
+    /// (controls `(0.9, 0.5) (0.9, 0.9) (0.5, 0.9)`, middle weight `sqrt(2) / 2`: the
+    /// exact circle, Piegl and Tiller, *The NURBS Book*, section 7.3) has the radius 0.4
+    /// at every point. It clears 0.39 over the whole trim and does not clear 0.41.
+    #[test]
+    fn a_rational_trim_clears_the_radius_of_its_image() {
+        let k = Kernel::default();
+        let plane = unit_plane();
+        let half = 0.5 * 2.0_f64.sqrt();
+        let arc = uv_rational_quadratic(
+            &[[0.9, 0.5], [0.9, 0.9], [0.5, 0.9]],
+            &[1.0, half, 1.0],
+            &[0.0, 1.0],
+            &[3, 3],
+        );
+        assert!(!arc.is_polynomial().unwrap());
+        assert!(radius_clears_on_surface(&k, &arc, &plane, 0.0, 1.0, 0.39).unwrap());
+        assert!(!radius_clears_on_surface(&k, &arc, &plane, 0.0, 1.0, 0.41).unwrap());
+    }
+
+    /// A rational trim with a corner is still refused, however small the radius asked:
+    /// the quarter circle of [`a_rational_trim_clears_the_radius_of_its_image`] followed,
+    /// at a double knot, by a rational arc that leaves its end at a right angle (`(0.5,
+    /// 0.9)` towards `(0.5, 0.5)`, its tangent turned from `-u` to `-v`).
+    #[test]
+    fn a_rational_trim_with_a_corner_is_not_cleared() {
+        let k = Kernel::default();
+        let plane = unit_plane();
+        let half = 0.5 * 2.0_f64.sqrt();
+        let kinked = uv_rational_quadratic(
+            &[[0.9, 0.5], [0.9, 0.9], [0.5, 0.9], [0.5, 0.7], [0.3, 0.6]],
+            &[1.0, half, 1.0, half, 1.0],
+            &[0.0, 0.5, 1.0],
+            &[3, 2, 3],
+        );
+        assert!(!radius_clears_on_surface(&k, &kinked, &plane, 0.0, 1.0, 1e-9).unwrap());
+    }
+
     /// A r 6 sphere about the origin, its poles on z, and its natural UV domain.
     fn sphere() -> (Surface, Extent2d) {
         use crate::surface::sphere::{Sphere, SphereOptions};
