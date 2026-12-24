@@ -1762,6 +1762,12 @@ struct SavedForBody<'a> {
     shapes: Option<Vec<(Vec3, crate::saved_radii::RoundedShape)>>,
 }
 
+/// The warning for a chamfer `width` mm wide at its narrowest where `asked` mm was asked. The
+/// width is cut to two places, not rounded up: it is a least width.
+fn narrow_chamfer_note(width: f64, asked: f64) -> String {
+    format!("the chamfer is {} mm at its narrowest, {} mm asked", show_mm((width * 100.0).floor() / 100.0), show_mm(asked))
+}
+
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
 fn reduced_note(used: &[f64], asked: f64) -> String {
     let mut values: Vec<f64> = used.iter().copied().filter(|r| *r < asked).collect();
@@ -3830,11 +3836,24 @@ pub fn step_evaluation_bytes() -> usize {
     })
 }
 
+/// Milliseconds a result is taken to cost when its time is not known (taken from a design file
+/// that keeps no times, #33202). Computing it again may take long, so it goes after the quick
+/// results timed here (a few milliseconds each), and before the ones known to be slow. Only for
+/// choosing what to keep: never shown or saved as a time.
+const UNKNOWN_COST_MS: f64 = 100.0;
+
+/// What losing a result that took `ms` would cost: `ms` when that is a time (above zero), else
+/// [`UNKNOWN_COST_MS`].
+pub(crate) fn cost_ms(ms: f64) -> f64 {
+    if ms.is_finite() && ms > 0.0 { ms } else { UNKNOWN_COST_MS }
+}
+
 /// Values by key, kept by what losing them would cost (GreedyDual-Size): past
 /// [`CACHE_ENTRIES`] values or `budget` bytes, the one worth least goes first. A value is worth
 /// the milliseconds it took to compute per byte it holds, on top of the worth of the last value
 /// dropped when it was stored or used, so a costly result outlasts many cheap ones (recomputing
-/// those is quick), and values not used for long still give way to new ones.
+/// those is quick), and values not used for long still give way to new ones. A value whose time is
+/// not known counts as [`UNKNOWN_COST_MS`].
 #[derive(Debug)]
 struct Store<V> {
     map: std::collections::HashMap<u64, Stored<V>>,
@@ -3891,7 +3910,7 @@ type Addresses = std::collections::HashSet<usize, std::hash::BuildHasherDefault<
 struct Stored<V> {
     value: V,
     bytes: usize,
-    /// Milliseconds it took to compute.
+    /// What losing it would cost, in milliseconds ([`cost_ms`]).
     ms: f64,
     worth: f64,
     /// The display units of the bodies it holds ([`placed_mesh::DisplayUnit::id`]), and the
@@ -3978,9 +3997,9 @@ impl<V: Clone> Store<V> {
         Some(e.value.clone())
     }
 
-    /// Keep `value`, which took `ms` to compute and holds `bytes`. One value is always kept, so
-    /// a single model larger than the budget cannot empty the cache and force a full recompute
-    /// on every undo. For tests: a value the evaluation keeps pays for its display units too.
+    /// Keep `value`, which took `ms` to compute (zero when not known) and holds `bytes`. One value
+    /// is always kept, so a single model larger than the budget cannot empty the cache and force
+    /// a full recompute on every undo. For tests: a value the evaluation keeps pays for its display units too.
     #[cfg(test)]
     fn put(&mut self, key: u64, value: V, bytes: usize, ms: f64) {
         self.put_with_display(key, value, bytes, ms, &[]);
@@ -3989,6 +4008,7 @@ impl<V: Clone> Store<V> {
     /// [`Store::put`], for a value that holds the display units `display` and pays for them
     /// once they are filled ([`Store::charge_display`]).
     fn put_with_display(&mut self, key: u64, value: V, bytes: usize, ms: f64, display: &[placed_mesh::DisplayUnit]) {
+        let ms = cost_ms(ms);
         self.remove(key);
         let worth = self.worth(ms, bytes);
         // The copies of a pattern share their definition's unit: the value holds it once.
@@ -4773,6 +4793,9 @@ pub struct FeatureResult {
     /// ([`crate::DocError::RefusedFaces`]; `error` is their message), for its dialog to list.
     #[serde(skip)]
     pub refused_faces: Option<Arc<crate::RefusedFaces>>,
+    /// How long evaluating it took (ms). Zero when it was not timed: a skipped feature, and one
+    /// taken from a design file that keeps no times, until it is evaluated again
+    /// ([`Self::time_ms`]).
     pub ms: f64,
     pub skipped: bool,
     /// Not evaluated on the document's current inputs: a feature at or after a sketch shown live
@@ -4823,6 +4846,15 @@ impl FeatureResult {
     /// its saved result keeps ([`kernel::result_versions::tag`]). `None` when that is not known.
     pub fn result_tag(&self) -> Option<Vec<(&'static str, u32)>> {
         self.results.map(kernel::result_versions::tag)
+    }
+
+    /// How long evaluating the feature took (ms), when that is known. `None` for a feature taken
+    /// from a design file that keeps no times and not evaluated since: a file whose model cache
+    /// holds every state keeps none, so that its bytes do not follow how fast the features ran
+    /// (#33202), and the zero read from it is no measurement. A cache that left states out keeps
+    /// the times it chose them by. A skipped feature took none.
+    pub fn time_ms(&self) -> Option<f64> {
+        (self.skipped || self.ms > 0.0).then_some(self.ms)
     }
 
     /// Whether this result's state was omitted from a thinned model cache and has not been
@@ -5340,6 +5372,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // face got no tabs, or no holes in the face it bolts to.
         "faces-in-closed-cavity-32517".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::TabSlot { .. }) && !doc.occurrences.is_empty() {
+        // Saved tabs and slots in a design with placed components, predating plates judged where
+        // their components place them (#33756), rebuild once: a plate in a turned or moved part
+        // was judged where its part's own frame has it, and got no joint.
+        "tab-slot-plates-where-placed-33756".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetHem { .. }) {
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
         // (#29606) rebuild once, so a design that comes out differently says so.
@@ -5608,6 +5646,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && hardware.length.as_ref().is_some_and(|e| !expr::is_literal(e))
     {
         "press-in-hardware-length-in-design-unit-30852".hash(&mut h);
+    }
+    // Reference-edge distances, reference-circle offsets (Hole, Cylinder, Cone) and `Hole.at`
+    // coordinates written as non-literal expressions (`3/8`, `1 - w`) read bare numbers in the
+    // design's unit, where they read millimetres before #34482: in a design in other units, a
+    // saved feature holding such an expression rebuilds once, so an older design shows its saved
+    // model first and says which body came out differently.
+    if vals.get(DESIGN_LEN).is_some_and(|v| v.v != 1.0) && hole_placement_length_in_design_unit(f) {
+        "hole-reference-length-in-design-unit-34482".hash(&mut h);
     }
     // A Scale about a flat face's middle, a mounting plate centred on its support face and a Match
     // with no pick (taken at its body's first face) read a face's area centroid, which was its
@@ -6525,6 +6571,7 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
 /// upgraded topology, refreshed links) stays out of the stored sketch. A `solved` that does not
 /// match `stored` entity for entity is not adopted.
 fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sketch::Sketch) -> bool {
+    // Drawn 3D wires are adopted independently, even when planar entities cannot be paired.
     adopt_wires(stored, solved);
     if stored.patterns != solved.patterns {
         // Rebuild authored copies without storing topology derived from links or offsets.
@@ -6541,16 +6588,29 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
         *stored = updated;
         return true;
     }
-    // A text that follows parameters has other words, place or outlines than were stored.
-    if !stored.adopt_texts(solved) {
-        return false;
-    }
-    if stored.points.len() != solved.points.len()
-        || stored.curves.len() != solved.curves.len()
-        || stored.constraints.len() != solved.constraints.len()
-        || stored.constraints.iter().zip(&solved.constraints).any(|(a, b)| a.id != b.id)
+    // Stage text adoption: an identity mismatch must not partially replace the authored sketch.
+    let text_changed = stored
+        .links
+        .iter()
+        .any(|l| matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }) && solved.link(&l.id).is_some_and(|d| d.source != l.source));
+    let mut staged = text_changed.then(|| stored.clone());
+    if let Some(next) = &mut staged
+        && !next.adopt_texts(solved)
     {
         return false;
+    }
+    let candidate = staged.as_ref().unwrap_or(stored);
+    if candidate.points.len() != solved.points.len()
+        || candidate.curves.len() != solved.curves.len()
+        || candidate.constraints.len() != solved.constraints.len()
+        || candidate.points.iter().zip(&solved.points).any(|(a, b)| a.id != b.id)
+        || candidate.curves.iter().zip(&solved.curves).any(|(a, b)| a.id != b.id)
+        || candidate.constraints.iter().zip(&solved.constraints).any(|(a, b)| a.id != b.id)
+    {
+        return false;
+    }
+    if let Some(next) = staged {
+        *stored = next;
     }
     for (p, q) in stored.points.iter_mut().zip(&solved.points) {
         p.pos = q.pos;
@@ -6572,6 +6632,17 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
             c.kind.set_value(v);
         }
         solidcraft_sketch::keep_point_order(&mut c.kind, &d.kind);
+    }
+    for group in &mut stored.groups {
+        if !group.is_open()
+            && let Some(sg) = solved.groups.iter().find(|g| g.id == group.id && !g.is_open())
+        {
+            group.curves.clone_from(&sg.curves);
+            group.points.clone_from(&sg.points);
+            group.radii.clone_from(&sg.radii);
+            group.texts.clone_from(&sg.texts);
+            group.length = sg.length;
+        }
     }
     true
 }
@@ -11690,6 +11761,12 @@ fn now() -> web_time::Instant {
     web_time::Instant::now()
 }
 
+/// The milliseconds since `start`, never zero: a zero says a feature was not timed
+/// ([`FeatureResult::time_ms`]), and a browser's clock can stand still through a quick one.
+fn ms_since(start: web_time::Instant) -> f64 {
+    (start.elapsed().as_secs_f64() * 1000.0).max(0.001)
+}
+
 /// Whether a feature whose run with "Certify geometry" off failed with `error` fails the same way,
 /// word for word, when run again certified, so the evaluation reports the fast run's failure
 /// instead of running the feature a second time, which doubled the time of every such refusal
@@ -13670,7 +13747,7 @@ impl Model {
                         warning: check_warning.clone(),
                         import_report: import_report.clone(),
                         repair: repair.clone(),
-                        ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        ms: ms_since(t0),
                     };
                     let name = f.name.clone();
                     let pool = checks.threads();
@@ -13707,7 +13784,7 @@ impl Model {
                 let ms = match (&cached, refused) {
                     (Some(c), _) => c.ms,
                     (None, Some(x)) => x.ms,
-                    (None, None) => t0.elapsed().as_secs_f64() * 1000.0,
+                    (None, None) => ms_since(t0),
                 };
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
@@ -20243,7 +20320,15 @@ fn blend_raw(
             used = u;
             (b, input)
         }
-        FeatureKind::Chamfer { distance2, angle, flip, .. } => (chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip)?, input),
+        FeatureKind::Chamfer { distance2, angle, flip, .. } => {
+            // what an earlier chamfer on this thread noted is not this one's
+            let _ = kernel::take_narrow_rim_chamfer();
+            let b = chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip)?;
+            if let Some([width, asked]) = kernel::take_narrow_rim_chamfer() {
+                append_warning(warning, narrow_chamfer_note(width, asked));
+            }
+            (b, input)
+        }
         _ => return Err(DocError::Invalid("blend".into())),
     };
     Ok((nb, from, used, tapered))
@@ -21465,6 +21550,21 @@ fn hole_references(f: &Feature) -> &[crate::HoleReference] {
     }
 }
 
+/// Whether `f` holds a non-literal length expression in its Hole/Cylinder/Cone reference
+/// distances, reference-circle offset, or `Hole.at` coordinates (`3/8`, `1 - w`): one [`val`]
+/// reads in the design's unit (#34482).
+fn hole_placement_length_in_design_unit(f: &Feature) -> bool {
+    let expr_ref = hole_references(f).iter().any(|r| match &r.circle {
+        Some(o) => !expr::is_literal(&o.x) || !expr::is_literal(&o.y),
+        None => !expr::is_literal(&r.distance),
+    });
+    let expr_at = match &f.kind {
+        FeatureKind::Hole { at: Some([x, y, z]), .. } => !expr::is_literal(x) || !expr::is_literal(y) || !expr::is_literal(z),
+        _ => false,
+    };
+    expr_ref || expr_at
+}
+
 /// A box's lowest corner from its stored point and sides: the point itself, or the box's centre
 /// when it was placed by its centre (#14487).
 fn box_low_corner(at: Vec3, size: Vec3, centred: bool) -> Vec3 {
@@ -21505,7 +21605,7 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
     if let [r] = references
         && let Some(o) = &r.circle
     {
-        let offset = [Document::eval_in(vals, &o.x, Kind::Length)?, Document::eval_in(vals, &o.y, Kind::Length)?];
+        let offset = [val(vals, &o.x, Kind::Length)?, val(vals, &o.y, Kind::Length)?];
         let name = f.edge_names.first().map(String::as_str);
         return crate::hole_reference::circle_frame(st, at, dir, (r.edge.0, name), false)?.place(offset);
     }
@@ -21514,7 +21614,7 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
-        distances.push(Document::eval_in(vals, &r.distance, Kind::Length)?);
+        distances.push(val(vals, &r.distance, Kind::Length)?);
     }
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(i, r)| (r.edge.0, f.edge_names.get(i).map(String::as_str))).collect();
     let frame = crate::hole_reference::reference_frame(st, at, dir, &edges, false)?;
@@ -21529,8 +21629,7 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
 /// parameters (#1678), else the point it was given.
 fn hole_position(vals: &BTreeMap<String, Value>, position: &crate::FacePick, at: &Option<crate::PointExpr>) -> Result<Vec3> {
     let Some([x, y, z]) = at else { return Ok(position.0) };
-    let p =
-        Vec3::new(Document::eval_in(vals, x, Kind::Length)?, Document::eval_in(vals, y, Kind::Length)?, Document::eval_in(vals, z, Kind::Length)?);
+    let p = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);
     if ![p.x, p.y, p.z].iter().all(|c| c.is_finite() && c.abs() < 1e9) {
         return Err(DocError::Invalid("the hole's position is out of range".into()));
     }
@@ -35788,7 +35887,8 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
-/// A chamfer, equal or by its second distance or angle.
+/// A chamfer, equal or by its second distance or angle, its first distance along the face `first`
+/// says.
 fn chamfer_with(
     vals: &BTreeMap<String, Value>,
     b: &kernel::Body,
@@ -35796,15 +35896,16 @@ fn chamfer_with(
     d: f64,
     distance2: &Option<crate::Expr>,
     angle: &Option<crate::Expr>,
-    flip: bool,
+    first: impl Into<kernel::FirstFace>,
 ) -> Result<kernel::Body> {
+    let first = first.into();
     let side = match (distance2, angle) {
         (Some(e), _) => Some(kernel::ChamferSide::Distance(val(vals, e, Kind::Length)?)),
         (None, Some(e)) => Some(kernel::ChamferSide::Angle(val(vals, e, Kind::Angle)?)),
         (None, None) => None,
     };
     Ok(match side {
-        Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, flip) {
+        Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, first) {
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
             // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):
             // where a smaller scale of its sizes builds, it is refused naming that scale. The
@@ -35813,7 +35914,7 @@ fn chamfer_with(
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
-                match kernel::chamfer_sides_max_why(b, edges, d, s, flip) {
+                match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
                         let fits = match s {
@@ -35830,7 +35931,7 @@ fn chamfer_with(
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
             // largest scale of its sizes that builds, or says that none tried builds (#19691).
             Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                let why = match kernel::chamfer_sides_max_why(b, edges, d, s, flip) {
+                let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
@@ -37025,7 +37126,30 @@ fn eval_feature_kind(
             if let Some(p) = tab_plates.iter().chain(slot_plates).find(|p| doc.body_offsets.contains_key(p.body.as_ref())) {
                 return Err(DocError::Invalid(tab_slot::offset_plate_text(p.body.as_ref())));
             }
-            let report = tab_slot::apply(vals, &f.kind, f.plate_face_history, st, warning)?;
+            let frames = tab_slot::plate_frames(doc, st, tab_plates, slot_plates)?;
+            // The joints are judged where the assembly shows the plates (#33756), and again in
+            // the parts' own frames, as before, when the plates are placed differently and the
+            // placed try is refused or skips a pair (a part moved aside after the joint was
+            // made): the unplaced try is kept when it cuts strictly more pairs than the placed
+            // one, or when the placed one was refused; otherwise the placed try is kept. Whole
+            // feature, not per pair: with equal counts the placed try is kept and its skipped
+            // pairs are named. A stop in either try is passed on; when both are refused, the
+            // placed error is the one the user sees. Neither try writes; only the kept one is
+            // committed.
+            let unplaced = || tab_slot::apply(vals, &f.kind, f.plate_face_history, &BTreeMap::new(), st, warning);
+            let made = match tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning) {
+                Ok(placed) if !frames.is_empty() && placed.pairs().1 > 0 => match unplaced() {
+                    Ok(own) if own.pairs().0 > placed.pairs().0 => own,
+                    Err(e) if tab_slot_stopped(&e) => return Err(e),
+                    _ => placed,
+                },
+                Ok(placed) => placed,
+                Err(placed) if !frames.is_empty() && !tab_slot_stopped(&placed) => {
+                    unplaced().map_err(|e| if tab_slot_stopped(&e) { e } else { placed })?
+                }
+                Err(e) => return Err(e),
+            };
+            let report = made.commit(st, warning);
             st.tab_slots.insert(f.id, report);
             Ok(())
         }
@@ -40154,9 +40278,37 @@ pub fn combine_tool_placement(
     place_tool(&crate::IDENTITY, &crate::IDENTITY, size, &rules)
 }
 
+/// Whether Tab and Slot's error `e` is work that was stopped (a cancel, out of fuel), no answer
+/// about the plates: not tried again in the parts' own frames.
+fn tab_slot_stopped(e: &DocError) -> bool {
+    matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
+        || kernel::stop_token().is_some_and(|token| token.is_cancelled())
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
+}
+
 fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
     let m = doc.component_transform(doc.model_body_component(mb));
     doc.model_body_offset(mb).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
+}
+
+impl Document {
+    /// The design's +Z seen from the frame `body`'s geometry is kept in (its component's, through
+    /// its first placement, then its offset), as a Surface Chamfer saves it: `None` where the two
+    /// are the same to rounding.
+    pub fn up_seen_from(&self, body: &ModelBody) -> Option<[f64; 3]> {
+        crate::assembly::turned_up(None, &crate::mat_inverse(&body_world(self, body))?)
+    }
+}
+
+impl ModelState {
+    /// Of the two bodies a Surface Fillet or Chamfer picks its faces on, the one whose frame they
+    /// are cut, sewn and rounded in: `a`'s, or `b`'s where `a`'s is a solid (`round_seam`). `None`
+    /// where it is not there.
+    pub fn seam_frame_body(&self, a: &crate::FaceAt, b: &crate::FaceAt) -> Option<&ModelBody> {
+        let first = self.body(&a.body)?;
+        if first.body.is_surface() { Some(first) } else { self.body(&b.body) }
+    }
 }
 
 thread_local! {
