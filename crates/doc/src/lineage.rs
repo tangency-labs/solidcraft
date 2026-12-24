@@ -695,8 +695,17 @@ impl ChainRoles<'_> {
 /// the section with the most segments (the one each side spans exactly one segment of) and
 /// answering to the others; its caps `start` and `end`.
 pub(crate) struct SectionRoles<'a> {
-    /// Each section's sketch and loops (outer, then holes), in the order given.
-    pub sections: Vec<(&'a SolvedSketch, Vec<&'a cad_values::Loop2>)>,
+    /// Each section's curves and loops (outer, then holes), in the order given.
+    pub sections: Vec<(SectionCurves<'a>, Vec<&'a cad_values::Loop2>)>,
+}
+
+/// The curves a loft section's segments are named by.
+pub(crate) enum SectionCurves<'a> {
+    /// The sketch's curves each segment lies along, found there.
+    Sketch(&'a SolvedSketch),
+    /// The curve id of each segment, loop after loop: a 3D sketch loop's, whose segments lie in
+    /// the loop's plane rather than the sketch's (#32026).
+    Ids(Vec<String>),
 }
 
 impl SectionRoles<'_> {
@@ -709,11 +718,15 @@ impl SectionRoles<'_> {
     fn of(&self, history: &History) -> Vec<Vec<String>> {
         // Each profile segment (numbered through the sections in order): its section and role.
         let mut segments: Vec<(usize, Option<String>)> = Vec::new();
-        for (k, (sketch, loops)) in self.sections.iter().enumerate() {
-            let curves = crate::config::ExactSketchCurves::new(sketch);
-            for seg in loops.iter().flat_map(|lp| &lp.segs) {
-                let role = curves.find_along(seg).map(|id| if k == 0 { format!("side:{id}") } else { format!("side:s{k}.{id}") });
-                segments.push((k, role));
+        for (k, (curves, loops)) in self.sections.iter().enumerate() {
+            let named = |id: String| if k == 0 { format!("side:{id}") } else { format!("side:s{k}.{id}") };
+            let segs = loops.iter().flat_map(|lp| &lp.segs);
+            match curves {
+                SectionCurves::Sketch(sketch) => {
+                    let curves = crate::config::ExactSketchCurves::new(sketch);
+                    segments.extend(segs.map(|seg| (k, curves.find_along(seg).map(named))));
+                }
+                SectionCurves::Ids(ids) => segments.extend(segs.enumerate().map(|(i, _)| (k, ids.get(i).cloned().map(named)))),
             }
         }
         let lead = self
@@ -2010,6 +2023,45 @@ impl crate::ModelState {
             });
         }
         out
+    }
+}
+
+impl crate::ModelState {
+    /// For each body the joins of `feature` split ([`Self::bodies_split_by_join`]), the record that
+    /// keeps its name on the piece that has it: the body's feature and a face only that piece holds.
+    pub(crate) fn first_pieces(&self, feature: u64) -> Vec<(u64, String)> {
+        let mut record: Vec<(u64, String)> = Vec::new();
+        for split in self.bodies_split_by_join(feature) {
+            let Some(face) = split.pieces.into_iter().next().and_then(|(_, face)| face) else { continue };
+            record.retain(|(source, _)| *source != split.source);
+            record.push((split.source, face));
+        }
+        record
+    }
+
+    /// Whether every body here, and every one the features before made it from, was evaluated with the
+    /// history of its faces: none was taken from a cache or a saved model, which keep only their names.
+    pub fn has_face_history(&self) -> bool {
+        let mut seen: std::collections::HashSet<*const crate::ModelState> = std::collections::HashSet::new();
+        let mut open: Vec<&crate::ModelBody> = self.bodies.iter().collect();
+        while let Some(body) = open.pop() {
+            if body.names.is_saved() {
+                return false;
+            }
+            if let Some(before) = body.names.origin_before().filter(|before| seen.insert(Arc::as_ptr(before))) {
+                open.extend(&before.bodies);
+            }
+            open.extend(body.names.copy_source().map(Arc::as_ref));
+        }
+        true
+    }
+
+    /// The names of the pieces each body the joins of `feature` split is in, its own first, whether or
+    /// not the state still has the history of their faces.
+    pub fn pieces_kept_apart(&self, feature: u64) -> Vec<Vec<String>> {
+        let mut families = Vec::new();
+        gather_separated(&self.bodies, feature, &mut families);
+        families.iter().map(|members| members.iter().filter_map(|i| self.bodies.get(*i)).map(|b| b.name.clone()).collect()).collect()
     }
 }
 

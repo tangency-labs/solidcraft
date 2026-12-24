@@ -24,7 +24,7 @@ use crate::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
 use nearest::{Aabb3, Bvh};
 
-mod nearest;
+pub(crate) mod nearest;
 
 pub use nearest::{MeshDistance, closest_on_triangle};
 
