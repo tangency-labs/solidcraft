@@ -1,1 +1,0 @@
-exchange: surface-of-extrusion faces bound UV trim boundary fix-ups through their exact NURB net (#32149)
