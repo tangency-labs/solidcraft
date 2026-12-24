@@ -49,10 +49,11 @@
 //! and the two agree at the joint to first order when the circle's parametrisation is
 //! continuous in speed, so the lifted curve stays
 //! on round-off. The check below measures it at that end, where it is furthest off.
-//! The two part by the square of the way past the joint over the radius: under 1e-12 on a
-//! radius of 1, but 3e-8 on a section of radius 1.5e-5 round a cone's apex (#34987). That
-//! piece, and the next one, which starts at its end, may therefore be off by up to a pole,
-//! and by no more than the drop's tolerance.
+//! On segments of a quarter turn the two part by 0.42 of the square of the way past the
+//! joint over the radius: under 1e-12 on a radius of 1, but 3e-8 on a section of radius
+//! 1.5e-5 round a cone's apex (#34987). That piece, and the next one, which starts at its
+//! end, may therefore be off by up to a pole's square over the radius, and by no more than the
+//! drop's tolerance; a section that passes the axis within a pole is traced.
 //!
 //! Deviations: not a port. The result is used only where it checks out: the curve is a
 //! B-spline kind with its NURB (B-spline, line, ellipse or circle, parabola, hyperbola)
@@ -914,6 +915,7 @@ pub(crate) fn exact_uv_curve(
     // the check: lifted onto the surface, the UV curve is on the curve
     let mut worst = 0.0_f64;
     let mut worst_past_joint = 0.0_f64;
+    let mut least_radius = f64::INFINITY;
     let mut size = section.radius;
     let mut before = false;
     // (past a joint the gap grows with the way from it, and the next piece's shrinks from its
@@ -943,6 +945,8 @@ pub(crate) fn exact_uv_curve(
                 return Ok(None);
             }
             let worst = if past_joint {
+                let from_axis = (on_curve - section.origin).cross(section.axis);
+                least_radius = least_radius.min(from_axis.length());
                 &mut worst_past_joint
             } else {
                 &mut worst
@@ -953,7 +957,8 @@ pub(crate) fn exact_uv_curve(
     }
     let round_off = ON_SURFACE_REL * (1.0 + size);
     if worst > round_off
-        || worst_past_joint > round_off.max(POLE)
+        || least_radius <= POLE
+        || worst_past_joint > round_off.max(POLE * POLE / least_radius)
         || worst.max(worst_past_joint) > drop_tol
     {
         return Ok(None);

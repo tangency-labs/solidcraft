@@ -644,7 +644,7 @@ the traced fit of a section 2e-5 below an apex was up to 3e-4 off, several times
 width, since a whole turn there fits within the drop tolerance. A curve through the apex has no
 angle there and is traced. A piece that ends within 1e-6 of a joint of the circle's segments runs on
 past it on its own segment's extension; there the UV curve is off by up to the square of that way
-over the radius, never by more than 1e-6 or the drop tolerance. On a plane every curve's UV image is
+over the radius, never by more than the drop tolerance. On a plane every curve's UV image is
 the same curve in the plane's frame.
 Other exact pcurves (sphere, torus sections) are open work.
 
