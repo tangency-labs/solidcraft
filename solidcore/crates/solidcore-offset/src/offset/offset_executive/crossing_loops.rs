@@ -42,7 +42,9 @@
 //! whose final gate refuses a body that is not sound, a face whose loops cross is rebuilt
 //! where at every crossing the walls of the two loops leave it on opposite sides
 //! (solidcraft#18374: a boss whose foot the drafted side now runs inside): they meet only
-//! at the crossing, and each is split there before the stitch. Where they leave it on one
+//! at the crossing, and each is split there before the stitch. A round on the face the moved
+//! edge now runs inside is no such boss (solidcraft#38858): the moved face cuts it, which the
+//! stitch does not, so it is refused (`under_a_round`). Where they leave it on one
 //! side (solidcraft#18301: a hole's wall carried up with a moved top, out through the side
 //! that narrows as it goes up), the two walls pass through each other between two
 //! crossings, round a lens the loops wind the other way: each wall is cut along the curve
@@ -2258,7 +2260,7 @@ impl OffsetExecutive {
                 original,
                 b,
                 f,
-                &stretches,
+                (&stretches, &uvs),
                 &floor_loops,
                 crossings,
                 tol_3d,
@@ -2548,6 +2550,12 @@ impl OffsetExecutive {
             }
             if !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
                 continue;
+            }
+            // (not in the fork, solidcraft#38858) the merge would cut that round
+            if self.operation() == OffsetOperation::LocalOperation
+                && self.under_a_round(kernel, original, b, f, (&stretches, &uvs), chain, tol_3d)?
+            {
+                return Err(unresolved(LoopCrossing::RunsUnderRound));
             }
             input.curves_3d = Some(curves_3d);
             input.uv_curves = Some(uv_curves);
@@ -2915,6 +2923,69 @@ impl OffsetExecutive {
         Ok(Some(sides))
     }
 
+    /// (not in the fork, solidcraft#38858) Whether the region `chain` of offset face `f`, the
+    /// underside of what stands on `f` past its moved outer loop ([`Self::floor_is_cavity`]),
+    /// lies under a round: the wall across a stretch of an inner loop, which stands over the
+    /// region, leaves `f` there within the angle tolerance of its surface. A boss's wall that
+    /// rises from `f` keeps such an underside (solidcraft#18374). Between a round and an
+    /// underside the body would run out to nothing along the round's rail; the face whose move
+    /// brought the outer loop in cuts the round instead.
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest points, binormals and normals.
+    #[allow(clippy::too_many_arguments)] // the crossing routine's state
+    fn under_a_round(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        (stretches, uvs): (&[LoopStretch], &[Curve]),
+        chain: &[usize],
+        tol_3d: f64,
+    ) -> Result<bool> {
+        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+        for &ss in chain {
+            let stretch = at(stretches, ss)?;
+            if stretch.loop_index == 0 {
+                continue;
+            }
+            let middle = 0.5 * (stretch.lo + stretch.hi);
+            let uv = at(uvs, stretch.uv)?.evaluate_point(kernel, middle)?;
+            let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
+                .evaluate_normal(kernel, Point2::new(uv.x, uv.y), Side::Left, Side::Left)?
+                .unitize()
+            else {
+                continue;
+            };
+            for wall in self.walls_across(original, b, f, stretch.edgeuse)? {
+                let Some(cp) = closest_point(kernel, b, wall, stretch.mid)? else {
+                    continue;
+                };
+                // (another piece of a wall split at a crossing)
+                if !(cp.distance.is_finite() && cp.distance <= tol_3d) {
+                    continue;
+                }
+                let wall_use = present(b.edge(wall)?.edgeuses.first().copied(), EDGE_NO_EU)?;
+                let into = eu3::evaluate_binormal(
+                    kernel,
+                    b,
+                    wall_use,
+                    cp.parameter,
+                    false,
+                    &eu3::BinormalOptions::default(),
+                )?
+                .binormal
+                .dot(normal);
+                if into.abs() <= sine {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// (not in the fork, solidcraft#25317) Drops `orig_e` (and its edge uses) from the kept
     /// edge sets: once an offset edge is split or cut away, its input edge is no longer kept
     /// whole by `restore_kept_edges`.
@@ -3141,7 +3212,7 @@ impl OffsetExecutive {
         original: &mut Brep,
         b: &mut Brep,
         f: FaceId,
-        stretches: &[LoopStretch],
+        (stretches, uvs): (&[LoopStretch], &[Curve]),
         floor_loops: &[Vec<usize>],
         crossings: &[Crossing],
         tol_3d: f64,
@@ -3215,7 +3286,13 @@ impl OffsetExecutive {
                 return Err(unresolved(LoopCrossing::Unmerged));
             }
             if self.floor_is_cavity(kernel, original, b, f, stretches, chain)? {
-                return Err(unresolved(LoopCrossing::Unmerged));
+                let under =
+                    self.under_a_round(kernel, original, b, f, (stretches, uvs), chain, tol_3d)?;
+                return Err(unresolved(if under {
+                    LoopCrossing::RunsUnderRound
+                } else {
+                    LoopCrossing::Unmerged
+                }));
             }
             let (from, to) = (crossing_at(s.start)?.point, crossing_at(s_last.end)?.point);
             // the curves where the walls meet, joined from crossing to crossing (more than
