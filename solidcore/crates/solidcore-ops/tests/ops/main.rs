@@ -175,6 +175,8 @@ mod round_runs_out_past_its_side_edge;
 mod sheet_reverse;
 #[path = "../shell_half_walls.rs"]
 mod shell_half_walls;
+#[path = "../shell_leaning_loft.rs"]
+mod shell_leaning_loft;
 #[path = "../shell_narrow_faces.rs"]
 mod shell_narrow_faces;
 #[path = "../shell_rib_at_width.rs"]
