@@ -2236,6 +2236,37 @@ impl Body {
         })
     }
 
+    /// The distance from each of `points` to the nearest face, as the faces are trimmed, at most
+    /// `slack` more than the exact least ([`solidcore::query::api_queries::nearest_face_distances`]):
+    /// for many points at once, neighbours one after the other (a face's samples,
+    /// [`Body::area_samples`]), each solved on the few faces that can be the nearest. `None` for a
+    /// point no face answers. One kernel call.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a coordinate that is not finite, a `slack` that is not finite and
+    /// at least zero, or an order that misses a face; [`Error::Cancelled`] when the token over the
+    /// call stops it; any other kernel error.
+    pub fn nearest_distances(
+        &self,
+        order: &Order,
+        points: &[[f64; 3]],
+        slack: f64,
+    ) -> Result<Vec<Option<f64>>> {
+        if !(slack.is_finite() && slack >= 0.0) {
+            return Err(Error::Argument);
+        }
+        let faces = (0..order.faces.len())
+            .map(|f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        let points = points
+            .iter()
+            .map(|p| point(*p))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("nearest_distances", self, |k, b| {
+            q::nearest_face_distances(k, b, BrepId::from_index(0), &faces, &points, slack)
+        })
+    }
+
     /// Each record face's box, least corner then greatest, in record order
     /// ([`solidcore::query::api_queries::face_reach_box`]): the kernel's loose face box (the one
     /// [`Body::face_distances_within`] skips faces by), grown by the face's tolerance and at least

@@ -505,6 +505,50 @@ fn a_batch_of_face_distances_matches_one_face_at_a_time_within_its_reach() {
     );
 }
 
+/// `nearest_distances` on a cylinder of radius 6 from z = 0 to 4, at 15° steps: a point at radius
+/// r and height z beside its wall is |r - 6| away (inside, unless an end is nearer), one over an
+/// end within its disc |z| or |z - 4|, and one past both the root of the two squares. A stop ends
+/// the call as one, and an argument that is no length or point is refused.
+#[test]
+fn nearest_distances_to_a_cylinder_are_its_closed_form() {
+    all_fixes();
+    let b = make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let mut points = Vec::new();
+    let mut want = Vec::new();
+    for (r, z, d) in [
+        (6.0, 1.0, 0.0),
+        (9.0, 2.0, 3.0),
+        (5.0, 2.0, 1.0),
+        (5.0, 3.5, 0.5),
+        (3.0, 7.0, 3.0),
+        (2.0, -5.0, 5.0),
+        (9.0, 8.0, 5.0),
+        (906.0, 2.0, 900.0),
+    ] {
+        for i in 0..24 {
+            let (s, c) = (f64::from(i) * PI / 12.0).sin_cos();
+            points.push([r * c, r * s, z]);
+            want.push(d);
+        }
+    }
+    let got = b.nearest_distances(&order, &points, 0.0).unwrap();
+    assert_eq!(got.len(), points.len());
+    for ((p, d), want) in points.iter().zip(&got).zip(&want) {
+        let d = d.unwrap();
+        assert!((d - want).abs() < 1e-9 * want.max(1.0), "{p:?}: {d}, not {want}");
+    }
+    assert!(b.nearest_distances(&order, &[], 0.0).unwrap().is_empty());
+    let argument = |r: Result<Vec<Option<f64>>, Error>| matches!(r, Err(Error::Argument));
+    for slack in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(argument(b.nearest_distances(&order, &points, slack)), "{slack}");
+    }
+    assert!(argument(b.nearest_distances(&order, &[[f64::NAN, 0.0, 0.0]], 0.0)));
+    let token = solidcore_ops::cancel::CancelToken::after_polls(20);
+    let stopped = solidcore_ops::cancel::within(&token, || b.nearest_distances(&order, &points, 0.0));
+    assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+}
+
 /// A ray down the line x = 5, y = -3 from z = 4, beside a 10 mm box at the origin: of the box's
 /// edges, the one along x at y = 0, z = 0 is nearest, at (5, 0, 0), 3 from the ray's (5, -3, 0).
 #[test]
