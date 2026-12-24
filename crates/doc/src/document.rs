@@ -7932,6 +7932,15 @@ impl LinkedBodyProperties {
         let bytes = serde_json::to_vec(material).map_err(|e| DocError::Invalid(e.to_string()))?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
+
+    /// [`Self::fingerprint`] of a material with its contact properties (`material.contact`). One
+    /// without any keeps the fingerprint of its definition alone, as links saved before have it.
+    pub fn fingerprint_with_contact(material: &UserMaterial, contact: Option<ContactProperties>) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let Some(contact) = contact else { return Self::fingerprint(material) };
+        let bytes = serde_json::to_vec(&(material, contact)).map_err(|e| DocError::Invalid(e.to_string()))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
 }
 
 /// A name the design's counter hands out (`Body1`).
@@ -9928,8 +9937,38 @@ impl Document {
     /// it has usable ones (`material.contact`).
     pub fn body_contact(&self, body: &str) -> Option<(String, ContactProperties)> {
         let material = self.body_material(body);
-        let (name, contact) = self.material_contacts.iter().find(|(name, _)| name.eq_ignore_ascii_case(&material))?;
-        contact.is_sane().then(|| (name.clone(), *contact))
+        self.material_contact(&material).map(|contact| (material, contact))
+    }
+
+    /// The contact properties of `material`, built-in or this design's (case-insensitive), when
+    /// it has usable ones.
+    pub fn material_contact(&self, material: &str) -> Option<ContactProperties> {
+        let material = material.trim();
+        self.material_contacts.iter().find(|(name, _)| name.eq_ignore_ascii_case(material)).map(|(_, c)| *c).filter(ContactProperties::is_sane)
+    }
+
+    /// Give `material` these contact properties, or none, in place of any it has.
+    pub fn set_material_contact(&mut self, material: &str, contact: Option<ContactProperties>) {
+        self.material_contacts.retain(|name, _| !name.eq_ignore_ascii_case(material));
+        if let Some(contact) = contact {
+            self.material_contacts.insert(material.to_string(), contact);
+        }
+    }
+
+    /// Give the built-in `material` the contact properties it has in `source`, when this design
+    /// has none of its own for it: what a body copied from `source` brings along. Returns
+    /// whether it did. A material `source` defines brings its own with its definition.
+    pub fn take_built_in_contact(&mut self, source: &Document, material: &str) -> bool {
+        self.fill_built_in_contact(material, source.material_contact(material))
+    }
+
+    /// [`Self::take_built_in_contact`] with the values already read from the source design.
+    pub fn fill_built_in_contact(&mut self, material: &str, contact: Option<ContactProperties>) -> bool {
+        if contact.is_none() || material_density(material).is_none() || self.material_contact(material).is_some() {
+            return false;
+        }
+        self.set_material_contact(material, contact);
+        true
     }
 
     pub fn collision_shape(&self, body: &str) -> CollisionShape {
