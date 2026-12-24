@@ -901,6 +901,9 @@ fn both_parts_grounded_offers_to_unground_the_moving_one() {
     let why = tr!("joint.moves_neither", joint = label(Constraint::Mate), a = "Plate:1", b = "Block:1");
     let (text, _) = shown(&mut h.app);
     assert!(text.contains(&why), "{why:?} not in {text:?}");
+    // Under the picks, above the rule's own rows, so it shows without scrolling.
+    let line = |t: &str| text.iter().position(|x| x == t);
+    assert!(line(&why) < line(tr!("constrain.type")), "the warning is not above Type: {text:?}");
     h.frames(2);
     h.step(&json!({"click": {"handle": "dialog:constrain_unground"}})).unwrap();
     h.frames(2);

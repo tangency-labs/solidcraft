@@ -439,12 +439,31 @@ fn rule_shown(f: &ConstrainForm) -> Option<Constraint> {
     if f.center { Some(Constraint::Center) } else { f.rule }
 }
 
+/// A new rule between two parts that are both held moves neither, as the Joint dialog says it
+/// (#12867): said under the picks, where it shows without scrolling, with a button to unground one,
+/// so the preview shows the rule placing it.
+fn grounded_note(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm, inputs: &[SelInput]) {
+    let Some(rule) = rule_shown(f).filter(|_| editing(f, inputs).is_none()) else { return };
+    let parts = command_and_parts(app, f, inputs).1;
+    let Some(held) = parts.and_then(|pair| neither_moves(&app.session.doc, label(rule), pair)) else { return };
+    let mut unground = false;
+    let button = tr!("joint.unground_part", occurrence = &held.name);
+    host.show([
+        Field::warning("both_grounded", &held.why),
+        Field::action("unground", &button, true, &mut unground).target("dialog:constrain_unground"),
+    ]);
+    if unground {
+        f.error = app.run("occurrence.ground", json!({"occurrence": held.occurrence, "grounded": false})).err();
+    }
+}
+
 /// The dialog's rows; true when Enter was pressed in a value.
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
     let was = (f.center, f.center_pair);
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
     let fit = now.as_ref().map(|r| Constraint::fitting(r.shapes[0], r.shapes[1])).unwrap_or_default();
+    grounded_note(app, host, f, inputs);
     if !fit.is_empty() {
         offer_recalled(app, f, &fit);
         let kept = f.rule.and_then(|r| fit.iter().position(|c| *c == r));
@@ -485,22 +504,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
         f.error = None;
     }
     let (cmds, parts) = command_and_parts(app, f, inputs);
-    // A new rule between two parts that are both held moves neither, as the Joint dialog says it
-    // (#12867). Say so, and offer to unground one, so the preview shows the rule placing it.
-    let held = parts
-        .filter(|_| editing(f, inputs).is_none())
-        .and_then(|pair| neither_moves(&app.session.doc, rule_shown(f).map(label).unwrap_or_default(), pair));
-    if let Some(held) = held {
-        let mut unground = false;
-        let button = tr!("joint.unground_part", occurrence = &held.name);
-        host.show([
-            Field::warning("both_grounded", &held.why),
-            Field::action("unground", &button, true, &mut unground).target("dialog:constrain_unground"),
-        ]);
-        if unground {
-            f.error = app.run("occurrence.ground", json!({"occurrence": held.occurrence, "grounded": false})).err();
-        }
-    }
     match cmds {
         Ok(cmds) => {
             let apply_label = if editing(f, inputs).is_some() { tr!("constrain.change") } else { tr!("constrain.apply") };
