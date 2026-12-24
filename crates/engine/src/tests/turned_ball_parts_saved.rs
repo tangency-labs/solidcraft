@@ -70,3 +70,33 @@ fn turned_ball_parts_joined_by_0_70_0_reopen_as_saved() {
     is_kept("edges-0.70.0", ball_without(35.0), 3);
     reopens("whole-0.70.0", ball_without(0.0), 1);
 }
+
+/// #38366: three parts of a ball of radius 300 about one centre, each turned its own way: A lacks
+/// 90 degrees about z, B 120 and C 90, and together they are the whole ball, 36 000 000 pi. The
+/// join of A with B and C that SolidCraft 0.69.0 saved is C alone, three quarters of it. It opens
+/// as saved. The rebuild says it differs and keeps the saved body, and Undo shows what this
+/// version makes of the join: the whole ball, or the join refused and the three parts as cut.
+#[test]
+fn three_ball_parts_0_69_0_joined_to_one_of_them_are_said_to_differ() {
+    let whole = 36_000_000.0 * PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/turned-ball-parts-three-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let hold = |got: &[f64], parts: &[f64]| got.len() == parts.len() && got.iter().zip(parts).all(|(&v, part)| rel(v, whole * part) < 1e-6);
+    let saved = volumes(&mut s);
+    assert!(hold(&saved, &[0.75]), "shown as saved: {saved:?}");
+    let join = s.doc.find_feature("Combine1").unwrap().id;
+    let said = s.settle_recheck(true);
+    assert!(!said.is_empty(), "the join differs, and nothing is said");
+    let kept = volumes(&mut s);
+    assert!(hold(&kept, &[0.75]), "kept as saved: {kept:?}, {said:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let refused = s.model.results.iter().find(|r| r.id == join).and_then(|r| r.error.clone());
+    let parts: &[f64] = if refused.is_some() { &[0.75, 2.0 / 3.0, 0.75] } else { &[1.0] };
+    let got = volumes(&mut s);
+    assert!(hold(&got, parts), "rebuilt: {got:?}, {refused:?}");
+}

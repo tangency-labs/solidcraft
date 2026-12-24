@@ -29,6 +29,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::{brep_volume_default, no_unsure_region};
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -467,11 +468,13 @@ fn union_pair(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
+    let largest = Largest::of(k, &[&a, &b], expect.solid())?;
     let carried = CarriedTolerance::of([&a, &b])?;
     let mut r = sm::boolean_union(k, a, b)?;
     after_boolean(k, &mut r, carried)?;
     let done = finished(k, r, expect, contract)?;
-    Ok(held.refute(k, done))
+    let done = held.refute(k, done);
+    largest.refute(k, done)
 }
 
 fn union_pair_constrained(
@@ -484,11 +487,13 @@ fn union_pair_constrained(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
+    let largest = Largest::of(k, &[&a, &b], expect.solid())?;
     let carried = CarriedTolerance::of([&a, &b])?;
     let mut r = sm::boolean_union_constrained(k, a, b)?;
     after_boolean(k, &mut r, carried)?;
     let done = finished(k, r, expect, contract)?;
-    Ok(held.refute(k, done))
+    let done = held.refute(k, done);
+    largest.refute(k, done)
 }
 
 /// Intersect copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
@@ -857,6 +862,83 @@ impl Held {
     }
 }
 
+/// How much smaller than its largest operand, as a share of it, a union may measure and still
+/// hold it: far above what the volumes are integrated to ([`VOLUME_ACCURACY`]) and what an edge
+/// moved within the bodies' tolerances takes away, far below a face or a piece gone missing
+/// (tangency-labs/solidcraft#38360). An application that holds a whole join to its pieces takes
+/// this same share.
+pub const LOST_IN_UNION: f64 = 1e-4;
+
+/// The relative accuracy [`Largest`] asks of the volumes it compares.
+const VOLUME_ACCURACY: f64 = 1e-8;
+
+/// Not upstream (tangency-labs/solidcraft#38366): the volume of the largest of a union's solid
+/// operands, which each union on the way to a list's must hold. Two parts of one ball, turned
+/// against each other, came back as two faces over the same part of the ball, one facing out and
+/// one in: closed and valid, with a volume of 0. Every vertex of both lay on the ball, where
+/// [`Held`] has no witness. The next part of the list joined to that came back alone, as large as
+/// the largest part, so a check of the list's result by its volume lets it through.
+///
+/// `None` compares nothing: operands that are not all solids, none of them with a spherical face
+/// (only there has a union been seen to turn a face over), or none that can be measured.
+struct Largest(Option<f64>);
+
+impl Largest {
+    fn of(k: &mut Kernel, operands: &[&Brep], solid: bool) -> KernelResult<Self> {
+        let ball = |b: &Brep| {
+            b.faces().iter().any(|(_, f)| {
+                f.surface
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_)))
+            })
+        };
+        if !solid || !operands.iter().copied().any(ball) {
+            return Ok(Self(None));
+        }
+        let mut largest: Option<f64> = None;
+        for b in operands {
+            if let Some(v) = measured_volume(k, b)?.filter(|v| *v > 0.0) {
+                largest = Some(largest.map_or(v, |l| l.max(v)));
+            }
+        }
+        Ok(Self(largest))
+    }
+
+    /// The refusal of `union` where it holds less than the largest operand. One that cannot be
+    /// measured is left to the result contract.
+    fn refusal(&self, k: &mut Kernel, union: &Brep) -> KernelResult<Option<Error>> {
+        let Some(largest) = self.0 else {
+            return Ok(None);
+        };
+        Ok(measured_volume(k, union)?
+            .filter(|holds| *holds < largest * (1.0 - LOST_IN_UNION))
+            .map(|holds| Error::UnionHoldsLess { holds, largest }))
+    }
+
+    /// `done` as it is, or refused where its body holds less than the largest operand.
+    fn refute(&self, k: &mut Kernel, done: Done) -> KernelResult<Done> {
+        let refusal = match &done {
+            Done::Body(union, _) => self.refusal(k, union)?,
+            Done::Empty | Done::Refused(_) => None,
+        };
+        Ok(refusal.map_or(done, Done::Refused))
+    }
+}
+
+/// The volume of `b`, `None` where it cannot be measured. A copy is measured: a measure makes
+/// trim curves on the body it is given, and the union is to be built from its operands as they
+/// are.
+fn measured_volume(k: &mut Kernel, b: &Brep) -> KernelResult<Option<f64>> {
+    let mut copy = brep_copy(k, b)?;
+    let measured =
+        no_unsure_region(&copy).and_then(|()| brep_volume_default(k, &mut copy, VOLUME_ACCURACY));
+    match measured {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
     let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     b.vertex_list()
@@ -966,11 +1048,27 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
-        let done = match sm::union_all_breps_with(k, breps, |kernel, pairs| {
-            crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
-                union_step(wk, a, b, &booleans)
-            })
-        })? {
+        let mut refused = None;
+        let united = sm::union_all_breps_with(k, breps, |kernel, pairs| {
+            let level = crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
+                union_step(wk, a, b, expect.solid(), &booleans)
+            })?;
+            // (the list is refused with `why`: the kernel's error only ends it)
+            level
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .map_err(|why| {
+                    refused = Some(why);
+                    SolidError::port_invariant(
+                        "union_all",
+                        "a union of two holds less than one of them",
+                    )
+                })
+        });
+        if let Some(why) = refused {
+            return Ok(Done::Refused(why));
+        }
+        let done = match united? {
             Some(mut r) => {
                 // a pairwise boolean can build geometry the check refuses (#26689), which the
                 // topology tests of `Contract::Closed` let through
@@ -1006,24 +1104,30 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 /// `b` prefers a region of `a` that all its mated edges border), so a list unites a pair as
 /// [`boolean`] does, and `booleans` is set. Either result gets [`after_boolean`]'s update, so
 /// both routes leave the same tolerances for the next level.
+///
+/// The inner error refuses the list: a union of `solid` operands that holds less than one of them
+/// ([`Largest`]). The next level would take it for an operand, and what comes of that can pass
+/// every test of the list's result.
 fn union_step(
     k: &mut Kernel,
     mut a: Brep,
     mut b: Brep,
+    solid: bool,
     booleans: &AtomicBool,
-) -> KernelResult<Brep> {
+) -> KernelResult<Result<Brep>> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let carried = CarriedTolerance::of([&a, &b])?;
-    let mut r = match union_if_apart(k, a, b)? {
-        Apart::United(r) => *r,
+    let (mut r, largest) = match union_if_apart(k, a, b)? {
+        Apart::United(r) => (*r, Largest(None)),
         Apart::NotProved(a, b) => {
             booleans.store(true, Ordering::Relaxed);
-            sm::boolean_union_constrained(k, *a, *b)?
+            let largest = Largest::of(k, &[&a, &b], solid)?;
+            (sm::boolean_union_constrained(k, *a, *b)?, largest)
         }
     };
     after_boolean(k, &mut r, carried)?;
-    Ok(r)
+    Ok(largest.refusal(k, &r)?.map_or(Ok(r), Err))
 }
 
 /// `a` op `b` for sheets of planar faces on one plane (`SmApiBoolean2d`): `None` when either has

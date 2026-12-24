@@ -5194,6 +5194,95 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
     }
 }
 
+/// A ball of radius 300 about the origin, its axis along the unit `axis` and its
+/// profile's half plane towards the unit `reference`, less the prism along z over the wedge
+/// `from`..`to` degrees.
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn ball_less_a_wedge(reference: [f64; 3], axis: [f64; 3], from: f64, to: f64) -> Body {
+    let r = 300.0;
+    let pole = |side: f64| axis.map(|c| side * r * c);
+    let profile = [
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [
+                reference[1] * axis[2] - reference[2] * axis[1],
+                reference[2] * axis[0] - reference[0] * axis[2],
+                reference[0] * axis[1] - reference[1] * axis[0],
+            ],
+            reference,
+            radius: r,
+            start: -PI / 2.0,
+            end: PI / 2.0,
+        },
+        Curve::Line {
+            start: pole(1.0),
+            end: pole(-1.0),
+        },
+    ];
+    let ball = revolve(&profile, [0.0; 3], axis, TAU, true).unwrap();
+    let rim = |degrees: f64| {
+        let (s, c) = det::sin_cos(degrees.to_radians());
+        [3000.0 * c, 3000.0 * s, -1500.0]
+    };
+    let corners = [
+        [0.0, 0.0, -1500.0],
+        rim(from),
+        rim((from + to) / 2.0),
+        rim(to),
+    ];
+    let sides: Vec<Curve> = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect();
+    let wedge = extrude(
+        &sides,
+        [0.0, 0.0, 1.0],
+        3600.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    boolean(ball, wedge, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// #38366: three parts of one ball of radius 300, each turned its own way. A lacks the longitudes
+/// 30..120 degrees about z, B 180..300 and C 30..120, so A and B alone already hold the whole
+/// ball, 4/3 pi 300^3 = 36 000 000 pi = 113 097 335.529 mm³. Their union came back as two faces
+/// over the same part of the ball, one facing in, with a volume of 0, and C joined to that came
+/// back alone: 3/4 of the ball, 84 823 001.647 mm³, with no error. That is as much as the largest
+/// part, so the volume of the list's result shows nothing. A union holds all of every part, so
+/// each pair and each list is the whole ball or refused, never less.
+#[test]
+fn three_turned_parts_of_a_ball_join_to_all_of_it_or_are_refused() {
+    all_fixes();
+    let whole = 36_000_000.0 * PI;
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let a = || ball_less_a_wedge([-h, 0.8 * h, -0.6 * h], [0.0, 0.6, 0.8], 30.0, 120.0);
+    let b = || ball_less_a_wedge([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 180.0, 300.0);
+    let c = || ball_less_a_wedge([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 30.0, 120.0);
+    for (part, lacks) in [(a(), 90.0), (b(), 120.0), (c(), 90.0)] {
+        let want = whole * (1.0 - lacks / 360.0);
+        assert!(near(volume(&part), want), "{} for {want}", volume(&part));
+    }
+    for (call, r) in [
+        ("A, B", union_copies(&a(), &b())),
+        ("A, B, C", union_all(vec![a(), b(), c()]).map(Some)),
+        ("A, C, B", union_all(vec![a(), c(), b()]).map(Some)),
+    ] {
+        match r {
+            Ok(Some(u)) => {
+                let v = volume(&u);
+                assert!((v - whole).abs() <= 1e-6 * whole, "{call}: {v}");
+                assert_eq!(u.solid_count().unwrap(), 1, "{call}");
+            }
+            Ok(None) => panic!("{call}: an empty union of solids"),
+            Err(e) => println!("{call}: refused: {e}"),
+        }
+    }
+}
+
 #[test]
 fn truly_empty_differences_and_intersections_are_not_refuted() {
     all_fixes();

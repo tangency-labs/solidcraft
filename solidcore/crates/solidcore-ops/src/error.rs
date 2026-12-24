@@ -84,6 +84,14 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// A union of solids that holds less than its largest operand alone, though a union holds all
+    /// of both: faces were lost or turned over (tangency-labs/solidcraft#38366).
+    UnionHoldsLess {
+        /// The union's volume, mm³.
+        holds: f64,
+        /// The largest operand's volume, mm³.
+        largest: f64,
+    },
     /// A difference or intersection of solids that came back as its first operand whole, though
     /// the vertex `at` of the second lies inside that material, where a boundary of the result
     /// must run: an intersection of the operands was missed (tangency-labs/solidcraft#37976).
@@ -821,6 +829,7 @@ impl Error {
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
+            Error::UnionHoldsLess { .. } => "UnionHoldsLess",
             Error::ToolMissed { .. } => "ToolMissed",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
@@ -950,6 +959,7 @@ impl Error {
             // fault whatever its kind
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
+            | Error::UnionHoldsLess { .. }
             | Error::ToolMissed { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
@@ -1956,6 +1966,10 @@ impl std::fmt::Display for Error {
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
                 "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+            ),
+            Error::UnionHoldsLess { holds, largest } => write!(
+                f,
+                "the union lost material: it holds {holds:.6} mm³, less than its largest operand alone ({largest:.6} mm³)"
             ),
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
@@ -3445,6 +3459,14 @@ mod remedy_tests {
             (Error::EmptyRefuted { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::UnionLostMaterial { at: p }, REPORT),
+            // faces were lost or turned over: the kernel's fault
+            (
+                Error::UnionHoldsLess {
+                    holds: 0.0,
+                    largest: 1.0,
+                },
+                REPORT,
+            ),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
             (Error::NotSolid, None),

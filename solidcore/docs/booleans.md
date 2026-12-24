@@ -67,7 +67,9 @@ level by level; two solids of a pair that are proved apart are put side by side 
 intersected (`boolean/apart.rs`): every shell's certified box lies farther than their intersection
 tolerance from every shell box of the other, so a boolean would pair none of their faces, and
 the second operand's topology is copied into the first (`MergeBrep`) with the boolean's operand
-preparation and union tail.
+preparation and union tail. A union of two solids of the list, one with a ball's face, that holds
+less volume than the larger of them lost material: the list is refused there, before the next level
+takes it for an operand (`Largest`, ops `Error::UnionHoldsLess`).
 
 **Out**, each with its own page:
 - Surface/surface intersection, its curves and their certification: [ssi.md](ssi.md).

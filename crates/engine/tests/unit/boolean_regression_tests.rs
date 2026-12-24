@@ -8076,6 +8076,10 @@ fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
         ("two pieces", include_str!("../../../../examples/regressions/ball_pieces_join_1.json"), 120.0_f64),
         ("two pieces turned otherwise", include_str!("../../../../examples/regressions/ball_pieces_join_2.json"), 120.0),
         ("three pieces", include_str!("../../../../examples/regressions/ball_pieces_join_3.json"), 6.0),
+        // #38366: the first and the last piece lack the same quarter, and the join came back as one
+        // of them alone, three quarters of the ball: as large as the largest piece
+        ("three pieces, two less the same quarter", include_str!("../../../../examples/regressions/ball_pieces_join_4.json"), 300.0),
+        ("three smaller pieces, two less the same quarter", include_str!("../../../../examples/regressions/ball_pieces_join_5.json"), 25.0),
     ] {
         let script: Value = serde_json::from_str(script).unwrap();
         let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
