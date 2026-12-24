@@ -2359,6 +2359,18 @@ pub(crate) fn flat_sheet(s: &Session, body: Option<&str>, cmd: &str) -> Result<s
     Ok(at_design_rigor(s, || sk.shown()))
 }
 
+/// The perforation holes of the sheet metal body `body` in the flat [`flat_reply`] gives, each as its centre
+/// and radius, as `sheet.export_dxf` draws them: the reply only counts them. Refused when `flat_reply` is.
+pub(crate) fn flat_perforation(s: &Session, body: Option<&str>, cmd: &str) -> Result<Vec<(Vec2, f64)>> {
+    let st = s.model.state();
+    let sk = sheet_named(&st, body, cmd)?;
+    sk.flat_matches_body()?;
+    if sk.perforations.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(at_design_rigor(s, || sk.shown().perforation_circles()))
+}
+
 /// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
 /// one), each as its feature and copy, in its order, without working out the rest of the flat (its outlines,
 /// bends, pockets, perforations and beads), which a drawing view's panel asks for on every frame. Refused
@@ -2545,7 +2557,7 @@ fn surface_dxf_at(
         regions: sk.regions.clone(),
         pockets: sk.pockets.clone(),
         letters: sheet::Letters::of(&sk.labels),
-        perforation: sk.perforations.iter().flat_map(|p| sk.perforation_holes(p).into_iter().map(|c| (c, p.diameter / 2.0))).collect(),
+        perforation: sk.perforation_circles(),
         bends: sk.bend_infos(),
         rolls: sk.roll_lines.iter().map(|l| (l.start, l.end)).collect(),
         slits: sk.slits.iter().map(|[a, b]| (*a, *b)).collect(),
