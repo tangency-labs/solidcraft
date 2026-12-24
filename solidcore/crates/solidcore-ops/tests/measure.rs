@@ -541,6 +541,20 @@ fn surface_distances_to_a_cylinder_are_its_closed_form() {
             "{p:?}: {d}, not {want}"
         );
     }
+    // with a slack, points along a face are followed from one to the next: across the top end and
+    // off it past its round edge, still over the square its plane is made on
+    let mut points: Vec<[f64; 3]> = (0..12).map(|i| [f64::from(i) * 0.5, 0.0, 4.0]).collect();
+    points.extend([[5.0, 5.0, 4.0], [4.0, 4.0, 4.0], [4.0, 4.0, 4.5]]);
+    let got = b.surface_distances(&order, &points, 1e-6).unwrap();
+    for (p, d) in points.iter().zip(&got) {
+        let past = (p[0].hypot(p[1]) - 6.0).max(0.0);
+        let want = past.hypot(p[2] - 4.0);
+        let d = d.unwrap();
+        assert!(
+            (-1e-9..=1e-6).contains(&(d - want)),
+            "{p:?}: {d}, not {want}"
+        );
+    }
     assert!(b.surface_distances(&order, &[], 0.0).unwrap().is_empty());
     let argument = |r: Result<Vec<Option<f64>>, Error>| matches!(r, Err(Error::Argument));
     for slack in [-1.0, f64::NAN, f64::INFINITY] {
