@@ -270,6 +270,14 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
     }
     let derived_from: BTreeMap<u64, u64> =
         named("SHAPE_ASPECT_DERIVING_RELATIONSHIP").filter_map(|(_, r)| Some((ref_at(r, 2)?, ref_at(r, 3)?))).collect();
+    // The groups with members, found once: many tolerances can share one feature. A group can name
+    // faces of its own beside its members': never only a part of it.
+    let is_member = |id: &u64| ex.get(*id).is_some_and(|m| !m.has("DATUM"));
+    let groups: BTreeSet<u64> = related
+        .iter()
+        .filter(|(id, all)| ex.get(**id).is_some_and(|a| a.records.iter().any(|r| is_group(&r.name))) && all.iter().any(is_member))
+        .map(|(id, _)| *id)
+        .collect();
     let items = |aspect: u64| -> std::result::Result<Vec<PmiItem>, String> {
         let kind = ex.get(aspect).map(Entity::name).unwrap_or("");
         if kind == "CENTRE_OF_SYMMETRY" {
@@ -281,9 +289,7 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
                 _ => Err("a centre of symmetry not derived from one face".into()),
             };
         }
-        // A group can name faces of its own beside its members': never only a part of it.
-        let members = related.get(&aspect).into_iter().flatten().any(|m| ex.get(*m).is_some_and(|m| !m.has("DATUM")));
-        if members && ex.get(aspect).is_some_and(|a| a.records.iter().any(|r| is_group(&r.name))) {
+        if groups.contains(&aspect) {
             return Err(format!("#{aspect} is a group of other features, which are not read yet"));
         }
         let list = usages.get(&aspect).ok_or_else(|| format!("#{aspect} names no face, edge or vertex"))?;
@@ -353,6 +359,31 @@ fn is_group(entity: &str) -> bool {
     )
 }
 
+/// Whether this is a drawn callout: `DRAUGHTING_CALLOUT` or one of its subtypes, which all hold
+/// their annotations in the same attribute.
+fn is_callout(entity: &str) -> bool {
+    matches!(
+        entity,
+        "DRAUGHTING_CALLOUT"
+            | "ANGULAR_DIMENSION"
+            | "CURVE_DIMENSION"
+            | "DATUM_FEATURE_CALLOUT"
+            | "DATUM_TARGET_CALLOUT"
+            | "DIAMETER_DIMENSION"
+            | "DIMENSION_CURVE_DIRECTED_CALLOUT"
+            | "DRAUGHTING_ELEMENTS"
+            | "GEOMETRICAL_TOLERANCE_CALLOUT"
+            | "LEADER_DIRECTED_CALLOUT"
+            | "LEADER_DIRECTED_DIMENSION"
+            | "LINEAR_DIMENSION"
+            | "ORDINATE_DIMENSION"
+            | "PROJECTION_DIRECTED_CALLOUT"
+            | "RADIUS_DIMENSION"
+            | "STRUCTURED_DIMENSION_CALLOUT"
+            | "SURFACE_CONDITION_CALLOUT"
+    )
+}
+
 fn is_datum_target(e: &Entity) -> bool {
     e.has("DATUM_TARGET") || e.has("PLACED_DATUM_TARGET_FEATURE")
 }
@@ -414,7 +445,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                         }
                     }
                 }
-                "DRAUGHTING_CALLOUT" => {
+                kind if is_callout(kind) => {
                     let parts = r.params.iter().filter_map(Param::as_list).flatten().filter_map(Param::as_ref_id);
                     contents.entry(*id).or_default().extend(parts);
                     drawings.push(*id);
