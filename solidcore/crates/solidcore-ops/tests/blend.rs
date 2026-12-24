@@ -18239,11 +18239,6 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
         blend(&b, Blend::Round, &e, &[3.01], &[], Corners::Filled),
     ));
     let (b, e) = all(plate);
-    got.push((
-        "plate chamfer 3",
-        blend(&b, Blend::Chamfer, &e, &[3.0], &[], Corners::Filled),
-    ));
-    let (b, e) = all(plate);
     // box_edges lists the uprights third in each group of three
     let sizes: Vec<f64> = (0..12)
         .map(|i| if i % 3 == 2 { 2.0 } else { 3.0 })
@@ -18303,16 +18298,13 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
     // squareness check
     // and the swept turns the request's own
     // (the cube and the bar at half their width, refused here before, are the ball and the
-    // capsule: `a_cube_or_a_bar_rounded_at_half_its_width_is_a_ball_or_a_capsule`)
-    let want: [(&str, FitKind, Option<solidcore_ops::RoomReason>); 8] = [
+    // capsule: `a_cube_or_a_bar_rounded_at_half_its_width_is_a_ball_or_a_capsule`; the plate
+    // chamfered at half its thickness is the plate cut by the chamfers' planes:
+    // `every_edge_of_a_block_chamfered_at_half_its_least_side_is_cut_by_every_chamfer_plane`)
+    let want: [(&str, FitKind, Option<solidcore_ops::RoomReason>); 7] = [
         (
             "plate r 3.01",
             FitKind::Radius,
-            Some(solidcore_ops::RoomReason::FaceConsumed),
-        ),
-        (
-            "plate chamfer 3",
-            FitKind::Distance,
             Some(solidcore_ops::RoomReason::FaceConsumed),
         ),
         ("plate uprights r 2", FitKind::Radius, None),
@@ -18424,6 +18416,49 @@ fn a_cube_or_a_bar_rounded_at_half_its_width_is_a_ball_or_a_capsule() {
             assert!(
                 near.is_some(),
                 "{size:?} at {r}: the pole reaches the end face's centre"
+            );
+        }
+    }
+}
+
+/// Every edge of a block chamfered at half its least side takes the faces that side bounds whole:
+/// a cube 6 across at 3 keeps the rhombic dodecahedron `|x| + |y|, |y| + |z|, |z| + |x| <= 3`
+/// about its centre (each face shrunk to its centre, each corner where three chamfer planes
+/// meet), a 40 x 30 x 6 plate at 3 a sharp ridge round its middle. A chamfer of a straight edge
+/// between planes is the part cut by its plane, so the result is the block cut by all twelve.
+///
+/// Volume of `L x W x H` so cut at `d <= min / 2`: each edge's prism takes `d^2 / 2` along its
+/// length, `2 d^2 (L + W + H)` in all; within the `d` cube at each corner the three prisms
+/// overlap (inclusion-exclusion: `3 d^3 / 2 - 3 d^3 / 3 + d^3 / 4 = 3 d^3 / 4` taken, against
+/// the `3 d^3 / 2` the prisms count), giving back `3 d^3 / 4` at each of the 8 corners:
+/// `L W H - 2 d^2 (L + W + H) + 6 d^3`, 54 for the cube (the dodecahedron's `2 d^3`) and 5994
+/// for the plate. Main refused both as taking faces whole.
+#[test]
+fn every_edge_of_a_block_chamfered_at_half_its_least_side_is_cut_by_every_chamfer_plane() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let cut = |[l, w, h]: [f64; 3], d: f64| l * w * h - 2.0 * d * d * (l + w + h) + 6.0 * d.powi(3);
+    for (size, counts) in [
+        ([6.0, 6.0, 6.0], Some([12, 24, 14])),
+        ([40.0, 30.0, 6.0], None),
+    ] {
+        for d in [3.0, 3.0 * (1.0 - 1e-9), 3.0 * (1.0 + 1e-9)] {
+            let b = make_box([0.0; 3], size).unwrap();
+            let e = box_edges(&b, size);
+            let made = blend(&b, Blend::Chamfer, &e, &[d], &[], Corners::Filled)
+                .unwrap_or_else(|x| panic!("{size:?} at {d}: {x:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{size:?} at {d}"
+            );
+            assert_eq!(made.made.len(), 12, "{size:?} at {d}: a face per chamfer");
+            if let Some(counts) = counts {
+                assert_eq!(b.counts().unwrap(), counts, "{size:?} at {d}");
+            }
+            let want = cut(size, d.min(3.0));
+            assert!(
+                rel(volume(&b), want) < 1e-8,
+                "{size:?} at {d}: {} vs {want}",
+                volume(&b)
             );
         }
     }
@@ -37887,6 +37922,73 @@ fn blends_taking_a_polygon_top_whole_at_its_limit_build_its_ridge_or_apex() {
             );
         }
     }
+}
+
+/// The top edges of a block with one side that is no plane, chamfered at half its width: the side
+/// is one quadratic sheet, upright over the block's upper half and bending out by 3 below it.
+/// The chamfers touch only its upright part, so the exact answer is the plain block's ridge. The
+/// blend builds that, or refuses, the block as it was, and names a size that builds: main
+/// refuses it, naming 9.99.
+///
+/// Volume, `L x W x H` = 30 x 20 x 30 chamfered at `s`: `L W H`, and what the side bends out,
+/// `3 u^2` over the depth `(H / 2) u`, so `L H / 2` = 450; less the chamfers,
+/// `s^2 (L + W) - 4 s^3 / 3`: 14783.333 at `s = W / 2` = 10.
+#[test]
+fn chamfers_taking_a_top_whole_beside_a_side_that_is_no_plane_are_exact_or_name_a_size() {
+    let [l, w, h] = [30.0, 20.0, 30.0];
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let section = |y: f64| {
+        let side = Curve::Nurbs {
+            degree: 2,
+            points: vec![
+                [w, y, h, 1.0],
+                [w, y, 0.75 * h, 1.0],
+                [w, y, 0.25 * h, 1.0],
+                [w + 3.0, y, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        };
+        vec![
+            side,
+            line([w + 3.0, y, 0.0], [0.0, y, 0.0]),
+            line([0.0, y, 0.0], [0.0, y, h]),
+            line([0.0, y, h], [w, y, h]),
+        ]
+    };
+    // a loft keeps the side one face, where an extrusion parts it at the knot
+    let b = solidcore_ops::sweep::loft(&[section(0.0), section(l)], 1, true).unwrap();
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    assert!(rel(volume(&b), l * w * h + l * h / 2.0) < 1e-9);
+    let top = [
+        edge_at(&b, [w / 2.0, 0.0, h]),
+        edge_at(&b, [w, l / 2.0, h]),
+        edge_at(&b, [w / 2.0, l, h]),
+        edge_at(&b, [0.0, l / 2.0, h]),
+    ];
+    let block = l * w * h + l * h / 2.0;
+    let chamfered = |s: f64| block - s * s * (l + w) + 4.0 * s.powi(3) / 3.0;
+    let mut size = w / 2.0;
+    let mut counts = [9, 17, 10];
+    if let Err(e) = blend(&b, Blend::Chamfer, &top, &[size], &[], Corners::Filled) {
+        let Error::TooLarge {
+            size: named,
+            builds: true,
+            ..
+        } = e
+        else {
+            panic!("{e:?}")
+        };
+        assert!(named > 9.9 && named < size, "{named}");
+        assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+        assert!(rel(volume(&b), block) < 1e-9);
+        // a strip of the top is left at the size named
+        (size, counts) = (named, [10, 20, 12]);
+        blend(&b, Blend::Chamfer, &top, &[size], &[], Corners::Filled).unwrap();
+    }
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.counts().unwrap(), counts);
+    let want = chamfered(size);
+    assert!(rel(volume(&b), want) < 1e-8, "{} vs {want}", volume(&b));
 }
 
 /// The top edges of a block rounded at the radius that takes the top whole, half its width, and its
