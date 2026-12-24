@@ -19,8 +19,9 @@
 //! A concave edge's chamfer that lost one is made once more with the kernel keeping what stands
 //! in the fill ([`with_features_kept_in_fills`]): the boss stands out of it, the hole runs on up
 //! through it. Refused only where that does not build either, or still loses one. A round that
-//! lost one is refused. A chamfer higher than a tube with a blind bore covers the bore with it, as
-//! it always has, and the nick the bore's cut left in the face above. A pocket in the top of a
+//! lost one is refused. A chamfer higher than a tube with a blind bore covers the nick the bore's cut
+//! left in the face above, and the bore with it: a known fault, the bore should run on up through
+//! the chamfer (solidcraft#38840). A pocket in the top of a
 //! boss that stands out of a chamfer is kept.
 //!
 //! Watched are rounds of one size along each edge (constant radius, chord length, and
@@ -31,7 +32,9 @@
 use solidcore::blend::band_islands::{
     chord_radius, holds_more, islands_in_band, BandIsland, BandSize,
 };
-use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
+use solidcore::blend::fillet_executive::session::{
+    noting_narrow_rims, with_features_kept_in_fills,
+};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
 use solidcore::{Brep, Kernel};
@@ -235,41 +238,55 @@ pub(super) fn round_over<T>(
     // the round as before, on a fresh copy (the search above may have built trims on its own),
     // and how often the body had been opened to change when it was taken
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
-    let made = normal(&plain, &plain_order)?;
-    // a chamfer that covers a tube whole closes its bore with it, as it always has
-    let covers = if chamfer {
-        over(&plain, &watched)?
-    } else {
-        Vec::new()
-    };
+    // (what a blend thrown away again noted of its own is forgotten with it)
+    let mut covers = Vec::new();
+    let mut lost = None;
+    let made = noting_narrow_rims(|| {
+        let made = normal(&plain, &plain_order).map_err(Some)?;
+        // a chamfer that covers a tube whole closes a blind bore in it too: a known fault, the
+        // bore should run on up through it (solidcraft#38840)
+        if chamfer {
+            covers = over(&plain, &watched).map_err(Some)?;
+        }
+        lost = first_lost(&plain, &watched, &covered(&covers)).map_err(Some)?;
+        if lost.is_some() {
+            return Err(None);
+        }
+        Ok(made)
+    });
     let closed = &covered(&covers);
-    let Some(lost) = first_lost(&plain, &watched, closed)? else {
-        return install(body, &plain, seen, made);
+    let lost = match (made, lost) {
+        (Ok(made), _) => return install(body, &plain, seen, made),
+        (Err(Some(e)), _) => return Err(e),
+        (Err(None), Some(lost)) => lost,
+        (Err(None), None) => return Ok(None),
     };
     // the blend once more with what stands in a fill kept: only what the blend above loses gets
     // here, so nothing it builds right is made another way
     if chamfer && watched.probes.iter().any(|w| w.fills) {
         let (kept, kept_order, seen) = body.copy_counted_with_order(&order)?;
-        match with_features_kept_in_fills(|| normal(&kept, &kept_order)) {
-            Ok(made) => {
-                // what the blend covers it covers still: the kernel leaves the space over a pin
-                // or a tube that stands lower than the fill empty
-                let still = over(&kept, &watched)?;
-                let opened =
-                    covers
-                        .iter()
-                        .flatten()
-                        .zip(still.iter().flatten())
-                        .any(|(was, now)| {
-                            *was == Some(PointClass::Inside) && *now == Some(PointClass::Outside)
-                        });
-                if !opened && first_lost(&kept, &watched, closed)?.is_none() {
-                    return install(body, &kept, seen, made);
-                }
+        let made = noting_narrow_rims(|| {
+            let made = with_features_kept_in_fills(|| normal(&kept, &kept_order)).map_err(Some)?;
+            // what the blend covers it covers still: the kernel leaves the space over a pin
+            // or a tube that stands lower than the fill empty
+            let still = over(&kept, &watched).map_err(Some)?;
+            let opened = covers
+                .iter()
+                .flatten()
+                .zip(still.iter().flatten())
+                .any(|(was, now)| {
+                    *was == Some(PointClass::Inside) && *now == Some(PointClass::Outside)
+                });
+            if opened || first_lost(&kept, &watched, closed).map_err(Some)?.is_some() {
+                return Err(None);
             }
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                return Err(e);
-            }
+            Ok(made)
+        });
+        match made {
+            Ok(made) => return install(body, &kept, seen, made),
+            Err(Some(
+                e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+            )) => return Err(e),
             // the loss is the refusal, not why it could not be kept
             Err(_) => {}
         }

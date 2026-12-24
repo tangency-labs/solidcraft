@@ -204,6 +204,7 @@ fn a_chamfer_over_a_tapered_hole_under_a_leaning_wall_keeps_it() {
 
 /// A tube of radius 0.4 standing 0.2 out of the block 1 from the wall, its bore of radius 0.2 closed
 /// 5 down, under a chamfer that is 1.5 high there: covered whole, bore and all, as before #36808.
+/// That the bore is filled is a known fault (#38840), and this volume is not the right part's.
 /// Taken for a hole to keep, the tube left an empty space of its own width up through the chamfer.
 #[test]
 fn a_chamfer_covers_a_tube_lower_than_it() {
@@ -215,6 +216,31 @@ fn a_chamfer_covers_a_tube_lower_than_it() {
     run(&mut s, "solid.chamfer", json!({"edges": [[5, -10, 12]], "distance": 2.5}));
     let added = volume(&mut s) - plain;
     assert!((added - 0.5 * 2.5 * 2.5 * 20.0).abs() < 1e-6, "{added}");
+}
+
+/// A tube of radius 0.5 standing 1.2 out of the block 1 from the wall, its bore of radius 0.25 closed
+/// 5 down, under a chamfer of 2.5 that covers the bore's mouth but not the far side of the tube's top.
+/// That side stays, and the bore runs on up through the chamfer to its flat, 1.5 high at the bore's
+/// axis: 9061.2328. 0.70.0 cut the side off and filled the bore, with no message: 9062.5.
+#[test]
+fn a_chamfer_over_part_of_a_tube_keeps_its_top_and_its_blind_bore() {
+    let mut s = Session::default();
+    block(&mut s, 0.0, "B");
+    let plain = volume(&mut s);
+    run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 3.2, "base": [10, -11, 10], "axis": [0, 0, 1], "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.25, "height": 40, "base": [10, -11, 7], "axis": [0, 0, 1], "operation": "cut"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[5, -10, 12]], "distance": 2.5}));
+    // the tube's top over the chamfer: `t` high at 1.3 + `t` from the wall, to the tube's side at 1.5
+    let strips = 20_000_u32;
+    let wide = 0.2 / f64::from(strips);
+    let side: f64 = (0..strips)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * wide;
+            2.0 * (0.25 - (0.3 + t) * (0.3 + t)).sqrt() * t * wide
+        })
+        .sum();
+    let (built, expected) = (volume(&mut s), plain + 0.5 * 2.5 * 2.5 * 20.0 - PI * 0.0625 * 6.5 + side);
+    assert!((built - expected).abs() < 1e-5, "{built} against {expected}");
 }
 
 /// #36808: a chamfer 3 by 1 over a blind hole under a wall that leans 30° over the floor, which
