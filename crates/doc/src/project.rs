@@ -1864,11 +1864,12 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
             let pieces = match ss.sketch.curve_index(curve) {
                 Some(ci) => sketch_curves(ss, ci),
-                // A 3D curve of that sketch (a wire): its exact pieces.
+                // A 3D curve of that sketch (a wire): its stored exact pieces, else those of the curve
+                // drawn (a line, an arc or a spline).
                 None => {
                     let wi = ss.sketch.wire_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
                     let wire = ss.sketch.wires.get(wi).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
-                    if wire.exact.is_empty() { wire.control_curve().into_iter().collect() } else { wire.exact.clone() }
+                    if wire.exact.is_empty() { wire_exact_curves(wire)? } else { wire.exact.clone() }
                 }
             };
             if pieces.is_empty() {
