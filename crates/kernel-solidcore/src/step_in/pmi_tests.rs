@@ -417,10 +417,10 @@ fn a_datum_feature_in_a_combined_record_is_read_or_listed_by_its_letter() {
     let member = format!("#300=SHAPE_ASPECT_RELATIONSHIP('','',#214,#226);\n{END}");
     let group = edited(&[(feature, combined), (END, &member)]);
     assert_eq!(group.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["B"]);
-    assert_eq!(group.not_read, ["datum A: #214 is a group of other features, which are not read yet"]);
+    assert_eq!(group.not_read, ["datum A: it is on 2 faces, and SolidCraft can't keep more than one yet"]);
 
     let faceless = edited(&[(feature, combined), ("#215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#214,#211,#208);", "")]);
-    assert_eq!(faceless.not_read, ["datum A: #214 names no face, edge or vertex"]);
+    assert_eq!(faceless.not_read, ["datum A: #214 is a group with no members"]);
     // As one record with a size: the datum reads, and the size has a line of its own.
     let sized = "#214=(DATUM_FEATURE()DIMENSIONAL_SIZE(#214,'diameter')DIMENSIONAL_SIZE_WITH_DATUM_FEATURE()SHAPE_ASPECT('A','',#17,.T.));";
     let sized = edited(&[(feature, sized)]);
@@ -428,6 +428,225 @@ fn a_datum_feature_in_a_combined_record_is_read_or_listed_by_its_letter() {
     assert_eq!(sized.not_read, ["dimension #214 (datum A): a dimension of this kind is not read yet"]);
     let unnamed = edited(&[(feature, "#214=DATUM_FEATURE('','',#17,.T.);"), ("#217=SHAPE_ASPECT_RELATIONSHIP('','',#214,#216);", "")]);
     assert_eq!(unnamed.not_read, ["datum feature #214: it has no datum letters"]);
+}
+
+/// F1's feature, and what names its face (the block's bottom, `#208`, which datum A is on too).
+const FEATURE: &str = "#222=SHAPE_ASPECT('','',#17,.T.);";
+const USAGE: &str = "#223=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#222,#211,#208);";
+
+/// F1's feature as a group of `kind` with one member per item of `on` (`#208`, or a set of them),
+/// each a shape aspect of its own.
+fn group(kind: &str, on: &[&str]) -> (String, String) {
+    let members: Vec<String> = (300..)
+        .step_by(3)
+        .zip(on)
+        .map(|(id, item)| {
+            let usage = if item.starts_with('#') { "GEOMETRIC_ITEM_SPECIFIC_USAGE" } else { "ITEM_IDENTIFIED_REPRESENTATION_USAGE" };
+            format!(
+                "#{id}=SHAPE_ASPECT('','',#17,.T.);\n#{}={usage}('','',#{id},#211,{item});\n#{}=SHAPE_ASPECT_RELATIONSHIP('','',#222,#{id});",
+                id + 1,
+                id + 2
+            )
+        })
+        .collect();
+    (format!("#222={kind}('','',#17,.T.);"), members.join("\n"))
+}
+
+/// #36561: a tolerance on a group with one feature is on that feature's face, through as many
+/// groups as the file has, and however the usage names it.
+#[test]
+fn a_tolerance_on_a_group_is_followed_to_its_members_face() {
+    let sample = edited(&[]);
+    let on = |kind: &str, item: &str| {
+        let (feature, members) = group(kind, &[item]);
+        edited(&[(FEATURE, &feature), (USAGE, &members)])
+    };
+    for kind in ["COMPOSITE_SHAPE_ASPECT", "COMPOSITE_GROUP_SHAPE_ASPECT", "CONTINUOUS_SHAPE_ASPECT"] {
+        assert_eq!(on(kind, "#208"), sample, "{kind}");
+    }
+    let (feature, member) = group("COMPOSITE_GROUP_SHAPE_ASPECT", &["#208"]);
+    let nested = member
+        .replace(
+            "#300=SHAPE_ASPECT(",
+            "#310=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);\n#311=SHAPE_ASPECT_RELATIONSHIP('','',#310,#300);\n#300=SHAPE_ASPECT(",
+        )
+        .replace("#222,#300", "#222,#310");
+    assert_eq!(edited(&[(FEATURE, &feature), (USAGE, &nested)]), sample, "a group in a group");
+
+    for item in ["#208", "SET_REPRESENTATION_ITEM((#208))", "SET_REPRESENTATION_ITEM(#208)", "LIST_REPRESENTATION_ITEM((#208))"] {
+        let usage = format!("#223=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#211,{item});");
+        assert_eq!(edited(&[(USAGE, &usage)]), sample, "{item}");
+    }
+    // As one record of several, beside a callout's link to the same feature, which names no face.
+    let combined = "#223=(GEOMETRIC_ITEM_SPECIFIC_USAGE()ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#211,#208));\n#300=(DRAUGHTING_MODEL_ITEM_ASSOCIATION()ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#301,#302));";
+    assert_eq!(edited(&[(USAGE, combined)]), sample);
+}
+
+/// #36561: a tolerance or a datum on several faces is listed with their number, never put on the
+/// first of them, whichever way the file names them.
+#[test]
+fn a_tolerance_or_a_datum_on_several_faces_is_listed_with_their_number() {
+    let several = |n: usize, of: &str| format!("it is on {n} {of}, and SolidCraft can't keep more than one yet");
+    let around = |n: &str| format!("it is all around {n}, which SolidCraft can't keep yet");
+    let set = "SET_REPRESENTATION_ITEM((#201,#165))";
+    let cases = [
+        ("COMPOSITE_SHAPE_ASPECT", vec!["#208", "#201"], several(2, "faces")),
+        ("COMPOSITE_GROUP_SHAPE_ASPECT", vec!["#208", set, "#98"], several(4, "faces")),
+        ("ALL_AROUND_SHAPE_ASPECT", vec!["#201", "#165", "#187"], around("3 faces")),
+        ("ALL_AROUND_SHAPE_ASPECT", vec!["#98"], around("1 face")),
+        ("COMPOSITE_SHAPE_ASPECT", vec!["#137", "#94"], several(2, "edges")),
+        ("COMPOSITE_SHAPE_ASPECT", vec!["#208", "#137"], several(2, "items")),
+    ];
+    for (kind, on, why) in cases {
+        let (feature, members) = group(kind, &on);
+        let read = edited(&[(FEATURE, &feature), (USAGE, &members)]);
+        assert_eq!(tolerance_names(&read), ["F2", "F3", "F4"], "{kind} {on:?}");
+        assert_eq!(read.not_read, [format!("tolerance `F1` (#225): {why}")], "{kind} {on:?}");
+    }
+    // One feature of two faces, in one usage or in two.
+    let one = edited(&[(USAGE, "#223=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#211,SET_REPRESENTATION_ITEM((#208,#201)));")]);
+    let two = edited(&[(USAGE, &format!("{USAGE}\n#300=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#222,#211,#201);"))]);
+    for read in [one, two] {
+        assert_eq!(read.not_read, [format!("tolerance `F1` (#225): {}", several(2, "faces"))]);
+    }
+    let usage = "#215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#214,#211,#208);";
+    let datum = edited(&[(usage, "#215=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#214,#211,SET_REPRESENTATION_ITEM((#208,#142)));")]);
+    assert_eq!(datum.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert_eq!(datum.not_read, [format!("datum A: {}", several(2, "faces"))]);
+}
+
+/// #36561: a datum feature's face can be its own, a member's or a group's (CAx-IF PMI practice
+/// 4.1, 6.5.2), and its letter comes from its datum whichever of the two names the other.
+#[test]
+fn a_datum_reads_through_its_members_and_from_both_ends_of_its_link() {
+    let sample = edited(&[]);
+    let usage = "#215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#214,#211,#208);";
+    let member = "#300=SHAPE_ASPECT('','',#17,.T.);\n#301=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#300,#211,#208);\n";
+    let direct = format!("{member}#302=SHAPE_ASPECT_RELATIONSHIP('','datum feature',#214,#300);");
+    let grouped = format!(
+        "{member}#302=COMPOSITE_GROUP_SHAPE_ASPECT('','multiple elements',#17,.T.);\n#303=SHAPE_ASPECT_RELATIONSHIP('','',#302,#300);\n#304=SHAPE_ASPECT_RELATIONSHIP('','',#214,#302);"
+    );
+    for records in [direct, grouped] {
+        assert_eq!(edited(&[(usage, &records)]), sample, "{records}");
+    }
+    // The feature's own name is another letter: only its datum gives the right one.
+    let (feature, renamed) = ("#214=DATUM_FEATURE('A','',#17,.T.);", "#214=DATUM_FEATURE('X','',#17,.T.);");
+    let (link, turned) = ("#217=SHAPE_ASPECT_RELATIONSHIP('','',#214,#216);", "#217=SHAPE_ASPECT_RELATIONSHIP('','',#216,#214);");
+    assert_eq!(edited(&[(feature, renamed)]), sample);
+    assert_eq!(edited(&[(feature, renamed), (link, turned)]), sample);
+}
+
+/// #36561: a member named twice is one feature, as is a face two members share.
+#[test]
+fn a_member_or_a_face_named_twice_counts_once() {
+    let sample = edited(&[]);
+    let (feature, member) = group("COMPOSITE_GROUP_SHAPE_ASPECT", &["#208"]);
+    let twice = format!("{member}\n#310=SHAPE_ASPECT_RELATIONSHIP('','',#222,#300);");
+    assert_eq!(edited(&[(FEATURE, &feature), (USAGE, &twice)]), sample, "the member twice");
+    let (feature, members) = group("COMPOSITE_GROUP_SHAPE_ASPECT", &["#208", "SET_REPRESENTATION_ITEM((#208,#208))"]);
+    assert_eq!(edited(&[(FEATURE, &feature), (USAGE, &members)]), sample, "the face three times");
+}
+
+/// #36561: a group with no members, or a member with no face, is listed: the rest of the group
+/// alone would be less than the file asks for.
+#[test]
+fn an_empty_group_or_member_is_listed() {
+    let empty = edited(&[(FEATURE, "#222=COMPOSITE_GROUP_SHAPE_ASPECT('','multiple elements',#17,.T.);"), (USAGE, "")]);
+    assert_eq!(empty.not_read, ["tolerance `F1` (#225): #222 is a group with no members"]);
+    let (feature, members) = group("COMPOSITE_SHAPE_ASPECT", &["#208"]);
+    let more =
+        |record: &str| edited(&[(FEATURE, &feature), (USAGE, &format!("{members}\n#311=SHAPE_ASPECT_RELATIONSHIP('','',#222,#310);\n{record}"))]);
+    assert_eq!(more("#310=SHAPE_ASPECT('','',#17,.T.);").not_read, ["tolerance `F1` (#225): #310 names no face, edge or vertex"]);
+    assert_eq!(more("").not_read, ["tolerance `F1` (#225): #310 names no face, edge or vertex"], "a member the file does not have");
+    let set = edited(&[(USAGE, "#223=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#211,SET_REPRESENTATION_ITEM((#208,$)));")]);
+    assert_eq!(set.not_read, ["tolerance `F1` (#225): #0 is a missing entity (not a face, edge or vertex)"]);
+    let between = edited(&[(FEATURE, "#222=BETWEEN_SHAPE_ASPECT('','',#17,.T.);")]);
+    assert_eq!(between.not_read, ["tolerance `F1` (#225): #222 runs between two ends, which are not read yet"]);
+}
+
+/// #36561: a group that comes back to itself, and one too large or too deep to follow, end in a
+/// line.
+#[test]
+fn a_group_in_a_circle_or_too_large_is_listed() {
+    let group = |id: usize, member: usize| {
+        format!("#{id}=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);\n#{}=SHAPE_ASPECT_RELATIONSHIP('','',#{id},#{member});\n", id + 1)
+    };
+    let feature = "#222=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);";
+    let link = |to: usize| format!("{USAGE}\n#299=SHAPE_ASPECT_RELATIONSHIP('','',#222,#{to});\n");
+    let itself = edited(&[(FEATURE, feature), (USAGE, &link(222))]);
+    let circle = edited(&[(FEATURE, feature), (USAGE, &(link(300) + &group(300, 302) + &group(302, 222)))]);
+    for read in [itself, circle] {
+        assert_eq!(read.not_read, ["tolerance `F1` (#225): #222 is a group that is a member of itself"]);
+    }
+    let deep: String = (0..40).map(|i| group(300 + 2 * i, 302 + 2 * i)).collect();
+    let members: String = (1000..6000)
+        .map(|i| format!("#{i}=SHAPE_ASPECT('','',#17,.T.);\n#{}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{i},#211,#208);\n#{}=SHAPE_ASPECT_RELATIONSHIP('','',#222,#{i});\n", i + 10_000, i + 20_000))
+        .collect();
+    for records in [link(300) + &deep, format!("{USAGE}\n{members}")] {
+        let read = edited(&[(FEATURE, feature), (USAGE, &records)]);
+        let [line] = read.not_read.as_slice() else { panic!("one line: {:?}", read.not_read) };
+        assert!(line.starts_with("tolerance `F1` (#225): #") && line.ends_with(" has too many members or levels to follow"), "{line}");
+    }
+}
+
+/// #36561: a large group is followed once however many tolerances are on it, and a file whose
+/// groups all share it is followed so far and no further: every tolerance is read or listed.
+#[test]
+fn many_tolerances_on_large_groups_are_each_read_or_listed() {
+    let member = |i: usize| {
+        let (usage, link) = (i + 10_000, i + 20_000);
+        format!(
+            "#{i}=SHAPE_ASPECT('','',#17,.T.);\n#{usage}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{i},#211,#208);\n#{link}=SHAPE_ASPECT_RELATIONSHIP('','',#222,#{i});\n"
+        )
+    };
+    let shared = |i: usize| format!("#{i}=FLATNESS_TOLERANCE('shared','',#224,#222);\n");
+    let own = |i: usize| {
+        let (link, tolerance) = (i + 10_000, i + 20_000);
+        format!(
+            "#{i}=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);\n#{link}=SHAPE_ASPECT_RELATIONSHIP('','',#{i},#222);\n#{tolerance}=FLATNESS_TOLERANCE('own','',#224,#{i});\n"
+        )
+    };
+    let records: String = (1000..5000).map(member).chain((40_000..43_000).map(shared)).chain((50_000..50_600).map(own)).collect();
+    let read = edited(&[(FEATURE, "#222=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);"), (USAGE, &records)]);
+    let named = |name: &str| tolerance_names(&read).iter().filter(|n| **n == name).count();
+    assert_eq!(named("shared"), 3000);
+    let (own, listed) = (named("own"), read.not_read.iter().filter(|l| l.starts_with("tolerance `own` (#")).count());
+    assert!(own > 0 && listed > 0 && own + listed == 600, "{own} read, {listed} listed");
+}
+
+/// #36561: a size on a pattern keeps each feature with all its faces (a bore of two halves is
+/// one), and a size with a datum on several faces lists that datum.
+#[test]
+fn a_size_on_a_group_keeps_its_features_apart() {
+    let value = "#320=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#321,#322);\n#322=SHAPE_DIMENSION_REPRESENTATION('',(#323),#211);\n#323=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(6.),#5)REPRESENTATION_ITEM('nominal value'));";
+    let size = "#321=DIMENSIONAL_SIZE(#222,'diameter');";
+    let on = |kind: &str, items: &[&str], more: &str| {
+        let (feature, members) = group(kind, items);
+        edited(&[(FEATURE, &feature), (USAGE, &format!("{members}\n{value}\n{size}\n{more}"))])
+    };
+    let faces = |read: &ReadPmi| match &read.pmi.dimensions[0].measured {
+        PmiMeasured::PatternSize { features, .. } => features.iter().map(Vec::len).collect::<Vec<_>>(),
+        PmiMeasured::Size { items, .. } => vec![items.len()],
+        other => panic!("a size: {other:?}"),
+    };
+    let halves = ["SET_REPRESENTATION_ITEM((#208,#201))", "SET_REPRESENTATION_ITEM((#165,#187))"];
+    assert_eq!(faces(&on("COMPOSITE_GROUP_SHAPE_ASPECT", &halves, "")), [2, 2]);
+    assert_eq!(faces(&on("COMPOSITE_GROUP_SHAPE_ASPECT", &halves, "#330=SHAPE_ASPECT_RELATIONSHIP('','',#222,#300);")), [2, 2], "the first twice");
+    assert_eq!(faces(&on("COMPOSITE_SHAPE_ASPECT", &["#208", "#201"], "")), [2]);
+    let distance = on("COMPOSITE_GROUP_SHAPE_ASPECT", &halves, "#331=DIMENSIONAL_LOCATION('linear distance','',#222,#226);");
+    assert!(
+        distance.not_read.iter().any(|l| l == "dimension #331: a location of several features at once is not read yet"),
+        "{:?}",
+        distance.not_read
+    );
+
+    let records = format!(
+        "{}\n#330=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#321,#211,SET_REPRESENTATION_ITEM((#98,#187)));\n#331=DATUM('','',#17,.F.,'C');\n#332=SHAPE_ASPECT_RELATIONSHIP('','',#321,#331);\n#321=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('','',#17,.T.,#321,'diameter');\n{END}",
+        value
+    );
+    let sized = edited(&[(END, &records)]);
+    assert_eq!((faces(&sized), &sized.pmi.dimensions[0].datum), (vec![2], &None));
+    assert_eq!(sized.not_read, ["datum C: it is on 2 faces, and SolidCraft can't keep more than one yet"]);
 }
 
 /// #38934: datum targets, the dimension kinds the reader does not read, text notes and callouts
@@ -530,6 +749,11 @@ fn damaged_pmi_records_never_panic() {
         "DATUM_SYSTEM",
         "DATUM_REFERENCE_COMPARTMENT",
         "SHAPE_ASPECT_RELATIONSHIP",
+        "COMPOSITE_SHAPE_ASPECT",
+        "COMPOSITE_GROUP_SHAPE_ASPECT",
+        "ALL_AROUND_SHAPE_ASPECT",
+        "GEOMETRIC_ITEM_SPECIFIC_USAGE",
+        "ITEM_IDENTIFIED_REPRESENTATION_USAGE",
         "ANGULAR_SIZE",
         "DIMENSIONAL_SIZE",
         "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE",
