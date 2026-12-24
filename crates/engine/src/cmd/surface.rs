@@ -64,7 +64,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_stitch")
         .contract(&STITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet)", feature_common_doc!())),
+        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); stays_surface?: bool (default false: a result whose shells close is a solid; true keeps it a closed surface body until a Stitch without it)", feature_common_doc!())),
     CommandSpec::new("surface.thicken", "Thicken", crate::checked!("surface.thicken", thicken)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_thicken")
@@ -106,7 +106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors? (as solid.loft; sketch sections, both ends g0: planar ones, and open ones drawn in 3D sketches, those without rails; closed sections with a 3D sketch curve take none yet; on open sections each connector also splits the sections into strips that pair), leave? (as solid.loft; planar sketch sections only, both ends g0); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact, and so is a loft with connectors, which is never blended); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
+        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; a planar sketch's open curves are taken only where `curves` lists them, its closed profile by default; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors? (as solid.loft; sketch sections, both ends g0: planar ones, and open ones drawn in 3D sketches, those without rails; closed sections with a 3D sketch curve take none yet; on open sections each connector also splits the sections into strips that pair), leave? (as solid.loft; planar sketch sections only, both ends g0); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact, and so is a loft with connectors, which is never blended); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -1453,10 +1453,23 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
     let allow_open = bool_(p, "allow_open").unwrap_or(false);
+    // Unlike the operations that build a surface, Stitch makes a solid of a result that closes
+    // unless asked to keep it a surface body.
+    let stays_surface = match p.get("stays_surface") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`stays_surface` must be true or false"))?,
+    };
     add_feature(
         s,
         p,
-        FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), body_features, tolerance, allow_open, form_seam: None },
+        FeatureKind::Stitch {
+            bodies: bodies.into_iter().map(BodyName).collect(),
+            body_features,
+            tolerance,
+            allow_open,
+            stays_surface,
+            form_seam: None,
+        },
     )
 }
 
@@ -5020,6 +5033,70 @@ mod tests {
         check(&cold);
         run(&mut cold, "timeline.redefine", json!({"feature":"Join", "command":"surface.stitch", "params":{"bodies":["A","B"], "allow_open":false}}));
         assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some("Stitch result `A` remains open (boundary edges: 6)."));
+    }
+
+    /// A 20 mm square tube's four walls and its two end patches close a cube. Sewn with
+    /// `stays_surface`, they stay one closed surface body: 6 faces, 4 · 400 + 2 · 400 = 2400 in
+    /// area, no volume, through reopening and a redefine that leaves the option out. Without it,
+    /// or by a later Stitch of the closed body, they are the cube's solid, 20³ = 8000.
+    #[test]
+    fn stitch_keeps_a_closed_result_a_surface_body_when_asked() {
+        let build = |stitch: Value| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "W"}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "B"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "T"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "T", "body_name": "Top"}));
+            let reply = run(&mut s, "surface.stitch", stitch);
+            assert!(reply["warning"].is_null(), "{reply}");
+            s
+        };
+        let surface = |s: &mut Session| {
+            {
+                let st = s.world_state().unwrap();
+                assert_eq!(st.bodies.len(), 1);
+                let b = st.body("W").unwrap();
+                assert_eq!((b.is_surface(), b.is_closed_sheet(), b.is_closed()), (true, true, false));
+                assert_eq!((b.body.face_count(), b.body.open_edge_count().unwrap()), (6, 0));
+            }
+            assert!((area(s, "W") - 2400.0).abs() < 2400.0 * 1e-9, "{}", area(s, "W"));
+            let measured = run(s, "inspect.measure", json!({"bodies": ["W"]}));
+            let r = &measured["bodies"][0];
+            assert_eq!((r["faces"].as_u64(), r["volume_mm3"].is_null()), (Some(6), true), "{r}");
+        };
+        let solid = |s: &Session| {
+            let st = s.world_state().unwrap();
+            let b = st.body("W").unwrap();
+            assert_eq!((b.is_surface(), b.is_closed()), (false, true));
+            assert!((volume(s, "W") - 8000.0).abs() < 8000.0 * 1e-9, "{}", volume(s, "W"));
+        };
+
+        let mut s = build(json!({"bodies": ["W", "B", "Top"], "stays_surface": true, "name": "Close"}));
+        surface(&mut s);
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        surface(&mut cold);
+        run(&mut cold, "timeline.redefine", json!({"feature": "Close", "command": "surface.stitch", "params": {"bodies": ["W", "B", "Top"]}}));
+        surface(&mut cold);
+        // A later Stitch of the closed surface body alone makes the solid.
+        run(&mut cold, "surface.stitch", json!({"bodies": ["W"]}));
+        solid(&cold);
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Close", "command": "surface.stitch", "params": {"bodies": ["W", "B", "Top"], "stays_surface": false}}),
+        );
+        solid(&s);
+
+        // Left out, the closed result is a solid, as it always was.
+        solid(&build(json!({"bodies": ["W", "B", "Top"]})));
+        let mut s = build(json!({"bodies": ["W"], "allow_open": true}));
+        let err = s.execute("surface.stitch", &json!({"bodies": ["W", "B", "Top"], "stays_surface": "yes"})).unwrap_err().to_string();
+        assert!(err.contains("stays_surface"), "{err}");
     }
 
     /// Open results still succeed, but the reply and timeline say how many boundaries remain.

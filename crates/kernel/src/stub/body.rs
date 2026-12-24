@@ -2972,6 +2972,7 @@ mod tests {
         assert_eq!(crate::SEAM_ANGLE, solidcraft_kernel_api::op_values::SEAM_ANGLE);
         // A held body has no sweep for an Offset Face to lose, and no frame a thread starts on.
         assert_eq!(crate::sweep_face_count(&body), 0);
+        assert!(crate::extended_rounds(&body).is_empty());
         let axis = cad_geom::vec_geom::Vec3Geom::unit(Vec3::new(0.0, 0.0, 1.0)).unwrap();
         let bore = crate::CylinderFace { axis_point: o, axis, radius: 1.0, start: 0.0, end: 1.0, internal: true };
         assert_eq!(crate::cylinder_start_at(&body, o, &bore, |_| Some(0.0)), None);
