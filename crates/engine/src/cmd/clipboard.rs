@@ -230,6 +230,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         kind.remap_refs(&sketches, &names);
         let m = solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY));
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
+        // A Scale's point and directions go with the bodies it scales: with their copies, or
+        // nowhere when it is pasted without them.
+        let scaled = match &f.kind {
+            FeatureKind::Scale { bodies, body_features, .. } => s.model.state_before(f.id).scaled_body_maker(bodies, body_features),
+            _ => None,
+        };
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
         if let FeatureKind::Coil { axis_ref: Some(AxisRef::Model { geo: GeoRef::PlacedEdge { body, .. } }), .. } = &f.kind
@@ -397,10 +403,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift)?;
         }
-        if moved {
-            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
-                explicit_planes(plane);
-            }
+        if moved && let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
+            explicit_planes(plane);
+        }
+        if let Some(made) = scaled {
+            kind.transform_geometry_on_bodies(&m, copied_frames.get(&made).unwrap_or(&solidcraft_doc::IDENTITY));
+        } else if moved {
             kind.transform_geometry(&m);
         }
         // A cylinder Emboss finds its face only by the persistent name recorded when it was made
