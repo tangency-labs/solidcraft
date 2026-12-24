@@ -776,3 +776,80 @@ fn dialog_side_left_zero_size_viewport_does_not_panic() {
     h.frames(3);
     assert!(h.app.dialog.is_some());
 }
+
+/// With `dialog_side == "left"`, the Insert Part gallery opens at the same left edge as a
+/// command dialog beside the Browser, and dragging it to the right edge remembers Right.
+#[test]
+fn parts_gallery_opens_at_same_left_edge_as_command_dialog() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    let mut h = Harness::new();
+    h.app.preferences.dialog_side = "left".into();
+    h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    h.frames(6);
+
+    let browser = left_browser_rect(&h.app);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.frames(8);
+    let dialog_left = h.app.viewport.dialog_rect.unwrap().left();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+
+    crate::parts_gallery::open(&mut h.app);
+    h.frames(8);
+    let gallery_id = egui::Id::unique("sc_parts_gallery");
+    let gallery = h.ctx.memory(|m| m.area_rect(gallery_id)).expect("parts gallery rect");
+    assert!((gallery.left() - dialog_left).abs() < 2.0, "gallery {gallery:?} should match dialog left {dialog_left}");
+    assert!(gallery.left() >= browser.right() - 0.5, "gallery {gallery:?} clears Browser {browser:?}");
+
+    // Drag the gallery near the right viewport edge: preview appears and drop restores Right.
+    let vp = h.app.viewport.rect.unwrap();
+    let from = gallery;
+    let title = crate::scenario::handle_at("dialog:title").unwrap();
+    let end = title + (egui::pos2(vp.right() - from.width() - 20.0, from.top() + 30.0) - from.min);
+    h.call("ui.move", json!({"x": title.x, "y": title.y}));
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: title,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    h.frame();
+    for step in 1..=8 {
+        let p = title.lerp(end, step as f32 / 8.0);
+        h.app.synthetic.push(egui::Event::PointerMoved(p));
+        h.frame();
+    }
+    let preview = crate::scenario::rect_of("dialog:snap_preview").expect("right-edge snap preview while dragging gallery");
+    assert!((preview.right() - vp.right()).abs() <= 24.0, "gallery right preview hugs edge {vp:?}: {preview:?}");
+    release_pointer(&mut h, end);
+    assert_eq!(h.app.preferences.dialog_side, "", "dragging gallery to right edge restores default right side");
+}
+
+/// With `dialog_side == "left"`, `NavigatorPosition::TopLeft`, and the Browser hidden, a
+/// left-docked dialog starts below the top-left axis view instead of covering it.
+#[test]
+fn left_docked_dialog_clears_top_left_axis_view_when_browser_hidden() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = Harness::new();
+        h.call("ui.set", json!({"layout": mode}));
+        h.app.preferences.dialog_side = "left".into();
+        h.app.preferences.navigator_position = crate::prefs::NavigatorPosition::TopLeft;
+        h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+        h.frames(6);
+        h.app.run_panel_command("panel.close", &json!({"target": {"type": "instance", "id": "browser"}})).unwrap();
+        h.frames(6);
+        assert!(crate::shell::left_panels(&h.app).is_empty(), "{mode:?}: Browser should be hidden");
+
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        h.frames(8);
+        let axis = h.app.viewport.layout.as_ref().unwrap().axis_view;
+        let dialog = h.app.viewport.dialog_rect.unwrap();
+        assert!(axis.is_positive(), "{mode:?}: top-left axis view should be visible");
+        assert!(dialog.top() >= axis.bottom() - 0.5, "{mode:?}: dialog {dialog:?} should clear top-left axis view {axis:?}");
+        assert!(!dialog.shrink(0.5).intersects(axis), "{mode:?}: dialog {dialog:?} must not overlap axis view {axis:?}");
+    }
+}

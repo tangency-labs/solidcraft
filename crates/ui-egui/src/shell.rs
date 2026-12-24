@@ -348,7 +348,20 @@ pub(crate) fn dialog_max_width(side: crate::frame::Side, edge_x: f32, bounds: Re
 
 /// Top y-coordinate for command and floating dialogs governed by `dialog_side`.
 pub(crate) fn dialog_top(app: &SolveApp, viewport: Rect, bottom: f32, side: crate::frame::Side) -> f32 {
-    if side == crate::frame::Side::Left { tool_drag_rect(app, content_rect(app, viewport)).top() } else { panel_top(app, viewport, bottom, side) }
+    if side == crate::frame::Side::Left {
+        let base = tool_drag_rect(app, content_rect(app, viewport)).top();
+        let mut top = base;
+        if app.preferences.navigator_position == crate::prefs::NavigatorPosition::TopLeft
+            && let Some(axis) = app.viewport.layout.as_ref().map(|l| l.axis_view).filter(|r| r.is_positive() && r.is_finite())
+            && axis.right() > viewport.left()
+            && axis.left() < viewport.left() + crate::frame::DIALOG_MIN_W
+        {
+            top = top.max(axis.bottom());
+        }
+        top.min(bottom).min((bottom - 360.0).max(base))
+    } else {
+        panel_top(app, viewport, bottom, side)
+    }
 }
 
 /// Detect whether `dragged` lies within the snap zone beside the Browser (Left) or the view's
