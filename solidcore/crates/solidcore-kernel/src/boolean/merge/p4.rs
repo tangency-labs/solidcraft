@@ -140,6 +140,9 @@ pub struct ManifoldState {
     pub(crate) diagnose_empty: bool,
     /// Evidence saved before deleting the faces of a possibly empty result.
     pub(crate) empty_crossing: Option<BooleanFailure>,
+    /// With the intersection loop open, the last sector read off a common edge that the face
+    /// set's clear edges overruled ([`clear_edges_disagree`]).
+    overruled: Option<SectorConflict>,
 }
 
 impl Default for ManifoldState {
@@ -158,6 +161,7 @@ impl Default for ManifoldState {
             other_marks: Marks::default(),
             diagnose_empty: false,
             empty_crossing: None,
+            overruled: None,
         }
     }
 }
@@ -390,6 +394,10 @@ pub trait ManifoldIntersector {
         other: &mut Brep,
         attributes: &mut AttributeStore,
     ) -> Result<()>;
+    /// Not upstream (#35699): the first edge definition failure the last
+    /// [`ManifoldIntersector::intersect_insert_relate`] left out and went on past, taken out
+    /// (`TopologyIntersector::take_dropped_definition`).
+    fn take_dropped_definition(&mut self) -> Option<SolidError>;
     /// `RemoveRelationship(pFace,pOtherFace)`.
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()>;
     /// Not upstream (#21822): relates the pair `to` (an edge of the B-rep, an edge of the
@@ -2308,8 +2316,29 @@ fn classify_edge_faces(
             } else {
                 None
             };
-            if let Some(keep) = region_keep(operation, reverse, void(opposite, r)? != 0, slice_same)
+            if let Some(mut keep) =
+                region_keep(operation, reverse, void(opposite, r)? != 0, slice_same)
             {
+                // Not upstream (solidcraft#37439): a sector read by stepping off the edge gives
+                // way to the set's sectors that its other common edges decide clear
+                // (`clear_edges_disagree`).
+                if let Some(clear) = clear_edges_disagree(
+                    kernels,
+                    primary,
+                    other,
+                    state,
+                    operation,
+                    reverse,
+                    &collected,
+                    edgeuse,
+                    (edge_id, other_edge),
+                    keep,
+                )? {
+                    keep = !keep;
+                    if !state.intersection_loop_closed {
+                        state.overruled = Some(clear);
+                    }
+                }
                 match (reverse, keep) {
                     (false, true) => faces.keep.extend(collected),
                     (false, false) => faces.delete.extend(collected),
@@ -2322,6 +2351,178 @@ fn classify_edge_faces(
         }
     }
     Ok(true)
+}
+
+/// The class ([`region_keep`]) that the radial sector at the common edge `edge_id` and its mate
+/// `other_edge` gives the face of `edgeuse` (of the operand `in_other` names), where the faces'
+/// binormals decide it at the edge ([`edge::find_radial_sector_at_edge`]: every candidate's
+/// faces at least 10 deg apart there). `None` where they do not, or the region has no decided
+/// side.
+///
+/// # Errors
+///
+/// The B-rep walks'; unported dependencies and cancellations of the sector reading.
+fn clear_sector_class(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    operation: BooleanOperation,
+    in_other: bool,
+    edgeuse: crate::topology::EdgeuseId,
+    (edge_id, other_edge): (EdgeId, EdgeId),
+) -> Result<Option<bool>> {
+    let sector = if in_other {
+        ignored(edge::find_radial_sector_at_edge(
+            kernels.primary,
+            primary,
+            edge_id,
+            Some(&mut *other),
+            edgeuse,
+            OrientType::Same,
+        ))?
+    } else {
+        ignored(edge::find_radial_sector_at_edge(
+            kernels.other(),
+            other,
+            other_edge,
+            Some(&mut *primary),
+            edgeuse,
+            OrientType::Same,
+        ))?
+    };
+    let Some(radial) = sector.flatten() else {
+        return Ok(None);
+    };
+    let opposite: &Brep = if in_other { primary } else { other };
+    let Some(shell) = eu::shell(opposite, radial)? else {
+        return Ok(None);
+    };
+    let Some(region) = eu::shell_region(opposite, shell)? else {
+        return Ok(None);
+    };
+    Ok(decided_void(opposite, region)?
+        .and_then(|is_void| region_keep(operation, in_other, is_void, None)))
+}
+
+/// Not upstream (solidcraft#37439): `error` of the merge, by the name of its cause. With the
+/// intersection loop open and a stepped sector overruled, the two sectors disagreed across the
+/// cut; where the faces so classified do not join into a body, that is the open loop, not the
+/// step of the merge that met it. A union keeps its error, which its retries read
+/// (`union_copies` in solidcore-ops).
+fn open_loop_failure(
+    error: SolidError,
+    state: &ManifoldState,
+    operation: BooleanOperation,
+) -> SolidError {
+    let unnamed = operation != BooleanOperation::Union
+        && !error.is_unported_or_cancelled()
+        && error.sm_status() == Some(crate::error::SM_ERR)
+        && matches!(
+            error.boolean_failure(),
+            None | Some(BooleanFailure::StageFailed { .. } | BooleanFailure::NoRadialEdgeUse)
+        );
+    match state.overruled {
+        Some(SectorConflict {
+            face,
+            edge,
+            in_other,
+        }) if unnamed && !state.intersection_loop_closed => SolidError::boolean(
+            OP,
+            BooleanFailure::LoopLeftOpenAcrossCut {
+                face,
+                edge,
+                in_other,
+                result_empty: false,
+            },
+        ),
+        _ => error,
+    }
+}
+
+/// Not upstream (solidcraft#37439; docs/booleans.md §4.2, "A sector read off the edge"): whether
+/// the class `keep` that the sector at the common edge `at` gave the flooded faces `set` (of the
+/// operand `in_other` names, through `edgeuse`) is refuted by the set's other common edges.
+///
+/// Where a face leaves the edge within 10 deg of a face of the other operand, the sector is read
+/// by stepping off the edge until the two part ([`edge::find_radial_sector_between`]). A face
+/// that crosses the other close beside the edge is stepped over there: a leg's twisted wall
+/// that crosses a box's front face along a curve running 5e-6 above the wall's foot reads as in
+/// front of the box over the half of the foot where it leans forward, though all of the set but
+/// that sliver is in the box. The set has one class, since no common edge parts it, so any edge
+/// that decides it clear decides it better. The class is refuted when the sector at `at` was
+/// not clear itself, no clear sector of the set gives `keep`, and one gives the other class
+/// with a point of the face that proves it ([`witness`]): that sector is returned. Clear sectors on both sides show a set
+/// that the common edges do not part, which [`open_loop_evidence`] judges.
+///
+/// The set is read only where the sector at `at` is not clear. Union, difference and
+/// intersection of regions with a decided side.
+///
+/// # Errors
+///
+/// The B-rep walks'; unported dependencies and cancellations of the readings.
+#[allow(clippy::too_many_arguments)] // the reading and the set it was made for
+fn clear_edges_disagree(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &ManifoldState,
+    operation: BooleanOperation,
+    in_other: bool,
+    set: &[FaceId],
+    edgeuse: crate::topology::EdgeuseId,
+    at: (EdgeId, EdgeId),
+    keep: bool,
+) -> Result<Option<SectorConflict>> {
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) || clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, at)?.is_some()
+    {
+        return Ok(None);
+    }
+    let set: HashSet<FaceId> = set.iter().copied().collect();
+    let mut refuting = Vec::new();
+    for pair in state
+        .edges
+        .iter()
+        .copied()
+        .zip(state.other_edges.iter().copied())
+    {
+        if pair == at {
+            continue;
+        }
+        let edgeuses = if in_other {
+            edge::edgeuses(other, pair.1, None, None)?
+        } else {
+            edge::edgeuses(primary, pair.0, None, None)?
+        };
+        for &edgeuse in edgeuses.iter().step_by(2) {
+            let source: &Brep = if in_other { other } else { primary };
+            if eu::is_shell_edgeuse(source, edgeuse)? {
+                continue;
+            }
+            let Some(face) = eu::face(source, edgeuse)?.filter(|f| set.contains(f)) else {
+                continue;
+            };
+            match clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, pair)? {
+                Some(class) if class == keep => return Ok(None),
+                Some(_) => refuting.push((face, edgeuse, pair)),
+                None => {}
+            }
+        }
+    }
+    for (face, edgeuse, pair) in refuting {
+        if witness(
+            kernels, primary, other, in_other, face, edgeuse, pair, operation, keep,
+        )? {
+            return Ok(Some(SectorConflict {
+                face,
+                edge: if in_other { pair.1 } else { pair.0 },
+                in_other,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Not upstream (#20838): whether `faces`, a flood set, holds exactly one of the face
@@ -2476,39 +2677,16 @@ fn sector_conflict(
                 let Some(recorded) = class_of(in_other, face) else {
                     continue;
                 };
-                let sector = if in_other {
-                    ignored(edge::find_radial_sector_at_edge(
-                        kernels.primary,
-                        primary,
-                        edge_id,
-                        Some(&mut *other),
-                        edgeuse,
-                        OrientType::Same,
-                    ))?
-                } else {
-                    ignored(edge::find_radial_sector_at_edge(
-                        kernels.other(),
-                        other,
-                        other_edge,
-                        Some(&mut *primary),
-                        edgeuse,
-                        OrientType::Same,
-                    ))?
-                };
-                let Some(radial) = sector.flatten() else {
-                    continue;
-                };
-                let opposite: &Brep = if in_other { primary } else { other };
-                let Some(shell) = eu::shell(opposite, radial)? else {
-                    continue;
-                };
-                let Some(region) = eu::shell_region(opposite, shell)? else {
-                    continue;
-                };
-                let Some(is_void) = decided_void(opposite, region)? else {
-                    continue;
-                };
-                if region_keep(operation, in_other, is_void, None).is_some_and(|k| k != recorded)
+                let class = clear_sector_class(
+                    kernels,
+                    primary,
+                    other,
+                    operation,
+                    in_other,
+                    edgeuse,
+                    (edge_id, other_edge),
+                )?;
+                if class.is_some_and(|k| k != recorded)
                     && witness(
                         kernels,
                         primary,
@@ -4355,6 +4533,7 @@ fn editing_stages(
         faces.delete.clear();
         faces.other_delete.clear();
         faces.tangent_patches.clear();
+        state.overruled = None;
         mark_common(
             kernels,
             primary,
@@ -4442,6 +4621,15 @@ fn editing_stages(
     } else {
         open_loop_evidence(kernels, primary, other, state, operation, faces)?
     };
+    // Not upstream (#37598): a loop also counts as open where the operands touch along a line
+    // that ends inside a face (a box side a hair inside a bore's wall, below the bore's rim),
+    // and such a line parts nothing. Where no common edge that reads clearly speaks against the
+    // faces' classes, a copied face found on the wrong side is checked as with a closed loop.
+    // A sector that the clear edges overruled (`overruled`) is such an edge: the loop stays open
+    // and a failure keeps its name (`open_loop_failure`).
+    if settled && open_loop.is_none() && state.overruled.is_none() {
+        intersector.set_intersection_loop_closed(true);
+    }
     resolve_tangent_patches(kernels, state, faces, marks);
     let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
     if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
@@ -5032,6 +5220,56 @@ fn shift_operand(
     intersector.shift_brep(kernels, brep, is_other, attributes, xfm, kept)
 }
 
+/// Not upstream (#35699): `error`, the failure of a merge that left out an edge definition
+/// it could not imprint (`dropped`, the imprint's error, which upstream drops: the imprint
+/// stopped before its first edit, and the Boolean goes on), with that left-out edge kept as
+/// the cause at the root of its chain ([`SolidError::root_cause`]):
+/// [`BooleanFailure::IntersectionEdgeLeftOut`], caused by `dropped`. So the refusal names
+/// the edge the intersection is missing beside what that led to (an open loop, a sector
+/// search that found no face use), as blend's `rooted_in` keeps a classification's error
+/// (#19803).
+///
+/// Only the message changes: every error in the chain keeps its operation, reason, status
+/// and site, so whatever reads the error itself (its type in solidcore-ops, the retries
+/// that read a bare status, `is_status_answer`) decides as before. The chain's predicates
+/// read the new causes too, so they are added only where none can change an answer: both
+/// unclassed (`dropped` neither a defect nor a refusal, the new cause of class `failed`),
+/// neither a port failure, a stop or a certificate past its budget, and `error` itself
+/// neither a port failure nor a stop. Otherwise, or where the root is not a
+/// [`SolidError::Failed`] with a cause slot, `error` is returned as it is. A merge that
+/// builds is never touched: an edge left out of a result that is right stays left out.
+fn rooted_in_left_out_edge(mut error: SolidError, dropped: Option<SolidError>) -> SolidError {
+    let Some(dropped) = dropped else {
+        return error;
+    };
+    let stops = |e: &SolidError| {
+        std::iter::successors(Some(e), |e| e.cause())
+            .any(|c| c.is_cancelled() || c.is_not_certified())
+    };
+    if dropped.is_port_failure()
+        || dropped.is_defect()
+        || dropped.is_refusal()
+        || stops(&dropped)
+        || error.is_port_failure()
+        || stops(&error)
+    {
+        return error;
+    }
+    let cause = Failure::new(OP, BooleanFailure::IntersectionEdgeLeftOut)
+        .caused_by(dropped)
+        .into_error();
+    let mut slot = &mut error;
+    while let SolidError::Failed(failure) = slot {
+        if let Some(ref mut inner) = failure.cause {
+            slot = inner;
+        } else {
+            failure.cause = Some(cause);
+            break;
+        }
+    }
+    error
+}
+
 fn manifold_boolean_translated(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Option<Brep>,
@@ -5100,7 +5338,10 @@ fn manifold_boolean_translated(
     if let Err(error) = intersect {
         a.set_editing_enabled(edit_a);
         b.set_editing_enabled(edit_b);
-        return Err(error);
+        return Err(rooted_in_left_out_edge(
+            error,
+            intersector.take_dropped_definition(),
+        ));
     }
     let bind = kernels.mark_action(|contexts| lock.set_context_pair(contexts, 0, second));
     if let Err(error) = bind {
@@ -5123,6 +5364,8 @@ fn manifold_boolean_translated(
         &mut faces,
         orig_slots,
     );
+    let left_out = intersector.take_dropped_definition();
+    let result = result.map_err(|error| rooted_in_left_out_edge(error, left_out));
     if matches!(result, Ok(true)) {
         // Clear() disables restoring the other's editing flag. Deletion and
         // context resets happen while the primary is still editing-enabled,
@@ -5158,7 +5401,7 @@ fn manifold_boolean_translated(
     a.set_editing_enabled(edit_a);
     b.set_editing_enabled(edit_b);
     released?;
-    result?;
+    result.map_err(|error| open_loop_failure(error, state, operation))?;
     if operation == BooleanOperation::ExtractSeparate {
         for (source, reverse, sets, components) in [
             (
@@ -6130,5 +6373,53 @@ mod tests {
             .filter(|x| !large_del.contains(x))
             .collect();
         assert_eq!(large_case, expected_large);
+    }
+
+    /// #35699: a merge that fails after leaving out an edge definition keeps the left-out
+    /// edge, caused by the imprint's error, at the root of its chain; the error keeps its
+    /// operation, reason, status, class and words before it. Nothing left out, or a drop
+    /// that is classed, leaves the error as it is.
+    #[test]
+    fn a_left_out_edge_roots_a_later_failure_and_changes_nothing_else() {
+        use crate::error::topology::TopologyFailure;
+        let dropped = SolidError::topology(
+            "topology::proto_topology::p2::imprint_edge_definition",
+            TopologyFailure::NoFinalVertexAtEnd,
+        );
+        let open = SolidError::boolean(OP, BooleanFailure::EdgeNotSplit);
+        let sector = Failure::new(
+            "boolean::merge::p2::make_faceuse",
+            BooleanFailure::NoRadialEdgeUse,
+        )
+        .caused_by(SolidError::topology(
+            "topology::edge",
+            TopologyFailure::NoRadialSectorBetween,
+        ))
+        .into_error();
+        for later in [open, sector] {
+            let rooted = rooted_in_left_out_edge(later.clone(), Some(dropped.clone()));
+            assert_ne!(rooted, later);
+            assert_eq!(rooted.operation(), later.operation());
+            assert_eq!(rooted.boolean_failure(), later.boolean_failure());
+            assert_eq!(rooted.sm_status(), later.sm_status());
+            assert_eq!(rooted.kind(), later.kind());
+            assert_eq!(rooted.class(), later.class());
+            assert_eq!(rooted.is_status_answer(), later.is_status_answer());
+            assert_eq!(rooted.is_port_failure(), later.is_port_failure());
+            assert_eq!(rooted.root_cause(), &dropped);
+            let left_out = std::iter::successors(Some(&rooted), |e| e.cause())
+                .find(|e| e.boolean_failure() == Some(&BooleanFailure::IntersectionEdgeLeftOut));
+            assert_eq!(left_out.and_then(SolidError::cause), Some(&dropped));
+            let text = rooted.to_string();
+            assert!(text.starts_with(&later.to_string()), "{text}");
+            assert!(
+                text.contains("could not be placed on the faces it lies in"),
+                "{text}"
+            );
+        }
+        let later = SolidError::boolean(OP, BooleanFailure::EdgeNotSplit);
+        assert_eq!(rooted_in_left_out_edge(later.clone(), None), later);
+        let defect = SolidError::boolean_defect(OP, BooleanStage::Merge, "a link is gone");
+        assert_eq!(rooted_in_left_out_edge(later.clone(), Some(defect)), later);
     }
 }
