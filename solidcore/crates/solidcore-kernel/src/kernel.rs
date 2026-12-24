@@ -36,7 +36,7 @@
 //! chosen for each point), so a result never depends on the calls before it.
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
@@ -167,6 +167,21 @@ pub enum NodeEnds {
     Paired,
 }
 
+/// What [`ContactReadings`] can have noted. Each note is kept as one bit, by its place in this list,
+/// so no two can share one: a new note is a new line here, in any place, and where two changes each
+/// add a line, both stay. Notes last as long as one operation and are saved nowhere.
+#[derive(Clone, Copy, Debug)]
+enum Note {
+    /// A contact was measured as a region where the surfaces coincide.
+    Coincident,
+    /// A contact was measured as a line along which the surfaces touch.
+    Touching,
+    /// A contact was given its exact helix ([`ContactReading::Exact`]).
+    Exact,
+    /// An end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
+    PairTurned,
+}
+
 /// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
 /// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
 /// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
@@ -175,7 +190,7 @@ pub enum NodeEnds {
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
-    given: Arc<AtomicU8>,
+    given: Arc<AtomicU64>,
     crossings: AddedCrossings,
 }
 
@@ -252,11 +267,6 @@ impl AddedCrossings {
 }
 
 impl ContactReadings {
-    const COINCIDENT: u8 = 1;
-    const TOUCHING: u8 = 2;
-    const EXACT: u8 = 4;
-    const PAIR_TURNED: u8 = 8;
-
     /// Readings by `reading`, with none given yet.
     #[must_use]
     pub fn by(reading: ContactReading) -> Self {
@@ -303,7 +313,17 @@ impl ContactReadings {
 
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     pub(crate) fn note_pair_turned(&self) {
-        self.given.fetch_or(Self::PAIR_TURNED, Ordering::Relaxed);
+        self.keep(Note::PairTurned);
+    }
+
+    /// Keeps `note`.
+    fn keep(&self, note: Note) {
+        self.given.fetch_or(1 << note as u32, Ordering::Relaxed);
+    }
+
+    /// Whether `note` was kept.
+    fn has(&self, note: Note) -> bool {
+        self.given.load(Ordering::Relaxed) & (1 << note as u32) != 0
     }
 
     /// How contacts are read.
@@ -314,12 +334,11 @@ impl ContactReadings {
 
     /// Notes that a contact was measured as a touching line (`touching`) or a coincident region.
     pub(crate) fn note(&self, touching: bool) {
-        let given = if touching {
-            Self::TOUCHING
+        self.keep(if touching {
+            Note::Touching
         } else {
-            Self::COINCIDENT
-        };
-        self.given.fetch_or(given, Ordering::Relaxed);
+            Note::Coincident
+        });
     }
 
     /// Whether a screw-swept wall that only touches a cylinder is to be given its exact helix.
@@ -329,33 +348,32 @@ impl ContactReadings {
 
     /// Notes that a contact was given its exact helix ([`ContactReading::Exact`]).
     pub(crate) fn note_exact(&self) {
-        self.given.fetch_or(Self::EXACT, Ordering::Relaxed);
+        self.keep(Note::Exact);
     }
 
     /// Whether some contact was given its exact helix ([`ContactReading::Exact`]).
     #[must_use]
     pub fn gave_exact(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::EXACT != 0
+        self.has(Note::Exact)
     }
 
     /// The readings that would have read some contact otherwise than it was measured: none where
     /// no contact was in doubt.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
-        let given = self.given.load(Ordering::Relaxed);
         [
-            (Self::TOUCHING, ContactReading::Coincident),
-            (Self::COINCIDENT, ContactReading::Touching),
+            (Note::Touching, ContactReading::Coincident),
+            (Note::Coincident, ContactReading::Touching),
         ]
+        .map(|(note, other)| self.has(note).then_some(other))
         .into_iter()
-        .filter(move |(bit, _)| given & bit != 0)
-        .map(|(_, other)| other)
+        .flatten()
     }
 
     /// Whether an end was drawn straight that [`NodeEnds::Paired`] leaves as traced, so an
     /// operation that failed with these may succeed with that drawing.
     #[must_use]
     pub fn turned_a_pair(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0
+        self.has(Note::PairTurned)
     }
 }
 
@@ -3449,6 +3467,35 @@ mod tests {
         assert_eq!(
             UpstreamFixes::all().flags().count(),
             UpstreamFixes::NAMES.len()
+        );
+    }
+
+    /// Each note is read back as itself alone, and a clone keeps into the same record.
+    #[test]
+    fn a_note_is_read_as_no_other() {
+        type Take = fn(&ContactReadings);
+        let read = |take: Take| {
+            let readings = ContactReadings::default();
+            take(&readings.clone());
+            (
+                readings.others().collect::<Vec<_>>(),
+                readings.gave_exact(),
+                readings.turned_a_pair(),
+            )
+        };
+        assert_eq!(read(|_| ()), (vec![], false, false));
+        assert_eq!(
+            read(|r| r.note(true)),
+            (vec![ContactReading::Coincident], false, false)
+        );
+        assert_eq!(
+            read(|r| r.note(false)),
+            (vec![ContactReading::Touching], false, false)
+        );
+        assert_eq!(read(ContactReadings::note_exact), (vec![], true, false));
+        assert_eq!(
+            read(ContactReadings::note_pair_turned),
+            (vec![], false, true)
         );
     }
 
