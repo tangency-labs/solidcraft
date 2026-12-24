@@ -42,7 +42,7 @@ fn refuse(mut removed: Vec<usize>, mut moved: Vec<usize>) -> Result<()> {
 
 impl Form {
     /// A drag's targets without the frozen points. A drag of frozen points only is refused.
-    pub(super) fn without_frozen<'a>(&self, indices: &'a [usize], positions: &'a [[f64; 3]]) -> Result<(Cow<'a, [usize]>, Cow<'a, [[f64; 3]]>)> {
+    pub(crate) fn without_frozen<'a>(&self, indices: &'a [usize], positions: &'a [[f64; 3]]) -> Result<(Cow<'a, [usize]>, Cow<'a, [[f64; 3]]>)> {
         if indices.len() != positions.len() || !indices.iter().any(|id| self.frozen.contains(id)) {
             return Ok((Cow::Borrowed(indices), Cow::Borrowed(positions)));
         }

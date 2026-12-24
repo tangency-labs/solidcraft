@@ -132,6 +132,74 @@ fn straightening_a_selection_leaves_its_frozen_point() {
 }
 
 #[test]
+fn flattening_every_point_by_one_shift_leaves_the_frozen_one() {
+    for points in ["control", "surface"] {
+        let (mut s, middle, [left, right]) = grid();
+        s.execute("form.prototype.freeze", &json!({"vertices":[left]})).unwrap();
+        // The sheet lies at z = 0. Onto the plane 1 mm above it every point goes up 1 mm, one
+        // shift for all of them; the frozen point stays all the same.
+        let flatten = json!({"tool":"flatten","vertices":(0..9).collect::<Vec<_>>(),"points":points,"direction":[0,0,1],"origin":[0,0,1]});
+        s.execute("form.prototype.project", &flatten).unwrap();
+        let f = form(&s);
+        let world = f.control_positions();
+        assert_eq!(world[left], Vec3::new(-5.0, 0.0, 0.0), "{points}");
+        let moved = if points == "control" { &world } else { &f.surface.vertices };
+        assert!(moved[middle].dist(Vec3::Z) < 1e-8, "{points}: {:?}", moved[middle]);
+        assert!(moved[right].dist(Vec3::new(5.0, 0.0, 1.0)) < 1e-8, "{points}: {:?}", moved[right]);
+        assert_eq!(frozen(&s), [left]);
+        // Frozen points only (Flatten takes three at least) are refused, and the Form stays as it is.
+        s.execute("form.prototype.freeze", &json!({"vertices":[middle, right]})).unwrap();
+        let before = form(&s).inspect();
+        let only = json!({"tool":"flatten","vertices":[left, middle, right],"points":points,"direction":[0,0,1],"origin":[0,0,2]});
+        assert_eq!(message(s.execute("form.prototype.project", &only)), "the selected points are frozen", "{points}");
+        assert_eq!(form(&s).inspect(), before, "{points}");
+    }
+}
+
+#[test]
+fn smoothing_that_shrinks_the_whole_box_leaves_its_frozen_point() {
+    for points in ["control", "surface"] {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1],"levels":1})).unwrap();
+        let world = |s: &Session| if points == "control" { form(s).control_positions() } else { form(s).surface.vertices[..8].to_vec() };
+        let before = world(&s);
+        let corner = form(&s).control_positions().iter().position(|&p| p == Vec3::new(-20.0, -20.0, 20.0)).unwrap();
+        s.execute("form.prototype.freeze", &json!({"vertices":[corner]})).unwrap();
+        // Every point, strength 0.5: smoothing a box shrinks it, one scale for all its points.
+        s.execute("form.prototype.smooth", &json!({"points":points})).unwrap();
+        assert_eq!(form(&s).control_positions()[corner], Vec3::new(-20.0, -20.0, 20.0), "{points}");
+        assert_eq!(frozen(&s), [corner]);
+        // The box is symmetric, so the three neighbours of each point, control or surface, average
+        // a third of the way from the centre to it; half of that step leaves two thirds.
+        for (i, (&p, &q)) in before.iter().zip(&world(&s)).enumerate().filter(|&(i, _)| i != corner) {
+            assert!(q.dist(p * (2.0 / 3.0)) < 1e-9, "{points}: point {i} at {q:?}, from {p:?}");
+        }
+    }
+}
+
+#[test]
+fn smoothing_steps_toward_a_frozen_point_where_it_is_through_every_iteration() {
+    let mut s = Session::default();
+    s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[40,40,1],"segments":[4,4,1],"levels":1})).unwrap();
+    let at = |s: &Session, x: f64, y: f64| form(s).control_positions().iter().position(|p| p.x == x && p.y == y).unwrap();
+    let [centre, beside] = [at(&s, 0.0, 0.0), at(&s, 10.0, 0.0)];
+    s.execute("form.prototype.set_vertices", &json!({"vertices":[centre],"positions":[[0,0,6]]})).unwrap();
+    s.execute("form.prototype.freeze", &json!({"vertices":[centre]})).unwrap();
+    // Both selected, full strength, two iterations. The point beside the frozen centre has it and
+    // three points at z = 0 around it: a quarter of 6 mm, 1.5 mm, in both iterations. Were the centre
+    // smoothed with it and only put back afterwards, it would come down to 0 in the first iteration
+    // and take the point beside it down to 0 in the second.
+    s.execute("form.prototype.smooth", &json!({"vertices":[centre, beside],"points":"control","strength":1,"iterations":2})).unwrap();
+    let world = form(&s).control_positions();
+    assert_eq!([world[centre], world[beside]], [Vec3::new(0.0, 0.0, 6.0), Vec3::new(10.0, 0.0, 1.5)]);
+    // Frozen points only: nothing moves, and the Form stays as it is.
+    let before = form(&s).inspect();
+    let error = message(s.execute("form.prototype.smooth", &json!({"vertices":[centre]})));
+    assert!(error.starts_with("nothing moves") && error.contains("frozen points"), "{error}");
+    assert_eq!(form(&s).inspect(), before);
+}
+
+#[test]
 fn freeze_is_one_undo_step_and_survives_commit_and_edit() {
     let (mut s, middle, [left, _]) = grid();
     let history = undo(&s);
