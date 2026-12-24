@@ -2943,11 +2943,12 @@ const CROSSING_HALVINGS: usize = 50;
 /// trace's first steps ([`with_long_ends`]), as for the trims dropped from a trace.
 const SHORT_SPAN: f64 = 1e-3;
 
-/// `curve`, a chain of cubics as an intersection is traced, with the spans within
-/// [`SHORT_SPAN`] of its interval from either end replaced by one cubic up to the next joint:
-/// the cubic through the chain's points at that stretch's ends and thirds. `None` where neither
-/// end holds a joint that near, the curve is no such chain, or the cubic leaves the chain by
-/// more than `room`, measured at the replaced joints and midway between them.
+/// `curve`, a cubic as an intersection is traced, with the spans within
+/// [`SHORT_SPAN`] of its interval from either end replaced by one cubic up to the next knot
+/// where two pieces join (three times in the knots): the cubic through the curve's points at
+/// that stretch's ends and thirds. `None` where neither end holds a knot that near, there is no
+/// such joint, or the cubic leaves the curve by more than `room`, measured at the replaced
+/// knots and midway between them.
 ///
 /// # Errors
 ///
@@ -2962,21 +2963,28 @@ fn with_long_ends(curve: &BSplineCurve, room: f64) -> Result<Option<BSplineCurve
     let (Some(&first), Some(&last)) = (at.first(), at.last()) else {
         return Ok(None);
     };
-    let inner = times.get(1..times.len().saturating_sub(1));
-    if inner.is_none_or(|inner| inner.iter().any(|&n| n != 3)) {
-        return Ok(None);
-    }
-    if polygon.len() + 2 != 3 * at.len() {
-        return Ok(None);
-    }
     let floor = SHORT_SPAN * (last - first);
-    // the first joint past the short steps at the start, and the last one before those at the end
-    let from = at.iter().position(|&t| t - first >= floor).unwrap_or(0);
-    let to = at.iter().rposition(|&t| last - t >= floor).unwrap_or(0);
     let ends_at = at.len().saturating_sub(1);
-    if from > to || (from <= 1 && to + 1 >= ends_at) {
+    let near = |t: f64| t > first && t < last && (t - first < floor || last - t < floor);
+    if !at.iter().any(|&t| near(t)) {
         return Ok(None);
     }
+    // the first joint past the short steps at the start, and the last one before those at the end
+    let joint = |(&t, &n): (&f64, &usize)| t - first >= floor && last - t >= floor && n >= 3;
+    let (Some(from), Some(to)) = (
+        at.iter().zip(&times).position(joint),
+        at.iter().zip(&times).rposition(joint),
+    ) else {
+        return Ok(None);
+    };
+    // the control point at a joint: the curve passes through it there
+    let place = |i: usize| -> Option<usize> {
+        let up_to: usize = times.get(..=i)?.iter().sum();
+        up_to.checked_sub(4)
+    };
+    let (Some(head_at), Some(tail_at)) = (place(from), place(to)) else {
+        return Ok(None);
+    };
     // the inner control points of the cubic over the joints `i..=j`
     let one_span = |i: usize, j: usize| -> Result<Option<[Point3; 2]>> {
         let (Some(&t0), Some(&t1), Some(joints)) = (at.get(i), at.get(j), at.get(i..=j)) else {
@@ -3010,7 +3018,7 @@ fn with_long_ends(curve: &BSplineCurve, room: f64) -> Result<Option<BSplineCurve
         return Ok(None);
     };
     let (Some(kept), Some(&start), Some(&end)) = (
-        polygon.get(3 * from..=3 * to),
+        polygon.get(head_at..=tail_at),
         polygon.first(),
         polygon.last(),
     ) else {
@@ -3024,10 +3032,10 @@ fn with_long_ends(curve: &BSplineCurve, room: f64) -> Result<Option<BSplineCurve
         .chain([end])
         .map(CPoint::from_point)
         .collect();
-    let joints = at.get(from..=to).unwrap_or_default();
+    let joints = at.iter().zip(&times).skip(from).take(to + 1 - from);
     let knots = [first; 4]
         .into_iter()
-        .chain(joints.iter().flat_map(|&t| [t; 3]))
+        .chain(joints.flat_map(|(&t, &n)| core::iter::repeat_n(t, n)))
         .chain([last; 4])
         .collect();
     let nurb = crate::nurbs::crv_basic::Curve::new(points, 3, knots)?;
