@@ -578,6 +578,7 @@ fn a_batch_of_face_distances_matches_one_face_at_a_time_within_its_reach() {
 /// its side, but the points on the wall and those off the rim. A stop ends
 /// the call as one, and an argument that is no length or point is refused.
 #[test]
+#[allow(clippy::disallowed_methods)] // the points' closed form, not ops geometry
 fn surface_distances_to_a_cylinder_are_its_closed_form() {
     all_fixes();
     let b = make_cylinder([0.0; 3], 6.0, 4.0).unwrap();

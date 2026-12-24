@@ -4135,7 +4135,8 @@ mod tests {
         let exact = |p: Point3| -> f64 {
             let at = [p.x, p.y, p.z];
             let past = |i: usize| (-at[i]).max(at[i] - size[i]);
-            let out = (0..3).map(|i| past(i).max(0.0).powi(2)).sum::<f64>().sqrt();
+            let squared = |i: usize| past(i).max(0.0) * past(i).max(0.0);
+            let out = (0..3).map(squared).sum::<f64>().sqrt();
             let within = (0..3).map(|i| -past(i)).fold(f64::INFINITY, f64::min);
             if out > 0.0 {
                 out
