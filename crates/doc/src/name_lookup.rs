@@ -2265,7 +2265,10 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
     naming::warm_names(st.bodies.iter().filter(|b| !b.body.is_mesh()));
     match locate_in(st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()), name, Some(p)) {
         // A rib's number another face holds now is not the saved face (#33935).
-        Ok(hit) if !hit.on_point => Some(renumbered_rib_face(st, name, p, &hit).unwrap_or(hit)),
+        // Nor is a Midsurface's (#39192).
+        Ok(hit) if !hit.on_point => {
+            Some(renumbered_rib_face(st, name, p, &hit).or_else(|| renumbered_midsurface_face(st, name, p, &hit)).unwrap_or(hit))
+        }
         Ok(hit) => Some(hit),
         Err(Miss::Gone) => recover_numbered_face_in(st, name, p, round)
             .or_else(|| replaced_side_line(st, name, p))
@@ -2484,6 +2487,31 @@ fn renumbered_rib_face(st: &ModelState, name: &str, p: Vec3, hit: &FaceHit) -> O
     let found = numbered_rib_face(st, name, p, true)?;
     let (held, there) = (st.bodies.get(hit.body)?, st.bodies.get(found.body)?);
     differs_in_shape(held, hit.face, there, found.face).then_some(found)
+}
+
+/// The sheet that stands for a Midsurface's numbered name (`F3:face:0`) whose face `hit` no
+/// longer holds the saved point `p`: the one other sheet of that Midsurface, on the same body,
+/// exactly at the point, when it is of another shape. The number is the sheet's place in the
+/// kernel's face order, which an edit of the part can change (a plate made longer came after its
+/// rib, #39192). `None` keeps `hit`, for the reasons [`renumbered_rib_face`] does.
+fn renumbered_midsurface_face(st: &ModelState, name: &str, p: Vec3, hit: &FaceHit) -> Option<FaceHit> {
+    let fid = numbered_face_feature(name)?;
+    let b = st.bodies.get(hit.body)?;
+    if !p.is_finite() || b.body.is_mesh() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES {
+        return None;
+    }
+    history_feature(b, fid).filter(|f| matches!(f.kind, FeatureKind::SurfaceMidsurface { .. }))?;
+    let names = naming::names(b);
+    let mut there = Vec::new();
+    for (face, own) in names.faces.iter().enumerate() {
+        if numbered_face_feature(own) == Some(fid)
+            && let Some(point) = b.body.point_lies_on_face(face, p, saved_point_tolerance(b)).ok()?
+        {
+            there.push((face, point));
+        }
+    }
+    let [(face, point)] = there.as_slice() else { return None };
+    differs_in_shape(b, hit.face, b, *face).then_some(FaceHit { body: hit.body, face: *face, point: *point, verified: false, on_point: true })
 }
 
 /// Whether two faces are certainly no rigid copies of each other: surfaces of different kinds,
@@ -3266,6 +3294,7 @@ fn locate_face_on_body_with(st: &ModelState, body: Option<&str>, name: &str, p: 
         && let Some(b) = st.bodies.get(i).filter(|b| !b.body.is_mesh())
     {
         match locate_in(std::iter::once((i, b)), name, Some(p)) {
+            Ok(hit) if !hit.on_point => return Some(renumbered_midsurface_face(st, name, p, &hit).unwrap_or(hit)),
             Ok(hit) => return Some(hit),
             Err(Miss::Several) => return None,
             Err(Miss::Gone) => {}

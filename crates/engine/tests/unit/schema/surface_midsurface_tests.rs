@@ -1204,6 +1204,44 @@ fn offsets_saved_by_0_70_0_stay_on_their_sheets_when_the_slit_under_a_rib_goes()
     }
 }
 
+/// #39192: an Offset of a Midsurface's sheet follows that sheet through edits, though the sheets
+/// come in another order after them: its saved point still lies on the sheet it was drawn on. A
+/// plate 110 x 60 with a rib 40 long, its sheets offset by 5. The rib 30 long comes before the
+/// plate, as it did in 0.70.0, which put each Offset on the other sheet. The plate 120 long, or
+/// the rib 15 high, 0.70.0 refused.
+#[test]
+fn offsets_of_a_midsurface_follow_their_sheets_through_an_edit() {
+    for (parameter, value, plate, rib) in [
+        ("RibLength", "30", 110.0 * 60.0, 30.0 * 22.0),
+        ("PlateLength", "120", 120.0 * 60.0, 40.0 * 22.0),
+        ("RibHeight", "15", 110.0 * 60.0, 40.0 * 17.0),
+        ("RibHeight", "25", 110.0 * 60.0, 40.0 * 27.0),
+    ] {
+        let mut s = design(&[
+            ("parameters.add", json!({"name": "PlateLength", "value": "110"})),
+            ("parameters.add", json!({"name": "RibLength", "value": "40"})),
+            ("parameters.add", json!({"name": "RibHeight", "value": "20"})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": "PlateLength", "width": 60, "height": 4, "body_name": "P"})),
+            (
+                "solid.box",
+                json!({"corner": [30, 0, 4], "length": 2, "width": "RibLength", "height": "RibHeight", "operation": "join", "targets": ["P"]}),
+            ),
+            ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+            ("surface.offset", json!({"faces": [[89, 33, 2]], "distance": 5, "body_name": "OffPlate"})),
+            ("surface.offset", json!({"faces": [[31, 25, 10]], "distance": 5, "body_name": "OffRib"})),
+        ]);
+        let area = |s: &Session, name: &str| {
+            let state = s.model.state();
+            let body = state.body(name).unwrap_or_else(|| panic!("{parameter} = {value}: no body {name}"));
+            solidcraft_kernel::measure(&body.body).unwrap_or_else(|e| panic!("{e}")).area
+        };
+        assert!((area(&s, "OffPlate") - 6600.0).abs() < 1e-6 && (area(&s, "OffRib") - 880.0).abs() < 1e-6, "as drawn");
+        s.execute("parameters.change", &json!({"name": parameter, "value": value})).unwrap_or_else(|e| panic!("{e}"));
+        let (p, r) = (area(&s, "OffPlate"), area(&s, "OffRib"));
+        assert!((p - plate).abs() < 1e-6 && (r - rib).abs() < 1e-6, "{parameter} = {value}: {p} and {r}, not {plate} and {rib}");
+    }
+}
+
 /// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
 /// degrees outward, shelled 3 inward with its top open. Each wall's halfway plane stands
 /// 1.5 / cos 20 in from its outer face, c + z tan 20 from the axis (c = 30 - 1.5 / cos 20); the
