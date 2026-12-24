@@ -1248,6 +1248,42 @@ fn a_sketch_on_the_source_keeps_its_cap_after_an_offset_face_on_the_merged_piece
     assert!((post.centroid.z - 3.5).abs() < 1e-6, "{:?}", post.centroid);
 }
 
+/// A round bar joined with its mirror image, one of its walls 0.01 mm or more thicker by an Offset
+/// Face made before the sketch on the source's end: as in the design of #19104, whose two bars
+/// cross at an angle.
+#[test]
+fn a_sketch_on_a_round_cap_keeps_it_when_a_round_wall_is_offset() {
+    // Two bars of radius 4 on one axis, and two of radius 2.5 crossing at the mirror plane. The
+    // pick is on the wall that moves, the cap at `cap` faces along `normal`.
+    let level = json!({"plane": "XY", "offset": -1, "name": "S"});
+    let slanted = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0.6, -0.8, 0], "y_dir": [0, 0, 1]}, "name": "S"});
+    let up = json!({"sketch": "S", "distance": 3, "operation": "new", "body_name": "Block", "name": "Seed"});
+    let both = json!({"sketch": "S", "distance": 6, "direction": "symmetric", "convention": "total_distance", "operation": "new", "body_name": "Block", "name": "Seed"});
+    for (sketch, centre, radius, seed, mirror, wall, by, cap, normal) in [
+        (level, [0.0, 0.0], 4.0, up, "XY", [4.0, 0.0, 1.5], 1.0, Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, 1.0)),
+        (slanted, [-6.0, 6.0], 2.5, both, "YZ", [3.6, 4.8, 8.5], 0.01, Vec3::new(-6.0, 3.0, 6.0), Vec3::new(-0.8, -0.6, 0.0)),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", sketch);
+        run(&mut s, "sketch.circle.center", json!({"center": centre, "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", seed);
+        run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": mirror, "combine": true, "name": "Twin"}));
+        run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": [wall], "distance": by, "name": "Grow"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Grow", "suppressed": true}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [cap.x, cap.y, cap.z]}, "project_edges": false, "name": "OnCap"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1, 1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnCap", "distance": 1, "operation": "new", "body_name": "Post"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Grow", "suppressed": false}));
+        // 1 x 1 x 1 mm out from the cap.
+        assert_builds(&s, "Post", 1.0);
+        let state = s.model.state();
+        let post = solidcraft_kernel::measure(&state.body("Post").unwrap().body).unwrap();
+        assert!(((post.centroid - cap).dot(normal) - 0.5).abs() < 1e-6, "{:?}", post.centroid);
+    }
+}
+
 /// #32727: a Mirror of a Mirror of a body Pattern whose seed alone is moved between the two
 /// Mirrors must copy where the inner Mirror placed its bodies, not where the seed is now.
 /// Seed box at x = 5..15 (centre 10), body Pattern copy at +20 (x = 25..35, centre 30), inner
