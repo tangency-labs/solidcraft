@@ -3956,7 +3956,8 @@ fn on_concave_rim(
 /// side edge's line past the edge's end, or, in a cliff overflow (`cliff_overflow`), off
 /// the fillet — is, in a cliff overflow, left open (`note_open_end`, the end rib deleted),
 /// else refused naming the radius at which the rail reaches the side edge's far end
-/// ([`EndRefusal`]). Not the fork's (#24779): a concave round's End of mixed convexity whose
+/// ([`EndRefusal`]). Not the fork's (solidcore#3497): in a cliff overflow, an End on more than
+/// one end face runs on past them, its rails not trimmed. Not the fork's (#24779): a concave round's End of mixed convexity whose
 /// side edge is one of `concave_rims`, the rims of a cliff overflow's concave overflow trim
 /// (whose walls continued trim the blend over them), is left open the same way, whether its
 /// rail passes over that edge or touches it, not refused.
@@ -4127,6 +4128,17 @@ pub fn calc_end_edge_geom(
         (false, _, Some(rib)) if rib_is_side => edge_ends(pseudo, rib)?,
         _ => return Ok(EndEdges::Built),
     };
+    // Not the fork's (tangency-labs/solidcore#3497): in a cliff overflow the trim at creases
+    // cuts the fillet off instead, where it meets each end face as where it meets any face past
+    // a cliff, so the fillet runs on past them: neither rail is trimmed at its side edge.
+    if on_end_faces && cliff_overflow {
+        for fv in [start_fv, end_fv] {
+            pseudo
+                .fillet_vertex_mut(fv)?
+                .set_status(FilStatus::NoIntRailEu);
+        }
+        return Ok(EndEdges::Built);
+    }
     // on end faces there is no end rib, which the open end and the merge delete
     let rib_of = |end_rib: Option<EdgeId>| {
         end_rib.ok_or_else(|| {
