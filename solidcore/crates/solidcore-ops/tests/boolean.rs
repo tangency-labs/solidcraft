@@ -18580,6 +18580,14 @@ fn a_twisted_face_is_split_along_a_ruling_that_starts_beside_a_corner_of_the_cut
             .unwrap();
         let report = cut.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1);
+        // 3e-5 from the corner one face more stays split, with its edge
+        let extra = usize::from(d < 4e-5);
+        assert_eq!(
+            cut.counts().unwrap(),
+            [18 + extra, 42 + extra, 26],
+            "{d}: faces, edges, vertices"
+        );
         let n = 20_000;
         let removed = 30.0 / f64::from(n)
             * (0..n)

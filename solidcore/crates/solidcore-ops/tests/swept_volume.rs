@@ -3687,27 +3687,31 @@ fn a_box_turned_by_half_a_turn_joins_the_sliver_whose_corner_lies_in_a_face_plan
             [4.319364670429072, 5.9396698143448114, 2.91911034448251],
             [0.1296495497927248, -1.3142785, -0.1125132436832234],
             1352.741721,
+            [16, 34, 20],
         ),
         (
             [7.976998839767618, -10.693085717548145, -11.789626696707124],
             [4.319429198145056, 5.939907917042596, 2.920025219408128],
             [0.12962458370053803, -1.3142785, -0.11251069568569388],
             1352.905192,
+            [16, 34, 20],
         ),
         (
             [7.975587103827454, -10.693642988592703, -11.789266770698626],
             [4.31982522155376, 5.939895385493677, 2.9209446775934116],
             [0.12956391604575518, -1.3142785, -0.11261672026357747],
             1352.970582,
+            [16, 34, 20],
         ),
         (
             [7.975697471671475, -10.693551962000196, -11.789139593933967],
             [4.319355052435791, 5.940500253941841, 2.920326339403811],
             [0.12952675957394985, -1.3142785, -0.11260088609658184],
             1352.916453,
+            [16, 35, 21],
         ),
     ];
-    for ([x, y, z], [a, b, c], axis, volume) in boxes {
+    for ([x, y, z], [a, b, c], axis, volume, counts) in boxes {
         let tool = extrude(
             &polygon(&[[x, y, z], [x + a, y, z], [x + a, y + b, z], [x, y + b, z]]),
             [0.0, 0.0, 1.0],
@@ -3722,7 +3726,12 @@ fn a_box_turned_by_half_a_turn_joins_the_sliver_whose_corner_lies_in_a_face_plan
             axis,
             angle: PI,
         };
-        let v = swept_volume(&tool, &turn).unwrap().volume(1e-10).unwrap();
+        let swept = swept_volume(&tool, &turn).unwrap();
+        let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "box at {x}: {}", report.text);
+        assert_eq!(swept.solid_count().unwrap(), 1);
+        assert_eq!(swept.counts().unwrap(), counts, "box at {x}");
+        let v = swept.volume(1e-10).unwrap();
         assert!((v - volume).abs() < 1e-4, "box at {x}: {v}, not {volume}");
     }
 }
