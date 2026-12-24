@@ -2236,6 +2236,34 @@ fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
     }
 }
 
+/// [`solidcore_ops::Body::any_on_faces`] on a 20 x 20 x 10 plate with a hole of radius 2
+/// through its middle: a point of the top or on the hole's rim is on a face, one over
+/// the hole is on none, and one point on a face among others is enough.
+#[test]
+fn points_over_an_opening_are_on_no_face_and_those_on_its_rim_are() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap(),
+        make_cylinder([10.0, 10.0, -1.0], 2.0, 12.0).unwrap(),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let order = b.own_order();
+    let all: Vec<usize> = (0..order.faces.len()).collect();
+    let (top, over, rim) = ([5.0, 5.0, 10.0], [10.5, 10.0, 10.0], [12.0, 10.0, 10.0]);
+    let on = |points: &[[f64; 3]]| b.any_on_faces(&order, &all, points).unwrap();
+    assert!(on(&[top]));
+    assert!(on(&[rim]));
+    assert!(!on(&[over]));
+    assert!(on(&[over, top]));
+    assert!(!on(&[]));
+    assert_eq!(
+        b.any_on_faces(&order, &[all.len()], &[top]),
+        Err(Error::Argument)
+    );
+}
+
 /// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside
 /// each face of a box and of a holed plate, match per-face calls bit for bit, reject bad indices,
 /// handle empty orders, and stop mid-loop when cancelled.
