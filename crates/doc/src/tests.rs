@@ -6289,6 +6289,36 @@ fn surface_fillet_and_chamfer_scope_each_face_slot_to_its_body() {
     assert_eq!(thread.face_slot_body(0), Some("T"));
 }
 
+/// A Surface Chamfer saves an `up` only once it is not its frame's +Z (#38421): a turn about z, a
+/// shift and rounding leave none, a quarter turn about x takes +Z to -Y, half a turn to -Z, and
+/// turned back it stays saved, as +Z. A design without the field reads as none, and writes none.
+#[test]
+fn a_surface_chamfer_saves_its_up_only_once_it_is_not_z() {
+    use crate::assembly::turned_up;
+    let about_x = |degrees: f64| {
+        let (s, c) = (degrees.to_radians().det_sin(), degrees.to_radians().det_cos());
+        [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [5.0, 6.0, 7.0, 1.0]]
+    };
+    let about_z = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let near = |got: Option<[f64; 3]>, want: [f64; 3]| got.is_some_and(|got| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12));
+    assert_eq!([turned_up(None, &IDENTITY), turned_up(None, &about_z), turned_up(None, &about_x(1e-10))], [None; 3]);
+    let quarter = turned_up(None, &about_x(90.0));
+    assert!(near(quarter, [0.0, -1.0, 0.0]), "{quarter:?}");
+    let back = turned_up(quarter, &about_x(-90.0));
+    assert!(near(back, [0.0, 0.0, 1.0]), "{back:?}");
+    let half = turned_up(quarter, &about_x(90.0));
+    assert!(near(half, [0.0, 0.0, -1.0]), "{half:?}");
+
+    let old = serde_json::json!({"type": "surface_chamfer", "a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]},
+        "distance": "2 mm", "distance2": "1 mm"});
+    let kind: FeatureKind = serde_json::from_value(old.clone()).unwrap();
+    assert!(matches!(kind, FeatureKind::SurfaceChamfer { up: None, .. }) && serde_json::to_value(&kind).unwrap().get("up").is_none());
+    let mut new = old;
+    new["up"] = serde_json::json!([0.0, -1.0, 0.0]);
+    let kind: FeatureKind = serde_json::from_value(new.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap()["up"], new["up"]);
+}
+
 #[test]
 fn restoring_a_thread_pick_preserves_saved_bits_but_follows_an_upstream_move() {
     for saved in [Vec3::new(3.0, -0.0, 5.0), Vec3::new(1e8, -0.0, 5.0)] {

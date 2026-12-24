@@ -4686,7 +4686,8 @@ pub enum FeatureKind {
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
     /// back along each surface, or `distance` along the first and `distance2` along the second,
     /// or `distance` along the first at `angle` to it. `flip` swaps which surface is the first (by
-    /// default the one facing up most). `trim` says what is left of the two surfaces.
+    /// default the one facing up most: along the design's +Z when the chamfer was made, `up`).
+    /// `trim` says what is left of the two surfaces.
     SurfaceChamfer {
         #[walk(picks_faces)]
         a: FaceAt,
@@ -4709,6 +4710,12 @@ pub enum FeatureKind {
         /// As [`FeatureKind::SurfaceFillet`]'s.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
+        /// With `distance2` or `angle`, the design's +Z when the chamfer was made (#38421), in the
+        /// frame the two surfaces are cut in, that of [`crate::ModelState::seam_frame_body`], which
+        /// it turns with ([`FeatureKind::turn_chamfer_up`]). Unset, that frame's own +Z: where its
+        /// part was not tilted, and in designs saved before it, which chose by it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up: Option<[f64; 3]>,
     },
     Move {
         bodies: Vec<BodyName>,

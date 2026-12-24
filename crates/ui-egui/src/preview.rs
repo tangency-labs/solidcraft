@@ -1540,6 +1540,17 @@ pub(crate) fn hole_review_state(app: &SolveApp, commands: &[(String, Value)]) ->
 fn insert_preview_bounds(app: &mut SolveApp) {
     let bounds = {
         let Some(crate::dialogs::Kind::InsertDrawing(p)) = app.dialog.as_ref().map(|d| &d.kind) else { return };
+        // A Keep Z drawing is its 3D lines and points, with their heights, where the window has them.
+        if p.three_d {
+            let mut b = Aabb3::EMPTY;
+            for pt in
+                app.preview.sketches.iter().flat_map(|s| s.wires.iter().filter_map(|i| s.sketch.sketch.wires.get(*i))).flat_map(|w| w.pts.iter())
+            {
+                b.add(crate::dialogs_insert_drawing::placed_3d(*pt, p));
+            }
+            app.preview.bounds = b;
+            return;
+        }
         let (Some((w, h)), Some(plane)) = (p.natural, app.preview.sketches.first().map(|s| s.sketch.plane)) else { return };
         // The preview holds the drawing as imported at the sketch's origin: its middle there for
         // "middle", its file coordinates for "file origin". Its box is the drawing's own box
@@ -3165,7 +3176,8 @@ pub(crate) fn paint_sketch(
     // A 3D point (a corner a fillet keeps) is a dot, like a point on the plane; a curve is counted.
     let mut wires = 0;
     for wire in preview.wires.iter().filter_map(|index| sketch.sketch.wires.get(*index)) {
-        let line: Vec<egui::Pos2> = wire.pts.iter().filter_map(|p| proj.to_screen(*p)).collect();
+        let line: Vec<egui::Pos2> =
+            wire.pts.iter().filter_map(|p| proj.to_screen(place.map_or(*p, |place| crate::dialogs_insert_drawing::placed_3d(*p, place)))).collect();
         if let [point] = line.as_slice() {
             painter.circle_filled(*point, 3.0, stroke.color);
         } else {
