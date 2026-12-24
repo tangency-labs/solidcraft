@@ -4351,7 +4351,7 @@ pub(crate) fn refresh_sketch_links_with(
                     // than those it has, leave the link lost, as it was.
                     let offset = matches!(r.source, LinkSource::FaceOffset { .. });
                     if offset {
-                        sk.refresh_link_wires(&l.id, &r.wires, &r.wire_sources, &r.exact)?;
+                        sk.refresh_link_wires(&l.id, &r.wires, &r.wire_sources, &r.exact, &r.wire_pieces)?;
                     }
                     // Retain the arc's saved pick. The resolved point is on the display polyline.
                     if saved_arc.is_none() && !keep_numbered_pick {

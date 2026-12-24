@@ -1835,7 +1835,7 @@ pub(super) fn relink<T>(
         // how what was read gives the curves the link has: a lost link's last curves are not what its
         // source gives
         let how = match &was {
-            Some(was) if !old.lost => sk.reread_link_wires(link, &was.wires, &was.wire_sources)?,
+            Some(was) if !old.lost => sk.reread_link_wires(link, &was.wires, &was.wire_sources, &was.wire_pieces)?,
             _ => Reread::Nowhere,
         };
         let known = how != Reread::Nowhere;
@@ -1845,11 +1845,11 @@ pub(super) fn relink<T>(
             now.iter_mut().flat_map(|pieces| pieces.values_mut()).for_each(Vec::clear);
         }
         match &was {
-            _ if !checked_again => sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?,
+            _ if !checked_again => sk.set_link_wires_from(link, &r.wires, &r.wire_sources, &r.wire_pieces)?,
             Some(was) if known && picks && solidcraft_doc::project::offset_repicked(Some(was), &r) => {
                 sk.set_link_wires_repicked(link, &r.wires, &r.wire_sources, &was.wire_pieces, &now, how)?;
             }
-            Some(_) if known => sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?,
+            Some(_) if known => sk.set_link_wires_from(link, &r.wires, &r.wire_sources, &r.wire_pieces)?,
             _ => sk.set_link_wires_unread(link, &r.wires, &r.wire_sources, &now, old.lost || was.is_none())?,
         }
         sk.set_link_source(link, r.source);
