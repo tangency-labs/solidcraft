@@ -629,6 +629,8 @@ pub struct WorkCounters {
     blends_recertified: Cell<u64>,
     vertex_drops: Cell<u64>,
     seam_tests: Cell<u64>,
+    boundary_vertices_classified: Cell<u64>,
+    face_boundary_searches: Cell<u64>,
     line_scratch_boxes: Cell<u64>,
     line_roots_added: Cell<u64>,
     line_leaves_not_run: Cell<u64>,
@@ -662,6 +664,7 @@ pub struct WorkCounters {
     cone_residual_evaluations: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
+    band_rays: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
     tangent_rollover_tests: Cell<u64>,
     fillet_record_visits: Cell<u64>,
@@ -1084,6 +1087,22 @@ impl WorkCounters {
         self.seam_tests.get()
     }
 
+    /// Vertices of a face that a curve classified on it is tried against: every one of the
+    /// face's, or those near the curve where a search of the face's boundary is kept from one
+    /// curve to the next ([`crate::query::face::p2::FaceClassifyCaches`]). Not the fork's
+    /// (#36542).
+    #[must_use]
+    pub fn boundary_vertices_classified(&self) -> u64 {
+        self.boundary_vertices_classified.get()
+    }
+
+    /// Searches built over the vertices and edges of a face with many of them, for the curves
+    /// classified on it (`query::face::p2::FaceBoundaryIndex`). Not the fork's (#36542).
+    #[must_use]
+    pub fn face_boundary_searches(&self) -> u64 {
+        self.face_boundary_searches.get()
+    }
+
     /// Stretches a curve intersection certified to keep its two curves within the
     /// tolerance, from a point solution to an end of either curve, to learn whether the
     /// solution moves to that end (`move_contacts_to_curve_ends`): each certificate
@@ -1208,6 +1227,14 @@ impl WorkCounters {
     #[must_use]
     pub fn band_edge_solves(&self) -> u64 {
         self.band_edge_solves.get()
+    }
+
+    /// Rays fired through the part from the middle of a convex blend's section, to learn whether
+    /// the blend cuts the part (`blend::fillet_executive::session::band_cuts`): one for a run of
+    /// sections that no face of the part comes between. Not the fork's (#36542).
+    #[must_use]
+    pub fn band_rays(&self) -> u64 {
+        self.band_rays.get()
     }
 
     /// Pairs of rails of two blends on one face whose points the band check samples to learn
@@ -1505,6 +1532,8 @@ impl WorkCounters {
         self.blends_recertified.set(0);
         self.vertex_drops.set(0);
         self.seam_tests.set(0);
+        self.boundary_vertices_classified.set(0);
+        self.face_boundary_searches.set(0);
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
         self.moved_edges_unproved.set(0);
@@ -1519,6 +1548,7 @@ impl WorkCounters {
         self.cone_residual_evaluations.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
+        self.band_rays.set(0);
         self.band_pairs_sampled.set(0);
         self.tangent_rollover_tests.set(0);
         self.fillet_record_visits.set(0);
@@ -1603,6 +1633,11 @@ impl WorkCounters {
     pub fn add_band_edge_solve(&self) {
         self.band_edge_solves
             .set(self.band_edge_solves.get().saturating_add(1));
+    }
+
+    /// Counts one ray fired from the middle of a blend's section.
+    pub fn add_band_ray(&self) {
+        self.band_rays.set(self.band_rays.get().saturating_add(1));
     }
 
     /// Counts one pair of rails the band check samples.
@@ -1758,6 +1793,19 @@ impl WorkCounters {
     /// Counts one edge or vertex asked whether it is a seam or a pole of a face.
     pub(crate) fn add_seam_test(&self) {
         self.seam_tests.set(self.seam_tests.get().saturating_add(1));
+    }
+
+    /// Counts the `n` vertices of a face that a curve is classified against.
+    pub(crate) fn add_boundary_vertices_classified(&self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        let sum = self.boundary_vertices_classified.get().saturating_add(n);
+        self.boundary_vertices_classified.set(sum);
+    }
+
+    /// Counts one search built over the vertices and edges of a face.
+    pub(crate) fn add_face_boundary_search(&self) {
+        self.face_boundary_searches
+            .set(self.face_boundary_searches.get().saturating_add(1));
     }
 
     /// Counts one stretch certified for a contact's move to a curve end.
@@ -1971,6 +2019,8 @@ impl WorkCounters {
             blends_recertified,
             vertex_drops,
             seam_tests,
+            boundary_vertices_classified,
+            face_boundary_searches,
             line_scratch_boxes,
             line_roots_added,
             line_leaves_not_run,
@@ -2004,6 +2054,7 @@ impl WorkCounters {
             cone_residual_evaluations,
             band_face_solves,
             band_edge_solves,
+            band_rays,
             band_pairs_sampled,
             tangent_rollover_tests,
             fillet_record_visits,
@@ -2065,6 +2116,8 @@ impl WorkCounters {
             blends_recertified,
             vertex_drops,
             seam_tests,
+            boundary_vertices_classified,
+            face_boundary_searches,
             line_scratch_boxes,
             line_roots_added,
             line_leaves_not_run,
@@ -2098,6 +2151,7 @@ impl WorkCounters {
             cone_residual_evaluations,
             band_face_solves,
             band_edge_solves,
+            band_rays,
             band_pairs_sampled,
             tangent_rollover_tests,
             fillet_record_visits,

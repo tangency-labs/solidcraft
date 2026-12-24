@@ -1597,9 +1597,11 @@ fn point_3d_classify_edit_cached(
     point_cache: Option<&super::p2::FacePointCache>,
 ) -> Result<Option<Point2>> {
     let uv_domain = fp2::uv_domain(&b, f)?;
+    let point_cache = point_cache.filter(|c| c.face() == f);
     // HANG-29: refuse coordinates the point classification cannot handle
     if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
-        crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+        let boundary = point_cache.is_some_and(|c| c.boundary_coords_verified(&b));
+        crate::query::face::p3::check_face_coordinates_checked(k, &b, f, boundary, OP_POINT)?;
     }
 
     // init output - SM_PC_UNKNOWN is used for OUTSIDE the face's trim boundary

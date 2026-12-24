@@ -13,6 +13,10 @@
 //! A stamp is conservative: a mutable access that changes nothing still counts. Interior
 //! caches that geometry fills through `&self` are not writes; they never change a result.
 //!
+//! A write that only fills a cache of a value that was empty ([`Stamped::fill`]) counts as a
+//! write too, and is told apart for a reader that does not depend on the cache
+//! ([`Stamped::writes_but_fills`]).
+//!
 //! A [`WriteLog`] notes the items an arena's accessors write; the arena's stamp tells
 //! whether it saw every write.
 
@@ -50,6 +54,8 @@ pub(crate) struct Stamped<T> {
     value: T,
     origin: Origin,
     writes: u64,
+    /// Of `writes`, those that only filled an empty cache ([`Self::fill`]).
+    fills: u64,
 }
 
 impl<T> Stamped<T> {
@@ -59,6 +65,7 @@ impl<T> Stamped<T> {
             value,
             origin: origin.clone(),
             writes: 0,
+            fills: 0,
         }
     }
 
@@ -76,6 +83,20 @@ impl<T> Stamped<T> {
     /// How many mutable accesses this field has had (paired with the B-rep's shared [`Origin`]).
     pub(crate) const fn writes(&self) -> u64 {
         self.writes
+    }
+
+    /// Mutable access of a caller that only fills a cache which was empty: a write, as
+    /// `deref_mut`, that [`Self::writes_but_fills`] leaves out.
+    pub(crate) fn fill(&mut self) -> &mut T {
+        self.fills = self.fills.wrapping_add(1);
+        self
+    }
+
+    /// How many mutable accesses this field has had without those that only filled an empty
+    /// cache ([`Self::fill`]): for a reader to whom an empty cache and a filled one are the
+    /// same.
+    pub(crate) const fn writes_but_fills(&self) -> u64 {
+        self.writes.wrapping_sub(self.fills)
     }
 
     /// The value's stamp now.
@@ -169,6 +190,19 @@ impl<I: Copy + Ord> WriteLog<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filled_cache_moves_the_stamp_but_not_the_count_without_fills() {
+        let mut v = Stamped::new(vec![1, 2], &Origin::new());
+        v.push(3);
+        let (stamp, but_fills) = (v.stamp(), v.writes_but_fills());
+        v.fill().push(4);
+        assert_eq!(*v, [1, 2, 3, 4]);
+        assert_ne!(v.stamp(), stamp);
+        assert_eq!(v.writes_but_fills(), but_fills);
+        v.push(5);
+        assert_ne!(v.writes_but_fills(), but_fills);
+    }
 
     #[test]
     fn a_read_keeps_the_stamp_and_a_mutable_access_moves_it() {

@@ -4,6 +4,7 @@ use solidcore::blend::fillet_corner::p3::FilletCornerKind;
 use solidcore::blend::fillet_executive::p3::VertexEntry;
 use solidcore::blend::fillet_executive::session::{FilletBody, FilletObject, FilletSession};
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGenerator;
+use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::ids;
 use solidcore::kernel::UpstreamFixes;
@@ -11,12 +12,12 @@ use solidcore::math::{Point3, Vec3, PI};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::CPoint;
-use solidcore::primitive::api_primitives::create_box;
+use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::surface::procedural_blend::BlendCounts;
 use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
-use solidcore::topology::edge;
+use solidcore::topology::{edge, EdgeId};
 use solidcore::{EntityRef, Kernel};
 
 #[test]
@@ -823,4 +824,140 @@ fn a_session_run_step_by_step_reads_its_rounds_as_do_fillet_does() {
         whole_counts.net_evaluations > 0,
         "do_fillet {whole_counts:?}"
     );
+}
+
+/// What one rail's classification answered: per interval its two ends and what its start, its
+/// middle and its end lie on.
+type RailClass = Vec<([f64; 2], [String; 3])>;
+
+/// The rims of the 2 mm holes, `n` x `n` at an 8 mm pitch, of a plate 10 mm thick, blended 0.5
+/// (`xsect` 1 a round, 0 a chamfer) up to where their rails are classified on the plate's top
+/// and the holes' walls: every rail's classification, the vertices the curves were tried
+/// against and the searches built over a face's boundary from the solvers' geometry on. The
+/// first hole stands 0.7 off the plate's side, so its rail runs 0.2 beside another edge.
+/// `kept` is the kernel's [`Kernel::memoize_curve_caches`] during the blend: without it
+/// nothing is kept from one rail to the next.
+#[allow(clippy::unwrap_used)]
+fn rails_of_a_holed_plate(n: u32, xsect: u32, kept: bool) -> (Vec<RailClass>, u64, u64) {
+    let side = 8.0 * f64::from(n);
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let mut plate = create_box(&mut k, Point3::ZERO, side, side, 10.0).unwrap();
+    let mut rims = Vec::new();
+    for i in 0..n * n {
+        let (x, y) = (
+            if i == 0 {
+                2.7
+            } else {
+                8.0 * f64::from(i % n) + 4.0
+            },
+            8.0 * f64::from(i / n) + 4.0,
+        );
+        let hole = create_cylinder(&mut k, Point3::new(x, y, -1.0), 2.0, 12.0).unwrap();
+        plate = boolean_difference(&mut k, plate, hole).unwrap();
+        rims.push(Point3::new(x, y + 2.0, 10.0));
+    }
+    let on_rim = |q: &Point3| -> EdgeId {
+        let distance = |e| edge_closest_point(&k, &plate, e, *q).map(|c| c.closest.distance);
+        plate
+            .edges()
+            .ids()
+            .find(|&e| distance(e).is_ok_and(|d| d <= 1e-6))
+            .unwrap()
+    };
+    let edges: Vec<EdgeId> = rims.iter().map(on_rim).collect();
+    k.memoize_curve_caches = kept;
+    let mut session = FilletSession::new(&mut k, &mut plate).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &edges, 0.5, xsect, 2, 0.0)
+        .unwrap();
+    session.create_corners(&k, None).unwrap();
+    session.process_smooth_edge_sequences(&mut k).unwrap();
+    session.create_corner_vertices(&mut k).unwrap();
+    session.adjust_corner_topology(&mut k).unwrap();
+    k.work_counters.reset();
+    session.calculate_solver_geometry(&mut k).unwrap();
+    session.calculate_corner_edges(&mut k).unwrap();
+    session.trim_solver_rails(&mut k).unwrap();
+    session.classify_solver_rails(&mut k).unwrap();
+    let pseudo = session.pseudo_brep();
+    let classes = pseudo
+        .geoms()
+        .iter()
+        .flat_map(|geom| geom.rails.into_iter().flatten())
+        .map(|rail| {
+            let record = pseudo.fillet_edge(rail).unwrap();
+            let intervals = record.curve_class().unwrap().intervals();
+            intervals
+                .iter()
+                .map(|i| {
+                    let on = [&i.start, &i.mid, &i.end]
+                        .map(|p| format!("{:?} {:?}", p.point_class(), p.object()));
+                    ([i.interval.min(), i.interval.max()], on)
+                })
+                .collect()
+        })
+        .collect();
+    (
+        classes,
+        k.work_counters.boundary_vertices_classified(),
+        k.work_counters.face_boundary_searches(),
+    )
+}
+
+/// #36542: a rail is classified on the plate's top by the vertices and edges near it, from a
+/// search of the top's boundary kept from one rail to the next, so the vertices tried grow
+/// with the holes: at most 16 for each on plates of 4 x 4 and 8 x 8 holes, with at most two
+/// searches of the one large face. Before, each rail was tried against every vertex of the
+/// top (20 and 68 of them), several times over, and the work grew with the square of the
+/// holes.
+///
+/// The searches stay good while the holes' own walls are classified in between: those fill
+/// gap caches of the walls' edge and vertex uses, which are no change of the top.
+#[test]
+fn rails_on_one_face_meet_only_the_vertices_near_them() {
+    for xsect in [0, 1] {
+        for n in [4, 8] {
+            let (rails, tried, searches) = rails_of_a_holed_plate(n, xsect, true);
+            let holes = u64::from(n * n);
+            eprintln!(
+                "xsect {xsect}, {n} x {n} holes: {tried} vertices tried, {searches} searches"
+            );
+            let count = u64::try_from(rails.len()).unwrap();
+            assert!(count >= 2 * holes, "{count} rails");
+            assert!(tried > 0, "{n} x {n}: no rail was classified");
+            assert!(
+                tried <= 16 * holes,
+                "xsect {xsect}, {n} x {n}: {tried} vertices, over 16 for each of {holes} holes"
+            );
+            assert!(
+                (1..=2).contains(&searches),
+                "xsect {xsect}, {n} x {n}: {searches} searches"
+            );
+        }
+    }
+}
+
+/// #36542: what is kept from one rail to the next changes no answer: every rail of the holed
+/// plate has the intervals it has with nothing kept, on the same objects.
+#[test]
+fn rails_classified_from_kept_searches_answer_as_without_them() {
+    for xsect in [0, 1] {
+        let (with, ..) = rails_of_a_holed_plate(4, xsect, true);
+        let (without, _, searches) = rails_of_a_holed_plate(4, xsect, false);
+        assert_eq!(searches, 0, "nothing is to be kept");
+        assert_eq!(with.len(), without.len());
+        for (i, (a, b)) in with.iter().zip(&without).enumerate() {
+            assert_eq!(a.len(), b.len(), "xsect {xsect}, rail {i}: {a:?} vs {b:?}");
+            for ((at, on), (at_b, on_b)) in a.iter().zip(b) {
+                assert_eq!(on, on_b, "xsect {xsect}, rail {i}");
+                assert!(
+                    at.iter().zip(at_b).all(|(x, y)| (x - y).abs() <= 1e-12),
+                    "xsect {xsect}, rail {i}: {at:?} vs {at_b:?}"
+                );
+            }
+        }
+    }
 }

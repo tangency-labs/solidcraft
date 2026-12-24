@@ -1058,11 +1058,12 @@ pub fn calc_max_edge_face_gap(
     // Get Mate (Mates share the same gaps)
     let mate_eu = mate(b, eu)?;
 
-    // when asked - clear cache
+    // when asked - clear cache (not upstream: one that is clear is not written, #36542)
     if cache {
-        b.edgeuse_mut(eu)?.max_edge_face_gap.reset();
-        if let Some(m) = mate_eu {
-            b.edgeuse_mut(m)?.max_edge_face_gap.reset();
+        for x in core::iter::once(eu).chain(mate_eu) {
+            if b.edgeuse(x)?.max_edge_face_gap != EdgeFaceGap::new() {
+                b.edgeuse_mut(x)?.max_edge_face_gap.reset();
+            }
         }
     }
 
@@ -1097,12 +1098,7 @@ pub fn calc_max_edge_face_gap(
             face_uv: rail.face_uv,
         };
         if cache {
-            b.edgeuse_mut(eu)?.max_edge_face_gap = gap;
-            if let Some(m) = mate_eu {
-                let r = b.edgeuse_mut(m)?;
-                r.max_edge_face_gap = gap;
-                r.max_edge_face_gap.set_edgeuse(Some(m));
-            }
+            store_with_mate(b, eu, mate_eu, gap)?;
         }
         return Ok(gap);
     }
@@ -1141,17 +1137,28 @@ pub fn calc_max_edge_face_gap(
     // gap
     let gap = EdgeFaceGap::with(k, b, Some(eu), edge_t, Some(face_uv))?;
     if cache {
-        b.edgeuse_mut(eu)?.max_edge_face_gap = gap;
-        // keep Mate gaps current
-        if let Some(m) = mate_eu {
-            let r = b.edgeuse_mut(m)?;
-            r.max_edge_face_gap = gap;
-            r.max_edge_face_gap.set_edgeuse(Some(m));
-        }
+        store_with_mate(b, eu, mate_eu, gap)?;
     }
 
     // all done
     Ok(gap)
+}
+
+/// Caches `gap` on edge use `eu` and, naming the mate, on its mate `mate_eu`.
+fn store_with_mate(
+    b: &mut Brep,
+    eu: EdgeuseId,
+    mate_eu: Option<EdgeuseId>,
+    gap: EdgeFaceGap,
+) -> Result<()> {
+    b.store_edge_face_gap(eu, gap)?;
+    // keep Mate gaps current
+    if let Some(m) = mate_eu {
+        let mut of_mate = gap;
+        of_mate.set_edgeuse(Some(m));
+        b.store_edge_face_gap(m, of_mate)?;
+    }
+    Ok(())
 }
 
 /// A round's rail on its own face, bounded by the net's certificate ([`blend_rail_gap`]).
