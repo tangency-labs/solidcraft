@@ -1071,9 +1071,24 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
     out
 }
 
+/// Which undo step a [`Snapshot`] is. Two steps can hold the same state (hiding a body, showing it
+/// and hiding it again), and a full history keeps its length, so neither the contents nor the place
+/// in the history tells one step from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepId(u64);
+
+impl StepId {
+    pub(crate) fn next() -> StepId {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        StepId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// One undo step.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    /// Which step this is. A copy of the step keeps it, and so does the step after Undo and Redo.
+    pub id: StepId,
     pub label: String,
     /// How many commands this one step takes back: 1, or more for a step that grouped several (an
     /// agent chat message's changes, Move/Copy).
@@ -1121,6 +1136,7 @@ impl Snapshot {
     /// taken.
     pub fn of(s: &Session, label: &str) -> Snapshot {
         Snapshot {
+            id: StepId::next(),
             label: label.to_string(),
             steps: 1,
             doc: s.doc.clone(),
@@ -1146,6 +1162,7 @@ impl Snapshot {
     /// Empty snapshot of `doc` (used by callers/tests that construct synthetic undo entries).
     pub fn with_doc(doc: Arc<Document>) -> Snapshot {
         Snapshot {
+            id: StepId::next(),
             label: String::new(),
             steps: 1,
             doc,
@@ -1172,6 +1189,7 @@ impl Snapshot {
     /// retain evaluated body geometry.
     pub(crate) fn clone_without_evaluated(&self) -> Snapshot {
         Snapshot {
+            id: self.id,
             label: self.label.clone(),
             steps: self.steps,
             doc: self.doc.clone(),
@@ -2636,6 +2654,19 @@ fn has_dropped_link(sketch: &solidcraft_sketch::Sketch) -> bool {
 
 fn doc_has_import_payload(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Import { step, records, .. } if !step.is_empty() || records.is_some()))
+}
+
+/// The import payloads of `doc`, in its features' order, as [`collect_doc_import_payloads`]
+/// keys them: each STEP text by address and length (none when empty), each records by address.
+/// Two designs with the same keys add the same payloads.
+fn import_payload_keys(doc: &Document, out: &mut Vec<(Option<(usize, usize)>, Option<usize>)>) {
+    out.clear();
+    for feature in &doc.features {
+        if let solidcraft_doc::FeatureKind::Import { step, records, .. } = &feature.kind {
+            let step = (!step.is_empty()).then(|| (step.as_ptr() as usize, step.len()));
+            out.push((step, records.as_ref().map(|records| Arc::as_ptr(records.as_arc()) as usize)));
+        }
+    }
 }
 
 fn collect_doc_import_payloads(
@@ -6901,6 +6932,26 @@ impl Session {
         self.checkpoints.retain(|c| c.id != id);
     }
 
+    /// This design opened as another of its own, with the model already evaluated: a sample shown
+    /// in a tab from the one the start page keeps. Unlike a [`Session::scratch`], closing it stops
+    /// its own work only, and work goes on in it when this session or another copy closes (#37271).
+    pub fn opened_copy(&self) -> Session {
+        Session {
+            stop: Default::default(),
+            is_copy: false,
+            answers_import_checks: true,
+            redo_watch: None,
+            ids: solidcraft_doc::ids::IdSource::from_entropy(),
+            uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            source_path: None,
+            document_id: solidcraft_doc::ids::new_document_id(),
+            scratch_visibility: None,
+            scratch_doc: None,
+            crash_compute: None,
+            ..self.scratch()
+        }
+    }
+
     /// A scratch copy of the session (same design and model, no history or log) to try
     /// commands on without touching this one. An active command can be named in a crash report.
     pub fn scratch(&self) -> Session {
@@ -7935,18 +7986,33 @@ impl Session {
         let mut evict = self.undo.len().saturating_sub(max_steps);
         let remaining = &self.undo[evict..];
         if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
-            let mut seen_docs = std::collections::HashSet::new();
             let mut seen_steps = std::collections::HashSet::new();
             let mut seen_records = std::collections::HashSet::new();
-            seen_docs.insert(Arc::as_ptr(&self.doc) as usize);
             let _ = collect_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_records);
+            // The keys of the design counted last (the live one first): all of them are counted
+            // by then, so a step whose design has the same keys adds nothing and is not hashed
+            // again. A design counted before (the live one, or one two steps share) adds nothing
+            // either way. The steps of a drag share the live design's payloads: each is compared,
+            // none is hashed.
+            let (mut counted, mut keys) = (Vec::new(), Vec::new());
+            import_payload_keys(&self.doc, &mut counted);
+            // The design read last: a step that holds it again (steps that share one design, as
+            // those that only show or hide do) is not read again. Its keys are the ones counted.
+            let mut read_last = Arc::as_ptr(&self.doc);
             let mut retained_bytes = 0usize;
             for (offset_from_end, step) in remaining.iter().rev().enumerate() {
                 let kept_from_newest = offset_from_end + 1;
-                let added = if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
-                    collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
-                } else {
+                let added = if std::ptr::eq(Arc::as_ptr(&step.doc), read_last) {
                     0
+                } else {
+                    read_last = Arc::as_ptr(&step.doc);
+                    import_payload_keys(&step.doc, &mut keys);
+                    if keys == counted {
+                        0
+                    } else {
+                        std::mem::swap(&mut keys, &mut counted);
+                        collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+                    }
                 };
                 if kept_from_newest > min_steps && added > 0 && retained_bytes.saturating_add(added) > max_superseded_bytes {
                     evict += remaining.len() - offset_from_end;
@@ -8849,7 +8915,8 @@ fn sketch_conflict_error(
     if !probed.is_empty() && report.folded.is_empty() {
         report.failing = sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
     }
-    let why = report.failure(|f| format!("its constraints would conflict ({f})"));
+    let held = if report.folded.is_empty() { cmd::fixed_in_conflict(sketch, &report.failing) } else { String::new() };
+    let why = report.failure(|f| format!("its constraints would conflict ({f}){held}"));
     EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"))
 }
 
@@ -9009,6 +9076,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
         faces_renumbered: _,
+        pieces_named_before: _,
         weld_touches: _,
         body_name_log: _,
         newer_file: _,
