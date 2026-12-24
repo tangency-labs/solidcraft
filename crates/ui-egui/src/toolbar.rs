@@ -2103,12 +2103,13 @@ impl<'n> RibbonPanels<'n> {
                 }
             }
             let popup_id = ui.scope_id().with(("panel_menu", tab, panel));
+            let tip = if crate::workspace::panel_label(tab, panel) == "PMI" { tr!(app, "ui.pmi_panel_tip") } else { app.tr_label(panel) };
             panels.push(Panel {
                 section,
                 panel,
                 key: format!("{tab}:{panel}"),
                 label: resolve(label),
-                tip: format!("{} ({})", app.tr_label(panel), (large.len() + gallery.len()).max(commands.len())),
+                tip: format!("{tip} ({})", (large.len() + gallery.len()).max(commands.len())),
                 icon: large.first().or(gallery.first()).map(|b| b.pinned).or(first_command).map(|c| c.icon),
                 enabled: !commands.is_empty() || panel == "SELECT",
                 commands,
@@ -2665,6 +2666,17 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             let sketch_create = tab == "SKETCH" && *panel == "CREATE";
             let popup_id = data.popup_id;
             let (collapsed, trimmed, lr) = (g.collapsed, g.trimmed, g.label);
+            if crate::workspace::panel_label(&tab, panel) == "PMI" {
+                // The kit publishes the stable GD&T targets. Also accept the caption used in preview builds.
+                let caption = format!("panel:{tab}:PMI");
+                crate::scenario::publish_handle(&caption, lr.center());
+                crate::scenario::publish_rect(&caption, g.rect);
+                crate::scenario::publish_target(&format!("ribbon:section:{tab}:PMI"), lr);
+                if collapsed && let Some(at) = crate::scenario::handle_at(&format!("collapsed:{tab}:GD&T")) {
+                    crate::scenario::publish_handle(&format!("collapsed:{tab}:PMI"), at);
+                }
+                let _ = g.label_response.clone().backing_on_hover_text(data.tip.as_str());
+            }
             let opened = opened.contains(&g.group);
             if follow_panel_hover && g.hot {
                 hovered_panel_menu = Some(popup_id);
@@ -8861,6 +8873,38 @@ mod ribbon_label_tests {
     use super::*;
 
     #[test]
+    fn pmi_handles_share_the_original_section_on_the_model_and_in_drawings() {
+        use crate::scenario::{Harness, handle_at, rect_of};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.hidden_toolbar_tabs.clear();
+        h.call("ui.resize", json!({"width":1600,"height":900}));
+        for (tab, tools) in [("ANNOTATE", ["annotation.frame.add", "annotation.datum.add"]), ("DRAWING ANNOTATE", ["drawing.gdt", "drawing.datum"])] {
+            if tab == "DRAWING ANNOTATE" {
+                h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+                h.call("ui.workspace", json!({"workspace": "drawing"}));
+                h.app.run("drawing.create", json!({})).unwrap();
+                h.frames(3);
+            }
+            h.app.ui.tab = tab.into();
+            h.frames(3);
+            for prefix in ["panel", "ribbon:section"] {
+                let original = format!("{prefix}:{tab}:GD&T");
+                let alias = format!("{prefix}:{tab}:PMI");
+                assert!(handle_at(&original).is_some(), "{original}");
+                assert_eq!(handle_at(&original), handle_at(&alias));
+                assert_eq!(rect_of(&original), rect_of(&alias));
+            }
+            for tool in tools {
+                crate::toolbar_custom::remove(&mut h.app, tab, tool);
+            }
+            h.frames(3);
+            let collapsed = handle_at(&format!("collapsed:{tab}:GD&T")).unwrap();
+            assert_eq!(handle_at(&format!("collapsed:{tab}:PMI")), Some(collapsed));
+        }
+    }
+
+    #[test]
     fn catalog_ribbon_captions_match_the_translated_word_cased_headings() {
         for (language, model_captions) in [("en", ["Modify", "Arrange", "Construct"]), ("de", ["Ändern", "Anordnen", "Konstruktion"])] {
             let mut h = crate::scenario::Harness::new();
@@ -8892,7 +8936,14 @@ mod ribbon_label_tests {
                         let row = panels.row(crate::workspace::tab_accent(&Tokens::get(), tab), true, None, "");
                         for (panel, ..) in ribbon_panels(&h.app, tab) {
                             let group = row.groups.iter().find(|g| g.name == panel).unwrap();
-                            let caption = if exit_panel(tab, panel) { tr!(h.app, "ui.ribbon_exit").to_owned() } else { ribbon_label(&h.app, panel) };
+                            let caption = if crate::workspace::panel_label(tab, panel) == "PMI" {
+                                assert!(group.tip.contains(tr!(h.app, "ui.pmi_panel_tip")));
+                                "PMI".to_owned()
+                            } else if exit_panel(tab, panel) {
+                                tr!(h.app, "ui.ribbon_exit").to_owned()
+                            } else {
+                                ribbon_label(&h.app, panel)
+                            };
                             assert_eq!(group.label, caption, "{language} {tab}/{panel}");
                         }
                         if tab == "MODEL" {

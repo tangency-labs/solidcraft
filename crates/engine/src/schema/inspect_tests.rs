@@ -1163,7 +1163,7 @@ fn every_default_ribbon_button_is_in_the_command_list() {
                     p["tab"].as_str().unwrap().eq_ignore_ascii_case(match section.tab {
                         "DRAWING PARTS" => "Parts & Tables",
                         tab => tab.strip_prefix("DRAWING ").unwrap_or(tab),
-                    }) && p["group"].as_str().unwrap().eq_ignore_ascii_case(section.panel)
+                    }) && p["group"].as_str().unwrap().eq_ignore_ascii_case(crate::ribbon::panel_label(section.tab, section.panel))
                         && p["label"] == crate::ribbon::ribbon_button_label(command)
                         && p["in_menu"] == false
                 }),

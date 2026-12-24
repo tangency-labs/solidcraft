@@ -64,7 +64,7 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     // PMI sits next to the dimensions (#26059); it may become its own tab once it has five tools.
-    Section { tab: "DRAWING ANNOTATE", panel: "PMI", promoted: 2, ids: &["drawing.gdt", "drawing.datum"] },
+    Section { tab: "DRAWING ANNOTATE", panel: "GD&T", promoted: 2, ids: &["drawing.gdt", "drawing.datum"] },
     Section { tab: "DRAWING ANNOTATE", panel: "NOTES", promoted: 2, ids: &["drawing.note", "drawing.leader", "drawing.note.chamfer"] },
     Section {
         tab: "DRAWING ANNOTATE",
@@ -329,7 +329,7 @@ pub const SECTIONS: &[Section] = &[
     // The sheet is a drawing's one plane; the model's are made and chosen first, as a sketch's is.
     Section { tab: "ANNOTATE", panel: "PLANE", promoted: 1, ids: &["annotation.plane.add"] },
     Section { tab: "ANNOTATE", panel: "MEASURE", promoted: 1, ids: &["sketch.dimension"] },
-    Section { tab: "ANNOTATE", panel: "PMI", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
+    Section { tab: "ANNOTATE", panel: "GD&T", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
     Section { tab: "ANNOTATE", panel: "NOTES", promoted: 1, ids: &["note.add"] },
     // Freehand marks on the model (owner 2026-12-07: the 3D Brush moves here from the sketch tabs).
     Section { tab: "ANNOTATE", panel: "MARKUP", promoted: 1, ids: &["sketch.brush_3d"] },
@@ -826,6 +826,12 @@ fn word_cased(name: &str) -> String {
         .join(" ")
 }
 
+/// The name a section shows: PMI for the tolerance and datum tools of both Annotate tabs. Their
+/// section key stays GD&T, for toolbar preferences and automation.
+pub fn panel_label<'a>(tab: &str, panel: &'a str) -> &'a str {
+    if matches!((tab, panel), ("ANNOTATE" | "DRAWING ANNOTATE", "GD&T")) { "PMI" } else { panel }
+}
+
 /// All built-in default placements; no window, translation, or session is needed.
 pub fn placements(id: &str) -> Vec<Placement> {
     static ALL: std::sync::OnceLock<std::collections::BTreeMap<&'static str, Vec<Placement>>> = std::sync::OnceLock::new();
@@ -844,7 +850,7 @@ pub fn placements(id: &str) -> Vec<Placement> {
                             "DRAWING REVIEW" => "Review",
                             tab => tab,
                         }),
-                        group: if section.panel == "PMI" { "PMI".into() } else { word_cased(section.panel) },
+                        group: if panel_label(section.tab, section.panel) == "PMI" { "PMI".into() } else { word_cased(section.panel) },
                         label: if in_menu { command.label } else { ribbon_button_label(command) }.into(),
                         in_menu,
                     });

@@ -715,8 +715,8 @@ pub fn ungrouped(tab: &str, panel: &str, commands: &[&CommandSpec]) -> Vec<&'sta
 }
 
 pub use solidcraft_engine::ribbon::{
-    AGENT_ONLY, RIBBON_LABELS, SECTIONS, destination, layout, layout_for, legacy_destination, legacy_panel, legacy_render_destination, panels,
-    ribbon_button_label,
+    AGENT_ONLY, RIBBON_LABELS, SECTIONS, destination, layout, layout_for, legacy_destination, legacy_panel, legacy_render_destination, panel_label,
+    panels, ribbon_button_label,
 };
 
 /// Families keep their full menu title while using the first command's compact ribbon name.
@@ -1737,7 +1737,7 @@ mod tests {
         assert!(views.iter().any(|command| command.id == "drawing.view.flat_pattern"));
         assert!(!views.iter().any(|command| command.id == "drawing.view.projected.planned"));
         assert_eq!(panels("DRAWING LAYOUT"), ["VIEWS", "ARRANGE", "INSERT"]);
-        assert_eq!(panels("DRAWING ANNOTATE"), ["MEASURE", "PMI", "NOTES", "SYMBOLS", "ARRANGE"]);
+        assert_eq!(panels("DRAWING ANNOTATE"), ["MEASURE", "GD&T", "NOTES", "SYMBOLS", "ARRANGE"]);
         assert_eq!(panels("DRAWING PARTS"), ["ASSEMBLY", "TABLES"]);
         assert_eq!(panels("DRAWING REVIEW"), ["CHANGES", "REVISION", "OUTPUT"]);
         let (tables, _) = layout("DRAWING PARTS", "TABLES", &specs).unwrap();
@@ -1761,21 +1761,23 @@ mod tests {
     /// the plane the view faces, and Finish leaves it with what it did as one undo step.
     #[test]
     fn the_annotate_tab_mirrors_the_drawings_and_its_tools_enter_annotate_mode() {
-        assert_eq!(panels("ANNOTATE"), ["PLANE", "MEASURE", "PMI", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
+        assert_eq!(panels("ANNOTATE"), ["PLANE", "MEASURE", "GD&T", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
         // The 3D Brush is on the Annotate tab only, out of the sketch tabs.
         let brush: Vec<_> = SECTIONS.iter().filter(|s| s.ids.contains(&"sketch.brush_3d")).map(|s| (s.tab, s.panel)).collect();
         assert_eq!(brush, [("ANNOTATE", "MARKUP")]);
         assert!(!panels("INSPECT").contains(&"ANNOTATE"), "Inspect › Annotate is gone");
-        let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "PMI").map(|s| s.ids.len());
-        let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "PMI").map(|s| s.ids.len());
+        let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
+        let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
         assert_eq!(drawing, model, "the same PMI tools, in the same order");
         let labels = |ids: [&str; 2]| ids.map(|id| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l));
         assert_eq!(labels(["annotation.frame.add", "annotation.datum.add"]), [Some("Tolerance"), Some("Datum")]);
         assert_eq!(labels(["drawing.gdt", "drawing.datum"]), [Some("Tolerance"), Some("Datum")], "the model's names");
-        assert_eq!(tab_name("PMI"), "PMI");
         let note = |id: &str| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l);
         assert_eq!(note("note.add"), note("drawing.note"), "Note, as the drawing says it");
         let mut h = crate::scenario::Harness::new();
+        for tab in ["ANNOTATE", "DRAWING ANNOTATE"] {
+            assert_eq!(tab_name(panel_label(tab, "GD&T")), "PMI", "{tab}");
+        }
         h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
         let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64();
         let steps = h.app.session.undo.len();

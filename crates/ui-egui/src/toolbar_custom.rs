@@ -223,11 +223,11 @@ impl ToolbarCustom {
         if version < 3 {
             self.migrate_render_tabs();
         }
-        // Both Annotate tabs' GD&T panel is now PMI. Preserve explicit removals, pins and menu order.
+        // Accept the preview key, but prefer edits made in a release that still uses GD&T.
         for orders in [&mut self.panels, &mut self.menus] {
             for tab in ["ANNOTATE", "DRAWING ANNOTATE"] {
-                if let Some(ids) = orders.remove(&key(tab, "GD&T")) {
-                    orders.entry(key(tab, "PMI")).or_insert(ids);
+                if let Some(ids) = orders.remove(&key(tab, "PMI")) {
+                    orders.entry(key(tab, "GD&T")).or_insert(ids);
                 }
             }
         }
@@ -887,7 +887,7 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                                 if cmds.is_empty() {
                                     continue;
                                 }
-                                ui_kit::section(ui, panel, app.tr_label(panel), true, |ui| {
+                                ui_kit::section(ui, panel, app.tr_label(crate::workspace::panel_label(&tab, panel)), true, |ui| {
                                     let shown = buttons(app, &tab, panel, &cmds, n);
                                     for c in &cmds {
                                         let mut on = shown.iter().any(|b| b.id == c.id) || pinned_on(app, &tab, c.id).is_some();
@@ -1118,42 +1118,41 @@ mod migration_tests {
         }
     }
 
-    /// What was removed from, pinned to or reordered in a GD&T panel stays in the PMI panel, on the
-    /// model's Annotate tab and on the drawing's. A layout that holds both names keeps the PMI one.
+    /// What was removed from, pinned to or reordered in the panel that releases call GD&T stays in the
+    /// PMI panel, on the model's Annotate tab and on the drawing's. A preview build's key is taken over.
     #[test]
-    fn pmi_keeps_the_pins_removals_and_menu_order_saved_as_gdt() {
+    fn the_pmi_panels_keep_the_pins_removals_and_menu_order_saved_as_gdt() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         for (tab, frame, datum) in
             [("ANNOTATE", "annotation.frame.add", "annotation.datum.add"), ("DRAWING ANNOTATE", "drawing.gdt", "drawing.datum")]
         {
-            let (old, new) = (key(tab, "GD&T"), key(tab, "PMI"));
+            let (saved, preview) = (key(tab, "GD&T"), key(tab, "PMI"));
             let lists = panel_lists(tab);
-            let (_, commands, promoted) = lists.iter().find(|(panel, ..)| *panel == "PMI").unwrap();
+            let (_, commands, promoted) = lists.iter().find(|(panel, ..)| *panel == "GD&T").unwrap();
             let mut shown = |panels: Value, menus: Value| {
                 app.toolbar_custom.load(&json!({"version": 4, "panels": panels, "menus": menus}));
                 let custom = &app.toolbar_custom;
-                assert!(!custom.panels.contains_key(&old) && !custom.menus.contains_key(&old), "{tab}: the old name is gone");
+                assert!(!custom.panels.contains_key(&preview) && !custom.menus.contains_key(&preview), "{tab}: one name is kept");
                 let mut reloaded = ToolbarCustom::default();
                 reloaded.load(&custom.prefs());
                 assert_eq!(*custom, reloaded, "{tab}: saved and loaded again");
                 let ids = |commands: Vec<&'static CommandSpec>| commands.iter().map(|c| c.id).collect::<Vec<_>>();
-                let menu = order_grouped(&app, tab, "PMI", crate::workspace::grouped_commands(tab, "PMI", commands));
-                (ids(buttons(&app, tab, "PMI", commands, *promoted)), menu.iter().map(|(_, c)| c.id).collect::<Vec<_>>())
+                let menu = order_grouped(&app, tab, "GD&T", crate::workspace::grouped_commands(tab, "GD&T", commands));
+                (ids(buttons(&app, tab, "GD&T", commands, *promoted)), menu.iter().map(|(_, c)| c.id).collect::<Vec<_>>())
             };
             assert_eq!(shown(json!({}), json!({})), (vec![frame, datum], vec![frame, datum]), "{tab}: as it comes");
-            assert_eq!(shown(json!({(old.as_str()): []}), json!({})).0, Vec::<&str>::new(), "{tab}: both removed");
-            assert_eq!(shown(json!({(old.as_str()): [datum]}), json!({})).0, [datum], "{tab}: one removed");
-            assert_eq!(
-                shown(json!({(old.as_str()): [datum, "note.add", frame]}), json!({})).0,
-                [datum, "note.add", frame],
-                "{tab}: pinned and reordered"
-            );
-            assert_eq!(shown(json!({}), json!({(old.as_str()): [datum, frame]})).1, [datum, frame], "{tab}: menu order");
+            for name in [saved.as_str(), preview.as_str()] {
+                assert_eq!(shown(json!({name: []}), json!({})).0, Vec::<&str>::new(), "{name}: both removed");
+                assert_eq!(shown(json!({name: [datum]}), json!({})).0, [datum], "{name}: one removed");
+                assert_eq!(shown(json!({name: [datum, "note.add", frame]}), json!({})).0, [datum, "note.add", frame], "{name}: pinned and reordered");
+                assert_eq!(shown(json!({}), json!({name: [datum, frame]})).1, [datum, frame], "{name}: menu order");
+            }
+            // An older build edits pins while a preview entry remains.
             let both = shown(
-                json!({(old.as_str()): [frame], (new.as_str()): [datum]}),
-                json!({(old.as_str()): [frame, datum], (new.as_str()): [datum, frame]}),
+                json!({(saved.as_str()): [datum], (preview.as_str()): [frame]}),
+                json!({(saved.as_str()): [datum, frame], (preview.as_str()): [frame, datum]}),
             );
-            assert_eq!(both, (vec![datum], vec![datum, frame]), "{tab}: the PMI panel's own lists win");
+            assert_eq!(both, (vec![datum], vec![datum, frame]), "{tab}: the lists a release saved win");
         }
     }
 
