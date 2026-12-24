@@ -1032,9 +1032,10 @@ fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
 ///
 /// Every layout of the walls is cut right, at every length: half-turn faces at 1 and 3 turns,
 /// joined walls at a quarter, a half, three quarters of a turn, 1, 3, 6 and 22 turns, and at a
-/// half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis (its
-/// seams elsewhere; on main a radian left the bodies with sliver faces the check refuses). A
-/// quarter turn spun a radian is still refused by name, as on main (below). The flank's
+/// quarter, a half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis
+/// (its seams elsewhere; before, a radian left the bodies with sliver faces the check refuses). A
+/// quarter turn is a half-turn piece's size, so it keeps the general intersection; spun a radian,
+/// its cut was refused with "keeps faces that bound no material" until #37598. The flank's
 /// walls meet the bore along the vertex's own helix (the screw section of a profile end on the
 /// cylinder, `surface::procedural_sweep::cylinder_section`); the general intersection traced
 /// helices about 5e-5 off it, and the merge then read the long joined flank as coincident with
@@ -1126,6 +1127,7 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
         ("fine", &fine, fine_turn, 0.75, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.5, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 0.0),
+        ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 1.0),
         (
             "straight",
             &straight,
@@ -1151,16 +1153,6 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
             "{name} {turns} turns {walls:?} spun {spin}: removed {removed}, want {want}"
         );
     }
-    // A quarter turn spun a radian: a wall that short is a half-turn piece's size, so it keeps
-    // the general intersection (saved designs' face names), and that is refused by name, as on
-    // main; the closed form for it is a follow-up
-    assert!(
-        matches!(
-            cut(&fine, 0.25, ScrewWalls::Joined, 1.0),
-            Err(Error::ResultBoundsNoMaterial)
-        ),
-        "a quarter turn spun a radian: refused by name, not built"
-    );
 }
 
 /// A box and a short bar screwed about a rod's axis, everything they pass through
@@ -2862,7 +2854,11 @@ fn a_loft_sheet_refuses_bad_sections() {
 
 /// A loft's end square to its section's plane, with `weight`.
 fn square_end(weight: f64) -> LoftEnd {
-    LoftEnd::Square { weight, order: 1 }
+    LoftEnd::Square {
+        weight,
+        order: 1,
+        by_control_points: false,
+    }
 }
 
 /// The valid solid `loft_with_ends` makes of `sections`.
@@ -3242,6 +3238,49 @@ fn a_loft_s_end_weights_shape_it_as_their_closed_form() {
     assert!(volume(1.0, 0.4) < volume(1.0, 1.0) && volume(1.0, 1.0) < volume(1.0, 1.8));
 }
 
+/// A circle of radius 2 (z = 0) lofted to one of radius 4.5 (z = 3) on its axis with square ends
+/// is round (tangency-labs/solidcraft#38055): every point leaves at the speed
+/// c = sqrt(2.5^2 + 3^2) = sqrt(15.25), and the wall is one meridian turned about the axis. Each
+/// coordinate of it is one Hermite interpolant, so with S(t) the one from 0 to 1 with no slope
+/// at a square end, r = 2 + 2.5 S and z = c (t - S) + 3 S. The volume is
+///
+/// ```text
+/// pi int r^2 dz = pi ((3 - c) int r^2 dS + c int r^2 dt)
+///               = pi (3 * 133/12 + c (int r^2 dt - 133/12)),  int r^2 dS = (4.5^3 - 2^3) / 7.5
+/// ```
+///
+/// - both ends G1, S = 3 t^2 - 2 t^3, int r^2 dt = 4 + 10/2 + 6.25 * 13/35: the bracket is 5/21,
+///   107.378982 mm^3;
+/// - the first end alone, S = t^2, int r^2 dt = 4 + 10/3 + 6.25/5: -5/2;
+/// - the last end alone, S = 2 t - t^2, int r^2 dt = 4 + 10 * 2/3 + 6.25 * 8/15: 35/12;
+/// - both ends G2, S the cubic spline 9/2 t^3 - 27/2 (t - 1/3)+^3 + 27/2 (t - 2/3)+^3,
+///   int r^2 dt = 4 + 10/2 + 6.25 * 1021/2520: 905/2016.
+///
+/// By control points, both ends G1 gave 107.528526 mm^3.
+#[test]
+fn a_loft_with_square_ends_between_coaxial_circles_is_round() {
+    let ring = |z: f64, r: f64| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)];
+    let sections = [ring(0.0, 2.0), ring(3.0, 4.5)];
+    let end = |order: usize, by_control_points: bool| LoftEnd::Square {
+        weight: 1.0,
+        order,
+        by_control_points,
+    };
+    let volume = |ends| lofted(&sections, ends).volume(1e-9).unwrap();
+    let c = 15.25_f64.sqrt();
+    for (ends, bracket) in [
+        ([end(1, false), end(1, false)], 5.0 / 21.0),
+        ([end(1, false), LoftEnd::Free], -2.5),
+        ([LoftEnd::Free, end(1, false)], 35.0 / 12.0),
+        ([end(2, false), end(2, false)], 905.0 / 2016.0),
+    ] {
+        let (got, want) = (volume(ends), PI * (33.25 + c * bracket));
+        assert!(rel(got, want) < 1e-8, "{ends:?}: {got} for {want}");
+    }
+    let before = volume([end(1, true), end(1, true)]);
+    assert!((before - 107.528_526).abs() < 1e-5, "{before}");
+}
+
 /// A square end that fixes more derivatives (G2 and G3, #20545): where the straight way from
 /// each point to the next section is square to the planes, it leaves at the straight way's speed
 /// with no bend and no change of bend, so it meets every condition, and the interpolant of each
@@ -3249,7 +3288,11 @@ fn a_loft_s_end_weights_shape_it_as_their_closed_form() {
 /// the box and three stacked circles the cylinder, as with a tangent alone, at every order.
 #[test]
 fn a_loft_square_end_of_order_two_or_three_keeps_the_straight_loft() {
-    let order = |weight: f64, order: usize| LoftEnd::Square { weight, order };
+    let order = |weight: f64, order: usize| LoftEnd::Square {
+        weight,
+        order,
+        by_control_points: false,
+    };
     let sections = [square(0.0, 0.0, 10.0, 0.0), square(0.0, 0.0, 10.0, 7.0)];
     let ring = |z: f64| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], 5.0)];
     let rings = [ring(0.0), ring(5.0), ring(12.0)];
@@ -3290,7 +3333,11 @@ fn a_loft_square_end_of_order_two_or_three_keeps_the_straight_loft() {
 #[test]
 fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
     rig_fixes();
-    let order = |weight: f64, order: usize| LoftEnd::Square { weight, order };
+    let order = |weight: f64, order: usize| LoftEnd::Square {
+        weight,
+        order,
+        by_control_points: false,
+    };
     let stacked = [square(0.0, 0.0, 10.0, 0.0), square(0.0, 0.0, 10.0, 7.0)];
     for ends in [
         [order(1.0, 1), LoftEnd::Free],
@@ -3359,7 +3406,11 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
     use solidcore_ops::eval_surface::ExactSurface;
 
     rig_fixes();
-    let sq = |weight: f64, order: usize| LoftEnd::Square { weight, order };
+    let sq = |weight: f64, order: usize| LoftEnd::Square {
+        weight,
+        order,
+        by_control_points: false,
+    };
     let quarter = |z: f64| {
         vec![Curve::Arc {
             center: [0.0, 0.0, z],
@@ -3658,7 +3709,14 @@ fn a_loft_s_hostile_ends_are_refused() {
             loft_with_ends(
                 &stacked,
                 true,
-                [LoftEnd::Square { weight: 1.0, order }, LoftEnd::Free],
+                [
+                    LoftEnd::Square {
+                        weight: 1.0,
+                        order,
+                        by_control_points: false
+                    },
+                    LoftEnd::Free
+                ],
                 false
             ),
             Err(Error::Argument)

@@ -55,9 +55,10 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, law_corner_where_it_closes, swallowed_tangent_bridges,
-    BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    chain_continuation, chains_among, chord_round_at_tangent_end, law_corner_where_it_closes,
+    swallowed_tangent_bridges, BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
+use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
     sphere_seam_turns_off_corners, turn_seams, TurnedSeam,
@@ -2349,6 +2350,14 @@ const PICKED_ID: u64 = ids::USER_1 - 1;
 /// The attribute id of [`InputEdge`]: ops' own, below `ids::USER_1` (`-1..=-7` are used).
 const INPUT_EDGE_ID: u64 = ids::USER_1 - 8;
 
+/// The attribute id of [`Picked`] inside one blend session's two passes ([`overflow_first`],
+/// [`roll_over`]), apart from [`PICKED_ID`]. Such a session may be one turn of a blend built in
+/// turns ([`in_turns`]), whose picks still carry the turns' tags, numbered over every turn's
+/// picks. Under one id the session would read those tags in place of its own (the first
+/// attribute of an id is the one found) and leave picks sharp, and would take off tags the
+/// later turns find their edges by.
+const PASS_PICKED_ID: u64 = ids::USER_1 - 11;
+
 /// An edge of the Roll-over's input that was not asked, put on before its first pass and
 /// handed on through every split and copy ([`roll_over`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -2857,7 +2866,7 @@ fn overflow_first(
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
         fresh.add_attribute(
             EntityRef::Edge(to),
-            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+            Attribute::application(PASS_PICKED_ID, Behavior::Copy, Picked(i)),
         )?;
         // A non-overflowing edge coupled to another edge (e.g., a TightCorner bridge arc whose
         // radius only builds together with its flanking straight rounds) cannot go first on its
@@ -2968,7 +2977,7 @@ fn overflow_first(
         if let Err(e) = one {
             return Ok(Err(e));
         }
-        untagged(&mut fresh)?;
+        untagged_under(&mut fresh, PASS_PICKED_ID)?;
         return Ok(Ok(fresh));
     }
     // the picks a round of a lead edge runs on into, and the input for them all in one pass where
@@ -3002,7 +3011,7 @@ fn overflow_first(
     for i in rest {
         let mut left = false;
         for e in fresh.edge_list().to_vec() {
-            if picked_on(&fresh, e).is_some_and(|(_, p)| p == i) {
+            if picked_under(&fresh, e, PASS_PICKED_ID).is_some_and(|(_, p)| p == i) {
                 rest_edges.push(e);
                 rest_sizes.push(sizes.get(i).copied().unwrap_or(0.0));
                 if let Some(&et) = edge_turns.get(i) {
@@ -3065,7 +3074,7 @@ fn overflow_first(
             return Ok(Err(Error::StripEdgeLeftSharp { at }));
         }
     }
-    untagged(&mut fresh)?;
+    untagged_under(&mut fresh, PASS_PICKED_ID)?;
     Ok(Ok(fresh))
 }
 
@@ -3111,7 +3120,7 @@ fn chain_as_one(
         if let Err(e) = pass_or_refuse(k, &mut whole, one)? {
             return Ok(Err(e));
         }
-        untagged(&mut whole)?;
+        untagged_under(&mut whole, PASS_PICKED_ID)?;
         finish(k, whole, proved)
     };
     match build() {
@@ -3349,7 +3358,7 @@ fn roll_over(
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
         fresh.add_attribute(
             EntityRef::Edge(to),
-            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+            Attribute::application(PASS_PICKED_ID, Behavior::Copy, Picked(i)),
         )?;
         let companion = companions.contains(&e);
         if companion || roll_overs.iter().any(|r| r.concave == e) {
@@ -3450,7 +3459,7 @@ fn roll_over(
             // (#22151), B2's piece between the rails' crossing and V, which the second pass's
             // corner covers. This applies only to B2 itself. Its companions
             // can include convex edges at the far end of the chain.
-            if picked_on(&fresh, e).is_some_and(|(_, p)| p == i)
+            if picked_under(&fresh, e, PASS_PICKED_ID).is_some_and(|(_, p)| p == i)
                 && (companion || is_concave_edge(k, &mut fresh, e)?)
             {
                 remnants.push(e);
@@ -3539,7 +3548,7 @@ fn roll_over(
             return Ok(Err(e));
         }
     }
-    untagged(&mut fresh)?;
+    untagged_under(&mut fresh, PASS_PICKED_ID)?;
     Ok(Ok(fresh))
 }
 
@@ -3934,9 +3943,15 @@ fn blend_impl_tried(
         {
             // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
             // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
-            band_features::round_over(body, order, kind, edges, sizes, |copy, copy_order| {
-                build(copy, Some(copy_order), sizes)
-            })
+            band_features::round_over(
+                body,
+                order,
+                kind,
+                edges,
+                sizes,
+                options,
+                |copy, copy_order| build(copy, Some(copy_order), sizes),
+            )
         } else {
             Ok(None)
         }
@@ -3986,6 +4001,23 @@ fn blend_impl_tried(
             why: Some(RoomReason::CornerNotBuilt),
             builds: false,
             below: None,
+        }),
+        made => made,
+    };
+    // a chord round the kernel failed without a reason, with an end where the faces turn
+    // tangent: it flattens out there, which the kernel does not build yet (#37786)
+    let made = match made {
+        Err(
+            e @ Error::BlendFailed {
+                class: solidcore::error::ErrorKind::Failed,
+                ..
+            },
+        ) if kind == Blend::Chord => Err(match chord_at_tangent_end(body, order, edges) {
+            Some(at) => Error::CornerUnsupported {
+                why: Some(CHORD_AT_TANGENT_END.to_owned()),
+                at: Some(at),
+            },
+            None => e,
         }),
         made => made,
     };
@@ -4179,28 +4211,65 @@ fn chain_runs_on(
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Option<(usize, usize)> {
-    let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
-        let mut picked = Vec::new();
-        for &i in edges {
-            match list.get(i) {
-                Some(&e) => picked.push(e),
-                None => return Ok(None),
-            }
-        }
-        let Some((e, _, f)) = chain_continuation(k, b, &picked, BAND_CHAIN_TANGENCY)? else {
+    asked_of_picked("chain_runs_on", body, order, edges, |k, b, list, picked| {
+        let Some((e, _, f)) = chain_continuation(k, b, picked, BAND_CHAIN_TANGENCY)? else {
             return Ok(None);
         };
         let at = |x: EdgeId| list.iter().position(|&y| y == x);
         Ok(at(e).zip(at(f)))
+    })
+}
+
+/// Why a chord round is refused at [`chord_at_tangent_end`].
+const CHORD_AT_TANGENT_END: &str = "the two faces of the edge turn tangent here, and a chord \
+    round keeps its width, so it flattens out towards this point and the radius of its ball \
+    grows without limit; the kernel builds a chord round from the centre of its ball and cannot \
+    build one that flattens out yet";
+
+/// Where one of the edges of `body` at record indices `edges` ends with its two faces tangent,
+/// where a chord round flattens out ([`chord_round_at_tangent_end`], #37786). Asked only of a
+/// blend that has failed, as [`chain_runs_on`].
+fn chord_at_tangent_end(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Option<[f64; 3]> {
+    asked_of_picked(
+        "chord_at_tangent_end",
+        body,
+        order,
+        edges,
+        |k, b, _, picked| Ok(chord_round_at_tangent_end(k, b, picked)?.map(|p| [p.x, p.y, p.z])),
+    )
+}
+
+/// `ask` of a copy of `body`, its edge list and the edges of it at record indices `edges`
+/// (through `order`, or the body's own edge order); `None` where the question cannot be asked.
+fn asked_of_picked<T>(
+    call: &'static str,
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    ask: impl FnOnce(&mut Kernel, &mut Brep, &[EdgeId], &[EdgeId]) -> solidcore::Result<Option<T>>,
+) -> Option<T>
+where
+    Option<T>: crate::session::Answer,
+{
+    let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| list.get(i).copied()).collect();
+        match picked {
+            Some(picked) => ask(k, b, list, &picked),
+            None => Ok(None),
+        }
     };
     match order {
         Some(order) => {
             let (copy, mapped) = body.copy_with_order(order).ok()?;
-            with_body("chain_runs_on", &copy, |k, b| run(k, b, &mapped.edges))
+            with_body(call, &copy, |k, b| run(k, b, &mapped.edges))
                 .ok()
                 .flatten()
         }
-        None => measure_body("chain_runs_on", body, |k, b| {
+        None => measure_body(call, body, |k, b| {
             let list = b.edge_list().to_vec();
             run(k, b, &list)
         })
@@ -4998,6 +5067,8 @@ fn blend_routes(
     // whether a session refused the blend for taking polygon faces whole exactly at their
     // limit ([`taken_whole::at_limit_apart`])
     let limit = std::cell::Cell::new(PolygonLimit::default());
+    // a corner no turn comes to is filled once for the mitre and for Auto's turns
+    let kept = (kind == Blend::Round && any_mitre_first(turn, edge_turns)).then(keep_curved_fills);
     let first = crate::attempts::run("ops.blend.session", || {
         blend_session(
             body,
@@ -5070,6 +5141,7 @@ fn blend_routes(
         }
         other => other,
     };
+    drop(kept);
     let blended = match first {
         // Auto never refuses a blend the mitre builds: its swept turns are chosen per corner
         // ([`TurnChoice::Auto`]), each one the blend corner builds on its own, but a swept turn
