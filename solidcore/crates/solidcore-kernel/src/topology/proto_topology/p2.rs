@@ -2862,7 +2862,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // face show how far apart the two crossings are, that is held to the whole. Held to half,
         // the two crossings of a bore's rim, 0.005 to 0.01 mm apart, were split or not by the one
         // the intersection met first, and split, left an edge shorter than its tolerance or the
-        // intersection loop open (#37299).
+        // intersection loop open (#37299). A caller can ask for the distance alone
+        // (`Kernel::with_grazes_by_distance`), to take the shared vertex only where that fails.
         //
         // A point with no position (neither classification has its parameters, or the object
         // cannot be evaluated there) measures no distance to tell two crossings apart by: the
@@ -2902,7 +2903,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         || (covers(dist) < ceiling
                             && self
                                 .grazing_crossings_apart(k, brep, vd, &pc1_probe, &pc2_probe)?
-                                .is_some_and(|apart| covers(apart) < ceiling));
+                                .is_some_and(|apart| covers(apart) < ceiling)
+                            && !k.keeps_graze_apart());
                     if (within_combine || within_limit)
                         && closest.is_none_or(|(best, _)| dist < best)
                     {

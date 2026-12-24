@@ -462,6 +462,12 @@ pub struct Caches {
     /// upstream's contact. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
     /// kernel option.
     pub(crate) loose_vertex_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#39190): whether an edge's two crossings of a face
+    /// it grazes share a vertex only by the distance between the points, and whether two were
+    /// kept apart by that ([`Kernel::with_grazes_by_distance`]). [`Cell`]s as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) grazes_by_distance: Cell<bool>,
+    pub(crate) kept_graze_apart: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#38310): whether a round is run on past an end
     /// where a curved side comes back, and whether one was ([`Kernel::with_rim_reach`]).
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
@@ -490,6 +496,8 @@ impl Default for Caches {
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
+            grazes_by_distance: Cell::new(false),
+            kept_graze_apart: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             contacts: ContactReadings::default(),
@@ -513,6 +521,7 @@ impl Caches {
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
+            grazes_by_distance: Cell::new(self.grazes_by_distance.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             contacts: self.contacts.clone(),
             ..Self::default()
@@ -3063,6 +3072,7 @@ impl Kernel {
                 ),
                 // (a boolean's workers classify as the boolean does)
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
+                grazes_by_distance: Cell::new(k.caches.grazes_by_distance.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
@@ -3302,6 +3312,29 @@ impl Kernel {
         let out = f(self);
         self.caches.loose_vertex_reach.set(held);
         out
+    }
+
+    /// Runs `f` with an edge's two crossings of a face it grazes sharing a vertex only by the
+    /// distance between the points, not by how far apart the edge's angles to the face show the
+    /// crossings to be (tangency-labs/solidcraft#37299), and gives with its result whether two
+    /// were kept apart that would have shared one; then restores the previous mode
+    /// (tangency-labs/solidcraft#39190).
+    pub fn with_grazes_by_distance<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> (T, bool) {
+        let held = self.caches.grazes_by_distance.replace(true);
+        let kept = self.caches.kept_graze_apart.replace(false);
+        let out = f(self);
+        self.caches.grazes_by_distance.set(held);
+        (out, self.caches.kept_graze_apart.replace(kept))
+    }
+
+    /// Whether two crossings that would share a vertex by the edge's angles to the face are
+    /// kept apart ([`Self::with_grazes_by_distance`]), which is noted.
+    pub(crate) fn keeps_graze_apart(&self) -> bool {
+        let apart = self.caches.grazes_by_distance.get();
+        if apart {
+            self.caches.kept_graze_apart.set(true);
+        }
+        apart
     }
 
     /// Runs `f` with rounds run on past an end where a curved side comes back (`on`) or not,

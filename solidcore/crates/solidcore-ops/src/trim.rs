@@ -65,6 +65,7 @@ use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, NamingScheme, Vert
 use solidcore::{EntityRef, SolidError};
 
 use crate::body::{finish, finish_proved, Body, Expect};
+use crate::check::CheckLevel;
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
@@ -311,11 +312,19 @@ fn is_sheets_open_or_closed(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool>
 /// Sheet `body` imprinted with the complete bounded cutting `sheet` in a copy: the copy, its
 /// record order, the connected region of each record face (named by the region's lowest
 /// face), and the copy's tolerance. Faces are in one region when they meet at an edge the
-/// imprint did not make; the imprint's common edges delimit the regions. Original face joins
-/// remain traversable unless the cutter meets them. Either operand may be a closed sheet
+/// imprint did not make: the regions are delimited by the edges it made (those that carry no
+/// tag of `body`'s own edges, [`history::untagged_edges`]) and by its common edges, which may
+/// be edges of `body` the cutter runs along. Original face joins remain traversable unless the
+/// cutter meets them. Either operand may be a closed sheet
 /// ([`is_sheets_open_or_closed`]). With `closed`, `body` may also be a closed manifold body
 /// that holds material (a closed sheet a caller keeps as one), whose regions are cut the same
 /// way. Both operands are unchanged.
+///
+/// Where the cutter crosses an edge twice so close by that one vertex could hold both crossings,
+/// the cut is made with a vertex for each and with one for both, and the valid one is taken; of
+/// two valid ones that whose widest vertex is narrower, the nearer to the exact crossings
+/// (#39190). Either way can be the poor one: one vertex for both can be too wide for the body's
+/// check, and two so near can grow into one that swallows the piece of the edge between them.
 ///
 /// # Errors
 /// [`Error::Argument`] for the same operand twice or an operand that is not one or more sheets
@@ -326,7 +335,73 @@ fn sheet_regions(
     body: &Body,
     sheet: &Body,
     closed: bool,
-) -> Result<(Body, Order, Vec<usize>, f64)> {
+) -> Result<SheetRegions> {
+    let (apart, grazed) = sheet_regions_by(name, body, sheet, closed, true);
+    if !grazed || stopped(&apart) {
+        return apart;
+    }
+    let shared = sheet_regions_by(name, body, sheet, closed, false).0;
+    if stopped(&shared) {
+        return shared;
+    }
+    match (widest_if_valid(&apart)?, widest_if_valid(&shared)?) {
+        (Some(a), Some(s)) if s < a => shared,
+        (None, Some(_)) => shared,
+        _ => apart,
+    }
+}
+
+/// Whether a cut was stopped by the caller, not refused.
+fn stopped(regions: &Result<SheetRegions>) -> bool {
+    matches!(regions, Err(Error::Cancelled | Error::OutOfFuel { .. }))
+}
+
+/// The tolerance of the widest vertex of a cut that passes the body's check, `None` for any
+/// other and for a refusal.
+///
+/// # Errors
+/// The check's errors.
+fn widest_if_valid(regions: &Result<SheetRegions>) -> Result<Option<f64>> {
+    let Ok((cut, ..)) = regions else {
+        return Ok(None);
+    };
+    if !cut.check(CheckLevel::All)?.is_valid() {
+        return Ok(None);
+    }
+    let vertices = cut.to_record()?.0.vertices;
+    Ok(Some(
+        vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max),
+    ))
+}
+
+/// [`sheet_regions`]' cut: the copy, its record order, the region of each record face, and the
+/// copy's tolerance.
+type SheetRegions = (Body, Order, Vec<usize>, f64);
+
+/// [`sheet_regions`] with two crossings of an edge that are nearly one kept `apart`, or sharing
+/// a vertex; and whether any were kept apart so
+/// ([`solidcore::kernel::Kernel::with_grazes_by_distance`]).
+fn sheet_regions_by(
+    name: &'static str,
+    body: &Body,
+    sheet: &Body,
+    closed: bool,
+    apart: bool,
+) -> (Result<SheetRegions>, bool) {
+    let mut grazed = false;
+    let regions = sheet_regions_noting(name, body, sheet, closed, apart, &mut grazed);
+    (regions, grazed)
+}
+
+/// [`sheet_regions_by`], setting `grazed` where two crossings were kept apart.
+fn sheet_regions_noting(
+    name: &'static str,
+    body: &Body,
+    sheet: &Body,
+    closed: bool,
+    apart: bool,
+    grazed: &mut bool,
+) -> Result<SheetRegions> {
     fn root(region: &[usize], mut i: usize) -> Result<usize> {
         for _ in 0..=region.len() {
             let next = *region.get(i).ok_or(Error::Exception)?;
@@ -356,13 +431,31 @@ fn sheet_regions(
             brep_copy(k, &b)?
         };
         matched_tolerances(k, &mut a, &mut t)?;
-        let intersection = boolean_with_curves(k, a, t, BooleanOperation::Imprint)?;
-        let cut = match finish(k, intersection.outcome.result, Expect::FACES)? {
+        if let Err(error) = history::tag_edges(&mut a) {
+            return Ok(Err(error));
+        }
+        let imprint = |k: &mut Kernel| boolean_with_curves(k, a, t, BooleanOperation::Imprint);
+        let intersection = if apart {
+            let (made, kept) = k.with_grazes_by_distance(imprint);
+            *grazed = kept;
+            made?
+        } else {
+            imprint(k)?
+        };
+        let mut cut = match finish(k, intersection.outcome.result, Expect::FACES)? {
             Ok(cut) => cut,
             Err(error) => return Ok(Err(error)),
         };
+        // The boolean's common edges are those it matched with an edge of `sheet`. Where the
+        // cut grazes an edge of `body`, a cut edge can end at another vertex than its partner
+        // on `sheet` and stay unmatched (#39190): the edges the imprint made are cuts too.
+        let mut cuts = intersection.intersection_edges;
+        cuts.extend(history::untagged_edges(&cut));
+        if let Err(error) = history::clear(&mut cut) {
+            return Ok(Err(error));
+        }
         let tolerance = cut.tolerance();
-        Ok(Ok((cut, intersection.intersection_edges, tolerance)))
+        Ok(Ok((cut, cuts, tolerance)))
     })??;
     let common: HashSet<_> = common.into_iter().collect();
     let cut = Body::new(cut);
