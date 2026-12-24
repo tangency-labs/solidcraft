@@ -181,10 +181,7 @@ pub fn stack(
         if span.0 == span.1 || at.iter().any(|&i| i != span.0 && i != span.1) {
             return None;
         }
-        let known = spans
-            .iter()
-            .position(|&s| s == span)
-            .unwrap_or(spans.len());
+        let known = spans.iter().position(|&s| s == span).unwrap_or(spans.len());
         if known == spans.len() {
             spans.push(span);
         }
@@ -347,6 +344,7 @@ pub fn runs(circles: &[Circle], tol: f64) -> Option<Vec<Run>> {
 
     let mut out: Vec<Run> = Vec::new();
     for row in 0..steps.len() {
+        let next = row + 1;
         let joint = row
             .checked_sub(1)
             .filter(|&j| parted.get(j) == Some(&false))
@@ -358,11 +356,11 @@ pub fn runs(circles: &[Circle], tol: f64) -> Option<Vec<Run>> {
         };
         match (kind, out.last_mut()) {
             (Some(kind), Some(run)) if run.rows.len() == 1 || run.kind == kind => {
-                run.rows.end = row + 1;
+                run.rows.end = next;
                 run.kind = kind;
             }
             _ => out.push(Run {
-                rows: row..row + 1,
+                rows: row..next,
                 kind: if is_end(row) {
                     RunKind::End
                 } else {
@@ -381,12 +379,13 @@ pub fn runs(circles: &[Circle], tol: f64) -> Option<Vec<Run>> {
         .into_iter()
         .flat_map(|run| {
             if run.kind == RunKind::Round && run.rows.len() == 2 && run.rows.clone().any(level) {
-                run.rows
-                    .map(|row| Run {
-                        rows: row..row + 1,
+                let (start, middle, end) = (run.rows.start, run.rows.start + 1, run.rows.end);
+                [start..middle, middle..end]
+                    .map(|rows| Run {
+                        rows,
                         kind: RunKind::Straight,
                     })
-                    .collect()
+                    .to_vec()
             } else {
                 vec![run]
             }
@@ -528,10 +527,7 @@ fn arc_of(circles: &[Circle]) -> Option<(Circle, f64)> {
     let (u, v) = ((b.0 - a.0, b.1 - a.1), (c.0 - a.0, c.1 - a.1));
     let twice = 2.0 * (u.0 * v.1 - u.1 * v.0);
     let (uu, vv) = (u.0 * u.0 + u.1 * u.1, v.0 * v.0 + v.1 * v.1);
-    let to = (
-        (v.1 * uu - u.1 * vv) / twice,
-        (u.0 * vv - v.0 * uu) / twice,
-    );
+    let to = ((v.1 * uu - u.1 * vv) / twice, (u.0 * vv - v.0 * uu) / twice);
     let radius = length(to);
     (radius.is_finite() && radius > 0.0).then_some(((a.0 + to.0, a.1 + to.1), radius))
 }
@@ -630,11 +626,11 @@ mod tests {
         use RunKind::{End, Round, Straight};
         for n in 2..=4 {
             let mut circles = shaft(n);
-            let end = n as usize + 1;
-            let want = [(0..1, Straight), (1..end, Round), (end..end + 1, End)];
+            let (end, all) = (n as usize + 1, n as usize + 2);
+            let want = [(0..1, Straight), (1..end, Round), (end..all, End)];
             assert_eq!(kinds(&circles), want);
             circles.reverse();
-            let want = [(0..1, End), (1..end, Round), (end..end + 1, Straight)];
+            let want = [(0..1, End), (1..end, Round), (end..all, Straight)];
             assert_eq!(kinds(&circles), want);
         }
         let want = [(0..1, Straight), (1..2, Straight), (2..3, End)];
@@ -648,10 +644,10 @@ mod tests {
     fn a_shaft_as_long_as_the_rows_is_told_by_its_bend() {
         let mut circles = shaft(2);
         circles[0].0 = 10.0 - 14.0 * det::sin(std::f64::consts::FRAC_PI_8);
-        assert_eq!(kinds(&circles)[..2], [
-            (0..1, RunKind::Straight),
-            (1..3, RunKind::Round)
-        ]);
+        assert_eq!(
+            kinds(&circles)[..2],
+            [(0..1, RunKind::Straight), (1..3, RunKind::Round)]
+        );
         let walk = |degrees: [f64; 3]| {
             let mut at = (0.0, 50.0);
             let mut circles = vec![at];
@@ -672,10 +668,20 @@ mod tests {
     fn a_short_last_row_and_a_pole_are_of_their_round() {
         let on = |degrees: &[f64]| -> Vec<Circle> {
             let at = |d: &f64| det::sin_cos(d.to_radians());
-            degrees.iter().map(at).map(|(s, c)| (9.0 * s, 9.0 * c)).collect()
+            degrees
+                .iter()
+                .map(at)
+                .map(|(s, c)| (9.0 * s, 9.0 * c))
+                .collect()
         };
-        assert_eq!(kinds(&on(&[5.0, 35.0, 65.0, 75.0])), [(0..3, RunKind::Round)]);
-        assert_eq!(kinds(&on(&[75.0, 65.0, 35.0, 5.0])), [(0..3, RunKind::Round)]);
+        assert_eq!(
+            kinds(&on(&[5.0, 35.0, 65.0, 75.0])),
+            [(0..3, RunKind::Round)]
+        );
+        assert_eq!(
+            kinds(&on(&[75.0, 65.0, 35.0, 5.0])),
+            [(0..3, RunKind::Round)]
+        );
         assert_eq!(kinds(&on(&[60.0, 75.0, 90.0])), [(0..2, RunKind::Round)]);
     }
 
@@ -705,7 +711,13 @@ mod tests {
         let circles = shaft(2);
         let [sphere, torus] = round_surfaces(&circles[1..4], origin, axis, 0.05);
         assert!(sphere.is_none());
-        let Some(Analytic::Torus { center, major, minor, .. }) = torus else {
+        let Some(Analytic::Torus {
+            center,
+            major,
+            minor,
+            ..
+        }) = torus
+        else {
             panic!("{torus:?}")
         };
         assert!((center[2] - 10.0).abs() < 1e-9 && (center[0] - 1.0).abs() < 1e-12);
@@ -722,7 +734,12 @@ mod tests {
             ([(0.0, 4.0), (2.0, 2.0)], 4.0, -1.0),
         ] {
             let cone = straight_surface(circles, origin, axis, 0.05);
-            let Analytic::Cone { axis: a, apex: p, half_angle } = cone else {
+            let Analytic::Cone {
+                axis: a,
+                apex: p,
+                half_angle,
+            } = cone
+            else {
                 panic!("{cone:?}")
             };
             assert!((p[2] - apex).abs() < 1e-12 && (a[2] - up).abs() < 1e-12);

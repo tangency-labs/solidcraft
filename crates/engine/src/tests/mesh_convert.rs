@@ -2369,71 +2369,131 @@ fn a_stack_of_cones_0_70_0_converted_too_big_says_so_when_opened() {
     assert!((got - exact).abs() < 0.05, "after Undo: {got} against {exact}");
 }
 
-/// A shaft with a rounded top edge in two rows of 45°, 64 steps round, and the same upside down. The shaft and the
-/// first row are painted as one group, but the second row turns as far as the first about one centre, so they are the
-/// round and not two cones on the shaft (18844.72 mm³ read so).
-///
-/// The shaft and the first row are read as the torus through their circles (heights 0, 10.1488, 15.185; radii
-/// 19.4294, 19.4294, 17.3434). About its middle height 5.0744, its profile is `r(u) = c + √(S² - u²)`: equal
-/// distances to the second and third circle give `c` 0.0559 and `S` 20.0270. Then `π ∫ r² du` from -5.0744 to
-/// 10.1106 is 18017.92 mm³, and the last row's frustum, `π h (R² + R r + r²) / 3` with `h` 2.086, is 1454.21:
-/// 19472.13 mm³. The true round has 19262.63.
+/// The facets of rows round z between `rings` (height, radius), `n` round, with a flat fan at each end; `upside_down`
+/// the same turned over.
 #[cfg(feature = "mesh-convert")]
-#[test]
-fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
-    let n = 64u32;
-    let rings: [(f64, f64); 4] = [(0.0, 19.4294), (10.1488, 19.4294), (15.185, 17.3434), (17.271, 12.3072)];
-    for upside_down in [false, true] {
-        let height = |z: f64| if upside_down { rings[3].0 - z } else { z };
-        let mut positions = Vec::new();
-        for (z, r) in rings {
-            for i in 0..n {
-                let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
-                positions.extend([r * cos, r * sin, height(z)]);
-            }
-        }
-        positions.extend([0.0, 0.0, height(rings[0].0), 0.0, 0.0, height(rings[3].0)]);
-        let (bottom, top) = (4 * n, 4 * n + 1);
-        let mut triangles = Vec::new();
+fn turned_part(rings: &[(f64, f64)], n: u32, upside_down: bool) -> MeshData {
+    let (bottom, top) = (rings[0].0, rings[rings.len() - 1].0);
+    let height = |z: f64| if upside_down { bottom + top - z } else { z };
+    let mut positions = Vec::new();
+    for &(z, r) in rings {
         for i in 0..n {
-            let k = (i + 1) % n;
-            for band in [0, n, 2 * n] {
-                let (a, b) = (band, band + n);
-                triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
-            }
-            triangles.extend([bottom, k, i, top, 3 * n + i, 3 * n + k]);
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, height(z)]);
         }
-        if upside_down {
-            // mirrored, each facet faces in until two of its corners change places
-            for facet in triangles.as_chunks_mut::<3>().0 {
-                facet.swap(1, 2);
-            }
+    }
+    positions.extend([0.0, 0.0, height(bottom), 0.0, 0.0, height(top)]);
+    let last = (rings.len() as u32 - 1) * n;
+    let (bottom, top) = (last + n, last + n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for a in (0..last).step_by(n as usize) {
+            let b = a + n;
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
         }
-        let mesh = MeshData {
-            name: "Mesh".into(),
-            positions: positions.into(),
-            triangles: triangles.into(),
-            color: None,
-            corner_normals: Default::default(),
-            fan_diagonals: Default::default(),
-        };
+        triangles.extend([bottom, k, i, top, last + i, last + k]);
+    }
+    if upside_down {
+        // mirrored, each facet faces in until two of its corners change places
+        for facet in triangles.as_chunks_mut::<3>().0 {
+            facet.swap(1, 2);
+        }
+    }
+    MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    }
+}
+
+/// Reconstruct at 0.05 mm makes one valid solid of `rings` 64 round, either way up, with one cylinder, two planes and
+/// `rounds` tori (measured as "other" faces), without a message and within 0.5 mm³ of `exact`.
+///
+/// The tolerance alone would allow a surface 0.05 mm off, some 100 mm³ here. The bound is far less because the circles
+/// of these meshes are on the true surfaces, to the 0.00005 mm their four decimals leave at most: over the side's 2400
+/// mm² that is 0.12 mm³, and the rest is for the fit's own precision. The wrong readings are 200 mm³ off and more.
+#[cfg(feature = "mesh-convert")]
+fn assert_shaft_with_rounds(rings: &[(f64, f64)], rounds: usize, exact: f64) {
+    for upside_down in [false, true] {
+        let mesh = turned_part(rings, 64, upside_down);
         let mut doc = Document::default();
         doc.add_feature(FeatureKind::MeshImport { file: "shaft.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
         let mut s = Session::new(doc);
         run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
         assert_no_errors(&s);
+        let case = format!("{rings:?}, upside down {upside_down}");
         {
             let state = s.model.state();
             let solid = &state.body("Mesh").unwrap().body;
-            assert!(!solid.is_mesh());
-            assert!(solid.validity().is_empty());
+            assert!(!solid.is_mesh(), "{case}");
+            assert!(solid.validity().is_empty(), "{case}");
             let measurement = solidcraft_kernel::measure(solid).unwrap();
             let faces = &measurement.merged.face_types;
-            assert_eq!((faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>()), (Some(&2), Some(&1), 4), "{faces:?}");
+            assert_eq!((faces.get("cylinder"), faces.get("plane"), faces.get("other")), (Some(&1), Some(&2), Some(&rounds)), "{case}: {faces:?}");
+            assert_eq!(faces.values().sum::<usize>(), 3 + rounds, "{case}: {faces:?}");
         }
         let got = volume(&mut s);
-        assert!((got - 19_472.13).abs() < 0.5, "upside down {upside_down}: {got}");
+        assert!((got - exact).abs() < 0.5, "{case}: {got} against {exact}");
         let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
-        assert!(notes.is_empty(), "{notes:?}");
+        assert!(notes.is_empty(), "{case}: {notes:?}");
     }
+}
+
+/// A quarter round of `minor` turned about z, its arc's centre `major` out, over the flat face it ends at:
+/// `π ∫ (major + √(minor² - u²))² du` from 0 to `minor`, which is `π (major² minor + major π minor² / 2 + 2 minor³ / 3)`.
+#[cfg(feature = "mesh-convert")]
+fn quarter_round(major: f64, minor: f64) -> f64 {
+    PI * (major * major * minor + major * PI * minor * minor / 2.0 + 2.0 * minor * minor * minor / 3.0)
+}
+
+/// A shaft with a rounded top edge in two rows of 45°, 64 steps round, and the same upside down. The shaft and the
+/// first row are painted as one group, but the second row turns as far as the first about one centre, so they are the
+/// round and not two cones on the shaft (18844.72 mm³ read so), nor the shaft and the first row one ring (19472.13).
+///
+/// The round's three circles (heights 10.1488, 15.185, 17.271; radii 19.4294, 17.3434, 12.3072) are at equal distances
+/// from height 10.14895 and radius 12.30735: 7.12205, and 12.30735 + 7.12205 = 19.4294, so the round is tangent to the
+/// shaft there, and 10.14895 + 7.12205 = 17.271, so it is to the end too. The shaft holds `π 19.4294² 10.14895` =
+/// 12036.21 mm³ and the quarter round 7226.37: 19262.58.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
+    let rings: [(f64, f64); 4] = [(0.0, 19.4294), (10.1488, 19.4294), (15.185, 17.3434), (17.271, 12.3072)];
+    let exact = PI * 19.4294 * 19.4294 * 10.14895 + quarter_round(12.30735, 7.12205);
+    assert!((exact - 19_262.58).abs() < 0.01, "{exact}");
+    assert_shaft_with_rounds(&rings, 1, exact);
+}
+
+/// #38777: a shaft of radius 20, straight for 10 mm, then a round of 7 mm in 2, 3 or 4 equal rows, 64 steps round. In
+/// two rows the shaft and the first row came back as one ring and the second row and the flat end as another, 20730.48
+/// mm³ in 3 faces and no message.
+///
+/// The shaft holds `π 20² 10` = 12566.37 mm³ and the quarter round, its centre 13 out, `π (13² 7 + 13 π 7² / 2 + 2 7³
+/// / 3)` = 7578.35: 20144.72. Rounded alike at both ends, 27723.07.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_reads_a_shaft_and_the_round_at_its_end_as_two_faces() {
+    let shaft = PI * 400.0 * 10.0;
+    let round = quarter_round(13.0, 7.0);
+    assert!((shaft + round - 20_144.72).abs() < 0.01, "{}", shaft + round);
+    // the round's circles past the shaft: height above the shaft's end, and radius
+    let rows = |n: u32| {
+        (1..=n).map(move |i| {
+            let (sin, cos) = (std::f64::consts::FRAC_PI_2 * f64::from(i) / f64::from(n)).det_sin_cos();
+            (7.0 * sin, 13.0 + 7.0 * cos)
+        })
+    };
+    for n in 2..=4 {
+        let mut rings = vec![(0.0, 20.0), (10.0, 20.0)];
+        rings.extend(rows(n).map(|(up, r)| (10.0 + up, r)));
+        assert_shaft_with_rounds(&rings, 1, shaft + round);
+    }
+    let mut both: Vec<(f64, f64)> = rows(2).map(|(up, r)| (-up, r)).collect();
+    both.reverse();
+    both.extend([(0.0, 20.0), (10.0, 20.0)]);
+    both.extend(rows(2).map(|(up, r)| (10.0 + up, r)));
+    assert_shaft_with_rounds(&both, 2, shaft + 2.0 * round);
 }

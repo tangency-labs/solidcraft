@@ -344,7 +344,7 @@ const UNDECIDED: &str = "undecided: a round goes on past a band read with it";
 
 /// The corners of each of `tris`.
 fn facets<'a>(tris: &'a [usize], mesh: &'a Mesh) -> impl Iterator<Item = [V3; 3]> + 'a {
-    tris.iter().map(|&t| [0, 1, 2].map(|k| mesh.corner(t, k)))
+    tris.iter().map(move |&t| [0, 1, 2].map(|k| mesh.corner(t, k)))
 }
 
 /// The furthest the middle of a side of `tris` is from `s`.
@@ -2727,8 +2727,8 @@ mod tests {
         assert!(groups.iter().all(|g| g.fit.is_some()));
     }
 
-    /// The same shaft with the row past its first one in a group with a row that leans on out of it: no round and no
-    /// ring holds that group, so its row is not taken from it, and what the shaft is can't be told. Its facets are left.
+    /// The same shaft with the row past its first one in a group with a row that leans on past it: that group is
+    /// no sphere or torus, so its row is not taken from it, and what the shaft is can't be told. Its facets are left.
     #[test]
     fn a_round_that_goes_on_in_a_group_of_more_is_left_as_facets() {
         let c = 7.0 * std::f64::consts::FRAC_1_SQRT_2;

@@ -652,7 +652,7 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
     let joined = joined + touching;
     pass(20)?;
     // a group on a surface of no plausible size (a torus of a thousand on a small hole) takes a plausible type
-    let mut out_groups = out_groups;
+    let (mut out_groups, mut supergroups) = (out_groups, supergroups);
     super::refine::plausible_types(mesh, &mut out_groups);
     // a shaft and the first row of the round at its end are on one torus too, though not on the round's: the rows of
     // the groups beside it tell
