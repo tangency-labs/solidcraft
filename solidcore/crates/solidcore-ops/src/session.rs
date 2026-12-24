@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    NodeEnds, StepsPastSides, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -235,6 +235,57 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(CONTACTS.with(|c| c.replace(readings)));
     f()
+}
+
+/// Runs `f` with this thread's calls stepping past sides as `steps` says ([`StepsPastSides`]),
+/// putting back what the thread had after it, also when `f` panics.
+fn stepping_past_sides<R>(steps: StepsPastSides, f: impl FnOnce() -> R) -> R {
+    struct Restore(StepsPastSides);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAST_SIDES.with(|c| c.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(PAST_SIDES.with(|c| c.replace(steps)));
+    f()
+}
+
+/// `attempt`, an operation whose booleans may fail, or come out wrong, because an intersection
+/// stepped past a side of a surface that its curve runs along
+/// ([`solidcore::kernel::StepsPastSides`], tangency-labs/solidcraft#39614). Where one did and the
+/// answer does not stand (`stands`) or is wrong (`refuted` gives the refusal of such an answer), all
+/// of it is done once more without such steps. That answer is returned where it stands and is not
+/// wrong. Else the first is, or its refusal, with the first's failure's words and code for
+/// [`take_failure_detail`] and [`take_failure_code`].
+///
+/// Both are asked only where such a step was taken. `stands` is to be `true` for stopped work,
+/// which is then passed on and not tried again.
+pub fn settling_steps_past_sides<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    refuted: impl Fn(&T) -> Option<T>,
+) -> T {
+    if PAST_SIDES.with(|c| c.borrow().are_left_out()) {
+        return attempt();
+    }
+    let steps = StepsPastSides::default();
+    let first = stepping_past_sides(steps.clone(), &mut attempt);
+    if !steps.any() {
+        return first;
+    }
+    // (an operation this one is part of took them too)
+    PAST_SIDES.with(|c| c.borrow().note());
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let refusal = refuted(&first);
+    if refusal.is_some() || !stands(&first) {
+        let without = stepping_past_sides(StepsPastSides::left_out(), &mut attempt);
+        if refuted(&without).is_none() && stands(&without) {
+            return without;
+        }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    refusal.unwrap_or(first)
 }
 
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
@@ -665,6 +716,7 @@ where
     let stop = AtomicBool::new(false);
     let (fixes, certify) = (current_fixes(), certifies());
     let contacts = CONTACTS.with(|c| c.borrow().clone());
+    let past_sides = PAST_SIDES.with(|c| c.borrow().clone());
     let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
     let run_loop = || loop {
         if stop.load(Ordering::Acquire) {
@@ -689,9 +741,11 @@ where
         with_thread_fixes(fixes, || {
             certifying(certify, || {
                 reading_contacts(contacts.clone(), || {
-                    crate::fuel::within(fuel, || match &token {
-                        Some(t) => crate::cancel::within(t, run_loop),
-                        None => run_loop(),
+                    stepping_past_sides(past_sides.clone(), || {
+                        crate::fuel::within(fuel, || match &token {
+                            Some(t) => crate::cancel::within(t, run_loop),
+                            None => run_loop(),
+                        });
                     });
                 });
             });
@@ -829,6 +883,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let contacts = k.contact_readings().clone();
+        let past_sides = k.steps_past_sides().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
         let call = CURRENT.with(Cell::get);
@@ -865,6 +920,7 @@ where
                 let memos = &memos;
                 let cancel = cancel.clone();
                 let contacts = contacts.clone();
+                let past_sides = past_sides.clone();
                 handles.push(scope.spawn(move || {
                     CURRENT.with(|c| c.set(call));
                     IN_CALL.with(|d| d.set(1));
@@ -877,6 +933,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.set_contact_readings(contacts);
+                    wk.set_steps_past_sides(past_sides);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);
@@ -966,6 +1023,9 @@ thread_local! {
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
+    /// Whether this thread's calls step past sides ([`settling_steps_past_sides`]).
+    static PAST_SIDES: std::cell::RefCell<StepsPastSides> =
+        std::cell::RefCell::new(StepsPastSides::default());
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -1424,6 +1484,7 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
+    k.set_steps_past_sides(PAST_SIDES.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = match fuel_limit {

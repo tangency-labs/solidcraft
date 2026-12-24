@@ -1799,7 +1799,8 @@ impl SurfaceIntersector<'_> {
     /// back, and the step would run past the part outside.
     ///
     /// Only on surfaces with `C0` knot lines, whose stops leave the short steps that run into
-    /// this; every other trace keeps its steps.
+    /// this; every other trace keeps its steps. It is noted, and a boolean that is refused with it
+    /// is done again without ([`crate::kernel::StepsPastSides`], tangency-labs/solidcraft#39614).
     fn step_past_clip(
         &mut self,
         k: &Kernel,
@@ -1809,6 +1810,9 @@ impl SurfaceIntersector<'_> {
         lines: &[KnotLines; 2],
         res: NextPoint,
     ) -> Result<NextPoint> {
+        if k.steps_past_sides().are_left_out() {
+            return Ok(res);
+        }
         let near = self.point(next)?.clone();
         let reached = if res.clipped && res.found_good_point {
             if Self::on_knot_line(lines, &near) {
@@ -1859,6 +1863,7 @@ impl SurfaceIntersector<'_> {
                 && far.curve_parameter > reached + self.this_approx_tol_3d
             {
                 full.clipped |= surfaces.into_iter().any(|s| far.is_on_domain_side(s));
+                k.steps_past_sides().note();
                 return Ok(full);
             }
         }

@@ -26,11 +26,14 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
+use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::vector2d::Point2;
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::boundary_points::boundary_points;
+use solidcore::query::brep_bounding_box;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -48,7 +51,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points_with_tolerances, Located};
+use crate::measure::{locate_points, locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, Order, PointLocation, Result};
 
@@ -258,6 +261,84 @@ pub fn refuting_point(
         }
     }
     Ok(None)
+}
+
+/// How many points of a face [`uncut_at`] tries along each of its parameters.
+const UNCUT_POINTS: u32 = 16;
+
+/// How far inside a body's material, clear of its boundary, a point lies for [`uncut_at`]: far more
+/// than the skins a boolean may drop or keep within its tolerances.
+const UNCUT_DEPTH: f64 = 5e-4;
+
+/// A point of the boundary of `tool` that lies inside the material of `body` and of `result`, the
+/// difference of `body` and `tool`, clear of the boundary of either by [`UNCUT_DEPTH`]: no
+/// difference holds such a point, so `tool` was not taken out there and an intersection of the two
+/// was missed (tangency-labs/solidcraft#39614). Looked for on a grid over each face of `tool`;
+/// `None` where none is found, which proves nothing.
+///
+/// # Errors
+/// The kernel's error; those of the session's call.
+pub fn uncut_at(body: &Body, tool: &Body, result: &Body) -> Result<Option<[f64; 3]>> {
+    let inputs = [("a", body), ("b", tool), ("result", result)];
+    run_on("uncut_at", &inputs, |k| {
+        let within = read_locked(result, |r| brep_bounding_box(k, r, false))?;
+        let points = read_locked(tool, |t| face_grids(k, t, &within))?;
+        let deep = |k: &Kernel, b: &Brep, points: Vec<[f64; 3]>| -> Vec<[f64; 3]> {
+            let at: Vec<([f64; 3], f64)> = points.into_iter().map(|p| (p, UNCUT_DEPTH)).collect();
+            let located = locate_points_with_tolerances(k, b, &at);
+            let inside = |l: &std::result::Result<Located, _>| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(true),
+                        ..
+                    })
+                )
+            };
+            at.iter()
+                .zip(located)
+                .filter(|(_, l)| inside(l))
+                .map(|(&(p, _), _)| p)
+                .collect()
+        };
+        let points = read_locked(result, |r| Ok(deep(k, r, points)))?;
+        let points = read_locked(body, |b| Ok(deep(k, b, points)))?;
+        // (a point of a face's surface need not be one of the face)
+        let on_tool = read_locked(tool, |t| Ok(locate_points(k, t, &points)))?;
+        Ok(points
+            .into_iter()
+            .zip(on_tool)
+            .find(|(_, l)| matches!(l, Ok(Located::OnBoundary)))
+            .map(|(p, _)| p))
+    })
+}
+
+/// The points of a square grid over the domain of each face of `b` that lie in the box `within`.
+fn face_grids(k: &Kernel, b: &Brep, within: &Extent3d) -> KernelResult<Vec<[f64; 3]>> {
+    let mut points = Vec::new();
+    for &f in b.face_list() {
+        k.check_cancelled("boolean::uncut_at")?;
+        let face = b.face(f)?;
+        let Some(surface) = face.surface.as_ref() else {
+            continue;
+        };
+        let surface = surface.clone_for_evaluation()?;
+        let (min, max) = (face.uv_domain.min, face.uv_domain.max);
+        let at = |n: u32| (f64::from(n) + 0.5) / f64::from(UNCUT_POINTS);
+        for i in 0..UNCUT_POINTS {
+            for j in 0..UNCUT_POINTS {
+                let uv = Point2::new(
+                    min.x + (max.x - min.x) * at(i),
+                    min.y + (max.y - min.y) * at(j),
+                );
+                let p = surface.evaluate_point(k, uv)?;
+                if within.contains_point(p, 0.0) {
+                    points.push([p.x, p.y, p.z]);
+                }
+            }
+        }
+    }
+    Ok(points)
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {

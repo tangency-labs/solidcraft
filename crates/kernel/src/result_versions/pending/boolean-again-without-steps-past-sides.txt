@@ -1,0 +1,1 @@
+boolean: a join, cut or intersect that is refused, or leaves the tool's place filled, after a trace went past a surface's side is done again without going past (#39614)
