@@ -1,7 +1,8 @@
 //! A rib shelled with one side open by exactly its own width (tangency-labs/solidcraft#34025,
 //! SCX's truth catalogue entry 17): the wall's inset lands on the open side's plane, the rib
 //! holds no cavity, and the shell builds with the rib solid, as it does for any wall thicker
-//! than the rib.
+//! than the rib. And a tab on the side of a block no wider than two walls (#38443), solid
+//! wherever it stands on that side.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use solidcore_ops::boolean::boolean;
@@ -93,4 +94,107 @@ fn a_rib_shelled_by_its_width_with_its_own_side_open_is_solid() {
     assert!(report.is_valid(), "{}", report.text);
     let got = b.volume(1e-10).unwrap();
     assert!((got - 1822.0).abs() < 1e-7, "{got} against 1822");
+}
+
+/// The 40 x 30 x 15 block of tangency-labs/solidcraft#38443 with a tab on its side for each of
+/// `tabs` (its corner and its size).
+fn tabbed(tabs: &[([f64; 3], [f64; 3])]) -> Body {
+    let mut b = make_box([0.0; 3], [40.0, 30.0, 15.0]).unwrap();
+    for &(corner, size) in tabs {
+        let tab = make_box(corner, size).unwrap();
+        b = boolean(b, tab, BooleanOp::Union).unwrap().unwrap();
+    }
+    b
+}
+
+/// `b` shelled by `t` with the face at `at` open, sound and of the volume `want`.
+fn shells_to(b: &Body, at: [f64; 3], t: f64, want: f64, what: &str) {
+    let order = b.to_record().unwrap().1;
+    let open = b.face_at(&order, at, 1e-3).unwrap().expect("an open face");
+    shell(b, &order, &[open], -t).unwrap_or_else(|e| panic!("{what}, t {t}: {e}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}, t {t}: {}", report.text);
+    let got = b.volume(1e-10).unwrap();
+    assert!(
+        (got - want).abs() < 1e-7,
+        "{what}, t {t}: {got} against {want}"
+    );
+}
+
+/// The middle of the block's top, and of its bottom.
+const TOP: [f64; 3] = [20.0, 15.0, 15.0];
+const BOTTOM: [f64; 3] = [20.0, 15.0, 0.0];
+
+/// A tab 4 wide, 10 long and 10 high (400) on the side x = 40 of the block (18000).
+const LEVEL: ([f64; 3], [f64; 3]) = ([40.0, 12.0, 0.0], [10.0, 4.0, 10.0]);
+
+/// tangency-labs/solidcraft#38443: a wall of half the tab's width or more leaves no cavity in
+/// it, so the block is hollowed by (40 - 2t)(30 - 2t)(15 - t) and the tab stays solid, wherever
+/// it stands on the side: 6232 at t = 2, 6485.044 at 2.1, 7462.5 at 2.5 and 8608 at 3. Level
+/// with the block's bottom it has one face with it, and its foot is no hole in the side it
+/// stands on; every one of these was refused. 2 higher they built before too.
+#[test]
+fn a_tab_level_with_the_bottom_shells_as_one_higher_up() {
+    let higher = ([40.0, 12.0, 2.0], LEVEL.1);
+    for (t, want) in [(2.0, 6232.0), (2.1, 6485.044), (2.5, 7462.5), (3.0, 8608.0)] {
+        shells_to(&tabbed(&[LEVEL]), TOP, t, want, "level");
+        shells_to(&tabbed(&[higher]), TOP, t, want, "2 higher");
+        // open at the bottom instead, the tab's own bottom part of the opening's face
+        shells_to(&tabbed(&[LEVEL]), BOTTOM, t, want, "level, bottom open");
+    }
+}
+
+/// The same block shelled closed: the ceiling takes another wall off the cavity's height, and
+/// 18400 - 35 * 25 * 10 = 9650 is left at t = 2.5. Refused before too.
+#[test]
+fn a_level_tab_stays_solid_in_a_closed_shell() {
+    let b = tabbed(&[LEVEL]);
+    let order = b.to_record().unwrap().1;
+    shell(&b, &order, &[], -2.5).unwrap_or_else(|e| panic!("{e}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - 9650.0).abs() < 1e-7, "{got} against 9650");
+}
+
+/// A wall just under half the tab's width runs a slot into the tab, 4 - 2t wide from the
+/// block's cavity to t short of the tab's end (10 long) and t inside its top and bottom:
+/// at 1.9, 18400 - 36.2 * 26.2 * 13.1 - 10 * 0.2 * 6.2 = 5963.036, as before.
+#[test]
+fn a_tab_wider_than_two_walls_keeps_its_slot() {
+    shells_to(&tabbed(&[LEVEL]), TOP, 1.9, 5963.036, "level");
+}
+
+/// A tab as high as the block (600): its top is part of the open face, and stays, as the wall of
+/// the tab's sides fills it. 18600 less the block's cavity.
+#[test]
+fn a_tab_as_high_as_the_open_block_stays_solid() {
+    let tall = ([40.0, 12.0, 0.0], [10.0, 4.0, 15.0]);
+    for (t, want) in [(2.0, 6432.0), (2.1, 6685.044), (2.5, 7662.5), (3.0, 8808.0)] {
+        shells_to(&tabbed(&[tall]), TOP, t, want, "tall");
+    }
+}
+
+/// Two level tabs, on the sides x = 40 and y = 30: 18800 less the block's cavity.
+#[test]
+fn level_tabs_on_two_sides_stay_solid() {
+    let other = ([10.0, 30.0, 0.0], [4.0, 10.0, 10.0]);
+    for (t, want) in [(2.0, 6632.0), (2.5, 7862.5), (3.0, 9008.0)] {
+        shells_to(&tabbed(&[LEVEL, other]), TOP, t, want, "two tabs");
+    }
+}
+
+/// A wall as thick as the block is high, or half its width (15 each), leaves the block no
+/// cavity: refused, with a level tab as without, and the body is as it was.
+#[test]
+fn a_wall_that_leaves_the_tabbed_block_no_cavity_is_refused() {
+    for t in [15.0, 16.0] {
+        for (tabs, volume) in [(vec![], 18000.0), (vec![LEVEL], 18400.0)] {
+            let b = tabbed(&tabs);
+            let order = b.to_record().unwrap().1;
+            let open = b.face_at(&order, TOP, 1e-3).unwrap().expect("the top");
+            assert!(shell(&b, &order, &[open], -t).is_err(), "t {t}");
+            assert!((b.volume(1e-10).unwrap() - volume).abs() < 1e-7, "t {t}");
+        }
+    }
 }
